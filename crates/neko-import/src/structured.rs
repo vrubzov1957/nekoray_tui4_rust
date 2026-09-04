@@ -1,6 +1,6 @@
 use crate::{
     normalize::finish_draft,
-    protocols::uri::{ParsedDraft, parse_tls_fields, parse_vmess_object, transport_from_parts},
+    protocols::uri::{ParsedDraft, parse_tls_fields, transport_from_parts},
 };
 use base64::{Engine as _, engine::general_purpose};
 use flate2::read::ZlibDecoder;

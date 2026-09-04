@@ -196,6 +196,9 @@ fn extract_member(bytes: &[u8], archive: &str, member: &str, out: &Path) -> Resu
 }
 fn generate_perf(count: usize) -> Result<()> {
     let path = PathBuf::from(format!("fixtures/perf/servers-{count}.jsonl"));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     let mut f = File::create(&path)?;
     for i in 0..count {
         let proto = match i % 7 {
@@ -244,7 +247,14 @@ async fn package(target: Option<&str>) -> Result<()> {
             .with_context(|| format!("copy {}", actual.display()))?;
     }
     if target.contains("windows") {
-        let helper = PathBuf::from("target/release/nekotui-win-helper.exe");
+        let target_helper =
+            PathBuf::from(format!("target/{target}/release/nekotui-win-helper.exe"));
+        let fallback_helper = PathBuf::from("target/release/nekotui-win-helper.exe");
+        let helper = if target_helper.exists() {
+            target_helper
+        } else {
+            fallback_helper
+        };
         if helper.exists() {
             std::fs::copy(helper, root.join("nekotui-win-helper.exe"))?;
         }
@@ -257,14 +267,43 @@ async fn package(target: Option<&str>) -> Result<()> {
             "sing-box"
         }),
     )?;
-    for name in ["THIRD_PARTY_NOTICES", "README.md"] {
+    for name in ["THIRD_PARTY_NOTICES", "README.md", "LICENSE"] {
         if Path::new(name).exists() {
             std::fs::copy(name, root.join(name))?;
         }
     }
+    if Path::new("LICENSES").is_dir() {
+        copy_tree(Path::new("LICENSES"), &root.join("LICENSES"))?;
+    }
+    let package_manifest = serde_json::json!({
+        "schema": 1,
+        "app_version": env!("CARGO_PKG_VERSION"),
+        "target": target,
+        "sing_box_version": manifest()?.version,
+        "distribution": "standalone",
+    });
+    std::fs::write(
+        root.join("manifest.json"),
+        serde_json::to_vec_pretty(&package_manifest)?,
+    )?;
     println!("package staged at {}", root.display());
     Ok(())
 }
+fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
+    std::fs::create_dir_all(destination)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let source_path = entry.path();
+        let destination_path = destination.join(entry.file_name());
+        if source_path.is_dir() {
+            copy_tree(&source_path, &destination_path)?;
+        } else if source_path.is_file() {
+            std::fs::copy(&source_path, &destination_path)?;
+        }
+    }
+    Ok(())
+}
+
 async fn upstream_check() -> Result<()> {
     let m = manifest()?;
     let api = "https://api.github.com/repos/SagerNet/sing-box/releases/latest";

@@ -237,6 +237,170 @@ def check_sqlite_100k() -> None:
         conn.close()
 
 
+
+def check_iteration_regressions() -> None:
+    root_cargo = tomllib.loads(read("Cargo.toml"))
+    workspace_version = root_cargo["workspace"]["package"]["version"]
+    require("workspace version is bootstrap 1.2", workspace_version == "0.1.2", workspace_version)
+
+    toolchain = tomllib.loads(read("rust-toolchain.toml"))
+    require(
+        "release toolchain remains pinned to Rust 1.98.1",
+        toolchain.get("toolchain", {}).get("channel") == "1.98.1",
+        repr(toolchain.get("toolchain", {}).get("channel")),
+    )
+
+    lock = read("Cargo.lock")
+    local_packages = {
+        "neko-api", "neko-control", "neko-domain", "neko-import", "neko-platform",
+        "neko-runtime", "neko-store", "neko-tui", "nekotui", "nekotui-win-helper",
+        "nekotuid", "xtask",
+    }
+    lock_versions: dict[str, str] = {}
+    current: str | None = None
+    for line in lock.splitlines():
+        name_match = re.fullmatch(r'name = "([^"]+)"', line)
+        if name_match:
+            current = name_match.group(1)
+            continue
+        version_match = re.fullmatch(r'version = "([^"]+)"', line)
+        if version_match and current in local_packages:
+            lock_versions[current] = version_match.group(1)
+            current = None
+    bad_versions = {name: lock_versions.get(name) for name in sorted(local_packages) if lock_versions.get(name) != workspace_version}
+    require("Cargo.lock local package versions match workspace", not bad_versions, repr(bad_versions))
+    require("Cargo.lock is treated as committed/resolved input", "BOOTSTRAP LOCK SEED" not in lock, "stale seed marker remains")
+
+    justfile = read("justfile")
+    setup = justfile.split("setup:", 1)[1].split("\n\nbuild:", 1)[0] if "setup:" in justfile else ""
+    require("setup preserves committed lockfile", "generate-lockfile" not in setup and "--locked" in setup, setup.strip())
+
+    normalize = read("crates/neko-import/src/normalize.rs")
+    structured = read("crates/neko-import/src/structured.rs")
+    require(
+        "build-log E0599 canonical_uri Option regression fixed",
+        "canonical_uri(&mapped.spec, &mapped.name).ok()" not in normalize,
+        "Option-returning canonical_uri still calls .ok()",
+    )
+    first_import = structured.split("\n", 8)[0:8]
+    require(
+        "build-log unused parse_vmess_object import removed",
+        "parse_vmess_object" not in "\n".join(first_import),
+        "parse_vmess_object remains in structured.rs import list",
+    )
+
+    paths_rs = read("crates/neko-platform/src/paths.rs")
+    require(
+        "daemon/TUI runtime path is per-user rather than per-process",
+        "std::process::id()" not in paths_rs
+        and 'format!("NekoTUI-{uid}")' in paths_rs
+        and 'format!("nekotui-{uid}")' in paths_rs,
+        "PID-scoped runtime path can split discovery/token/owner-lock between daemon and TUI",
+    )
+
+    owner_lock = read("crates/neko-platform/src/owner_lock.rs")
+    require(
+        "owner lock is private from creation on Unix",
+        "OpenOptionsExt" in owner_lock and "options.mode(0o600)" in owner_lock,
+        "owner lock relies only on post-create chmod",
+    )
+    require(
+        "malformed runtime owner lock fails safe",
+        "runtime owner lock is malformed; refusing automatic takeover" in owner_lock,
+        "malformed owner lock may be quarantined without runtime-journal evidence",
+    )
+
+    main = read("bins/nekotui/src/main.rs")
+    recover_call = "recover_before_runtime_start(&db, paths).await?"
+    gate_pos = main.find("if recover_runtime")
+    call_pos = main.find(recover_call)
+    require(
+        "safe embedded mode gates automatic runtime recovery",
+        gate_pos != -1 and call_pos > gate_pos and call_pos - gate_pos < 220,
+        "recovery call is not directly guarded by recover_runtime",
+    )
+
+    api = read("crates/neko-api/src/server.rs")
+    sse_section = api[api.find("async fn events("):api.find("fn to_sse(")]
+    require(
+        "SSE resync closes stale stream",
+        sse_section.count("return;") >= 2
+        and "event replay gap" in sse_section
+        and "client event lag" in sse_section
+        and "break;" in sse_section,
+        "resync_required can continue delivering deltas on a stale snapshot",
+    )
+
+    client = read("crates/neko-api/src/client.rs")
+    constructor = client[client.find("pub fn new(base:"):client.find("async fn request<")]
+    require(
+        "remote SSE client has no global 15s whole-request timeout",
+        ".timeout(Duration::from_secs(15))" not in constructor
+        and "connect_timeout(Duration::from_millis(750))" in constructor,
+        "shared reqwest client can expire a healthy long-lived SSE response",
+    )
+    require(
+        "normal daemon JSON requests retain explicit timeout",
+        ".timeout(Duration::from_secs(15))" in client[client.find("async fn request<"):client.find("impl Client")],
+        "normal request timeout disappeared while fixing SSE",
+    )
+
+    event_hub = read("crates/neko-control/src/event_hub.rs")
+    require(
+        "SSE replay and live subscription are atomic in EventHub owner turn",
+        "ReplaySubscribe" in event_hub and "replay_and_subscribe" in event_hub,
+        "replay and subscribe can still race",
+    )
+    require(
+        "public log sequence is allocated inside EventHub owner",
+        "Cmd::Log { level, message }" in event_hub
+        and "let (seq, _) = self.stats().await" not in event_hub,
+        "concurrent events can desynchronize log entry and envelope sequence",
+    )
+
+    tui_app = read("crates/neko-tui/src/app.rs")
+    require(
+        "TUI establishes event stream before bootstrap snapshot",
+        tui_app.find("client.events().await?") != -1
+        and tui_app.find("client.events().await?") < tui_app.find("client.bootstrap().await?"),
+        "bootstrap can miss events before live subscription is established",
+    )
+
+    require(
+        "canonical runtime apply API is wired",
+        '.route("/v1/runtime/apply", post(runtime_apply))' in api
+        and '"/v1/runtime/apply"' in client,
+        "runtime desired command is missing from server/client parity",
+    )
+
+    xtask = read("tools/xtask/src/main.rs")
+    require(
+        "perf generator creates fixture parent directory",
+        "create_dir_all" in xtask and 'fixtures/perf' in xtask,
+        "generate-perf can fail on a clean checkout",
+    )
+
+    upstream = tomllib.loads(read("upstream/sing-box.toml"))
+    target = upstream.get("target", {})
+    expected_targets = {
+        "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
+        "x86_64-apple-darwin", "aarch64-apple-darwin", "x86_64-pc-windows-msvc",
+    }
+    bad_sha = {}
+    for name in sorted(expected_targets):
+        value = str(target.get(name, {}).get("sha256", ""))
+        if not re.fullmatch(r"[0-9a-f]{64}", value):
+            bad_sha[name] = value
+    require("sing-box has literal SHA-256 pins for all release targets", not bad_sha, repr(bad_sha))
+
+    workflows = list((ROOT / ".github" / "workflows").glob("*.yml"))
+    moving = []
+    for path in workflows:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if "uses:" in line and re.search(r"@[A-Za-zv][^ #]*", line):
+                moving.append(f"{path.name}: {line.strip()}")
+    require("GitHub Actions use immutable SHAs", not moving, "; ".join(moving[:8]))
+
 def check_archive_hygiene() -> None:
     banned_parts = {"target", "dist", ".git", "__pycache__", ".pytest_cache", ".mypy_cache"}
     bad = []
@@ -254,6 +418,7 @@ def main() -> int:
     check_no_placeholders_or_shell()
     check_architecture_constants()
     check_rust_delimiters()
+    check_iteration_regressions()
     check_sqlite_100k()
     check_archive_hygiene()
     print(f"\nSummary: {len(PASSES)} passed, {len(FAILURES)} failed")

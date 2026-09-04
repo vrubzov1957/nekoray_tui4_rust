@@ -41,11 +41,14 @@ impl OwnerLock {
             started_at_ms: now_ms(),
         };
         for attempt in 0..=1 {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
             {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&path) {
                 Ok(mut file) => {
                     #[cfg(unix)]
                     {
@@ -62,17 +65,24 @@ impl OwnerLock {
                     return Ok(Self { path, record });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
-                    let existing = std::fs::read(&path)
-                        .ok()
-                        .and_then(|v| serde_json::from_slice::<OwnerRecord>(&v).ok());
-                    if let Some(existing) = existing {
-                        if let Some(live) = ProcessIdentity::inspect(existing.pid)? {
-                            if live.start_id == existing.process_start_id {
-                                return Err(PublicError::new(
-                                    ErrorCode::RuntimeOwnedElsewhere,
-                                    format!("runtime is already owned by pid {}", existing.pid),
-                                ));
-                            }
+                    let bytes = std::fs::read(&path).map_err(io_error)?;
+                    let existing =
+                        serde_json::from_slice::<OwnerRecord>(&bytes).map_err(|error| {
+                            // Without runtime-journal evidence at this platform boundary we cannot
+                            // prove that a malformed lock is stale. Fail safe instead of silently
+                            // taking ownership next to a potentially live managed runtime.
+                            PublicError::new(
+                                ErrorCode::RuntimeOwnedElsewhere,
+                                "runtime owner lock is malformed; refusing automatic takeover",
+                            )
+                            .detail(error.to_string())
+                        })?;
+                    if let Some(live) = ProcessIdentity::inspect(existing.pid)? {
+                        if live.start_id == existing.process_start_id {
+                            return Err(PublicError::new(
+                                ErrorCode::RuntimeOwnedElsewhere,
+                                format!("runtime is already owned by pid {}", existing.pid),
+                            ));
                         }
                     }
                     let stale = path.with_extension(format!("stale.{}", now_ms()));

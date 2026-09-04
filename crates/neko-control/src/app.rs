@@ -1031,6 +1031,24 @@ impl AppService {
         Ok(())
     }
 
+    /// Apply an explicit desired runtime snapshot through the same reconciler used by
+    /// high-level TUI actions. This is the transport-neutral command boundary required by
+    /// the handbook; callers still reference servers by stable IDs, never row indexes.
+    pub async fn set_runtime_desired(
+        &self,
+        desired: DesiredRuntime,
+    ) -> Result<RuntimeSnapshot, PublicError> {
+        let profile = self
+            .inner
+            .db
+            .list_profiles()
+            .await?
+            .into_iter()
+            .find(|profile| profile.id == desired.profile_id)
+            .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "runtime profile not found"))?;
+        self.apply_runtime(desired, profile).await
+    }
+
     pub async fn connect_primary(
         &self,
         server_id: ServerId,

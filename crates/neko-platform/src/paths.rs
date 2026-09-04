@@ -30,11 +30,13 @@ impl AppPaths {
             let state = std::env::var_os("XDG_STATE_HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| base.home_dir().join(".local/state"));
+            // Discovery/token/owner-lock files must be shared by the daemon and every TUI
+            // process for this user. A PID-scoped fallback would make each process see a
+            // different backend and can violate the single-runtime-owner invariant.
+            let uid = unix_uid(base.home_dir())?;
             let runtime = std::env::var_os("XDG_RUNTIME_DIR")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    std::env::temp_dir().join(format!("nekotui-{}", std::process::id()))
-                });
+                .unwrap_or_else(|| std::env::temp_dir().join(format!("nekotui-{uid}")));
             return Ok(Self {
                 config_dir: config.join("nekotui"),
                 data_dir: data.join("nekotui"),
@@ -49,11 +51,14 @@ impl AppPaths {
                 PublicError::new(ErrorCode::IoError, "cannot resolve user directories")
             })?;
             let app = base.home_dir().join("Library/Application Support/NekoTUI");
+            let uid = unix_uid(base.home_dir())?;
             return Ok(Self {
                 config_dir: app.clone(),
                 data_dir: app.clone(),
                 state_dir: app.clone(),
-                runtime_dir: std::env::temp_dir().join(format!("NekoTUI-{}", std::process::id())),
+                // Per-user, not per-process: LaunchAgent daemon and interactive TUI must
+                // resolve the same discovery/token/owner-lock directory.
+                runtime_dir: std::env::temp_dir().join(format!("NekoTUI-{uid}")),
                 log_dir: base.home_dir().join("Library/Logs/NekoTUI"),
             });
         }
@@ -131,6 +136,14 @@ impl AppPaths {
     pub fn runtime_instance_dir(&self, id: &str) -> PathBuf {
         self.runtime_dir.join(id)
     }
+}
+
+#[cfg(unix)]
+fn unix_uid(home: &Path) -> Result<u32, PublicError> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(home)
+        .map(|metadata| metadata.uid())
+        .map_err(io_error)
 }
 
 #[cfg(unix)]

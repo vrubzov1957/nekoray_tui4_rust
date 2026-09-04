@@ -20,8 +20,10 @@ use std::{
 use tokio::sync::mpsc;
 
 pub async fn run(client: Client) -> Result<(), neko_domain::PublicError> {
-    let bootstrap = client.bootstrap().await?;
+    // Establish event delivery first; events that race with bootstrap stay queued and are
+    // reduced immediately after the snapshot is installed.
     let mut events = client.events().await?;
+    let bootstrap = client.bootstrap().await?;
     let (tx, rx) = mpsc::channel(512);
     tokio::spawn(async move {
         while let Some(event) = events.recv().await {

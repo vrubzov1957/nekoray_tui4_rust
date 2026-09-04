@@ -202,7 +202,7 @@ pub fn finish_draft(
 ) -> Result<(ServerDraft, Vec<ImportWarning>), String> {
     let mapped = normalize_for_sing_box(name, spec)?;
     let dedupe_key = crate::canonical::dedupe_key_v1(&mapped.spec);
-    let canonical_uri = crate::export::canonical_uri(&mapped.spec, &mapped.name).ok();
+    let canonical_uri = crate::export::canonical_uri(&mapped.spec, &mapped.name);
     Ok((
         ServerDraft {
             name: mapped.name,

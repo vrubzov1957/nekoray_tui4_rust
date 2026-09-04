@@ -6,7 +6,7 @@ _default:
 setup:
     rustc --version
     cargo --version
-    cargo generate-lockfile
+    cargo metadata --locked --no-deps > /dev/null
     just sing-box
 
 build:
@@ -16,23 +16,23 @@ build-release:
     cargo build --workspace --release --locked
 
 sing-box:
-    cargo run -p xtask -- sing-box
+    cargo run -p xtask --locked -- sing-box
 
 run: sing-box
-    NEKOTUI_HOME=target/dev-home NEKOTUI_SING_BOX=target/nekotui-tools/bin/sing-box cargo run -p nekotui --
+    NEKOTUI_HOME=target/dev-home NEKOTUI_SING_BOX=target/nekotui-tools/bin/sing-box cargo run -p nekotui --locked --
 
 run-embedded: sing-box
-    NEKOTUI_HOME=target/dev-home NEKOTUI_SING_BOX=target/nekotui-tools/bin/sing-box cargo run -p nekotui -- --embedded
+    NEKOTUI_HOME=target/dev-home NEKOTUI_SING_BOX=target/nekotui-tools/bin/sing-box cargo run -p nekotui --locked -- --embedded
 
 run-daemon: sing-box
-    NEKOTUI_HOME=target/dev-home NEKOTUI_SING_BOX=target/nekotui-tools/bin/sing-box cargo run -p nekotuid -- run
+    NEKOTUI_HOME=target/dev-home NEKOTUI_SING_BOX=target/nekotui-tools/bin/sing-box cargo run -p nekotuid --locked -- run
 
 run-remote:
-    NEKOTUI_HOME=target/dev-home cargo run -p nekotui -- --remote
+    NEKOTUI_HOME=target/dev-home cargo run -p nekotui --locked -- --remote
 
 dev:
     cargo fmt --all -- --check
-    cargo test -p neko-domain -p neko-import -p neko-store
+    cargo test -p neko-domain -p neko-import -p neko-store --locked
     just run-embedded
 
 test:
@@ -57,11 +57,11 @@ test-e2e:
     cargo test -p neko-api -p neko-control --locked
 
 bench:
-    cargo test --release -p neko-tui virtual_rows -- --ignored --nocapture
+    cargo test --release -p neko-tui virtual_rows --locked -- --ignored --nocapture
 
 bench-large:
-    cargo run -p xtask -- generate-perf --count 100000
-    cargo test --release -p neko-tui virtual_rows -- --ignored --nocapture
+    cargo run -p xtask --locked -- generate-perf --count 100000
+    cargo test --release -p neko-tui virtual_rows --locked -- --ignored --nocapture
 
 fuzz-smoke:
     @echo "Install cargo-fuzz/nightly to run parser fuzz targets; no privileged commands are run by this recipe."
@@ -90,24 +90,24 @@ verify-fast:
 verify:
     just verify-fast
     cargo deny check
-    cargo doc --workspace --no-deps
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
 sing-box-check:
-    cargo run -p xtask -- upstream-check
+    cargo run -p xtask --locked -- upstream-check
 
 generate-perf:
-    cargo run -p xtask -- generate-perf --count 100000
+    cargo run -p xtask --locked -- generate-perf --count 100000
 
 doctor-dev:
-    NEKOTUI_HOME=target/dev-home NEKOTUI_SING_BOX=target/nekotui-tools/bin/sing-box cargo run -p nekotui -- doctor
+    NEKOTUI_HOME=target/dev-home NEKOTUI_SING_BOX=target/nekotui-tools/bin/sing-box cargo run -p nekotui --locked -- doctor
 
 package:
     cargo build --workspace --release --locked
-    cargo run -p xtask -- package
+    cargo run -p xtask --locked -- package
 
 package-target T:
     cargo build --workspace --release --locked --target {{T}}
-    cargo run -p xtask -- package --target {{T}}
+    cargo run -p xtask --locked -- package --target {{T}}
 
 release-check:
     just verify
