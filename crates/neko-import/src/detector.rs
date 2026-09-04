@@ -16,9 +16,12 @@ pub fn detect_format(input: &str) -> ImportFormat {
         || lower.starts_with("trojan://")
         || lower.starts_with("socks://")
         || lower.starts_with("socks5://")
+        || lower.starts_with("socks4://")
+        || lower.starts_with("socks4a://")
         || lower.starts_with("tuic://")
         || lower.starts_with("hy2://")
         || lower.starts_with("hysteria2://")
+        || lower.starts_with("hysteria://")
     {
         return ImportFormat::Uri;
     }
@@ -45,9 +48,12 @@ pub fn detect_format(input: &str) -> ImportFormat {
             "trojan://",
             "socks://",
             "socks5://",
+            "socks4://",
+            "socks4a://",
             "tuic://",
             "hy2://",
             "hysteria2://",
+            "hysteria://",
         ]
         .iter()
         .any(|p| l.starts_with(p))

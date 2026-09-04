@@ -1,0 +1,23 @@
+proxies:
+  - name: clash-vless
+    type: vless
+    server: edge.example.com
+    port: "443"
+    uuid: 00000000-0000-0000-0000-000000000012
+    network: ws
+    tls: true
+    servername: edge.example.com
+    client-fingerprint: chrome
+    ws-opts:
+      path: /ws
+      headers:
+        Host: cdn.example.com
+  - name: clash-ss-plugin
+    type: ss
+    server: ss.example.com
+    port: 8388
+    cipher: aes-128-gcm
+    password: fixture-password
+    plugin: v2ray-plugin
+    plugin-opts:
+      mode: websocket

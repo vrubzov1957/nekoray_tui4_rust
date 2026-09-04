@@ -1,0 +1,1 @@
+vless://00000000-0000-0000-0000-000000000011@example.com?type=websocket&path=%2Fedge&host=cdn.example.com&security=reality&pbk=fixture-public-key&sid=0A0B&fp=randomized#Reality%20WS

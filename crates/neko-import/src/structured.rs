@@ -1,0 +1,1062 @@
+use crate::{
+    normalize::finish_draft,
+    protocols::uri::{ParsedDraft, parse_tls_fields, parse_vmess_object, transport_from_parts},
+};
+use base64::{Engine as _, engine::general_purpose};
+use flate2::read::ZlibDecoder;
+use neko_domain::{
+    Endpoint, Hysteria2Spec, ImportWarning, RealityOptions, SecretString, ServerSpec,
+    ShadowsocksSpec, SocksSpec, SocksVersion, SourceMeta, TlsMode, TlsOptions, TrojanSpec,
+    TuicSpec, VlessSpec, VmessSpec,
+};
+use serde_json::Value;
+use std::io::Read;
+
+#[derive(Debug, Clone)]
+pub enum StructuredItem {
+    Server(ParsedDraft),
+    Warning(ImportWarning),
+    Invalid(String),
+}
+
+/// Maps the stable JSON export shape used by the legacy Go NekoTUI into the Rust normalized
+/// domain model. This is intentionally field-based instead of depending on legacy Go types so the
+/// clean reimplementation boundary stays intact. The normalizer below performs the final repair
+/// policy (aliases, TLS inference, Reality validation, terminal safety and compatibility flags).
+pub fn parse_legacy_neko_server(item: &Value, source: &SourceMeta) -> Result<ParsedDraft, String> {
+    let kind = str_field(item, &["type", "protocol"])
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if kind.is_empty() {
+        return Err("legacy NekoTUI JSON server type is missing".into());
+    }
+    let host = str_field(item, &["address", "server", "host"])
+        .ok_or("legacy NekoTUI JSON server address is missing")?;
+    let tls_hint = str_field(item, &["security", "tls"]);
+    // Legacy and third-party exports are frequently inconsistent: security may be omitted while
+    // SNI/fingerprint/Reality fields clearly imply TLS. Use the same conservative inference as
+    // the URI mapper so a missing VLESS/VMess port becomes 443 rather than an unsafe 80 guess.
+    let tls_enabled = tls_hint.as_deref().is_some_and(|v| {
+        !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "" | "none" | "false" | "0"
+        )
+    }) || str_field(
+        item,
+        &[
+            "public_key",
+            "pbk",
+            "sni",
+            "servername",
+            "server_name",
+            "fingerprint",
+            "fp",
+        ],
+    )
+    .is_some()
+        || item.get("alpn").is_some()
+        || bool_field(
+            item,
+            &["allow_insecure", "allowInsecure", "skip-cert-verify"],
+        )
+        .unwrap_or(false);
+    let port = u16_field(item, &["port", "server_port"])
+        .or(default_port(&kind, tls_enabled))
+        .ok_or("legacy NekoTUI JSON server port is missing")?;
+    let endpoint = Endpoint { host, port };
+    let name = str_field(item, &["name", "tag"]).unwrap_or_else(|| "noname".into());
+    let network =
+        str_field(item, &["network", "type_transport", "net"]).unwrap_or_else(|| "tcp".into());
+    let path = str_field(item, &["path"]);
+    let transport_host = str_field(item, &["host"]);
+    let service = str_field(item, &["service_name", "serviceName"]);
+    let transport = transport_from_parts(
+        &network,
+        path.as_deref(),
+        transport_host.as_deref(),
+        service.as_deref(),
+    )?;
+    let alpn = item
+        .get("alpn")
+        .and_then(Value::as_array)
+        .map_or_else(Vec::new, |values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        });
+    let tls = parse_tls_fields(
+        tls_hint.as_deref(),
+        str_field(item, &["sni", "servername", "server_name"]).as_deref(),
+        str_field(item, &["fingerprint", "fp"]).as_deref(),
+        alpn,
+        bool_field(
+            item,
+            &["allow_insecure", "allowInsecure", "skip-cert-verify"],
+        )
+        .unwrap_or(false),
+        str_field(item, &["public_key", "pbk"]).as_deref(),
+        str_field(item, &["short_id", "sid"]).as_deref(),
+        str_field(item, &["pin_sha256", "pinSHA256"]).as_deref(),
+    );
+    let spec = match kind.as_str() {
+        "vless" => ServerSpec::Vless(VlessSpec {
+            endpoint,
+            uuid: SecretString::new(
+                str_field(item, &["uuid", "id"]).ok_or("legacy VLESS uuid is missing")?,
+            ),
+            flow: str_field(item, &["flow"]),
+            transport,
+            tls,
+            packet_encoding: str_field(item, &["packet_encoding", "packetEncoding"]),
+            source: source.clone(),
+        }),
+        "vmess" => ServerSpec::Vmess(VmessSpec {
+            endpoint,
+            uuid: SecretString::new(
+                str_field(item, &["uuid", "id"]).ok_or("legacy VMess uuid is missing")?,
+            ),
+            alter_id: u32_field(item, &["alter_id", "alterId"]).unwrap_or(0),
+            security: str_field(item, &["cipher", "vmess_security"]).or_else(|| {
+                str_field(item, &["security"]).filter(|v| !matches!(v.as_str(), "tls" | "reality"))
+            }),
+            transport,
+            tls,
+            source: source.clone(),
+        }),
+        "ss" | "shadowsocks" => ServerSpec::Shadowsocks(ShadowsocksSpec {
+            endpoint,
+            method: str_field(item, &["method", "cipher"])
+                .ok_or("legacy Shadowsocks method is missing")?,
+            password: SecretString::new(
+                str_field(item, &["password"]).ok_or("legacy Shadowsocks password is missing")?,
+            ),
+            plugin: str_field(item, &["plugin"]),
+            plugin_opts: str_field(item, &["plugin_opts", "plugin-opts"]),
+            source: source.clone(),
+        }),
+        "trojan" => ServerSpec::Trojan(TrojanSpec {
+            endpoint,
+            password: SecretString::new(
+                str_field(item, &["password", "uuid"])
+                    .ok_or("legacy Trojan password is missing")?,
+            ),
+            transport,
+            tls: ensure_tls(tls),
+            source: source.clone(),
+        }),
+        "hysteria2" | "hy2" | "hysteria" => ServerSpec::Hysteria2(Hysteria2Spec {
+            endpoint,
+            password: SecretString::new(
+                str_field(item, &["password", "auth"])
+                    .ok_or("legacy Hysteria2 password is missing")?,
+            ),
+            tls: ensure_tls(tls),
+            obfs: str_field(item, &["obfs"]),
+            obfs_password: str_field(item, &["obfs_password", "obfs-password"])
+                .map(SecretString::new),
+            up_mbps: u32_field(item, &["up_mbps", "up"]),
+            down_mbps: u32_field(item, &["down_mbps", "down"]),
+            source: source.clone(),
+        }),
+        "tuic" => ServerSpec::Tuic(TuicSpec {
+            endpoint,
+            uuid: SecretString::new(
+                str_field(item, &["uuid", "id"]).ok_or("legacy TUIC uuid is missing")?,
+            ),
+            password: SecretString::new(
+                str_field(item, &["password"]).ok_or("legacy TUIC password is missing")?,
+            ),
+            tls: ensure_tls(tls),
+            congestion_control: str_field(
+                item,
+                &[
+                    "congestion_control",
+                    "congestion-control",
+                    "congestion-controller",
+                ],
+            ),
+            udp_relay_mode: str_field(item, &["udp_relay_mode", "udp-relay-mode"]),
+            udp_over_stream: bool_field(item, &["udp_over_stream", "udp-over-stream"])
+                .unwrap_or(false),
+            source: source.clone(),
+        }),
+        "socks" | "socks5" | "socks4" | "socks4a" => ServerSpec::Socks(SocksSpec {
+            endpoint,
+            version: match str_field(item, &["version"])
+                .unwrap_or_else(|| kind.clone())
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "4" | "socks4" => SocksVersion::V4,
+                "4a" | "socks4a" => SocksVersion::V4a,
+                _ => SocksVersion::V5,
+            },
+            username: str_field(item, &["username", "user"]).map(SecretString::new),
+            password: str_field(item, &["password", "pass"]).map(SecretString::new),
+            source: source.clone(),
+        }),
+        other => return Err(format!("unsupported legacy NekoTUI server type: {other}")),
+    };
+    let (draft, mut warnings) = finish_draft(&name, spec)?;
+    warnings.insert(
+        0,
+        ImportWarning {
+            code: "legacy_nekotui_json_mapped".into(),
+            message:
+                "mapped legacy NekoTUI JSON server fields into the normalized Rust/sing-box model"
+                    .into(),
+        },
+    );
+    Ok(ParsedDraft { draft, warnings })
+}
+
+pub fn parse_singbox(value: &Value, source: &SourceMeta) -> Option<Vec<StructuredItem>> {
+    let outbounds = value.get("outbounds")?.as_array()?;
+    let mut out = Vec::new();
+    for item in outbounds {
+        let kind = str_field(item, &["type", "protocol"])
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if matches!(
+            kind.as_str(),
+            "direct" | "block" | "dns" | "selector" | "urltest"
+        ) {
+            continue;
+        }
+        out.push(match singbox_outbound(item, source.clone()) {
+            Ok(v) => StructuredItem::Server(v),
+            Err(e) => StructuredItem::Invalid(e),
+        });
+    }
+    Some(out)
+}
+
+fn singbox_outbound(item: &Value, source: SourceMeta) -> Result<ParsedDraft, String> {
+    let kind = str_field(item, &["type", "protocol"])
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let name = str_field(item, &["tag", "name"]).unwrap_or_else(|| kind.clone());
+    let host = str_field(item, &["server", "address"])
+        .ok_or_else(|| format!("{kind} server is missing"))?;
+    let default_port = default_port(&kind, tls_from_singbox(item).mode != TlsMode::Disabled);
+    let port = u16_field(item, &["server_port", "port"])
+        .or(default_port)
+        .ok_or_else(|| format!("{kind} port is missing"))?;
+    let endpoint = Endpoint { host, port };
+    let spec = match kind.as_str() {
+        "vless" => ServerSpec::Vless(VlessSpec {
+            endpoint,
+            uuid: SecretString::new(
+                str_field(item, &["uuid", "id"]).ok_or("vless uuid is missing")?,
+            ),
+            flow: str_field(item, &["flow"]),
+            transport: transport_from_singbox(item)?,
+            tls: tls_from_singbox(item),
+            packet_encoding: str_field(item, &["packet_encoding", "packetEncoding"]),
+            source,
+        }),
+        "vmess" => ServerSpec::Vmess(VmessSpec {
+            endpoint,
+            uuid: SecretString::new(
+                str_field(item, &["uuid", "id"]).ok_or("vmess uuid is missing")?,
+            ),
+            alter_id: u32_field(item, &["alter_id", "alterId"]).unwrap_or(0),
+            security: str_field(item, &["security"]),
+            transport: transport_from_singbox(item)?,
+            tls: tls_from_singbox(item),
+            source,
+        }),
+        "shadowsocks" | "ss" => ServerSpec::Shadowsocks(ShadowsocksSpec {
+            endpoint,
+            method: str_field(item, &["method", "cipher"])
+                .ok_or("shadowsocks method is missing")?,
+            password: SecretString::new(
+                str_field(item, &["password"]).ok_or("shadowsocks password is missing")?,
+            ),
+            plugin: str_field(item, &["plugin"]),
+            plugin_opts: str_field(item, &["plugin_opts", "plugin-opts"]),
+            source,
+        }),
+        "trojan" => ServerSpec::Trojan(TrojanSpec {
+            endpoint,
+            password: SecretString::new(
+                str_field(item, &["password"]).ok_or("trojan password is missing")?,
+            ),
+            transport: transport_from_singbox(item)?,
+            tls: ensure_tls(tls_from_singbox(item)),
+            source,
+        }),
+        "hysteria2" | "hy2" => {
+            let obfs = item.get("obfs");
+            ServerSpec::Hysteria2(Hysteria2Spec {
+                endpoint,
+                password: SecretString::new(
+                    str_field(item, &["password", "auth"])
+                        .ok_or("hysteria2 password/auth is missing")?,
+                ),
+                tls: ensure_tls(tls_from_singbox(item)),
+                obfs: obfs
+                    .and_then(|v| str_field(v, &["type"]))
+                    .or_else(|| str_field(item, &["obfs_type"])),
+                obfs_password: obfs
+                    .and_then(|v| str_field(v, &["password"]))
+                    .or_else(|| str_field(item, &["obfs_password"]))
+                    .map(SecretString::new),
+                up_mbps: u32_field(item, &["up_mbps", "up"]),
+                down_mbps: u32_field(item, &["down_mbps", "down"]),
+                source,
+            })
+        }
+        "tuic" => ServerSpec::Tuic(TuicSpec {
+            endpoint,
+            uuid: SecretString::new(
+                str_field(item, &["uuid", "id"]).ok_or("tuic uuid is missing")?,
+            ),
+            password: SecretString::new(
+                str_field(item, &["password"]).ok_or("tuic password is missing")?,
+            ),
+            tls: ensure_tls(tls_from_singbox(item)),
+            congestion_control: str_field(item, &["congestion_control"]),
+            udp_relay_mode: str_field(item, &["udp_relay_mode"]),
+            udp_over_stream: bool_field(item, &["udp_over_stream"]).unwrap_or(false),
+            source,
+        }),
+        "socks" | "socks5" => ServerSpec::Socks(SocksSpec {
+            endpoint,
+            version: match str_field(item, &["version"]).as_deref() {
+                Some("4") => SocksVersion::V4,
+                Some("4a") => SocksVersion::V4a,
+                _ => SocksVersion::V5,
+            },
+            username: str_field(item, &["username"]).map(SecretString::new),
+            password: str_field(item, &["password"]).map(SecretString::new),
+            source,
+        }),
+        _ => return Err(format!("unsupported sing-box outbound type: {kind}")),
+    };
+    finish(&name, spec)
+}
+
+pub fn parse_clash(value: &Value, source: &SourceMeta) -> Option<Vec<StructuredItem>> {
+    let proxies = value.get("proxies")?.as_array()?;
+    let mut out = Vec::new();
+    for proxy in proxies {
+        out.push(match clash_proxy(proxy, source.clone()) {
+            Ok(v) => StructuredItem::Server(v),
+            Err(e) => StructuredItem::Invalid(e),
+        });
+    }
+    Some(out)
+}
+
+fn clash_proxy(v: &Value, source: SourceMeta) -> Result<ParsedDraft, String> {
+    let kind = str_field(v, &["type"])
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let name = str_field(v, &["name"]).unwrap_or_else(|| kind.clone());
+    let host = str_field(v, &["server"]).ok_or("Clash proxy server is missing")?;
+    let tls_on =
+        bool_field(v, &["tls"]).unwrap_or(false) || str_field(v, &["servername", "sni"]).is_some();
+    let port = u16_field(v, &["port"])
+        .or(default_port(&kind, tls_on))
+        .ok_or("Clash proxy port is missing")?;
+    let endpoint = Endpoint { host, port };
+    let tls = clash_tls(v);
+    let transport = clash_transport(v)?;
+    let spec = match kind.as_str() {
+        "vless" => ServerSpec::Vless(VlessSpec {
+            endpoint,
+            uuid: SecretString::new(str_field(v, &["uuid"]).ok_or("Clash VLESS uuid is missing")?),
+            flow: str_field(v, &["flow"]),
+            transport,
+            tls,
+            packet_encoding: str_field(v, &["packet-encoding", "packet_encoding"]),
+            source,
+        }),
+        "vmess" => ServerSpec::Vmess(VmessSpec {
+            endpoint,
+            uuid: SecretString::new(str_field(v, &["uuid"]).ok_or("Clash VMess uuid is missing")?),
+            alter_id: u32_field(v, &["alterId", "alter-id"]).unwrap_or(0),
+            security: str_field(v, &["cipher"]).or(Some("auto".into())),
+            transport,
+            tls,
+            source,
+        }),
+        "ss" | "shadowsocks" => ServerSpec::Shadowsocks(ShadowsocksSpec {
+            endpoint,
+            method: str_field(v, &["cipher", "method"]).ok_or("Clash SS cipher is missing")?,
+            password: SecretString::new(
+                str_field(v, &["password"]).ok_or("Clash SS password is missing")?,
+            ),
+            plugin: str_field(v, &["plugin"]),
+            plugin_opts: v.get("plugin-opts").map(|x| compact_json(x)),
+            source,
+        }),
+        "trojan" => ServerSpec::Trojan(TrojanSpec {
+            endpoint,
+            password: SecretString::new(
+                str_field(v, &["password"]).ok_or("Clash Trojan password is missing")?,
+            ),
+            transport,
+            tls: ensure_tls(tls),
+            source,
+        }),
+        "hysteria2" | "hy2" => ServerSpec::Hysteria2(Hysteria2Spec {
+            endpoint,
+            password: SecretString::new(
+                str_field(v, &["password", "auth"]).ok_or("Clash Hysteria2 password is missing")?,
+            ),
+            tls: ensure_tls(tls),
+            obfs: str_field(v, &["obfs"]),
+            obfs_password: str_field(v, &["obfs-password", "obfs_password"]).map(SecretString::new),
+            up_mbps: u32_field(v, &["up", "up-mbps"]),
+            down_mbps: u32_field(v, &["down", "down-mbps"]),
+            source,
+        }),
+        "tuic" => ServerSpec::Tuic(TuicSpec {
+            endpoint,
+            uuid: SecretString::new(str_field(v, &["uuid"]).ok_or("Clash TUIC uuid is missing")?),
+            password: SecretString::new(
+                str_field(v, &["password"]).ok_or("Clash TUIC password is missing")?,
+            ),
+            tls: ensure_tls(tls),
+            congestion_control: str_field(
+                v,
+                &[
+                    "congestion-controller",
+                    "congestion-control",
+                    "congestion_control",
+                ],
+            ),
+            udp_relay_mode: str_field(v, &["udp-relay-mode", "udp_relay_mode"]),
+            udp_over_stream: bool_field(v, &["udp-over-stream", "udp_over_stream"])
+                .unwrap_or(false),
+            source,
+        }),
+        "socks5" | "socks" => ServerSpec::Socks(SocksSpec {
+            endpoint,
+            version: SocksVersion::V5,
+            username: str_field(v, &["username"]).map(SecretString::new),
+            password: str_field(v, &["password"]).map(SecretString::new),
+            source,
+        }),
+        _ => return Err(format!("unsupported Clash proxy type: {kind}")),
+    };
+    finish(&name, spec)
+}
+
+pub fn parse_xray(value: &Value, source: &SourceMeta) -> Option<Vec<StructuredItem>> {
+    let outbounds = value.get("outbounds")?.as_array()?;
+    let mut out = Vec::new();
+    for item in outbounds {
+        let protocol = str_field(item, &["protocol", "type"])
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if matches!(protocol.as_str(), "freedom" | "blackhole" | "dns") {
+            continue;
+        }
+        out.push(match xray_outbound(item, source.clone()) {
+            Ok(v) => StructuredItem::Server(v),
+            Err(e) => StructuredItem::Invalid(e),
+        });
+    }
+    Some(out)
+}
+
+fn xray_outbound(item: &Value, source: SourceMeta) -> Result<ParsedDraft, String> {
+    let protocol = str_field(item, &["protocol", "type"])
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let name = str_field(item, &["tag", "name"]).unwrap_or_else(|| protocol.clone());
+    let settings = item.get("settings").unwrap_or(item);
+    let stream = item
+        .get("streamSettings")
+        .or_else(|| item.get("stream_settings"));
+    let (endpoint, auth) = match protocol.as_str() {
+        "vless" | "vmess" => {
+            let node = settings
+                .get("vnext")
+                .and_then(Value::as_array)
+                .and_then(|v| v.first())
+                .ok_or("Xray vnext[0] is missing")?;
+            let user = node
+                .get("users")
+                .and_then(Value::as_array)
+                .and_then(|v| v.first())
+                .ok_or("Xray users[0] is missing")?;
+            let host =
+                str_field(node, &["address", "server"]).ok_or("Xray server address is missing")?;
+            let tls = xray_tls(stream);
+            let port = u16_field(node, &["port"]).unwrap_or(if tls.mode == TlsMode::Disabled {
+                80
+            } else {
+                443
+            });
+            (Endpoint { host, port }, user.clone())
+        }
+        "trojan" | "shadowsocks" | "socks" => {
+            let node = settings
+                .get("servers")
+                .and_then(Value::as_array)
+                .and_then(|v| v.first())
+                .ok_or("Xray servers[0] is missing")?;
+            let host =
+                str_field(node, &["address", "server"]).ok_or("Xray server address is missing")?;
+            let port = u16_field(node, &["port"])
+                .or(default_port(&protocol, true))
+                .ok_or("Xray server port is missing")?;
+            (Endpoint { host, port }, node.clone())
+        }
+        _ => return Err(format!("unsupported Xray outbound protocol: {protocol}")),
+    };
+    let tls = xray_tls(stream);
+    let transport = xray_transport(stream)?;
+    let spec = match protocol.as_str() {
+        "vless" => ServerSpec::Vless(VlessSpec {
+            endpoint,
+            uuid: SecretString::new(
+                str_field(&auth, &["id", "uuid"]).ok_or("Xray VLESS id is missing")?,
+            ),
+            flow: str_field(&auth, &["flow"]),
+            transport,
+            tls,
+            packet_encoding: str_field(&auth, &["packetEncoding", "packet_encoding"]),
+            source,
+        }),
+        "vmess" => ServerSpec::Vmess(VmessSpec {
+            endpoint,
+            uuid: SecretString::new(
+                str_field(&auth, &["id", "uuid"]).ok_or("Xray VMess id is missing")?,
+            ),
+            alter_id: u32_field(&auth, &["alterId", "alter_id"]).unwrap_or(0),
+            security: str_field(&auth, &["security"]),
+            transport,
+            tls,
+            source,
+        }),
+        "trojan" => ServerSpec::Trojan(TrojanSpec {
+            endpoint,
+            password: SecretString::new(
+                str_field(&auth, &["password"]).ok_or("Xray Trojan password is missing")?,
+            ),
+            transport,
+            tls: ensure_tls(tls),
+            source,
+        }),
+        "shadowsocks" => ServerSpec::Shadowsocks(ShadowsocksSpec {
+            endpoint,
+            method: str_field(&auth, &["method", "cipher"])
+                .ok_or("Xray Shadowsocks method is missing")?,
+            password: SecretString::new(
+                str_field(&auth, &["password"]).ok_or("Xray Shadowsocks password is missing")?,
+            ),
+            plugin: None,
+            plugin_opts: None,
+            source,
+        }),
+        "socks" => ServerSpec::Socks(SocksSpec {
+            endpoint,
+            version: match str_field(&auth, &["version"]).as_deref() {
+                Some("4") => SocksVersion::V4,
+                Some("4a") => SocksVersion::V4a,
+                _ => SocksVersion::V5,
+            },
+            username: str_field(&auth, &["user", "username"]).map(SecretString::new),
+            password: str_field(&auth, &["pass", "password"]).map(SecretString::new),
+            source,
+        }),
+        _ => unreachable!(),
+    };
+    finish(&name, spec)
+}
+
+pub fn decode_amnezia(text: &str, source: &SourceMeta) -> Result<Vec<StructuredItem>, String> {
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let prefix_len = if lower.starts_with("vpn://") {
+        "vpn://".len()
+    } else if lower.starts_with("amnezia://") {
+        "amnezia://".len()
+    } else {
+        return Err("Amnezia profile must start with vpn:// or amnezia://".into());
+    };
+    let payload = &trimmed[prefix_len..];
+    if payload.is_empty() || payload.chars().any(char::is_whitespace) {
+        return Err("invalid Amnezia payload".into());
+    }
+    if payload.len() > 16 * 1024 * 1024 {
+        return Err("Amnezia encoded payload exceeds 16 MiB".into());
+    }
+    let raw = general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .or_else(|_| general_purpose::URL_SAFE.decode(payload))
+        .map_err(|e| format!("decode Amnezia base64url payload: {e}"))?;
+    if raw.len() < 5 {
+        return Err("Amnezia payload is too short".into());
+    }
+    let declared = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    if declared == 0 || declared > 10 * 1024 * 1024 {
+        return Err("Amnezia decoded size is outside the allowed limit".into());
+    }
+    let mut decoder = ZlibDecoder::new(&raw[4..]);
+    let mut decoded = Vec::with_capacity(declared.min(1024 * 1024));
+    decoder
+        .by_ref()
+        .take((10 * 1024 * 1024 + 1) as u64)
+        .read_to_end(&mut decoded)
+        .map_err(|e| format!("decompress Amnezia payload: {e}"))?;
+    if decoded.len() != declared {
+        return Err(format!(
+            "Amnezia payload size mismatch: header={declared} actual={}",
+            decoded.len()
+        ));
+    }
+    let cfg: Value =
+        serde_json::from_slice(&decoded).map_err(|e| format!("decode Amnezia JSON: {e}"))?;
+    let containers = cfg
+        .get("containers")
+        .and_then(Value::as_array)
+        .ok_or("Amnezia containers are missing")?;
+    let preferred = str_field(&cfg, &["defaultContainer"]);
+    let selected = preferred
+        .as_ref()
+        .and_then(|want| {
+            containers.iter().find(|c| {
+                str_field(c, &["container"]).as_deref() == Some(want.as_str())
+                    && xray_last_config(c).is_some()
+            })
+        })
+        .or_else(|| {
+            containers.iter().find(|c| {
+                str_field(c, &["container"]).is_some_and(|v| v.eq_ignore_ascii_case("amnezia-xray"))
+                    && xray_last_config(c).is_some()
+            })
+        })
+        .or_else(|| containers.iter().find(|c| xray_last_config(c).is_some()))
+        .ok_or("Amnezia profile does not contain a supported Xray last_config")?;
+    let last = xray_last_config(selected).ok_or("Amnezia Xray last_config is empty")?;
+    let xray: Value =
+        serde_json::from_str(&last).map_err(|e| format!("parse Amnezia Xray last_config: {e}"))?;
+    let mut items = parse_xray(&xray, source).ok_or("Amnezia Xray config contains no outbounds")?;
+    let base_name =
+        str_field(&cfg, &["description", "hostName"]).unwrap_or_else(|| "Amnezia VPN".into());
+    let item_count = items.len();
+    for (i, item) in items.iter_mut().enumerate() {
+        if let StructuredItem::Server(parsed) = item {
+            parsed.draft.name = if item_count == 1 {
+                base_name.clone()
+            } else {
+                format!("{base_name} | {} #{}", parsed.draft.name, i + 1)
+            };
+        }
+    }
+    Ok(items)
+}
+
+pub fn decode_happ_payload(text: &str) -> Result<Option<String>, String> {
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("happ://crypto")
+        || lower.starts_with("happ://crypt4/")
+        || lower.starts_with("happ://crypt5/")
+    {
+        return Err("encrypted Happ payload detected; it cannot be decoded without the Happ crypto key/spec".into());
+    }
+    if lower.starts_with("happ://routing/") {
+        return Ok(None);
+    }
+    if lower.starts_with("happ://") {
+        let payload = trimmed.split_once("://").map(|(_, v)| v).unwrap_or("");
+        for engine in [
+            &general_purpose::STANDARD,
+            &general_purpose::STANDARD_NO_PAD,
+            &general_purpose::URL_SAFE,
+            &general_purpose::URL_SAFE_NO_PAD,
+        ] {
+            if let Ok(bytes) = engine.decode(payload) {
+                if let Ok(s) = String::from_utf8(bytes) {
+                    return Ok(Some(s));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub fn strip_happ_metadata(text: &str) -> (String, Vec<ImportWarning>) {
+    let mut out = Vec::new();
+    let mut warnings = Vec::new();
+    for line in text.lines() {
+        let mut clean = line.trim();
+        clean = clean.strip_prefix('#').unwrap_or(clean).trim();
+        clean = clean.strip_prefix("//").unwrap_or(clean).trim();
+        let Some((key, value)) = clean.split_once(':') else {
+            out.push(line.to_owned());
+            continue;
+        };
+        let key_l = key.trim().to_ascii_lowercase();
+        if matches!(
+            key_l.as_str(),
+            "profile-title"
+                | "profile-update-interval"
+                | "subscription-userinfo"
+                | "support-url"
+                | "profile-web-page-url"
+                | "profile-webpage-url"
+                | "profile-url"
+                | "announcement"
+                | "announce"
+        ) {
+            if key_l == "profile-title" {
+                warnings.push(ImportWarning {
+                    code: "happ_metadata".into(),
+                    message: format!("Happ profile title: {}", value.trim()),
+                });
+            }
+            continue;
+        }
+        if key_l == "routing" {
+            out.push(value.trim().to_owned());
+            continue;
+        }
+        out.push(line.to_owned());
+    }
+    (out.join("\n"), warnings)
+}
+
+fn finish(name: &str, spec: ServerSpec) -> Result<ParsedDraft, String> {
+    let (draft, warnings) = finish_draft(name, spec)?;
+    Ok(ParsedDraft { draft, warnings })
+}
+
+fn transport_from_singbox(v: &Value) -> Result<neko_domain::Transport, String> {
+    let t = v.get("transport");
+    let Some(t) = t else {
+        return Ok(neko_domain::Transport::Tcp);
+    };
+    let kind = str_field(t, &["type"]).unwrap_or_else(|| "tcp".into());
+    let host = t
+        .get("headers")
+        .and_then(|h| str_field(h, &["Host", "host"]));
+    transport_from_parts(
+        &kind,
+        str_field(t, &["path"]).as_deref(),
+        host.as_deref(),
+        str_field(t, &["service_name"]).as_deref(),
+    )
+}
+
+fn tls_from_singbox(v: &Value) -> TlsOptions {
+    let Some(tls) = v.get("tls") else {
+        return TlsOptions::default();
+    };
+    if tls.as_bool() == Some(false) {
+        return TlsOptions::default();
+    }
+    let reality = tls.get("reality");
+    let reality_enabled = reality
+        .and_then(|r| bool_field(r, &["enabled"]))
+        .unwrap_or(false)
+        || reality
+            .and_then(|r| str_field(r, &["public_key"]))
+            .is_some();
+    let mode = if reality_enabled {
+        TlsMode::Reality
+    } else if bool_field(tls, &["enabled"]).unwrap_or(true) {
+        TlsMode::Tls
+    } else {
+        TlsMode::Disabled
+    };
+    TlsOptions {
+        mode,
+        server_name: str_field(tls, &["server_name", "serverName"]),
+        alpn: string_list(tls.get("alpn")),
+        allow_insecure: bool_field(tls, &["insecure", "allow_insecure"]).unwrap_or(false),
+        utls_fingerprint: tls
+            .get("utls")
+            .and_then(|u| str_field(u, &["fingerprint"]))
+            .or_else(|| str_field(tls, &["fingerprint"])),
+        certificate_pin_sha256: str_field(tls, &["certificate_pin_sha256", "pinSHA256"]),
+        reality: reality_enabled.then(|| RealityOptions {
+            public_key: reality
+                .and_then(|r| str_field(r, &["public_key"]))
+                .unwrap_or_default(),
+            short_id: reality.and_then(|r| str_field(r, &["short_id"])),
+        }),
+    }
+}
+
+fn clash_tls(v: &Value) -> TlsOptions {
+    let reality = v.get("reality-opts").or_else(|| v.get("reality_opts"));
+    parse_tls_fields(
+        reality
+            .map(|_| "reality")
+            .or_else(|| bool_field(v, &["tls"]).filter(|x| *x).map(|_| "tls")),
+        str_field(v, &["servername", "sni"]).as_deref(),
+        str_field(v, &["client-fingerprint", "fingerprint"]).as_deref(),
+        string_list(v.get("alpn")),
+        bool_field(v, &["skip-cert-verify", "skip_cert_verify", "insecure"]).unwrap_or(false),
+        reality
+            .and_then(|r| str_field(r, &["public-key", "public_key"]))
+            .as_deref(),
+        reality
+            .and_then(|r| str_field(r, &["short-id", "short_id"]))
+            .as_deref(),
+        str_field(v, &["certificate-pin", "pinSHA256"]).as_deref(),
+    )
+}
+
+fn clash_transport(v: &Value) -> Result<neko_domain::Transport, String> {
+    let kind = str_field(v, &["network"]).unwrap_or_else(|| "tcp".into());
+    let (path, host, service) = match kind.to_ascii_lowercase().as_str() {
+        "ws" | "websocket" => {
+            let opts = v.get("ws-opts").or_else(|| v.get("ws_opts"));
+            (
+                opts.and_then(|o| str_field(o, &["path"])),
+                opts.and_then(|o| o.get("headers"))
+                    .and_then(|h| str_field(h, &["Host", "host"])),
+                None,
+            )
+        }
+        "grpc" => {
+            let opts = v.get("grpc-opts").or_else(|| v.get("grpc_opts"));
+            (
+                None,
+                None,
+                opts.and_then(|o| {
+                    str_field(o, &["grpc-service-name", "service_name", "service-name"])
+                }),
+            )
+        }
+        "h2" | "http" | "http2" => {
+            let opts = v.get("h2-opts").or_else(|| v.get("http-opts"));
+            (
+                opts.and_then(|o| str_field(o, &["path"])),
+                opts.and_then(|o| o.get("host"))
+                    .and_then(|x| string_list(Some(x)).first().cloned()),
+                None,
+            )
+        }
+        _ => (
+            str_field(v, &["path"]),
+            str_field(v, &["host"]),
+            str_field(v, &["serviceName"]),
+        ),
+    };
+    transport_from_parts(&kind, path.as_deref(), host.as_deref(), service.as_deref())
+}
+
+fn xray_tls(stream: Option<&Value>) -> TlsOptions {
+    let Some(stream) = stream else {
+        return TlsOptions::default();
+    };
+    let security = str_field(stream, &["security"]).unwrap_or_default();
+    if security.eq_ignore_ascii_case("reality") {
+        let r = stream
+            .get("realitySettings")
+            .or_else(|| stream.get("reality_settings"));
+        return parse_tls_fields(
+            Some("reality"),
+            r.and_then(|v| str_field(v, &["serverName", "server_name"]))
+                .as_deref(),
+            r.and_then(|v| str_field(v, &["fingerprint"])).as_deref(),
+            Vec::new(),
+            false,
+            r.and_then(|v| str_field(v, &["publicKey", "public_key"]))
+                .as_deref(),
+            r.and_then(|v| str_field(v, &["shortId", "short_id"]))
+                .as_deref(),
+            None,
+        );
+    }
+    let t = stream
+        .get("tlsSettings")
+        .or_else(|| stream.get("tls_settings"));
+    parse_tls_fields(
+        Some(&security),
+        t.and_then(|v| str_field(v, &["serverName", "server_name"]))
+            .as_deref(),
+        t.and_then(|v| str_field(v, &["fingerprint"])).as_deref(),
+        t.map(|v| string_list(v.get("alpn"))).unwrap_or_default(),
+        t.and_then(|v| bool_field(v, &["allowInsecure", "insecure"]))
+            .unwrap_or(false),
+        None,
+        None,
+        None,
+    )
+}
+
+fn xray_transport(stream: Option<&Value>) -> Result<neko_domain::Transport, String> {
+    let Some(stream) = stream else {
+        return Ok(neko_domain::Transport::Tcp);
+    };
+    let network = str_field(stream, &["network"]).unwrap_or_else(|| "tcp".into());
+    let key = match network.to_ascii_lowercase().as_str() {
+        "ws" | "websocket" => "wsSettings",
+        "grpc" => "grpcSettings",
+        "h2" | "http" | "http2" => "httpSettings",
+        "httpupgrade" | "http-upgrade" => "httpupgradeSettings",
+        _ => "",
+    };
+    let opts = if key.is_empty() {
+        None
+    } else {
+        stream.get(key)
+    };
+    let path = opts.and_then(|o| str_field(o, &["path"]));
+    let host = opts
+        .and_then(|o| o.get("headers"))
+        .and_then(|h| str_field(h, &["Host", "host"]))
+        .or_else(|| {
+            opts.and_then(|o| o.get("host"))
+                .and_then(|v| string_list(Some(v)).first().cloned())
+        });
+    let service = opts.and_then(|o| str_field(o, &["serviceName", "service_name"]));
+    transport_from_parts(
+        &network,
+        path.as_deref(),
+        host.as_deref(),
+        service.as_deref(),
+    )
+}
+
+fn ensure_tls(mut tls: TlsOptions) -> TlsOptions {
+    if tls.mode == TlsMode::Disabled {
+        tls.mode = TlsMode::Tls;
+    }
+    tls
+}
+fn default_port(kind: &str, tls: bool) -> Option<u16> {
+    match kind {
+        "vless" | "vmess" => Some(if tls { 443 } else { 80 }),
+        "trojan" | "hysteria2" | "hy2" | "tuic" => Some(443),
+        "socks" | "socks5" => Some(1080),
+        _ => None,
+    }
+}
+fn xray_last_config(v: &Value) -> Option<String> {
+    v.get("xray")?
+        .get("last_config")
+        .or_else(|| v.get("xray")?.get("lastConfig"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+fn compact_json(v: &Value) -> String {
+    serde_json::to_string(v).unwrap_or_default()
+}
+
+fn str_field(v: &Value, names: &[&str]) -> Option<String> {
+    for name in names {
+        if let Some(x) = v.get(*name) {
+            if let Some(s) = x.as_str() {
+                let s = s.trim();
+                if !s.is_empty() {
+                    return Some(s.to_owned());
+                }
+            }
+            if let Some(n) = x.as_i64() {
+                return Some(n.to_string());
+            }
+        }
+    }
+    None
+}
+fn u16_field(v: &Value, names: &[&str]) -> Option<u16> {
+    for name in names {
+        if let Some(x) = v.get(*name) {
+            if let Some(n) = x.as_u64().and_then(|n| u16::try_from(n).ok()) {
+                return Some(n);
+            }
+            if let Some(n) = x.as_str().and_then(|s| s.trim().parse().ok()) {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+fn u32_field(v: &Value, names: &[&str]) -> Option<u32> {
+    for name in names {
+        if let Some(x) = v.get(*name) {
+            if let Some(n) = x.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                return Some(n);
+            }
+            if let Some(n) = x.as_str().and_then(|s| s.trim().parse().ok()) {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+fn bool_field(v: &Value, names: &[&str]) -> Option<bool> {
+    for name in names {
+        if let Some(x) = v.get(*name) {
+            if let Some(b) = x.as_bool() {
+                return Some(b);
+            }
+            if let Some(s) = x.as_str() {
+                return Some(matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                ));
+            }
+            if let Some(n) = x.as_i64() {
+                return Some(n != 0);
+            }
+        }
+    }
+    None
+}
+fn string_list(v: Option<&Value>) -> Vec<String> {
+    let Some(v) = v else { return Vec::new() };
+    if let Some(a) = v.as_array() {
+        return a
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+    }
+    v.as_str()
+        .map(|s| s.split(',').map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn source() -> SourceMeta {
+        SourceMeta {
+            source_kind: neko_domain::SourceKind::Manual,
+            source_name: None,
+            imported_at_ms: 0,
+            original_format: neko_domain::ImportFormat::SingBoxJson,
+        }
+    }
+    #[test]
+    fn maps_singbox_vless() {
+        let v = serde_json::json!({"outbounds":[{"type":"vless","tag":"x","server":"example.com","server_port":443,"uuid":"00000000-0000-0000-0000-000000000001","tls":{"enabled":true}}]});
+        let items = parse_singbox(&v, &source()).expect("recognized");
+        assert_eq!(items.len(), 1);
+    }
+
+    #[test]
+    fn legacy_reality_without_port_infers_tls_default() {
+        let value = serde_json::json!({
+            "type":"vless",
+            "address":"reality.example",
+            "uuid":"00000000-0000-0000-0000-000000000001",
+            "public_key":"0123456789abcdef0123456789abcdef0123456789a",
+            "short_id":"A1B2"
+        });
+        let parsed = parse_legacy_neko_server(&value, &source()).expect("legacy mapping");
+        assert_eq!(parsed.draft.spec.endpoint().port, 443);
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "repair_reality_inferred")
+        );
+    }
+}

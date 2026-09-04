@@ -116,7 +116,7 @@ pub fn canonical_uri(spec: &ServerSpec, name: &str) -> Option<String> {
         }
         ServerSpec::Socks(v) => {
             let scheme = match v.version {
-                SocksVersion::V4 => "socks",
+                SocksVersion::V4 | SocksVersion::V4a => "socks",
                 SocksVersion::V5 => "socks5",
             };
             let auth = match (&v.username, &v.password) {

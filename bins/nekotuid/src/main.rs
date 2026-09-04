@@ -69,6 +69,16 @@ async fn run(addr: SocketAddr) -> Result<()> {
     let _owner =
         OwnerLock::acquire(&paths, OwnerKind::Daemon, instance).map_err(anyhow::Error::msg)?;
     let db = DbHandle::open(paths.db_file()).map_err(anyhow::Error::msg)?;
+    let recovery = neko_control::runtime_recovery::recover_before_runtime_start(&db, &paths)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    if recovery.stopped > 0 || recovery.stale_files_removed > 0 {
+        tracing::warn!(
+            stopped = recovery.stopped,
+            stale_files_removed = recovery.stale_files_removed,
+            "recovered stale managed runtime before daemon startup"
+        );
+    }
     let resolver = SingBoxResolver {
         install_root: install_root(),
         release_mode: false,
@@ -81,6 +91,7 @@ async fn run(addr: SocketAddr) -> Result<()> {
         paths.clone(),
         sing.clone(),
         RuntimeOwner::Daemon,
+        instance,
         cfg.socks_port,
         cfg.controller_port,
         cfg.linux_tun_auto_redirect,
@@ -93,6 +104,7 @@ async fn run(addr: SocketAddr) -> Result<()> {
             instance_id: instance,
             paths: paths.clone(),
             app_config: cfg,
+            recover_runtime: true,
         },
         db,
         runtime,
@@ -107,9 +119,23 @@ async fn run(addr: SocketAddr) -> Result<()> {
     write_discovery(&paths, instance, actual)?;
     println!("nekotuid listening on http://{actual}");
     let server = ApiServer::serve_listener(app.clone(), token, listener);
-    tokio::select! {result=server=>result.map_err(anyhow::Error::msg)?,_ = tokio::signal::ctrl_c()=>{let _=app.stop_runtime().await;}}
+    tokio::select! {
+        result = server => result.map_err(anyhow::Error::msg)?,
+        _ = shutdown_signal() => { let _ = app.stop_runtime().await; }
+    }
     let _ = std::fs::remove_file(paths.daemon_file());
     Ok(())
+}
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {_ = tokio::signal::ctrl_c()=>{}, _ = term.recv()=>{}};
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 fn service(action: ServiceAction) -> Result<()> {
     match action {
@@ -120,28 +146,31 @@ fn service(action: ServiceAction) -> Result<()> {
         ServiceAction::Install => {
             let exe = std::env::current_exe()?;
             neko_platform::service::install(&exe).map_err(anyhow::Error::msg)?;
-            println!("service definition installed")
+            println!("service definition installed");
         }
-        ServiceAction::Uninstall => println!("uninstall via packaging script for this bootstrap"),
-        ServiceAction::Start => run_systemctl(&["--user", "start", "nekotuid.service"]),
-        ServiceAction::Stop => run_systemctl(&["--user", "stop", "nekotuid.service"]),
+        ServiceAction::Uninstall => {
+            neko_platform::service::uninstall().map_err(anyhow::Error::msg)?;
+            println!("service definition removed");
+        }
+        ServiceAction::Start => {
+            neko_platform::service::start().map_err(anyhow::Error::msg)?;
+            println!("service start requested");
+        }
+        ServiceAction::Stop => {
+            neko_platform::service::stop().map_err(anyhow::Error::msg)?;
+            println!("service stop requested");
+        }
         ServiceAction::Autostart { value } => {
-            let verb = if value == "on" { "enable" } else { "disable" };
-            run_systemctl(&["--user", verb, "nekotuid.service"])
+            let enabled = match value.as_str() {
+                "on" => true,
+                "off" => false,
+                _ => return Err(anyhow::anyhow!("autostart expects on|off")),
+            };
+            neko_platform::service::set_autostart(enabled).map_err(anyhow::Error::msg)?;
+            println!("autostart {}", if enabled { "enabled" } else { "disabled" });
         }
     }
     Ok(())
-}
-fn run_systemctl(args: &[&str]) {
-    #[cfg(target_os = "linux")]
-    {
-        let _ = std::process::Command::new("systemctl").args(args).status();
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = args;
-        println!("use native packaging service control on this platform");
-    }
 }
 fn load_or_create_token(paths: &AppPaths) -> Result<String> {
     let path = paths.token_file();

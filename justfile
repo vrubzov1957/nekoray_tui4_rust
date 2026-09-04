@@ -75,6 +75,9 @@ lint:
 deny:
     cargo deny check
 
+static-check:
+    python3 scripts/verify-static.py
+
 check:
     cargo check --workspace --all-targets --locked
 

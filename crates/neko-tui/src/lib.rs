@@ -2,6 +2,7 @@
 
 pub mod action;
 pub mod app;
+pub mod effects;
 pub mod input;
 pub mod layout;
 pub mod modal;
@@ -10,5 +11,6 @@ pub mod render;
 pub mod state;
 pub mod table;
 pub mod theme;
+pub mod traffic;
 
 pub use app::run;

@@ -9,4 +9,6 @@ mod runtime_journal;
 
 pub use actor::{DbHandle, StoreMetrics};
 pub use catalog::{StoredServer, SubscriptionReplaceResult};
-pub use runtime_journal::RuntimePersistedState;
+pub use runtime_journal::{
+    RuntimePersistedState, RuntimeSlotPersistedState, SystemProxyPersistedState,
+};

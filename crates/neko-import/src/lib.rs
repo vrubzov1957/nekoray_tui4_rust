@@ -7,11 +7,16 @@ pub mod export;
 pub mod normalize;
 pub mod protocols;
 pub mod source;
+pub mod structured;
 
 use crate::{
     detector::detect_format,
-    protocols::parse_uri,
+    protocols::parse_uri_with_warnings,
     source::{SourceLimits, validate_source},
+    structured::{
+        StructuredItem, decode_amnezia, decode_happ_payload, parse_clash, parse_legacy_neko_server,
+        parse_singbox, parse_xray, strip_happ_metadata,
+    },
 };
 use base64::{Engine as _, engine::general_purpose};
 use neko_domain::{
@@ -66,20 +71,47 @@ impl ParseState {
             entries_seen: 0,
         }
     }
-    fn push(&mut self, draft: ServerDraft) {
-        if self.seen.insert(draft.dedupe_key.clone()) {
-            self.servers.push(draft);
+    fn push(&mut self, parsed: protocols::ParsedDraft) {
+        self.warnings.extend(parsed.warnings);
+        if self.seen.insert(parsed.draft.dedupe_key.clone()) {
+            self.servers.push(parsed.draft);
         } else {
             self.duplicates += 1;
         }
     }
     fn bad(&mut self, message: String) {
-        let index = self.entries_seen;
+        let index = self.entries_seen.max(1);
         self.invalid.push(InvalidImportEntry {
             index,
             reason_code: "parse_failed".into(),
-            message,
+            message: sanitize_message(message),
         });
+    }
+    fn bump(&mut self) -> Result<(), PublicError> {
+        if self.entries_seen >= self.limits.max_entries {
+            return Err(PublicError::new(
+                ErrorCode::InvalidArgument,
+                "import entry count exceeds limit",
+            ));
+        }
+        self.entries_seen += 1;
+        Ok(())
+    }
+    fn structured(&mut self, items: Vec<StructuredItem>) -> Result<(), PublicError> {
+        for item in items {
+            match item {
+                StructuredItem::Server(v) => {
+                    self.bump()?;
+                    self.push(v);
+                }
+                StructuredItem::Warning(w) => self.warnings.push(w),
+                StructuredItem::Invalid(e) => {
+                    self.bump()?;
+                    self.bad(e);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -101,178 +133,216 @@ fn parse_container(
         return Ok(());
     }
 
-    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
-        if parse_json_value(&value, &source, state) {
-            return Ok(());
-        }
-    }
-    if looks_like_yaml(trimmed) {
-        if let Ok(value) = yaml_serde::from_str::<Value>(trimmed) {
-            if parse_yaml_value(&value, &source, state) {
+    if matches!(state.detected, ImportFormat::Amnezia)
+        || trimmed.to_ascii_lowercase().starts_with("vpn://")
+    {
+        match decode_amnezia(trimmed, &source) {
+            Ok(items) => {
+                state.structured(items)?;
+                return Ok(());
+            }
+            Err(e) => {
+                state.bump()?;
+                state.bad(e);
                 return Ok(());
             }
         }
     }
+
+    if trimmed.to_ascii_lowercase().starts_with("happ://") {
+        match decode_happ_payload(trimmed) {
+            Ok(Some(inner)) => return parse_container(&inner, source, depth + 1, state),
+            Ok(None) => {
+                state.warnings.push(ImportWarning { code: "happ_routing_profile".into(), message: "Happ routing profile detected; server importer does not convert routing profiles into proxy nodes".into() });
+                return Ok(());
+            }
+            Err(e) => {
+                state.bump()?;
+                state.bad(e);
+                return Ok(());
+            }
+        }
+    }
+
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(items) = parse_singbox(&value, &source) {
+            state.structured(items)?;
+            return Ok(());
+        }
+        if let Some(items) = parse_xray(&value, &source) {
+            state.structured(items)?;
+            return Ok(());
+        }
+        if parse_neko_json(&value, &source, state)? {
+            return Ok(());
+        }
+    }
+
+    if looks_like_yaml(trimmed) {
+        match yaml_serde::from_str::<Value>(trimmed) {
+            Ok(value) => {
+                if let Some(items) = parse_clash(&value, &source) {
+                    state.structured(items)?;
+                    return Ok(());
+                }
+            }
+            Err(e) => state.warnings.push(ImportWarning {
+                code: "yaml_parse_fallback".into(),
+                message: format!("structured YAML parse failed; trying mixed-text extraction: {e}"),
+            }),
+        }
+    }
+
     if let Some(inner) = decode_wrapped(trimmed) {
         return parse_container(&inner, source, depth + 1, state);
     }
 
-    let candidates = split_candidates(trimmed);
-    if candidates.len() == 1 && !has_known_scheme(candidates[0]) {
-        if let Some(decoded) = decode_probable_base64(candidates[0]) {
+    let (without_happ_meta, meta_warnings) = strip_happ_metadata(trimmed);
+    state.warnings.extend(meta_warnings);
+    let candidates = extract_candidates(&without_happ_meta);
+    if candidates.len() == 1 && !has_known_scheme(&candidates[0]) {
+        if let Some(decoded) = decode_probable_base64(&candidates[0]) {
             return parse_container(&decoded, source, depth + 1, state);
         }
     }
-    for line in candidates {
-        if state.entries_seen >= state.limits.max_entries {
-            return Err(PublicError::new(
-                ErrorCode::InvalidArgument,
-                "import entry count exceeds limit",
-            ));
+    if candidates.is_empty() {
+        if let Some(decoded) = decode_probable_base64(trimmed) {
+            return parse_container(&decoded, source, depth + 1, state);
         }
-        if line.len() > state.limits.max_line_bytes {
+        state.bump()?;
+        state.bad("no supported proxy entries found".into());
+        return Ok(());
+    }
+    for candidate in candidates {
+        if candidate.len() > state.limits.max_line_bytes {
+            state.bump()?;
             state.bad("entry exceeds 64 KiB limit".into());
             continue;
         }
-        state.entries_seen += 1;
-        if !has_known_scheme(line) {
-            if let Some(decoded) = decode_probable_base64(line) {
+        if !has_known_scheme(&candidate) {
+            if let Some(decoded) = decode_probable_base64(&candidate) {
                 parse_container(&decoded, source.clone(), depth + 1, state)?;
                 continue;
             }
-            state.bad("entry has no supported proxy URI scheme".into());
             continue;
         }
-        match parse_uri(line, source.clone()) {
-            Ok(draft) => state.push(draft),
-            Err(err) => state.bad(err),
+        state.bump()?;
+        match parse_uri_with_warnings(&candidate, source.clone()) {
+            Ok(v) => state.push(v),
+            Err(e) => state.bad(e),
         }
     }
     Ok(())
 }
 
-fn parse_json_value(value: &Value, source: &SourceMeta, state: &mut ParseState) -> bool {
-    if let Some(items) = value.get("outbounds").and_then(Value::as_array) {
-        for item in items {
-            parse_singbox_outbound(item, source, state);
+fn parse_neko_json(
+    value: &Value,
+    source: &SourceMeta,
+    state: &mut ParseState,
+) -> Result<bool, PublicError> {
+    if let Some(groups) = value.get("groups").and_then(Value::as_array) {
+        // Versioned application export is accepted by the generic import pipeline. Preview/apply
+        // targets the currently selected destination group, so grouping is deliberately flattened
+        // here; a full multi-group restore belongs to the dedicated backup-restore command.
+        state.warnings.push(ImportWarning { code: "backup_groups_flattened".into(), message: "versioned backup JSON detected; generic import flattens its server groups into the selected destination group".into() });
+        let mut recognized = false;
+        for group in groups {
+            let Some(items) = group.get("servers").and_then(Value::as_array) else {
+                continue;
+            };
+            recognized = true;
+            parse_neko_server_items(items, source, state)?;
         }
-        return true;
+        return Ok(recognized);
     }
-    if let Some(items) = value.get("servers").and_then(Value::as_array) {
-        for item in items {
-            if let Some(uri) = item.as_str() {
-                state.entries_seen += 1;
-                match parse_uri(uri, source.clone()) {
-                    Ok(v) => state.push(v),
-                    Err(e) => state.bad(e),
-                }
-            } else if let Ok(spec) = serde_json::from_value::<ServerDraft>(item.clone()) {
-                state.entries_seen += 1;
-                state.push(spec);
-            }
-        }
-        return true;
-    }
-    if let Some(items) = value.get("outbounds").and_then(Value::as_object) {
-        for item in items.values() {
-            parse_singbox_outbound(item, source, state);
-        }
-        return true;
-    }
-    false
+    let Some(items) = value.get("servers").and_then(Value::as_array) else {
+        return Ok(false);
+    };
+    parse_neko_server_items(items, source, state)?;
+    Ok(true)
 }
 
-fn parse_singbox_outbound(item: &Value, source: &SourceMeta, state: &mut ParseState) {
-    let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
-    let server = item.get("server").and_then(Value::as_str).unwrap_or("");
-    let port = item.get("server_port").and_then(Value::as_u64).unwrap_or(0);
-    let tag = item.get("tag").and_then(Value::as_str).unwrap_or("noname");
-    let uri = match kind {
-        "vless" => item
-            .get("uuid")
-            .and_then(Value::as_str)
-            .map(|id| format!("vless://{id}@{server}:{port}#{tag}")),
-        "trojan" => item
-            .get("password")
-            .and_then(Value::as_str)
-            .map(|p| format!("trojan://{p}@{server}:{port}#{tag}")),
-        "hysteria2" => item
-            .get("password")
-            .or_else(|| item.get("auth"))
-            .and_then(Value::as_str)
-            .map(|p| format!("hy2://{p}@{server}:{port}#{tag}")),
-        "socks" => Some(format!("socks5://{server}:{port}#{tag}")),
-        _ => None,
-    };
-    state.entries_seen += 1;
-    match uri {
-        Some(uri) => match parse_uri(&uri, source.clone()) {
-            Ok(v) => state.push(v),
-            Err(e) => state.bad(e),
-        },
-        None => state.bad(format!("unsupported structured outbound type: {kind}")),
-    }
-}
-
-fn parse_yaml_value(value: &Value, source: &SourceMeta, state: &mut ParseState) -> bool {
-    let Some(proxies) = value.get("proxies").and_then(Value::as_array) else {
-        return false;
-    };
-    for proxy in proxies {
-        let kind = proxy
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let server = proxy.get("server").and_then(Value::as_str).unwrap_or("");
-        let port = proxy.get("port").and_then(Value::as_u64).unwrap_or(0);
-        let name = proxy
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("noname");
-        let uri = match kind.as_str() {
-            "ss" => {
-                let method = proxy.get("cipher").and_then(Value::as_str).unwrap_or("");
-                let pass = proxy.get("password").and_then(Value::as_str).unwrap_or("");
-                let auth = general_purpose::STANDARD_NO_PAD.encode(format!("{method}:{pass}"));
-                Some(format!("ss://{auth}@{server}:{port}#{name}"))
-            }
-            "trojan" => proxy
-                .get("password")
-                .and_then(Value::as_str)
-                .map(|p| format!("trojan://{p}@{server}:{port}#{name}")),
-            "vless" => proxy
-                .get("uuid")
-                .and_then(Value::as_str)
-                .map(|id| format!("vless://{id}@{server}:{port}#{name}")),
-            "hysteria2" | "hy2" => proxy
-                .get("password")
-                .and_then(Value::as_str)
-                .map(|p| format!("hy2://{p}@{server}:{port}#{name}")),
-            "socks5" | "socks" => Some(format!("socks5://{server}:{port}#{name}")),
-            _ => None,
-        };
-        state.entries_seen += 1;
-        match uri {
-            Some(uri) => match parse_uri(&uri, source.clone()) {
+fn parse_neko_server_items(
+    items: &[Value],
+    source: &SourceMeta,
+    state: &mut ParseState,
+) -> Result<(), PublicError> {
+    for item in items {
+        state.bump()?;
+        if let Some(uri) = item.as_str() {
+            match parse_uri_with_warnings(uri, source.clone()) {
                 Ok(v) => state.push(v),
                 Err(e) => state.bad(e),
-            },
-            None => state.bad(format!("unsupported Clash proxy type: {kind}")),
+            }
+        } else if let Ok(draft) = serde_json::from_value::<ServerDraft>(item.clone()) {
+            state.push(protocols::ParsedDraft {
+                draft,
+                warnings: Vec::new(),
+            });
+        } else {
+            match parse_legacy_neko_server(item, source) {
+                Ok(parsed) => state.push(parsed),
+                Err(error) => state.bad(error),
+            }
         }
     }
-    true
+    Ok(())
 }
 
-fn split_candidates(input: &str) -> Vec<&str> {
-    input
-        .lines()
-        .map(str::trim)
-        .filter(|v| !v.is_empty() && !v.starts_with('#'))
-        .collect()
+fn extract_candidates(input: &str) -> Vec<String> {
+    let schemes = [
+        "vless://",
+        "vmess://",
+        "ss://",
+        "trojan://",
+        "socks://",
+        "socks5://",
+        "socks4://",
+        "socks4a://",
+        "tuic://",
+        "hy2://",
+        "hysteria2://",
+        "hysteria://",
+    ];
+    let mut out = Vec::new();
+    for line in input.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        let mut starts = Vec::new();
+        for scheme in schemes {
+            let mut from = 0usize;
+            while let Some(pos) = lower[from..].find(scheme) {
+                starts.push(from + pos);
+                from += pos + scheme.len();
+            }
+        }
+        if starts.is_empty() {
+            if looks_like_base64_token(line) {
+                out.push(line.to_owned());
+            }
+            continue;
+        }
+        starts.sort_unstable();
+        starts.dedup();
+        for (idx, start) in starts.iter().copied().enumerate() {
+            let end = starts.get(idx + 1).copied().unwrap_or(line.len());
+            let chunk = line[start..end]
+                .trim()
+                .trim_matches(|c: char| matches!(c, ',' | ';' | '"' | '\'' | ')' | '('));
+            let chunk = chunk.split_whitespace().next().unwrap_or(chunk);
+            if !chunk.is_empty() {
+                out.push(chunk.to_owned());
+            }
+        }
+    }
+    out
 }
+
 fn has_known_scheme(value: &str) -> bool {
-    let lower = value.to_ascii_lowercase();
+    let lower = value.trim_start().to_ascii_lowercase();
     [
         "vless://",
         "vmess://",
@@ -280,6 +350,8 @@ fn has_known_scheme(value: &str) -> bool {
         "trojan://",
         "socks://",
         "socks5://",
+        "socks4://",
+        "socks4a://",
         "tuic://",
         "hy2://",
         "hysteria2://",
@@ -291,44 +363,159 @@ fn has_known_scheme(value: &str) -> bool {
 fn looks_like_yaml(value: &str) -> bool {
     value.contains("proxies:") || value.contains("proxy-providers:")
 }
+fn looks_like_base64_token(value: &str) -> bool {
+    value.len() >= 12
+        && !value.chars().any(char::is_whitespace)
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_'))
+}
 fn decode_probable_base64(value: &str) -> Option<String> {
-    if value.len() < 12 || value.len() % 4 == 1 {
+    let compact: String = value.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if !looks_like_base64_token(&compact) {
         return None;
     }
-    let bytes = general_purpose::STANDARD
-        .decode(value)
-        .or_else(|_| general_purpose::URL_SAFE_NO_PAD.decode(value))
-        .ok()?;
-    let text = String::from_utf8(bytes).ok()?;
-    (has_known_scheme(text.trim()) || text.contains('\n') || text.trim_start().starts_with('{'))
-        .then_some(text)
-}
-fn decode_wrapped(value: &str) -> Option<String> {
-    for prefix in ["happ://", "vpn://", "amnezia://"] {
-        if let Some(payload) = value.strip_prefix(prefix) {
-            return decode_probable_base64(payload);
+    for engine in [
+        &general_purpose::STANDARD,
+        &general_purpose::STANDARD_NO_PAD,
+        &general_purpose::URL_SAFE,
+        &general_purpose::URL_SAFE_NO_PAD,
+    ] {
+        if let Ok(bytes) = engine.decode(compact.as_bytes()) {
+            if bytes.len() > 64 * 1024 * 1024 {
+                return None;
+            }
+            if let Ok(text) = String::from_utf8(bytes) {
+                if has_known_scheme(text.trim())
+                    || text.contains('\n')
+                    || text.trim_start().starts_with('{')
+                    || looks_like_yaml(&text)
+                {
+                    return Some(text);
+                }
+            }
         }
     }
     None
+}
+fn decode_wrapped(value: &str) -> Option<String> {
+    let lower = value.to_ascii_lowercase();
+    if !(lower.starts_with("base64://") || lower.starts_with("b64://")) {
+        return None;
+    }
+    let payload = value.split_once("://")?.1;
+    decode_probable_base64(payload)
+}
+fn sanitize_message(mut message: String) -> String {
+    if message.len() > 500 {
+        message.truncate(500);
+        message.push('…');
+    }
+    message.replace('\n', " ").replace('\r', " ")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neko_domain::{ImportFormat, SourceKind};
-    fn meta() -> SourceMeta {
+    fn source() -> SourceMeta {
         SourceMeta {
-            source_kind: SourceKind::Manual,
+            source_kind: neko_domain::SourceKind::Manual,
             source_name: None,
             imported_at_ms: 0,
             original_format: ImportFormat::Mixed,
         }
     }
     #[test]
-    fn parses_vless_and_dedupes() {
-        let input = "vless://00000000-0000-0000-0000-000000000001@example.com:443?security=tls#A\nvless://00000000-0000-0000-0000-000000000001@example.com:443?security=tls#B";
-        let p = preview_text(input, meta(), SourceLimits::default()).unwrap();
+    fn mixed_text_extracts_embedded_uri() {
+        let p=preview_text("prefix vless://00000000-0000-0000-0000-000000000001@example.com:443?security=tls#x suffix",source(),SourceLimits::default()).expect("preview");
         assert_eq!(p.servers.len(), 1);
-        assert_eq!(p.duplicates_in_input, 1);
+    }
+    #[test]
+    fn legacy_nekotui_json_server_is_mapped() {
+        let input = r#"{"app":"nekotui","schema":"nekotui.config","version":1,"groups":[{"name":"legacy","servers":[{"name":"old","type":"vless","address":"example.com","port":443,"uuid":"00000000-0000-0000-0000-000000000001","network":"websocket","security":"tls","sni":"example.com","path":"/ws"}]}]}"#;
+        let preview =
+            preview_text(input, source(), SourceLimits::default()).expect("legacy preview");
+        assert_eq!(preview.servers.len(), 1);
+        assert!(
+            preview
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "legacy_nekotui_json_mapped")
+        );
+        assert_eq!(preview.servers[0].name, "old");
+    }
+
+    fn fixture(name: &str) -> String {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/import")
+            .join(name)
+            .join("input.txt");
+        std::fs::read_to_string(root).expect("fixture")
+    }
+
+    #[test]
+    fn compatibility_fixture_corpus_maps_supported_shapes() {
+        let cases = [
+            ("vless-reality-ws", 1usize, 0usize),
+            ("clash-mihomo", 2, 0),
+            ("singbox-json", 2, 0),
+            ("xray-json", 1, 0),
+            ("nested-base64", 1, 0),
+            ("vless-opaque-base64", 1, 0),
+            ("malformed-partial", 2, 1),
+        ];
+        for (name, valid, invalid) in cases {
+            let preview = preview_text(&fixture(name), source(), SourceLimits::default())
+                .unwrap_or_else(|error| panic!("{name}: {}", error.message));
+            assert_eq!(preview.servers.len(), valid, "valid count for {name}");
+            assert_eq!(preview.invalid.len(), invalid, "invalid count for {name}");
+        }
+    }
+
+    #[test]
+    fn reality_fixture_applies_alias_repairs_without_guessing_unknown_transport() {
+        let preview = preview_text(
+            &fixture("vless-reality-ws"),
+            source(),
+            SourceLimits::default(),
+        )
+        .expect("reality preview");
+        assert!(
+            preview
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "repair_fingerprint_randomized")
+        );
+        let neko_domain::ServerSpec::Vless(vless) = &preview.servers[0].spec else {
+            panic!("expected VLESS");
+        };
+        assert_eq!(vless.endpoint.port, 443);
+        assert_eq!(vless.tls.utls_fingerprint.as_deref(), Some("random"));
+        assert_eq!(
+            vless
+                .tls
+                .reality
+                .as_ref()
+                .and_then(|r| r.short_id.as_deref()),
+            Some("0a0b")
+        );
+        assert!(matches!(
+            vless.transport,
+            neko_domain::Transport::WebSocket { .. }
+        ));
+    }
+
+    #[test]
+    fn shadowsocks_plugin_is_preserved_but_runtime_incompatible() {
+        let preview = preview_text(&fixture("clash-mihomo"), source(), SourceLimits::default())
+            .expect("clash preview");
+        let plugin = preview
+            .servers
+            .iter()
+            .find(|server| server.name == "clash-ss-plugin")
+            .expect("plugin server");
+        assert!(
+            matches!(plugin.compatibility, neko_domain::RuntimeCompatibility::Unsupported { ref reason_code, .. } if reason_code == "shadowsocks_sip003_plugin")
+        );
     }
 }

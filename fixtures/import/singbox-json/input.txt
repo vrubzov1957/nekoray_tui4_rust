@@ -1,0 +1,30 @@
+{
+  "outbounds": [
+    {
+      "type": "vless",
+      "tag": "sb-vless",
+      "server": "sb.example.com",
+      "server_port": 443,
+      "uuid": "00000000-0000-0000-0000-000000000013",
+      "transport": {
+        "type": "grpc",
+        "service_name": "edge"
+      },
+      "tls": {
+        "enabled": true,
+        "server_name": "sb.example.com"
+      }
+    },
+    {
+      "type": "direct",
+      "tag": "direct"
+    },
+    {
+      "type": "socks",
+      "tag": "sb-socks",
+      "server": "127.0.0.1",
+      "server_port": 1080,
+      "version": "5"
+    }
+  ]
+}

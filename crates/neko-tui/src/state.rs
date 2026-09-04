@@ -1,8 +1,12 @@
 use neko_domain::{
-    BackendMode, GroupSummary, Profile, PublicLogEntry, RuntimeSnapshot, ServerId, ServerSummary,
-    StatusSnapshot,
+    BackendMode, GroupId, GroupSummary, Profile, ProfileId, ProfileMode, PublicLogEntry,
+    RuleAction, RuleId, RuleKind, RuntimeFlowSummary, RuntimeSnapshot, ServerId, ServerSummary,
+    ServiceAction, ServiceSnapshot, SourceKind, SplitRule, StatusSnapshot, Subscription,
+    TrafficPoint,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+
+pub const TRAFFIC_HISTORY_LIMIT: usize = 600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusPanel {
@@ -23,6 +27,46 @@ pub enum ServerSort {
     Speed,
     Traffic,
 }
+
+#[derive(Debug, Clone)]
+pub struct TrafficHistory {
+    pub primary: VecDeque<TrafficPoint>,
+    pub all: VecDeque<TrafficPoint>,
+}
+impl TrafficHistory {
+    pub fn new() -> Self {
+        Self {
+            primary: VecDeque::with_capacity(TRAFFIC_HISTORY_LIMIT),
+            all: VecDeque::with_capacity(TRAFFIC_HISTORY_LIMIT),
+        }
+    }
+    pub fn push(&mut self, scope: neko_domain::TrafficScope, point: TrafficPoint) {
+        let ring = match scope {
+            neko_domain::TrafficScope::Primary => &mut self.primary,
+            neko_domain::TrafficScope::All => &mut self.all,
+        };
+        if ring.back().is_some_and(|last| last.at_ms == point.at_ms) {
+            ring.pop_back();
+        }
+        ring.push_back(point);
+        while ring.len() > TRAFFIC_HISTORY_LIMIT {
+            ring.pop_front();
+        }
+    }
+    pub fn active(&self, mode: GraphMode) -> &VecDeque<TrafficPoint> {
+        match mode {
+            GraphMode::Primary => &self.primary,
+            GraphMode::All => &self.all,
+            GraphMode::Off => &self.all,
+        }
+    }
+}
+impl Default for TrafficHistory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct UiCatalog {
     pub revision: u64,
@@ -55,7 +99,7 @@ impl UiCatalog {
             .summaries
             .iter()
             .enumerate()
-            .map(|(i, r)| (r.id, i))
+            .map(|(i, row)| (row.id, i))
             .collect();
         self.rebuild_projection(sort);
         if let Some(id) = old_cursor {
@@ -80,9 +124,8 @@ impl UiCatalog {
             }),
             ServerSort::Name => self.projection.sort_by(|&a, &b| {
                 self.summaries[a]
-                    .name
-                    .to_lowercase()
-                    .cmp(&self.summaries[b].name.to_lowercase())
+                    .search_key
+                    .cmp(&self.summaries[b].search_key)
             }),
             ServerSort::Latency => self
                 .projection
@@ -107,11 +150,15 @@ impl UiCatalog {
         }
     }
     pub fn cursor_pos(&self, id: Option<ServerId>) -> Option<usize> {
-        id.and_then(|v| self.projection_pos.get(&v).copied())
+        id.and_then(|value| self.projection_pos.get(&value).copied())
     }
     pub fn row_by_projection(&self, p: usize) -> Option<&ServerSummary> {
         let idx = *self.projection.get(p)?;
         self.summaries.get(idx)
+    }
+    pub fn row_mut(&mut self, id: ServerId) -> Option<&mut ServerSummary> {
+        let idx = *self.by_id.get(&id)?;
+        self.summaries.get_mut(idx)
     }
 }
 
@@ -120,37 +167,114 @@ pub enum ModalState {
     Help,
     AddServers {
         input: String,
+        source_kind: SourceKind,
+        title: String,
     },
     ServerDetails {
         title: String,
         body: String,
+    },
+    EditServer {
+        server_id: ServerId,
+        input: String,
     },
     ConfirmDelete,
     NewGroup {
         name: String,
         subscription: bool,
         url: String,
+        field: u8,
     },
-    GroupManager,
-    ProfileManager,
-    Service,
-    Connections,
+    RenameGroup {
+        group_id: GroupId,
+        revision: u64,
+        name: String,
+    },
+    GroupManager {
+        index: usize,
+    },
+    ProfileManager {
+        index: usize,
+    },
+    ProfileEdit {
+        profile_id: Option<ProfileId>,
+        name: String,
+        mode: ProfileMode,
+        final_outbound: RuleAction,
+        field: u8,
+    },
+    SplitRules {
+        profile_id: ProfileId,
+        profile_name: String,
+        rules: Vec<SplitRule>,
+        index: usize,
+    },
+    SplitRuleEdit {
+        profile_id: ProfileId,
+        rule_id: Option<RuleId>,
+        action: RuleAction,
+        kind: RuleKind,
+        value: String,
+        enabled: bool,
+        field: u8,
+    },
+    Service {
+        snapshot: ServiceSnapshot,
+        index: usize,
+    },
+    Connections {
+        flows: Vec<RuntimeFlowSummary>,
+        error: Option<String>,
+    },
+    Info {
+        body: String,
+    },
     ImportPreview {
         token: String,
+        format: String,
         valid: usize,
         invalid: usize,
         duplicates: usize,
+        warnings: Vec<String>,
     },
+    TunAuthorization {
+        message: String,
+    },
+    QuitRuntime,
     Error {
         message: String,
     },
 }
+
+pub fn service_actions(snapshot: &ServiceSnapshot) -> Vec<(&'static str, ServiceAction)> {
+    if !snapshot.supported {
+        return Vec::new();
+    }
+    if !snapshot.installed {
+        return vec![("Install service", ServiceAction::Install)];
+    }
+    let mut actions = Vec::with_capacity(3);
+    if snapshot.running {
+        actions.push(("Stop service", ServiceAction::Stop));
+    } else {
+        actions.push(("Start service", ServiceAction::Start));
+    }
+    if snapshot.autostart {
+        actions.push(("Disable autostart", ServiceAction::DisableAutostart));
+    } else {
+        actions.push(("Enable autostart", ServiceAction::EnableAutostart));
+    }
+    actions.push(("Uninstall service", ServiceAction::Uninstall));
+    actions
+}
+
 #[derive(Debug, Clone)]
 pub struct UiState {
     pub mode: BackendMode,
     pub status: StatusSnapshot,
     pub groups: Vec<GroupSummary>,
     pub profiles: Vec<Profile>,
+    pub subscriptions: Vec<Subscription>,
     pub catalog: UiCatalog,
     pub focus: FocusPanel,
     pub cursor_id: Option<ServerId>,
@@ -160,10 +284,16 @@ pub struct UiState {
     pub runtime: RuntimeSnapshot,
     pub logs: Vec<PublicLogEntry>,
     pub log_scroll: usize,
+    pub log_follow: bool,
     pub graph: GraphMode,
+    pub traffic: TrafficHistory,
     pub modal: Option<ModalState>,
     pub flash: Option<String>,
     pub rows_formatted_this_frame: usize,
+    pub projection_dirty: bool,
+    pub effects_enabled: bool,
+    pub effects_tick: u64,
+    pub exit_requested: bool,
 }
 impl UiState {
     pub fn from_bootstrap(b: neko_domain::BootstrapSnapshot) -> Self {
@@ -171,13 +301,14 @@ impl UiState {
         let mut cursor = None;
         if let Some(c) = b.catalog {
             cursor = c.rows.first().map(|r| r.id);
-            catalog.replace(c.revision, c.rows, ServerSort::Original, cursor);
+            cursor = catalog.replace(c.revision, c.rows, ServerSort::Original, cursor);
         }
         Self {
             mode: b.info.mode,
             status: b.status.clone(),
             groups: b.groups,
             profiles: b.profiles,
+            subscriptions: b.subscriptions,
             catalog,
             focus: FocusPanel::Servers,
             cursor_id: cursor,
@@ -187,10 +318,16 @@ impl UiState {
             runtime: b.status.runtime,
             logs: b.log_tail,
             log_scroll: 0,
+            log_follow: true,
             graph: GraphMode::Off,
+            traffic: TrafficHistory::new(),
             modal: None,
             flash: None,
             rows_formatted_this_frame: 0,
+            projection_dirty: false,
+            effects_enabled: b.info.effects_enabled,
+            effects_tick: 0,
+            exit_requested: false,
         }
     }
     pub fn current_group_index(&self) -> Option<usize> {
@@ -200,5 +337,9 @@ impl UiState {
     pub fn cursor_row(&self) -> Option<&ServerSummary> {
         let pos = self.catalog.cursor_pos(self.cursor_id)?;
         self.catalog.row_by_projection(pos)
+    }
+    pub fn current_subscription(&self) -> Option<&Subscription> {
+        let group = self.status.current_group_id?;
+        self.subscriptions.iter().find(|s| s.group_id == group)
     }
 }

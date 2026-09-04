@@ -16,16 +16,25 @@ pub enum Action {
     AddServers,
     Paste,
     Details,
+    Edit,
     Delete,
+    CopyServerUri,
+    CopyGroupUris,
+    ExportJson,
+    ImportJson,
     Latency,
+    LatencyAll,
     Speed,
+    SpeedAll,
     Sort(u8),
     Dedupe,
+    GlobalDedupe,
     DropUnavailable,
     Graph,
     SystemProxy,
     Tun,
     Service,
+    Autostart,
     Info,
     Connections,
     PrevGroup,
@@ -38,106 +47,312 @@ pub enum Action {
     Cancel,
     Submit,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyContext {
+    Global,
+    Servers,
+    Runtime,
+    Groups,
+    Profiles,
+    Modal,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Binding {
     pub key: &'static str,
     pub label: &'static str,
     pub action: Action,
+    pub context: HotkeyContext,
+    pub footer: bool,
 }
+
+macro_rules! bind {
+    ($key:literal, $label:literal, $action:expr, $context:expr, $footer:expr) => {
+        Binding {
+            key: $key,
+            label: $label,
+            action: $action,
+            context: $context,
+            footer: $footer,
+        }
+    };
+}
+
+/// Single declarative registry used by input documentation, help and footer rendering.
+/// Tray hotkey is intentionally absent until tray scope is implemented (handbook §15.12).
 pub const BINDINGS: &[Binding] = &[
-    Binding {
-        key: "?",
-        label: "help",
-        action: Action::Help,
-    },
-    Binding {
-        key: "q",
-        label: "quit",
-        action: Action::Quit,
-    },
-    Binding {
-        key: "Tab",
-        label: "switch panel",
-        action: Action::SwitchPanel,
-    },
-    Binding {
-        key: "↑↓/jk",
-        label: "navigate",
-        action: Action::Down,
-    },
-    Binding {
-        key: "Enter",
-        label: "select/connect",
-        action: Action::SelectConnect,
-    },
-    Binding {
-        key: "+",
-        label: "AUX",
-        action: Action::ToggleAux,
-    },
-    Binding {
-        key: "⇧1..9",
-        label: "fixed AUX",
-        action: Action::ToggleAuxPinned(1),
-    },
-    Binding {
-        key: "_",
-        label: "LAN share",
-        action: Action::ToggleLan,
-    },
-    Binding {
-        key: "a",
-        label: "add",
-        action: Action::AddServers,
-    },
-    Binding {
-        key: "p",
-        label: "paste/import",
-        action: Action::Paste,
-    },
-    Binding {
-        key: "e/v",
-        label: "details",
-        action: Action::Details,
-    },
-    Binding {
-        key: "l",
-        label: "latency",
-        action: Action::Latency,
-    },
-    Binding {
-        key: "g",
-        label: "graph",
-        action: Action::Graph,
-    },
-    Binding {
-        key: "[ ]",
-        label: "groups",
-        action: Action::NextGroup,
-    },
-    Binding {
-        key: "N",
-        label: "new group",
-        action: Action::NewGroup,
-    },
-    Binding {
-        key: "G",
-        label: "groups",
-        action: Action::GroupManager,
-    },
-    Binding {
-        key: "U",
-        label: "refresh",
-        action: Action::RefreshSubscription,
-    },
-    Binding {
-        key: "P",
-        label: "profiles",
-        action: Action::ProfileManager,
-    },
-    Binding {
-        key: "d",
-        label: "service",
-        action: Action::Service,
-    },
+    bind!("?", "help", Action::Help, HotkeyContext::Global, true),
+    bind!("q", "quit", Action::Quit, HotkeyContext::Global, true),
+    bind!(
+        "Tab",
+        "switch panel",
+        Action::SwitchPanel,
+        HotkeyContext::Global,
+        true
+    ),
+    bind!(
+        "↑↓/jk",
+        "navigate",
+        Action::Down,
+        HotkeyContext::Servers,
+        true
+    ),
+    bind!(
+        "Enter",
+        "select/connect",
+        Action::SelectConnect,
+        HotkeyContext::Servers,
+        true
+    ),
+    bind!("+", "AUX", Action::ToggleAux, HotkeyContext::Servers, true),
+    bind!(
+        "!…(",
+        "fixed AUX",
+        Action::ToggleAuxPinned(1),
+        HotkeyContext::Servers,
+        false
+    ),
+    bind!(
+        "_",
+        "LAN share",
+        Action::ToggleLan,
+        HotkeyContext::Servers,
+        false
+    ),
+    bind!(
+        "a",
+        "add servers",
+        Action::AddServers,
+        HotkeyContext::Servers,
+        true
+    ),
+    bind!(
+        "p",
+        "paste/import",
+        Action::Paste,
+        HotkeyContext::Servers,
+        true
+    ),
+    bind!("e", "edit", Action::Edit, HotkeyContext::Servers, true),
+    bind!(
+        "v",
+        "details",
+        Action::Details,
+        HotkeyContext::Servers,
+        false
+    ),
+    bind!("D", "delete", Action::Delete, HotkeyContext::Servers, true),
+    bind!(
+        "y",
+        "copy URI",
+        Action::CopyServerUri,
+        HotkeyContext::Servers,
+        true
+    ),
+    bind!(
+        "Y",
+        "copy group",
+        Action::CopyGroupUris,
+        HotkeyContext::Servers,
+        true
+    ),
+    bind!(
+        "E",
+        "export JSON",
+        Action::ExportJson,
+        HotkeyContext::Global,
+        true
+    ),
+    bind!(
+        "I",
+        "import JSON",
+        Action::ImportJson,
+        HotkeyContext::Global,
+        true
+    ),
+    bind!(
+        "l",
+        "latency",
+        Action::Latency,
+        HotkeyContext::Servers,
+        true
+    ),
+    bind!(
+        "L",
+        "latency all",
+        Action::LatencyAll,
+        HotkeyContext::Servers,
+        false
+    ),
+    bind!("s", "speed", Action::Speed, HotkeyContext::Servers, true),
+    bind!(
+        "S",
+        "speed all",
+        Action::SpeedAll,
+        HotkeyContext::Servers,
+        false
+    ),
+    bind!(
+        "0",
+        "original sort",
+        Action::Sort(0),
+        HotkeyContext::Servers,
+        false
+    ),
+    bind!(
+        "1",
+        "name sort",
+        Action::Sort(1),
+        HotkeyContext::Servers,
+        false
+    ),
+    bind!(
+        "2",
+        "latency sort",
+        Action::Sort(2),
+        HotkeyContext::Servers,
+        false
+    ),
+    bind!(
+        "3",
+        "speed sort",
+        Action::Sort(3),
+        HotkeyContext::Servers,
+        false
+    ),
+    bind!(
+        "4",
+        "traffic sort",
+        Action::Sort(4),
+        HotkeyContext::Servers,
+        false
+    ),
+    bind!(
+        "x",
+        "dedupe group",
+        Action::Dedupe,
+        HotkeyContext::Servers,
+        true
+    ),
+    bind!(
+        "X",
+        "dedupe all",
+        Action::GlobalDedupe,
+        HotkeyContext::Servers,
+        false
+    ),
+    bind!(
+        "u",
+        "drop unavailable",
+        Action::DropUnavailable,
+        HotkeyContext::Servers,
+        true
+    ),
+    bind!(
+        "g",
+        "graph off/primary/all",
+        Action::Graph,
+        HotkeyContext::Servers,
+        true
+    ),
+    bind!(
+        "o",
+        "system proxy",
+        Action::SystemProxy,
+        HotkeyContext::Runtime,
+        true
+    ),
+    bind!("t", "TUN", Action::Tun, HotkeyContext::Runtime, true),
+    bind!(
+        "d",
+        "service",
+        Action::Service,
+        HotkeyContext::Runtime,
+        true
+    ),
+    bind!(
+        "A",
+        "autostart",
+        Action::Autostart,
+        HotkeyContext::Runtime,
+        true
+    ),
+    bind!(
+        "i",
+        "runtime info",
+        Action::Info,
+        HotkeyContext::Runtime,
+        true
+    ),
+    bind!(
+        "m",
+        "connections",
+        Action::Connections,
+        HotkeyContext::Runtime,
+        true
+    ),
+    bind!(
+        "[",
+        "previous group",
+        Action::PrevGroup,
+        HotkeyContext::Groups,
+        false
+    ),
+    bind!(
+        "]",
+        "next group",
+        Action::NextGroup,
+        HotkeyContext::Groups,
+        false
+    ),
+    bind!(
+        "N",
+        "new group",
+        Action::NewGroup,
+        HotkeyContext::Groups,
+        true
+    ),
+    bind!(
+        "G",
+        "groups",
+        Action::GroupManager,
+        HotkeyContext::Groups,
+        true
+    ),
+    bind!(
+        "U",
+        "refresh group",
+        Action::RefreshSubscription,
+        HotkeyContext::Groups,
+        false
+    ),
+    bind!(
+        "R",
+        "refresh all",
+        Action::RefreshAll,
+        HotkeyContext::Groups,
+        true
+    ),
+    bind!(
+        "P",
+        "profiles",
+        Action::ProfileManager,
+        HotkeyContext::Profiles,
+        true
+    ),
+    bind!(
+        "Ctrl+S",
+        "modal save",
+        Action::Submit,
+        HotkeyContext::Modal,
+        false
+    ),
+    bind!(
+        "Esc",
+        "modal back",
+        Action::Cancel,
+        HotkeyContext::Modal,
+        false
+    ),
 ];

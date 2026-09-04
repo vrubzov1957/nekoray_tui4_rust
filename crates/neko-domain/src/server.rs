@@ -343,6 +343,7 @@ impl fmt::Debug for TuicSpec {
 #[serde(rename_all = "snake_case")]
 pub enum SocksVersion {
     V4,
+    V4a,
     V5,
 }
 
@@ -389,6 +390,13 @@ impl fmt::Debug for ServerSpec {
             Self::Tuic(v) => v.fmt(f),
             Self::Socks(v) => v.fmt(f),
         }
+    }
+}
+
+impl RuntimeCompatibility {
+    #[must_use]
+    pub const fn is_supported(&self) -> bool {
+        matches!(self, Self::Supported)
     }
 }
 

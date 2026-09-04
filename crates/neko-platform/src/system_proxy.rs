@@ -2,7 +2,7 @@ use neko_domain::{ErrorCode, PublicError};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProxySnapshot {
     pub backend: String,
     pub raw: serde_json::Value,
@@ -10,6 +10,7 @@ pub struct ProxySnapshot {
 
 pub trait SystemProxyBackend: Send + Sync {
     fn snapshot(&self) -> Result<ProxySnapshot, PublicError>;
+    /// Applies the SOCKS endpoint and returns the exact state observed after application.
     fn apply_socks(&self, host: IpAddr, port: u16) -> Result<ProxySnapshot, PublicError>;
     fn restore(&self, snapshot: &ProxySnapshot) -> Result<(), PublicError>;
 }
@@ -38,9 +39,9 @@ fn native_snapshot() -> Result<ProxySnapshot, PublicError> {
         raw: serde_json::json!({"mode":mode,"host":host,"port":port}),
     })
 }
+
 #[cfg(target_os = "linux")]
 fn native_apply(host: IpAddr, port: u16) -> Result<ProxySnapshot, PublicError> {
-    let before = native_snapshot()?;
     gsettings_set(
         "org.gnome.system.proxy.socks",
         "host",
@@ -48,8 +49,9 @@ fn native_apply(host: IpAddr, port: u16) -> Result<ProxySnapshot, PublicError> {
     )?;
     gsettings_set("org.gnome.system.proxy.socks", "port", &port.to_string())?;
     gsettings_set("org.gnome.system.proxy", "mode", "'manual'")?;
-    Ok(before)
+    native_snapshot()
 }
+
 #[cfg(target_os = "linux")]
 fn native_restore(snapshot: &ProxySnapshot) -> Result<(), PublicError> {
     if snapshot.backend != "gnome-gsettings" {
@@ -65,17 +67,26 @@ fn native_restore(snapshot: &ProxySnapshot) -> Result<(), PublicError> {
     gsettings_set("org.gnome.system.proxy.socks", "port", port)?;
     gsettings_set("org.gnome.system.proxy", "mode", mode)
 }
+
+#[cfg(target_os = "linux")]
+fn gsettings_path() -> Result<&'static str, PublicError> {
+    for path in ["/usr/bin/gsettings", "/bin/gsettings"] {
+        if std::path::Path::new(path).is_file() {
+            return Ok(path);
+        }
+    }
+    Err(PublicError::new(
+        ErrorCode::UnsupportedEnvironment,
+        "GNOME gsettings is unavailable; install glib2/gsettings or use SOCKS/TUN mode",
+    ))
+}
+
 #[cfg(target_os = "linux")]
 fn gsettings_get(schema: &str, key: &str) -> Result<String, PublicError> {
-    let out = std::process::Command::new("gsettings")
+    let out = std::process::Command::new(gsettings_path()?)
         .args(["get", schema, key])
         .output()
-        .map_err(|_| {
-            PublicError::new(
-                ErrorCode::UnsupportedEnvironment,
-                "GNOME gsettings is unavailable",
-            )
-        })?;
+        .map_err(io_error)?;
     if !out.status.success() {
         return Err(PublicError::new(
             ErrorCode::UnsupportedEnvironment,
@@ -84,17 +95,13 @@ fn gsettings_get(schema: &str, key: &str) -> Result<String, PublicError> {
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
+
 #[cfg(target_os = "linux")]
 fn gsettings_set(schema: &str, key: &str, value: &str) -> Result<(), PublicError> {
-    let status = std::process::Command::new("gsettings")
+    let status = std::process::Command::new(gsettings_path()?)
         .args(["set", schema, key, value])
         .status()
-        .map_err(|_| {
-            PublicError::new(
-                ErrorCode::UnsupportedEnvironment,
-                "GNOME gsettings is unavailable",
-            )
-        })?;
+        .map_err(io_error)?;
     if status.success() {
         Ok(())
     } else {
@@ -107,31 +114,81 @@ fn gsettings_set(schema: &str, key: &str, value: &str) -> Result<(), PublicError
 
 #[cfg(target_os = "macos")]
 fn native_snapshot() -> Result<ProxySnapshot, PublicError> {
-    let services = network_services()?;
     let mut map = serde_json::Map::new();
-    for s in services {
-        let out = run_networksetup(&["-getsocksfirewallproxy", &s])?;
-        map.insert(s, serde_json::Value::String(out));
+    for service in network_services()? {
+        let raw = run_networksetup(&["-getsocksfirewallproxy", &service])?;
+        let parsed = parse_networksetup_proxy(&raw);
+        map.insert(
+            service,
+            serde_json::to_value(parsed).unwrap_or(serde_json::Value::Null),
+        );
     }
     Ok(ProxySnapshot {
         backend: "networksetup".into(),
         raw: serde_json::Value::Object(map),
     })
 }
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MacProxyState {
+    enabled: bool,
+    server: String,
+    port: u16,
+    authenticated: bool,
+    username: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+fn parse_networksetup_proxy(raw: &str) -> MacProxyState {
+    let mut state = MacProxyState {
+        enabled: false,
+        server: String::new(),
+        port: 0,
+        authenticated: false,
+        username: None,
+    };
+    for line in raw.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim().to_ascii_lowercase().as_str() {
+            "enabled" => {
+                state.enabled =
+                    value.eq_ignore_ascii_case("yes") || value.eq_ignore_ascii_case("true")
+            }
+            "server" => state.server = value.to_owned(),
+            "port" => state.port = value.parse().unwrap_or(0),
+            "authenticated proxy enabled" => {
+                state.authenticated =
+                    value.eq_ignore_ascii_case("1") || value.eq_ignore_ascii_case("yes")
+            }
+            "username" => {
+                if !value.is_empty() {
+                    state.username = Some(value.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    state
+}
+
 #[cfg(target_os = "macos")]
 fn native_apply(host: IpAddr, port: u16) -> Result<ProxySnapshot, PublicError> {
-    let before = native_snapshot()?;
-    for s in network_services()? {
+    for service in network_services()? {
         run_networksetup(&[
             "-setsocksfirewallproxy",
-            &s,
+            &service,
             &host.to_string(),
             &port.to_string(),
         ])?;
-        run_networksetup(&["-setsocksfirewallproxystate", &s, "on"])?;
+        run_networksetup(&["-setsocksfirewallproxystate", &service, "on"])?;
     }
-    Ok(before)
+    native_snapshot()
 }
+
 #[cfg(target_os = "macos")]
 fn native_restore(snapshot: &ProxySnapshot) -> Result<(), PublicError> {
     if snapshot.backend != "networksetup" {
@@ -140,11 +197,37 @@ fn native_restore(snapshot: &ProxySnapshot) -> Result<(), PublicError> {
             "proxy snapshot backend mismatch",
         ));
     }
-    for s in network_services()? {
-        run_networksetup(&["-setsocksfirewallproxystate", &s, "off"])?;
+    let Some(map) = snapshot.raw.as_object() else {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "invalid networksetup snapshot",
+        ));
+    };
+    for (service, value) in map {
+        let state: MacProxyState = serde_json::from_value(value.clone()).map_err(|e| {
+            PublicError::new(
+                ErrorCode::InvalidArgument,
+                "invalid networksetup service snapshot",
+            )
+            .detail(e.to_string())
+        })?;
+        if !state.server.is_empty() && state.port != 0 {
+            run_networksetup(&[
+                "-setsocksfirewallproxy",
+                service,
+                &state.server,
+                &state.port.to_string(),
+            ])?;
+        }
+        run_networksetup(&[
+            "-setsocksfirewallproxystate",
+            service,
+            if state.enabled { "on" } else { "off" },
+        ])?;
     }
     Ok(())
 }
+
 #[cfg(target_os = "macos")]
 fn network_services() -> Result<Vec<String>, PublicError> {
     let out = run_networksetup(&["-listallnetworkservices"])?;
@@ -155,14 +238,13 @@ fn network_services() -> Result<Vec<String>, PublicError> {
         .map(str::to_string)
         .collect())
 }
+
 #[cfg(target_os = "macos")]
 fn run_networksetup(args: &[&str]) -> Result<String, PublicError> {
     let out = std::process::Command::new("/usr/sbin/networksetup")
         .args(args)
         .output()
-        .map_err(|e| {
-            PublicError::new(ErrorCode::IoError, "networksetup failed").detail(e.to_string())
-        })?;
+        .map_err(io_error)?;
     if !out.status.success() {
         return Err(PublicError::new(
             ErrorCode::PermissionDenied,
@@ -176,7 +258,7 @@ fn run_networksetup(args: &[&str]) -> Result<String, PublicError> {
 fn native_snapshot() -> Result<ProxySnapshot, PublicError> {
     Err(PublicError::new(
         ErrorCode::UnsupportedEnvironment,
-        "Windows system-proxy adapter requires native validation before enablement",
+        "Windows native system-proxy adapter is compiled only after Win32 native validation",
     ))
 }
 #[cfg(windows)]
@@ -185,8 +267,10 @@ fn native_apply(_host: IpAddr, _port: u16) -> Result<ProxySnapshot, PublicError>
 }
 #[cfg(windows)]
 fn native_restore(_snapshot: &ProxySnapshot) -> Result<(), PublicError> {
-    Err(PublicError::new(
-        ErrorCode::UnsupportedEnvironment,
-        "Windows system-proxy adapter requires native validation before enablement",
-    ))
+    native_snapshot().map(|_| ())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn io_error(err: std::io::Error) -> PublicError {
+    PublicError::new(ErrorCode::IoError, "system proxy OS command failed").detail(err.to_string())
 }

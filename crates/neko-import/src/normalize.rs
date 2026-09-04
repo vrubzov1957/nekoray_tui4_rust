@@ -1,31 +1,473 @@
-use sanitizer::normalize_without_controls;
+use neko_domain::{
+    ImportWarning, RuntimeCompatibility, ServerDraft, ServerSpec, SocksVersion, TlsMode,
+};
+use std::collections::HashSet;
 
-// Kept local rather than adding a Unicode normalization dependency. We strip terminal controls
-// and bidi controls, collapse whitespace, and preserve user-visible Unicode codepoints.
+#[derive(Debug, Clone)]
+pub struct MappingOutcome {
+    pub name: String,
+    pub spec: ServerSpec,
+    pub compatibility: RuntimeCompatibility,
+    pub warnings: Vec<ImportWarning>,
+}
+
+#[must_use]
+pub fn normalize_name(input: &str) -> String {
+    let value = terminal_safe_single_line(input);
+    if value.is_empty() {
+        "noname".to_owned()
+    } else {
+        value
+    }
+}
+
+// Imported names/addresses are untrusted terminal text. Strip control/OSC/CSI/bidi
+// controls, collapse whitespace and preserve ordinary Unicode.
+#[must_use]
 pub fn terminal_safe_single_line(input: &str) -> String {
     normalize_without_controls(input)
 }
 
-mod sanitizer {
-    pub(super) fn normalize_without_controls(input: &str) -> String {
-        let mut out = String::with_capacity(input.len());
-        let mut pending_space = false;
-        for ch in input.chars() {
-            let bidi = matches!(ch as u32, 0x200e..=0x200f | 0x202a..=0x202e | 0x2066..=0x2069);
-            if ch.is_control() || bidi || ch == '\u{009b}' || ch == '\u{001b}' {
-                pending_space = true;
-                continue;
+pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<MappingOutcome, String> {
+    let mut warnings = Vec::new();
+    normalize_endpoint(&mut spec);
+    validate_endpoint(spec.endpoint().host.as_str(), spec.endpoint().port)?;
+
+    let mut compatibility = RuntimeCompatibility::Supported;
+    match &mut spec {
+        ServerSpec::Vless(v) => {
+            validate_uuid("vless uuid", v.uuid.expose())?;
+            normalize_transport(&mut v.transport, &mut warnings);
+            normalize_tls(&mut v.tls, &mut warnings)?;
+            if let Some(flow) = v.flow.as_mut() {
+                *flow = flow.trim().to_ascii_lowercase();
+                if flow.is_empty() {
+                    v.flow = None;
+                } else if flow != "xtls-rprx-vision" {
+                    return Err(format!("unsupported VLESS flow: {flow}"));
+                }
             }
-            if ch.is_whitespace() {
-                pending_space = !out.is_empty();
-                continue;
+            if let Some(packet) = v.packet_encoding.clone() {
+                match packet.trim().to_ascii_lowercase().as_str() {
+                    "" => v.packet_encoding = None,
+                    "xudp" => {
+                        v.packet_encoding = None;
+                        warnings.push(warn(
+                            "repair_packet_encoding_xudp",
+                            "dropped explicit packetEncoding=xudp; sing-box uses xudp by default",
+                        ));
+                    }
+                    "packetaddr" => {
+                        v.packet_encoding = None;
+                        warnings.push(warn("repair_packet_encoding_packetaddr", "dropped packetEncoding=packetaddr; current sing-box renderer has no lossless field"));
+                    }
+                    other => return Err(format!("unsupported VLESS packet encoding: {other}")),
+                }
             }
-            if pending_space && !out.is_empty() {
-                out.push(' ');
-            }
-            pending_space = false;
-            out.push(ch);
         }
-        out.trim().to_owned()
+        ServerSpec::Vmess(v) => {
+            validate_uuid("vmess uuid", v.uuid.expose())?;
+            normalize_transport(&mut v.transport, &mut warnings);
+            normalize_tls(&mut v.tls, &mut warnings)?;
+            if let Some(security) = &mut v.security {
+                *security = security.trim().to_ascii_lowercase();
+                if security.is_empty() {
+                    v.security = None;
+                }
+            }
+        }
+        ServerSpec::Trojan(v) => {
+            if v.password.expose().trim().is_empty() {
+                return Err("trojan password is empty".into());
+            }
+            normalize_transport(&mut v.transport, &mut warnings);
+            normalize_tls(&mut v.tls, &mut warnings)?;
+        }
+        ServerSpec::Shadowsocks(v) => {
+            v.method = v.method.trim().to_ascii_lowercase();
+            if v.method.is_empty() {
+                return Err("shadowsocks method is empty".into());
+            }
+            if v.method == "chacha20" {
+                return Err("plain chacha20 cannot be safely mapped to chacha20-ietf".into());
+            }
+            if !known_shadowsocks_method(&v.method) {
+                return Err(format!(
+                    "unsupported shadowsocks method: {}",
+                    compact(&v.method)
+                ));
+            }
+            if v.password.expose().is_empty() {
+                return Err("shadowsocks password is empty".into());
+            }
+            if let Some(plugin) = v.plugin.as_mut() {
+                *plugin = plugin.trim().to_owned();
+                if !plugin.is_empty() {
+                    compatibility = RuntimeCompatibility::Unsupported {
+                        reason_code: "shadowsocks_sip003_plugin".into(),
+                        message: format!(
+                            "SIP003 plugin '{plugin}' is preserved for export but is not executable by the current sing-box compiler"
+                        ),
+                    };
+                    warnings.push(warn(
+                        "unsupported_shadowsocks_plugin",
+                        "Shadowsocks SIP003 plugin was preserved but marked runtime-incompatible",
+                    ));
+                }
+            }
+        }
+        ServerSpec::Hysteria2(v) => {
+            if v.password.expose().trim().is_empty() {
+                return Err("hysteria2 password is empty".into());
+            }
+            if v.tls.mode == TlsMode::Disabled {
+                v.tls.mode = TlsMode::Tls;
+                warnings.push(warn(
+                    "repair_hysteria2_tls",
+                    "enabled TLS because Hysteria2 requires TLS",
+                ));
+            }
+            normalize_tls(&mut v.tls, &mut warnings)?;
+            if let Some(obfs) = v.obfs.as_mut() {
+                *obfs = obfs.trim().to_ascii_lowercase();
+                if obfs.is_empty() {
+                    v.obfs = None;
+                    v.obfs_password = None;
+                } else if !matches!(obfs.as_str(), "salamander" | "gecko") {
+                    return Err(format!("unsupported hysteria2 obfs: {obfs}"));
+                } else if v
+                    .obfs_password
+                    .as_ref()
+                    .is_none_or(|p| p.expose().is_empty())
+                {
+                    return Err("hysteria2 obfs password is empty".into());
+                }
+            }
+        }
+        ServerSpec::Tuic(v) => {
+            validate_uuid("tuic uuid", v.uuid.expose())?;
+            if v.password.expose().trim().is_empty() {
+                return Err("tuic password is empty".into());
+            }
+            if v.tls.mode == TlsMode::Disabled {
+                v.tls.mode = TlsMode::Tls;
+                warnings.push(warn(
+                    "repair_tuic_tls",
+                    "enabled TLS because TUIC requires TLS",
+                ));
+            }
+            normalize_tls(&mut v.tls, &mut warnings)?;
+            if let Some(cc) = v.congestion_control.as_mut() {
+                *cc = cc.trim().to_ascii_lowercase();
+                if cc.is_empty() {
+                    v.congestion_control = None;
+                } else if !matches!(cc.as_str(), "cubic" | "new_reno" | "bbr") {
+                    return Err(format!("unsupported TUIC congestion control: {cc}"));
+                }
+            }
+            if let Some(mode) = v.udp_relay_mode.as_mut() {
+                *mode = mode.trim().to_ascii_lowercase();
+                if mode.is_empty() {
+                    v.udp_relay_mode = None;
+                } else if !matches!(mode.as_str(), "native" | "quic") {
+                    return Err(format!("unsupported TUIC udp relay mode: {mode}"));
+                }
+            }
+            if v.udp_over_stream && v.udp_relay_mode.is_some() {
+                v.udp_relay_mode = None;
+                warnings.push(warn(
+                    "repair_tuic_udp_mode",
+                    "dropped udp_relay_mode because udp_over_stream is enabled",
+                ));
+            }
+        }
+        ServerSpec::Socks(v) => {
+            if !matches!(v.version, SocksVersion::V5) && v.password.is_some() {
+                return Err("SOCKS password requires SOCKS5".into());
+            }
+        }
+    }
+
+    Ok(MappingOutcome {
+        name: normalize_name(name),
+        spec,
+        compatibility,
+        warnings,
+    })
+}
+
+pub fn finish_draft(
+    name: &str,
+    spec: ServerSpec,
+) -> Result<(ServerDraft, Vec<ImportWarning>), String> {
+    let mapped = normalize_for_sing_box(name, spec)?;
+    let dedupe_key = crate::canonical::dedupe_key_v1(&mapped.spec);
+    let canonical_uri = crate::export::canonical_uri(&mapped.spec, &mapped.name).ok();
+    Ok((
+        ServerDraft {
+            name: mapped.name,
+            spec: mapped.spec,
+            compatibility: mapped.compatibility,
+            canonical_uri,
+            dedupe_key,
+        },
+        mapped.warnings,
+    ))
+}
+
+fn normalize_endpoint(spec: &mut ServerSpec) {
+    let endpoint = match spec {
+        ServerSpec::Vless(v) => &mut v.endpoint,
+        ServerSpec::Vmess(v) => &mut v.endpoint,
+        ServerSpec::Shadowsocks(v) => &mut v.endpoint,
+        ServerSpec::Trojan(v) => &mut v.endpoint,
+        ServerSpec::Hysteria2(v) => &mut v.endpoint,
+        ServerSpec::Tuic(v) => &mut v.endpoint,
+        ServerSpec::Socks(v) => &mut v.endpoint,
+    };
+    endpoint.host = endpoint
+        .host
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_owned();
+}
+
+fn normalize_transport(transport: &mut neko_domain::Transport, warnings: &mut Vec<ImportWarning>) {
+    match transport {
+        neko_domain::Transport::WebSocket { path, host } => {
+            if path.trim().is_empty() {
+                *path = "/".into();
+            }
+            if host.as_ref().is_some_and(|v| v.trim().is_empty()) {
+                *host = None;
+            }
+        }
+        neko_domain::Transport::Grpc { service_name } => {
+            *service_name = service_name.trim().to_owned()
+        }
+        neko_domain::Transport::Http { path, host } => {
+            if path.as_ref().is_some_and(|v| v.trim().is_empty()) {
+                *path = None;
+            }
+            if host.as_ref().is_some_and(|v| v.trim().is_empty()) {
+                *host = None;
+            }
+        }
+        neko_domain::Transport::HttpUpgrade { path, host } => {
+            if path.trim().is_empty() {
+                *path = "/".into();
+            }
+            if host.as_ref().is_some_and(|v| v.trim().is_empty()) {
+                *host = None;
+            }
+        }
+        neko_domain::Transport::Tcp => {}
+    }
+    let _ = warnings;
+}
+
+fn normalize_tls(
+    tls: &mut neko_domain::TlsOptions,
+    warnings: &mut Vec<ImportWarning>,
+) -> Result<(), String> {
+    if let Some(fp) = tls.utls_fingerprint.as_mut() {
+        *fp = fp.trim().to_ascii_lowercase();
+        if fp == "randomized" {
+            *fp = "random".into();
+            warnings.push(warn(
+                "repair_fingerprint_randomized",
+                "mapped fingerprint=randomized to random",
+            ));
+        }
+        if fp.is_empty() {
+            tls.utls_fingerprint = None;
+        }
+    }
+    let mut seen = HashSet::new();
+    tls.alpn = tls
+        .alpn
+        .iter()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty() && seen.insert(v.clone()))
+        .collect();
+    tls.server_name = tls
+        .server_name
+        .take()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    tls.certificate_pin_sha256 = tls
+        .certificate_pin_sha256
+        .take()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if let Some(reality) = tls.reality.as_mut() {
+        reality.public_key = reality.public_key.trim().to_owned();
+        reality.short_id = reality
+            .short_id
+            .take()
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty());
+        if tls.mode != TlsMode::Reality && !reality.public_key.is_empty() {
+            tls.mode = TlsMode::Reality;
+            warnings.push(warn(
+                "repair_reality_inferred",
+                "enabled Reality because a Reality public key is present",
+            ));
+        }
+    }
+    if tls.mode == TlsMode::Reality {
+        let reality = tls.reality.as_ref().ok_or("Reality options are missing")?;
+        if reality.public_key.trim().is_empty() {
+            return Err("Reality public key is missing".into());
+        }
+        if let Some(short) = reality.short_id.as_deref().filter(|v| !v.is_empty()) {
+            if short.len() > 16
+                || short.len() % 2 != 0
+                || !short.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(
+                    "invalid Reality short ID: expected even-length hex up to 16 chars".into(),
+                );
+            }
+        }
+        if tls.utls_fingerprint.is_none() {
+            tls.utls_fingerprint = Some("chrome".into());
+            warnings.push(warn(
+                "repair_reality_fingerprint",
+                "defaulted Reality uTLS fingerprint to chrome",
+            ));
+        }
+    } else if tls.mode == TlsMode::Disabled
+        && (tls.server_name.is_some()
+            || tls.utls_fingerprint.is_some()
+            || !tls.alpn.is_empty()
+            || tls.allow_insecure)
+    {
+        tls.mode = TlsMode::Tls;
+        warnings.push(warn(
+            "repair_tls_inferred",
+            "enabled TLS because TLS-specific fields are present",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_endpoint(host: &str, port: u16) -> Result<(), String> {
+    let host = host.trim();
+    if host.is_empty() {
+        return Err("server address is empty".into());
+    }
+    if port == 0 {
+        return Err("server port is invalid".into());
+    }
+    if host.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("server address contains invalid whitespace/control characters".into());
+    }
+    Ok(())
+}
+
+fn validate_uuid(label: &str, value: &str) -> Result<(), String> {
+    uuid::Uuid::parse_str(value.trim())
+        .map(|_| ())
+        .map_err(|_| format!("{label} is invalid"))
+}
+
+fn known_shadowsocks_method(method: &str) -> bool {
+    matches!(
+        method,
+        "2022-blake3-aes-128-gcm"
+            | "2022-blake3-aes-256-gcm"
+            | "2022-blake3-chacha20-poly1305"
+            | "none"
+            | "aes-128-gcm"
+            | "aes-192-gcm"
+            | "aes-256-gcm"
+            | "chacha20-ietf-poly1305"
+            | "xchacha20-ietf-poly1305"
+            | "aes-128-ctr"
+            | "aes-192-ctr"
+            | "aes-256-ctr"
+            | "aes-128-cfb"
+            | "aes-192-cfb"
+            | "aes-256-cfb"
+            | "rc4-md5"
+            | "chacha20-ietf"
+            | "xchacha20"
+    )
+}
+
+fn warn(code: &str, message: &str) -> ImportWarning {
+    ImportWarning {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+fn compact(value: &str) -> String {
+    let value = value.trim();
+    let mut chars = value.chars();
+    let head = chars.by_ref().take(32).collect::<String>();
+    if chars.next().is_some() {
+        format!("{head}...")
+    } else {
+        head
+    }
+}
+
+fn normalize_without_controls(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut pending_space = false;
+    for ch in input.chars() {
+        let bidi = matches!(ch as u32, 0x200e..=0x200f | 0x202a..=0x202e | 0x2066..=0x2069);
+        if ch.is_control() || bidi || ch == '\u{009b}' || ch == '\u{001b}' {
+            pending_space = true;
+            continue;
+        }
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space && !out.is_empty() {
+            out.push(' ');
+        }
+        pending_space = false;
+        out.push(ch);
+    }
+    out.trim().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn strips_terminal_and_bidi_controls() {
+        assert_eq!(
+            terminal_safe_single_line("a\u{1b}[31m b\u{202e}c"),
+            "a [31m bc"
+        );
+    }
+
+    #[test]
+    fn trims_endpoint_brackets_and_whitespace() {
+        let mut spec = ServerSpec::Socks(neko_domain::SocksSpec {
+            endpoint: neko_domain::Endpoint {
+                host: "  [2001:db8::1]  ".into(),
+                port: 1080,
+            },
+            version: SocksVersion::V5,
+            username: None,
+            password: None,
+            source: neko_domain::SourceMeta {
+                source_kind: neko_domain::SourceKind::Manual,
+                source_name: None,
+                imported_at_ms: 0,
+                original_format: neko_domain::ImportFormat::Uri,
+            },
+        });
+        let mapped = normalize_for_sing_box("x", spec.clone()).expect("normalize");
+        assert_eq!(mapped.spec.endpoint().host, "2001:db8::1");
+        if let ServerSpec::Socks(v) = &mut spec {
+            v.endpoint.host.clear();
+        }
+        assert!(normalize_for_sing_box("x", spec).is_err());
     }
 }

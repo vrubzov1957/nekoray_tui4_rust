@@ -28,6 +28,7 @@ pub struct ApiServerConfig {
 }
 #[derive(Debug)]
 pub struct ApiServer;
+
 impl ApiServer {
     pub async fn serve(app: AppService, cfg: ApiServerConfig) -> Result<(), PublicError> {
         if !cfg.addr.ip().is_loopback() {
@@ -41,40 +42,92 @@ impl ApiServer {
         })?;
         Self::serve_listener(app, cfg.token, listener).await
     }
+
     pub async fn serve_listener(
         app: AppService,
         token: String,
         listener: tokio::net::TcpListener,
     ) -> Result<(), PublicError> {
         let state = ApiState { app, token };
-        let router = Router::new()
+        // Normal API commands are intentionally capped at 1 MiB. Import is the only endpoint
+        // family allowed to accept the larger 32 MiB envelope from the handbook.
+        let normal = Router::new()
             .route("/v1/info", get(info))
             .route("/v1/bootstrap", get(bootstrap))
             .route("/v1/status", get(status))
             .route("/v1/groups", get(groups).post(create_group))
-            .route("/v1/profiles", get(profiles))
-            .route("/v1/group/current", post(set_group))
+            .route("/v1/groups/reorder", post(reorder_groups))
+            .route(
+                "/v1/groups/{id}",
+                axum::routing::patch(rename_group).delete(delete_group),
+            )
             .route("/v1/groups/{id}/servers", get(catalog))
+            .route("/v1/groups/{id}/uris", get(group_uris))
+            .route("/v1/groups/dedupe", post(dedupe_group))
+            .route("/v1/groups/dedupe-all", post(dedupe_all))
+            .route("/v1/groups/drop-unavailable", post(drop_unavailable))
+            .route("/v1/group/current", post(set_group))
+            .route("/v1/profiles", get(profiles).post(create_profile))
+            .route("/v1/profiles/active", post(set_active_profile))
+            .route(
+                "/v1/profiles/{id}",
+                axum::routing::patch(update_profile).delete(delete_profile),
+            )
+            .route(
+                "/v1/profiles/{id}/rules",
+                get(split_rules).put(replace_split_rules),
+            )
             .route(
                 "/v1/servers/{id}",
-                get(server_details).delete(delete_server),
+                get(server_details)
+                    .patch(update_server)
+                    .delete(delete_server),
             )
-            .route("/v1/import/preview", post(import_preview))
-            .route("/v1/import/apply", post(import_apply))
+            .route("/v1/servers/reorder", post(reorder_servers))
+            .route("/v1/export/json", get(export_json))
             .route(
                 "/v1/subscriptions/groups/{id}/refresh",
                 post(refresh_subscription),
+            )
+            .route(
+                "/v1/subscriptions/groups/{id}/refresh/start",
+                post(start_refresh_subscription),
+            )
+            .route(
+                "/v1/subscriptions/refresh-all",
+                post(refresh_all_subscriptions),
+            )
+            .route(
+                "/v1/subscriptions/refresh-all/start",
+                post(start_refresh_all_subscriptions),
             )
             .route("/v1/selection/server", post(select_server))
             .route("/v1/runtime/connect", post(connect_primary))
             .route("/v1/runtime/aux", post(toggle_aux))
             .route("/v1/runtime/lan", post(toggle_lan))
+            .route("/v1/runtime/tun", post(toggle_tun))
             .route("/v1/runtime/stop", post(stop_runtime))
+            .route("/v1/runtime/flows", get(runtime_flows))
+            .route("/v1/system-proxy", post(system_proxy))
+            .route("/v1/tests", post(start_test))
             .route("/v1/tests/latency-current", post(latency_current))
+            .route("/v1/tests/latency-all", post(latency_all))
+            .route("/v1/tests/speed-connected", post(speed_connected))
+            .route("/v1/tests/speed-all-connected", post(speed_all_connected))
+            .route("/v1/operations/{id}", get(operation))
+            .route("/v1/operations/{id}/cancel", post(cancel_operation))
             .route("/v1/logs", get(logs))
             .route("/v1/doctor/summary", get(diagnostics))
+            .route("/v1/service", get(service_status))
+            .route("/v1/service/action", post(service_action))
             .route("/v1/events", get(events))
-            .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
+            .layer(DefaultBodyLimit::max(1024 * 1024));
+        let import = Router::new()
+            .route("/v1/import/preview", post(import_preview))
+            .route("/v1/import/apply", post(import_apply))
+            .layer(DefaultBodyLimit::max(32 * 1024 * 1024));
+        let router = normal
+            .merge(import)
             .layer(middleware::from_fn_with_state(
                 state.clone(),
                 require_local_auth,
@@ -108,6 +161,53 @@ async fn groups(State(s): State<ApiState>) -> Result<Json<Vec<neko_domain::Group
 async fn profiles(State(s): State<ApiState>) -> Result<Json<Vec<neko_domain::Profile>>, ApiErr> {
     Ok(Json(s.app.profiles().await?))
 }
+async fn set_active_profile(
+    State(s): State<ApiState>,
+    Json(v): Json<ProfileAction>,
+) -> Result<Json<neko_domain::Profile>, ApiErr> {
+    Ok(Json(s.app.set_active_profile(v.profile_id).await?))
+}
+async fn create_profile(
+    State(s): State<ApiState>,
+    Json(v): Json<ProfileDraft>,
+) -> Result<Json<neko_domain::Profile>, ApiErr> {
+    Ok(Json(
+        s.app
+            .create_profile(v.name, v.mode, v.final_outbound)
+            .await?,
+    ))
+}
+async fn update_profile(
+    State(s): State<ApiState>,
+    Path(id): Path<neko_domain::ProfileId>,
+    Json(v): Json<ProfileDraft>,
+) -> Result<Json<neko_domain::Profile>, ApiErr> {
+    Ok(Json(
+        s.app
+            .update_profile(id, v.name, v.mode, v.final_outbound)
+            .await?,
+    ))
+}
+async fn delete_profile(
+    State(s): State<ApiState>,
+    Path(id): Path<neko_domain::ProfileId>,
+) -> Result<StatusCode, ApiErr> {
+    s.app.delete_profile(id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn split_rules(
+    State(s): State<ApiState>,
+    Path(id): Path<neko_domain::ProfileId>,
+) -> Result<Json<Vec<neko_domain::SplitRule>>, ApiErr> {
+    Ok(Json(s.app.split_rules(id).await?))
+}
+async fn replace_split_rules(
+    State(s): State<ApiState>,
+    Path(id): Path<neko_domain::ProfileId>,
+    Json(v): Json<ReplaceRules>,
+) -> Result<Json<Vec<neko_domain::SplitRule>>, ApiErr> {
+    Ok(Json(s.app.replace_split_rules(id, v.rules).await?))
+}
 async fn create_group(
     State(s): State<ApiState>,
     Json(v): Json<CreateGroup>,
@@ -118,12 +218,37 @@ async fn create_group(
             .await?,
     ))
 }
+async fn rename_group(
+    State(s): State<ApiState>,
+    Path(id): Path<GroupId>,
+    Json(v): Json<RenameGroup>,
+) -> Result<Json<neko_domain::GroupSummary>, ApiErr> {
+    Ok(Json(
+        s.app.rename_group(id, v.name, v.expected_revision).await?,
+    ))
+}
+async fn delete_group(
+    State(s): State<ApiState>,
+    Path(id): Path<GroupId>,
+    Json(v): Json<DeleteGroup>,
+) -> Result<StatusCode, ApiErr> {
+    s.app.delete_group(id, v.expected_revision).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn reorder_groups(
+    State(s): State<ApiState>,
+    Json(v): Json<ReorderGroups>,
+) -> Result<StatusCode, ApiErr> {
+    s.app.reorder_groups(v.ordered_ids).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
 async fn set_group(
     State(s): State<ApiState>,
     Json(v): Json<SetGroup>,
 ) -> Result<Json<neko_domain::CatalogSnapshot>, ApiErr> {
     Ok(Json(s.app.set_current_group(v.group_id).await?))
 }
+
 #[derive(Debug, Deserialize)]
 struct CatalogQuery {
     offset: Option<usize>,
@@ -140,11 +265,23 @@ async fn catalog(
     c.rows = c.rows.into_iter().skip(offset).take(limit).collect();
     Ok(Json(c))
 }
+
 async fn server_details(
     State(s): State<ApiState>,
     Path(id): Path<ServerId>,
 ) -> Result<Json<neko_domain::ServerDetails>, ApiErr> {
     Ok(Json(s.app.server_details(id).await?))
+}
+async fn update_server(
+    State(s): State<ApiState>,
+    Path(id): Path<ServerId>,
+    Json(v): Json<UpdateServerText>,
+) -> Result<Json<neko_domain::ServerDetails>, ApiErr> {
+    Ok(Json(
+        s.app
+            .update_server_from_text(v.group_id, id, v.expected_revision, v.text)
+            .await?,
+    ))
 }
 #[derive(Debug, Deserialize)]
 struct DeleteServerQuery {
@@ -161,6 +298,47 @@ async fn delete_server(
             .delete_server(q.group_id, id, q.expected_revision)
             .await?,
     ))
+}
+async fn reorder_servers(
+    State(s): State<ApiState>,
+    Json(v): Json<ReorderAction>,
+) -> Result<Json<u64>, ApiErr> {
+    Ok(Json(
+        s.app
+            .reorder_servers(v.group_id, v.ordered_ids, v.expected_revision)
+            .await?,
+    ))
+}
+async fn dedupe_group(
+    State(s): State<ApiState>,
+    Json(v): Json<BulkGroupAction>,
+) -> Result<Json<BulkResult>, ApiErr> {
+    let (changed, revision) = s.app.dedupe_group(v.group_id, v.expected_revision).await?;
+    Ok(Json(BulkResult { changed, revision }))
+}
+async fn dedupe_all(State(s): State<ApiState>) -> Result<Json<usize>, ApiErr> {
+    Ok(Json(s.app.dedupe_all().await?))
+}
+async fn group_uris(
+    State(s): State<ApiState>,
+    Path(id): Path<GroupId>,
+) -> Result<Json<GroupUris>, ApiErr> {
+    let (text, skipped) = s.app.group_uris(id).await?;
+    Ok(Json(GroupUris { text, skipped }))
+}
+async fn drop_unavailable(
+    State(s): State<ApiState>,
+    Json(v): Json<BulkGroupAction>,
+) -> Result<Json<BulkResult>, ApiErr> {
+    let (changed, revision) = s
+        .app
+        .drop_unavailable(v.group_id, v.expected_revision)
+        .await?;
+    Ok(Json(BulkResult { changed, revision }))
+}
+
+async fn export_json(State(s): State<ApiState>) -> Result<Json<String>, ApiErr> {
+    Ok(Json(s.app.export_json_v1().await?))
 }
 async fn import_preview(
     State(s): State<ApiState>,
@@ -194,6 +372,21 @@ async fn refresh_subscription(
         revision: r.revision,
     }))
 }
+async fn refresh_all_subscriptions(State(s): State<ApiState>) -> Result<Json<usize>, ApiErr> {
+    Ok(Json(s.app.refresh_all_subscriptions().await?))
+}
+async fn start_refresh_subscription(
+    State(s): State<ApiState>,
+    Path(id): Path<GroupId>,
+) -> Result<Json<neko_domain::OperationSnapshot>, ApiErr> {
+    Ok(Json(s.app.start_refresh_subscription(id).await?))
+}
+async fn start_refresh_all_subscriptions(
+    State(s): State<ApiState>,
+) -> Result<Json<neko_domain::OperationSnapshot>, ApiErr> {
+    Ok(Json(s.app.start_refresh_all_subscriptions().await?))
+}
+
 async fn select_server(
     State(s): State<ApiState>,
     Json(v): Json<ServerAction>,
@@ -219,15 +412,87 @@ async fn toggle_lan(
 ) -> Result<Json<neko_domain::RuntimeSnapshot>, ApiErr> {
     Ok(Json(s.app.toggle_lan(v.server_id).await?))
 }
+async fn toggle_tun(
+    State(s): State<ApiState>,
+) -> Result<Json<neko_domain::RuntimeSnapshot>, ApiErr> {
+    Ok(Json(s.app.toggle_tun().await?))
+}
+async fn system_proxy(
+    State(s): State<ApiState>,
+    Json(v): Json<SystemProxyAction>,
+) -> Result<Json<neko_domain::SystemProxySnapshot>, ApiErr> {
+    Ok(Json(s.app.set_system_proxy(v.enabled).await?))
+}
+async fn runtime_flows(
+    State(s): State<ApiState>,
+) -> Result<Json<Vec<neko_domain::RuntimeFlowSummary>>, ApiErr> {
+    Ok(Json(s.app.runtime_flows().await?))
+}
 async fn stop_runtime(
     State(s): State<ApiState>,
 ) -> Result<Json<neko_domain::RuntimeSnapshot>, ApiErr> {
     Ok(Json(s.app.stop_runtime().await?))
 }
-async fn latency_current(State(s): State<ApiState>) -> Result<StatusCode, ApiErr> {
-    s.app.latency_current().await?;
-    Ok(StatusCode::ACCEPTED)
+async fn start_test(
+    State(s): State<ApiState>,
+    Json(v): Json<StartTest>,
+) -> Result<Json<neko_domain::OperationSnapshot>, ApiErr> {
+    let snapshot = match (v.mode, v.scope) {
+        (TestModeWire::Latency, TestScopeWire::CurrentGroup) => {
+            s.app.start_latency_current().await?
+        }
+        (TestModeWire::Latency, TestScopeWire::AllGroups) => s.app.start_latency_all().await?,
+        (TestModeWire::Speed, TestScopeWire::Server) => {
+            let id = v.server_id.ok_or_else(|| {
+                ApiErr(PublicError::new(
+                    ErrorCode::InvalidArgument,
+                    "speed/server test requires server_id",
+                ))
+            })?;
+            s.app.start_speed_connected(id).await?
+        }
+        (TestModeWire::Speed, TestScopeWire::ActiveConnections) => {
+            s.app.start_speed_all_connected().await?
+        }
+        _ => {
+            return Err(ApiErr(PublicError::new(
+                ErrorCode::InvalidArgument,
+                "unsupported test mode/scope combination",
+            )));
+        }
+    };
+    Ok(Json(snapshot))
 }
+async fn operation(
+    State(s): State<ApiState>,
+    Path(id): Path<neko_domain::OperationId>,
+) -> Result<Json<neko_domain::OperationSnapshot>, ApiErr> {
+    Ok(Json(s.app.operation(id).await?))
+}
+async fn cancel_operation(
+    State(s): State<ApiState>,
+    Path(id): Path<neko_domain::OperationId>,
+) -> Result<Json<neko_domain::OperationSnapshot>, ApiErr> {
+    Ok(Json(s.app.cancel_operation(id).await?))
+}
+
+async fn latency_current(State(s): State<ApiState>) -> Result<Json<usize>, ApiErr> {
+    Ok(Json(s.app.latency_current().await?))
+}
+async fn latency_all(State(s): State<ApiState>) -> Result<Json<usize>, ApiErr> {
+    Ok(Json(s.app.latency_all().await?))
+}
+async fn speed_connected(
+    State(s): State<ApiState>,
+    Json(v): Json<ServerAction>,
+) -> Result<StatusCode, ApiErr> {
+    s.app.speed_connected(v.server_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn speed_all_connected(State(s): State<ApiState>) -> Result<Json<usize>, ApiErr> {
+    Ok(Json(s.app.speed_all_connected().await?))
+}
+
 #[derive(Debug, Deserialize)]
 struct LogQuery {
     after_seq: Option<u64>,
@@ -247,6 +512,17 @@ async fn logs(
 async fn diagnostics(State(s): State<ApiState>) -> Json<neko_domain::DiagnosticsSnapshot> {
     Json(s.app.diagnostics().await)
 }
+async fn service_status(
+    State(s): State<ApiState>,
+) -> Result<Json<neko_domain::ServiceSnapshot>, ApiErr> {
+    Ok(Json(s.app.service_status().await?))
+}
+async fn service_action(
+    State(s): State<ApiState>,
+    Json(action): Json<neko_domain::ServiceAction>,
+) -> Result<Json<neko_domain::ServiceSnapshot>, ApiErr> {
+    Ok(Json(s.app.service_action(action).await?))
+}
 
 async fn events(
     State(s): State<ApiState>,
@@ -262,7 +538,31 @@ async fn events(
         .is_some_and(|(instance, _)| instance != &current_instance.to_string());
     let cursor = parsed.map_or(0, |(_, seq)| seq);
     let hub = s.app.events();
-    let stream = async_stream::stream! {if instance_mismatch{let env=EventEnvelope{instance_id:current_instance,seq:0,at_ms:0,event:DomainEvent::ResyncRequired{reason:"backend instance changed".into()}};yield Ok(to_sse(&env));}else{match hub.replay(cursor).await{Replay::Events(items)=>for env in items{yield Ok(to_sse(&env));},Replay::Gap{latest:_}=>{let env=EventEnvelope{instance_id:current_instance,seq:cursor,at_ms:0,event:DomainEvent::ResyncRequired{reason:"event replay gap".into()}};yield Ok(to_sse(&env));}}}let mut sub=hub.subscribe().await.receiver;loop{match sub.recv().await{Ok(env)=>yield Ok(to_sse(&env)),Err(tokio::sync::broadcast::error::RecvError::Lagged(_))=>{let env=EventEnvelope{instance_id:current_instance,seq:0,at_ms:0,event:DomainEvent::ResyncRequired{reason:"client event lag".into()}};yield Ok(to_sse(&env));},Err(_)=>break}}};
+    let stream = async_stream::stream! {
+        if instance_mismatch {
+            let env = EventEnvelope { instance_id: current_instance, seq: 0, at_ms: 0, event: DomainEvent::ResyncRequired { reason: "backend instance changed".into() } };
+            yield Ok(to_sse(&env));
+        } else {
+            match hub.replay(cursor).await {
+                Replay::Events(items) => for env in items { yield Ok(to_sse(&env)); },
+                Replay::Gap { latest: _ } => {
+                    let env = EventEnvelope { instance_id: current_instance, seq: cursor, at_ms: 0, event: DomainEvent::ResyncRequired { reason: "event replay gap".into() } };
+                    yield Ok(to_sse(&env));
+                }
+            }
+        }
+        let mut sub = hub.subscribe().await.receiver;
+        loop {
+            match sub.recv().await {
+                Ok(env) => yield Ok(to_sse(&env)),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let env = EventEnvelope { instance_id: current_instance, seq: 0, at_ms: 0, event: DomainEvent::ResyncRequired { reason: "client event lag".into() } };
+                    yield Ok(to_sse(&env));
+                }
+                Err(_) => break,
+            }
+        }
+    };
     Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
@@ -297,7 +597,9 @@ impl IntoResponse for ApiErr {
         let status = match self.0.code {
             ErrorCode::InvalidArgument | ErrorCode::ParseFailed => StatusCode::BAD_REQUEST,
             ErrorCode::AuthRequired => StatusCode::UNAUTHORIZED,
-            ErrorCode::PermissionDenied => StatusCode::FORBIDDEN,
+            ErrorCode::PermissionDenied | ErrorCode::TunAuthorizationRequired => {
+                StatusCode::FORBIDDEN
+            }
             ErrorCode::NotFound => StatusCode::NOT_FOUND,
             ErrorCode::StaleRevision
             | ErrorCode::Conflict
@@ -316,6 +618,7 @@ impl IntoResponse for ApiErr {
         (status, Json(self.0)).into_response()
     }
 }
+
 mod neko_store_wire {
     use serde::{Deserialize, Serialize};
     #[derive(Debug, Clone, Serialize, Deserialize)]

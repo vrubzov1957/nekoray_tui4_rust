@@ -1,0 +1,38 @@
+{
+  "outbounds": [
+    {
+      "tag": "xray-vless",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "xray.example.com",
+            "port": 443,
+            "users": [
+              {
+                "id": "00000000-0000-0000-0000-000000000014",
+                "flow": "xtls-rprx-vision"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "ws",
+        "security": "reality",
+        "wsSettings": {
+          "path": "/ray",
+          "headers": {
+            "Host": "cdn.example.com"
+          }
+        },
+        "realitySettings": {
+          "serverName": "xray.example.com",
+          "fingerprint": "chrome",
+          "publicKey": "fixture-reality-key",
+          "shortId": "00ab"
+        }
+      }
+    }
+  ]
+}

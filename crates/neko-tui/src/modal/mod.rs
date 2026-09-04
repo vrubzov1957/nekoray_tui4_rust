@@ -1,7 +1,7 @@
 use crate::{
-    action::BINDINGS,
+    action::{BINDINGS, HotkeyContext},
     layout::centered,
-    state::{ModalState, UiState},
+    state::{ModalState, UiState, service_actions},
     theme,
 };
 use ratatui::{
@@ -10,15 +10,128 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
+
 pub fn render(frame: &mut Frame, state: &UiState) {
     let Some(modal) = &state.modal else {
         return;
     };
-    let area = centered(74, 72, frame.area());
+    let (px, py) = match modal {
+        ModalState::Help => (82, 86),
+        _ => (74, 72),
+    };
+    let area = centered(px, py, frame.area());
     frame.render_widget(Clear, area);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme::BLUE))
         .style(Style::default().bg(theme::MANTLE).fg(theme::TEXT));
-    match modal{ModalState::Help=>{let lines=BINDINGS.iter().map(|b|Line::from(vec![Span::styled(format!("{:>10}",b.key),Style::default().fg(theme::BLUE).add_modifier(Modifier::BOLD)),Span::raw("  "),Span::raw(b.label)])).collect::<Vec<_>>();frame.render_widget(Paragraph::new(lines).block(block.title(" Help / hotkeys ")).wrap(Wrap{trim:false}),area);},ModalState::AddServers{input}=>frame.render_widget(Paragraph::new(input.as_str()).block(block.title(" Add servers — paste URIs/config, Ctrl+Enter to preview ")).wrap(Wrap{trim:false}),area),ModalState::ServerDetails{title,body}=>frame.render_widget(Paragraph::new(body.as_str()).block(block.title(format!(" {title} "))).wrap(Wrap{trim:false}),area),ModalState::ConfirmDelete=>frame.render_widget(Paragraph::new("Delete cursor server? Enter confirms, Esc cancels.").block(block.title(" Confirm delete ")),area),ModalState::NewGroup{name,subscription,url}=>frame.render_widget(Paragraph::new(format!("Name: {name}\nKind: {}\nURL: {url}\n\nCtrl+Enter saves; press Tab in this bootstrap modal to toggle manual/subscription.",if *subscription{"subscription"}else{"manual"})).block(block.title(" New group ")),area),ModalState::GroupManager=>{let body=state.groups.iter().enumerate().map(|(i,g)|format!("{:>2}. {} · {:?} · {} srv",i+1,g.name,g.kind,g.server_count)).collect::<Vec<_>>().join("\n");frame.render_widget(Paragraph::new(body).block(block.title(" Groups ")),area)},ModalState::ProfileManager=>{let body=state.profiles.iter().map(|p|format!("{} · {:?} · final {:?}{}",p.name,p.mode,p.final_outbound,if p.active{"  [active]"}else{""})).collect::<Vec<_>>().join("\n");frame.render_widget(Paragraph::new(body).block(block.title(" Profiles ")),area)},ModalState::Service=>frame.render_widget(Paragraph::new("Daemon/service controls are available via `nekotuid service ...`.\nThe TUI uses daemon automatically when discovery+auth succeeds.").block(block.title(" Service ")),area),ModalState::Connections=>{let body=state.runtime.applied.connections.iter().map(|c|format!("{} {} · {}{}",if c.primary{"PRIMARY"}else{"AUX"},c.server_id,c.socks_addr,if c.share_lan{" · LAN"}else{""})).collect::<Vec<_>>().join("\n");frame.render_widget(Paragraph::new(if body.is_empty(){"No active connections".into()}else{body}).block(block.title(" Active connections ")),area)},ModalState::ImportPreview{token:_,valid,invalid,duplicates}=>frame.render_widget(Paragraph::new(format!("Valid: {valid}\nDuplicates: {duplicates}\nInvalid: {invalid}\n\nEnter applies atomically, Esc cancels.")).block(block.title(" Import preview ")),area),ModalState::Error{message}=>frame.render_widget(Paragraph::new(message.as_str()).block(block.title(" Error ")).wrap(Wrap{trim:false}),area)}
+    match modal {
+        ModalState::Help => {
+            let mut lines = Vec::new();
+            for context in [HotkeyContext::Global, HotkeyContext::Servers, HotkeyContext::Runtime, HotkeyContext::Groups, HotkeyContext::Profiles, HotkeyContext::Modal] {
+                lines.push(Line::from(Span::styled(format!(" {:?} ", context), Style::default().fg(theme::PURPLE).add_modifier(Modifier::BOLD))));
+                for b in BINDINGS.iter().filter(|b| b.context == context) {
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("{:>12}", b.key), Style::default().fg(theme::BLUE).add_modifier(Modifier::BOLD)),
+                        Span::raw("  "), Span::raw(b.label),
+                    ]));
+                }
+            }
+            frame.render_widget(Paragraph::new(lines).block(block.title(" Help / hotkeys ")).wrap(Wrap { trim: false }), area);
+        }
+        ModalState::AddServers { input, title, .. } => frame.render_widget(
+            Paragraph::new(input.as_str()).block(block.title(format!(" {title} · Ctrl+Enter preview · Esc cancel "))).wrap(Wrap { trim: false }), area),
+        ModalState::ServerDetails { title, body } => frame.render_widget(Paragraph::new(body.as_str()).block(block.title(format!(" {title} "))).wrap(Wrap { trim: false }), area),
+        ModalState::EditServer { input, .. } => frame.render_widget(
+            Paragraph::new(input.as_str()).block(block.title(" Edit server · one URI/config · Ctrl+Enter save · Esc cancel ")).wrap(Wrap { trim: false }), area),
+        ModalState::ConfirmDelete => frame.render_widget(Paragraph::new("Delete cursor server? Enter confirms, Esc cancels.").block(block.title(" Confirm delete ")), area),
+        ModalState::NewGroup { name, subscription, url, field } => frame.render_widget(
+            Paragraph::new(format!(
+                "Name: {name}\nKind: {}\nURL: {url}\n\nField: {} · Tab switches field · Alt+Space toggles kind · Ctrl+Enter saves",
+                if *subscription { "subscription" } else { "manual" },
+                if *field == 0 { "name" } else { "url" },
+            )).block(block.title(" New group ")), area),
+        ModalState::RenameGroup { name, .. } => frame.render_widget(
+            Paragraph::new(format!("Name: {name}\n\nType a new name · Ctrl+Enter saves · Esc cancels")).block(block.title(" Rename group ")), area),
+        ModalState::GroupManager { index } => {
+            let body = state.groups.iter().enumerate().map(|(i, g)| {
+                format!("{} {:>2}. {} · {:?} · {} srv · rev {}", if i == *index { ">" } else { " " }, i + 1, g.name, g.kind, g.server_count, g.revision)
+            }).collect::<Vec<_>>().join("\n");
+            frame.render_widget(Paragraph::new(format!("{body}\n\n↑↓ select · Shift+↑↓ / KJ reorder · Enter switch · N new · e rename · D delete · Esc close")).block(block.title(" Groups ")), area);
+        }
+        ModalState::ProfileManager { index } => {
+            let body = state.profiles.iter().enumerate().map(|(i, p)| {
+                format!("{} {} · {:?} · final {:?}{}", if i == *index { ">" } else { " " }, p.name, p.mode, p.final_outbound, if p.active { "  [active]" } else { "" })
+            }).collect::<Vec<_>>().join("\n");
+            frame.render_widget(Paragraph::new(format!("{body}\n\n↑↓ select · Enter activate · N new · e edit · r rules · D delete · Esc close")).block(block.title(" Profiles ")), area);
+        }
+        ModalState::ProfileEdit { profile_id, name, mode, final_outbound, field } => {
+            let active = match *field { 0 => "name", 1 => "mode", _ => "final" };
+            let title = if profile_id.is_some() { " Edit profile " } else { " New profile " };
+            frame.render_widget(Paragraph::new(format!(
+                "Name: {name}\nMode: {mode:?}\nFinal outbound: {final_outbound:?}\n\nField: {active} · Tab switches · ←/→ changes enum · Ctrl+Enter saves"
+            )).block(block.title(title)), area);
+        }
+        ModalState::SplitRules { profile_name, rules, index, .. } => {
+            let body = rules.iter().enumerate().map(|(i, r)| format!(
+                "{} {:>2}. [{}] {:?}/{:?}  {}",
+                if i == *index { ">" } else { " " }, i + 1, if r.enabled { "x" } else { " " }, r.action, r.kind, r.value
+            )).collect::<Vec<_>>().join("\n");
+            let body = if body.is_empty() { "(no rules)".into() } else { body };
+            frame.render_widget(Paragraph::new(format!(
+                "{body}\n\nFirst match wins. ↑↓ select · a add · e edit · Space enable/disable · D delete · Esc close"
+            )).block(block.title(format!(" Split rules · {profile_name} "))).wrap(Wrap { trim: false }), area);
+        }
+        ModalState::SplitRuleEdit { rule_id, action, kind, value, enabled, field, .. } => {
+            let active = match *field { 0 => "action", 1 => "kind", 2 => "value", _ => "enabled" };
+            let title = if rule_id.is_some() { " Edit split rule " } else { " New split rule " };
+            frame.render_widget(Paragraph::new(format!(
+                "Action: {action:?}\nKind: {kind:?}\nValue: {value}\nEnabled: {}\n\nField: {active} · Tab switches · ←/→ changes enum · Space toggles enabled · Ctrl+Enter saves",
+                if *enabled { "yes" } else { "no" }
+            )).block(block.title(title)).wrap(Wrap { trim: false }), area);
+        }
+        ModalState::Service { snapshot, index } => {
+            let status = if !snapshot.supported { "unsupported" } else if snapshot.running { "running" } else if snapshot.installed { "installed / stopped" } else { "not installed" };
+            let actions = service_actions(snapshot);
+            let action_lines = if actions.is_empty() {
+                "  No service actions are available on this platform.".to_owned()
+            } else {
+                actions.iter().enumerate().map(|(i, (label, _))| format!("{} {}", if i == *index { ">" } else { " " }, label)).collect::<Vec<_>>().join("\n")
+            };
+            let program = snapshot.program.as_deref().unwrap_or("-");
+            let expected = snapshot.expected_program.as_deref().unwrap_or("-");
+            let note = snapshot.message.as_deref().unwrap_or("");
+            frame.render_widget(Paragraph::new(format!(
+                "State: {status}\nAutostart: {}\nInstalled program: {program}\nExpected program:  {expected}\n{}\n\n{action_lines}\n\n↑↓ select · Enter action · r refresh · Esc close",
+                if snapshot.autostart { "on" } else { "off" }, note
+            )).block(block.title(" Service / daemon ")).wrap(Wrap { trim: false }), area);
+        }
+
+        ModalState::Connections { flows, error } => {
+            let slots = state.runtime.applied.connections.iter().map(|c| format!(
+                "{} {} · {}{}", if c.primary { "PRIMARY" } else { "AUX" }, c.server_id, c.socks_addr, if c.share_lan { " · LAN" } else { "" }
+            )).collect::<Vec<_>>().join("\n");
+            let live = flows.iter().take(80).map(|flow| {
+                let target = flow.host.as_deref().or(flow.destination.as_deref()).unwrap_or("-");
+                let process = flow.process.as_deref().map_or(String::new(), |value| format!(" · {value}"));
+                format!("{:?} {:<4} {} -> {} · ↑{} ↓{}{}", flow.slot, flow.network.as_deref().unwrap_or("-"), flow.source.as_deref().unwrap_or("-"), target, flow.upload, flow.download, process)
+            }).collect::<Vec<_>>().join("\n");
+            let error_line = error.as_deref().map_or(String::new(), |value| format!("\nController: {value}\n"));
+            let body = format!(
+                "Runtime slots:\n{}\n{}\nLive sing-box flows (refresh 1s):\n{}\n\nr refresh · Esc close",
+                if slots.is_empty() { "(none)" } else { &slots }, error_line, if live.is_empty() { "(none)" } else { &live }
+            );
+            frame.render_widget(Paragraph::new(body).block(block.title(" Active connections / live flows ")).wrap(Wrap { trim: false }), area);
+        }
+        ModalState::Info { body } => frame.render_widget(Paragraph::new(body.as_str()).block(block.title(" Runtime / backend info ")).wrap(Wrap { trim: false }), area),
+        ModalState::ImportPreview { format, valid, invalid, duplicates, warnings, .. } => {
+            let warning_text = if warnings.is_empty() { "none".into() } else { warnings.iter().take(12).map(|x| format!("• {x}")).collect::<Vec<_>>().join("\n") };
+            frame.render_widget(Paragraph::new(format!(
+                "Detected: {format}\nValid: {valid}\nDuplicates: {duplicates}\nInvalid: {invalid}\n\nMapping / repair warnings:\n{warning_text}\n\nEnter applies atomically · Esc cancels"
+            )).block(block.title(" Import preview ")).wrap(Wrap { trim: false }), area);
+        }
+        ModalState::TunAuthorization { message } => frame.render_widget(Paragraph::new(format!("{message}\n\nThe normal daemon stays unprivileged; only the TUN sidecar/helper may elevate.\nEsc closes this message.")).block(block.title(" TUN authorization ")).wrap(Wrap { trim: false }), area),
+        ModalState::QuitRuntime => frame.render_widget(Paragraph::new("Embedded mode owns the running sing-box processes.\n\nEnter / Ctrl+S  stop runtime and quit safely\nEsc             cancel\n\nLeaving runtime behind is intentionally unavailable without a successful daemon handoff.").block(block.title(" Runtime is active ")).wrap(Wrap { trim: false }), area),
+        ModalState::Error { message } => frame.render_widget(Paragraph::new(message.as_str()).block(block.title(" Error ")).wrap(Wrap { trim: false }), area),
+    }
 }

@@ -2,9 +2,10 @@ use crate::wire::*;
 use futures_util::StreamExt;
 use neko_control::AppService;
 use neko_domain::{
-    CatalogSnapshot, DiagnosticsSnapshot, EventEnvelope, GroupId, GroupKind, GroupSummary,
-    ImportApplyResult, ImportPreview, InfoSnapshot, Profile, PublicError, RuntimeSnapshot,
-    ServerDetails, ServerId, SourceKind, StatusSnapshot,
+    CatalogSnapshot, DiagnosticsSnapshot, Event, EventEnvelope, GroupId, GroupKind, GroupSummary,
+    ImportApplyResult, ImportPreview, InfoSnapshot, OperationId, OperationSnapshot, Profile,
+    ProfileId, PublicError, RuntimeFlowSummary, RuntimeSnapshot, ServerDetails, ServerId,
+    ServiceAction, ServiceSnapshot, SourceKind, StatusSnapshot, SystemProxySnapshot,
 };
 use reqwest::Method;
 use serde::{Serialize, de::DeserializeOwned};
@@ -31,6 +32,7 @@ impl EventStream {
         self.rx.recv().await
     }
 }
+
 impl RemoteClient {
     pub fn new(base: String, token: String) -> Result<Self, PublicError> {
         let http = reqwest::Client::builder()
@@ -67,7 +69,7 @@ impl RemoteClient {
         if !res.status().is_success() {
             let status = res.status();
             return match res.json::<PublicError>().await {
-                Ok(e) => Err(e),
+                Ok(error) => Err(error),
                 Err(_) => Err(PublicError::new(
                     neko_domain::ErrorCode::Internal,
                     format!("daemon API returned {status}"),
@@ -108,6 +110,7 @@ impl RemoteClient {
         }
     }
 }
+
 impl Client {
     pub async fn info(&self) -> Result<InfoSnapshot, PublicError> {
         match self {
@@ -139,6 +142,110 @@ impl Client {
             Self::Remote(r) => r.request(Method::GET, "/v1/profiles", None).await,
         }
     }
+    pub async fn set_active_profile(&self, profile_id: ProfileId) -> Result<Profile, PublicError> {
+        match self {
+            Self::Embedded(a) => a.set_active_profile(profile_id).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    "/v1/profiles/active",
+                    Some(value(&ProfileAction { profile_id })?),
+                )
+                .await
+            }
+        }
+    }
+    pub async fn create_profile(
+        &self,
+        name: String,
+        mode: neko_domain::ProfileMode,
+        final_outbound: neko_domain::RuleAction,
+    ) -> Result<Profile, PublicError> {
+        match self {
+            Self::Embedded(a) => a.create_profile(name, mode, final_outbound).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    "/v1/profiles",
+                    Some(value(&ProfileDraft {
+                        name,
+                        mode,
+                        final_outbound,
+                    })?),
+                )
+                .await
+            }
+        }
+    }
+    pub async fn update_profile(
+        &self,
+        profile_id: ProfileId,
+        name: String,
+        mode: neko_domain::ProfileMode,
+        final_outbound: neko_domain::RuleAction,
+    ) -> Result<Profile, PublicError> {
+        match self {
+            Self::Embedded(a) => {
+                a.update_profile(profile_id, name, mode, final_outbound)
+                    .await
+            }
+            Self::Remote(r) => {
+                r.request(
+                    Method::PATCH,
+                    &format!("/v1/profiles/{profile_id}"),
+                    Some(value(&ProfileDraft {
+                        name,
+                        mode,
+                        final_outbound,
+                    })?),
+                )
+                .await
+            }
+        }
+    }
+    pub async fn delete_profile(&self, profile_id: ProfileId) -> Result<(), PublicError> {
+        match self {
+            Self::Embedded(a) => a.delete_profile(profile_id).await,
+            Self::Remote(r) => {
+                r.unit(Method::DELETE, &format!("/v1/profiles/{profile_id}"), None)
+                    .await
+            }
+        }
+    }
+    pub async fn split_rules(
+        &self,
+        profile_id: ProfileId,
+    ) -> Result<Vec<neko_domain::SplitRule>, PublicError> {
+        match self {
+            Self::Embedded(a) => a.split_rules(profile_id).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::GET,
+                    &format!("/v1/profiles/{profile_id}/rules"),
+                    None,
+                )
+                .await
+            }
+        }
+    }
+    pub async fn replace_split_rules(
+        &self,
+        profile_id: ProfileId,
+        rules: Vec<neko_domain::SplitRule>,
+    ) -> Result<Vec<neko_domain::SplitRule>, PublicError> {
+        match self {
+            Self::Embedded(a) => a.replace_split_rules(profile_id, rules).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::PUT,
+                    &format!("/v1/profiles/{profile_id}/rules"),
+                    Some(value(&ReplaceRules { rules })?),
+                )
+                .await
+            }
+        }
+    }
+
     pub async fn create_group(
         &self,
         name: String,
@@ -156,6 +263,57 @@ impl Client {
                         kind,
                         subscription_url,
                     })?),
+                )
+                .await
+            }
+        }
+    }
+    pub async fn rename_group(
+        &self,
+        group_id: GroupId,
+        name: String,
+        expected_revision: u64,
+    ) -> Result<GroupSummary, PublicError> {
+        match self {
+            Self::Embedded(a) => a.rename_group(group_id, name, expected_revision).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::PATCH,
+                    &format!("/v1/groups/{group_id}"),
+                    Some(value(&RenameGroup {
+                        name,
+                        expected_revision,
+                    })?),
+                )
+                .await
+            }
+        }
+    }
+    pub async fn delete_group(
+        &self,
+        group_id: GroupId,
+        expected_revision: u64,
+    ) -> Result<(), PublicError> {
+        match self {
+            Self::Embedded(a) => a.delete_group(group_id, expected_revision).await,
+            Self::Remote(r) => {
+                r.unit(
+                    Method::DELETE,
+                    &format!("/v1/groups/{group_id}"),
+                    Some(value(&DeleteGroup { expected_revision })?),
+                )
+                .await
+            }
+        }
+    }
+    pub async fn reorder_groups(&self, ordered_ids: Vec<GroupId>) -> Result<(), PublicError> {
+        match self {
+            Self::Embedded(a) => a.reorder_groups(ordered_ids).await,
+            Self::Remote(r) => {
+                r.unit(
+                    Method::POST,
+                    "/v1/groups/reorder",
+                    Some(value(&ReorderGroups { ordered_ids })?),
                 )
                 .await
             }
@@ -196,6 +354,32 @@ impl Client {
             }
         }
     }
+    pub async fn update_server_from_text(
+        &self,
+        group_id: GroupId,
+        id: ServerId,
+        expected_revision: u64,
+        text: String,
+    ) -> Result<ServerDetails, PublicError> {
+        match self {
+            Self::Embedded(a) => {
+                a.update_server_from_text(group_id, id, expected_revision, text)
+                    .await
+            }
+            Self::Remote(r) => {
+                r.request(
+                    Method::PATCH,
+                    &format!("/v1/servers/{id}"),
+                    Some(value(&UpdateServerText {
+                        group_id,
+                        expected_revision,
+                        text,
+                    })?),
+                )
+                .await
+            }
+        }
+    }
     pub async fn delete_server(
         &self,
         group_id: GroupId,
@@ -216,6 +400,102 @@ impl Client {
             }
         }
     }
+    pub async fn reorder_servers(
+        &self,
+        group_id: GroupId,
+        expected_revision: u64,
+        ordered_ids: Vec<ServerId>,
+    ) -> Result<u64, PublicError> {
+        match self {
+            Self::Embedded(a) => {
+                a.reorder_servers(group_id, ordered_ids, expected_revision)
+                    .await
+            }
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    "/v1/servers/reorder",
+                    Some(value(&ReorderAction {
+                        group_id,
+                        expected_revision,
+                        ordered_ids,
+                    })?),
+                )
+                .await
+            }
+        }
+    }
+    pub async fn dedupe_group(
+        &self,
+        group_id: GroupId,
+        expected_revision: u64,
+    ) -> Result<BulkResult, PublicError> {
+        match self {
+            Self::Embedded(a) => {
+                let (changed, revision) = a.dedupe_group(group_id, expected_revision).await?;
+                Ok(BulkResult { changed, revision })
+            }
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    "/v1/groups/dedupe",
+                    Some(value(&BulkGroupAction {
+                        group_id,
+                        expected_revision,
+                    })?),
+                )
+                .await
+            }
+        }
+    }
+    pub async fn drop_unavailable(
+        &self,
+        group_id: GroupId,
+        expected_revision: u64,
+    ) -> Result<BulkResult, PublicError> {
+        match self {
+            Self::Embedded(a) => {
+                let (changed, revision) = a.drop_unavailable(group_id, expected_revision).await?;
+                Ok(BulkResult { changed, revision })
+            }
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    "/v1/groups/drop-unavailable",
+                    Some(value(&BulkGroupAction {
+                        group_id,
+                        expected_revision,
+                    })?),
+                )
+                .await
+            }
+        }
+    }
+    pub async fn dedupe_all(&self) -> Result<usize, PublicError> {
+        match self {
+            Self::Embedded(a) => a.dedupe_all().await,
+            Self::Remote(r) => r.request(Method::POST, "/v1/groups/dedupe-all", None).await,
+        }
+    }
+    pub async fn group_uris(&self, group_id: GroupId) -> Result<GroupUris, PublicError> {
+        match self {
+            Self::Embedded(a) => {
+                let (text, skipped) = a.group_uris(group_id).await?;
+                Ok(GroupUris { text, skipped })
+            }
+            Self::Remote(r) => {
+                r.request(Method::GET, &format!("/v1/groups/{group_id}/uris"), None)
+                    .await
+            }
+        }
+    }
+    pub async fn export_json_v1(&self) -> Result<String, PublicError> {
+        match self {
+            Self::Embedded(a) => a.export_json_v1().await,
+            Self::Remote(r) => r.request(Method::GET, "/v1/export/json", None).await,
+        }
+    }
+
     pub async fn preview_import(
         &self,
         text: String,
@@ -260,6 +540,32 @@ impl Client {
             }
         }
     }
+    pub async fn start_refresh_subscription(
+        &self,
+        id: GroupId,
+    ) -> Result<OperationSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.start_refresh_subscription(id).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    &format!("/v1/subscriptions/groups/{id}/refresh/start"),
+                    None,
+                )
+                .await
+            }
+        }
+    }
+    pub async fn start_refresh_all_subscriptions(&self) -> Result<OperationSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.start_refresh_all_subscriptions().await,
+            Self::Remote(r) => {
+                r.request(Method::POST, "/v1/subscriptions/refresh-all/start", None)
+                    .await
+            }
+        }
+    }
+
     pub async fn refresh_subscription(&self, id: GroupId) -> Result<(), PublicError> {
         match self {
             Self::Embedded(a) => a.refresh_subscription(id).await.map(|_| ()),
@@ -275,6 +581,16 @@ impl Client {
             }
         }
     }
+    pub async fn refresh_all_subscriptions(&self) -> Result<usize, PublicError> {
+        match self {
+            Self::Embedded(a) => a.refresh_all_subscriptions().await,
+            Self::Remote(r) => {
+                r.request(Method::POST, "/v1/subscriptions/refresh-all", None)
+                    .await
+            }
+        }
+    }
+
     pub async fn select_server(&self, id: ServerId) -> Result<(), PublicError> {
         match self {
             Self::Embedded(a) => a.select_server(id).await,
@@ -334,32 +650,202 @@ impl Client {
             }
         }
     }
+    pub async fn toggle_tun(&self) -> Result<RuntimeSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.toggle_tun().await,
+            Self::Remote(r) => r.request(Method::POST, "/v1/runtime/tun", None).await,
+        }
+    }
+    pub async fn set_system_proxy(
+        &self,
+        enabled: bool,
+    ) -> Result<SystemProxySnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.set_system_proxy(enabled).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    "/v1/system-proxy",
+                    Some(value(&SystemProxyAction { enabled })?),
+                )
+                .await
+            }
+        }
+    }
     pub async fn stop_runtime(&self) -> Result<RuntimeSnapshot, PublicError> {
         match self {
             Self::Embedded(a) => a.stop_runtime().await,
             Self::Remote(r) => r.request(Method::POST, "/v1/runtime/stop", None).await,
         }
     }
-    pub async fn latency_current(&self) -> Result<(), PublicError> {
+    pub async fn start_latency_current(&self) -> Result<OperationSnapshot, PublicError> {
         match self {
-            Self::Embedded(a) => a.latency_current().await,
+            Self::Embedded(a) => a.start_latency_current().await,
             Self::Remote(r) => {
-                r.unit(Method::POST, "/v1/tests/latency-current", None)
+                r.request(
+                    Method::POST,
+                    "/v1/tests",
+                    Some(value(&StartTest {
+                        mode: TestModeWire::Latency,
+                        scope: TestScopeWire::CurrentGroup,
+                        server_id: None,
+                    })?),
+                )
+                .await
+            }
+        }
+    }
+    pub async fn start_latency_all(&self) -> Result<OperationSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.start_latency_all().await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    "/v1/tests",
+                    Some(value(&StartTest {
+                        mode: TestModeWire::Latency,
+                        scope: TestScopeWire::AllGroups,
+                        server_id: None,
+                    })?),
+                )
+                .await
+            }
+        }
+    }
+    pub async fn start_speed_connected(
+        &self,
+        id: ServerId,
+    ) -> Result<OperationSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.start_speed_connected(id).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    "/v1/tests",
+                    Some(value(&StartTest {
+                        mode: TestModeWire::Speed,
+                        scope: TestScopeWire::Server,
+                        server_id: Some(id),
+                    })?),
+                )
+                .await
+            }
+        }
+    }
+    pub async fn start_speed_all_connected(&self) -> Result<OperationSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.start_speed_all_connected().await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    "/v1/tests",
+                    Some(value(&StartTest {
+                        mode: TestModeWire::Speed,
+                        scope: TestScopeWire::ActiveConnections,
+                        server_id: None,
+                    })?),
+                )
+                .await
+            }
+        }
+    }
+    pub async fn operation(&self, id: OperationId) -> Result<OperationSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.operation(id).await,
+            Self::Remote(r) => {
+                r.request(Method::GET, &format!("/v1/operations/{id}"), None)
                     .await
             }
         }
     }
+    pub async fn cancel_operation(
+        &self,
+        id: OperationId,
+    ) -> Result<OperationSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.cancel_operation(id).await,
+            Self::Remote(r) => {
+                r.request(Method::POST, &format!("/v1/operations/{id}/cancel"), None)
+                    .await
+            }
+        }
+    }
+
+    pub async fn latency_current(&self) -> Result<usize, PublicError> {
+        match self {
+            Self::Embedded(a) => a.latency_current().await,
+            Self::Remote(r) => {
+                r.request(Method::POST, "/v1/tests/latency-current", None)
+                    .await
+            }
+        }
+    }
+    pub async fn latency_all(&self) -> Result<usize, PublicError> {
+        match self {
+            Self::Embedded(a) => a.latency_all().await,
+            Self::Remote(r) => r.request(Method::POST, "/v1/tests/latency-all", None).await,
+        }
+    }
+    pub async fn speed_connected(&self, id: ServerId) -> Result<(), PublicError> {
+        match self {
+            Self::Embedded(a) => a.speed_connected(id).await,
+            Self::Remote(r) => {
+                r.unit(
+                    Method::POST,
+                    "/v1/tests/speed-connected",
+                    Some(value(&ServerAction { server_id: id })?),
+                )
+                .await
+            }
+        }
+    }
+    pub async fn speed_all_connected(&self) -> Result<usize, PublicError> {
+        match self {
+            Self::Embedded(a) => a.speed_all_connected().await,
+            Self::Remote(r) => {
+                r.request(Method::POST, "/v1/tests/speed-all-connected", None)
+                    .await
+            }
+        }
+    }
+    pub async fn runtime_flows(&self) -> Result<Vec<RuntimeFlowSummary>, PublicError> {
+        match self {
+            Self::Embedded(a) => a.runtime_flows().await,
+            Self::Remote(r) => r.request(Method::GET, "/v1/runtime/flows", None).await,
+        }
+    }
+
+    pub async fn service_status(&self) -> Result<ServiceSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.service_status().await,
+            Self::Remote(r) => r.request(Method::GET, "/v1/service", None).await,
+        }
+    }
+    pub async fn service_action(
+        &self,
+        action: ServiceAction,
+    ) -> Result<ServiceSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.service_action(action).await,
+            Self::Remote(r) => {
+                r.request(Method::POST, "/v1/service/action", Some(value(&action)?))
+                    .await
+            }
+        }
+    }
+
     pub async fn diagnostics(&self) -> Result<DiagnosticsSnapshot, PublicError> {
         match self {
             Self::Embedded(a) => Ok(a.diagnostics().await),
             Self::Remote(r) => r.request(Method::GET, "/v1/doctor/summary", None).await,
         }
     }
+
     pub async fn events(&self) -> Result<EventStream, PublicError> {
         let (tx, rx) = mpsc::channel(512);
         match self {
-            Self::Embedded(a) => {
-                let mut sub = a.events().subscribe().await.receiver;
+            Self::Embedded(app) => {
+                let mut sub = app.events().subscribe().await.receiver;
                 tokio::spawn(async move {
                     while let Ok(env) = sub.recv().await {
                         if tx.send(env).await.is_err() {
@@ -368,15 +854,16 @@ impl Client {
                     }
                 });
             }
-            Self::Remote(r) => {
-                let r = r.clone();
+            Self::Remote(remote) => {
+                let remote = remote.clone();
                 tokio::spawn(async move {
                     let mut last_event_id: Option<String> = None;
+                    let mut current_instance: Option<String> = None;
                     loop {
-                        let mut req = r
+                        let mut req = remote
                             .http
-                            .get(format!("{}/v1/events", r.base))
-                            .bearer_auth(&r.token);
+                            .get(format!("{}/v1/events", remote.base))
+                            .bearer_auth(&remote.token);
                         if let Some(id) = last_event_id.as_deref() {
                             req = req.header(
                                 reqwest::header::HeaderName::from_static("last-event-id"),
@@ -385,21 +872,17 @@ impl Client {
                         }
                         let res = match req.send().await {
                             Ok(res) if res.status().is_success() => res,
-                            Ok(_) | Err(_) => {
+                            _ => {
                                 tokio::time::sleep(Duration::from_millis(500)).await;
                                 continue;
                             }
                         };
                         let mut stream = res.bytes_stream();
                         let mut buffer = String::new();
-                        let mut disconnected = false;
                         while let Some(chunk) = stream.next().await {
                             let chunk = match chunk {
-                                Ok(v) => v,
-                                Err(_) => {
-                                    disconnected = true;
-                                    break;
-                                }
+                                Ok(value) => value,
+                                Err(_) => break,
                             };
                             buffer.push_str(&String::from_utf8_lossy(&chunk));
                             while let Some(pos) = buffer.find("\n\n") {
@@ -413,8 +896,26 @@ impl Client {
                                         if let Ok(env) =
                                             serde_json::from_str::<EventEnvelope>(data.trim())
                                         {
-                                            last_event_id =
-                                                Some(format!("{}:{}", env.instance_id, env.seq));
+                                            let instance = env.instance_id.to_string();
+                                            if current_instance
+                                                .as_ref()
+                                                .is_some_and(|known| known != &instance)
+                                            {
+                                                last_event_id = None;
+                                                let resync = EventEnvelope {
+                                                    instance_id: env.instance_id,
+                                                    seq: env.seq,
+                                                    at_ms: env.at_ms,
+                                                    event: Event::ResyncRequired {
+                                                        reason: "backend instance changed".into(),
+                                                    },
+                                                };
+                                                if tx.send(resync).await.is_err() {
+                                                    return;
+                                                }
+                                            }
+                                            current_instance = Some(instance.clone());
+                                            last_event_id = Some(format!("{instance}:{}", env.seq));
                                             if tx.send(env).await.is_err() {
                                                 return;
                                             }
@@ -423,7 +924,7 @@ impl Client {
                                 }
                             }
                         }
-                        if !disconnected && tx.is_closed() {
+                        if tx.is_closed() {
                             return;
                         }
                         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -434,8 +935,9 @@ impl Client {
         Ok(EventStream { rx })
     }
 }
-fn value<T: Serialize>(v: &T) -> Result<serde_json::Value, PublicError> {
-    serde_json::to_value(v).map_err(|e| {
+
+fn value<T: Serialize>(value: &T) -> Result<serde_json::Value, PublicError> {
+    serde_json::to_value(value).map_err(|e| {
         PublicError::new(
             neko_domain::ErrorCode::Internal,
             "request serialization failed",

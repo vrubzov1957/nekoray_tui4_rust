@@ -1,14 +1,19 @@
 use crate::{
     StoredServer, SubscriptionReplaceResult,
     groups::{group_kind_from_db, group_kind_to_db},
-    migrations::{migrate, now_ms},
-    profiles::{profile_mode_from_db, rule_action_from_db},
-    runtime_journal::RuntimePersistedState,
+    migrations::{migrate, now_ms, prepare_migration_backup},
+    profiles::{
+        profile_mode_from_db, profile_mode_to_db, rule_action_from_db, rule_action_to_db,
+        rule_kind_from_db, rule_kind_to_db,
+    },
+    runtime_journal::{
+        RuntimePersistedState, RuntimeSlotPersistedState, SystemProxyPersistedState,
+    },
 };
 use neko_domain::{
-    DesiredRuntime, ErrorCode, GroupId, GroupKind, GroupSummary, Profile, ProfileId, PublicError,
-    RuntimeCompatibility, ServerId, ServerSpec, ServerSummary, Subscription, SubscriptionId,
-    TestStatus,
+    DesiredRuntime, ErrorCode, GroupId, GroupKind, GroupSummary, Profile, ProfileId, ProfileMode,
+    PublicError, RuleAction, RuleId, RuntimeCompatibility, ServerId, ServerSpec, ServerSummary,
+    SplitRule, Subscription, SubscriptionId, TestStatus,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, types::Type};
 use std::{
@@ -60,6 +65,10 @@ enum DbMsg {
         expected_revision: u64,
         reply: Reply<()>,
     },
+    ReorderGroups {
+        ordered_ids: Vec<GroupId>,
+        reply: Reply<()>,
+    },
     ListSubscriptions(Reply<Vec<Subscription>>),
     GetSubscriptionForGroup {
         group_id: GroupId,
@@ -79,6 +88,12 @@ enum DbMsg {
     GetServer {
         server_id: ServerId,
         reply: Reply<Option<StoredServer>>,
+    },
+    UpdateServer {
+        group_id: GroupId,
+        server: StoredServer,
+        expected_revision: u64,
+        reply: Reply<u64>,
     },
     ApplyImport {
         group_id: GroupId,
@@ -113,10 +128,60 @@ enum DbMsg {
         server_id: ServerId,
         reply: Reply<()>,
     },
+    SetActiveProfile {
+        profile_id: ProfileId,
+        reply: Reply<Profile>,
+    },
+    CreateProfile {
+        name: String,
+        mode: ProfileMode,
+        final_outbound: RuleAction,
+        reply: Reply<Profile>,
+    },
+    UpdateProfile {
+        profile_id: ProfileId,
+        name: String,
+        mode: ProfileMode,
+        final_outbound: RuleAction,
+        reply: Reply<Profile>,
+    },
+    DeleteProfile {
+        profile_id: ProfileId,
+        reply: Reply<()>,
+    },
+    ListSplitRules {
+        profile_id: ProfileId,
+        reply: Reply<Vec<SplitRule>>,
+    },
+    ReplaceSplitRules {
+        profile_id: ProfileId,
+        rules: Vec<SplitRule>,
+        reply: Reply<Vec<SplitRule>>,
+    },
+    ReorderServers {
+        group_id: GroupId,
+        ordered_ids: Vec<ServerId>,
+        expected_revision: u64,
+        reply: Reply<u64>,
+    },
+    DedupeGroup {
+        group_id: GroupId,
+        expected_revision: u64,
+        reply: Reply<(usize, u64)>,
+    },
+    DropUnavailable {
+        group_id: GroupId,
+        expected_revision: u64,
+        reply: Reply<(usize, u64)>,
+    },
     LoadRuntimeState(Reply<RuntimePersistedState>),
     SaveRuntimeDesired {
         desired: DesiredRuntime,
         last_error: Option<String>,
+        reply: Reply<()>,
+    },
+    ClearRuntimeDesired {
+        generation: u64,
         reply: Reply<()>,
     },
     PatchLatency {
@@ -124,6 +189,30 @@ enum DbMsg {
         status: TestStatus,
         latency_ms: Option<u32>,
         reply: Reply<u64>,
+    },
+    PatchSpeed {
+        server_id: ServerId,
+        status: TestStatus,
+        down_mbps: Option<f32>,
+        up_mbps: Option<f32>,
+        reply: Reply<u64>,
+    },
+    AddTraffic {
+        server_id: ServerId,
+        up_delta: u64,
+        down_delta: u64,
+        reply: Reply<(u64, u64, u64)>,
+    },
+    LoadRuntimeJournal(Reply<Vec<RuntimeSlotPersistedState>>),
+    ReplaceRuntimeJournal {
+        entries: Vec<RuntimeSlotPersistedState>,
+        reply: Reply<()>,
+    },
+    ClearRuntimeJournal(Reply<()>),
+    LoadSystemProxyJournal(Reply<SystemProxyPersistedState>),
+    SaveSystemProxyJournal {
+        state: SystemProxyPersistedState,
+        reply: Reply<()>,
     },
     ExplainSummaryQuery {
         group_id: GroupId,
@@ -144,6 +233,10 @@ impl DbHandle {
         thread::Builder::new()
             .name("nekotui-db-actor".into())
             .spawn(move || {
+                if let Err(err) = prepare_migration_backup(&path) {
+                    let _ = ready_tx.send(Err(db_error(err)));
+                    return;
+                }
                 let mut conn = match Connection::open(&path) {
                     Ok(conn) => conn,
                     Err(err) => {
@@ -246,6 +339,16 @@ impl DbHandle {
         recv(rx).await
     }
 
+    pub async fn reorder_groups(&self, ordered_ids: Vec<GroupId>) -> Result<(), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ReorderGroups {
+            ordered_ids,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
     pub async fn list_subscriptions(&self) -> Result<Vec<Subscription>, PublicError> {
         let (tx, rx) = oneshot::channel();
         self.send(DbMsg::ListSubscriptions(tx)).await?;
@@ -304,6 +407,23 @@ impl DbHandle {
         let (tx, rx) = oneshot::channel();
         self.send(DbMsg::GetServer {
             server_id,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    pub async fn update_server(
+        &self,
+        group_id: GroupId,
+        server: StoredServer,
+        expected_revision: u64,
+    ) -> Result<u64, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::UpdateServer {
+            group_id,
+            server,
+            expected_revision,
             reply: tx,
         })
         .await?;
@@ -410,6 +530,137 @@ impl DbHandle {
         recv(rx).await
     }
 
+    pub async fn set_active_profile(&self, profile_id: ProfileId) -> Result<Profile, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::SetActiveProfile {
+            profile_id,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    pub async fn create_profile(
+        &self,
+        name: String,
+        mode: ProfileMode,
+        final_outbound: RuleAction,
+    ) -> Result<Profile, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::CreateProfile {
+            name,
+            mode,
+            final_outbound,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    pub async fn update_profile(
+        &self,
+        profile_id: ProfileId,
+        name: String,
+        mode: ProfileMode,
+        final_outbound: RuleAction,
+    ) -> Result<Profile, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::UpdateProfile {
+            profile_id,
+            name,
+            mode,
+            final_outbound,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    pub async fn delete_profile(&self, profile_id: ProfileId) -> Result<(), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::DeleteProfile {
+            profile_id,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    pub async fn list_split_rules(
+        &self,
+        profile_id: ProfileId,
+    ) -> Result<Vec<SplitRule>, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ListSplitRules {
+            profile_id,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    pub async fn replace_split_rules(
+        &self,
+        profile_id: ProfileId,
+        rules: Vec<SplitRule>,
+    ) -> Result<Vec<SplitRule>, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ReplaceSplitRules {
+            profile_id,
+            rules,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    pub async fn reorder_servers(
+        &self,
+        group_id: GroupId,
+        ordered_ids: Vec<ServerId>,
+        expected_revision: u64,
+    ) -> Result<u64, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ReorderServers {
+            group_id,
+            ordered_ids,
+            expected_revision,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    pub async fn dedupe_group(
+        &self,
+        group_id: GroupId,
+        expected_revision: u64,
+    ) -> Result<(usize, u64), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::DedupeGroup {
+            group_id,
+            expected_revision,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    pub async fn drop_unavailable(
+        &self,
+        group_id: GroupId,
+        expected_revision: u64,
+    ) -> Result<(usize, u64), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::DropUnavailable {
+            group_id,
+            expected_revision,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
     pub async fn load_runtime_state(&self) -> Result<RuntimePersistedState, PublicError> {
         let (tx, rx) = oneshot::channel();
         self.send(DbMsg::LoadRuntimeState(tx)).await?;
@@ -431,6 +682,40 @@ impl DbHandle {
         recv(rx).await
     }
 
+    pub async fn clear_runtime_desired(&self, generation: u64) -> Result<(), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ClearRuntimeDesired {
+            generation,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    pub async fn load_runtime_journal(
+        &self,
+    ) -> Result<Vec<RuntimeSlotPersistedState>, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::LoadRuntimeJournal(tx)).await?;
+        recv(rx).await
+    }
+
+    pub async fn replace_runtime_journal(
+        &self,
+        entries: Vec<RuntimeSlotPersistedState>,
+    ) -> Result<(), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ReplaceRuntimeJournal { entries, reply: tx })
+            .await?;
+        recv(rx).await
+    }
+
+    pub async fn clear_runtime_journal(&self) -> Result<(), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ClearRuntimeJournal(tx)).await?;
+        recv(rx).await
+    }
+
     pub async fn patch_latency(
         &self,
         server_id: ServerId,
@@ -445,6 +730,60 @@ impl DbHandle {
             reply: tx,
         })
         .await?;
+        recv(rx).await
+    }
+
+    pub async fn patch_speed(
+        &self,
+        server_id: ServerId,
+        status: TestStatus,
+        down_mbps: Option<f32>,
+        up_mbps: Option<f32>,
+    ) -> Result<u64, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::PatchSpeed {
+            server_id,
+            status,
+            down_mbps,
+            up_mbps,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    pub async fn add_traffic(
+        &self,
+        server_id: ServerId,
+        up_delta: u64,
+        down_delta: u64,
+    ) -> Result<(u64, u64, u64), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::AddTraffic {
+            server_id,
+            up_delta,
+            down_delta,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    pub async fn load_system_proxy_journal(
+        &self,
+    ) -> Result<SystemProxyPersistedState, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::LoadSystemProxyJournal(tx)).await?;
+        recv(rx).await
+    }
+
+    pub async fn save_system_proxy_journal(
+        &self,
+        state: SystemProxyPersistedState,
+    ) -> Result<(), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::SaveSystemProxyJournal { state, reply: tx })
+            .await?;
         recv(rx).await
     }
 
@@ -495,6 +834,9 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
             expected_revision,
             reply,
         } => send_reply(reply, delete_group(conn, id, expected_revision)),
+        DbMsg::ReorderGroups { ordered_ids, reply } => {
+            send_reply(reply, reorder_groups(conn, ordered_ids))
+        }
         DbMsg::ListSubscriptions(reply) => send_reply(reply, list_subscriptions(conn)),
         DbMsg::GetSubscriptionForGroup { group_id, reply } => {
             send_reply(reply, get_subscription_for_group(conn, group_id))
@@ -513,6 +855,15 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
             send_reply(reply, list_summaries(conn, group_id))
         }
         DbMsg::GetServer { server_id, reply } => send_reply(reply, get_server(conn, server_id)),
+        DbMsg::UpdateServer {
+            group_id,
+            server,
+            expected_revision,
+            reply,
+        } => send_reply(
+            reply,
+            update_server(conn, group_id, server, expected_revision),
+        ),
         DbMsg::ApplyImport {
             group_id,
             expected_revision,
@@ -561,6 +912,55 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
             server_id,
             reply,
         } => send_reply(reply, save_selection(conn, profile_id, group_id, server_id)),
+        DbMsg::SetActiveProfile { profile_id, reply } => {
+            send_reply(reply, set_active_profile(conn, profile_id))
+        }
+        DbMsg::CreateProfile {
+            name,
+            mode,
+            final_outbound,
+            reply,
+        } => send_reply(reply, create_profile(conn, name, mode, final_outbound)),
+        DbMsg::UpdateProfile {
+            profile_id,
+            name,
+            mode,
+            final_outbound,
+            reply,
+        } => send_reply(
+            reply,
+            update_profile(conn, profile_id, name, mode, final_outbound),
+        ),
+        DbMsg::DeleteProfile { profile_id, reply } => {
+            send_reply(reply, delete_profile(conn, profile_id))
+        }
+        DbMsg::ListSplitRules { profile_id, reply } => {
+            send_reply(reply, list_split_rules(conn, profile_id))
+        }
+        DbMsg::ReplaceSplitRules {
+            profile_id,
+            rules,
+            reply,
+        } => send_reply(reply, replace_split_rules(conn, profile_id, rules)),
+        DbMsg::ReorderServers {
+            group_id,
+            ordered_ids,
+            expected_revision,
+            reply,
+        } => send_reply(
+            reply,
+            reorder_servers(conn, group_id, ordered_ids, expected_revision),
+        ),
+        DbMsg::DedupeGroup {
+            group_id,
+            expected_revision,
+            reply,
+        } => send_reply(reply, dedupe_group(conn, group_id, expected_revision)),
+        DbMsg::DropUnavailable {
+            group_id,
+            expected_revision,
+            reply,
+        } => send_reply(reply, drop_unavailable(conn, group_id, expected_revision)),
         DbMsg::LoadRuntimeState(reply) => send_reply(reply, load_runtime_state(conn)),
         DbMsg::SaveRuntimeDesired {
             desired,
@@ -570,12 +970,40 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
             reply,
             save_runtime_desired(conn, &desired, last_error.as_deref()),
         ),
+        DbMsg::ClearRuntimeDesired { generation, reply } => {
+            send_reply(reply, clear_runtime_desired(conn, generation))
+        }
+        DbMsg::LoadRuntimeJournal(reply) => send_reply(reply, load_runtime_journal(conn)),
+        DbMsg::ReplaceRuntimeJournal { entries, reply } => {
+            send_reply(reply, replace_runtime_journal(conn, &entries))
+        }
+        DbMsg::ClearRuntimeJournal(reply) => send_reply(reply, clear_runtime_journal(conn)),
         DbMsg::PatchLatency {
             server_id,
             status,
             latency_ms,
             reply,
         } => send_reply(reply, patch_latency(conn, server_id, status, latency_ms)),
+        DbMsg::PatchSpeed {
+            server_id,
+            status,
+            down_mbps,
+            up_mbps,
+            reply,
+        } => send_reply(
+            reply,
+            patch_speed(conn, server_id, status, down_mbps, up_mbps),
+        ),
+        DbMsg::AddTraffic {
+            server_id,
+            up_delta,
+            down_delta,
+            reply,
+        } => send_reply(reply, add_traffic(conn, server_id, up_delta, down_delta)),
+        DbMsg::LoadSystemProxyJournal(reply) => send_reply(reply, load_system_proxy_journal(conn)),
+        DbMsg::SaveSystemProxyJournal { state, reply } => {
+            send_reply(reply, save_system_proxy_journal(conn, &state))
+        }
         DbMsg::ExplainSummaryQuery { group_id, reply } => {
             send_reply(reply, explain_summary_query(conn, group_id))
         }
@@ -704,11 +1132,13 @@ fn row_group(row: &Row<'_>) -> rusqlite::Result<GroupSummary> {
     })
 }
 
-const GROUP_SELECT: &str = "SELECT g.id,g.name,g.kind,g.revision,COUNT(s.id),g.traffic_up_total,g.traffic_down_total,sub.last_update_at,sub.last_error FROM groups g LEFT JOIN servers s ON s.group_id=g.id LEFT JOIN subscriptions sub ON sub.group_id=g.id GROUP BY g.id,g.name,g.kind,g.revision,g.traffic_up_total,g.traffic_down_total,sub.last_update_at,sub.last_error";
+const GROUP_SELECT: &str = "SELECT g.id,g.name,g.kind,g.revision,COUNT(s.id),g.traffic_up_total,g.traffic_down_total,sub.last_update_at,sub.last_error FROM groups g LEFT JOIN servers s ON s.group_id=g.id LEFT JOIN subscriptions sub ON sub.group_id=g.id GROUP BY g.id,g.name,g.kind,g.revision,g.traffic_up_total,g.traffic_down_total,sub.last_update_at,sub.last_error,g.sort_order,g.created_at";
 
 fn list_groups(conn: &Connection) -> Result<Vec<GroupSummary>, PublicError> {
     let mut stmt = conn
-        .prepare(&format!("{GROUP_SELECT} ORDER BY g.created_at,g.id"))
+        .prepare(&format!(
+            "{GROUP_SELECT} ORDER BY g.sort_order,g.created_at,g.id"
+        ))
         .map_err(db_error)?;
     let rows = stmt.query_map([], row_group).map_err(db_error)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(db_error)
@@ -751,9 +1181,16 @@ fn create_group(
     let tx = conn.transaction().map_err(db_error)?;
     let id = GroupId::new();
     let now = now_ms();
+    let next_sort: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(sort_order), -10) + 10 FROM groups",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
     tx.execute(
-        "INSERT INTO groups(id,name,kind,revision,traffic_up_total,traffic_down_total,created_at,updated_at) VALUES(?1,?2,?3,1,0,0,?4,?4)",
-        params![id.to_string(), name, group_kind_to_db(kind), now],
+        "INSERT INTO groups(id,name,kind,revision,traffic_up_total,traffic_down_total,created_at,updated_at,sort_order) VALUES(?1,?2,?3,1,0,0,?4,?4,?5)",
+        params![id.to_string(), name, group_kind_to_db(kind), now, next_sort],
     )
     .map_err(db_error)?;
     if let Some(url) = subscription_url {
@@ -813,7 +1250,7 @@ fn delete_group(
     let tx = conn.transaction().map_err(db_error)?;
     let replacement: Option<String> = tx
         .query_row(
-            "SELECT id FROM groups WHERE id<>?1 ORDER BY created_at,id LIMIT 1",
+            "SELECT id FROM groups WHERE id<>?1 ORDER BY sort_order,created_at,id LIMIT 1",
             [id.to_string()],
             |row| row.get(0),
         )
@@ -838,6 +1275,52 @@ fn delete_group(
             ErrorCode::StaleRevision,
             "group revision changed",
         ));
+    }
+    tx.commit().map_err(db_error)
+}
+
+fn reorder_groups(conn: &mut Connection, ordered_ids: Vec<GroupId>) -> Result<(), PublicError> {
+    if ordered_ids.is_empty() {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "group reorder cannot be empty",
+        ));
+    }
+    let existing = {
+        let mut stmt = conn
+            .prepare("SELECT id FROM groups ORDER BY sort_order,created_at,id")
+            .map_err(db_error)?;
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)?
+    };
+    if existing.len() != ordered_ids.len() {
+        return Err(PublicError::new(
+            ErrorCode::Conflict,
+            "group set changed while reordering",
+        ));
+    }
+    let existing_set = existing.into_iter().collect::<HashSet<_>>();
+    let ordered_set = ordered_ids
+        .iter()
+        .map(ToString::to_string)
+        .collect::<HashSet<_>>();
+    if existing_set != ordered_set || ordered_set.len() != ordered_ids.len() {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "group reorder must contain every group exactly once",
+        ));
+    }
+    let tx = conn.transaction().map_err(db_error)?;
+    let now = now_ms();
+    for (index, id) in ordered_ids.iter().enumerate() {
+        let order = i64::try_from(index).unwrap_or(i64::MAX).saturating_mul(10);
+        tx.execute(
+            "UPDATE groups SET sort_order=?1,updated_at=?2 WHERE id=?3",
+            params![order, now, id.to_string()],
+        )
+        .map_err(db_error)?;
     }
     tx.commit().map_err(db_error)
 }
@@ -950,7 +1433,7 @@ fn list_summaries(
 
 fn get_server(conn: &Connection, server_id: ServerId) -> Result<Option<StoredServer>, PublicError> {
     let sql = format!(
-        "SELECT {SUMMARY_COLUMNS},spec_json,canonical_uri,dedupe_key FROM servers WHERE id=?1"
+        "SELECT {SUMMARY_COLUMNS},spec_json,canonical_uri,dedupe_key,source_meta_json FROM servers WHERE id=?1"
     );
     conn.query_row(&sql, [server_id.to_string()], |row| {
         let summary = row_summary(row)?;
@@ -960,10 +1443,15 @@ fn get_server(conn: &Connection, server_id: ServerId) -> Result<Option<StoredSer
         })?;
         let canonical_uri: Option<String> = row.get(18)?;
         let dedupe_key: String = row.get(19)?;
+        let meta: Option<String> = row.get(20)?;
+        let compatibility = meta
+            .as_deref()
+            .and_then(read_compatibility)
+            .unwrap_or(RuntimeCompatibility::Supported);
         Ok(StoredServer {
             summary,
             spec,
-            compatibility: RuntimeCompatibility::Supported,
+            compatibility,
             canonical_uri,
             dedupe_key,
         })
@@ -972,16 +1460,34 @@ fn get_server(conn: &Connection, server_id: ServerId) -> Result<Option<StoredSer
     .map_err(db_error)
 }
 
+fn compatibility_json(compatibility: &RuntimeCompatibility) -> Result<String, PublicError> {
+    serde_json::to_string(&serde_json::json!({"compatibility": compatibility})).map_err(|err| {
+        PublicError::new(
+            ErrorCode::Internal,
+            "could not serialize server compatibility metadata",
+        )
+        .detail(err.to_string())
+    })
+}
+fn read_compatibility(raw: &str) -> Option<RuntimeCompatibility> {
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()?
+        .get("compatibility")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+}
+
 fn insert_server(tx: &Transaction<'_>, server: &StoredServer) -> Result<usize, PublicError> {
     let spec_json = serde_json::to_string(&server.spec).map_err(|err| {
         PublicError::new(ErrorCode::Internal, "could not serialize server spec")
             .detail(err.to_string())
     })?;
+    let meta_json = compatibility_json(&server.compatibility)?;
     let now = now_ms();
     tx.execute(
-        "INSERT OR IGNORE INTO servers(id,group_id,protocol,address,port,name,geo_country_code,geo_city,dedupe_schema,dedupe_key,sort_order,test_status,latency_ms,speed_down_mbps,speed_up_mbps,traffic_up_total,traffic_down_total,search_key,update_rev,spec_schema_version,spec_json,canonical_uri,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,1,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,1,?19,?20,?21,?21)",
+        "INSERT OR IGNORE INTO servers(id,group_id,protocol,address,port,name,geo_country_code,geo_city,dedupe_schema,dedupe_key,sort_order,test_status,latency_ms,speed_down_mbps,speed_up_mbps,traffic_up_total,traffic_down_total,search_key,update_rev,spec_schema_version,spec_json,canonical_uri,source_meta_json,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,1,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,1,?19,?20,?21,?22,?22)",
         params![
-            server.summary.id.to_string(), server.summary.group_id.to_string(), protocol_to_db(server.summary.protocol), server.summary.address.as_ref(), i64::from(server.summary.port), server.summary.name.as_ref(), server.summary.geo_country_code.as_deref(), server.summary.geo_city.as_deref(), server.dedupe_key, server.summary.sort_order, test_status_to_db(server.summary.test_status), server.summary.latency_ms.map(i64::from), server.summary.speed_down_mbps, server.summary.speed_up_mbps, i64::try_from(server.summary.traffic_up_total).unwrap_or(i64::MAX), i64::try_from(server.summary.traffic_down_total).unwrap_or(i64::MAX), server.summary.search_key.as_ref(), i64::try_from(server.summary.update_rev).unwrap_or(i64::MAX), spec_json, server.canonical_uri, now
+            server.summary.id.to_string(), server.summary.group_id.to_string(), protocol_to_db(server.summary.protocol), server.summary.address.as_ref(), i64::from(server.summary.port), server.summary.name.as_ref(), server.summary.geo_country_code.as_deref(), server.summary.geo_city.as_deref(), server.dedupe_key, server.summary.sort_order, test_status_to_db(server.summary.test_status), server.summary.latency_ms.map(i64::from), server.summary.speed_down_mbps, server.summary.speed_up_mbps, i64::try_from(server.summary.traffic_up_total).unwrap_or(i64::MAX), i64::try_from(server.summary.traffic_down_total).unwrap_or(i64::MAX), server.summary.search_key.as_ref(), i64::try_from(server.summary.update_rev).unwrap_or(i64::MAX), spec_json, server.canonical_uri, meta_json, now
         ],
     ).map_err(db_error)
 }
@@ -1170,11 +1676,70 @@ fn update_existing_server(tx: &Transaction<'_>, server: &StoredServer) -> Result
         PublicError::new(ErrorCode::Internal, "could not serialize server spec")
             .detail(err.to_string())
     })?;
+    let meta_json = compatibility_json(&server.compatibility)?;
     tx.execute(
-        "UPDATE servers SET protocol=?1,address=?2,port=?3,name=?4,geo_country_code=?5,geo_city=?6,sort_order=?7,test_status=?8,latency_ms=?9,speed_down_mbps=?10,speed_up_mbps=?11,traffic_up_total=?12,traffic_down_total=?13,search_key=?14,update_rev=update_rev+1,spec_schema_version=1,spec_json=?15,canonical_uri=?16,updated_at=?17 WHERE id=?18",
-        params![protocol_to_db(server.summary.protocol),server.summary.address.as_ref(),i64::from(server.summary.port),server.summary.name.as_ref(),server.summary.geo_country_code.as_deref(),server.summary.geo_city.as_deref(),server.summary.sort_order,test_status_to_db(server.summary.test_status),server.summary.latency_ms.map(i64::from),server.summary.speed_down_mbps,server.summary.speed_up_mbps,i64::try_from(server.summary.traffic_up_total).unwrap_or(i64::MAX),i64::try_from(server.summary.traffic_down_total).unwrap_or(i64::MAX),server.summary.search_key.as_ref(),spec_json,server.canonical_uri,now_ms(),server.summary.id.to_string()],
+        "UPDATE servers SET protocol=?1,address=?2,port=?3,name=?4,geo_country_code=?5,geo_city=?6,sort_order=?7,test_status=?8,latency_ms=?9,speed_down_mbps=?10,speed_up_mbps=?11,traffic_up_total=?12,traffic_down_total=?13,search_key=?14,update_rev=update_rev+1,spec_schema_version=1,spec_json=?15,canonical_uri=?16,source_meta_json=?17,updated_at=?18 WHERE id=?19",
+        params![protocol_to_db(server.summary.protocol),server.summary.address.as_ref(),i64::from(server.summary.port),server.summary.name.as_ref(),server.summary.geo_country_code.as_deref(),server.summary.geo_city.as_deref(),server.summary.sort_order,test_status_to_db(server.summary.test_status),server.summary.latency_ms.map(i64::from),server.summary.speed_down_mbps,server.summary.speed_up_mbps,i64::try_from(server.summary.traffic_up_total).unwrap_or(i64::MAX),i64::try_from(server.summary.traffic_down_total).unwrap_or(i64::MAX),server.summary.search_key.as_ref(),spec_json,server.canonical_uri,meta_json,now_ms(),server.summary.id.to_string()],
     ).map_err(db_error)?;
     Ok(())
+}
+
+fn update_server(
+    conn: &mut Connection,
+    group_id: GroupId,
+    server: StoredServer,
+    expected_revision: u64,
+) -> Result<u64, PublicError> {
+    check_revision(conn, group_id, expected_revision)?;
+    if server.summary.group_id != group_id {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "server group does not match update target",
+        ));
+    }
+    let current_group: Option<String> = conn
+        .query_row(
+            "SELECT group_id FROM servers WHERE id=?1",
+            [server.summary.id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let Some(current_group) = current_group else {
+        return Err(PublicError::new(ErrorCode::NotFound, "server not found"));
+    };
+    if current_group != group_id.to_string() {
+        return Err(PublicError::new(
+            ErrorCode::Conflict,
+            "server belongs to a different group",
+        ));
+    }
+    let duplicate: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM servers WHERE group_id=?1 AND dedupe_key=?2 AND id<>?3)",
+            params![
+                group_id.to_string(),
+                server.dedupe_key.as_str(),
+                server.summary.id.to_string()
+            ],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    if duplicate {
+        return Err(PublicError::new(
+            ErrorCode::Conflict,
+            "another server in this group has the same canonical identity",
+        ));
+    }
+    let tx = conn.transaction().map_err(db_error)?;
+    update_existing_server(&tx, &server)?;
+    tx.execute(
+        "UPDATE groups SET revision=revision+1,updated_at=?1 WHERE id=?2",
+        params![now_ms(), group_id.to_string()],
+    )
+    .map_err(db_error)?;
+    tx.commit().map_err(db_error)?;
+    Ok(expected_revision.saturating_add(1))
 }
 
 fn delete_server(
@@ -1185,10 +1750,43 @@ fn delete_server(
 ) -> Result<u64, PublicError> {
     check_revision(conn, group_id, expected_revision)?;
     let tx = conn.transaction().map_err(db_error)?;
+    let server_key = server_id.to_string();
+    let group_key = group_id.to_string();
+    let deleted_order: i64 = tx
+        .query_row(
+            "SELECT sort_order FROM servers WHERE id=?1 AND group_id=?2",
+            params![&server_key, &group_key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error)?
+        .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "server not found"))?;
+
+    // Selection repair is part of the same transaction as deletion. Prefer the row that moves
+    // into the deleted projected position, otherwise the previous row. This keeps profile
+    // selection deterministic and avoids relying on the FK ON DELETE SET NULL side effect.
+    let next: Option<String> = tx.query_row(
+        "SELECT id FROM servers WHERE group_id=?1 AND id<>?2 AND (sort_order>?3 OR (sort_order=?3 AND id>?2)) ORDER BY sort_order,id LIMIT 1",
+        params![&group_key, &server_key, deleted_order],
+        |row| row.get(0),
+    ).optional().map_err(db_error)?;
+    let replacement = match next {
+        Some(id) => Some(id),
+        None => tx.query_row(
+            "SELECT id FROM servers WHERE group_id=?1 AND id<>?2 AND (sort_order<?3 OR (sort_order=?3 AND id<?2)) ORDER BY sort_order DESC,id DESC LIMIT 1",
+            params![&group_key, &server_key, deleted_order],
+            |row| row.get(0),
+        ).optional().map_err(db_error)?,
+    };
+    tx.execute(
+        "UPDATE profiles SET selected_group_id=?1,selected_server_id=?2,updated_at=?3 WHERE selected_server_id=?4",
+        params![&group_key, replacement.as_deref(), now_ms(), &server_key],
+    ).map_err(db_error)?;
+
     let changed = tx
         .execute(
             "DELETE FROM servers WHERE id=?1 AND group_id=?2",
-            params![server_id.to_string(), group_id.to_string()],
+            params![&server_key, &group_key],
         )
         .map_err(db_error)?;
     if changed == 0 {
@@ -1196,12 +1794,7 @@ fn delete_server(
     }
     tx.execute(
         "UPDATE groups SET revision=revision+1,updated_at=?1 WHERE id=?2",
-        params![now_ms(), group_id.to_string()],
-    )
-    .map_err(db_error)?;
-    tx.execute(
-        "UPDATE profiles SET selected_server_id=NULL,updated_at=?1 WHERE selected_server_id=?2",
-        params![now_ms(), server_id.to_string()],
+        params![now_ms(), &group_key],
     )
     .map_err(db_error)?;
     tx.commit().map_err(db_error)?;
@@ -1308,6 +1901,334 @@ fn save_selection(
     Ok(())
 }
 
+fn set_active_profile(
+    conn: &mut Connection,
+    profile_id: ProfileId,
+) -> Result<Profile, PublicError> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM profiles WHERE id=?1)",
+            [profile_id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    if !exists {
+        return Err(PublicError::new(ErrorCode::NotFound, "profile not found"));
+    }
+    let tx = conn.transaction().map_err(db_error)?;
+    tx.execute(
+        "UPDATE profiles SET active=0,updated_at=?1 WHERE active=1",
+        [now_ms()],
+    )
+    .map_err(db_error)?;
+    tx.execute(
+        "UPDATE profiles SET active=1,updated_at=?1 WHERE id=?2",
+        params![now_ms(), profile_id.to_string()],
+    )
+    .map_err(db_error)?;
+    tx.execute(
+        "UPDATE app_state SET current_profile_id=?1,updated_at=?2 WHERE id=1",
+        params![profile_id.to_string(), now_ms()],
+    )
+    .map_err(db_error)?;
+    tx.commit().map_err(db_error)?;
+    active_profile(conn)?.ok_or_else(|| {
+        PublicError::new(
+            ErrorCode::DatabaseError,
+            "active profile update did not persist",
+        )
+    })
+}
+
+fn profile_by_id(conn: &Connection, profile_id: ProfileId) -> Result<Profile, PublicError> {
+    conn.query_row(
+        &format!("{PROFILE_SELECT} WHERE id=?1"),
+        [profile_id.to_string()],
+        row_profile,
+    )
+    .optional()
+    .map_err(db_error)?
+    .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "profile not found"))
+}
+
+fn create_profile(
+    conn: &Connection,
+    name: String,
+    mode: ProfileMode,
+    final_outbound: RuleAction,
+) -> Result<Profile, PublicError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "profile name is empty",
+        ));
+    }
+    let id = ProfileId::new();
+    let now = now_ms();
+    conn.execute(
+        "INSERT INTO profiles(id,name,mode,selected_group_id,selected_server_id,final_outbound,active,created_at,updated_at) VALUES(?1,?2,?3,NULL,NULL,?4,0,?5,?5)",
+        params![id.to_string(), name, profile_mode_to_db(mode), rule_action_to_db(final_outbound), now],
+    ).map_err(db_error)?;
+    profile_by_id(conn, id)
+}
+
+fn update_profile(
+    conn: &Connection,
+    profile_id: ProfileId,
+    name: String,
+    mode: ProfileMode,
+    final_outbound: RuleAction,
+) -> Result<Profile, PublicError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "profile name is empty",
+        ));
+    }
+    let changed = conn
+        .execute(
+            "UPDATE profiles SET name=?1,mode=?2,final_outbound=?3,updated_at=?4 WHERE id=?5",
+            params![
+                name,
+                profile_mode_to_db(mode),
+                rule_action_to_db(final_outbound),
+                now_ms(),
+                profile_id.to_string()
+            ],
+        )
+        .map_err(db_error)?;
+    if changed == 0 {
+        return Err(PublicError::new(ErrorCode::NotFound, "profile not found"));
+    }
+    profile_by_id(conn, profile_id)
+}
+
+fn delete_profile(conn: &Connection, profile_id: ProfileId) -> Result<(), PublicError> {
+    let profile = profile_by_id(conn, profile_id)?;
+    if profile.active {
+        return Err(PublicError::new(
+            ErrorCode::Conflict,
+            "active profile cannot be deleted",
+        ));
+    }
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM profiles", [], |row| row.get(0))
+        .map_err(db_error)?;
+    if count <= 1 {
+        return Err(PublicError::new(
+            ErrorCode::Conflict,
+            "last profile cannot be deleted",
+        ));
+    }
+    conn.execute("DELETE FROM profiles WHERE id=?1", [profile_id.to_string()])
+        .map_err(db_error)?;
+    Ok(())
+}
+
+fn replace_split_rules(
+    conn: &mut Connection,
+    profile_id: ProfileId,
+    mut rules: Vec<SplitRule>,
+) -> Result<Vec<SplitRule>, PublicError> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM profiles WHERE id=?1)",
+            [profile_id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    if !exists {
+        return Err(PublicError::new(ErrorCode::NotFound, "profile not found"));
+    }
+    let tx = conn.transaction().map_err(db_error)?;
+    tx.execute(
+        "DELETE FROM split_rules WHERE profile_id=?1",
+        [profile_id.to_string()],
+    )
+    .map_err(db_error)?;
+    let now = now_ms();
+    for (index, rule) in rules.iter_mut().enumerate() {
+        let value = rule.value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        rule.profile_id = profile_id;
+        if rule.sort_order == 0 {
+            rule.sort_order = i64::try_from(index).unwrap_or(i64::MAX).saturating_mul(10);
+        }
+        tx.execute(
+            "INSERT INTO split_rules(id,profile_id,action,kind,value,enabled,sort_order,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)",
+            params![rule.id.to_string(), profile_id.to_string(), rule_action_to_db(rule.action), rule_kind_to_db(rule.kind), value, if rule.enabled { 1i64 } else { 0i64 }, rule.sort_order, now],
+        ).map_err(db_error)?;
+    }
+    tx.commit().map_err(db_error)?;
+    list_split_rules(conn, profile_id)
+}
+
+fn list_split_rules(
+    conn: &Connection,
+    profile_id: ProfileId,
+) -> Result<Vec<SplitRule>, PublicError> {
+    let mut stmt = conn.prepare("SELECT id,profile_id,action,kind,value,enabled,sort_order FROM split_rules WHERE profile_id=?1 ORDER BY sort_order,id").map_err(db_error)?;
+    let rows = stmt
+        .query_map([profile_id.to_string()], |row| {
+            let action: String = row.get(2)?;
+            let kind: String = row.get(3)?;
+            Ok(SplitRule {
+                id: parse_id::<RuleId>(row.get::<_, String>(0)?)?,
+                profile_id: parse_id::<ProfileId>(row.get::<_, String>(1)?)?,
+                action: rule_action_from_db(&action)
+                    .ok_or_else(|| invalid_db("invalid split rule action"))?,
+                kind: rule_kind_from_db(&kind)
+                    .ok_or_else(|| invalid_db("invalid split rule kind"))?,
+                value: row.get(4)?,
+                enabled: row.get::<_, i64>(5)? != 0,
+                sort_order: row.get(6)?,
+            })
+        })
+        .map_err(db_error)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(db_error)
+}
+
+fn reorder_servers(
+    conn: &mut Connection,
+    group_id: GroupId,
+    ordered_ids: Vec<ServerId>,
+    expected_revision: u64,
+) -> Result<u64, PublicError> {
+    check_revision(conn, group_id, expected_revision)?;
+    let mut existing = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT id FROM servers WHERE group_id=?1 ORDER BY sort_order,id")
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map([group_id.to_string()], |row| row.get::<_, String>(0))
+            .map_err(db_error)?;
+        for row in rows {
+            existing.push(row.map_err(db_error)?);
+        }
+    }
+    if existing.len() != ordered_ids.len() {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "reorder must contain every server exactly once",
+        ));
+    }
+    let existing_set = existing.into_iter().collect::<HashSet<_>>();
+    let ordered_set = ordered_ids
+        .iter()
+        .map(ToString::to_string)
+        .collect::<HashSet<_>>();
+    if existing_set != ordered_set || ordered_set.len() != ordered_ids.len() {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "reorder contains missing or duplicate server IDs",
+        ));
+    }
+    let tx = conn.transaction().map_err(db_error)?;
+    for (index, id) in ordered_ids.iter().enumerate() {
+        tx.execute(
+            "UPDATE servers SET sort_order=?1,updated_at=?2 WHERE id=?3 AND group_id=?4",
+            params![
+                i64::try_from(index).unwrap_or(i64::MAX),
+                now_ms(),
+                id.to_string(),
+                group_id.to_string()
+            ],
+        )
+        .map_err(db_error)?;
+    }
+    tx.execute(
+        "UPDATE groups SET revision=revision+1,updated_at=?1 WHERE id=?2",
+        params![now_ms(), group_id.to_string()],
+    )
+    .map_err(db_error)?;
+    tx.commit().map_err(db_error)?;
+    Ok(expected_revision.saturating_add(1))
+}
+
+fn dedupe_group(
+    conn: &mut Connection,
+    group_id: GroupId,
+    expected_revision: u64,
+) -> Result<(usize, u64), PublicError> {
+    check_revision(conn, group_id, expected_revision)?;
+    let mut groups: HashMap<String, Vec<(String, i64, i64)>> = HashMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT id,dedupe_key,sort_order,created_at FROM servers WHERE group_id=?1 ORDER BY sort_order,created_at,id").map_err(db_error)?;
+        let rows = stmt
+            .query_map([group_id.to_string()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(db_error)?;
+        for row in rows {
+            let (id, key, order, created) = row.map_err(db_error)?;
+            groups.entry(key).or_default().push((id, order, created));
+        }
+    }
+    let mut losers = Vec::new();
+    for rows in groups.values_mut() {
+        if rows.len() <= 1 {
+            continue;
+        }
+        rows.sort_by_key(|(_, order, created)| (*order, *created));
+        losers.extend(rows.iter().skip(1).map(|(id, _, _)| id.clone()));
+    }
+    if losers.is_empty() {
+        return Ok((0, expected_revision));
+    }
+    let tx = conn.transaction().map_err(db_error)?;
+    for id in &losers {
+        tx.execute(
+            "DELETE FROM servers WHERE id=?1 AND group_id=?2",
+            params![id, group_id.to_string()],
+        )
+        .map_err(db_error)?;
+    }
+    tx.execute(
+        "UPDATE groups SET revision=revision+1,updated_at=?1 WHERE id=?2",
+        params![now_ms(), group_id.to_string()],
+    )
+    .map_err(db_error)?;
+    tx.commit().map_err(db_error)?;
+    Ok((losers.len(), expected_revision.saturating_add(1)))
+}
+
+fn drop_unavailable(
+    conn: &mut Connection,
+    group_id: GroupId,
+    expected_revision: u64,
+) -> Result<(usize, u64), PublicError> {
+    check_revision(conn, group_id, expected_revision)?;
+    let tx = conn.transaction().map_err(db_error)?;
+    let changed = tx
+        .execute(
+            "DELETE FROM servers WHERE group_id=?1 AND test_status IN ('unavailable','error')",
+            [group_id.to_string()],
+        )
+        .map_err(db_error)?;
+    let revision = if changed > 0 {
+        tx.execute(
+            "UPDATE groups SET revision=revision+1,updated_at=?1 WHERE id=?2",
+            params![now_ms(), group_id.to_string()],
+        )
+        .map_err(db_error)?;
+        expected_revision.saturating_add(1)
+    } else {
+        expected_revision
+    };
+    tx.commit().map_err(db_error)?;
+    Ok((changed, revision))
+}
+
 fn load_runtime_state(conn: &Connection) -> Result<RuntimePersistedState, PublicError> {
     let (generation, desired_json, last_error): (i64, String, Option<String>) = conn
         .query_row(
@@ -1347,6 +2268,14 @@ fn save_runtime_desired(
     Ok(())
 }
 
+fn clear_runtime_desired(conn: &Connection, generation: u64) -> Result<(), PublicError> {
+    conn.execute(
+        "UPDATE runtime_state SET desired_generation=?1,desired_json='null',last_apply_error=NULL,updated_at=?2 WHERE id=1",
+        params![i64::try_from(generation).unwrap_or(i64::MAX), now_ms()],
+    ).map_err(db_error)?;
+    Ok(())
+}
+
 fn patch_latency(
     conn: &Connection,
     server_id: ServerId,
@@ -1365,6 +2294,177 @@ fn patch_latency(
         )
         .map_err(db_error)?;
     Ok(u64::try_from(rev).unwrap_or_default())
+}
+
+fn patch_speed(
+    conn: &Connection,
+    server_id: ServerId,
+    status: TestStatus,
+    down_mbps: Option<f32>,
+    up_mbps: Option<f32>,
+) -> Result<u64, PublicError> {
+    let changed = conn.execute("UPDATE servers SET test_status=?1,speed_down_mbps=?2,speed_up_mbps=?3,last_test_at=?4,update_rev=update_rev+1,updated_at=?4 WHERE id=?5", params![test_status_to_db(status),down_mbps,up_mbps,now_ms(),server_id.to_string()]).map_err(db_error)?;
+    if changed == 0 {
+        return Err(PublicError::new(ErrorCode::NotFound, "server not found"));
+    }
+    let rev: i64 = conn
+        .query_row(
+            "SELECT update_rev FROM servers WHERE id=?1",
+            [server_id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    Ok(u64::try_from(rev).unwrap_or_default())
+}
+
+fn add_traffic(
+    conn: &mut Connection,
+    server_id: ServerId,
+    up_delta: u64,
+    down_delta: u64,
+) -> Result<(u64, u64, u64), PublicError> {
+    if up_delta == 0 && down_delta == 0 {
+        let (up, down, rev): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT traffic_up_total,traffic_down_total,update_rev FROM servers WHERE id=?1",
+                [server_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(db_error)?;
+        return Ok((
+            u64::try_from(up).unwrap_or_default(),
+            u64::try_from(down).unwrap_or_default(),
+            u64::try_from(rev).unwrap_or_default(),
+        ));
+    }
+    let tx = conn.transaction().map_err(db_error)?;
+    let group_id: String = tx
+        .query_row(
+            "SELECT group_id FROM servers WHERE id=?1",
+            [server_id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(|error| match error {
+            rusqlite::Error::QueryReturnedNoRows => {
+                PublicError::new(ErrorCode::NotFound, "server not found")
+            }
+            other => db_error(other),
+        })?;
+    let now = now_ms();
+    tx.execute(
+        "UPDATE servers SET traffic_up_total=traffic_up_total+?1,traffic_down_total=traffic_down_total+?2,update_rev=update_rev+1,updated_at=?3 WHERE id=?4",
+        params![i64::try_from(up_delta).unwrap_or(i64::MAX), i64::try_from(down_delta).unwrap_or(i64::MAX), now, server_id.to_string()],
+    ).map_err(db_error)?;
+    tx.execute(
+        "UPDATE groups SET traffic_up_total=traffic_up_total+?1,traffic_down_total=traffic_down_total+?2,updated_at=?3 WHERE id=?4",
+        params![i64::try_from(up_delta).unwrap_or(i64::MAX), i64::try_from(down_delta).unwrap_or(i64::MAX), now, group_id],
+    ).map_err(db_error)?;
+    let (up, down, rev): (i64, i64, i64) = tx
+        .query_row(
+            "SELECT traffic_up_total,traffic_down_total,update_rev FROM servers WHERE id=?1",
+            [server_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(db_error)?;
+    tx.commit().map_err(db_error)?;
+    Ok((
+        u64::try_from(up).unwrap_or_default(),
+        u64::try_from(down).unwrap_or_default(),
+        u64::try_from(rev).unwrap_or_default(),
+    ))
+}
+
+fn runtime_slot_from_db(value: &str) -> Result<neko_domain::RuntimeSlot, PublicError> {
+    match value {
+        "primary" => Ok(neko_domain::RuntimeSlot::Primary),
+        "tun" => Ok(neko_domain::RuntimeSlot::Tun),
+        "aux" => Ok(neko_domain::RuntimeSlot::Aux),
+        _ => Err(PublicError::new(
+            ErrorCode::DatabaseError,
+            format!("invalid runtime journal slot: {value}"),
+        )),
+    }
+}
+
+fn runtime_slot_to_db(value: neko_domain::RuntimeSlot) -> &'static str {
+    match value {
+        neko_domain::RuntimeSlot::Primary => "primary",
+        neko_domain::RuntimeSlot::Tun => "tun",
+        neko_domain::RuntimeSlot::Aux => "aux",
+    }
+}
+
+fn load_runtime_journal(conn: &Connection) -> Result<Vec<RuntimeSlotPersistedState>, PublicError> {
+    let mut stmt = conn.prepare(
+        "SELECT slot,generation,plan_hash,owner_instance_id,pid,process_start_id,config_path,privileged,status FROM runtime_journal ORDER BY CASE slot WHEN 'primary' THEN 0 WHEN 'tun' THEN 1 ELSE 2 END"
+    ).map_err(db_error)?;
+    let mut rows = stmt.query([]).map_err(db_error)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(db_error)? {
+        let slot: String = row.get(0).map_err(db_error)?;
+        let generation: i64 = row.get(1).map_err(db_error)?;
+        let pid: Option<i64> = row.get(4).map_err(db_error)?;
+        out.push(RuntimeSlotPersistedState {
+            slot: runtime_slot_from_db(&slot)?,
+            generation: u64::try_from(generation).unwrap_or_default(),
+            plan_hash: row.get(2).map_err(db_error)?,
+            owner_instance_id: row.get(3).map_err(db_error)?,
+            pid: pid.and_then(|value| u32::try_from(value).ok()),
+            process_start_id: row.get(5).map_err(db_error)?,
+            config_path: row.get(6).map_err(db_error)?,
+            privileged: row.get::<_, i64>(7).map_err(db_error)? != 0,
+            status: row.get(8).map_err(db_error)?,
+        });
+    }
+    Ok(out)
+}
+
+fn replace_runtime_journal(
+    conn: &mut Connection,
+    entries: &[RuntimeSlotPersistedState],
+) -> Result<(), PublicError> {
+    let tx = conn.transaction().map_err(db_error)?;
+    tx.execute("DELETE FROM runtime_journal", [])
+        .map_err(db_error)?;
+    for entry in entries {
+        tx.execute(
+            "INSERT INTO runtime_journal(slot,generation,plan_hash,owner_instance_id,pid,process_start_id,config_path,privileged,status,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                runtime_slot_to_db(entry.slot),
+                i64::try_from(entry.generation).unwrap_or(i64::MAX),
+                &entry.plan_hash,
+                &entry.owner_instance_id,
+                entry.pid.map(i64::from),
+                entry.process_start_id.as_deref(),
+                entry.config_path.as_deref(),
+                if entry.privileged { 1i64 } else { 0i64 },
+                &entry.status,
+                now_ms(),
+            ],
+        ).map_err(db_error)?;
+    }
+    tx.commit().map_err(db_error)?;
+    Ok(())
+}
+
+fn clear_runtime_journal(conn: &Connection) -> Result<(), PublicError> {
+    conn.execute("DELETE FROM runtime_journal", [])
+        .map_err(db_error)?;
+    Ok(())
+}
+
+fn load_system_proxy_journal(conn: &Connection) -> Result<SystemProxyPersistedState, PublicError> {
+    conn.query_row("SELECT generation,backend,enabled_by_us,snapshot_json,applied_state_json,ownership_fingerprint,status FROM system_proxy_journal WHERE id=1",[],|row|Ok(SystemProxyPersistedState{
+        generation:u64::try_from(row.get::<_,i64>(0)?).unwrap_or_default(),backend:row.get(1)?,enabled_by_us:row.get::<_,i64>(2)?!=0,snapshot_json:row.get(3)?,applied_state_json:row.get(4)?,ownership_fingerprint:row.get(5)?,status:row.get(6)?
+    })).map_err(db_error)
+}
+
+fn save_system_proxy_journal(
+    conn: &Connection,
+    state: &SystemProxyPersistedState,
+) -> Result<(), PublicError> {
+    conn.execute("UPDATE system_proxy_journal SET generation=?1,backend=?2,enabled_by_us=?3,snapshot_json=?4,applied_state_json=?5,ownership_fingerprint=?6,status=?7,updated_at=?8 WHERE id=1",params![i64::try_from(state.generation).unwrap_or(i64::MAX),state.backend,state.enabled_by_us as i64,state.snapshot_json,state.applied_state_json,state.ownership_fingerprint,state.status,now_ms()]).map_err(db_error)?;
+    Ok(())
 }
 
 fn explain_summary_query(conn: &Connection, group_id: GroupId) -> Result<Vec<String>, PublicError> {

@@ -19,7 +19,6 @@ pub(crate) fn visible_projection_range(
 }
 
 pub fn server_table<'a>(state: &'a UiState, area: Rect) -> (Table<'a>, usize) {
-    let available = usize::from(area.height.saturating_sub(2));
     let visible = visible_projection_range(
         state.catalog.projection.len(),
         state.viewport_start,
@@ -98,6 +97,7 @@ pub fn server_table<'a>(state: &'a UiState, area: Rect) -> (Table<'a>, usize) {
             .style(style),
         );
     }
+    let formatted = rows.len();
     let widths = responsive_widths(area.width);
     let header = Row::new(vec![
         "",
@@ -117,7 +117,7 @@ pub fn server_table<'a>(state: &'a UiState, area: Rect) -> (Table<'a>, usize) {
     );
     (
         Table::new(rows, widths).header(header).column_spacing(1),
-        available,
+        formatted,
     )
 }
 fn responsive_widths(width: u16) -> Vec<Constraint> {

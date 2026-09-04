@@ -1,5 +1,10 @@
+use futures_util::StreamExt;
 use neko_domain::{ErrorCode, PublicError};
 use reqwest::redirect::Policy;
+use tokio_util::sync::CancellationToken;
+
+const MAX_COMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 
 pub fn client() -> Result<reqwest::Client, PublicError> {
     reqwest::Client::builder()
@@ -13,11 +18,26 @@ pub fn client() -> Result<reqwest::Client, PublicError> {
                 .detail(e.to_string())
         })
 }
+
 pub async fn fetch(
     client: &reqwest::Client,
     url: &str,
     etag: Option<&str>,
     last_modified: Option<&str>,
+) -> Result<(String, Option<String>, Option<String>), PublicError> {
+    fetch_cancellable(client, url, etag, last_modified, None).await
+}
+
+/// Fetch a subscription/import URL with bounded redirect/body expansion and an optional
+/// operation cancellation token. Reqwest transparently decodes gzip/brotli/deflate, so the
+/// content-length guard bounds the wire body when advertised and the streamed accumulator
+/// independently caps decoded content at 64 MiB.
+pub async fn fetch_cancellable(
+    client: &reqwest::Client,
+    url: &str,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+    cancellation: Option<&CancellationToken>,
 ) -> Result<(String, Option<String>, Option<String>), PublicError> {
     let parsed = reqwest::Url::parse(url).map_err(|e| {
         PublicError::new(ErrorCode::InvalidArgument, "invalid subscription URL")
@@ -29,14 +49,25 @@ pub async fn fetch(
             "subscription URL must be HTTP or HTTPS",
         ));
     }
+
     let mut req = client.get(parsed);
-    if let Some(v) = etag {
-        req = req.header(reqwest::header::IF_NONE_MATCH, v);
+    if let Some(value) = etag {
+        req = req.header(reqwest::header::IF_NONE_MATCH, value);
     }
-    if let Some(v) = last_modified {
-        req = req.header(reqwest::header::IF_MODIFIED_SINCE, v);
+    if let Some(value) = last_modified {
+        req = req.header(reqwest::header::IF_MODIFIED_SINCE, value);
     }
-    let res = req.send().await.map_err(|e| {
+
+    let send = req.send();
+    let res = match cancellation {
+        Some(token) => tokio::select! {
+            biased;
+            () = token.cancelled() => return Err(cancelled()),
+            result = send => result,
+        },
+        None => send.await,
+    }
+    .map_err(|e| {
         PublicError::new(
             ErrorCode::SubscriptionFetchFailed,
             "subscription request failed",
@@ -44,6 +75,7 @@ pub async fn fetch(
         .detail(e.to_string())
         .retryable(true)
     })?;
+
     if res.status() == reqwest::StatusCode::NOT_MODIFIED {
         return Ok((
             String::new(),
@@ -59,6 +91,15 @@ pub async fn fetch(
         .detail(e.to_string())
         .retryable(true)
     })?;
+    if res
+        .content_length()
+        .is_some_and(|len| len > MAX_COMPRESSED_BYTES)
+    {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "subscription wire body exceeds 32 MiB limit",
+        ));
+    }
     let new_etag = res
         .headers()
         .get(reqwest::header::ETAG)
@@ -69,22 +110,44 @@ pub async fn fetch(
         .get(reqwest::header::LAST_MODIFIED)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let bytes = res.bytes().await.map_err(|e| {
-        PublicError::new(
-            ErrorCode::SubscriptionFetchFailed,
-            "subscription body read failed",
-        )
-        .detail(e.to_string())
-    })?;
-    if bytes.len() > 32 * 1024 * 1024 {
-        return Err(PublicError::new(
-            ErrorCode::InvalidArgument,
-            "subscription body exceeds 32 MiB",
-        ));
+
+    let mut body = Vec::new();
+    let mut stream = res.bytes_stream();
+    loop {
+        let next = match cancellation {
+            Some(token) => tokio::select! {
+                biased;
+                () = token.cancelled() => return Err(cancelled()),
+                value = stream.next() => value,
+            },
+            None => stream.next().await,
+        };
+        let Some(chunk) = next else {
+            break;
+        };
+        let chunk = chunk.map_err(|e| {
+            PublicError::new(
+                ErrorCode::SubscriptionFetchFailed,
+                "subscription body read failed",
+            )
+            .detail(e.to_string())
+        })?;
+        if body.len().saturating_add(chunk.len()) > MAX_DECOMPRESSED_BYTES {
+            return Err(PublicError::new(
+                ErrorCode::InvalidArgument,
+                "subscription decoded body exceeds 64 MiB limit",
+            ));
+        }
+        body.extend_from_slice(&chunk);
     }
-    let text = String::from_utf8(bytes.to_vec()).map_err(|e| {
+
+    let text = String::from_utf8(body).map_err(|e| {
         PublicError::new(ErrorCode::ParseFailed, "subscription is not UTF-8 text")
             .detail(e.to_string())
     })?;
     Ok((text, new_etag, new_lm))
+}
+
+fn cancelled() -> PublicError {
+    PublicError::new(ErrorCode::Cancelled, "subscription fetch cancelled")
 }

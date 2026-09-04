@@ -1,0 +1,4 @@
+# valid first, invalid second, valid third
+vless://00000000-0000-0000-0000-000000000015@good.example.com:443?security=tls#good
+vless://not-a-uuid@bad.example.com:443?security=tls#bad
+trojan://fixture-password@trojan.example.com?type=http-upgrade&path=%2Fup&sni=trojan.example.com#trojan

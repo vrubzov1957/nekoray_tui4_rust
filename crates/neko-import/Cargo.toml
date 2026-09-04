@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 neko-domain = { path = "../neko-domain" }
 base64.workspace = true
+flate2.workspace = true
 hex.workspace = true
 percent-encoding.workspace = true
 serde.workspace = true
@@ -18,3 +19,4 @@ serde_json.workspace = true
 sha2.workspace = true
 url.workspace = true
 yaml_serde.workspace = true
+uuid.workspace = true

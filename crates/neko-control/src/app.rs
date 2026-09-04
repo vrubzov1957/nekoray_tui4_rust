@@ -1,18 +1,30 @@
 use crate::{
     catalog::CatalogHandle, event_hub::EventHub, import_registry::ImportRegistry,
-    subscription_service,
+    operation_registry::OperationRegistry, subscription_service,
 };
+use futures_util::{StreamExt, stream};
 use neko_domain::{
     BackendMode, BootstrapSnapshot, CatalogReason, CatalogSnapshot, DesiredRuntime,
-    DiagnosticsSnapshot, ErrorCode, Event, GroupId, GroupKind, GroupSummary, InfoSnapshot,
-    InstanceId, Profile, PublicError, RuntimeConnection, ServerDetails, ServerId, ServerPatch,
-    SourceKind, SourceMeta, StatusSnapshot, SystemProxySnapshot, TestStatus,
+    DiagnosticsSnapshot, ErrorCode, Event, GroupId, GroupKind, GroupSummary, ImportWarning,
+    InfoSnapshot, InstanceId, OperationId, OperationKind, OperationSnapshot, Profile, ProfileId,
+    ProfileMode, PublicError, RuleAction, RuntimeCompatibility, RuntimeConnection,
+    RuntimeFlowSummary, RuntimeSnapshot, RuntimeStatus, ServerDetails, ServerId, ServerPatch,
+    ServiceAction, ServiceSnapshot, SourceKind, SourceMeta, SplitRule, StatusSnapshot,
+    SystemProxySnapshot, SystemProxyStatus, TestStatus, TrafficPoint, TrafficScope,
 };
 use neko_import::{preview_text, source::SourceLimits};
-use neko_platform::{AppConfig, AppPaths};
+use neko_platform::{AppConfig, AppPaths, NativeSystemProxy, ProxySnapshot, SystemProxyBackend};
 use neko_runtime::RuntimeHandle;
-use neko_store::{DbHandle, StoredServer};
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use neko_store::{DbHandle, StoredServer, SystemProxyPersistedState};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
+use tokio::sync::Semaphore;
 
 #[derive(Debug, Clone)]
 pub struct AppServiceConfig {
@@ -22,11 +34,14 @@ pub struct AppServiceConfig {
     pub instance_id: InstanceId,
     pub paths: AppPaths,
     pub app_config: AppConfig,
+    pub recover_runtime: bool,
 }
+
 #[derive(Clone)]
 pub struct AppService {
     inner: Arc<Inner>,
 }
+
 struct Inner {
     cfg: AppServiceConfig,
     db: DbHandle,
@@ -34,8 +49,11 @@ struct Inner {
     runtime: RuntimeHandle,
     events: EventHub,
     imports: ImportRegistry,
+    operations: OperationRegistry,
     http: reqwest::Client,
+    parse_jobs: Arc<Semaphore>,
 }
+
 impl std::fmt::Debug for AppService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AppService")
@@ -43,6 +61,7 @@ impl std::fmt::Debug for AppService {
             .finish_non_exhaustive()
     }
 }
+
 impl AppService {
     pub async fn new(
         cfg: AppServiceConfig,
@@ -58,12 +77,54 @@ impl AppService {
                 runtime,
                 events,
                 imports: ImportRegistry::spawn(),
+                operations: OperationRegistry::spawn(),
                 http: subscription_service::client()?,
+                parse_jobs: Arc::new(Semaphore::new(2)),
             }),
         };
+        this.spawn_runtime_journal_bridge();
         if let Some(group) = this.inner.db.current_group().await? {
             this.reload_catalog(group, CatalogReason::GroupSwitch)
                 .await?;
+        }
+        if this.inner.cfg.recover_runtime {
+            if let Ok(persisted) = this.inner.db.load_runtime_state().await {
+                if let Some(desired) = persisted
+                    .desired
+                    .filter(|d| d.socks_enabled && !d.connections.is_empty())
+                {
+                    if let Some(profile) = this
+                        .inner
+                        .db
+                        .list_profiles()
+                        .await?
+                        .into_iter()
+                        .find(|p| p.id == desired.profile_id)
+                    {
+                        match this.apply_runtime(desired, profile).await {
+                            Ok(_) => {
+                                this.inner
+                                    .events
+                                    .log("event", "persisted desired runtime recovered")
+                                    .await
+                            }
+                            Err(err) => {
+                                this.inner
+                                    .events
+                                    .log(
+                                        "warn",
+                                        format!(
+                                            "runtime recovery skipped/failed safely: {}",
+                                            err.message
+                                        ),
+                                    )
+                                    .await
+                            }
+                        }
+                    }
+                }
+            }
+            this.recover_system_proxy_journal().await;
         }
         this.inner
             .events
@@ -78,28 +139,41 @@ impl AppService {
                 format!("backend ready ({:?})", this.inner.cfg.mode),
             )
             .await;
+        this.spawn_runtime_event_bridge();
+        this.spawn_traffic_collector();
         Ok(this)
     }
+
     pub fn events(&self) -> EventHub {
         self.inner.events.clone()
     }
+
     pub fn info(&self) -> InfoSnapshot {
         InfoSnapshot {
             api_major: 1,
-            api_minor: 0,
+            api_minor: 1,
             app_version: self.inner.cfg.app_version.clone(),
             instance_id: self.inner.cfg.instance_id,
             capabilities: vec![
                 "sse".into(),
+                "tun".into(),
                 "aux".into(),
                 "profiles".into(),
                 "import_preview".into(),
                 "subscriptions".into(),
+                "system_proxy".into(),
+                "traffic".into(),
+                "bulk_mutations".into(),
             ],
             sing_box_version: self.inner.cfg.sing_box_version.clone(),
             mode: self.inner.cfg.mode,
+            effects_enabled: !matches!(
+                self.inner.cfg.app_config.effects,
+                neko_platform::EffectsMode::Off
+            ),
         }
     }
+
     pub async fn bootstrap(&self) -> Result<BootstrapSnapshot, PublicError> {
         let status = self.status().await?;
         Ok(BootstrapSnapshot {
@@ -112,39 +186,173 @@ impl AppService {
             log_tail: self.inner.events.logs(0, 500).await,
         })
     }
+
     pub async fn status(&self) -> Result<StatusSnapshot, PublicError> {
         let current = self.inner.db.current_group().await?;
-        let cat = self.inner.catalog.snapshot().await;
+        let cat = self.inner.catalog.meta().await;
         let active = self.inner.db.active_profile().await?;
+        let proxy = self.system_proxy_status().await;
         Ok(StatusSnapshot {
             info: self.info(),
             current_group_id: current,
-            current_group_revision: cat.as_ref().map(|c| c.revision),
+            current_group_revision: cat.as_ref().map(|(_, revision, _)| *revision),
             current_group_server_count: cat
                 .as_ref()
-                .map_or(0, |c| u32::try_from(c.total).unwrap_or(u32::MAX)),
+                .map_or(0, |(_, _, total)| u32::try_from(*total).unwrap_or(u32::MAX)),
             active_profile_id: active.as_ref().map(|p| p.id),
             selected_primary_server_id: active.as_ref().and_then(|p| p.selected_server_id),
             runtime: self.inner.runtime.snapshot(),
-            system_proxy: SystemProxySnapshot::default(),
-            operations: Vec::new(),
+            system_proxy: proxy,
+            operations: self.inner.operations.list().await,
             health_errors: Vec::new(),
         })
     }
+
     pub async fn groups(&self) -> Result<Vec<GroupSummary>, PublicError> {
         self.inner.db.list_groups().await
     }
     pub async fn profiles(&self) -> Result<Vec<Profile>, PublicError> {
         self.inner.db.list_profiles().await
     }
+
+    pub async fn set_active_profile(&self, profile_id: ProfileId) -> Result<Profile, PublicError> {
+        let runtime = self.inner.runtime.snapshot();
+        if let Some(desired) = runtime.desired.as_ref() {
+            if desired.profile_id != profile_id {
+                return Err(PublicError::new(
+                    ErrorCode::RuntimeConflict,
+                    "stop runtime before switching the active profile",
+                ));
+            }
+        }
+        let profile = self.inner.db.set_active_profile(profile_id).await?;
+        self.inner
+            .events
+            .emit(Event::ProfilesChanged {
+                revision: now_ms() as u64,
+            })
+            .await;
+        Ok(profile)
+    }
+
+    pub async fn create_profile(
+        &self,
+        name: String,
+        mode: ProfileMode,
+        final_outbound: RuleAction,
+    ) -> Result<Profile, PublicError> {
+        let profile = self
+            .inner
+            .db
+            .create_profile(name, mode, final_outbound)
+            .await?;
+        self.inner
+            .events
+            .emit(Event::ProfilesChanged {
+                revision: now_ms() as u64,
+            })
+            .await;
+        Ok(profile)
+    }
+
+    pub async fn update_profile(
+        &self,
+        profile_id: ProfileId,
+        name: String,
+        mode: ProfileMode,
+        final_outbound: RuleAction,
+    ) -> Result<Profile, PublicError> {
+        if self
+            .inner
+            .runtime
+            .snapshot()
+            .desired
+            .as_ref()
+            .is_some_and(|desired| desired.profile_id == profile_id)
+        {
+            return Err(PublicError::new(
+                ErrorCode::RuntimeConflict,
+                "stop runtime before editing the profile used by runtime",
+            ));
+        }
+        let profile = self
+            .inner
+            .db
+            .update_profile(profile_id, name, mode, final_outbound)
+            .await?;
+        self.inner
+            .events
+            .emit(Event::ProfilesChanged {
+                revision: now_ms() as u64,
+            })
+            .await;
+        Ok(profile)
+    }
+
+    pub async fn delete_profile(&self, profile_id: ProfileId) -> Result<(), PublicError> {
+        if self
+            .inner
+            .runtime
+            .snapshot()
+            .desired
+            .as_ref()
+            .is_some_and(|desired| desired.profile_id == profile_id)
+        {
+            return Err(PublicError::new(
+                ErrorCode::RuntimeConflict,
+                "active runtime profile cannot be deleted",
+            ));
+        }
+        self.inner.db.delete_profile(profile_id).await?;
+        self.inner
+            .events
+            .emit(Event::ProfilesChanged {
+                revision: now_ms() as u64,
+            })
+            .await;
+        Ok(())
+    }
+
+    pub async fn split_rules(&self, profile_id: ProfileId) -> Result<Vec<SplitRule>, PublicError> {
+        self.inner.db.list_split_rules(profile_id).await
+    }
+
+    pub async fn replace_split_rules(
+        &self,
+        profile_id: ProfileId,
+        rules: Vec<SplitRule>,
+    ) -> Result<Vec<SplitRule>, PublicError> {
+        if self
+            .inner
+            .runtime
+            .snapshot()
+            .desired
+            .as_ref()
+            .is_some_and(|desired| desired.profile_id == profile_id)
+        {
+            return Err(PublicError::new(
+                ErrorCode::RuntimeConflict,
+                "stop runtime before editing split routing rules",
+            ));
+        }
+        let rules = self.inner.db.replace_split_rules(profile_id, rules).await?;
+        self.inner
+            .events
+            .emit(Event::ProfilesChanged {
+                revision: now_ms() as u64,
+            })
+            .await;
+        Ok(rules)
+    }
+
     pub async fn catalog(&self, group_id: GroupId) -> Result<CatalogSnapshot, PublicError> {
         if self
             .inner
             .catalog
-            .snapshot()
+            .meta()
             .await
             .as_ref()
-            .is_none_or(|c| c.group_id != group_id)
+            .is_none_or(|(active_group, _, _)| *active_group != group_id)
         {
             self.reload_catalog(group_id, CatalogReason::GroupSwitch)
                 .await?;
@@ -155,6 +363,7 @@ impl AppService {
             .await
             .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "catalog unavailable"))
     }
+
     pub async fn set_current_group(
         &self,
         group_id: GroupId,
@@ -168,13 +377,14 @@ impl AppService {
             .await
             .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "catalog unavailable"))
     }
+
     pub async fn create_group(
         &self,
         name: String,
         kind: GroupKind,
         subscription_url: Option<String>,
     ) -> Result<GroupSummary, PublicError> {
-        let g = self
+        let group = self
             .inner
             .db
             .create_group(name, kind, subscription_url)
@@ -185,8 +395,71 @@ impl AppService {
                 revision: now_ms() as u64,
             })
             .await;
-        Ok(g)
+        Ok(group)
     }
+
+    pub async fn rename_group(
+        &self,
+        group_id: GroupId,
+        name: String,
+        expected_revision: u64,
+    ) -> Result<GroupSummary, PublicError> {
+        let group = self
+            .inner
+            .db
+            .rename_group(group_id, name, expected_revision)
+            .await?;
+        self.inner
+            .events
+            .emit(Event::GroupsChanged {
+                revision: now_ms() as u64,
+            })
+            .await;
+        Ok(group)
+    }
+
+    pub async fn reorder_groups(&self, ordered_ids: Vec<GroupId>) -> Result<(), PublicError> {
+        self.inner.db.reorder_groups(ordered_ids).await?;
+        self.inner
+            .events
+            .emit(Event::GroupsChanged {
+                revision: now_ms() as u64,
+            })
+            .await;
+        Ok(())
+    }
+
+    pub async fn delete_group(
+        &self,
+        group_id: GroupId,
+        expected_revision: u64,
+    ) -> Result<(), PublicError> {
+        let runtime = self.inner.runtime.snapshot();
+        if let Some(desired) = runtime.desired.as_ref() {
+            if desired.connections.iter().any(|c| c.group_id == group_id) {
+                return Err(PublicError::new(
+                    ErrorCode::RuntimeConflict,
+                    "disconnect runtime connections from the group before deleting it",
+                ));
+            }
+        }
+        self.inner
+            .db
+            .delete_group(group_id, expected_revision)
+            .await?;
+        self.inner
+            .events
+            .emit(Event::GroupsChanged {
+                revision: now_ms() as u64,
+            })
+            .await;
+        if let Some(current) = self.inner.db.current_group().await? {
+            self.reload_catalog(current, CatalogReason::GroupSwitch)
+                .await?;
+        }
+        Ok(())
+    }
+
     pub async fn server_details(&self, id: ServerId) -> Result<ServerDetails, PublicError> {
         let stored = self
             .inner
@@ -197,9 +470,89 @@ impl AppService {
         Ok(ServerDetails {
             summary: stored.summary,
             spec: stored.spec,
+            compatibility: stored.compatibility,
             canonical_uri: stored.canonical_uri,
         })
     }
+
+    pub async fn update_server_from_text(
+        &self,
+        group_id: GroupId,
+        server_id: ServerId,
+        expected_revision: u64,
+        text: String,
+    ) -> Result<ServerDetails, PublicError> {
+        if self
+            .inner
+            .runtime
+            .snapshot()
+            .applied
+            .connections
+            .iter()
+            .any(|c| c.server_id == server_id)
+        {
+            return Err(PublicError::new(
+                ErrorCode::RuntimeConflict,
+                "disconnect the server before editing it",
+            ));
+        }
+        let existing = self
+            .inner
+            .db
+            .get_server(server_id)
+            .await?
+            .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "server not found"))?;
+        if existing.summary.group_id != group_id {
+            return Err(PublicError::new(
+                ErrorCode::Conflict,
+                "server belongs to a different group",
+            ));
+        }
+        let meta = SourceMeta {
+            source_kind: SourceKind::Manual,
+            source_name: Some("server editor".into()),
+            imported_at_ms: now_ms(),
+            original_format: neko_domain::ImportFormat::Mixed,
+        };
+        let preview = self.parse_import_body(text, meta).await?;
+        if preview.servers.len() != 1 || !preview.invalid.is_empty() {
+            return Err(PublicError::new(
+                ErrorCode::ParseFailed,
+                format!(
+                    "server editor requires exactly one valid server; got {} valid and {} invalid entries",
+                    preview.servers.len(),
+                    preview.invalid.len()
+                ),
+            ));
+        }
+        let draft = preview.servers.into_iter().next().ok_or_else(|| {
+            PublicError::new(ErrorCode::ParseFailed, "server editor parsed no server")
+        })?;
+        let mut updated =
+            StoredServer::from_draft(server_id, group_id, existing.summary.sort_order, draft);
+        // Editing protocol/display fields must not silently erase accumulated telemetry/history.
+        updated.summary.geo_country_code = existing.summary.geo_country_code;
+        updated.summary.geo_city = existing.summary.geo_city;
+        updated.summary.test_status = existing.summary.test_status;
+        updated.summary.latency_ms = existing.summary.latency_ms;
+        updated.summary.speed_down_mbps = existing.summary.speed_down_mbps;
+        updated.summary.speed_up_mbps = existing.summary.speed_up_mbps;
+        updated.summary.traffic_up_total = existing.summary.traffic_up_total;
+        updated.summary.traffic_down_total = existing.summary.traffic_down_total;
+        updated.summary.update_rev = existing.summary.update_rev.saturating_add(1);
+        self.inner
+            .db
+            .update_server(group_id, updated, expected_revision)
+            .await?;
+        self.reload_catalog(group_id, CatalogReason::Mutation)
+            .await?;
+        self.inner
+            .events
+            .log("info", format!("server edited: {server_id}"))
+            .await;
+        self.server_details(server_id).await
+    }
+
     pub async fn delete_server(
         &self,
         group_id: GroupId,
@@ -233,19 +586,115 @@ impl AppService {
             .await;
         Ok(revision)
     }
+
+    pub async fn reorder_servers(
+        &self,
+        group_id: GroupId,
+        ordered_ids: Vec<ServerId>,
+        expected_revision: u64,
+    ) -> Result<u64, PublicError> {
+        let revision = self
+            .inner
+            .db
+            .reorder_servers(group_id, ordered_ids, expected_revision)
+            .await?;
+        self.reload_catalog(group_id, CatalogReason::Reorder)
+            .await?;
+        Ok(revision)
+    }
+
+    pub async fn dedupe_group(
+        &self,
+        group_id: GroupId,
+        expected_revision: u64,
+    ) -> Result<(usize, u64), PublicError> {
+        let applied = self
+            .inner
+            .runtime
+            .snapshot()
+            .applied
+            .connections
+            .iter()
+            .map(|c| c.server_id)
+            .collect::<Vec<_>>();
+        if !applied.is_empty() {
+            // With the v1 unique per-group dedupe index this is usually a no-op; fail safe for legacy/corrupt rows.
+            let catalog = self.catalog(group_id).await?;
+            if catalog.rows.iter().any(|r| applied.contains(&r.id)) {
+                self.inner.events.log("warn", "dedupe requested while group has active runtime connections; active IDs are protected by store uniqueness").await;
+            }
+        }
+        let result = self
+            .inner
+            .db
+            .dedupe_group(group_id, expected_revision)
+            .await?;
+        if result.0 > 0 {
+            self.reload_catalog(group_id, CatalogReason::Dedupe).await?;
+        }
+        Ok(result)
+    }
+
+    pub async fn drop_unavailable(
+        &self,
+        group_id: GroupId,
+        expected_revision: u64,
+    ) -> Result<(usize, u64), PublicError> {
+        let catalog = self.catalog(group_id).await?;
+        let applied = self
+            .inner
+            .runtime
+            .snapshot()
+            .applied
+            .connections
+            .iter()
+            .map(|c| c.server_id)
+            .collect::<Vec<_>>();
+        if catalog.rows.iter().any(|r| {
+            applied.contains(&r.id)
+                && matches!(r.test_status, TestStatus::Unavailable | TestStatus::Error)
+        }) {
+            return Err(PublicError::new(
+                ErrorCode::RuntimeConflict,
+                "an active runtime server is marked unavailable; disconnect it before dropping unavailable rows",
+            ));
+        }
+        let result = self
+            .inner
+            .db
+            .drop_unavailable(group_id, expected_revision)
+            .await?;
+        if result.0 > 0 {
+            self.reload_catalog(group_id, CatalogReason::Mutation)
+                .await?;
+        }
+        Ok(result)
+    }
+
     pub async fn preview_import(
         &self,
         text: &str,
         source_kind: SourceKind,
         source_name: Option<String>,
     ) -> Result<neko_domain::ImportPreview, PublicError> {
+        // Source loading is deliberately kept above neko-import: parser stages stay deterministic
+        // and side-effect free while the application boundary handles URL/file/clipboard policy.
+        // For manual/clipboard input a single URL or existing file path is treated as a source;
+        // multi-line text is always parsed literally so an embedded URL cannot trigger a fetch.
+        let (body, actual_kind, actual_name, mut source_warnings) = self
+            .load_import_source(text, source_kind, source_name)
+            .await?;
         let meta = SourceMeta {
-            source_kind,
-            source_name,
+            source_kind: actual_kind,
+            source_name: actual_name,
             imported_at_ms: now_ms(),
             original_format: neko_domain::ImportFormat::Mixed,
         };
-        let mut preview = preview_text(text, meta, SourceLimits::default())?;
+        let mut preview = self.parse_import_body(body, meta).await?;
+        if !source_warnings.is_empty() {
+            source_warnings.append(&mut preview.warnings);
+            preview.warnings = source_warnings;
+        }
         let token = self.inner.imports.put(preview.clone()).await;
         preview.token = token;
         self.inner
@@ -262,6 +711,120 @@ impl AppService {
             .await;
         Ok(preview)
     }
+
+    async fn load_import_source(
+        &self,
+        input: &str,
+        requested_kind: SourceKind,
+        requested_name: Option<String>,
+    ) -> Result<(String, SourceKind, Option<String>, Vec<ImportWarning>), PublicError> {
+        let trimmed = input.trim();
+        let single_line = !trimmed.is_empty() && !trimmed.contains('\n') && !trimmed.contains('\r');
+        let wants_url = requested_kind == SourceKind::Url
+            || (matches!(requested_kind, SourceKind::Manual | SourceKind::Clipboard)
+                && single_line
+                && (trimmed.starts_with("https://") || trimmed.starts_with("http://")));
+        if wants_url {
+            let parsed = reqwest::Url::parse(trimmed).map_err(|e| {
+                PublicError::new(ErrorCode::InvalidArgument, "invalid import URL")
+                    .detail(e.to_string())
+            })?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return Err(PublicError::new(
+                    ErrorCode::InvalidArgument,
+                    "import URL must use HTTP or HTTPS",
+                ));
+            }
+            let mut warnings = Vec::new();
+            if parsed.scheme() == "http" {
+                warnings.push(ImportWarning {
+                    code: "plain_http_source".into(),
+                    message:
+                        "import source uses plain HTTP; source contents can be modified in transit"
+                            .into(),
+                });
+            }
+            let (body, _, _) =
+                subscription_service::fetch(&self.inner.http, parsed.as_str(), None, None).await?;
+            return Ok((
+                body,
+                SourceKind::Url,
+                requested_name.or_else(|| Some(redacted_source_label(&parsed))),
+                warnings,
+            ));
+        }
+
+        let explicit_file =
+            requested_kind == SourceKind::File || (single_line && trimmed.starts_with("file://"));
+        let implicit_file = matches!(requested_kind, SourceKind::Manual | SourceKind::Clipboard)
+            && single_line
+            && !trimmed.contains("://")
+            && tokio::fs::metadata(trimmed)
+                .await
+                .is_ok_and(|meta| meta.is_file());
+        if explicit_file || implicit_file {
+            let path = import_path(trimmed)?;
+            let metadata = tokio::fs::metadata(&path).await.map_err(|e| {
+                PublicError::new(ErrorCode::IoError, "import file metadata failed")
+                    .detail(e.to_string())
+            })?;
+            let limit = SourceLimits::default().max_bytes;
+            if metadata.len() > u64::try_from(limit).unwrap_or(u64::MAX) {
+                return Err(PublicError::new(
+                    ErrorCode::InvalidArgument,
+                    "import file exceeds 64 MiB limit",
+                ));
+            }
+            let bytes = tokio::fs::read(&path).await.map_err(|e| {
+                PublicError::new(ErrorCode::IoError, "import file read failed")
+                    .detail(e.to_string())
+            })?;
+            if bytes.len() > limit {
+                return Err(PublicError::new(
+                    ErrorCode::InvalidArgument,
+                    "import file exceeds 64 MiB limit",
+                ));
+            }
+            let body = String::from_utf8(bytes).map_err(|e| {
+                PublicError::new(ErrorCode::ParseFailed, "import file is not UTF-8 text")
+                    .detail(e.to_string())
+            })?;
+            let label = requested_name.or_else(|| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            });
+            return Ok((body, SourceKind::File, label, Vec::new()));
+        }
+
+        Ok((input.to_owned(), requested_kind, requested_name, Vec::new()))
+    }
+
+    async fn parse_import_body(
+        &self,
+        body: String,
+        meta: SourceMeta,
+    ) -> Result<neko_domain::ImportPreview, PublicError> {
+        // Parsing tens of thousands of entries is CPU work. Keep it off Tokio workers and cap
+        // concurrent parse jobs exactly as required by the foundation handbook. The owned permit
+        // lives inside the blocking closure so capacity is released only after parsing finishes.
+        let permit = self
+            .inner
+            .parse_jobs
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| PublicError::new(ErrorCode::Internal, "import parser semaphore closed"))?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            preview_text(&body, meta, SourceLimits::default())
+        })
+        .await
+        .map_err(|error| {
+            PublicError::new(ErrorCode::Internal, "import parser task failed")
+                .detail(error.to_string())
+        })?
+    }
+
     pub async fn apply_import(
         &self,
         group_id: GroupId,
@@ -272,16 +835,22 @@ impl AppService {
         let found = preview.found;
         let invalid = preview.invalid.len();
         let input_dupes = preview.duplicates_in_input;
+        let base_order = self
+            .catalog(group_id)
+            .await?
+            .rows
+            .last()
+            .map_or(0, |r| r.sort_order.saturating_add(1));
         let servers = preview
             .servers
             .into_iter()
             .enumerate()
-            .map(|(i, d)| {
+            .map(|(i, draft)| {
                 StoredServer::from_draft(
                     ServerId::new(),
                     group_id,
-                    i64::try_from(i).unwrap_or(i64::MAX),
-                    d,
+                    base_order.saturating_add(i64::try_from(i).unwrap_or(i64::MAX)),
+                    draft,
                 )
             })
             .collect();
@@ -303,9 +872,18 @@ impl AppService {
             revision,
         })
     }
+
     pub async fn refresh_subscription(
         &self,
         group_id: GroupId,
+    ) -> Result<neko_store::SubscriptionReplaceResult, PublicError> {
+        self.refresh_subscription_inner(group_id, None).await
+    }
+
+    async fn refresh_subscription_inner(
+        &self,
+        group_id: GroupId,
+        cancellation: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<neko_store::SubscriptionReplaceResult, PublicError> {
         let sub = self
             .inner
@@ -319,17 +897,37 @@ impl AppService {
                 .log("warn", "subscription uses plain HTTP")
                 .await;
         }
-        let (body, etag, lm) = subscription_service::fetch(
+        let (body, etag, last_modified) = match subscription_service::fetch_cancellable(
             &self.inner.http,
             &sub.url,
             sub.etag.as_deref(),
             sub.last_modified.as_deref(),
+            cancellation,
         )
-        .await?;
+        .await
+        {
+            Ok(value) => value,
+            Err(err) => {
+                if err.code != ErrorCode::Cancelled {
+                    let _ = self
+                        .inner
+                        .db
+                        .mark_subscription_result(group_id, None, None, Some(err.message.clone()))
+                        .await;
+                }
+                return Err(err);
+            }
+        };
+        if cancellation.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+            return Err(PublicError::new(
+                ErrorCode::Cancelled,
+                "subscription refresh cancelled",
+            ));
+        }
         if body.is_empty() {
             self.inner
                 .db
-                .mark_subscription_result(group_id, etag, lm, None)
+                .mark_subscription_result(group_id, etag, last_modified, None)
                 .await?;
             return Ok(neko_store::SubscriptionReplaceResult::default());
         }
@@ -339,27 +937,40 @@ impl AppService {
             imported_at_ms: now_ms(),
             original_format: neko_domain::ImportFormat::Mixed,
         };
-        let preview = preview_text(&body, meta, SourceLimits::default())?;
+        let preview = self.parse_import_body(body, meta).await?;
+        if preview.servers.is_empty() {
+            let message = format!(
+                "subscription parsed no valid servers ({} invalid)",
+                preview.invalid.len()
+            );
+            self.inner
+                .db
+                .mark_subscription_result(group_id, etag, last_modified, Some(message.clone()))
+                .await?;
+            return Err(PublicError::new(ErrorCode::ParseFailed, message));
+        }
         let servers = preview
             .servers
             .into_iter()
             .enumerate()
-            .map(|(i, d)| {
+            .map(|(i, draft)| {
                 StoredServer::from_draft(
                     ServerId::new(),
                     group_id,
                     i64::try_from(i).unwrap_or(i64::MAX),
-                    d,
+                    draft,
                 )
             })
             .collect();
         let result = self
             .inner
             .db
-            .replace_subscription(group_id, sub.source_rev, servers, etag, lm)
+            .replace_subscription(group_id, sub.source_rev, servers, etag, last_modified)
             .await?;
-        self.reload_catalog(group_id, CatalogReason::SubscriptionRefresh)
-            .await?;
+        if self.inner.db.current_group().await? == Some(group_id) {
+            self.reload_catalog(group_id, CatalogReason::SubscriptionRefresh)
+                .await?;
+        }
         self.inner
             .events
             .log(
@@ -372,13 +983,35 @@ impl AppService {
             .await;
         Ok(result)
     }
+
+    pub async fn refresh_all_subscriptions(&self) -> Result<usize, PublicError> {
+        let subscriptions = self.inner.db.list_subscriptions().await?;
+        let mut refreshed = 0usize;
+        let mut failures = Vec::new();
+        for sub in subscriptions.into_iter().filter(|s| s.enabled) {
+            match self.refresh_subscription(sub.group_id).await {
+                Ok(_) => refreshed += 1,
+                Err(err) => failures.push(format!("{}: {}", sub.group_id, err.message)),
+            }
+        }
+        if !failures.is_empty() {
+            self.inner
+                .events
+                .log(
+                    "warn",
+                    format!(
+                        "refresh all completed with {} failures: {}",
+                        failures.len(),
+                        failures.join("; ")
+                    ),
+                )
+                .await;
+        }
+        Ok(refreshed)
+    }
+
     pub async fn select_server(&self, server_id: ServerId) -> Result<(), PublicError> {
-        let profile = self
-            .inner
-            .db
-            .active_profile()
-            .await?
-            .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "active profile missing"))?;
+        let profile = self.active_profile().await?;
         let server = self
             .inner
             .db
@@ -397,98 +1030,49 @@ impl AppService {
             .await;
         Ok(())
     }
+
     pub async fn connect_primary(
         &self,
         server_id: ServerId,
-    ) -> Result<neko_domain::RuntimeSnapshot, PublicError> {
-        let profile = self
-            .inner
-            .db
-            .active_profile()
-            .await?
-            .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "active profile missing"))?;
-        let server = self
-            .inner
-            .db
-            .get_server(server_id)
-            .await?
-            .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "server not found"))?;
-        let generation = self
-            .inner
-            .runtime
-            .snapshot()
-            .applied
-            .generation
-            .saturating_add(1);
+    ) -> Result<RuntimeSnapshot, PublicError> {
+        let profile = self.active_profile().await?;
+        let server = self.load_compatible_server(server_id).await?;
+        let current = self.inner.runtime.snapshot();
+        let generation = current.applied.generation.saturating_add(1);
         let desired = DesiredRuntime {
             generation,
             profile_id: profile.id,
             socks_enabled: true,
-            tun_enabled: false,
+            tun_enabled: current.desired.as_ref().is_some_and(|d| d.tun_enabled),
             connections: vec![RuntimeConnection {
                 group_id: server.summary.group_id,
                 server_id,
                 profile_id: profile.id,
-                socks_port: None,
+                socks_port: current
+                    .applied
+                    .connections
+                    .iter()
+                    .find(|c| c.primary)
+                    .map(|c| c.socks_addr.port()),
                 primary: true,
-                share_lan: false,
+                share_lan: current
+                    .applied
+                    .connections
+                    .iter()
+                    .find(|c| c.primary)
+                    .is_some_and(|c| c.share_lan),
             }],
         };
-        let mut specs = HashMap::new();
-        specs.insert(server_id, server.spec);
-        self.inner
-            .db
-            .save_runtime_desired(desired.clone(), None)
-            .await?;
-        match self.inner.runtime.apply(desired, specs, profile).await {
-            Ok(snapshot) => {
-                if let Some(applied_desired) = snapshot.desired.clone() {
-                    self.inner
-                        .db
-                        .save_runtime_desired(applied_desired, None)
-                        .await?;
-                }
-                self.inner
-                    .events
-                    .emit(Event::RuntimeChanged {
-                        snapshot: snapshot.clone(),
-                    })
-                    .await;
-                self.inner
-                    .events
-                    .log(
-                        "success",
-                        format!(
-                            "Primary connected: {}:{}",
-                            server.summary.address, server.summary.port
-                        ),
-                    )
-                    .await;
-                Ok(snapshot)
-            }
-            Err(err) => {
-                self.inner.events.log("error", err.message.clone()).await;
-                Err(err)
-            }
-        }
+        self.apply_runtime(desired, profile).await
     }
+
     pub async fn toggle_aux(
         &self,
         server_id: ServerId,
         pinned_port: Option<u16>,
-    ) -> Result<neko_domain::RuntimeSnapshot, PublicError> {
-        let profile = self
-            .inner
-            .db
-            .active_profile()
-            .await?
-            .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "active profile missing"))?;
-        let server = self
-            .inner
-            .db
-            .get_server(server_id)
-            .await?
-            .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "server not found"))?;
+    ) -> Result<RuntimeSnapshot, PublicError> {
+        let profile = self.active_profile().await?;
+        let server = self.load_compatible_server(server_id).await?;
         let current = self.inner.runtime.snapshot();
         if current.applied.connections.is_empty() {
             return self.connect_primary(server_id).await;
@@ -513,7 +1097,7 @@ impl AppService {
             let cursor_pos = conns.iter().position(|c| c.server_id == server_id);
             let exact = cursor_pos.is_some_and(|pos| conns[pos].socks_port == Some(target));
             if exact {
-                let pos = cursor_pos.expect("checked");
+                let pos = cursor_pos.expect("cursor position checked");
                 if pos == 0 {
                     return Err(PublicError::new(
                         ErrorCode::InvalidArgument,
@@ -593,49 +1177,21 @@ impl AppService {
                 share_lan: false,
             });
         }
-        if conns.len() > 16 {
-            return Err(PublicError::new(
-                ErrorCode::ConnectionLimit,
-                "maximum 16 SOCKS connections reached",
-            ));
-        }
         for (index, conn) in conns.iter_mut().enumerate() {
             conn.primary = index == 0;
         }
-        let generation = current.applied.generation.saturating_add(1);
         let desired = DesiredRuntime {
-            generation,
+            generation: current.applied.generation.saturating_add(1),
             profile_id: profile.id,
             socks_enabled: true,
             tun_enabled: current.desired.as_ref().is_some_and(|d| d.tun_enabled),
             connections: conns,
         };
-        let specs = self.load_runtime_specs(&desired).await?;
-        let snapshot = self.inner.runtime.apply(desired, specs, profile).await?;
-        if let Some(applied_desired) = snapshot.desired.clone() {
-            self.inner
-                .db
-                .save_runtime_desired(applied_desired, None)
-                .await?;
-        }
-        self.inner
-            .events
-            .emit(Event::RuntimeChanged {
-                snapshot: snapshot.clone(),
-            })
-            .await;
-        Ok(snapshot)
+        self.apply_runtime(desired, profile).await
     }
-    pub async fn toggle_lan(
-        &self,
-        server_id: ServerId,
-    ) -> Result<neko_domain::RuntimeSnapshot, PublicError> {
-        let profile = self
-            .inner
-            .db
-            .active_profile()
-            .await?
-            .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "active profile missing"))?;
+
+    pub async fn toggle_lan(&self, server_id: ServerId) -> Result<RuntimeSnapshot, PublicError> {
+        let profile = self.active_profile().await?;
         let current = self.inner.runtime.snapshot();
         let mut desired = current.desired.clone().ok_or_else(|| {
             PublicError::new(ErrorCode::RuntimeConflict, "server is not connected")
@@ -650,22 +1206,9 @@ impl AppService {
         conn.share_lan = !conn.share_lan;
         let enabled = conn.share_lan;
         desired.generation = current.applied.generation.saturating_add(1);
-        let specs = self.load_runtime_specs(&desired).await?;
-        let snapshot = self.inner.runtime.apply(desired, specs, profile).await?;
-        if let Some(applied_desired) = snapshot.desired.clone() {
-            self.inner
-                .db
-                .save_runtime_desired(applied_desired, None)
-                .await?;
-        }
-        self.inner
-            .events
-            .emit(Event::RuntimeChanged {
-                snapshot: snapshot.clone(),
-            })
-            .await;
+        let snapshot = self.apply_runtime(desired, profile).await?;
         if enabled {
-            self.inner.events.log("warn",format!("LAN sharing enabled for {server_id}; local network peers can use this SOCKS port")).await;
+            self.inner.events.log("warn", format!("LAN sharing enabled for {server_id}; local network peers can use this SOCKS port")).await;
         } else {
             self.inner
                 .events
@@ -674,8 +1217,253 @@ impl AppService {
         }
         Ok(snapshot)
     }
-    pub async fn stop_runtime(&self) -> Result<neko_domain::RuntimeSnapshot, PublicError> {
+
+    pub async fn toggle_tun(&self) -> Result<RuntimeSnapshot, PublicError> {
+        let profile = self.active_profile().await?;
+        let current = self.inner.runtime.snapshot();
+        let mut desired = if let Some(desired) = current.desired.clone() {
+            desired
+        } else {
+            let server_id = profile.selected_server_id.ok_or_else(|| {
+                PublicError::new(
+                    ErrorCode::InvalidArgument,
+                    "select a server before enabling TUN",
+                )
+            })?;
+            let server = self.load_compatible_server(server_id).await?;
+            DesiredRuntime {
+                generation: current.applied.generation.saturating_add(1),
+                profile_id: profile.id,
+                socks_enabled: true,
+                tun_enabled: false,
+                connections: vec![RuntimeConnection {
+                    group_id: server.summary.group_id,
+                    server_id,
+                    profile_id: profile.id,
+                    socks_port: None,
+                    primary: true,
+                    share_lan: false,
+                }],
+            }
+        };
+        desired.generation = current.applied.generation.saturating_add(1);
+        desired.tun_enabled = !desired.tun_enabled;
+        desired.socks_enabled = true;
+        self.apply_runtime(desired, profile).await
+    }
+
+    pub async fn set_system_proxy(
+        &self,
+        enabled: bool,
+    ) -> Result<SystemProxySnapshot, PublicError> {
+        let backend = NativeSystemProxy;
+        if enabled {
+            let runtime = self.inner.runtime.snapshot();
+            let primary = runtime
+                .applied
+                .connections
+                .iter()
+                .find(|c| c.primary)
+                .ok_or_else(|| {
+                    PublicError::new(
+                        ErrorCode::RuntimeConflict,
+                        "Primary SOCKS must be running before system proxy can be enabled",
+                    )
+                })?;
+            if runtime.applied.slots.primary != RuntimeStatus::Running {
+                return Err(PublicError::new(
+                    ErrorCode::RuntimeConflict,
+                    "Primary SOCKS is not ready",
+                ));
+            }
+            let host = if primary.socks_addr.ip().is_unspecified() {
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            } else {
+                primary.socks_addr.ip()
+            };
+            let before = backend.snapshot()?;
+            let applied = backend.apply_socks(host, primary.socks_addr.port())?;
+            let state = SystemProxyPersistedState {
+                generation: runtime.applied.generation,
+                backend: Some(before.backend.clone()),
+                enabled_by_us: true,
+                snapshot_json: Some(serde_json::to_string(&before).map_err(json_error)?),
+                applied_state_json: Some(serde_json::to_string(&applied).map_err(json_error)?),
+                ownership_fingerprint: Some(snapshot_fingerprint(&applied)),
+                status: "enabled".into(),
+            };
+            self.inner.db.save_system_proxy_journal(state).await?;
+            let snapshot = SystemProxySnapshot {
+                status: SystemProxyStatus::Enabled,
+                endpoint: Some(SocketAddr::new(host, primary.socks_addr.port())),
+                message: None,
+            };
+            self.inner
+                .events
+                .emit(Event::SystemProxyChanged {
+                    snapshot: snapshot.clone(),
+                })
+                .await;
+            return Ok(snapshot);
+        }
+
+        let mut journal = self.inner.db.load_system_proxy_journal().await?;
+        if !journal.enabled_by_us {
+            return Ok(SystemProxySnapshot::default());
+        }
+        let before: ProxySnapshot = journal
+            .snapshot_json
+            .as_deref()
+            .ok_or_else(|| {
+                PublicError::new(
+                    ErrorCode::DatabaseError,
+                    "system proxy restore snapshot is missing",
+                )
+            })
+            .and_then(|v| serde_json::from_str(v).map_err(json_error))?;
+        let applied: ProxySnapshot = journal
+            .applied_state_json
+            .as_deref()
+            .ok_or_else(|| {
+                PublicError::new(
+                    ErrorCode::DatabaseError,
+                    "system proxy applied snapshot is missing",
+                )
+            })
+            .and_then(|v| serde_json::from_str(v).map_err(json_error))?;
+        let current = backend.snapshot()?;
+        if current != applied {
+            journal.enabled_by_us = false;
+            journal.status = "externally_modified".into();
+            self.inner.db.save_system_proxy_journal(journal).await?;
+            let snapshot = SystemProxySnapshot {
+                status: SystemProxyStatus::ExternallyModified,
+                endpoint: None,
+                message: Some(
+                    "system proxy was changed externally; previous settings were not overwritten"
+                        .into(),
+                ),
+            };
+            self.inner
+                .events
+                .emit(Event::SystemProxyChanged {
+                    snapshot: snapshot.clone(),
+                })
+                .await;
+            return Ok(snapshot);
+        }
+        backend.restore(&before)?;
+        journal.enabled_by_us = false;
+        journal.status = "idle".into();
+        journal.applied_state_json = None;
+        journal.ownership_fingerprint = None;
+        self.inner.db.save_system_proxy_journal(journal).await?;
+        let snapshot = SystemProxySnapshot::default();
+        self.inner
+            .events
+            .emit(Event::SystemProxyChanged {
+                snapshot: snapshot.clone(),
+            })
+            .await;
+        Ok(snapshot)
+    }
+
+    pub async fn runtime_flows(&self) -> Result<Vec<RuntimeFlowSummary>, PublicError> {
+        let runtime = self.inner.runtime.snapshot();
+        let mut flows = Vec::new();
+        let ports = [
+            (
+                neko_domain::RuntimeSlot::Primary,
+                self.inner.cfg.app_config.controller_port,
+                runtime.applied.slots.primary,
+            ),
+            (
+                neko_domain::RuntimeSlot::Tun,
+                self.inner.cfg.app_config.controller_port.saturating_add(1),
+                runtime.applied.slots.tun,
+            ),
+            (
+                neko_domain::RuntimeSlot::Aux,
+                self.inner.cfg.app_config.controller_port.saturating_add(2),
+                runtime.applied.slots.aux,
+            ),
+        ];
+        for (slot, port, status) in ports {
+            if status != RuntimeStatus::Running {
+                continue;
+            }
+            match fetch_controller_flows(&self.inner.http, port, slot).await {
+                Ok(mut slot_flows) => flows.append(&mut slot_flows),
+                Err(err) if slot == neko_domain::RuntimeSlot::Primary => return Err(err),
+                Err(err) => {
+                    self.inner
+                        .events
+                        .log(
+                            "debug",
+                            format!("live flows unavailable for {slot:?}: {}", err.message),
+                        )
+                        .await
+                }
+            }
+            if flows.len() >= 512 {
+                flows.truncate(512);
+                break;
+            }
+        }
+        Ok(flows)
+    }
+
+    pub async fn service_status(&self) -> Result<ServiceSnapshot, PublicError> {
+        tokio::task::spawn_blocking(neko_platform::service::snapshot)
+            .await
+            .map_err(|e| {
+                PublicError::new(ErrorCode::Internal, "service status task failed")
+                    .detail(e.to_string())
+            })?
+    }
+
+    pub async fn service_action(
+        &self,
+        action: ServiceAction,
+    ) -> Result<ServiceSnapshot, PublicError> {
+        // Stopping a daemon from its own HTTP request must not wait for systemd/launchd/task
+        // scheduler to synchronously reap the process that is serving this response. Return a
+        // predicted stopped state, then let a detached thread request the service stop.
+        if self.inner.cfg.mode == BackendMode::Daemon && action == ServiceAction::Stop {
+            let mut snapshot = self.service_status().await?;
+            snapshot.running = false;
+            snapshot.message =
+                Some("service stop requested; daemon will disconnect after this response".into());
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                let _ = neko_platform::service::stop();
+            });
+            return Ok(snapshot);
+        }
+        tokio::task::spawn_blocking(move || neko_platform::service::perform(action))
+            .await
+            .map_err(|e| {
+                PublicError::new(ErrorCode::Internal, "service action task failed")
+                    .detail(e.to_string())
+            })?
+    }
+
+    pub async fn stop_runtime(&self) -> Result<RuntimeSnapshot, PublicError> {
+        if self
+            .inner
+            .db
+            .load_system_proxy_journal()
+            .await
+            .is_ok_and(|j| j.enabled_by_us)
+        {
+            self.set_system_proxy(false).await?;
+        }
+        let previous_generation = self.inner.runtime.snapshot().applied.generation;
         let snapshot = self.inner.runtime.stop().await?;
+        self.inner
+            .db
+            .clear_runtime_desired(previous_generation.saturating_add(1))
+            .await?;
         self.inner
             .events
             .emit(Event::RuntimeChanged {
@@ -685,36 +1473,128 @@ impl AppService {
         self.inner.events.log("info", "runtime stopped").await;
         Ok(snapshot)
     }
-    pub async fn latency_current(&self) -> Result<(), PublicError> {
+
+    pub async fn operation(&self, id: OperationId) -> Result<OperationSnapshot, PublicError> {
+        self.inner.operations.get(id).await
+    }
+
+    pub async fn cancel_operation(
+        &self,
+        id: OperationId,
+    ) -> Result<OperationSnapshot, PublicError> {
+        let snapshot = self.inner.operations.cancel(id).await?;
+        self.inner
+            .events
+            .emit(Event::OperationFinished {
+                snapshot: snapshot.clone(),
+            })
+            .await;
+        Ok(snapshot)
+    }
+
+    pub async fn start_latency_current(&self) -> Result<OperationSnapshot, PublicError> {
         let cat = self
             .inner
             .catalog
             .snapshot()
             .await
             .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "no active catalog"))?;
-        for row in cat.rows.iter().take(2000) {
-            let start = Instant::now();
-            let addr = format!("{}:{}", row.address, row.port);
-            let result = tokio::time::timeout(
-                std::time::Duration::from_secs(8),
-                tokio::net::TcpStream::connect(addr),
-            )
+        self.start_latency_rows(cat.rows, "latency · current group")
+            .await
+    }
+
+    pub async fn start_latency_all(&self) -> Result<OperationSnapshot, PublicError> {
+        let groups = self.inner.db.list_groups().await?;
+        let mut rows = Vec::new();
+        for group in groups {
+            let (_, mut group_rows) = self.inner.db.list_summaries(group.id).await?;
+            rows.append(&mut group_rows);
+        }
+        self.start_latency_rows(rows, "latency · all groups").await
+    }
+
+    async fn start_latency_rows(
+        &self,
+        rows: Vec<neko_domain::ServerSummary>,
+        label: &str,
+    ) -> Result<OperationSnapshot, PublicError> {
+        let total = u64::try_from(rows.len()).unwrap_or(u64::MAX);
+        let (snapshot, cancellation) = self
+            .inner
+            .operations
+            .begin(OperationKind::LatencyTest, Some(total), Some(label.into()))
+            .await?;
+        self.inner
+            .events
+            .emit(Event::OperationProgress {
+                snapshot: snapshot.clone(),
+            })
             .await;
-            let (status, latency) = match result {
-                Ok(Ok(_)) => (
-                    TestStatus::Available,
-                    Some(u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX)),
-                ),
-                _ => (TestStatus::Unavailable, None),
-            };
-            let rev = self.inner.db.patch_latency(row.id, status, latency).await?;
+        let this = self.clone();
+        let id = snapshot.id;
+        tokio::spawn(async move {
+            let mut completed = 0u64;
+            for chunk in rows.chunks(32) {
+                if cancellation.is_cancelled() {
+                    return;
+                }
+                let batch = chunk.to_vec();
+                stream::iter(batch.into_iter().map(|row| {
+                    let this = this.clone();
+                    async move {
+                        this.probe_latency_row(row).await;
+                    }
+                }))
+                .buffer_unordered(32)
+                .collect::<Vec<_>>()
+                .await;
+                completed =
+                    completed.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+                if cancellation.is_cancelled() {
+                    return;
+                }
+                if let Ok(progress) = this.inner.operations.progress(id, completed, None).await {
+                    this.inner
+                        .events
+                        .emit(Event::OperationProgress { snapshot: progress })
+                        .await;
+                }
+            }
+            if let Ok(finished) = this
+                .inner
+                .operations
+                .finish(id, Some(format!("latency complete · {completed} servers")))
+                .await
+            {
+                this.inner
+                    .events
+                    .emit(Event::OperationFinished { snapshot: finished })
+                    .await;
+            }
+        });
+        Ok(snapshot)
+    }
+
+    async fn probe_latency_row(&self, row: neko_domain::ServerSummary) {
+        let start = Instant::now();
+        let addr = format!("{}:{}", row.address, row.port);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await;
+        let (status, latency) = match result {
+            Ok(Ok(_)) => (
+                TestStatus::Available,
+                Some(u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX)),
+            ),
+            _ => (TestStatus::Unavailable, None),
+        };
+        if let Ok(rev) = self.inner.db.patch_latency(row.id, status, latency).await {
             let patch = ServerPatch {
                 test_status: Some(status),
                 latency_ms: Some(latency),
-                speed_down_mbps: None,
-                speed_up_mbps: None,
-                traffic_up_total: None,
-                traffic_down_total: None,
+                ..ServerPatch::default()
             };
             self.inner.catalog.patch(row.id, rev, patch.clone()).await;
             self.inner
@@ -726,15 +1606,516 @@ impl AppService {
                 })
                 .await;
         }
+    }
+
+    pub async fn start_refresh_subscription(
+        &self,
+        group_id: GroupId,
+    ) -> Result<OperationSnapshot, PublicError> {
+        let (snapshot, cancellation) = self
+            .inner
+            .operations
+            .begin(
+                OperationKind::SubscriptionRefresh,
+                Some(1),
+                Some("subscription refresh".into()),
+            )
+            .await?;
+        self.inner
+            .events
+            .emit(Event::OperationProgress {
+                snapshot: snapshot.clone(),
+            })
+            .await;
+        let this = self.clone();
+        let id = snapshot.id;
+        tokio::spawn(async move {
+            if cancellation.is_cancelled() {
+                return;
+            }
+            match this
+                .refresh_subscription_inner(group_id, Some(&cancellation))
+                .await
+            {
+                Ok(_) if !cancellation.is_cancelled() => {
+                    if let Ok(done) = this
+                        .inner
+                        .operations
+                        .finish(id, Some("subscription refreshed".into()))
+                        .await
+                    {
+                        this.inner
+                            .events
+                            .emit(Event::OperationFinished { snapshot: done })
+                            .await;
+                    }
+                }
+                Ok(_) => {}
+                Err(error) if error.code == ErrorCode::Cancelled || cancellation.is_cancelled() => {
+                }
+                Err(error) => {
+                    if let Ok(failed) = this.inner.operations.fail(id, error).await {
+                        this.inner
+                            .events
+                            .emit(Event::OperationFinished { snapshot: failed })
+                            .await;
+                    }
+                }
+            }
+        });
+        Ok(snapshot)
+    }
+
+    pub async fn start_refresh_all_subscriptions(&self) -> Result<OperationSnapshot, PublicError> {
+        let subscriptions = self
+            .inner
+            .db
+            .list_subscriptions()
+            .await?
+            .into_iter()
+            .filter(|s| s.enabled)
+            .collect::<Vec<_>>();
+        let total = u64::try_from(subscriptions.len()).unwrap_or(u64::MAX);
+        let (snapshot, cancellation) = self
+            .inner
+            .operations
+            .begin(
+                OperationKind::SubscriptionRefresh,
+                Some(total),
+                Some("refresh all subscriptions".into()),
+            )
+            .await?;
+        self.inner
+            .events
+            .emit(Event::OperationProgress {
+                snapshot: snapshot.clone(),
+            })
+            .await;
+        let this = self.clone();
+        let id = snapshot.id;
+        tokio::spawn(async move {
+            let mut completed = 0u64;
+            let mut failed_count = 0u64;
+            for sub in subscriptions {
+                if cancellation.is_cancelled() {
+                    return;
+                }
+                match this
+                    .refresh_subscription_inner(sub.group_id, Some(&cancellation))
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(error)
+                        if error.code == ErrorCode::Cancelled || cancellation.is_cancelled() =>
+                    {
+                        return;
+                    }
+                    Err(_) => failed_count = failed_count.saturating_add(1),
+                }
+                completed = completed.saturating_add(1);
+                if let Ok(progress) = this
+                    .inner
+                    .operations
+                    .progress(
+                        id,
+                        completed,
+                        Some(format!(
+                            "refreshed {completed}/{total} · failures {failed_count}"
+                        )),
+                    )
+                    .await
+                {
+                    this.inner
+                        .events
+                        .emit(Event::OperationProgress { snapshot: progress })
+                        .await;
+                }
+            }
+            if cancellation.is_cancelled() {
+                return;
+            }
+            if let Ok(done) = this
+                .inner
+                .operations
+                .finish(
+                    id,
+                    Some(format!(
+                        "subscriptions complete · {completed} · failures {failed_count}"
+                    )),
+                )
+                .await
+            {
+                this.inner
+                    .events
+                    .emit(Event::OperationFinished { snapshot: done })
+                    .await;
+            }
+        });
+        Ok(snapshot)
+    }
+
+    pub async fn start_speed_connected(
+        &self,
+        server_id: ServerId,
+    ) -> Result<OperationSnapshot, PublicError> {
+        let (snapshot, cancellation) = self
+            .inner
+            .operations
+            .begin(OperationKind::SpeedTest, Some(1), Some("speed test".into()))
+            .await?;
+        self.inner
+            .events
+            .emit(Event::OperationProgress {
+                snapshot: snapshot.clone(),
+            })
+            .await;
+        let this = self.clone();
+        let id = snapshot.id;
+        tokio::spawn(async move {
+            if cancellation.is_cancelled() {
+                return;
+            }
+            match this.speed_connected(server_id).await {
+                Ok(()) if !cancellation.is_cancelled() => {
+                    if let Ok(done) = this
+                        .inner
+                        .operations
+                        .finish(id, Some("speed test complete".into()))
+                        .await
+                    {
+                        this.inner
+                            .events
+                            .emit(Event::OperationFinished { snapshot: done })
+                            .await;
+                    }
+                }
+                Ok(()) => {}
+                Err(error) => {
+                    if let Ok(failed) = this.inner.operations.fail(id, error).await {
+                        this.inner
+                            .events
+                            .emit(Event::OperationFinished { snapshot: failed })
+                            .await;
+                    }
+                }
+            }
+        });
+        Ok(snapshot)
+    }
+
+    pub async fn start_speed_all_connected(&self) -> Result<OperationSnapshot, PublicError> {
+        let ids = self
+            .inner
+            .runtime
+            .snapshot()
+            .applied
+            .connections
+            .into_iter()
+            .map(|c| c.server_id)
+            .collect::<Vec<_>>();
+        let total = u64::try_from(ids.len()).unwrap_or(u64::MAX);
+        let (snapshot, cancellation) = self
+            .inner
+            .operations
+            .begin(
+                OperationKind::SpeedTest,
+                Some(total),
+                Some("speed · active connections".into()),
+            )
+            .await?;
+        self.inner
+            .events
+            .emit(Event::OperationProgress {
+                snapshot: snapshot.clone(),
+            })
+            .await;
+        let this = self.clone();
+        let id = snapshot.id;
+        tokio::spawn(async move {
+            let mut completed = 0u64;
+            for chunk in ids.chunks(3) {
+                if cancellation.is_cancelled() {
+                    return;
+                }
+                let batch = chunk.to_vec();
+                stream::iter(batch.into_iter().map(|server_id| {
+                    let this = this.clone();
+                    async move {
+                        let _ = this.speed_connected(server_id).await;
+                    }
+                }))
+                .buffer_unordered(3)
+                .collect::<Vec<_>>()
+                .await;
+                completed =
+                    completed.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+                if let Ok(progress) = this.inner.operations.progress(id, completed, None).await {
+                    this.inner
+                        .events
+                        .emit(Event::OperationProgress { snapshot: progress })
+                        .await;
+                }
+            }
+            if cancellation.is_cancelled() {
+                return;
+            }
+            if let Ok(done) = this
+                .inner
+                .operations
+                .finish(id, Some(format!("speed probes complete · {completed}")))
+                .await
+            {
+                this.inner
+                    .events
+                    .emit(Event::OperationFinished { snapshot: done })
+                    .await;
+            }
+        });
+        Ok(snapshot)
+    }
+
+    pub async fn latency_current(&self) -> Result<usize, PublicError> {
+        let cat = self
+            .inner
+            .catalog
+            .snapshot()
+            .await
+            .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "no active catalog"))?;
+        self.latency_rows(cat.rows).await
+    }
+
+    pub async fn latency_all(&self) -> Result<usize, PublicError> {
+        let groups = self.inner.db.list_groups().await?;
+        let mut rows = Vec::new();
+        for group in groups {
+            let (_, mut group_rows) = self.inner.db.list_summaries(group.id).await?;
+            rows.append(&mut group_rows);
+        }
+        self.latency_rows(rows).await
+    }
+
+    async fn latency_rows(
+        &self,
+        rows: Vec<neko_domain::ServerSummary>,
+    ) -> Result<usize, PublicError> {
+        let this = self.clone();
+        let count = rows.len();
+        stream::iter(rows.into_iter().map(move |row| {
+            let this = this.clone();
+            async move {
+                let start = Instant::now();
+                let addr = format!("{}:{}", row.address, row.port);
+                let result = tokio::time::timeout(
+                    std::time::Duration::from_secs(8),
+                    tokio::net::TcpStream::connect(addr),
+                )
+                .await;
+                let (status, latency) = match result {
+                    Ok(Ok(_)) => (
+                        TestStatus::Available,
+                        Some(u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX)),
+                    ),
+                    _ => (TestStatus::Unavailable, None),
+                };
+                if let Ok(rev) = this.inner.db.patch_latency(row.id, status, latency).await {
+                    let patch = ServerPatch {
+                        test_status: Some(status),
+                        latency_ms: Some(latency),
+                        ..ServerPatch::default()
+                    };
+                    this.inner.catalog.patch(row.id, rev, patch.clone()).await;
+                    this.inner
+                        .events
+                        .emit(Event::ServerPatched {
+                            id: row.id,
+                            update_rev: rev,
+                            patch,
+                        })
+                        .await;
+                }
+            }
+        }))
+        .buffer_unordered(32)
+        .collect::<Vec<_>>()
+        .await;
+        Ok(count)
+    }
+
+    /// MVP speed surface is intentionally bounded to connected SOCKS endpoints. It measures a
+    /// small HTTP transfer through the local proxy only when the server is already connected;
+    /// otherwise latency remains the non-disruptive test. This avoids silently switching user runtime.
+    pub async fn speed_connected(&self, server_id: ServerId) -> Result<(), PublicError> {
+        let runtime = self.inner.runtime.snapshot();
+        let connection = runtime
+            .applied
+            .connections
+            .iter()
+            .find(|c| c.server_id == server_id)
+            .ok_or_else(|| {
+                PublicError::new(
+                    ErrorCode::RuntimeConflict,
+                    "speed test requires the server to be connected in this MVP",
+                )
+            })?;
+        let proxy_addr = SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            connection.socks_addr.port(),
+        );
+        let start = Instant::now();
+        let bytes = socks_http_probe(
+            proxy_addr,
+            "speed.cloudflare.com",
+            80,
+            "/__down?bytes=262144",
+        )
+        .await?;
+        let secs = start.elapsed().as_secs_f64().max(0.001);
+        let down_mbps = Some(((bytes as f64 * 8.0) / secs / 1_000_000.0) as f32);
+        let rev = self
+            .inner
+            .db
+            .patch_speed(server_id, TestStatus::Available, down_mbps, None)
+            .await?;
+        let patch = ServerPatch {
+            test_status: Some(TestStatus::Available),
+            speed_down_mbps: Some(down_mbps),
+            ..ServerPatch::default()
+        };
+        self.inner
+            .catalog
+            .patch(server_id, rev, patch.clone())
+            .await;
+        self.inner
+            .events
+            .emit(Event::ServerPatched {
+                id: server_id,
+                update_rev: rev,
+                patch,
+            })
+            .await;
         Ok(())
     }
+
+    pub async fn dedupe_all(&self) -> Result<usize, PublicError> {
+        let groups = self.inner.db.list_groups().await?;
+        let current = self.inner.db.current_group().await?;
+        let mut changed = 0usize;
+        for group in groups {
+            let (removed, _) = self.inner.db.dedupe_group(group.id, group.revision).await?;
+            changed = changed.saturating_add(removed);
+        }
+        if let Some(group_id) = current {
+            self.reload_catalog(group_id, CatalogReason::Dedupe).await?;
+        }
+        Ok(changed)
+    }
+
+    pub async fn group_uris(&self, group_id: GroupId) -> Result<(String, usize), PublicError> {
+        let (_, rows) = self.inner.db.list_summaries(group_id).await?;
+        let mut uris = Vec::with_capacity(rows.len());
+        let mut skipped = 0usize;
+        for row in rows {
+            let Some(stored) = self.inner.db.get_server(row.id).await? else {
+                continue;
+            };
+            if let Some(uri) = stored.canonical_uri {
+                uris.push(uri);
+            } else {
+                skipped = skipped.saturating_add(1);
+            }
+        }
+        if uris.is_empty() {
+            return Err(PublicError::new(
+                ErrorCode::UnsupportedProtocol,
+                "group has no servers that can be represented as canonical URIs",
+            ));
+        }
+        Ok((uris.join("\n"), skipped))
+    }
+
+    /// Lossless-ish application JSON v1 snapshot. Runtime journals, daemon token and PIDs are
+    /// deliberately excluded. Secret-bearing specs are included because this is an explicit export.
+    pub async fn export_json_v1(&self) -> Result<String, PublicError> {
+        let groups = self.inner.db.list_groups().await?;
+        let subscriptions = self.inner.db.list_subscriptions().await?;
+        let profiles = self.inner.db.list_profiles().await?;
+        let mut group_values = Vec::with_capacity(groups.len());
+        for group in &groups {
+            let (_, rows) = self.inner.db.list_summaries(group.id).await?;
+            let mut servers = Vec::with_capacity(rows.len());
+            for row in rows {
+                if let Some(stored) = self.inner.db.get_server(row.id).await? {
+                    servers.push(serde_json::json!({
+                        "name": stored.summary.name,
+                        "spec": stored.spec,
+                        "compatibility": stored.compatibility,
+                        "canonical_uri": stored.canonical_uri,
+                        "dedupe_key": stored.dedupe_key,
+                    }));
+                }
+            }
+            group_values.push(serde_json::json!({
+                "id": group.id,
+                "name": group.name,
+                "kind": group.kind,
+                "servers": servers,
+            }));
+        }
+        let mut profile_values = Vec::with_capacity(profiles.len());
+        for profile in &profiles {
+            profile_values.push(serde_json::json!({
+                "profile": profile,
+                "rules": self.inner.db.list_split_rules(profile.id).await?,
+            }));
+        }
+        let value = serde_json::json!({
+            "schema": 1,
+            "format": "nekotui-rs-json-v1",
+            "groups": group_values,
+            "subscriptions": subscriptions,
+            "profiles": profile_values,
+            "settings": {
+                "socks_port": self.inner.cfg.app_config.socks_port,
+                "controller_port": self.inner.cfg.app_config.controller_port,
+                "effects": self.inner.cfg.app_config.effects,
+            }
+        });
+        serde_json::to_string_pretty(&value).map_err(|e| {
+            PublicError::new(ErrorCode::Internal, "JSON export serialization failed")
+                .detail(e.to_string())
+        })
+    }
+
+    pub async fn speed_all_connected(&self) -> Result<usize, PublicError> {
+        let ids = self
+            .inner
+            .runtime
+            .snapshot()
+            .applied
+            .connections
+            .into_iter()
+            .map(|c| c.server_id)
+            .collect::<Vec<_>>();
+        let count = ids.len();
+        stream::iter(ids.into_iter().map(|id| {
+            let this = self.clone();
+            async move {
+                let _ = this.speed_connected(id).await;
+            }
+        }))
+        .buffer_unordered(3)
+        .collect::<Vec<_>>()
+        .await;
+        Ok(count)
+    }
+
     pub async fn diagnostics(&self) -> DiagnosticsSnapshot {
-        let cat = self.inner.catalog.snapshot().await;
+        let cat = self.inner.catalog.meta().await;
         let (seq, replay) = self.inner.events.stats().await;
         let metrics = self.inner.db.metrics();
         DiagnosticsSnapshot {
-            catalog_size: cat.as_ref().map_or(0, |c| c.total),
-            catalog_revision: cat.as_ref().map_or(0, |c| c.revision),
+            catalog_size: cat.as_ref().map_or(0, |(_, _, total)| *total),
+            catalog_revision: cat.as_ref().map_or(0, |(_, revision, _)| *revision),
             catalog_load_ms_last: 0,
             catalog_snapshot_bytes_last: 0,
             ui_rendered_rows_last: 0,
@@ -752,24 +2133,94 @@ impl AppService {
             sing_box_version: self.inner.cfg.sing_box_version.clone(),
         }
     }
+
+    async fn active_profile(&self) -> Result<Profile, PublicError> {
+        self.inner
+            .db
+            .active_profile()
+            .await?
+            .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "active profile missing"))
+    }
+
+    async fn load_compatible_server(
+        &self,
+        server_id: ServerId,
+    ) -> Result<StoredServer, PublicError> {
+        let stored = self
+            .inner
+            .db
+            .get_server(server_id)
+            .await?
+            .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "server not found"))?;
+        if let RuntimeCompatibility::Unsupported {
+            reason_code,
+            message,
+        } = &stored.compatibility
+        {
+            return Err(PublicError::new(
+                ErrorCode::UnsupportedProtocol,
+                format!("{reason_code}: {message}"),
+            ));
+        }
+        Ok(stored)
+    }
+
+    async fn apply_runtime(
+        &self,
+        desired: DesiredRuntime,
+        profile: Profile,
+    ) -> Result<RuntimeSnapshot, PublicError> {
+        let specs = self.load_runtime_specs(&desired).await?;
+        let split_rules = self.inner.db.list_split_rules(profile.id).await?;
+        self.inner
+            .db
+            .save_runtime_desired(desired.clone(), None)
+            .await?;
+        match self
+            .inner
+            .runtime
+            .apply(desired.clone(), specs, profile, split_rules)
+            .await
+        {
+            Ok(snapshot) => {
+                if let Some(applied_desired) = snapshot.desired.clone() {
+                    self.inner
+                        .db
+                        .save_runtime_desired(applied_desired, None)
+                        .await?;
+                }
+                self.inner
+                    .events
+                    .emit(Event::RuntimeChanged {
+                        snapshot: snapshot.clone(),
+                    })
+                    .await;
+                Ok(snapshot)
+            }
+            Err(err) => {
+                let persisted_desired = self.inner.runtime.snapshot().desired.unwrap_or(desired);
+                self.inner
+                    .db
+                    .save_runtime_desired(persisted_desired, Some(err.message.clone()))
+                    .await?;
+                self.inner.events.log("error", err.message.clone()).await;
+                Err(err)
+            }
+        }
+    }
+
     async fn load_runtime_specs(
         &self,
         desired: &DesiredRuntime,
     ) -> Result<HashMap<ServerId, neko_domain::ServerSpec>, PublicError> {
         let mut specs = HashMap::with_capacity(desired.connections.len());
-        for c in &desired.connections {
-            let stored = self
-                .inner
-                .db
-                .get_server(c.server_id)
-                .await?
-                .ok_or_else(|| {
-                    PublicError::new(ErrorCode::NotFound, "runtime server disappeared")
-                })?;
-            specs.insert(c.server_id, stored.spec);
+        for connection in &desired.connections {
+            let stored = self.load_compatible_server(connection.server_id).await?;
+            specs.insert(connection.server_id, stored.spec);
         }
         Ok(specs)
     }
+
     async fn reload_catalog(
         &self,
         group_id: GroupId,
@@ -787,6 +2238,852 @@ impl AppService {
             .await;
         Ok(())
     }
+
+    async fn recover_system_proxy_journal(&self) {
+        let mut journal = match self.inner.db.load_system_proxy_journal().await {
+            Ok(value) if value.enabled_by_us => value,
+            Ok(_) => return,
+            Err(error) => {
+                self.inner
+                    .events
+                    .log(
+                        "warn",
+                        format!(
+                            "system proxy recovery journal unavailable: {}",
+                            error.message
+                        ),
+                    )
+                    .await;
+                return;
+            }
+        };
+        let before = match journal
+            .snapshot_json
+            .as_deref()
+            .and_then(|value| serde_json::from_str::<ProxySnapshot>(value).ok())
+        {
+            Some(value) => value,
+            None => {
+                journal.enabled_by_us = false;
+                journal.status = "recovery_invalid_snapshot".into();
+                let _ = self.inner.db.save_system_proxy_journal(journal).await;
+                self.inner.events.log("warn", "system proxy recovery journal is incomplete; ownership was dropped without changing OS state").await;
+                return;
+            }
+        };
+        let applied = match journal
+            .applied_state_json
+            .as_deref()
+            .and_then(|value| serde_json::from_str::<ProxySnapshot>(value).ok())
+        {
+            Some(value) => value,
+            None => {
+                journal.enabled_by_us = false;
+                journal.status = "recovery_invalid_applied_state".into();
+                let _ = self.inner.db.save_system_proxy_journal(journal).await;
+                self.inner.events.log("warn", "system proxy applied-state journal is incomplete; ownership was dropped without changing OS state").await;
+                return;
+            }
+        };
+        let current = match tokio::task::spawn_blocking(|| NativeSystemProxy.snapshot()).await {
+            Ok(Ok(value)) => value,
+            Ok(Err(error)) => {
+                self.inner
+                    .events
+                    .log(
+                        "warn",
+                        format!(
+                            "system proxy recovery OS snapshot failed: {}",
+                            error.message
+                        ),
+                    )
+                    .await;
+                return;
+            }
+            Err(error) => {
+                self.inner
+                    .events
+                    .log(
+                        "warn",
+                        format!("system proxy recovery task failed: {error}"),
+                    )
+                    .await;
+                return;
+            }
+        };
+        if current != applied {
+            journal.enabled_by_us = false;
+            journal.status = "externally_modified".into();
+            let _ = self.inner.db.save_system_proxy_journal(journal).await;
+            self.inner.events.log("warn", "system proxy changed externally while NekoTUI was down; previous settings were not overwritten").await;
+            return;
+        }
+        if self.inner.runtime.snapshot().applied.slots.primary == RuntimeStatus::Running {
+            journal.status = "recovered_owned".into();
+            let _ = self.inner.db.save_system_proxy_journal(journal).await;
+            self.inner
+                .events
+                .log(
+                    "event",
+                    "system proxy ownership recovered with a ready Primary SOCKS runtime",
+                )
+                .await;
+            return;
+        }
+        let restored =
+            tokio::task::spawn_blocking(move || NativeSystemProxy.restore(&before)).await;
+        match restored {
+            Ok(Ok(())) => {
+                journal.enabled_by_us = false;
+                journal.status = "recovered_restored".into();
+                let _ = self.inner.db.save_system_proxy_journal(journal).await;
+                self.inner.events.log("warn", "stale owned system proxy was restored because Primary SOCKS could not be recovered").await;
+            }
+            Ok(Err(error)) => {
+                self.inner
+                    .events
+                    .log(
+                        "error",
+                        format!(
+                            "failed to restore stale owned system proxy: {}",
+                            error.message
+                        ),
+                    )
+                    .await
+            }
+            Err(error) => {
+                self.inner
+                    .events
+                    .log(
+                        "error",
+                        format!("system proxy restore task failed: {error}"),
+                    )
+                    .await
+            }
+        }
+    }
+
+    async fn system_proxy_status(&self) -> SystemProxySnapshot {
+        match self.inner.db.load_system_proxy_journal().await {
+            Ok(journal) if journal.status == "externally_modified" => SystemProxySnapshot {
+                status: SystemProxyStatus::ExternallyModified,
+                endpoint: None,
+                message: Some("system proxy ownership was lost to an external change".into()),
+            },
+            Ok(journal) if journal.enabled_by_us => {
+                let endpoint = self
+                    .inner
+                    .runtime
+                    .snapshot()
+                    .applied
+                    .connections
+                    .iter()
+                    .find(|c| c.primary)
+                    .map(|c| {
+                        SocketAddr::new(
+                            if c.socks_addr.ip().is_unspecified() {
+                                IpAddr::V4(Ipv4Addr::LOCALHOST)
+                            } else {
+                                c.socks_addr.ip()
+                            },
+                            c.socks_addr.port(),
+                        )
+                    });
+                SystemProxySnapshot {
+                    status: SystemProxyStatus::Enabled,
+                    endpoint,
+                    message: None,
+                }
+            }
+            Ok(_) => SystemProxySnapshot::default(),
+            Err(err) => SystemProxySnapshot {
+                status: SystemProxyStatus::Error,
+                endpoint: None,
+                message: Some(err.message),
+            },
+        }
+    }
+
+    fn spawn_runtime_journal_bridge(&self) {
+        let mut rx = self.inner.runtime.subscribe_journal();
+        let db = self.inner.db.clone();
+        tokio::spawn(async move {
+            loop {
+                let entries = rx
+                    .borrow()
+                    .clone()
+                    .into_iter()
+                    .map(|entry| neko_store::RuntimeSlotPersistedState {
+                        slot: entry.slot,
+                        generation: entry.generation,
+                        plan_hash: entry.plan_hash,
+                        owner_instance_id: entry.owner_instance_id,
+                        pid: entry.pid,
+                        process_start_id: entry.process_start_id,
+                        config_path: entry
+                            .config_path
+                            .map(|path| path.to_string_lossy().into_owned()),
+                        privileged: entry.privileged,
+                        status: entry.status,
+                    })
+                    .collect::<Vec<_>>();
+                if let Err(error) = db.replace_runtime_journal(entries).await {
+                    tracing::error!(code=?error.code, message=%error.message, "failed to persist runtime process journal");
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    fn spawn_runtime_event_bridge(&self) {
+        let mut rx = self.inner.runtime.subscribe();
+        let events = self.inner.events.clone();
+        tokio::spawn(async move {
+            while rx.changed().await.is_ok() {
+                events
+                    .emit(Event::RuntimeChanged {
+                        snapshot: rx.borrow().clone(),
+                    })
+                    .await;
+            }
+        });
+    }
+
+    fn spawn_traffic_collector(&self) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            // Controller traffic counters are cumulative. UI samples stay at 250 ms, while
+            // persistent per-server totals are coalesced and flushed every 30 seconds as required
+            // by the handbook. TUN is chained through Primary, so it is intentionally not added a
+            // second time. AUX is attributed by the deterministic aux-socks-in-N/aux-proxy-N tags.
+            let mut previous_root: Option<(u64, u64, u64, u64)> = None;
+            let mut pending: HashMap<ServerId, (u64, u64)> = HashMap::new();
+            let mut aux_previous: HashMap<String, (ServerId, u64, u64)> = HashMap::new();
+            let mut generation = 0u64;
+            let mut last_flush = Instant::now();
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
+
+            loop {
+                interval.tick().await;
+                let runtime = this.inner.runtime.snapshot();
+                if runtime.applied.generation != generation {
+                    if !pending.is_empty() {
+                        flush_traffic_accounting(&this, &mut pending).await;
+                    }
+                    generation = runtime.applied.generation;
+                    previous_root = None;
+                    aux_previous.clear();
+                }
+
+                if runtime.applied.slots.primary != RuntimeStatus::Running {
+                    previous_root = None;
+                    aux_previous.clear();
+                    if !pending.is_empty() {
+                        flush_traffic_accounting(&this, &mut pending).await;
+                    }
+                    last_flush = Instant::now();
+                    continue;
+                }
+
+                let primary = fetch_controller_totals(
+                    &this.inner.http,
+                    this.inner.cfg.app_config.controller_port,
+                )
+                .await;
+                let aux = if runtime.applied.slots.aux == RuntimeStatus::Running {
+                    fetch_controller_totals(
+                        &this.inner.http,
+                        this.inner.cfg.app_config.controller_port.saturating_add(2),
+                    )
+                    .await
+                    .ok()
+                } else {
+                    None
+                };
+                let Ok((primary_up, primary_down)) = primary else {
+                    continue;
+                };
+                let (aux_up, aux_down) = aux.unwrap_or((0, 0));
+                let sample = (primary_up, primary_down, aux_up, aux_down);
+                if let Some((primary_prev, primary_down_prev, aux_prev, aux_down_prev)) =
+                    previous_root.replace(sample)
+                {
+                    let primary_up_delta = primary_up.saturating_sub(primary_prev);
+                    let primary_down_delta = primary_down.saturating_sub(primary_down_prev);
+                    let up_rate = primary_up_delta.saturating_mul(4);
+                    let down_rate = primary_down_delta.saturating_mul(4);
+                    let all_up_rate = primary_up
+                        .saturating_add(aux_up)
+                        .saturating_sub(primary_prev.saturating_add(aux_prev))
+                        .saturating_mul(4);
+                    let all_down_rate = primary_down
+                        .saturating_add(aux_down)
+                        .saturating_sub(primary_down_prev.saturating_add(aux_down_prev))
+                        .saturating_mul(4);
+                    let at_ms = now_ms();
+                    this.inner
+                        .events
+                        .emit(Event::TrafficSample {
+                            scope: TrafficScope::Primary,
+                            sample: TrafficPoint {
+                                at_ms,
+                                up_bps: up_rate,
+                                down_bps: down_rate,
+                            },
+                        })
+                        .await;
+                    this.inner
+                        .events
+                        .emit(Event::TrafficSample {
+                            scope: TrafficScope::All,
+                            sample: TrafficPoint {
+                                at_ms,
+                                up_bps: all_up_rate,
+                                down_bps: all_down_rate,
+                            },
+                        })
+                        .await;
+
+                    if let Some(primary_connection) = runtime
+                        .applied
+                        .connections
+                        .iter()
+                        .find(|connection| connection.primary)
+                    {
+                        add_pending_traffic(
+                            &mut pending,
+                            primary_connection.server_id,
+                            primary_up_delta,
+                            primary_down_delta,
+                        );
+                    }
+                }
+
+                if runtime.applied.slots.aux == RuntimeStatus::Running {
+                    let aux_connections = runtime
+                        .applied
+                        .connections
+                        .iter()
+                        .filter(|connection| !connection.primary)
+                        .collect::<Vec<_>>();
+                    if !aux_connections.is_empty() {
+                        match fetch_aux_connection_counters(
+                            &this.inner.http,
+                            this.inner.cfg.app_config.controller_port.saturating_add(2),
+                        )
+                        .await
+                        {
+                            Ok(counters) => {
+                                let mut observed = HashMap::new();
+                                for counter in counters {
+                                    let Some(connection) =
+                                        aux_connections.get(counter.aux_index.saturating_sub(1))
+                                    else {
+                                        continue;
+                                    };
+                                    let server_id = connection.server_id;
+                                    if let Some((previous_server, previous_up, previous_down)) =
+                                        aux_previous.get(&counter.connection_id).copied()
+                                    {
+                                        if previous_server == server_id {
+                                            add_pending_traffic(
+                                                &mut pending,
+                                                server_id,
+                                                counter.upload.saturating_sub(previous_up),
+                                                counter.download.saturating_sub(previous_down),
+                                            );
+                                        }
+                                    }
+                                    observed.insert(
+                                        counter.connection_id,
+                                        (server_id, counter.upload, counter.download),
+                                    );
+                                }
+                                aux_previous = observed;
+                            }
+                            Err(error) => {
+                                this.inner
+                                    .events
+                                    .log(
+                                        "debug",
+                                        format!(
+                                            "AUX traffic attribution unavailable: {}",
+                                            error.message
+                                        ),
+                                    )
+                                    .await
+                            }
+                        }
+                    }
+                } else {
+                    aux_previous.clear();
+                }
+
+                if last_flush.elapsed() >= std::time::Duration::from_secs(30) {
+                    flush_traffic_accounting(&this, &mut pending).await;
+                    last_flush = Instant::now();
+                }
+            }
+        });
+    }
+}
+
+#[derive(Debug)]
+struct AuxConnectionCounter {
+    connection_id: String,
+    aux_index: usize,
+    upload: u64,
+    download: u64,
+}
+
+fn add_pending_traffic(
+    pending: &mut HashMap<ServerId, (u64, u64)>,
+    server_id: ServerId,
+    up: u64,
+    down: u64,
+) {
+    if up == 0 && down == 0 {
+        return;
+    }
+    let entry = pending.entry(server_id).or_insert((0, 0));
+    entry.0 = entry.0.saturating_add(up);
+    entry.1 = entry.1.saturating_add(down);
+}
+
+async fn flush_traffic_accounting(app: &AppService, pending: &mut HashMap<ServerId, (u64, u64)>) {
+    if pending.is_empty() {
+        return;
+    }
+    let batch = std::mem::take(pending);
+    let mut any_group_changed = false;
+    for (server_id, (up_delta, down_delta)) in batch {
+        match app
+            .inner
+            .db
+            .add_traffic(server_id, up_delta, down_delta)
+            .await
+        {
+            Ok((up_total, down_total, update_rev)) => {
+                let patch = ServerPatch {
+                    traffic_up_total: Some(up_total),
+                    traffic_down_total: Some(down_total),
+                    ..ServerPatch::default()
+                };
+                app.inner
+                    .catalog
+                    .patch(server_id, update_rev, patch.clone())
+                    .await;
+                app.inner
+                    .events
+                    .emit(Event::ServerPatched {
+                        id: server_id,
+                        update_rev,
+                        patch,
+                    })
+                    .await;
+                any_group_changed = true;
+            }
+            Err(error) => {
+                app.inner
+                    .events
+                    .log(
+                        "warn",
+                        format!(
+                            "traffic accounting flush failed for {server_id}: {}",
+                            error.message
+                        ),
+                    )
+                    .await;
+                add_pending_traffic(pending, server_id, up_delta, down_delta);
+            }
+        }
+    }
+    if any_group_changed {
+        app.inner
+            .events
+            .emit(Event::GroupsChanged {
+                revision: now_ms() as u64,
+            })
+            .await;
+    }
+}
+
+async fn fetch_aux_connection_counters(
+    client: &reqwest::Client,
+    port: u16,
+) -> Result<Vec<AuxConnectionCounter>, PublicError> {
+    let url = format!("http://127.0.0.1:{port}/connections");
+    let response = client
+        .get(url)
+        .timeout(std::time::Duration::from_millis(800))
+        .send()
+        .await
+        .map_err(|e| {
+            PublicError::new(
+                ErrorCode::ExternalProcessFailed,
+                "sing-box AUX connection accounting query failed",
+            )
+            .detail(e.to_string())
+        })?;
+    if !response.status().is_success() {
+        return Err(PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            "sing-box AUX controller returned an accounting error",
+        ));
+    }
+    let payload: serde_json::Value = response.json().await.map_err(|e| {
+        PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            "invalid sing-box AUX accounting response",
+        )
+        .detail(e.to_string())
+    })?;
+    let Some(items) = payload
+        .get("connections")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(items.len().min(4096));
+    for connection in items.iter().take(4096) {
+        let metadata = connection
+            .get("metadata")
+            .unwrap_or(&serde_json::Value::Null);
+        let type_tag = json_string(metadata, "type").unwrap_or_default();
+        let chains = connection
+            .get("chains")
+            .and_then(serde_json::Value::as_array)
+            .map_or_else(Vec::new, |values| {
+                values
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .take(16)
+                    .collect::<Vec<_>>()
+            });
+        let aux_index = parse_aux_runtime_index(&type_tag)
+            .or_else(|| chains.iter().find_map(|tag| parse_aux_runtime_index(tag)));
+        let Some(aux_index) = aux_index else {
+            continue;
+        };
+        let connection_id = json_string(connection, "id")
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| {
+                format!(
+                    "aux-{aux_index}-{}-{}",
+                    json_string(metadata, "sourceIP").unwrap_or_default(),
+                    json_string(metadata, "sourcePort").unwrap_or_default()
+                )
+            });
+        out.push(AuxConnectionCounter {
+            connection_id,
+            aux_index,
+            upload: connection
+                .get("upload")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+            download: connection
+                .get("download")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+        });
+    }
+    Ok(out)
+}
+
+fn parse_aux_runtime_index(value: &str) -> Option<usize> {
+    let value = value.trim();
+    for prefix in ["socks/aux-socks-in-", "aux-socks-in-", "aux-proxy-"] {
+        if let Some(rest) = value.strip_prefix(prefix) {
+            if let Ok(index) = rest.parse::<usize>() {
+                if index > 0 {
+                    return Some(index);
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn fetch_controller_flows(
+    client: &reqwest::Client,
+    port: u16,
+    slot: neko_domain::RuntimeSlot,
+) -> Result<Vec<RuntimeFlowSummary>, PublicError> {
+    let url = format!("http://127.0.0.1:{port}/connections");
+    let response = client
+        .get(url)
+        .timeout(std::time::Duration::from_millis(500))
+        .send()
+        .await
+        .map_err(|e| {
+            PublicError::new(
+                ErrorCode::ExternalProcessFailed,
+                "sing-box controller flow query failed",
+            )
+            .detail(e.to_string())
+        })?;
+    if !response.status().is_success() {
+        return Err(PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            "sing-box controller returned an error while reading flows",
+        ));
+    }
+    let payload: serde_json::Value = response.json().await.map_err(|e| {
+        PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            "invalid sing-box controller flow response",
+        )
+        .detail(e.to_string())
+    })?;
+    let Some(items) = payload
+        .get("connections")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(items.len().min(512));
+    for connection in items.iter().take(512) {
+        let metadata = connection
+            .get("metadata")
+            .unwrap_or(&serde_json::Value::Null);
+        let source_ip = json_string(metadata, "sourceIP");
+        let source_port = json_string(metadata, "sourcePort");
+        let destination_ip = json_string(metadata, "destinationIP");
+        let destination_port = json_string(metadata, "destinationPort");
+        let source = join_host_port(source_ip.as_deref(), source_port.as_deref());
+        let destination = join_host_port(destination_ip.as_deref(), destination_port.as_deref());
+        let host = json_string(metadata, "host").filter(|v| !v.is_empty());
+        let process = json_string(metadata, "processPath")
+            .or_else(|| json_string(metadata, "process"))
+            .filter(|v| !v.is_empty());
+        let chains = connection
+            .get("chains")
+            .and_then(serde_json::Value::as_array)
+            .map_or_else(Vec::new, |values| {
+                values
+                    .iter()
+                    .filter_map(|value| value.as_str().map(str::to_owned))
+                    .take(16)
+                    .collect()
+            });
+        out.push(RuntimeFlowSummary {
+            id: json_string(connection, "id").unwrap_or_else(|| "-".into()),
+            slot,
+            network: json_string(metadata, "network"),
+            source,
+            destination,
+            host,
+            process,
+            upload: connection
+                .get("upload")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+            download: connection
+                .get("download")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+            chains,
+        });
+    }
+    Ok(out)
+}
+
+fn json_string(value: &serde_json::Value, key: &str) -> Option<String> {
+    let value = value.get(key)?;
+    if let Some(text) = value.as_str() {
+        return Some(text.to_owned());
+    }
+    if let Some(number) = value.as_u64() {
+        return Some(number.to_string());
+    }
+    if let Some(number) = value.as_i64() {
+        return Some(number.to_string());
+    }
+    None
+}
+
+fn join_host_port(host: Option<&str>, port: Option<&str>) -> Option<String> {
+    let host = host.filter(|value| !value.is_empty())?;
+    let port = port.filter(|value| !value.is_empty());
+    if host.contains(':') {
+        Some(port.map_or_else(|| host.to_owned(), |p| format!("[{host}]:{p}")))
+    } else {
+        Some(port.map_or_else(|| host.to_owned(), |p| format!("{host}:{p}")))
+    }
+}
+
+async fn fetch_controller_totals(
+    client: &reqwest::Client,
+    port: u16,
+) -> Result<(u64, u64), PublicError> {
+    #[derive(serde::Deserialize)]
+    struct Payload {
+        #[serde(rename = "uploadTotal")]
+        upload_total: u64,
+        #[serde(rename = "downloadTotal")]
+        download_total: u64,
+    }
+    let url = format!("http://127.0.0.1:{port}/connections");
+    let response = client
+        .get(url)
+        .timeout(std::time::Duration::from_millis(750))
+        .send()
+        .await
+        .map_err(|e| {
+            PublicError::new(
+                ErrorCode::ExternalProcessFailed,
+                "sing-box controller query failed",
+            )
+            .detail(e.to_string())
+        })?;
+    if !response.status().is_success() {
+        return Err(PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            "sing-box controller returned an error",
+        ));
+    }
+    let payload: Payload = response.json().await.map_err(|e| {
+        PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            "invalid sing-box controller response",
+        )
+        .detail(e.to_string())
+    })?;
+    Ok((payload.upload_total, payload.download_total))
+}
+
+async fn socks_http_probe(
+    proxy: SocketAddr,
+    host: &str,
+    port: u16,
+    path: &str,
+) -> Result<usize, PublicError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        tokio::net::TcpStream::connect(proxy),
+    )
+    .await
+    .map_err(|_| PublicError::new(ErrorCode::Timeout, "SOCKS speed probe connection timed out"))?
+    .map_err(|e| {
+        PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            "SOCKS speed probe connection failed",
+        )
+        .detail(e.to_string())
+    })?;
+    stream
+        .write_all(&[0x05, 0x01, 0x00])
+        .await
+        .map_err(io_error)?;
+    let mut greeting = [0u8; 2];
+    stream.read_exact(&mut greeting).await.map_err(io_error)?;
+    if greeting != [0x05, 0x00] {
+        return Err(PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            "SOCKS speed probe requires a no-auth local SOCKS5 inbound",
+        ));
+    }
+    let host_bytes = host.as_bytes();
+    if host_bytes.len() > u8::MAX as usize {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "speed test host is too long",
+        ));
+    }
+    let mut request = vec![0x05, 0x01, 0x00, 0x03, host_bytes.len() as u8];
+    request.extend_from_slice(host_bytes);
+    request.extend_from_slice(&port.to_be_bytes());
+    stream.write_all(&request).await.map_err(io_error)?;
+    let mut head = [0u8; 4];
+    stream.read_exact(&mut head).await.map_err(io_error)?;
+    if head[1] != 0x00 {
+        return Err(PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            format!("SOCKS speed probe connect failed with reply {}", head[1]),
+        ));
+    }
+    match head[3] {
+        0x01 => {
+            let mut skip = [0u8; 6];
+            stream.read_exact(&mut skip).await.map_err(io_error)?;
+        }
+        0x04 => {
+            let mut skip = [0u8; 18];
+            stream.read_exact(&mut skip).await.map_err(io_error)?;
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            stream.read_exact(&mut len).await.map_err(io_error)?;
+            let mut skip = vec![0u8; usize::from(len[0]) + 2];
+            stream.read_exact(&mut skip).await.map_err(io_error)?;
+        }
+        _ => {
+            return Err(PublicError::new(
+                ErrorCode::ExternalProcessFailed,
+                "SOCKS speed probe returned an invalid address type",
+            ));
+        }
+    }
+    let http = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    stream.write_all(http.as_bytes()).await.map_err(io_error)?;
+    let mut total = 0usize;
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = tokio::time::timeout(std::time::Duration::from_secs(8), stream.read(&mut buf))
+            .await
+            .map_err(|_| PublicError::new(ErrorCode::Timeout, "speed transfer timed out"))?
+            .map_err(io_error)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n);
+        if total >= 320 * 1024 {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+fn import_path(value: &str) -> Result<PathBuf, PublicError> {
+    if value.starts_with("file://") {
+        let url = reqwest::Url::parse(value).map_err(|e| {
+            PublicError::new(ErrorCode::InvalidArgument, "invalid file URL").detail(e.to_string())
+        })?;
+        return url.to_file_path().map_err(|()| {
+            PublicError::new(
+                ErrorCode::InvalidArgument,
+                "file URL cannot be converted to a local path",
+            )
+        });
+    }
+    Ok(Path::new(value).to_path_buf())
+}
+
+fn redacted_source_label(url: &reqwest::Url) -> String {
+    let mut safe = url.clone();
+    let _ = safe.set_username("");
+    let _ = safe.set_password(None);
+    safe.set_query(None);
+    safe.set_fragment(None);
+    safe.to_string()
+}
+
+fn snapshot_fingerprint(snapshot: &ProxySnapshot) -> String {
+    let bytes = serde_json::to_vec(snapshot).unwrap_or_default();
+    hex::encode(Sha256::digest(bytes))
+}
+fn json_error(err: serde_json::Error) -> PublicError {
+    PublicError::new(
+        ErrorCode::DatabaseError,
+        "system proxy journal JSON is invalid",
+    )
+    .detail(err.to_string())
+}
+fn io_error(err: std::io::Error) -> PublicError {
+    PublicError::new(ErrorCode::IoError, "network I/O failed").detail(err.to_string())
 }
 fn now_ms() -> i64 {
     std::time::SystemTime::now()

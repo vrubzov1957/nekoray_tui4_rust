@@ -3,7 +3,7 @@ use crate::{
     input::map_key,
     reducer::reduce_local,
     render,
-    state::{ModalState, UiState},
+    state::{GraphMode, ModalState, UiState, service_actions},
 };
 use crossterm::{
     event::{self, Event as CEvent, KeyCode, KeyModifiers},
@@ -11,9 +11,12 @@ use crossterm::{
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use neko_api::Client;
-use neko_domain::{Event, GroupKind, SourceKind};
+use neko_domain::{ErrorCode, Event, GroupKind, ServiceAction, SourceKind, SystemProxyStatus};
 use ratatui::{Terminal, backend::CrosstermBackend};
-use std::{io, time::Duration};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 use tokio::sync::mpsc;
 
 pub async fn run(client: Client) -> Result<(), neko_domain::PublicError> {
@@ -21,8 +24,8 @@ pub async fn run(client: Client) -> Result<(), neko_domain::PublicError> {
     let mut events = client.events().await?;
     let (tx, rx) = mpsc::channel(512);
     tokio::spawn(async move {
-        while let Some(e) = events.recv().await {
-            if tx.send(e).await.is_err() {
+        while let Some(event) = events.recv().await {
+            if tx.send(event).await.is_err() {
                 break;
             }
         }
@@ -31,7 +34,7 @@ pub async fn run(client: Client) -> Result<(), neko_domain::PublicError> {
     tokio::task::spawn_blocking(move || run_blocking(client, bootstrap, rx, handle))
         .await
         .map_err(|e| {
-            neko_domain::PublicError::new(neko_domain::ErrorCode::Internal, "TUI task failed")
+            neko_domain::PublicError::new(ErrorCode::Internal, "TUI task failed")
                 .detail(e.to_string())
         })?
 }
@@ -45,10 +48,50 @@ fn run_blocking(
     let mut guard = TerminalGuard::enter()?;
     let mut state = UiState::from_bootstrap(bootstrap);
     let mut dirty = true;
+    let mut last_resort = Instant::now();
+    let mut last_effect = Instant::now();
+    let mut last_flow_refresh = Instant::now();
     loop {
         while let Ok(env) = backend_rx.try_recv() {
             apply_backend_event(&mut state, env, &client, &rt);
             dirty = true;
+        }
+        if state.projection_dirty && last_resort.elapsed() >= Duration::from_millis(250) {
+            state.catalog.rebuild_projection(state.sort);
+            state.projection_dirty = false;
+            last_resort = Instant::now();
+            dirty = true;
+        }
+        if state.effects_enabled && last_effect.elapsed() >= Duration::from_millis(83) {
+            state.effects_tick = state.effects_tick.wrapping_add(1);
+            last_effect = Instant::now();
+            dirty = true;
+        }
+        if matches!(state.modal.as_ref(), Some(ModalState::Connections { .. }))
+            && last_flow_refresh.elapsed() >= Duration::from_secs(1)
+        {
+            match rt.block_on(client.runtime_flows()) {
+                Ok(flows) => {
+                    if let Some(ModalState::Connections {
+                        flows: current,
+                        error,
+                    }) = state.modal.as_mut()
+                    {
+                        *current = flows;
+                        *error = None;
+                    }
+                }
+                Err(err) => {
+                    if let Some(ModalState::Connections { error, .. }) = state.modal.as_mut() {
+                        *error = Some(err.message);
+                    }
+                }
+            }
+            last_flow_refresh = Instant::now();
+            dirty = true;
+        }
+        if state.exit_requested {
+            break;
         }
         if dirty {
             guard
@@ -57,20 +100,31 @@ fn run_blocking(
                 .map_err(ioe)?;
             dirty = false;
         }
-        if event::poll(Duration::from_millis(50)).map_err(ioe)? {
+        if event::poll(Duration::from_millis(25)).map_err(ioe)? {
             match event::read().map_err(ioe)? {
                 CEvent::Resize(_, _) => dirty = true,
                 CEvent::Key(key) => {
-                    if state.modal.is_some() {
-                        if handle_modal_key(&client, &rt, &mut state, key)? {
+                    let mapped = map_key(key, state.modal.is_some());
+                    if mapped == Some(Action::Quit) {
+                        if state.mode == neko_domain::BackendMode::Embedded
+                            && !state.runtime.applied.connections.is_empty()
+                        {
+                            state.modal = Some(ModalState::QuitRuntime);
                             dirty = true;
                             continue;
                         }
+                        break;
                     }
-                    if let Some(action) = map_key(key) {
-                        if action == Action::Quit {
-                            break;
+                    if state.modal.is_some() {
+                        if handle_modal_key(&client, &rt, &mut state, key)? {
+                            dirty = true;
+                            if state.exit_requested {
+                                break;
+                            }
+                            continue;
                         }
+                    }
+                    if let Some(action) = mapped {
                         let viewport = usize::from(
                             guard
                                 .terminal
@@ -80,22 +134,11 @@ fn run_blocking(
                                 .saturating_sub(12),
                         )
                         .max(1);
-                        let needs_async = matches!(
-                            action,
-                            Action::SelectConnect
-                                | Action::ToggleAux
-                                | Action::ToggleAuxPinned(_)
-                                | Action::ToggleLan
-                                | Action::Paste
-                                | Action::Details
-                                | Action::Latency
-                                | Action::PrevGroup
-                                | Action::NextGroup
-                                | Action::RefreshSubscription
-                        );
                         reduce_local(&mut state, action, viewport);
-                        if needs_async {
-                            perform_action(&client, &rt, &mut state, action)?;
+                        if is_backend_action(action) {
+                            if let Err(err) = perform_action(&client, &rt, &mut state, action) {
+                                show_error(&mut state, err);
+                            }
                         }
                         dirty = true;
                     }
@@ -105,6 +148,39 @@ fn run_blocking(
         }
     }
     Ok(())
+}
+
+fn is_backend_action(action: Action) -> bool {
+    matches!(
+        action,
+        Action::SelectConnect
+            | Action::ToggleAux
+            | Action::ToggleAuxPinned(_)
+            | Action::ToggleLan
+            | Action::Paste
+            | Action::Details
+            | Action::Edit
+            | Action::CopyServerUri
+            | Action::CopyGroupUris
+            | Action::ExportJson
+            | Action::Latency
+            | Action::LatencyAll
+            | Action::Speed
+            | Action::SpeedAll
+            | Action::Dedupe
+            | Action::GlobalDedupe
+            | Action::DropUnavailable
+            | Action::SystemProxy
+            | Action::Tun
+            | Action::Service
+            | Action::Autostart
+            | Action::Info
+            | Action::Connections
+            | Action::PrevGroup
+            | Action::NextGroup
+            | Action::RefreshSubscription
+            | Action::RefreshAll
+    )
 }
 
 fn perform_action(
@@ -121,7 +197,7 @@ fn perform_action(
             if state.selected_id != Some(id) {
                 rt.block_on(client.select_server(id))?;
                 state.selected_id = Some(id);
-                state.flash = Some("selection saved; press Enter again to connect".into());
+                state.flash = Some("selection saved · press Enter again to connect".into());
             } else {
                 let active_primary = state
                     .runtime
@@ -152,7 +228,7 @@ fn perform_action(
                     .map_or(2080, |c| c.socks_addr.port());
                 let port = base.checked_add(u16::from(digit)).ok_or_else(|| {
                     neko_domain::PublicError::new(
-                        neko_domain::ErrorCode::InvalidArgument,
+                        ErrorCode::InvalidArgument,
                         "pinned AUX port overflow",
                     )
                 })?;
@@ -164,62 +240,244 @@ fn perform_action(
                 state.runtime = rt.block_on(client.toggle_lan(id))?;
             }
         }
-        Action::Paste => match neko_platform::clipboard::read_text() {
-            Ok(text) => {
-                let p = rt.block_on(client.preview_import(text, SourceKind::Clipboard, None))?;
-                state.modal = Some(ModalState::ImportPreview {
-                    token: p.token,
-                    valid: p.servers.len(),
-                    invalid: p.invalid.len(),
-                    duplicates: p.duplicates_in_input,
-                });
-            }
-            Err(e) => state.modal = Some(ModalState::Error { message: e.message }),
-        },
+        Action::Paste => {
+            let text = neko_platform::clipboard::read_text()?;
+            preview_import(client, rt, state, text, SourceKind::Clipboard, None)?;
+        }
         Action::Details => {
             if let Some(id) = state.cursor_id {
                 let d = rt.block_on(client.server_details(id))?;
                 state.modal = Some(ModalState::ServerDetails {
                     title: d.summary.name.to_string(),
                     body: format!(
-                        "ID: {}\nProtocol: {}\nEndpoint: {}:{}\nTest: {:?}\nTraffic: ↑{} ↓{}\n\nNormalized spec (secrets redacted in Debug):\n{:#?}",
+                        "ID: {}\nProtocol: {}\nEndpoint: {}:{}\nCompatibility: {:?}\nTest: {:?}\nTraffic: ↑{} ↓{}\nCanonical URI: {}\n\nNormalized spec (secret fields are redacted in Debug):\n{:#?}",
                         d.summary.id,
                         d.summary.protocol,
                         d.summary.address,
                         d.summary.port,
+                        d.compatibility,
                         d.summary.test_status,
                         d.summary.traffic_up_total,
                         d.summary.traffic_down_total,
-                        d.spec
+                        d.canonical_uri
+                            .as_deref()
+                            .unwrap_or("not losslessly representable as URI"),
+                        d.spec,
                     ),
                 });
             }
         }
+        Action::Edit => {
+            if let Some(id) = state.cursor_id {
+                let d = rt.block_on(client.server_details(id))?;
+                state.modal = Some(ModalState::EditServer {
+                    server_id: id,
+                    input: d.canonical_uri.unwrap_or_default(),
+                });
+            }
+        }
+        Action::CopyServerUri => {
+            if let Some(id) = state.cursor_id {
+                let d = rt.block_on(client.server_details(id))?;
+                let uri = d.canonical_uri.ok_or_else(|| {
+                    neko_domain::PublicError::new(
+                        ErrorCode::UnsupportedProtocol,
+                        "this normalized server cannot be exported losslessly as a canonical URI",
+                    )
+                })?;
+                neko_platform::clipboard::write_text(&uri)?;
+                state.flash = Some("canonical server URI copied".into());
+            }
+        }
+        Action::CopyGroupUris => {
+            if let Some(group) = state.status.current_group_id {
+                let result = rt.block_on(client.group_uris(group))?;
+                neko_platform::clipboard::write_text(&result.text)?;
+                state.flash = Some(format!("group URIs copied · {} skipped", result.skipped));
+            }
+        }
+        Action::ExportJson => {
+            let json = rt.block_on(client.export_json_v1())?;
+            neko_platform::clipboard::write_text(&json)?;
+            state.flash = Some(format!(
+                "JSON v1 copied to clipboard · {} bytes",
+                json.len()
+            ));
+        }
         Action::Latency => {
-            rt.block_on(client.latency_current())?;
-            state.flash = Some("latency test completed for current catalog slice".into());
+            let operation = rt.block_on(client.start_latency_current())?;
+            upsert_operation(state, operation.clone());
+            state.flash = Some(format!("latency test started · {}", operation.id));
+        }
+        Action::LatencyAll => {
+            let operation = rt.block_on(client.start_latency_all())?;
+            upsert_operation(state, operation.clone());
+            state.flash = Some(format!("latency all started · {}", operation.id));
+        }
+        Action::Speed => {
+            if let Some(id) = state.cursor_id {
+                let operation = rt.block_on(client.start_speed_connected(id))?;
+                upsert_operation(state, operation.clone());
+                state.flash = Some(format!("speed probe started · {}", operation.id));
+            }
+        }
+        Action::SpeedAll => {
+            let operation = rt.block_on(client.start_speed_all_connected())?;
+            upsert_operation(state, operation.clone());
+            state.flash = Some(format!("speed active set started · {}", operation.id));
+        }
+        Action::Dedupe => {
+            if let Some(group) = state.status.current_group_id {
+                let result = rt.block_on(client.dedupe_group(group, state.catalog.revision))?;
+                reload_current(client, rt, state)?;
+                state.flash = Some(format!("dedupe complete · {} removed", result.changed));
+            }
+        }
+        Action::GlobalDedupe => {
+            let changed = rt.block_on(client.dedupe_all())?;
+            reload_current(client, rt, state)?;
+            state.flash = Some(format!("global dedupe complete · {changed} removed"));
+        }
+        Action::DropUnavailable => {
+            if let Some(group) = state.status.current_group_id {
+                let result = rt.block_on(client.drop_unavailable(group, state.catalog.revision))?;
+                reload_current(client, rt, state)?;
+                state.flash = Some(format!("dropped {} unavailable server(s)", result.changed));
+            }
+        }
+        Action::SystemProxy => {
+            let enable = state.status.system_proxy.status != SystemProxyStatus::Enabled;
+            state.status.system_proxy = rt.block_on(client.set_system_proxy(enable))?;
+            state.flash = Some(if enable {
+                "system proxy enabled".into()
+            } else {
+                "system proxy restored".into()
+            });
+        }
+        Action::Tun => {
+            state.runtime = rt.block_on(client.toggle_tun())?;
+            state.flash = Some(
+                if state.runtime.applied.slots.tun == neko_domain::RuntimeStatus::Running {
+                    "TUN enabled".into()
+                } else {
+                    "TUN disabled".into()
+                },
+            );
+        }
+        Action::Service => {
+            let snapshot = rt.block_on(client.service_status())?;
+            state.modal = Some(ModalState::Service { snapshot, index: 0 });
+        }
+        Action::Autostart => {
+            let current = rt.block_on(client.service_status())?;
+            if !current.installed {
+                return Err(neko_domain::PublicError::new(
+                    ErrorCode::InvalidArgument,
+                    "install the daemon service before changing autostart",
+                ));
+            }
+            let action = if current.autostart {
+                ServiceAction::DisableAutostart
+            } else {
+                ServiceAction::EnableAutostart
+            };
+            let updated = rt.block_on(client.service_action(action))?;
+            state.flash = Some(if updated.autostart {
+                "service autostart enabled".into()
+            } else {
+                "service autostart disabled".into()
+            });
+        }
+        Action::Connections => match rt.block_on(client.runtime_flows()) {
+            Ok(flows) => state.modal = Some(ModalState::Connections { flows, error: None }),
+            Err(err) => {
+                state.modal = Some(ModalState::Connections {
+                    flows: Vec::new(),
+                    error: Some(err.message),
+                })
+            }
+        },
+        Action::Info => {
+            let info = rt.block_on(client.info())?;
+            let diag = rt.block_on(client.diagnostics())?;
+            state.modal = Some(ModalState::Info {
+                body: format!(
+                    "Mode: {:?}\nApp: {}\nAPI: {}.{}\nBackend: {}\nsing-box: {}\nRuntime: {:?}\nPrimary: {}\nAUX: {}\nTUN: {:?}\nSystem proxy: {:?}\nCatalog: {} rows / rev {}\nDB queue: {}\nEvent seq/replay: {}/{}\nRendered rows last frame: {}",
+                    info.mode,
+                    info.app_version,
+                    info.api_major,
+                    info.api_minor,
+                    info.instance_id,
+                    info.sing_box_version.as_deref().unwrap_or("unresolved"),
+                    state.runtime.applied.status,
+                    state
+                        .runtime
+                        .applied
+                        .connections
+                        .iter()
+                        .find(|c| c.primary)
+                        .map_or("-".into(), |c| c.socks_addr.to_string()),
+                    state
+                        .runtime
+                        .applied
+                        .connections
+                        .iter()
+                        .filter(|c| !c.primary)
+                        .count(),
+                    state.runtime.applied.slots.tun,
+                    state.status.system_proxy.status,
+                    diag.catalog_size,
+                    diag.catalog_revision,
+                    diag.db_queue_depth,
+                    diag.event_seq,
+                    diag.event_replay_size,
+                    state.rows_formatted_this_frame,
+                ),
+            });
         }
         Action::PrevGroup => switch_group(client, rt, state, -1)?,
         Action::NextGroup => switch_group(client, rt, state, 1)?,
         Action::RefreshSubscription => {
             if let Some(id) = state.status.current_group_id {
-                match rt.block_on(client.refresh_subscription(id)) {
-                    Ok(()) => {
-                        let c = rt.block_on(client.catalog(id))?;
-                        state.cursor_id =
-                            state
-                                .catalog
-                                .replace(c.revision, c.rows, state.sort, state.cursor_id);
-                        state.flash = Some("subscription refreshed".into());
-                    }
-                    Err(e) => state.modal = Some(ModalState::Error { message: e.message }),
-                }
+                let operation = rt.block_on(client.start_refresh_subscription(id))?;
+                upsert_operation(state, operation.clone());
+                state.flash = Some(format!("subscription refresh started · {}", operation.id));
             }
+        }
+        Action::RefreshAll => {
+            let operation = rt.block_on(client.start_refresh_all_subscriptions())?;
+            upsert_operation(state, operation.clone());
+            state.flash = Some(format!("refresh all started · {}", operation.id));
         }
         _ => {}
     }
     Ok(())
 }
+
+fn preview_import(
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+    state: &mut UiState,
+    text: String,
+    kind: SourceKind,
+    name: Option<String>,
+) -> Result<(), neko_domain::PublicError> {
+    let preview = rt.block_on(client.preview_import(text, kind, name))?;
+    state.modal = Some(ModalState::ImportPreview {
+        token: preview.token,
+        format: format!("{:?}", preview.detected_format),
+        valid: preview.servers.len(),
+        invalid: preview.invalid.len(),
+        duplicates: preview.duplicates_in_input,
+        warnings: preview
+            .warnings
+            .into_iter()
+            .map(|w| format!("{}: {}", w.code, w.message))
+            .collect(),
+    });
+    Ok(())
+}
+
 fn switch_group(
     client: &Client,
     rt: &tokio::runtime::Handle,
@@ -232,15 +490,47 @@ fn switch_group(
     if state.groups.is_empty() {
         return Ok(());
     }
-    let next = i.saturating_add_signed(delta).min(state.groups.len() - 1);
-    let id = state.groups[next].id;
+    let next = if delta < 0 {
+        i.saturating_sub(delta.unsigned_abs())
+    } else {
+        i.saturating_add(delta as usize).min(state.groups.len() - 1)
+    };
+    switch_group_index(client, rt, state, next)
+}
+fn switch_group_index(
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+    state: &mut UiState,
+    index: usize,
+) -> Result<(), neko_domain::PublicError> {
+    let Some(group) = state.groups.get(index) else {
+        return Ok(());
+    };
+    let id = group.id;
     let c = rt.block_on(client.set_current_group(id))?;
     state.status.current_group_id = Some(id);
     state.status.current_group_revision = Some(c.revision);
+    state.status.current_group_server_count = u32::try_from(c.total).unwrap_or(u32::MAX);
     state.cursor_id = state
         .catalog
         .replace(c.revision, c.rows, state.sort, state.cursor_id);
     state.viewport_start = 0;
+    Ok(())
+}
+fn reload_current(
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+    state: &mut UiState,
+) -> Result<(), neko_domain::PublicError> {
+    if let Some(group) = state.status.current_group_id {
+        let c = rt.block_on(client.catalog(group))?;
+        state.status.current_group_revision = Some(c.revision);
+        state.status.current_group_server_count = u32::try_from(c.total).unwrap_or(u32::MAX);
+        state.cursor_id = state
+            .catalog
+            .replace(c.revision, c.rows, state.sort, state.cursor_id);
+    }
+    state.groups = rt.block_on(client.groups())?;
     Ok(())
 }
 
@@ -250,37 +540,47 @@ fn handle_modal_key(
     state: &mut UiState,
     key: crossterm::event::KeyEvent,
 ) -> Result<bool, neko_domain::PublicError> {
-    if map_key(key) == Some(Action::Quit) {
-        return Ok(false);
-    }
+    let mapped = map_key(key, true);
     let Some(mut modal) = state.modal.take() else {
         return Ok(false);
     };
     if key.code == KeyCode::Esc {
         return Ok(true);
     }
-    let submit = key.modifiers.contains(KeyModifiers::CONTROL)
-        && matches!(key.code, KeyCode::Enter | KeyCode::Char('s'));
+    let submit = mapped == Some(Action::Submit)
+        || (key.code == KeyCode::Enter
+            && matches!(
+                &modal,
+                ModalState::ImportPreview { .. } | ModalState::ConfirmDelete
+            ));
     match &mut modal {
-        ModalState::AddServers { input } => {
-            if submit {
+        ModalState::AddServers {
+            input, source_kind, ..
+        } => {
+            if mapped == Some(Action::Paste) {
+                match neko_platform::clipboard::read_text() {
+                    Ok(text) => input.push_str(&text),
+                    Err(err) => {
+                        state.modal = Some(ModalState::Error {
+                            message: err.message,
+                        });
+                        return Ok(true);
+                    }
+                }
+            } else if submit {
                 let text = std::mem::take(input);
-                let p = rt.block_on(client.preview_import(text, SourceKind::Manual, None))?;
-                state.modal = Some(ModalState::ImportPreview {
-                    token: p.token,
-                    valid: p.servers.len(),
-                    invalid: p.invalid.len(),
-                    duplicates: p.duplicates_in_input,
-                });
+                preview_import(client, rt, state, text, *source_kind, None)?;
                 return Ok(true);
+            } else {
+                edit_text(input, key, true);
             }
-            edit_text(input, key);
             state.modal = Some(modal);
         }
         ModalState::NewGroup {
             name,
             subscription,
             url,
+            field,
         } => {
             if submit {
                 let kind = if *subscription {
@@ -288,36 +588,116 @@ fn handle_modal_key(
                 } else {
                     GroupKind::Manual
                 };
-                let sub_url = (*subscription).then(|| url.clone());
-                let group = rt.block_on(client.create_group(name.clone(), kind, sub_url))?;
-                state.groups.push(group);
+                let sub_url = (*subscription)
+                    .then(|| url.trim().to_owned())
+                    .filter(|v| !v.is_empty());
+                let group =
+                    rt.block_on(client.create_group(name.trim().to_owned(), kind, sub_url))?;
+                state.groups = rt.block_on(client.groups())?;
+                if state.status.current_group_id.is_none() {
+                    switch_group_index(
+                        client,
+                        rt,
+                        state,
+                        state
+                            .groups
+                            .iter()
+                            .position(|g| g.id == group.id)
+                            .unwrap_or(0),
+                    )?;
+                }
+                state.flash = Some(format!("group created: {}", group.name));
                 return Ok(true);
             }
-            if key.code == KeyCode::Tab {
-                *subscription = !*subscription;
-            } else if key.modifiers.contains(KeyModifiers::ALT) {
-                edit_text(url, key)
-            } else {
-                edit_text(name, key)
+            match key.code {
+                KeyCode::Tab => *field = (*field + 1) % 2,
+                KeyCode::Char(' ') if key.modifiers.contains(KeyModifiers::ALT) => {
+                    *subscription = !*subscription
+                }
+                _ => {
+                    if *field == 0 {
+                        edit_text(name, key, false);
+                    } else {
+                        edit_text(url, key, false);
+                    }
+                }
             }
+            state.modal = Some(modal);
+        }
+        ModalState::RenameGroup {
+            group_id,
+            revision,
+            name,
+        } => {
+            if submit {
+                let renamed =
+                    rt.block_on(client.rename_group(*group_id, name.trim().to_owned(), *revision))?;
+                state.groups = rt.block_on(client.groups())?;
+                state.flash = Some(format!("group renamed: {}", renamed.name));
+                return Ok(true);
+            }
+            edit_text(name, key, false);
             state.modal = Some(modal);
         }
         ModalState::ImportPreview { token, .. } if key.code == KeyCode::Enter => {
             let Some(group) = state.status.current_group_id else {
-                state.modal = Some(modal);
+                state.modal = Some(ModalState::Error {
+                    message: "create/select a destination group before applying import".into(),
+                });
                 return Ok(true);
             };
             let result =
                 rt.block_on(client.apply_import(group, state.catalog.revision, token.clone()))?;
-            let cat = rt.block_on(client.catalog(group))?;
-            state.cursor_id =
-                state
-                    .catalog
-                    .replace(cat.revision, cat.rows, state.sort, state.cursor_id);
+            reload_current(client, rt, state)?;
             state.flash = Some(format!(
-                "imported {}, duplicates {}, invalid {}",
+                "imported {} · duplicates {} · invalid {}",
                 result.imported, result.duplicates, result.invalid
             ));
+        }
+        ModalState::EditServer { server_id, input } => {
+            if submit {
+                let Some(group_id) = state.status.current_group_id else {
+                    state.modal = Some(ModalState::Error {
+                        message: "no current group".into(),
+                    });
+                    return Ok(true);
+                };
+                let text = input.trim().to_owned();
+                if text.is_empty() {
+                    state.modal = Some(ModalState::Error {
+                        message: "paste or type exactly one supported URI/config before saving"
+                            .into(),
+                    });
+                    return Ok(true);
+                }
+                let details = rt.block_on(client.update_server_from_text(
+                    group_id,
+                    *server_id,
+                    state.catalog.revision,
+                    text,
+                ))?;
+                reload_current(client, rt, state)?;
+                state.cursor_id = Some(details.summary.id);
+                state.flash = Some(format!("server saved: {}", details.summary.name));
+                return Ok(true);
+            }
+            if mapped == Some(Action::Paste) {
+                match neko_platform::clipboard::read_text() {
+                    Ok(text) => {
+                        input.clear();
+                        input.push_str(&text);
+                    }
+                    Err(err) => {
+                        state.modal = Some(ModalState::Error {
+                            message: err.message,
+                        });
+                        return Ok(true);
+                    }
+                }
+            } else {
+                edit_text(input, key, true);
+            }
+            state.modal = Some(modal);
         }
         ModalState::ConfirmDelete if key.code == KeyCode::Enter => {
             let (Some(group), Some(server)) = (state.status.current_group_id, state.cursor_id)
@@ -325,12 +705,386 @@ fn handle_modal_key(
                 return Ok(true);
             };
             rt.block_on(client.delete_server(group, server, state.catalog.revision))?;
-            let cat = rt.block_on(client.catalog(group))?;
-            state.cursor_id =
-                state
-                    .catalog
-                    .replace(cat.revision, cat.rows, state.sort, state.cursor_id);
+            reload_current(client, rt, state)?;
             state.flash = Some("server deleted".into());
+        }
+        ModalState::QuitRuntime if submit || key.code == KeyCode::Enter => {
+            state.runtime = rt.block_on(client.stop_runtime())?;
+            state.exit_requested = true;
+            state.flash = Some("runtime stopped safely".into());
+            return Ok(true);
+        }
+        ModalState::GroupManager { index } => {
+            match key.code {
+                KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                    if *index > 0 && *index < state.groups.len() {
+                        state.groups.swap(*index, *index - 1);
+                        *index -= 1;
+                        rt.block_on(
+                            client.reorder_groups(
+                                state.groups.iter().map(|group| group.id).collect(),
+                            ),
+                        )?;
+                        state.flash = Some("group moved up".into());
+                    }
+                }
+                KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                    if *index + 1 < state.groups.len() {
+                        state.groups.swap(*index, *index + 1);
+                        *index += 1;
+                        rt.block_on(
+                            client.reorder_groups(
+                                state.groups.iter().map(|group| group.id).collect(),
+                            ),
+                        )?;
+                        state.flash = Some("group moved down".into());
+                    }
+                }
+                KeyCode::Char('K') => {
+                    if *index > 0 && *index < state.groups.len() {
+                        state.groups.swap(*index, *index - 1);
+                        *index -= 1;
+                        rt.block_on(
+                            client.reorder_groups(
+                                state.groups.iter().map(|group| group.id).collect(),
+                            ),
+                        )?;
+                        state.flash = Some("group moved up".into());
+                    }
+                }
+                KeyCode::Char('J') => {
+                    if *index + 1 < state.groups.len() {
+                        state.groups.swap(*index, *index + 1);
+                        *index += 1;
+                        rt.block_on(
+                            client.reorder_groups(
+                                state.groups.iter().map(|group| group.id).collect(),
+                            ),
+                        )?;
+                        state.flash = Some("group moved down".into());
+                    }
+                }
+                KeyCode::Up | KeyCode::Char('k') => *index = index.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if !state.groups.is_empty() {
+                        *index = (*index + 1).min(state.groups.len() - 1);
+                    }
+                }
+                KeyCode::Enter => {
+                    let selected = *index;
+                    switch_group_index(client, rt, state, selected)?;
+                    return Ok(true);
+                }
+                KeyCode::Char('N') => {
+                    state.modal = Some(ModalState::NewGroup {
+                        name: String::new(),
+                        subscription: false,
+                        url: String::new(),
+                        field: 0,
+                    });
+                    return Ok(true);
+                }
+                KeyCode::Char('e') | KeyCode::Char('v') => {
+                    if let Some(group) = state.groups.get(*index).cloned() {
+                        state.modal = Some(ModalState::RenameGroup {
+                            group_id: group.id,
+                            revision: group.revision,
+                            name: group.name,
+                        });
+                        return Ok(true);
+                    }
+                }
+                KeyCode::Char('D') | KeyCode::Delete => {
+                    if let Some(group) = state.groups.get(*index).cloned() {
+                        rt.block_on(client.delete_group(group.id, group.revision))?;
+                        state.groups = rt.block_on(client.groups())?;
+                        let status = rt.block_on(client.status())?;
+                        state.status = status.clone();
+                        state.selected_id = status.selected_primary_server_id;
+                        state.runtime = status.runtime;
+                        if let Some(group_id) = state.status.current_group_id {
+                            let c = rt.block_on(client.catalog(group_id))?;
+                            state.cursor_id = state.catalog.replace(
+                                c.revision,
+                                c.rows,
+                                state.sort,
+                                state.cursor_id,
+                            );
+                        }
+                        if !state.groups.is_empty() {
+                            *index = (*index).min(state.groups.len() - 1);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            state.modal = Some(modal);
+        }
+        ModalState::ProfileManager { index } => {
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => *index = index.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if !state.profiles.is_empty() {
+                        *index = (*index + 1).min(state.profiles.len() - 1);
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(profile) = state.profiles.get(*index) {
+                        let active = rt.block_on(client.set_active_profile(profile.id))?;
+                        state.profiles = rt.block_on(client.profiles())?;
+                        state.status.active_profile_id = Some(active.id);
+                        state.selected_id = active.selected_server_id;
+                        state.flash = Some(format!("active profile: {}", active.name));
+                        return Ok(true);
+                    }
+                }
+                KeyCode::Char('N') => {
+                    state.modal = Some(ModalState::ProfileEdit {
+                        profile_id: None,
+                        name: String::new(),
+                        mode: neko_domain::ProfileMode::GlobalProxy,
+                        final_outbound: neko_domain::RuleAction::Proxy,
+                        field: 0,
+                    });
+                    return Ok(true);
+                }
+                KeyCode::Char('e') | KeyCode::Char('v') => {
+                    if let Some(profile) = state.profiles.get(*index).cloned() {
+                        state.modal = Some(ModalState::ProfileEdit {
+                            profile_id: Some(profile.id),
+                            name: profile.name,
+                            mode: profile.mode,
+                            final_outbound: profile.final_outbound,
+                            field: 0,
+                        });
+                        return Ok(true);
+                    }
+                }
+                KeyCode::Char('r') => {
+                    if let Some(profile) = state.profiles.get(*index).cloned() {
+                        let rules = rt.block_on(client.split_rules(profile.id))?;
+                        state.modal = Some(ModalState::SplitRules {
+                            profile_id: profile.id,
+                            profile_name: profile.name,
+                            rules,
+                            index: 0,
+                        });
+                        return Ok(true);
+                    }
+                }
+                KeyCode::Char('D') | KeyCode::Delete => {
+                    if let Some(profile) = state.profiles.get(*index).cloned() {
+                        rt.block_on(client.delete_profile(profile.id))?;
+                        state.profiles = rt.block_on(client.profiles())?;
+                        if !state.profiles.is_empty() {
+                            *index = (*index).min(state.profiles.len() - 1);
+                        }
+                        state.flash = Some(format!("profile deleted: {}", profile.name));
+                    }
+                }
+                _ => {}
+            }
+            state.modal = Some(modal);
+        }
+        ModalState::ProfileEdit {
+            profile_id,
+            name,
+            mode,
+            final_outbound,
+            field,
+        } => {
+            if submit {
+                let saved = if let Some(id) = *profile_id {
+                    rt.block_on(client.update_profile(
+                        id,
+                        name.trim().to_owned(),
+                        *mode,
+                        *final_outbound,
+                    ))?
+                } else {
+                    rt.block_on(client.create_profile(
+                        name.trim().to_owned(),
+                        *mode,
+                        *final_outbound,
+                    ))?
+                };
+                state.profiles = rt.block_on(client.profiles())?;
+                state.flash = Some(format!("profile saved: {}", saved.name));
+                return Ok(true);
+            }
+            match key.code {
+                KeyCode::Tab => *field = (*field + 1) % 3,
+                KeyCode::Left if *field == 1 => *mode = cycle_profile_mode(*mode, -1),
+                KeyCode::Right if *field == 1 => *mode = cycle_profile_mode(*mode, 1),
+                KeyCode::Left if *field == 2 => {
+                    *final_outbound = cycle_rule_action(*final_outbound, -1)
+                }
+                KeyCode::Right if *field == 2 => {
+                    *final_outbound = cycle_rule_action(*final_outbound, 1)
+                }
+                _ if *field == 0 => edit_text(name, key, false),
+                _ => {}
+            }
+            state.modal = Some(modal);
+        }
+        ModalState::Service { snapshot, index } => {
+            let actions = service_actions(snapshot);
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => *index = index.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if !actions.is_empty() {
+                        *index = (*index + 1).min(actions.len() - 1);
+                    }
+                }
+                KeyCode::Char('r') => {
+                    *snapshot = rt.block_on(client.service_status())?;
+                    let count = service_actions(snapshot).len();
+                    if count > 0 {
+                        *index = (*index).min(count - 1);
+                    } else {
+                        *index = 0;
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some((label, action)) = actions.get(*index).copied() {
+                        *snapshot = rt.block_on(client.service_action(action))?;
+                        let count = service_actions(snapshot).len();
+                        if count > 0 {
+                            *index = (*index).min(count - 1);
+                        } else {
+                            *index = 0;
+                        }
+                        state.flash = Some(format!("service: {}", label.to_ascii_lowercase()));
+                    }
+                }
+                _ => {}
+            }
+            state.modal = Some(modal);
+        }
+        ModalState::Connections { flows, error } => {
+            if key.code == KeyCode::Char('r') {
+                match rt.block_on(client.runtime_flows()) {
+                    Ok(updated) => {
+                        *flows = updated;
+                        *error = None;
+                    }
+                    Err(err) => *error = Some(err.message),
+                }
+            }
+            state.modal = Some(modal);
+        }
+        ModalState::SplitRules {
+            profile_id,
+            profile_name,
+            rules,
+            index,
+        } => {
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => *index = index.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if !rules.is_empty() {
+                        *index = (*index + 1).min(rules.len() - 1);
+                    }
+                }
+                KeyCode::Char('a') | KeyCode::Char('N') => {
+                    state.modal = Some(ModalState::SplitRuleEdit {
+                        profile_id: *profile_id,
+                        rule_id: None,
+                        action: neko_domain::RuleAction::Proxy,
+                        kind: neko_domain::RuleKind::Domain,
+                        value: String::new(),
+                        enabled: true,
+                        field: 2,
+                    });
+                    return Ok(true);
+                }
+                KeyCode::Char('e') | KeyCode::Char('v') => {
+                    if let Some(rule) = rules.get(*index).cloned() {
+                        state.modal = Some(ModalState::SplitRuleEdit {
+                            profile_id: *profile_id,
+                            rule_id: Some(rule.id),
+                            action: rule.action,
+                            kind: rule.kind,
+                            value: rule.value,
+                            enabled: rule.enabled,
+                            field: 2,
+                        });
+                        return Ok(true);
+                    }
+                }
+                KeyCode::Char(' ') if *index < rules.len() => {
+                    rules[*index].enabled = !rules[*index].enabled;
+                    let updated =
+                        rt.block_on(client.replace_split_rules(*profile_id, rules.clone()))?;
+                    *rules = updated;
+                    state.flash = Some("split rule toggled".into());
+                }
+                KeyCode::Char('D') | KeyCode::Delete => {
+                    if *index < rules.len() {
+                        rules.remove(*index);
+                        *rules =
+                            rt.block_on(client.replace_split_rules(*profile_id, rules.clone()))?;
+                        if !rules.is_empty() {
+                            *index = (*index).min(rules.len() - 1);
+                        }
+                        state.flash = Some("split rule deleted".into());
+                    }
+                }
+                _ => {}
+            }
+            let _ = profile_name;
+            state.modal = Some(modal);
+        }
+        ModalState::SplitRuleEdit {
+            profile_id,
+            rule_id,
+            action,
+            kind,
+            value,
+            enabled,
+            field,
+        } => {
+            if submit {
+                let mut rules = rt.block_on(client.split_rules(*profile_id))?;
+                let id = (*rule_id).unwrap_or_else(neko_domain::RuleId::new);
+                let sort_order = rules.iter().find(|r| r.id == id).map_or_else(
+                    || {
+                        i64::try_from(rules.len())
+                            .unwrap_or(i64::MAX)
+                            .saturating_mul(10)
+                    },
+                    |r| r.sort_order,
+                );
+                let edited = neko_domain::SplitRule {
+                    id,
+                    profile_id: *profile_id,
+                    action: *action,
+                    kind: *kind,
+                    value: value.trim().to_owned(),
+                    enabled: *enabled,
+                    sort_order,
+                };
+                if let Some(pos) = rules.iter().position(|r| r.id == id) {
+                    rules[pos] = edited;
+                } else {
+                    rules.push(edited);
+                }
+                let _ = rt.block_on(client.replace_split_rules(*profile_id, rules))?;
+                state.profiles = rt.block_on(client.profiles())?;
+                state.flash = Some("split rule saved".into());
+                return Ok(true);
+            }
+            match key.code {
+                KeyCode::Tab => *field = (*field + 1) % 4,
+                KeyCode::Left if *field == 0 => *action = cycle_rule_action(*action, -1),
+                KeyCode::Right if *field == 0 => *action = cycle_rule_action(*action, 1),
+                KeyCode::Left if *field == 1 => *kind = cycle_rule_kind(*kind, -1),
+                KeyCode::Right if *field == 1 => *kind = cycle_rule_kind(*kind, 1),
+                KeyCode::Char(' ') if *field == 3 => *enabled = !*enabled,
+                _ if *field == 2 => edit_text(value, key, false),
+                _ => {}
+            }
+            state.modal = Some(modal);
         }
         _ => {
             if key.code != KeyCode::Enter {
@@ -340,16 +1094,84 @@ fn handle_modal_key(
     }
     Ok(true)
 }
-fn edit_text(value: &mut String, key: crossterm::event::KeyEvent) {
+
+fn upsert_operation(state: &mut UiState, snapshot: neko_domain::OperationSnapshot) {
+    if let Some(existing) = state
+        .status
+        .operations
+        .iter_mut()
+        .find(|op| op.id == snapshot.id)
+    {
+        *existing = snapshot;
+    } else {
+        state.status.operations.push(snapshot);
+        if state.status.operations.len() > 64 {
+            let drain = state.status.operations.len() - 64;
+            state.status.operations.drain(..drain);
+        }
+    }
+}
+
+fn edit_text(value: &mut String, key: crossterm::event::KeyEvent, multiline: bool) {
     match key.code {
-        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => value.push(c),
+        KeyCode::Char(c)
+            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::SUPER) =>
+        {
+            value.push(c)
+        }
         KeyCode::Backspace => {
             value.pop();
         }
-        KeyCode::Enter => value.push('\n'),
+        KeyCode::Enter if multiline => value.push('\n'),
         _ => {}
     }
 }
+
+fn cycle_profile_mode(mode: neko_domain::ProfileMode, delta: i8) -> neko_domain::ProfileMode {
+    use neko_domain::ProfileMode::{Block, Direct, GlobalProxy, RuleBased};
+    let values = [GlobalProxy, Direct, Block, RuleBased];
+    cycle_enum(&values, mode, delta)
+}
+fn cycle_rule_action(action: neko_domain::RuleAction, delta: i8) -> neko_domain::RuleAction {
+    use neko_domain::RuleAction::{Block, Direct, Proxy};
+    let values = [Proxy, Direct, Block];
+    cycle_enum(&values, action, delta)
+}
+fn cycle_rule_kind(kind: neko_domain::RuleKind, delta: i8) -> neko_domain::RuleKind {
+    use neko_domain::RuleKind::{
+        Domain, GeoIp, Geosite, IpCidr, Keyword, PackageName, ProcessName, Regex, Suffix,
+    };
+    let values = [
+        Domain,
+        Suffix,
+        Keyword,
+        Regex,
+        IpCidr,
+        ProcessName,
+        PackageName,
+        Geosite,
+        GeoIp,
+    ];
+    cycle_enum(&values, kind, delta)
+}
+fn cycle_enum<T: Copy + PartialEq>(values: &[T], current: T, delta: i8) -> T {
+    let pos = values
+        .iter()
+        .position(|value| *value == current)
+        .unwrap_or(0);
+    let len = values.len();
+    if len == 0 {
+        return current;
+    }
+    let next = if delta < 0 {
+        (pos + len - 1) % len
+    } else {
+        (pos + 1) % len
+    };
+    values[next]
+}
+
 fn apply_backend_event(
     state: &mut UiState,
     env: neko_domain::EventEnvelope,
@@ -357,12 +1179,36 @@ fn apply_backend_event(
     rt: &tokio::runtime::Handle,
 ) {
     match env.event {
-        Event::RuntimeChanged { snapshot } => state.runtime = snapshot,
+        Event::RuntimeChanged { snapshot } => {
+            let was_running = !state.runtime.applied.connections.is_empty();
+            let now_running = !snapshot.applied.connections.is_empty();
+            state.runtime = snapshot;
+            if !was_running && now_running && state.graph == GraphMode::Off {
+                state.graph = GraphMode::Primary;
+            }
+            if !now_running {
+                state.graph = GraphMode::Off;
+            }
+        }
+        Event::SystemProxyChanged { snapshot } => state.status.system_proxy = snapshot,
+        Event::OperationProgress { snapshot } => upsert_operation(state, snapshot),
+        Event::OperationFinished { snapshot } => {
+            let message = snapshot
+                .message
+                .clone()
+                .unwrap_or_else(|| format!("{:?}", snapshot.state));
+            upsert_operation(state, snapshot);
+            state.flash = Some(message);
+        }
+        Event::TrafficSample { scope, sample } => state.traffic.push(scope, sample),
         Event::LogBatch { entries, .. } => {
             state.logs.extend(entries);
             if state.logs.len() > 5000 {
                 let drain = state.logs.len() - 5000;
                 state.logs.drain(..drain);
+            }
+            if state.log_follow {
+                state.log_scroll = 0;
             }
         }
         Event::ServerPatched {
@@ -370,8 +1216,7 @@ fn apply_backend_event(
             update_rev,
             patch,
         } => {
-            if let Some(&i) = state.catalog.by_id.get(&id) {
-                let row = &mut state.catalog.summaries[i];
+            if let Some(row) = state.catalog.row_mut(id) {
                 if update_rev >= row.update_rev {
                     if let Some(v) = patch.test_status {
                         row.test_status = v;
@@ -379,7 +1224,27 @@ fn apply_backend_event(
                     if let Some(v) = patch.latency_ms {
                         row.latency_ms = v;
                     }
+                    if let Some(v) = patch.speed_down_mbps {
+                        row.speed_down_mbps = v;
+                    }
+                    if let Some(v) = patch.speed_up_mbps {
+                        row.speed_up_mbps = v;
+                    }
+                    if let Some(v) = patch.traffic_up_total {
+                        row.traffic_up_total = v;
+                    }
+                    if let Some(v) = patch.traffic_down_total {
+                        row.traffic_down_total = v;
+                    }
                     row.update_rev = update_rev;
+                    if matches!(
+                        state.sort,
+                        crate::state::ServerSort::Latency
+                            | crate::state::ServerSort::Speed
+                            | crate::state::ServerSort::Traffic
+                    ) {
+                        state.projection_dirty = true;
+                    }
                 }
             }
         }
@@ -390,10 +1255,21 @@ fn apply_backend_event(
                         state
                             .catalog
                             .replace(c.revision, c.rows, state.sort, state.cursor_id);
+                    state.status.current_group_revision = Some(c.revision);
+                    state.status.current_group_server_count =
+                        u32::try_from(c.total).unwrap_or(u32::MAX);
                 }
             }
         }
+        Event::GroupsChanged { .. } => {
+            if let Ok(groups) = rt.block_on(client.groups()) {
+                state.groups = groups;
+            }
+        }
         Event::ProfilesChanged { .. } => {
+            if let Ok(profiles) = rt.block_on(client.profiles()) {
+                state.profiles = profiles;
+            }
             if let Ok(status) = rt.block_on(client.status()) {
                 state.selected_id = status.selected_primary_server_id;
                 state.status = status;
@@ -401,10 +1277,30 @@ fn apply_backend_event(
         }
         Event::ResyncRequired { .. } => {
             if let Ok(b) = rt.block_on(client.bootstrap()) {
+                let traffic = state.traffic.clone();
+                let graph = state.graph;
                 *state = UiState::from_bootstrap(b);
+                state.traffic = traffic;
+                state.graph = graph;
             }
         }
         _ => {}
+    }
+}
+
+fn show_error(state: &mut UiState, err: neko_domain::PublicError) {
+    if err.code == ErrorCode::TunAuthorizationRequired {
+        state.modal = Some(ModalState::TunAuthorization {
+            message: err.message,
+        });
+    } else {
+        state.modal = Some(ModalState::Error {
+            message: if let Some(detail) = err.detail {
+                format!("{}\n\n{}", err.message, detail)
+            } else {
+                err.message
+            },
+        });
     }
 }
 
@@ -429,6 +1325,6 @@ impl Drop for TerminalGuard {
     }
 }
 fn ioe(e: io::Error) -> neko_domain::PublicError {
-    neko_domain::PublicError::new(neko_domain::ErrorCode::IoError, "terminal operation failed")
+    neko_domain::PublicError::new(ErrorCode::IoError, "terminal operation failed")
         .detail(e.to_string())
 }

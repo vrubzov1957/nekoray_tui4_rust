@@ -4,6 +4,10 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InfoSnapshot {
     pub api_major: u32,
@@ -13,6 +17,8 @@ pub struct InfoSnapshot {
     pub capabilities: Vec<String>,
     pub sing_box_version: Option<String>,
     pub mode: BackendMode,
+    #[serde(default = "default_true")]
+    pub effects_enabled: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +54,7 @@ pub struct CatalogSnapshot {
 pub struct ServerDetails {
     pub summary: ServerSummary,
     pub spec: ServerSpec,
+    pub compatibility: crate::RuntimeCompatibility,
     pub canonical_uri: Option<String>,
 }
 
@@ -112,4 +119,54 @@ pub struct ImportApplyResult {
     pub duplicates: usize,
     pub invalid: usize,
     pub revision: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceAction {
+    Install,
+    Uninstall,
+    Start,
+    Stop,
+    EnableAutostart,
+    DisableAutostart,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeFlowSummary {
+    pub id: String,
+    pub slot: crate::RuntimeSlot,
+    pub network: Option<String>,
+    pub source: Option<String>,
+    pub destination: Option<String>,
+    pub host: Option<String>,
+    pub process: Option<String>,
+    pub upload: u64,
+    pub download: u64,
+    pub chains: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceSnapshot {
+    pub supported: bool,
+    pub installed: bool,
+    pub running: bool,
+    pub autostart: bool,
+    pub program: Option<String>,
+    pub expected_program: Option<String>,
+    pub message: Option<String>,
+}
+
+impl Default for ServiceSnapshot {
+    fn default() -> Self {
+        Self {
+            supported: false,
+            installed: false,
+            running: false,
+            autostart: false,
+            program: None,
+            expected_program: None,
+            message: None,
+        }
+    }
 }

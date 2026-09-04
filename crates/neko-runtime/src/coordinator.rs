@@ -1,59 +1,70 @@
 use crate::{
     plan::RuntimePlan,
+    recovery::RuntimeJournalRecord,
     singbox::{CompileInput, SingBoxInfo, compile_plan},
-    supervisor::RunningSlot,
+    supervisor::{RunningSlot, prevalidate_slot},
 };
 use neko_domain::{
-    AppliedConnection, AppliedRuntime, DesiredRuntime, ErrorCode, Profile, PublicError,
-    RuntimeOwner, RuntimeSnapshot, RuntimeStatus, ServerId, ServerSpec, SlotStates,
+    AppliedConnection, AppliedRuntime, DesiredRuntime, ErrorCode, InstanceId, ObservedRuntime,
+    ObservedSlot, Profile, PublicError, RuntimeOwner, RuntimeSnapshot, RuntimeStatus, ServerId,
+    ServerSpec, SlotStates, SplitRule,
 };
 use neko_platform::AppPaths;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
 const RUNTIME_QUEUE: usize = 64;
+
 #[derive(Debug, Clone)]
 pub struct RuntimeHandle {
     tx: mpsc::Sender<Command>,
     rx: watch::Receiver<RuntimeSnapshot>,
+    journal_rx: watch::Receiver<Vec<RuntimeJournalRecord>>,
 }
+
 #[derive(Debug)]
 enum Command {
     Apply {
         desired: DesiredRuntime,
         specs: HashMap<ServerId, ServerSpec>,
         profile: Profile,
+        split_rules: Vec<SplitRule>,
         reply: oneshot::Sender<Result<RuntimeSnapshot, PublicError>>,
     },
     Stop {
         reply: oneshot::Sender<Result<RuntimeSnapshot, PublicError>>,
     },
 }
+
 #[derive(Debug)]
 pub struct RuntimeManager;
+
 impl RuntimeManager {
     pub fn spawn(
         paths: AppPaths,
         sing_box: SingBoxInfo,
         owner: RuntimeOwner,
+        instance_id: InstanceId,
         socks_port: u16,
         controller_port: u16,
         linux_auto_redirect: bool,
     ) -> RuntimeHandle {
         let (tx, mut rx) = mpsc::channel(RUNTIME_QUEUE);
         let initial = RuntimeSnapshot {
-            observed: neko_domain::ObservedRuntime {
+            observed: ObservedRuntime {
                 owner,
                 ..Default::default()
             },
             ..Default::default()
         };
         let (wtx, wrx) = watch::channel(initial.clone());
+        let (journal_tx, journal_rx) = watch::channel(Vec::<RuntimeJournalRecord>::new());
         tokio::spawn(async move {
             let mut primary: Option<RunningSlot> = None;
+            let mut tun: Option<RunningSlot> = None;
             let mut aux: Option<RunningSlot> = None;
             let mut current = initial;
             while let Some(cmd) = rx.recv().await {
@@ -62,42 +73,62 @@ impl RuntimeManager {
                         desired,
                         specs,
                         profile,
+                        split_rules,
                         reply,
                     } => {
-                        let r = apply(
+                        let result = apply(
                             &paths,
                             &sing_box,
                             &mut primary,
+                            &mut tun,
                             &mut aux,
-                            &mut current,
+                            &current,
                             desired,
                             specs,
                             profile,
+                            split_rules,
                             socks_port,
                             controller_port,
                             linux_auto_redirect,
                         )
                         .await;
-                        let _ = reply.send(r.clone());
-                        if let Ok(snapshot) = r {
-                            current = snapshot;
-                            let _ = wtx.send(current.clone());
-                        }
+                        let reply_result = match result {
+                            Ok(snapshot) => {
+                                current = snapshot.clone();
+                                Ok(snapshot)
+                            }
+                            Err(failure) => {
+                                current = failure.snapshot;
+                                Err(failure.error)
+                            }
+                        };
+                        let _ = wtx.send(current.clone());
+                        let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux));
+                        let _ = reply.send(reply_result);
                     }
                     Command::Stop { reply } => {
-                        let r = stop_all(&mut primary, &mut aux, &mut current).await;
-                        let _ = reply.send(r.clone());
-                        if let Ok(snapshot) = r {
-                            current = snapshot;
-                            let _ = wtx.send(current.clone());
+                        let result =
+                            stop_all(owner, &mut primary, &mut tun, &mut aux, &current).await;
+                        if let Ok(snapshot) = &result {
+                            current = snapshot.clone();
                         }
+                        let _ = wtx.send(current.clone());
+                        let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux));
+                        let _ = reply.send(result);
                     }
                 }
             }
+            let _ = stop_all(owner, &mut primary, &mut tun, &mut aux, &current).await;
+            let _ = journal_tx.send(Vec::new());
         });
-        RuntimeHandle { tx, rx: wrx }
+        RuntimeHandle {
+            tx,
+            rx: wrx,
+            journal_rx,
+        }
     }
 }
+
 impl RuntimeHandle {
     pub fn subscribe(&self) -> watch::Receiver<RuntimeSnapshot> {
         self.rx.clone()
@@ -105,11 +136,18 @@ impl RuntimeHandle {
     pub fn snapshot(&self) -> RuntimeSnapshot {
         self.rx.borrow().clone()
     }
+    pub fn subscribe_journal(&self) -> watch::Receiver<Vec<RuntimeJournalRecord>> {
+        self.journal_rx.clone()
+    }
+    pub fn journal_snapshot(&self) -> Vec<RuntimeJournalRecord> {
+        self.journal_rx.borrow().clone()
+    }
     pub async fn apply(
         &self,
         desired: DesiredRuntime,
         specs: HashMap<ServerId, ServerSpec>,
         profile: Profile,
+        split_rules: Vec<SplitRule>,
     ) -> Result<RuntimeSnapshot, PublicError> {
         let (tx, rx) = oneshot::channel();
         self.tx
@@ -117,6 +155,7 @@ impl RuntimeHandle {
                 desired,
                 specs,
                 profile,
+                split_rules,
                 reply: tx,
             })
             .await
@@ -137,103 +176,286 @@ impl RuntimeHandle {
     }
 }
 
+#[derive(Debug)]
+struct ApplyFailure {
+    error: PublicError,
+    snapshot: RuntimeSnapshot,
+}
+
+fn apply_failure(
+    current: &RuntimeSnapshot,
+    desired: DesiredRuntime,
+    error: PublicError,
+    primary: &Option<RunningSlot>,
+    tun: &Option<RunningSlot>,
+    aux: &Option<RunningSlot>,
+) -> ApplyFailure {
+    let mut snapshot = current.clone();
+    snapshot.desired = Some(desired);
+    snapshot.applied.status = if snapshot.applied.connections.is_empty() {
+        RuntimeStatus::Failed
+    } else {
+        RuntimeStatus::Degraded
+    };
+    snapshot.applied.last_error = Some(error.clone());
+    snapshot.observed = observed(
+        snapshot.observed.owner,
+        primary,
+        tun,
+        aux,
+        &snapshot.applied.connections,
+    );
+    ApplyFailure { error, snapshot }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn apply(
     paths: &AppPaths,
     sing: &SingBoxInfo,
     primary: &mut Option<RunningSlot>,
+    tun: &mut Option<RunningSlot>,
     aux: &mut Option<RunningSlot>,
-    current: &mut RuntimeSnapshot,
+    current: &RuntimeSnapshot,
     desired: DesiredRuntime,
     specs: HashMap<ServerId, ServerSpec>,
     profile: Profile,
+    split_rules: Vec<SplitRule>,
     socks_port: u16,
     controller_port: u16,
     linux_auto_redirect: bool,
-) -> Result<RuntimeSnapshot, PublicError> {
-    let mut desired = desired
-        .normalize()
-        .map_err(|e| PublicError::new(ErrorCode::InvalidArgument, e))?;
+) -> Result<RuntimeSnapshot, ApplyFailure> {
+    let requested = desired.clone();
+    if current.applied.generation > 0 && desired.generation <= current.applied.generation {
+        return Err(apply_failure(
+            current,
+            requested,
+            PublicError::new(
+                ErrorCode::Conflict,
+                "runtime generation is stale; retry from the latest runtime snapshot",
+            ),
+            primary,
+            tun,
+            aux,
+        ));
+    }
+    let mut desired = match desired.normalize() {
+        Ok(value) => value,
+        Err(message) => {
+            return Err(apply_failure(
+                current,
+                requested,
+                PublicError::new(ErrorCode::InvalidArgument, message),
+                primary,
+                tun,
+                aux,
+            ));
+        }
+    };
     preserve_role_ports(&mut desired, current);
-    assign_missing_ports(&mut desired, current, socks_port)?;
-    validate_requested_ports(&desired, current)?;
-    let plan = compile_plan(&CompileInput {
+    if let Err(error) = assign_missing_ports(&mut desired, current, socks_port) {
+        return Err(apply_failure(current, desired, error, primary, tun, aux));
+    }
+    if let Err(error) = validate_requested_ports(&desired, current) {
+        return Err(apply_failure(current, desired, error, primary, tun, aux));
+    }
+    let mut runtime_process_paths = vec![sing.path.to_string_lossy().into_owned()];
+    if let Ok(current_exe) = std::env::current_exe() {
+        runtime_process_paths.push(current_exe.to_string_lossy().into_owned());
+    }
+    let plan = match compile_plan(&CompileInput {
         desired: desired.clone(),
         specs,
         profile,
+        split_rules,
         primary_preferred_port: socks_port,
         controller_port,
-        linux_auto_redirect,
-    })
-    .map_err(|e| PublicError::new(ErrorCode::SingBoxIncompatible, e))?;
-    if plan.tun.is_some() {
-        return Err(PublicError::new(
-            ErrorCode::TunAuthorizationRequired,
-            "TUN elevation is intentionally not auto-elevated by the bootstrap runtime",
-        ));
+        linux_auto_redirect: linux_auto_redirect
+            && sing.capabilities.tun_auto_redirect
+            && cfg!(target_os = "linux"),
+        runtime_process_paths,
+    }) {
+        Ok(plan) => plan,
+        Err(message) => {
+            return Err(apply_failure(
+                current,
+                desired,
+                PublicError::new(ErrorCode::SingBoxIncompatible, message),
+                primary,
+                tun,
+                aux,
+            ));
+        }
+    };
+
+    // Handbook invariant: every changed candidate passes `sing-box check` before we stop a live
+    // slot. RunningSlot::start validates again after writing its final private config; this early
+    // pass is intentionally redundant and keeps a rejected generated config from causing downtime.
+    for result in [
+        prevalidate_changed(
+            &sing.path,
+            &paths.runtime_dir,
+            primary.as_ref(),
+            plan.primary.as_ref(),
+        )
+        .await,
+        prevalidate_changed(
+            &sing.path,
+            &paths.runtime_dir,
+            aux.as_ref(),
+            plan.aux.as_ref(),
+        )
+        .await,
+        prevalidate_changed(
+            &sing.path,
+            &paths.runtime_dir,
+            tun.as_ref(),
+            plan.tun.as_ref(),
+        )
+        .await,
+    ] {
+        if let Err(error) = result {
+            return Err(apply_failure(current, desired, error, primary, tun, aux));
+        }
     }
-    apply_slot(
+
+    // Validate/start dependency order: Primary -> AUX -> TUN. Each supervisor validates candidate
+    // config before replacing its old slot. TUN always bridges through Primary.
+    if let Err(error) = apply_slot(
         primary,
         plan.primary.as_ref(),
         &sing.path,
         &paths.runtime_dir.join("primary"),
     )
-    .await?;
-    apply_slot(
+    .await
+    {
+        return Err(apply_failure(current, desired, error, primary, tun, aux));
+    }
+    if let Err(error) = apply_slot(
         aux,
         plan.aux.as_ref(),
         &sing.path,
         &paths.runtime_dir.join("aux"),
     )
-    .await?;
-    let mut connections = Vec::new();
-    for (idx, c) in desired.connections.iter().enumerate() {
-        let port = c
-            .socks_port
-            .unwrap_or(socks_port.saturating_add(u16::try_from(idx).unwrap_or(0)));
-        connections.push(AppliedConnection {
-            server_id: c.server_id,
-            socks_addr: SocketAddr::new(
-                if c.share_lan {
-                    IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-                } else {
-                    IpAddr::V4(Ipv4Addr::LOCALHOST)
-                },
-                port,
-            ),
-            primary: idx == 0,
-            share_lan: c.share_lan,
-        });
+    .await
+    {
+        return Err(apply_failure(current, desired, error, primary, tun, aux));
     }
-    let hash = plan_hash(&plan);
-    Ok(RuntimeSnapshot {
-        desired: Some(desired.clone()),
-        applied: AppliedRuntime {
-            generation: desired.generation,
-            plan_hash: Some(hash),
-            status: RuntimeStatus::Running,
-            connections,
-            slots: SlotStates {
-                primary: if primary.is_some() {
-                    RuntimeStatus::Running
-                } else {
-                    RuntimeStatus::Stopped
-                },
-                tun: RuntimeStatus::Stopped,
-                aux: if aux.is_some() {
-                    RuntimeStatus::Running
-                } else {
-                    RuntimeStatus::Stopped
-                },
+    let tun_error = apply_slot(
+        tun,
+        plan.tun.as_ref(),
+        &sing.path,
+        &paths.runtime_dir.join("tun"),
+    )
+    .await
+    .err();
+
+    let connections = desired
+        .connections
+        .iter()
+        .enumerate()
+        .map(|(idx, conn)| {
+            let port = conn
+                .socks_port
+                .unwrap_or(socks_port.saturating_add(u16::try_from(idx).unwrap_or(0)));
+            AppliedConnection {
+                server_id: conn.server_id,
+                socks_addr: SocketAddr::new(
+                    if conn.share_lan {
+                        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+                    } else {
+                        IpAddr::V4(Ipv4Addr::LOCALHOST)
+                    },
+                    port,
+                ),
+                primary: idx == 0,
+                share_lan: conn.share_lan,
+            }
+        })
+        .collect::<Vec<_>>();
+    let applied = AppliedRuntime {
+        generation: desired.generation,
+        plan_hash: Some(plan_hash(&plan)),
+        status: if desired.connections.is_empty() {
+            RuntimeStatus::Stopped
+        } else if tun_error.is_some() {
+            RuntimeStatus::Degraded
+        } else {
+            RuntimeStatus::Running
+        },
+        connections,
+        slots: SlotStates {
+            primary: if primary.is_some() {
+                RuntimeStatus::Running
+            } else {
+                RuntimeStatus::Stopped
             },
-            last_error: None,
+            tun: if tun.is_some() {
+                RuntimeStatus::Running
+            } else {
+                RuntimeStatus::Stopped
+            },
+            aux: if aux.is_some() {
+                RuntimeStatus::Running
+            } else {
+                RuntimeStatus::Stopped
+            },
         },
-        observed: neko_domain::ObservedRuntime {
-            owner: current.observed.owner,
-            slots: vec![],
-            ports: vec![],
-            foreign_process_detected: false,
-        },
-    })
+        last_error: tun_error.clone(),
+    };
+    let observed = observed(
+        current.observed.owner,
+        primary,
+        tun,
+        aux,
+        &applied.connections,
+    );
+    let snapshot = RuntimeSnapshot {
+        desired: Some(desired),
+        applied,
+        observed,
+    };
+    match tun_error {
+        Some(error) => Err(ApplyFailure { error, snapshot }),
+        None => Ok(snapshot),
+    }
+}
+
+fn runtime_journal(
+    instance_id: InstanceId,
+    primary: &Option<RunningSlot>,
+    tun: &Option<RunningSlot>,
+    aux: &Option<RunningSlot>,
+) -> Vec<RuntimeJournalRecord> {
+    [primary.as_ref(), tun.as_ref(), aux.as_ref()]
+        .into_iter()
+        .flatten()
+        .map(|slot| slot.journal_record(instance_id))
+        .collect()
+}
+
+fn observed(
+    owner: RuntimeOwner,
+    primary: &Option<RunningSlot>,
+    tun: &Option<RunningSlot>,
+    aux: &Option<RunningSlot>,
+    connections: &[AppliedConnection],
+) -> ObservedRuntime {
+    let slots = [primary.as_ref(), tun.as_ref(), aux.as_ref()]
+        .into_iter()
+        .flatten()
+        .map(|slot| ObservedSlot {
+            slot: slot.slot,
+            pid: Some(slot.pid),
+            ready: true,
+        })
+        .collect();
+    let ports = connections.iter().map(|c| c.socks_addr).collect();
+    ObservedRuntime {
+        owner,
+        slots,
+        ports,
+        foreign_process_detected: false,
+    }
 }
 
 fn preserve_role_ports(desired: &mut DesiredRuntime, current: &RuntimeSnapshot) {
@@ -260,22 +482,26 @@ fn preserve_role_ports(desired: &mut DesiredRuntime, current: &RuntimeSnapshot) 
         }
     }
 }
+
 fn assign_missing_ports(
     desired: &mut DesiredRuntime,
     current: &RuntimeSnapshot,
     preferred: u16,
 ) -> Result<(), PublicError> {
+    if desired.connections.is_empty() {
+        return Ok(());
+    }
     let owned = current
         .applied
         .connections
         .iter()
         .map(|c| c.socks_addr.port())
-        .collect::<std::collections::HashSet<_>>();
+        .collect::<HashSet<_>>();
     let mut used = desired
         .connections
         .iter()
         .filter_map(|c| c.socks_port)
-        .collect::<std::collections::HashSet<_>>();
+        .collect::<HashSet<_>>();
     if desired.connections[0].socks_port.is_none() {
         let port = find_available_port(preferred, &owned, &used)?;
         desired.connections[0].socks_port = Some(port);
@@ -292,10 +518,11 @@ fn assign_missing_ports(
     }
     Ok(())
 }
+
 fn find_available_port(
     start: u16,
-    owned: &std::collections::HashSet<u16>,
-    used: &std::collections::HashSet<u16>,
+    owned: &HashSet<u16>,
+    used: &HashSet<u16>,
 ) -> Result<u16, PublicError> {
     for delta in 0..=127u16 {
         if let Some(port) = start.checked_add(delta) {
@@ -312,6 +539,7 @@ fn find_available_port(
         format!("no free SOCKS port in bounded range starting at {start}"),
     ))
 }
+
 fn validate_requested_ports(
     desired: &DesiredRuntime,
     current: &RuntimeSnapshot,
@@ -321,9 +549,16 @@ fn validate_requested_ports(
         .connections
         .iter()
         .map(|c| c.socks_addr.port())
-        .collect::<std::collections::HashSet<_>>();
+        .collect::<HashSet<_>>();
+    let mut seen = HashSet::new();
     for conn in &desired.connections {
         if let Some(port) = conn.socks_port {
+            if !seen.insert(port) {
+                return Err(PublicError::new(
+                    ErrorCode::PortBusy,
+                    format!("SOCKS port {port} is requested twice"),
+                ));
+            }
             if !owned.contains(&port) && !crate::ports::is_free(port) {
                 return Err(PublicError::new(
                     ErrorCode::PortBusy,
@@ -334,6 +569,25 @@ fn validate_requested_ports(
     }
     Ok(())
 }
+
+async fn prevalidate_changed(
+    binary: &std::path::Path,
+    runtime_root: &std::path::Path,
+    running: Option<&RunningSlot>,
+    candidate: Option<&crate::plan::SlotPlan>,
+) -> Result<(), PublicError> {
+    let Some(candidate) = candidate else {
+        return Ok(());
+    };
+    if running.is_some_and(|slot| slot.hash == candidate.semantic_hash) {
+        return Ok(());
+    }
+    let dir = runtime_root.join(format!("preflight-{:?}", candidate.slot).to_ascii_lowercase());
+    let result = prevalidate_slot(binary, &dir, candidate).await;
+    let _ = std::fs::remove_dir(&dir);
+    result
+}
+
 async fn apply_slot(
     slot: &mut Option<RunningSlot>,
     plan: Option<&crate::plan::SlotPlan>,
@@ -343,37 +597,76 @@ async fn apply_slot(
     match (plan, slot.as_ref()) {
         (None, None) => Ok(()),
         (None, Some(_)) => {
-            let old = slot.take().expect("checked");
+            let old = slot.take().expect("slot checked");
             old.stop().await
         }
-        (Some(p), Some(r)) if r.hash == p.semantic_hash => Ok(()),
-        (Some(p), _) => {
+        (Some(candidate), Some(running)) if running.hash == candidate.semantic_hash => Ok(()),
+        (Some(candidate), _) => {
+            // Candidate was prevalidated before we reach this point. Keep the previous semantic
+            // plan so a post-stop bind/readiness failure can roll the slot back instead of turning
+            // a transient replacement failure into avoidable downtime.
+            let previous_plan = slot.as_ref().map(|running| running.plan.clone());
             if let Some(old) = slot.take() {
                 old.stop().await?;
             }
-            *slot = Some(RunningSlot::start(binary, dir, p).await?);
-            Ok(())
+            match RunningSlot::start(binary, dir, candidate).await {
+                Ok(running) => {
+                    *slot = Some(running);
+                    Ok(())
+                }
+                Err(start_error) => {
+                    if let Some(previous_plan) = previous_plan {
+                        match RunningSlot::start(binary, dir, &previous_plan).await {
+                            Ok(restored) => {
+                                *slot = Some(restored);
+                                Err(start_error.detail("new slot failed after preflight; previous validated slot was restored"))
+                            }
+                            Err(rollback_error) => Err(PublicError::new(
+                                ErrorCode::ExternalProcessFailed,
+                                "new slot failed and rollback could not restore the previous slot",
+                            )
+                            .detail(format!(
+                                "start: {}; rollback: {}",
+                                start_error.message, rollback_error.message
+                            ))),
+                        }
+                    } else {
+                        Err(start_error)
+                    }
+                }
+            }
         }
     }
 }
+
 async fn stop_all(
+    owner: RuntimeOwner,
     primary: &mut Option<RunningSlot>,
+    tun: &mut Option<RunningSlot>,
     aux: &mut Option<RunningSlot>,
-    current: &mut RuntimeSnapshot,
+    current: &RuntimeSnapshot,
 ) -> Result<RuntimeSnapshot, PublicError> {
-    if let Some(v) = aux.take() {
-        v.stop().await?;
+    if let Some(slot) = tun.take() {
+        slot.stop().await?;
     }
-    if let Some(v) = primary.take() {
-        v.stop().await?;
+    if let Some(slot) = aux.take() {
+        slot.stop().await?;
     }
-    let mut s = current.clone();
-    s.desired = None;
-    s.applied = AppliedRuntime::default();
-    Ok(s)
+    if let Some(slot) = primary.take() {
+        slot.stop().await?;
+    }
+    let mut snapshot = current.clone();
+    snapshot.desired = None;
+    snapshot.applied = AppliedRuntime::default();
+    snapshot.observed = ObservedRuntime {
+        owner,
+        ..Default::default()
+    };
+    Ok(snapshot)
 }
+
 fn plan_hash(plan: &RuntimePlan) -> String {
-    [plan.primary.as_ref(), plan.aux.as_ref(), plan.tun.as_ref()]
+    [plan.primary.as_ref(), plan.tun.as_ref(), plan.aux.as_ref()]
         .into_iter()
         .flatten()
         .map(|p| p.semantic_hash.as_str())
