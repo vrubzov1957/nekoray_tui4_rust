@@ -1,0 +1,4 @@
+# BOOTSTRAP LOCK SEED - NOT A RESOLVED CARGO LOCKFILE.
+# The artifact environment does not contain Rust/Cargo, so dependency resolution could not be executed here.
+# `just setup` replaces this seed using Rust 1.98.1 before any --locked command is used.
+version = 4

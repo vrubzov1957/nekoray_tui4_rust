@@ -1,0 +1,20 @@
+[package]
+name = "neko-import"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+neko-domain = { path = "../neko-domain" }
+base64.workspace = true
+hex.workspace = true
+percent-encoding.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+url.workspace = true
+yaml_serde.workspace = true

@@ -1,0 +1,143 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Help,
+    Quit,
+    SwitchPanel,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    SelectConnect,
+    ToggleAux,
+    ToggleAuxPinned(u8),
+    ToggleLan,
+    AddServers,
+    Paste,
+    Details,
+    Delete,
+    Latency,
+    Speed,
+    Sort(u8),
+    Dedupe,
+    DropUnavailable,
+    Graph,
+    SystemProxy,
+    Tun,
+    Service,
+    Info,
+    Connections,
+    PrevGroup,
+    NextGroup,
+    NewGroup,
+    GroupManager,
+    RefreshSubscription,
+    RefreshAll,
+    ProfileManager,
+    Cancel,
+    Submit,
+}
+#[derive(Debug, Clone, Copy)]
+pub struct Binding {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub action: Action,
+}
+pub const BINDINGS: &[Binding] = &[
+    Binding {
+        key: "?",
+        label: "help",
+        action: Action::Help,
+    },
+    Binding {
+        key: "q",
+        label: "quit",
+        action: Action::Quit,
+    },
+    Binding {
+        key: "Tab",
+        label: "switch panel",
+        action: Action::SwitchPanel,
+    },
+    Binding {
+        key: "↑↓/jk",
+        label: "navigate",
+        action: Action::Down,
+    },
+    Binding {
+        key: "Enter",
+        label: "select/connect",
+        action: Action::SelectConnect,
+    },
+    Binding {
+        key: "+",
+        label: "AUX",
+        action: Action::ToggleAux,
+    },
+    Binding {
+        key: "⇧1..9",
+        label: "fixed AUX",
+        action: Action::ToggleAuxPinned(1),
+    },
+    Binding {
+        key: "_",
+        label: "LAN share",
+        action: Action::ToggleLan,
+    },
+    Binding {
+        key: "a",
+        label: "add",
+        action: Action::AddServers,
+    },
+    Binding {
+        key: "p",
+        label: "paste/import",
+        action: Action::Paste,
+    },
+    Binding {
+        key: "e/v",
+        label: "details",
+        action: Action::Details,
+    },
+    Binding {
+        key: "l",
+        label: "latency",
+        action: Action::Latency,
+    },
+    Binding {
+        key: "g",
+        label: "graph",
+        action: Action::Graph,
+    },
+    Binding {
+        key: "[ ]",
+        label: "groups",
+        action: Action::NextGroup,
+    },
+    Binding {
+        key: "N",
+        label: "new group",
+        action: Action::NewGroup,
+    },
+    Binding {
+        key: "G",
+        label: "groups",
+        action: Action::GroupManager,
+    },
+    Binding {
+        key: "U",
+        label: "refresh",
+        action: Action::RefreshSubscription,
+    },
+    Binding {
+        key: "P",
+        label: "profiles",
+        action: Action::ProfileManager,
+    },
+    Binding {
+        key: "d",
+        label: "service",
+        action: Action::Service,
+    },
+];

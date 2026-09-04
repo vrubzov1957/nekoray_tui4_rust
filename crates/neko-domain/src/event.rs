@@ -1,0 +1,117 @@
+use crate::{
+    GroupId, InstanceId, OperationSnapshot, RuntimeSnapshot, ServerId, SystemProxySnapshot,
+    TestStatus,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogReason {
+    GroupSwitch,
+    Import,
+    SubscriptionRefresh,
+    Mutation,
+    Reorder,
+    Dedupe,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ServerPatch {
+    pub test_status: Option<TestStatus>,
+    pub latency_ms: Option<Option<u32>>,
+    pub speed_down_mbps: Option<Option<f32>>,
+    pub speed_up_mbps: Option<Option<f32>>,
+    pub traffic_up_total: Option<u64>,
+    pub traffic_down_total: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogLevel {
+    Debug,
+    Info,
+    Warn,
+    Event,
+    Error,
+    Critical,
+    Subscription,
+    Success,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublicLogEntry {
+    pub seq: u64,
+    pub at_ms: i64,
+    pub level: LogLevel,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrafficScope {
+    Primary,
+    All,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrafficPoint {
+    pub at_ms: i64,
+    pub up_bps: u64,
+    pub down_bps: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum Event {
+    BackendReady {
+        instance_id: InstanceId,
+    },
+    CatalogInvalidated {
+        group_id: GroupId,
+        revision: u64,
+        reason: CatalogReason,
+    },
+    ServerPatched {
+        id: ServerId,
+        update_rev: u64,
+        patch: ServerPatch,
+    },
+    GroupsChanged {
+        revision: u64,
+    },
+    ProfilesChanged {
+        revision: u64,
+    },
+    RuntimeChanged {
+        snapshot: RuntimeSnapshot,
+    },
+    SystemProxyChanged {
+        snapshot: SystemProxySnapshot,
+    },
+    OperationProgress {
+        snapshot: OperationSnapshot,
+    },
+    OperationFinished {
+        snapshot: OperationSnapshot,
+    },
+    LogBatch {
+        from_seq: u64,
+        to_seq: u64,
+        entries: Vec<PublicLogEntry>,
+    },
+    TrafficSample {
+        scope: TrafficScope,
+        sample: TrafficPoint,
+    },
+    ResyncRequired {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventEnvelope {
+    pub instance_id: InstanceId,
+    pub seq: u64,
+    pub at_ms: i64,
+    pub event: Event,
+}

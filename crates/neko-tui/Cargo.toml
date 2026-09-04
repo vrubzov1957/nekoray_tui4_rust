@@ -1,0 +1,20 @@
+[package]
+name = "neko-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+neko-domain = { path = "../neko-domain" }
+neko-api = { path = "../neko-api" }
+neko-platform = { path = "../neko-platform" }
+crossterm.workspace = true
+ratatui.workspace = true
+tokio.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]

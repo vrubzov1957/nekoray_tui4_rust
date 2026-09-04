@@ -1,0 +1,130 @@
+use neko_domain::{ServerSpec, TlsMode, Transport};
+use sha2::{Digest, Sha256};
+
+pub fn dedupe_key_v1(spec: &ServerSpec) -> String {
+    let mut w = CanonicalWriter::new();
+    w.field("schema", "nekotui-dedupe-v1");
+    w.field(
+        "protocol",
+        &spec.protocol().to_string().to_ascii_lowercase(),
+    );
+    let ep = spec.endpoint();
+    w.field("endpoint_host", &ep.host.to_ascii_lowercase());
+    w.field("endpoint_port", &ep.port.to_string());
+    match spec {
+        ServerSpec::Vless(v) => {
+            w.field("auth_identity", v.uuid.expose());
+            transport(&mut w, &v.transport);
+            tls(&mut w, &v.tls);
+            w.field("flow", v.flow.as_deref().unwrap_or(""));
+        }
+        ServerSpec::Vmess(v) => {
+            w.field("auth_identity", v.uuid.expose());
+            transport(&mut w, &v.transport);
+            tls(&mut w, &v.tls);
+            w.field("alter_id", &v.alter_id.to_string());
+        }
+        ServerSpec::Shadowsocks(v) => {
+            w.field("auth_identity", v.password.expose());
+            w.field("method", &v.method.to_ascii_lowercase());
+            w.field("plugin", v.plugin.as_deref().unwrap_or(""));
+            w.field("plugin_opts", v.plugin_opts.as_deref().unwrap_or(""));
+        }
+        ServerSpec::Trojan(v) => {
+            w.field("auth_identity", v.password.expose());
+            transport(&mut w, &v.transport);
+            tls(&mut w, &v.tls);
+        }
+        ServerSpec::Hysteria2(v) => {
+            w.field("auth_identity", v.password.expose());
+            tls(&mut w, &v.tls);
+            w.field("obfs", v.obfs.as_deref().unwrap_or(""));
+            w.field(
+                "obfs_password",
+                v.obfs_password.as_ref().map_or("", |s| s.expose()),
+            );
+        }
+        ServerSpec::Tuic(v) => {
+            w.field("auth_identity", v.uuid.expose());
+            w.field("password", v.password.expose());
+            tls(&mut w, &v.tls);
+            w.field(
+                "congestion_control",
+                v.congestion_control.as_deref().unwrap_or(""),
+            );
+            w.field("udp_relay_mode", v.udp_relay_mode.as_deref().unwrap_or(""));
+        }
+        ServerSpec::Socks(v) => {
+            w.field("version", &format!("{:?}", v.version));
+            w.field("username", v.username.as_ref().map_or("", |s| s.expose()));
+            w.field("password", v.password.as_ref().map_or("", |s| s.expose()));
+        }
+    }
+    hex::encode(Sha256::digest(w.buf))
+}
+
+fn transport(w: &mut CanonicalWriter, value: &Transport) {
+    match value {
+        Transport::Tcp => w.field("transport", "tcp"),
+        Transport::WebSocket { path, host } => {
+            w.field("transport", "ws");
+            w.field("path", path);
+            w.field("host", host.as_deref().unwrap_or(""));
+        }
+        Transport::Grpc { service_name } => {
+            w.field("transport", "grpc");
+            w.field("service_name", service_name);
+        }
+        Transport::Http { path, host } => {
+            w.field("transport", "http");
+            w.field("path", path.as_deref().unwrap_or(""));
+            w.field("host", host.as_deref().unwrap_or(""));
+        }
+        Transport::HttpUpgrade { path, host } => {
+            w.field("transport", "httpupgrade");
+            w.field("path", path);
+            w.field("host", host.as_deref().unwrap_or(""));
+        }
+    }
+}
+
+fn tls(w: &mut CanonicalWriter, value: &neko_domain::TlsOptions) {
+    let mode = match value.mode {
+        TlsMode::Disabled => "disabled",
+        TlsMode::Tls => "tls",
+        TlsMode::Reality => "reality",
+    };
+    w.field("tls_mode", mode);
+    w.field("server_name", value.server_name.as_deref().unwrap_or(""));
+    w.field(
+        "allow_insecure",
+        if value.allow_insecure { "1" } else { "0" },
+    );
+    if let Some(reality) = &value.reality {
+        w.field("reality_public_key", &reality.public_key);
+        w.field(
+            "reality_short_id",
+            reality.short_id.as_deref().unwrap_or(""),
+        );
+    }
+}
+
+struct CanonicalWriter {
+    buf: Vec<u8>,
+}
+impl CanonicalWriter {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(256),
+        }
+    }
+    fn field(&mut self, key: &str, value: &str) {
+        self.buf.extend_from_slice(key.as_bytes());
+        self.buf.push(0);
+        self.buf
+            .extend_from_slice(value.len().to_string().as_bytes());
+        self.buf.push(b':');
+        self.buf.extend_from_slice(value.as_bytes());
+        self.buf.push(0);
+    }
+}

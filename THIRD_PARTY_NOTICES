@@ -1,0 +1,12 @@
+NekoTUI Rust bootstrap uses third-party Rust crates as recorded by Cargo.toml/Cargo.lock.
+
+sing-box
+--------
+Upstream: https://github.com/SagerNet/sing-box
+Pinned bootstrap version: 1.13.21
+License: GPL-3.0-or-later (see LICENSES/GPL-3.0.txt)
+Runtime model: external executable; not linked into the Rust application.
+Public release packaging must retain upstream notices/source-compliance information and must not imply upstream affiliation.
+
+The bootstrap repository intentionally does not bundle a sing-box binary. `just sing-box`/`xtask sing-box`
+downloads the exact version and verifies the target-specific literal SHA-256 pin before extraction.

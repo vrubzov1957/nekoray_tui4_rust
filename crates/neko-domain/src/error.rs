@@ -1,0 +1,112 @@
+use crate::OperationId;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use thiserror::Error;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    InvalidArgument,
+    NotFound,
+    StaleRevision,
+    Conflict,
+    RuntimeConflict,
+    RuntimeBusy,
+    RuntimeOwnedElsewhere,
+    RuntimeForeign,
+    ConnectionLimit,
+    PortBusy,
+    AuthRequired,
+    PermissionDenied,
+    UnsupportedEnvironment,
+    UnsupportedProtocol,
+    SingBoxIncompatible,
+    SingBoxCheckFailed,
+    ExternalProcessFailed,
+    SubscriptionFetchFailed,
+    ParseFailed,
+    ImportExpired,
+    TestBusy,
+    Timeout,
+    Cancelled,
+    DatabaseBusy,
+    DatabaseError,
+    IoError,
+    ApiIncompatible,
+    Internal,
+    ClipboardBackendUnavailable,
+    TunAuthorizationRequired,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicError {
+    pub code: ErrorCode,
+    pub message: String,
+    pub detail: Option<String>,
+    pub retryable: bool,
+    pub operation_id: Option<OperationId>,
+    pub current_revision: Option<u64>,
+}
+
+impl fmt::Debug for PublicError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PublicError")
+            .field("code", &self.code)
+            .field("message", &self.message)
+            .field("detail", &self.detail)
+            .field("retryable", &self.retryable)
+            .field("operation_id", &self.operation_id)
+            .field("current_revision", &self.current_revision)
+            .finish()
+    }
+}
+
+impl fmt::Display for PublicError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for PublicError {}
+
+impl PublicError {
+    #[must_use]
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            detail: None,
+            retryable: false,
+            operation_id: None,
+            current_revision: None,
+        }
+    }
+
+    #[must_use]
+    pub fn detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    #[must_use]
+    pub const fn retryable(mut self, retryable: bool) -> Self {
+        self.retryable = retryable;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_revision(mut self, revision: u64) -> Self {
+        self.current_revision = Some(revision);
+        self
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum AppError {
+    #[error("{0}")]
+    Public(#[from] PublicError),
+    #[error("internal error: {0}")]
+    Internal(String),
+}
+
+pub type AppResult<T> = Result<T, PublicError>;

@@ -1,0 +1,73 @@
+use neko_domain::{ErrorCode, ImportPreview, PublicError};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
+const QUEUE: usize = 64;
+const TTL: Duration = Duration::from_secs(600);
+#[derive(Debug, Clone)]
+pub struct ImportRegistry {
+    tx: mpsc::Sender<Cmd>,
+}
+#[derive(Debug)]
+enum Cmd {
+    Put {
+        preview: ImportPreview,
+        reply: oneshot::Sender<String>,
+    },
+    Take {
+        token: String,
+        reply: oneshot::Sender<Result<ImportPreview, PublicError>>,
+    },
+}
+impl ImportRegistry {
+    pub fn spawn() -> Self {
+        let (tx, mut rx) = mpsc::channel(QUEUE);
+        tokio::spawn(async move {
+            let mut map: HashMap<String, (Instant, ImportPreview)> = HashMap::new();
+            while let Some(cmd) = rx.recv().await {
+                map.retain(|_, (at, _)| at.elapsed() < TTL);
+                match cmd {
+                    Cmd::Put { mut preview, reply } => {
+                        let token = Uuid::now_v7().to_string();
+                        preview.token = token.clone();
+                        map.insert(token.clone(), (Instant::now(), preview));
+                        let _ = reply.send(token);
+                    }
+                    Cmd::Take { token, reply } => {
+                        let value = map.remove(&token).map(|(_, v)| v).ok_or_else(|| {
+                            PublicError::new(
+                                ErrorCode::ImportExpired,
+                                "import preview is missing or expired",
+                            )
+                        });
+                        let _ = reply.send(value);
+                    }
+                }
+            }
+        });
+        Self { tx }
+    }
+    pub async fn put(&self, p: ImportPreview) -> String {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(Cmd::Put {
+                preview: p,
+                reply: tx,
+            })
+            .await;
+        rx.await.unwrap_or_default()
+    }
+    pub async fn take(&self, token: String) -> Result<ImportPreview, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Cmd::Take { token, reply: tx })
+            .await
+            .map_err(|_| PublicError::new(ErrorCode::Internal, "import registry stopped"))?;
+        rx.await
+            .map_err(|_| PublicError::new(ErrorCode::Internal, "import registry stopped"))?
+    }
+}

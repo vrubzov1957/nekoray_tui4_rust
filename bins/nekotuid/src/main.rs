@@ -1,0 +1,193 @@
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use neko_api::ApiServer;
+use neko_control::{AppService, AppServiceConfig};
+use neko_domain::{BackendMode, InstanceId, RuntimeOwner};
+use neko_platform::{AppConfig, AppPaths, OwnerLock, ProcessIdentity, owner_lock::OwnerKind};
+use neko_runtime::{RuntimeManager, SingBoxResolver};
+use neko_store::DbHandle;
+use serde::Serialize;
+use std::{
+    io::Write,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, Parser)]
+#[command(name = "nekotuid", version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+#[derive(Debug, Subcommand)]
+enum Command {
+    Run {
+        #[arg(long, default_value = "127.0.0.1:47310")]
+        addr: SocketAddr,
+    },
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+}
+#[derive(Debug, Subcommand)]
+enum ServiceAction {
+    Status,
+    Install,
+    Uninstall,
+    Start,
+    Stop,
+    Autostart { value: String },
+}
+#[derive(Debug, Serialize)]
+struct Discovery {
+    schema: u32,
+    instance_id: InstanceId,
+    addr: String,
+    api_major: u32,
+    pid: u32,
+    process_start_id: String,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    init_tracing();
+    match cli.command {
+        Command::Run { addr } => run(addr).await,
+        Command::Service { action } => service(action),
+    }
+}
+async fn run(addr: SocketAddr) -> Result<()> {
+    if !addr.ip().is_loopback() {
+        return Err(anyhow::anyhow!("daemon address must be loopback"));
+    }
+    let paths = AppPaths::resolve().map_err(anyhow::Error::msg)?;
+    paths.ensure().map_err(anyhow::Error::msg)?;
+    let cfg = AppConfig::load_or_create(&paths).map_err(anyhow::Error::msg)?;
+    let instance = InstanceId::new();
+    let _owner =
+        OwnerLock::acquire(&paths, OwnerKind::Daemon, instance).map_err(anyhow::Error::msg)?;
+    let db = DbHandle::open(paths.db_file()).map_err(anyhow::Error::msg)?;
+    let resolver = SingBoxResolver {
+        install_root: install_root(),
+        release_mode: false,
+    };
+    let sing = resolver
+        .resolve(&cfg)
+        .map_err(anyhow::Error::msg)
+        .context("sing-box is required; run `just sing-box`")?;
+    let runtime = RuntimeManager::spawn(
+        paths.clone(),
+        sing.clone(),
+        RuntimeOwner::Daemon,
+        cfg.socks_port,
+        cfg.controller_port,
+        cfg.linux_tun_auto_redirect,
+    );
+    let app = AppService::new(
+        AppServiceConfig {
+            mode: BackendMode::Daemon,
+            app_version: env!("CARGO_PKG_VERSION").into(),
+            sing_box_version: Some(sing.version),
+            instance_id: instance,
+            paths: paths.clone(),
+            app_config: cfg,
+        },
+        db,
+        runtime,
+    )
+    .await
+    .map_err(anyhow::Error::msg)?;
+    let token = load_or_create_token(&paths)?;
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .context("bind daemon API")?;
+    let actual = listener.local_addr()?;
+    write_discovery(&paths, instance, actual)?;
+    println!("nekotuid listening on http://{actual}");
+    let server = ApiServer::serve_listener(app.clone(), token, listener);
+    tokio::select! {result=server=>result.map_err(anyhow::Error::msg)?,_ = tokio::signal::ctrl_c()=>{let _=app.stop_runtime().await;}}
+    let _ = std::fs::remove_file(paths.daemon_file());
+    Ok(())
+}
+fn service(action: ServiceAction) -> Result<()> {
+    match action {
+        ServiceAction::Status => println!(
+            "{:?}",
+            neko_platform::service::status().map_err(anyhow::Error::msg)?
+        ),
+        ServiceAction::Install => {
+            let exe = std::env::current_exe()?;
+            neko_platform::service::install(&exe).map_err(anyhow::Error::msg)?;
+            println!("service definition installed")
+        }
+        ServiceAction::Uninstall => println!("uninstall via packaging script for this bootstrap"),
+        ServiceAction::Start => run_systemctl(&["--user", "start", "nekotuid.service"]),
+        ServiceAction::Stop => run_systemctl(&["--user", "stop", "nekotuid.service"]),
+        ServiceAction::Autostart { value } => {
+            let verb = if value == "on" { "enable" } else { "disable" };
+            run_systemctl(&["--user", verb, "nekotuid.service"])
+        }
+    }
+    Ok(())
+}
+fn run_systemctl(args: &[&str]) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("systemctl").args(args).status();
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = args;
+        println!("use native packaging service control on this platform");
+    }
+}
+fn load_or_create_token(paths: &AppPaths) -> Result<String> {
+    let path = paths.token_file();
+    if path.exists() {
+        return Ok(std::fs::read_to_string(path)?.trim().to_string());
+    }
+    let token = hex::encode(rand::random::<[u8; 32]>());
+    let mut f = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    f.write_all(token.as_bytes())?;
+    f.sync_all()?;
+    Ok(token)
+}
+fn write_discovery(paths: &AppPaths, instance_id: InstanceId, addr: SocketAddr) -> Result<()> {
+    let proc = ProcessIdentity::current().map_err(anyhow::Error::msg)?;
+    let d = Discovery {
+        schema: 1,
+        instance_id,
+        addr: addr.to_string(),
+        api_major: 1,
+        pid: proc.pid,
+        process_start_id: proc.start_id,
+    };
+    let path = paths.daemon_file();
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&d)?)?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+fn install_root() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+fn init_tracing() {
+    let filter = std::env::var("NEKOTUI_LOG").unwrap_or_else(|_| "info".into());
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .try_init();
+}

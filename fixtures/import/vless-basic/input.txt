@@ -1,0 +1,1 @@
+vless://00000000-0000-7000-8000-000000000001@example.com:443?security=tls&sni=example.com&type=ws&path=%2Fws#Example-VLESS

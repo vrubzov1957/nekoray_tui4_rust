@@ -1,0 +1,68 @@
+use neko_domain::{RuntimeCompatibility, ServerDraft, ServerId, ServerSpec, ServerSummary};
+
+#[derive(Debug, Clone)]
+pub struct StoredServer {
+    pub summary: ServerSummary,
+    pub spec: ServerSpec,
+    pub compatibility: RuntimeCompatibility,
+    pub canonical_uri: Option<String>,
+    pub dedupe_key: String,
+}
+
+impl StoredServer {
+    #[must_use]
+    pub fn from_draft(
+        id: ServerId,
+        group_id: neko_domain::GroupId,
+        sort_order: i64,
+        draft: ServerDraft,
+    ) -> Self {
+        let endpoint = draft.spec.endpoint().clone();
+        let protocol = draft.spec.protocol();
+        let name = if draft.name.trim().is_empty() {
+            "noname".to_owned()
+        } else {
+            draft.name
+        };
+        let search_key = format!(
+            "{} {} {}:{}",
+            name.to_lowercase(),
+            protocol,
+            endpoint.host.to_lowercase(),
+            endpoint.port
+        );
+        Self {
+            summary: ServerSummary {
+                id,
+                group_id,
+                protocol,
+                address: endpoint.host.into(),
+                port: endpoint.port,
+                name: name.into(),
+                geo_country_code: None,
+                geo_city: None,
+                test_status: neko_domain::TestStatus::Unknown,
+                latency_ms: None,
+                speed_down_mbps: None,
+                speed_up_mbps: None,
+                traffic_up_total: 0,
+                traffic_down_total: 0,
+                sort_order,
+                search_key: search_key.into(),
+                update_rev: 1,
+            },
+            spec: draft.spec,
+            compatibility: draft.compatibility,
+            canonical_uri: draft.canonical_uri,
+            dedupe_key: draft.dedupe_key,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SubscriptionReplaceResult {
+    pub inserted: usize,
+    pub updated: usize,
+    pub removed: usize,
+    pub revision: u64,
+}

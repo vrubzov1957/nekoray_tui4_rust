@@ -1,0 +1,115 @@
+use crate::{
+    GroupId, GroupSummary, InstanceId, OperationSnapshot, Profile, ProfileId, RuntimeSnapshot,
+    ServerId, ServerSpec, ServerSummary, Subscription, SystemProxySnapshot,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InfoSnapshot {
+    pub api_major: u32,
+    pub api_minor: u32,
+    pub app_version: String,
+    pub instance_id: InstanceId,
+    pub capabilities: Vec<String>,
+    pub sing_box_version: Option<String>,
+    pub mode: BackendMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendMode {
+    Embedded,
+    Daemon,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusSnapshot {
+    pub info: InfoSnapshot,
+    pub current_group_id: Option<GroupId>,
+    pub current_group_revision: Option<u64>,
+    pub current_group_server_count: u32,
+    pub active_profile_id: Option<ProfileId>,
+    pub selected_primary_server_id: Option<ServerId>,
+    pub runtime: RuntimeSnapshot,
+    pub system_proxy: SystemProxySnapshot,
+    pub operations: Vec<OperationSnapshot>,
+    pub health_errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogSnapshot {
+    pub group_id: GroupId,
+    pub revision: u64,
+    pub total: usize,
+    pub rows: Vec<ServerSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerDetails {
+    pub summary: ServerSummary,
+    pub spec: ServerSpec,
+    pub canonical_uri: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BootstrapSnapshot {
+    pub info: InfoSnapshot,
+    pub status: StatusSnapshot,
+    pub groups: Vec<GroupSummary>,
+    pub profiles: Vec<Profile>,
+    pub subscriptions: Vec<Subscription>,
+    pub catalog: Option<CatalogSnapshot>,
+    pub log_tail: Vec<crate::PublicLogEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticsSnapshot {
+    pub catalog_size: usize,
+    pub catalog_revision: u64,
+    pub catalog_load_ms_last: u64,
+    pub catalog_snapshot_bytes_last: u64,
+    pub ui_rendered_rows_last: usize,
+    pub dropped_or_coalesced_telemetry: u64,
+    pub event_seq: u64,
+    pub event_replay_size: usize,
+    pub db_queue_depth: usize,
+    pub runtime_restart_count: u64,
+    pub runtime_readiness_failures: u64,
+    pub parser_entries_seen: u64,
+    pub parser_imported: u64,
+    pub parser_invalid: u64,
+    pub sing_box_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportWarning {
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InvalidImportEntry {
+    pub index: usize,
+    pub reason_code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportPreview {
+    pub token: String,
+    pub detected_format: crate::ImportFormat,
+    pub servers: Vec<crate::ServerDraft>,
+    pub warnings: Vec<ImportWarning>,
+    pub invalid: Vec<InvalidImportEntry>,
+    pub duplicates_in_input: usize,
+    pub found: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportApplyResult {
+    pub found: usize,
+    pub imported: usize,
+    pub duplicates: usize,
+    pub invalid: usize,
+    pub revision: u64,
+}

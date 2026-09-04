@@ -1,0 +1,1 @@
+Windows packaging installs the normal daemon as a per-user Task Scheduler LogonTrigger with a limited token. `nekotui-win-helper.exe` is reserved for per-session elevated TUN supervision and rejects non-TUN invocation shapes. The bootstrap does not auto-install an elevated service.

@@ -1,0 +1,33 @@
+version = "1.13.21"
+source_repository = "https://github.com/SagerNet/sing-box"
+license = "GPL-3.0-or-later"
+
+[target.x86_64-unknown-linux-gnu]
+url = "https://github.com/SagerNet/sing-box/releases/download/v1.13.21/sing-box-1.13.21-linux-amd64-glibc.tar.gz"
+sha256 = "ab8c8b38665612a62856ac52f2393098c4b78ba8c91a055a722e849c681c745a"
+archive = "tar.gz"
+member = "/sing-box"
+
+[target.aarch64-unknown-linux-gnu]
+url = "https://github.com/SagerNet/sing-box/releases/download/v1.13.21/sing-box-1.13.21-linux-arm64-glibc.tar.gz"
+sha256 = "a27cbfa37a5644ac430a5b00c0c5fa49e7a42cc4e4832ebc6d8ef1a695b83b88"
+archive = "tar.gz"
+member = "/sing-box"
+
+[target.x86_64-apple-darwin]
+url = "https://github.com/SagerNet/sing-box/releases/download/v1.13.21/sing-box-1.13.21-darwin-amd64.tar.gz"
+sha256 = "61093d79211a6ae7b707d30f07be35b1167ca8366bf0dbc06ee5fb35c90dc9e8"
+archive = "tar.gz"
+member = "/sing-box"
+
+[target.aarch64-apple-darwin]
+url = "https://github.com/SagerNet/sing-box/releases/download/v1.13.21/sing-box-1.13.21-darwin-arm64.tar.gz"
+sha256 = "62bca85bf08b9145288729cf010c98ea9877b8086f7369cde9e127012d509424"
+archive = "tar.gz"
+member = "/sing-box"
+
+[target.x86_64-pc-windows-msvc]
+url = "https://github.com/SagerNet/sing-box/releases/download/v1.13.21/sing-box-1.13.21-windows-amd64.zip"
+sha256 = "a03291793d3a3c6e266447a58140657ac099ff278abf3b8ff678932356a62ced"
+archive = "zip"
+member = "/sing-box.exe"

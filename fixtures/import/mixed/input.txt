@@ -1,0 +1,2 @@
+trojan://secret@example.org:443?security=tls#Example-Trojan
+socks5://127.0.0.1:1080#Local-SOCKS
