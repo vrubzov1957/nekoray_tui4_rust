@@ -178,14 +178,10 @@ fn load_or_create_token(paths: &AppPaths) -> Result<String> {
         return Ok(std::fs::read_to_string(path)?.trim().to_string());
     }
     let token = hex::encode(rand::random::<[u8; 32]>());
-    let mut options = std::fs::OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut f = options.open(path)?;
+    let mut f = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

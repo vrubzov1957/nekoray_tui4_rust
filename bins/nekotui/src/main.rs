@@ -146,16 +146,13 @@ async fn embedded(
     let instance = InstanceId::new();
     let owner = OwnerLock::acquire(paths, OwnerKind::EmbeddedTui, instance)?;
     let db = DbHandle::open(paths.db_file())?;
-    if recover_runtime {
-        let recovery =
-            neko_control::runtime_recovery::recover_before_runtime_start(&db, paths).await?;
-        if recovery.stopped > 0 || recovery.stale_files_removed > 0 {
-            tracing::warn!(
-                stopped = recovery.stopped,
-                stale_files_removed = recovery.stale_files_removed,
-                "recovered stale managed runtime before embedded startup"
-            );
-        }
+    let recovery = neko_control::runtime_recovery::recover_before_runtime_start(&db, paths).await?;
+    if recovery.stopped > 0 || recovery.stale_files_removed > 0 {
+        tracing::warn!(
+            stopped = recovery.stopped,
+            stale_files_removed = recovery.stale_files_removed,
+            "recovered stale managed runtime before embedded startup"
+        );
     }
     let resolver = SingBoxResolver {
         install_root: install_root(),

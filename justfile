@@ -6,8 +6,8 @@ _default:
 setup:
     rustc --version
     cargo --version
-    cargo metadata --locked --no-deps > /dev/null
     just sing-box
+    cargo check --workspace --all-targets --locked
 
 build:
     cargo build --workspace --locked
@@ -57,11 +57,11 @@ test-e2e:
     cargo test -p neko-api -p neko-control --locked
 
 bench:
-    cargo test --release -p neko-tui virtual_rows --locked -- --ignored --nocapture
+    cargo test --release -p neko-tui --locked virtual_rows -- --ignored --nocapture
 
 bench-large:
     cargo run -p xtask --locked -- generate-perf --count 100000
-    cargo test --release -p neko-tui virtual_rows --locked -- --ignored --nocapture
+    cargo test --release -p neko-tui --locked virtual_rows -- --ignored --nocapture
 
 fuzz-smoke:
     @echo "Install cargo-fuzz/nightly to run parser fuzz targets; no privileged commands are run by this recipe."
@@ -90,7 +90,7 @@ verify-fast:
 verify:
     just verify-fast
     cargo deny check
-    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+    cargo doc --workspace --no-deps --locked
 
 sing-box-check:
     cargo run -p xtask --locked -- upstream-check

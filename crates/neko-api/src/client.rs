@@ -10,7 +10,7 @@ use neko_domain::{
 use reqwest::Method;
 use serde::{Serialize, de::DeserializeOwned};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 #[derive(Clone, Debug)]
 pub enum Client {
@@ -35,10 +35,9 @@ impl EventStream {
 
 impl RemoteClient {
     pub fn new(base: String, token: String) -> Result<Self, PublicError> {
-        // Keep the shared client free of a whole-request timeout because the SSE response is
-        // intentionally long-lived. Normal JSON requests apply their own 15 s timeout below.
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_millis(750))
+            .timeout(Duration::from_secs(15))
             .build()
             .map_err(|e| {
                 PublicError::new(
@@ -62,8 +61,7 @@ impl RemoteClient {
         let mut req = self
             .http
             .request(method, format!("{}{}", self.base, path))
-            .bearer_auth(&self.token)
-            .timeout(Duration::from_secs(15));
+            .bearer_auth(&self.token);
         if let Some(body) = body {
             req = req.json(&body);
         }
@@ -95,8 +93,7 @@ impl RemoteClient {
         let mut req = self
             .http
             .request(method, format!("{}{}", self.base, path))
-            .bearer_auth(&self.token)
-            .timeout(Duration::from_secs(15));
+            .bearer_auth(&self.token);
         if let Some(body) = body {
             req = req.json(&body);
         }
@@ -607,19 +604,6 @@ impl Client {
             }
         }
     }
-    pub async fn set_runtime_desired(
-        &self,
-        desired: neko_domain::DesiredRuntime,
-    ) -> Result<RuntimeSnapshot, PublicError> {
-        match self {
-            Self::Embedded(a) => a.set_runtime_desired(desired).await,
-            Self::Remote(r) => {
-                r.request(Method::POST, "/v1/runtime/apply", Some(value(&desired)?))
-                    .await
-            }
-        }
-    }
-
     pub async fn connect_primary(&self, id: ServerId) -> Result<RuntimeSnapshot, PublicError> {
         match self {
             Self::Embedded(a) => a.connect_primary(id).await,
@@ -872,9 +856,7 @@ impl Client {
             }
             Self::Remote(remote) => {
                 let remote = remote.clone();
-                let (ready_tx, ready_rx) = oneshot::channel();
                 tokio::spawn(async move {
-                    let mut ready_tx = Some(ready_tx);
                     let mut last_event_id: Option<String> = None;
                     let mut current_instance: Option<String> = None;
                     loop {
@@ -895,9 +877,6 @@ impl Client {
                                 continue;
                             }
                         };
-                        if let Some(ready) = ready_tx.take() {
-                            let _ = ready.send(());
-                        }
                         let mut stream = res.bytes_stream();
                         let mut buffer = String::new();
                         while let Some(chunk) = stream.next().await {
@@ -922,7 +901,6 @@ impl Client {
                                                 .as_ref()
                                                 .is_some_and(|known| known != &instance)
                                             {
-                                                last_event_id = None;
                                                 let resync = EventEnvelope {
                                                     instance_id: env.instance_id,
                                                     seq: env.seq,
@@ -936,12 +914,7 @@ impl Client {
                                                 }
                                             }
                                             current_instance = Some(instance.clone());
-                                            if matches!(&env.event, Event::ResyncRequired { .. }) {
-                                                last_event_id = None;
-                                            } else {
-                                                last_event_id =
-                                                    Some(format!("{instance}:{}", env.seq));
-                                            }
+                                            last_event_id = Some(format!("{instance}:{}", env.seq));
                                             if tx.send(env).await.is_err() {
                                                 return;
                                             }
@@ -956,22 +929,6 @@ impl Client {
                         tokio::time::sleep(Duration::from_millis(250)).await;
                     }
                 });
-                tokio::time::timeout(Duration::from_secs(2), ready_rx)
-                    .await
-                    .map_err(|_| {
-                        PublicError::new(
-                            neko_domain::ErrorCode::Timeout,
-                            "daemon event stream did not become ready",
-                        )
-                        .retryable(true)
-                    })?
-                    .map_err(|_| {
-                        PublicError::new(
-                            neko_domain::ErrorCode::IoError,
-                            "daemon event stream stopped before readiness",
-                        )
-                        .retryable(true)
-                    })?;
             }
         }
         Ok(EventStream { rx })

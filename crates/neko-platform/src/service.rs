@@ -405,6 +405,7 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<(), PublicError> {
     std::fs::write(&tmp, data).map_err(io)?;
     std::fs::rename(tmp, path).map_err(io)
 }
+#[cfg(target_os = "linux")]
 fn systemd_escape_path(path: &Path) -> String {
     path.to_string_lossy()
         .replace('\\', "\\\\")

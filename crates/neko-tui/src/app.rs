@@ -20,10 +20,8 @@ use std::{
 use tokio::sync::mpsc;
 
 pub async fn run(client: Client) -> Result<(), neko_domain::PublicError> {
-    // Establish event delivery first; events that race with bootstrap stay queued and are
-    // reduced immediately after the snapshot is installed.
-    let mut events = client.events().await?;
     let bootstrap = client.bootstrap().await?;
+    let mut events = client.events().await?;
     let (tx, rx) = mpsc::channel(512);
     tokio::spawn(async move {
         while let Some(event) = events.recv().await {
@@ -368,10 +366,12 @@ fn perform_action(
         }
         Action::Service => {
             let snapshot = rt.block_on(client.service_status())?;
+            state.service = snapshot.clone();
             state.modal = Some(ModalState::Service { snapshot, index: 0 });
         }
         Action::Autostart => {
             let current = rt.block_on(client.service_status())?;
+            state.service = current.clone();
             if !current.installed {
                 return Err(neko_domain::PublicError::new(
                     ErrorCode::InvalidArgument,
@@ -940,6 +940,7 @@ fn handle_modal_key(
                 }
                 KeyCode::Char('r') => {
                     *snapshot = rt.block_on(client.service_status())?;
+                    state.service = snapshot.clone();
                     let count = service_actions(snapshot).len();
                     if count > 0 {
                         *index = (*index).min(count - 1);
@@ -950,6 +951,7 @@ fn handle_modal_key(
                 KeyCode::Enter => {
                     if let Some((label, action)) = actions.get(*index).copied() {
                         *snapshot = rt.block_on(client.service_action(action))?;
+                        state.service = snapshot.clone();
                         let count = service_actions(snapshot).len();
                         if count > 0 {
                             *index = (*index).min(count - 1);

@@ -102,7 +102,6 @@ impl ApiServer {
                 post(start_refresh_all_subscriptions),
             )
             .route("/v1/selection/server", post(select_server))
-            .route("/v1/runtime/apply", post(runtime_apply))
             .route("/v1/runtime/connect", post(connect_primary))
             .route("/v1/runtime/aux", post(toggle_aux))
             .route("/v1/runtime/lan", post(toggle_lan))
@@ -395,13 +394,6 @@ async fn select_server(
     s.app.select_server(v.server_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
-async fn runtime_apply(
-    State(s): State<ApiState>,
-    Json(desired): Json<neko_domain::DesiredRuntime>,
-) -> Result<Json<neko_domain::RuntimeSnapshot>, ApiErr> {
-    Ok(Json(s.app.set_runtime_desired(desired).await?))
-}
-
 async fn connect_primary(
     State(s): State<ApiState>,
     Json(v): Json<ServerAction>,
@@ -544,38 +536,28 @@ async fn events(
     let instance_mismatch = parsed
         .as_ref()
         .is_some_and(|(instance, _)| instance != &current_instance.to_string());
-    let has_cursor = parsed.is_some();
-    let cursor = parsed.as_ref().map_or(0, |(_, seq)| *seq);
+    let cursor = parsed.map_or(0, |(_, seq)| seq);
     let hub = s.app.events();
     let stream = async_stream::stream! {
         if instance_mismatch {
             let env = EventEnvelope { instance_id: current_instance, seq: 0, at_ms: 0, event: DomainEvent::ResyncRequired { reason: "backend instance changed".into() } };
             yield Ok(to_sse(&env));
-            return;
-        }
-
-        let (replay, subscription) = if has_cursor {
-            hub.replay_and_subscribe(cursor).await
         } else {
-            (Replay::Events(Vec::new()), hub.subscribe().await)
-        };
-        match replay {
-            Replay::Events(items) => for env in items { yield Ok(to_sse(&env)); },
-            Replay::Gap { latest: _ } => {
-                let env = EventEnvelope { instance_id: current_instance, seq: cursor, at_ms: 0, event: DomainEvent::ResyncRequired { reason: "event replay gap".into() } };
-                yield Ok(to_sse(&env));
-                return;
+            match hub.replay(cursor).await {
+                Replay::Events(items) => for env in items { yield Ok(to_sse(&env)); },
+                Replay::Gap { latest: _ } => {
+                    let env = EventEnvelope { instance_id: current_instance, seq: cursor, at_ms: 0, event: DomainEvent::ResyncRequired { reason: "event replay gap".into() } };
+                    yield Ok(to_sse(&env));
+                }
             }
         }
-
-        let mut sub = subscription.receiver;
+        let mut sub = hub.subscribe().await.receiver;
         loop {
             match sub.recv().await {
                 Ok(env) => yield Ok(to_sse(&env)),
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     let env = EventEnvelope { instance_id: current_instance, seq: 0, at_ms: 0, event: DomainEvent::ResyncRequired { reason: "client event lag".into() } };
                     yield Ok(to_sse(&env));
-                    break;
                 }
                 Err(_) => break,
             }
@@ -640,7 +622,7 @@ impl IntoResponse for ApiErr {
 mod neko_store_wire {
     use serde::{Deserialize, Serialize};
     #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct SubscriptionResult {
+    pub(super) struct SubscriptionResult {
         pub inserted: usize,
         pub updated: usize,
         pub removed: usize,

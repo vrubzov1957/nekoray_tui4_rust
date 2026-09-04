@@ -1031,24 +1031,6 @@ impl AppService {
         Ok(())
     }
 
-    /// Apply an explicit desired runtime snapshot through the same reconciler used by
-    /// high-level TUI actions. This is the transport-neutral command boundary required by
-    /// the handbook; callers still reference servers by stable IDs, never row indexes.
-    pub async fn set_runtime_desired(
-        &self,
-        desired: DesiredRuntime,
-    ) -> Result<RuntimeSnapshot, PublicError> {
-        let profile = self
-            .inner
-            .db
-            .list_profiles()
-            .await?
-            .into_iter()
-            .find(|profile| profile.id == desired.profile_id)
-            .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "runtime profile not found"))?;
-        self.apply_runtime(desired, profile).await
-    }
-
     pub async fn connect_primary(
         &self,
         server_id: ServerId,
@@ -2460,11 +2442,11 @@ impl AppService {
         let events = self.inner.events.clone();
         tokio::spawn(async move {
             while rx.changed().await.is_ok() {
-                events
-                    .emit(Event::RuntimeChanged {
-                        snapshot: rx.borrow().clone(),
-                    })
-                    .await;
+                // `watch::Ref` is intentionally not held across the async EventHub send.  Holding
+                // the borrow through `.await` makes this spawned future `!Send` on Tokio's
+                // multi-thread runtime and also needlessly keeps the watch value read-locked.
+                let snapshot = rx.borrow().clone();
+                events.emit(Event::RuntimeChanged { snapshot }).await;
             }
         });
     }

@@ -160,7 +160,6 @@ fn render_server_panel(frame: &mut Frame, state: &mut UiState, area: Rect) {
     );
 
     let (table_widget, formatted) = table::server_table(state, chunks[3]);
-    state.rows_formatted_this_frame = formatted;
     frame.render_widget(
         table_widget.block(
             Block::default()
@@ -176,6 +175,7 @@ fn render_server_panel(frame: &mut Frame, state: &mut UiState, area: Rect) {
     if state.effects_enabled {
         effects::render(frame, chunks[3], formatted, state.effects_tick);
     }
+    state.rows_formatted_this_frame = formatted;
 }
 
 fn header_line(
@@ -204,7 +204,7 @@ fn header_line(
             "TUN",
             state.runtime.applied.slots.tun == neko_domain::RuntimeStatus::Running,
         ),
-        ("d", "Service", state.status.service.running),
+        ("d", "Service", state.service.running),
     ];
     let mut right = String::new();
     for (key, label, _) in runtime_buttons {

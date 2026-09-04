@@ -10,6 +10,7 @@ pub mod source;
 pub mod structured;
 
 use crate::{
+    container::{decode_base64_text, decode_wrapped_scheme},
     detector::detect_format,
     protocols::parse_uri_with_warnings,
     source::{SourceLimits, validate_source},
@@ -18,7 +19,6 @@ use crate::{
         parse_singbox, parse_xray, strip_happ_metadata,
     },
 };
-use base64::{Engine as _, engine::general_purpose};
 use neko_domain::{
     ErrorCode, ImportFormat, ImportPreview, ImportWarning, InvalidImportEntry, PublicError,
     ServerDraft, SourceMeta,
@@ -289,21 +289,25 @@ fn parse_neko_server_items(
     Ok(())
 }
 
+const PROXY_SCHEMES: &[&str] = &[
+    "vless://",
+    "vmess://",
+    "ss://",
+    "trojan://",
+    "socks://",
+    "socks5://",
+    "socks4://",
+    "socks4a://",
+    "tuic://",
+    "hy2://",
+    "hysteria2://",
+    "hysteria://",
+    // WireGuard is intentionally detected and surfaced as unsupported instead of being silently
+    // dropped. It is not an MVP ServerSpec/runtime protocol (handbook §14.3).
+    "wireguard://",
+];
+
 fn extract_candidates(input: &str) -> Vec<String> {
-    let schemes = [
-        "vless://",
-        "vmess://",
-        "ss://",
-        "trojan://",
-        "socks://",
-        "socks5://",
-        "socks4://",
-        "socks4a://",
-        "tuic://",
-        "hy2://",
-        "hysteria2://",
-        "hysteria://",
-    ];
     let mut out = Vec::new();
     for line in input.lines() {
         let line = line.trim();
@@ -312,11 +316,18 @@ fn extract_candidates(input: &str) -> Vec<String> {
         }
         let lower = line.to_ascii_lowercase();
         let mut starts = Vec::new();
-        for scheme in schemes {
+        for &scheme in PROXY_SCHEMES {
             let mut from = 0usize;
             while let Some(pos) = lower[from..].find(scheme) {
-                starts.push(from + pos);
-                from += pos + scheme.len();
+                let start = from + pos;
+                // The short `ss://` scheme is a suffix of `vless://`.  Treat a scheme as a
+                // candidate only at a word boundary, matching the legacy importer's `\b...://`
+                // behavior. Without this, every VLESS URI is incorrectly split into `vle` plus a
+                // bogus Shadowsocks URI.
+                if is_scheme_boundary(line, start) {
+                    starts.push(start);
+                }
+                from = start + scheme.len();
             }
         }
         if starts.is_empty() {
@@ -341,24 +352,19 @@ fn extract_candidates(input: &str) -> Vec<String> {
     out
 }
 
+fn is_scheme_boundary(input: &str, byte_index: usize) -> bool {
+    if byte_index == 0 {
+        return true;
+    }
+    input
+        .get(..byte_index)
+        .and_then(|prefix| prefix.chars().next_back())
+        .is_none_or(|ch| !(ch.is_alphanumeric() || ch == '_'))
+}
+
 fn has_known_scheme(value: &str) -> bool {
     let lower = value.trim_start().to_ascii_lowercase();
-    [
-        "vless://",
-        "vmess://",
-        "ss://",
-        "trojan://",
-        "socks://",
-        "socks5://",
-        "socks4://",
-        "socks4a://",
-        "tuic://",
-        "hy2://",
-        "hysteria2://",
-        "hysteria://",
-    ]
-    .iter()
-    .any(|s| lower.starts_with(s))
+    PROXY_SCHEMES.iter().any(|&s| lower.starts_with(s))
 }
 fn looks_like_yaml(value: &str) -> bool {
     value.contains("proxies:") || value.contains("proxy-providers:")
@@ -375,36 +381,28 @@ fn decode_probable_base64(value: &str) -> Option<String> {
     if !looks_like_base64_token(&compact) {
         return None;
     }
-    for engine in [
-        &general_purpose::STANDARD,
-        &general_purpose::STANDARD_NO_PAD,
-        &general_purpose::URL_SAFE,
-        &general_purpose::URL_SAFE_NO_PAD,
-    ] {
-        if let Ok(bytes) = engine.decode(compact.as_bytes()) {
-            if bytes.len() > 64 * 1024 * 1024 {
-                return None;
-            }
-            if let Ok(text) = String::from_utf8(bytes) {
-                if has_known_scheme(text.trim())
-                    || text.contains('\n')
-                    || text.trim_start().starts_with('{')
-                    || looks_like_yaml(&text)
-                {
-                    return Some(text);
-                }
-            }
-        }
-    }
-    None
+    decoded_container_text(decode_base64_text(&compact)?)
 }
 fn decode_wrapped(value: &str) -> Option<String> {
     let lower = value.to_ascii_lowercase();
     if !(lower.starts_with("base64://") || lower.starts_with("b64://")) {
         return None;
     }
-    let payload = value.split_once("://")?.1;
-    decode_probable_base64(payload)
+    decoded_container_text(decode_wrapped_scheme(value)?)
+}
+fn decoded_container_text(text: String) -> Option<String> {
+    if text.len() > 64 * 1024 * 1024 {
+        return None;
+    }
+    if has_known_scheme(text.trim())
+        || text.contains('\n')
+        || text.trim_start().starts_with('{')
+        || looks_like_yaml(&text)
+    {
+        Some(text)
+    } else {
+        None
+    }
 }
 fn sanitize_message(mut message: String) -> String {
     if message.len() > 500 {
@@ -429,6 +427,32 @@ mod tests {
     fn mixed_text_extracts_embedded_uri() {
         let p=preview_text("prefix vless://00000000-0000-0000-0000-000000000001@example.com:443?security=tls#x suffix",source(),SourceLimits::default()).expect("preview");
         assert_eq!(p.servers.len(), 1);
+    }
+
+    #[test]
+    fn vless_candidate_is_not_split_by_embedded_ss_scheme_suffix() {
+        let candidates = extract_candidates(
+            "prefix vless://00000000-0000-0000-0000-000000000001@example.com:443?security=tls#x suffix",
+        );
+        assert_eq!(candidates.len(), 1);
+        assert!(candidates[0].starts_with("vless://"));
+    }
+
+    #[test]
+    fn unsupported_wireguard_is_reported_instead_of_silently_ignored() {
+        let preview = preview_text(
+            "wireguard://example.invalid/config",
+            source(),
+            SourceLimits::default(),
+        )
+        .expect("preview");
+        assert_eq!(preview.servers.len(), 0);
+        assert_eq!(preview.invalid.len(), 1);
+        assert!(
+            preview.invalid[0]
+                .message
+                .contains("unsupported URI scheme")
+        );
     }
     #[test]
     fn legacy_nekotui_json_server_is_mapped() {

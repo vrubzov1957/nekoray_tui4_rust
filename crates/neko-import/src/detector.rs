@@ -22,6 +22,7 @@ pub fn detect_format(input: &str) -> ImportFormat {
         || lower.starts_with("hy2://")
         || lower.starts_with("hysteria2://")
         || lower.starts_with("hysteria://")
+        || lower.starts_with("wireguard://")
     {
         return ImportFormat::Uri;
     }
@@ -54,6 +55,7 @@ pub fn detect_format(input: &str) -> ImportFormat {
             "hy2://",
             "hysteria2://",
             "hysteria://",
+            "wireguard://",
         ]
         .iter()
         .any(|p| l.starts_with(p))

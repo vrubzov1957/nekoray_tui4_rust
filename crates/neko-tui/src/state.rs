@@ -272,6 +272,7 @@ pub fn service_actions(snapshot: &ServiceSnapshot) -> Vec<(&'static str, Service
 pub struct UiState {
     pub mode: BackendMode,
     pub status: StatusSnapshot,
+    pub service: ServiceSnapshot,
     pub groups: Vec<GroupSummary>,
     pub profiles: Vec<Profile>,
     pub subscriptions: Vec<Subscription>,
@@ -306,6 +307,7 @@ impl UiState {
         Self {
             mode: b.info.mode,
             status: b.status.clone(),
+            service: ServiceSnapshot::default(),
             groups: b.groups,
             profiles: b.profiles,
             subscriptions: b.subscriptions,

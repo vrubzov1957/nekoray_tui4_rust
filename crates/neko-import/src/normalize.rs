@@ -414,25 +414,95 @@ fn compact(value: &str) -> String {
 }
 
 fn normalize_without_controls(input: &str) -> String {
+    #[derive(Clone, Copy)]
+    enum EscapeState {
+        Text,
+        Esc,
+        Csi,
+        Osc,
+        OscEsc,
+        String,
+        StringEsc,
+    }
+
     let mut out = String::with_capacity(input.len());
     let mut pending_space = false;
+    let mut state = EscapeState::Text;
     for ch in input.chars() {
-        let bidi = matches!(ch as u32, 0x200e..=0x200f | 0x202a..=0x202e | 0x2066..=0x2069);
-        if ch.is_control() || bidi || ch == '\u{009b}' || ch == '\u{001b}' {
-            pending_space = true;
-            continue;
-        }
-        if ch.is_whitespace() {
-            pending_space = !out.is_empty();
-            continue;
-        }
-        if pending_space && !out.is_empty() {
-            out.push(' ');
-        }
-        pending_space = false;
-        out.push(ch);
+        state = match state {
+            EscapeState::Esc => match ch {
+                '[' => EscapeState::Csi,
+                ']' => EscapeState::Osc,
+                'P' | 'X' | '^' | '_' => EscapeState::String,
+                _ => {
+                    push_terminal_char(&mut out, &mut pending_space, ch);
+                    EscapeState::Text
+                }
+            },
+            EscapeState::Csi => {
+                if matches!(ch as u32, 0x40..=0x7e) {
+                    EscapeState::Text
+                } else {
+                    EscapeState::Csi
+                }
+            }
+            EscapeState::Osc => match ch {
+                '\u{0007}' | '\u{009c}' => EscapeState::Text,
+                '\u{001b}' => EscapeState::OscEsc,
+                _ => EscapeState::Osc,
+            },
+            EscapeState::OscEsc => {
+                if ch == '\\' {
+                    EscapeState::Text
+                } else if ch == '\u{001b}' {
+                    EscapeState::OscEsc
+                } else {
+                    EscapeState::Osc
+                }
+            }
+            EscapeState::String => match ch {
+                '\u{009c}' => EscapeState::Text,
+                '\u{001b}' => EscapeState::StringEsc,
+                _ => EscapeState::String,
+            },
+            EscapeState::StringEsc => {
+                if ch == '\\' {
+                    EscapeState::Text
+                } else if ch == '\u{001b}' {
+                    EscapeState::StringEsc
+                } else {
+                    EscapeState::String
+                }
+            }
+            EscapeState::Text => match ch {
+                '\u{001b}' => EscapeState::Esc,
+                '\u{009b}' => EscapeState::Csi,
+                '\u{009d}' => EscapeState::Osc,
+                '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}' => EscapeState::String,
+                _ => {
+                    push_terminal_char(&mut out, &mut pending_space, ch);
+                    EscapeState::Text
+                }
+            },
+        };
     }
     out.trim().to_owned()
+}
+
+fn push_terminal_char(out: &mut String, pending_space: &mut bool, ch: char) {
+    if ch.is_whitespace() {
+        *pending_space = !out.is_empty();
+        return;
+    }
+    let bidi = matches!(ch as u32, 0x200e..=0x200f | 0x202a..=0x202e | 0x2066..=0x2069);
+    if ch.is_control() || bidi {
+        return;
+    }
+    if *pending_space && !out.is_empty() {
+        out.push(' ');
+    }
+    *pending_space = false;
+    out.push(ch);
 }
 
 #[cfg(test)]
@@ -440,9 +510,39 @@ mod tests {
     use super::*;
     #[test]
     fn strips_terminal_and_bidi_controls() {
+        assert_eq!(terminal_safe_single_line("a\u{1b}[31m b\u{202e}c"), "a bc");
+    }
+
+    #[test]
+    fn strips_osc_and_c1_terminal_sequences() {
         assert_eq!(
-            terminal_safe_single_line("a\u{1b}[31m b\u{202e}c"),
-            "a [31m bc"
+            terminal_safe_single_line("safe\u{1b}]0;owned\u{7} text\u{009b}31m!"),
+            "safe text!"
+        );
+    }
+
+    #[test]
+    fn finish_draft_keeps_optional_canonical_uri() {
+        let spec = ServerSpec::Socks(neko_domain::SocksSpec {
+            endpoint: neko_domain::Endpoint {
+                host: "127.0.0.1".into(),
+                port: 1080,
+            },
+            version: SocksVersion::V5,
+            username: None,
+            password: None,
+            source: neko_domain::SourceMeta {
+                source_kind: neko_domain::SourceKind::Manual,
+                source_name: None,
+                imported_at_ms: 0,
+                original_format: neko_domain::ImportFormat::Uri,
+            },
+        });
+        let (draft, warnings) = finish_draft("local", spec).expect("finish draft");
+        assert!(warnings.is_empty());
+        assert_eq!(
+            draft.canonical_uri.as_deref(),
+            Some("socks5://127.0.0.1:1080#local")
         );
     }
 

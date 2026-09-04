@@ -217,7 +217,7 @@ pub fn parse_singbox(value: &Value, source: &SourceMeta) -> Option<Vec<Structure
     let outbounds = value.get("outbounds")?.as_array()?;
     let mut out = Vec::new();
     for item in outbounds {
-        let kind = str_field(item, &["type", "protocol"])
+        let kind = str_field(item, &["type"])
             .unwrap_or_default()
             .to_ascii_lowercase();
         if matches!(
@@ -231,11 +231,17 @@ pub fn parse_singbox(value: &Value, source: &SourceMeta) -> Option<Vec<Structure
             Err(e) => StructuredItem::Invalid(e),
         });
     }
+    if out.is_empty() {
+        return None;
+    }
+    if !out.iter().any(|i| matches!(i, StructuredItem::Server(_))) {
+        return None;
+    }
     Some(out)
 }
 
 fn singbox_outbound(item: &Value, source: SourceMeta) -> Result<ParsedDraft, String> {
-    let kind = str_field(item, &["type", "protocol"])
+    let kind = str_field(item, &["type"])
         .unwrap_or_default()
         .to_ascii_lowercase();
     let name = str_field(item, &["tag", "name"]).unwrap_or_else(|| kind.clone());

@@ -175,14 +175,7 @@ fn finish(name: String, spec: ServerSpec) -> Result<ParsedDraft, String> {
 fn parse_vless(url: &Url, source: SourceMeta) -> Result<VlessSpec, String> {
     let q = query(url);
     let tls = parse_tls(&q);
-    let endpoint = endpoint_with_default(
-        url,
-        if tls.mode == TlsMode::Disabled {
-            80
-        } else {
-            443
-        },
-    )?;
+    let endpoint = endpoint_with_default(url, if tls_has_evidence(&tls) { 443 } else { 80 })?;
     let mut flow = nonempty(q.get("flow").cloned());
     if flow
         .as_ref()
@@ -531,23 +524,14 @@ pub fn parse_tls_fields(
     pin: Option<&str>,
 ) -> TlsOptions {
     let security = security.unwrap_or("").trim().to_ascii_lowercase();
-    let mut mode = match security.as_str() {
+    let mode = match security.as_str() {
         "reality" => TlsMode::Reality,
         "tls" | "xtls" | "1" | "true" => TlsMode::Tls,
         "none" | "false" | "0" | "" => TlsMode::Disabled,
         _ => TlsMode::Disabled,
     };
-    if public_key.is_some_and(|v| !v.trim().is_empty()) {
-        mode = TlsMode::Reality;
-    }
-    if mode == TlsMode::Disabled
-        && (sni.is_some_and(|v| !v.trim().is_empty())
-            || fingerprint.is_some_and(|v| !v.trim().is_empty())
-            || !alpn.is_empty()
-            || insecure)
-    {
-        mode = TlsMode::Tls;
-    }
+    let has_reality_fields = public_key.is_some_and(|v| !v.trim().is_empty())
+        || short_id.is_some_and(|v| !v.trim().is_empty());
     TlsOptions {
         mode,
         server_name: nonempty_str(sni),
@@ -555,11 +539,26 @@ pub fn parse_tls_fields(
         allow_insecure: insecure,
         utls_fingerprint: nonempty_str(fingerprint),
         certificate_pin_sha256: nonempty_str(pin),
-        reality: (mode == TlsMode::Reality).then(|| RealityOptions {
+        // Keep Reality fields even when `security=reality` was omitted. The normalizer owns the
+        // repair and emits the stable `repair_reality_inferred` warning instead of silently
+        // changing semantics in the parser.
+        reality: (mode == TlsMode::Reality || has_reality_fields).then(|| RealityOptions {
             public_key: public_key.unwrap_or("").trim().to_string(),
             short_id: nonempty_str(short_id),
         }),
     }
+}
+
+fn tls_has_evidence(tls: &TlsOptions) -> bool {
+    tls.mode != TlsMode::Disabled
+        || tls.server_name.is_some()
+        || tls.utls_fingerprint.is_some()
+        || !tls.alpn.is_empty()
+        || tls.allow_insecure
+        || tls
+            .reality
+            .as_ref()
+            .is_some_and(|reality| !reality.public_key.trim().is_empty())
 }
 
 fn parse_tls(q: &HashMap<String, String>) -> TlsOptions {

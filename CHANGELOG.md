@@ -1,19 +1,16 @@
 # Changelog
 
-## 0.1.2 — bootstrap iteration 1.2
+## Unreleased — iteration 2
 
-- fixed the first real 1.1 compiler failure in `neko-import` (`Option::ok()` misuse) and removed the accompanying unused import;
-- adopted the supplied formatted 1.1 archive as the baseline, kept its resolved `Cargo.lock`, and made setup/CI use it immutably with `--locked`;
-- fixed daemon/TUI runtime paths to be per-user rather than per-PID, preserving shared discovery/token/owner-lock state;
-- hardened runtime-owner lock creation and malformed-lock takeover behavior;
-- fixed safe embedded mode so automatic runtime recovery is genuinely disabled there;
-- added typed `/v1/runtime/apply` embedded/remote parity through the common `AppService` reconciler;
-- fixed daemon SSE lifetime, replay/subscribe race, resync-close semantics and TUI bootstrap subscription ordering;
-- made public log sequencing atomic inside the EventHub owner;
-- hardened Unix daemon-token creation permissions;
-- restored SHA-pinned CI workflows and added deny/doc/static gates;
-- hardened `xtask` perf generation and package assembly;
-- expanded static regression checks for the 1.2 fixes and handbook invariants.
+- fixed the Tokio runtime-event bridge so a `watch::Ref` is not held across an async send, restoring `Send` safety for `tokio::spawn`;
+- fixed mixed-text VLESS extraction where the `ss://` suffix inside `vless://` was incorrectly treated as a second URI;
+- restored explicit TLS/Reality repair warnings while keeping safe default-port inference for malformed legacy inputs;
+- hardened terminal text normalization to remove CSI/OSC/string escape sequences and bidi controls instead of leaking escape payload text;
+- reused the shared Base64 container decoder, surfaced WireGuard URIs as explicitly unsupported, and removed the reported dead-code warnings;
+- restored handbook CI workflow skeletons and made developer/run/xtask recipes consistently use the committed lockfile with `--locked`;
+- fixed the iteration-2 native follow-up compile error in `finish_draft`: `canonical_uri` already returns `Option<String>`, so the invalid `Option::ok()` call was removed;
+- removed the now-unused `parse_vmess_object` import that was surfaced by the same native build;
+- set the workspace/clippy MSRV to Rust 1.98.0 for the current Homebrew baseline while keeping the preferred rustup/CI toolchain at 1.98.1.
 
 ## 0.1.1 — bootstrap iteration 1.1
 
