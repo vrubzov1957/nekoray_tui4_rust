@@ -66,3 +66,12 @@ pub struct SubscriptionReplaceResult {
     pub removed: usize,
     pub revision: u64,
 }
+
+#[derive(Debug, Clone)]
+pub struct SourceImportApplyResult {
+    pub group_id: neko_domain::GroupId,
+    pub group_created: bool,
+    pub inserted: usize,
+    pub duplicates: usize,
+    pub revision: u64,
+}

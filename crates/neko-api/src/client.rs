@@ -712,26 +712,24 @@ impl Client {
             }
         }
     }
-    pub async fn start_speed_connected(
-        &self,
-        id: ServerId,
-    ) -> Result<OperationSnapshot, PublicError> {
+    pub async fn start_speed_current(&self) -> Result<OperationSnapshot, PublicError> {
         match self {
-            Self::Embedded(a) => a.start_speed_connected(id).await,
+            Self::Embedded(a) => a.start_speed_current().await,
             Self::Remote(r) => {
                 r.request(
                     Method::POST,
                     "/v1/tests",
                     Some(value(&StartTest {
                         mode: TestModeWire::Speed,
-                        scope: TestScopeWire::Server,
-                        server_id: Some(id),
+                        scope: TestScopeWire::CurrentGroup,
+                        server_id: None,
                     })?),
                 )
                 .await
             }
         }
     }
+
     pub async fn start_speed_all(&self) -> Result<OperationSnapshot, PublicError> {
         match self {
             Self::Embedded(a) => a.start_speed_all().await,

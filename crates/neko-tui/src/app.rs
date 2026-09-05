@@ -11,7 +11,9 @@ use crossterm::{
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use neko_api::Client;
-use neko_domain::{ErrorCode, Event, GroupKind, ServiceAction, SourceKind, SystemProxyStatus};
+use neko_domain::{
+    ErrorCode, Event, GroupKind, RuntimeStatus, ServiceAction, SourceKind, SystemProxyStatus,
+};
 use ratatui::{Terminal, backend::CrosstermBackend};
 use std::{
     io,
@@ -64,7 +66,8 @@ fn run_blocking(
             dirty = true;
         }
         if state.effects_enabled {
-            let elapsed_ms = u64::try_from(effects_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let elapsed_ms =
+                u64::try_from(effects_started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let tick = elapsed_ms / crate::effects::FRAME_MS;
             let cadence = if crate::effects::animation_active(tick) {
                 Duration::from_millis(crate::effects::FRAME_MS)
@@ -312,11 +315,9 @@ fn perform_action(
             state.flash = Some(format!("latency all started · {}", operation.id));
         }
         Action::Speed => {
-            if let Some(id) = state.cursor_id {
-                let operation = rt.block_on(client.start_speed_connected(id))?;
-                upsert_operation(state, operation.clone());
-                state.flash = Some(format!("speed probe started · {}", operation.id));
-            }
+            let operation = rt.block_on(client.start_speed_current())?;
+            upsert_operation(state, operation.clone());
+            state.flash = Some(format!("speed current group started · {}", operation.id));
         }
         Action::SpeedAll => {
             let operation = rt.block_on(client.start_speed_all())?;
@@ -353,13 +354,11 @@ fn perform_action(
         }
         Action::Tun => {
             state.runtime = rt.block_on(client.toggle_tun())?;
-            state.flash = Some(
-                if state.tun_active() {
-                    "TUN enabled".into()
-                } else {
-                    "TUN disabled".into()
-                },
-            );
+            state.flash = Some(if state.tun_active() {
+                "TUN enabled".into()
+            } else {
+                "TUN disabled".into()
+            });
         }
         Action::Service => {
             let snapshot = rt.block_on(client.service_status())?;
@@ -650,10 +649,33 @@ fn handle_modal_key(
             };
             let result =
                 rt.block_on(client.apply_import(group, state.catalog.revision, token.clone()))?;
-            reload_current(client, rt, state)?;
+            state.groups = rt.block_on(client.groups())?;
+            let runtime_active = state.runtime.desired.is_some()
+                || state.runtime.applied.status != RuntimeStatus::Stopped
+                || state.runtime.observed.slots.iter().any(|slot| slot.ready);
+            if result.group_id != group && !runtime_active {
+                if let Some(index) = state
+                    .groups
+                    .iter()
+                    .position(|item| item.id == result.group_id)
+                {
+                    switch_group_index(client, rt, state, index)?;
+                } else {
+                    reload_current(client, rt, state)?;
+                }
+            } else {
+                reload_current(client, rt, state)?;
+            }
             state.flash = Some(format!(
-                "imported {} · duplicates {} · invalid {}",
-                result.imported, result.duplicates, result.invalid
+                "imported {} · duplicates {} · invalid {}{}",
+                result.imported,
+                result.duplicates,
+                result.invalid,
+                if result.group_created {
+                    " · subscription group created"
+                } else {
+                    ""
+                }
             ));
         }
         ModalState::EditServer { server_id, input } => {

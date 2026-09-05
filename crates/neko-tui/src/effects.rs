@@ -39,19 +39,15 @@ fn render_stars(frame: &mut Frame, area: Rect, elapsed_ms: u64) {
         } else {
             1 + (epoch - cohort) / STAR_COHORTS
         };
-        let seed = mix(
-            0x51a7_d057_u64
-                .wrapping_add(u64::try_from(index).unwrap_or(0).wrapping_mul(0x9e37_79b9))
-                .wrapping_add(generation.wrapping_mul(0x94d0_49bb)),
-        );
+        let seed = mix(0x51a7_d057_u64
+            .wrapping_add(u64::try_from(index).unwrap_or(0).wrapping_mul(0x9e37_79b9))
+            .wrapping_add(generation.wrapping_mul(0x94d0_49bb)));
         let x = area.x.saturating_add(
             1 + u16::try_from(seed % u64::from(area.width.saturating_sub(2).max(1))).unwrap_or(0),
         );
         let y = area.y.saturating_add(
-            1 + u16::try_from(
-                (seed >> 17) % u64::from(area.height.saturating_sub(2).max(1)),
-            )
-            .unwrap_or(0),
+            1 + u16::try_from((seed >> 17) % u64::from(area.height.saturating_sub(2).max(1)))
+                .unwrap_or(0),
         );
         let (glyph, color) = match (seed >> 37) & 7 {
             0 => ("✦", theme::YELLOW),
@@ -73,15 +69,16 @@ fn render_meteor(frame: &mut Frame, area: Rect, elapsed_ms: u64) {
         u16::try_from(u64::from(area.width.saturating_sub(1)) * start_pct / 1000)
             .unwrap_or(area.width.saturating_sub(1)),
     );
-    let start_y = area.y.saturating_add(2 + u16::try_from((seed >> 11) % 3).unwrap_or(0));
+    let start_y = area
+        .y
+        .saturating_add(2 + u16::try_from((seed >> 11) % 3).unwrap_or(0));
     let travel_x = u64::from(area.width) * 34 / 100;
     let travel_y = u64::from(area.height) * 46 / 100;
     let head_x = start_x.saturating_sub(
         u16::try_from(travel_x.saturating_mul(phase_num) / phase_den).unwrap_or(u16::MAX),
     );
-    let head_y = start_y.saturating_add(
-        u16::try_from(travel_y.saturating_mul(phase_num) / phase_den).unwrap_or(0),
-    );
+    let head_y = start_y
+        .saturating_add(u16::try_from(travel_y.saturating_mul(phase_num) / phase_den).unwrap_or(0));
     let trail = 24u16.saturating_add(u16::try_from((seed >> 23) % 8).unwrap_or(0));
     for offset in (0..trail).rev() {
         let x = head_x.saturating_add(offset);
@@ -111,7 +108,11 @@ fn meteor_phase(elapsed_ms: u64) -> Option<(u64, u64, u64)> {
     if within >= METEOR_DURATION_MS {
         return None;
     }
-    Some((within, METEOR_DURATION_MS.max(1), since_first / METEOR_PERIOD_MS))
+    Some((
+        within,
+        METEOR_DURATION_MS.max(1),
+        since_first / METEOR_PERIOD_MS,
+    ))
 }
 
 fn paint_blank(frame: &mut Frame, area: Rect, x: u16, y: u16, glyph: &str, color: Color) {

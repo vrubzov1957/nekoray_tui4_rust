@@ -248,7 +248,10 @@ impl OperationRegistry {
         total: Option<u64>,
         message: Option<String>,
     ) -> Result<(OperationSnapshot, CancellationToken), PublicError> {
-        debug_assert!(matches!(kind, OperationKind::LatencyTest | OperationKind::SpeedTest));
+        debug_assert!(matches!(
+            kind,
+            OperationKind::LatencyTest | OperationKind::SpeedTest
+        ));
         self.begin_inner(kind, Some(scope_key.into()), total, message)
             .await
     }

@@ -5,10 +5,7 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub async fn validate_config(binary: &Path, config: &Path) -> Result<(), PublicError> {
     let mut command = tokio::process::Command::new(binary);
-    command
-        .args(["check", "-c"])
-        .arg(config)
-        .kill_on_drop(true);
+    command.args(["check", "-c"]).arg(config).kill_on_drop(true);
     let output = command.output();
     let out = tokio::time::timeout(CHECK_TIMEOUT, output)
         .await

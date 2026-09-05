@@ -110,6 +110,12 @@ pub struct ImportPreview {
     pub invalid: Vec<InvalidImportEntry>,
     pub duplicates_in_input: usize,
     pub found: usize,
+    #[serde(default)]
+    pub source_kind: Option<crate::SourceKind>,
+    #[serde(default)]
+    pub source_name: Option<String>,
+    #[serde(default)]
+    pub source_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,6 +125,9 @@ pub struct ImportApplyResult {
     pub duplicates: usize,
     pub invalid: usize,
     pub revision: u64,
+    pub group_id: crate::GroupId,
+    pub group_created: bool,
+    pub subscription_saved: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +150,10 @@ pub struct RuntimeFlowSummary {
     pub destination: Option<String>,
     pub host: Option<String>,
     pub process: Option<String>,
+    #[serde(default)]
+    pub inbound: Option<String>,
+    #[serde(default)]
+    pub rule: Option<String>,
     pub upload: u64,
     pub download: u64,
     pub chains: Vec<String>,

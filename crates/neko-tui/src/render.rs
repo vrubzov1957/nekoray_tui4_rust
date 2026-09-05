@@ -63,11 +63,7 @@ fn render_server_panel(frame: &mut Frame, state: &mut UiState, area: Rect) {
         state,
     );
     frame.render_widget(
-        Paragraph::new(header).style(
-            Style::default()
-                .bg(header_bg)
-                .fg(theme::HEADER_TEXT),
-        ),
+        Paragraph::new(header).style(Style::default().bg(header_bg).fg(theme::HEADER_TEXT)),
         chunks[0],
     );
 
@@ -166,9 +162,19 @@ fn header_line(
     } else if state.primary_active() {
         ("●", "SOCKS", theme::GREEN, theme::HEADER_SOCKS_SURFACE)
     } else if state.selected_id.is_some() {
-        ("◆", "SERVER SELECTED", theme::BLUE, theme::HEADER_IDLE_SURFACE)
+        (
+            "◆",
+            "SERVER SELECTED",
+            theme::BLUE,
+            theme::HEADER_IDLE_SURFACE,
+        )
     } else {
-        ("○", "RUNTIME OFF", theme::HEADER_MUTED, theme::HEADER_IDLE_SURFACE)
+        (
+            "○",
+            "RUNTIME OFF",
+            theme::HEADER_MUTED,
+            theme::HEADER_IDLE_SURFACE,
+        )
     };
     let primary = state
         .primary_connection()
@@ -196,7 +202,12 @@ fn header_line(
         state.mode,
     );
     let runtime_buttons = [
-        ("o", "System SOCKS", state.system_proxy_active(), theme::BLUE),
+        (
+            "o",
+            "System SOCKS",
+            state.system_proxy_active(),
+            theme::BLUE,
+        ),
         ("t", "TUN", state.tun_active(), theme::RED),
         ("d", "Service", state.service.running, theme::GREEN),
     ];
@@ -228,11 +239,17 @@ fn header_line(
         for (key, label, active, active_color) in runtime_buttons {
             let key_style = Style::default()
                 .bg(background)
-                .fg(if active { active_color } else { theme::HEADER_MUTED })
+                .fg(if active {
+                    active_color
+                } else {
+                    theme::HEADER_MUTED
+                })
                 .add_modifier(Modifier::BOLD);
-            let label_style = Style::default()
-                .bg(background)
-                .fg(if active { active_color } else { theme::HEADER_TEXT });
+            let label_style = Style::default().bg(background).fg(if active {
+                active_color
+            } else {
+                theme::HEADER_TEXT
+            });
             spans.push(Span::styled(format!("┤{key}├"), key_style));
             spans.push(Span::styled(format!(" {label} "), label_style));
         }
@@ -297,7 +314,10 @@ fn render_log(frame: &mut Frame, state: &UiState, area: Rect) {
             state.log_unseen_lines
         )
     } else {
-        format!(" 📋 Log  {} lines · PAUSED · End: follow ", state.logs.len())
+        format!(
+            " 📋 Log  {} lines · PAUSED · End: follow ",
+            state.logs.len()
+        )
     };
     let block = Block::default()
         .borders(Borders::ALL)

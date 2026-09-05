@@ -44,6 +44,9 @@ pub fn preview_text(
         invalid: state.invalid,
         duplicates_in_input: state.duplicates,
         found,
+        source_kind: None,
+        source_name: None,
+        source_url: None,
     })
 }
 

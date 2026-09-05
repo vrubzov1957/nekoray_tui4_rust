@@ -241,7 +241,10 @@ fn now_ms() -> i64 {
 
 fn sanitize(value: &str) -> String {
     let without_ansi = strip_terminal_sequences(value);
-    let flattened = without_ansi.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flattened = without_ansi
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     strip_runtime_prefixes(&flattened)
         .chars()
         .take(PUBLIC_LOG_LINE_CHARS)
@@ -272,8 +275,7 @@ fn strip_terminal_sequences(value: &str) -> String {
             '\u{009b}' => consume_csi(&mut chars),
             '\u{009d}' => consume_osc(&mut chars),
             '\u{009c}' | '\u{007f}' => {}
-            control if control.is_control()
-                && !matches!(control, '\n' | '\r' | '\t') => {}
+            control if control.is_control() && !matches!(control, '\n' | '\r' | '\t') => {}
             other => output.push(other),
         }
     }
@@ -322,7 +324,11 @@ fn strip_literal_escaped_ansi(value: &str) -> String {
             }
         };
         output.push_str(&rest[..pos]);
-        let prefix_len = if rest[pos..].starts_with("\\x1b[") { 5 } else { 7 };
+        let prefix_len = if rest[pos..].starts_with("\\x1b[") {
+            5
+        } else {
+            7
+        };
         let sequence = &rest[pos + prefix_len..];
         let mut consumed = 0usize;
         for (idx, ch) in sequence.char_indices() {
@@ -465,10 +471,7 @@ mod tests {
 
     #[test]
     fn sanitizer_accepts_legacy_manager_prefixes() {
-        assert_eq!(
-            sanitize("[03:37:44] [sing-box] [stderr] hello"),
-            "hello"
-        );
+        assert_eq!(sanitize("[03:37:44] [sing-box] [stderr] hello"), "hello");
     }
 
     #[tokio::test]

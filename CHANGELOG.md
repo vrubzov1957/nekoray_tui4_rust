@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased — iteration 6
+
+- aligned latency/speed hotkeys with the Go reference: `l`/`s` test the current group and `L`/`S` test all groups; the TUI no longer routes lowercase speed testing through the selected server;
+- made URL and file imports carry source provenance into an atomic subscription-backed group, reuse the same normalized name+source identity on re-import, refresh file-backed subscriptions locally, and preserve Finder-copied files as `file://` URLs on macOS;
+- made source re-import update the imported server shape for an existing dedupe key while preserving stable identity and observed latency/speed/traffic/geo state, without deleting source rows that are absent from a one-off re-import;
+- normalized terminal-unstable names like the Go UI: country flags become `[CC]`, unstable emoji/pictographs and RTL/bidi runs are removed, with the same guard applied at render time for rows stored by older builds;
+- split test-result styling from row styling so available latency/speed values render green while unavailable results remain muted gray;
+- added bounded sing-box Clash `/connections` process attribution for Primary/TUN/AUX, including process/path fallback, target/chain/rule projection, TUN bridge de-duplication, and a once-per-flow semantic `conn:` event;
+- reused the existing AUX traffic snapshot for AUX process attribution instead of adding a second high-frequency `/connections` request, and recorded the bounded background-observer exception in ADR-0013;
+- extended static regression checks for group/all testing, source-backed import groups, source re-import, Finder clipboard files, stable-width names, result palette and process attribution.
+
 ## Unreleased — iteration 5
 
 - stopped interactive tracing from writing over Ratatui's alternate screen; normal TUI tracing now goes to the platform log directory while sing-box stdout/stderr is bridged into the bounded public event log;

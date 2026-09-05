@@ -13,12 +13,98 @@ pub struct MappingOutcome {
 
 #[must_use]
 pub fn normalize_name(input: &str) -> String {
-    let value = terminal_safe_single_line(input);
+    let value = stable_display_name(input);
     if value.is_empty() {
         "noname".to_owned()
     } else {
         value
     }
+}
+
+/// Convert terminal-unstable display fragments to deterministic single-cell text.
+/// Regional-indicator flag pairs become `[CC]`; emoji/pictographs, bidi controls and
+/// Arabic/Hebrew RTL runs are removed. This mirrors the Go reference policy and avoids
+/// terminal-dependent emoji width changing the table columns.
+#[must_use]
+pub fn stable_display_name(input: &str) -> String {
+    let value = terminal_safe_single_line(input);
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    let mut pending_space = false;
+
+    while let Some(ch) = chars.next() {
+        if is_regional_indicator(ch) {
+            if let Some(next) = chars
+                .peek()
+                .copied()
+                .filter(|next| is_regional_indicator(*next))
+            {
+                let _ = chars.next();
+                push_pending_space(&mut out, &mut pending_space);
+                out.push('[');
+                out.push(regional_indicator_letter(ch));
+                out.push(regional_indicator_letter(next));
+                out.push(']');
+                pending_space = true;
+            } else {
+                pending_space = !out.is_empty();
+            }
+            continue;
+        }
+        if is_unstable_display_char(ch) || is_bidi_or_rtl_char(ch) || ch.is_control() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        push_pending_space(&mut out, &mut pending_space);
+        out.push(ch);
+    }
+
+    let mut result = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    while result.contains("| |") {
+        result = result.replace("| |", "|");
+    }
+    result
+        .trim_matches(|ch: char| ch == ' ' || ch == '|')
+        .trim()
+        .to_owned()
+}
+
+fn push_pending_space(out: &mut String, pending_space: &mut bool) {
+    if *pending_space && !out.is_empty() && !out.ends_with(' ') {
+        out.push(' ');
+    }
+    *pending_space = false;
+}
+
+fn is_regional_indicator(ch: char) -> bool {
+    matches!(ch as u32, 0x1f1e6..=0x1f1ff)
+}
+
+fn regional_indicator_letter(ch: char) -> char {
+    char::from_u32(u32::from(b'A') + (ch as u32 - 0x1f1e6)).unwrap_or('?')
+}
+
+fn is_bidi_or_rtl_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0590..=0x08ff
+            | 0xfb1d..=0xfdff
+            | 0xfe70..=0xfeff
+            | 0x200e..=0x200f
+            | 0x202a..=0x202e
+            | 0x2066..=0x2069
+    )
+}
+
+fn is_unstable_display_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x200d | 0xfe0e | 0xfe0f | 0xe0020..=0xe007f | 0x1f000..=0x1faff | 0x2600..=0x27bf
+    )
 }
 
 // Imported names/addresses are untrusted terminal text. Strip control/OSC/CSI/bidi
@@ -317,7 +403,10 @@ fn normalize_tls(
         if fp.is_empty() {
             tls.utls_fingerprint = None;
         } else if !known_utls_fingerprint(fp) {
-            return Err(format!("unsupported sing-box uTLS fingerprint: {}", compact(fp)));
+            return Err(format!(
+                "unsupported sing-box uTLS fingerprint: {}",
+                compact(fp)
+            ));
         }
     }
     let mut seen = HashSet::new();
@@ -339,9 +428,7 @@ fn normalize_tls(
                 "TLS server_name contains a numeric port; the sing-box mapper will strip the port at render time",
             ));
         } else if server_name.contains("://")
-            || server_name
-                .chars()
-                .any(|ch| matches!(ch, '/' | '?' | '#'))
+            || server_name.chars().any(|ch| matches!(ch, '/' | '?' | '#'))
         {
             warnings.push(warn(
                 "warn_tls_server_name_path",
@@ -413,9 +500,7 @@ fn normalize_tls(
 }
 
 fn has_invalid_printable_text(value: &str) -> bool {
-    value
-        .chars()
-        .any(|ch| ch == '\u{fffd}' || ch.is_control())
+    value.chars().any(|ch| ch == '\u{fffd}' || ch.is_control())
 }
 
 fn validate_endpoint(host: &str, port: u16) -> Result<(), String> {
@@ -453,15 +538,7 @@ fn warn_compact_uuid(label: &str, value: &str, warnings: &mut Vec<ImportWarning>
 fn known_utls_fingerprint(value: &str) -> bool {
     matches!(
         value,
-        "chrome"
-            | "firefox"
-            | "edge"
-            | "safari"
-            | "360"
-            | "qq"
-            | "ios"
-            | "android"
-            | "random"
+        "chrome" | "firefox" | "edge" | "safari" | "360" | "qq" | "ios" | "android" | "random"
     )
 }
 
@@ -649,6 +726,28 @@ mod tests {
             draft.canonical_uri.as_deref(),
             Some("socks5://127.0.0.1:1080#local")
         );
+    }
+
+    #[test]
+    fn stable_display_name_converts_flags_and_strips_emoji() {
+        assert_eq!(
+            stable_display_name("🇩🇪 Germany | 🌐 | [BL]"),
+            "[DE] Germany | [BL]"
+        );
+        assert_eq!(
+            stable_display_name("👨‍💻 Dev Server ⚡ fast"),
+            "Dev Server fast"
+        );
+    }
+
+    #[test]
+    fn stable_display_name_strips_rtl_runs_and_keeps_ascii() {
+        assert_eq!(
+            stable_display_name("🇸🇦 node مرحبا \u{202e}hidden"),
+            "[SA] node hidden"
+        );
+        assert_eq!(normalize_name("🌐⚡"), "noname");
+        assert_eq!(normalize_name("🇯🇵 🌐 ⚡"), "[JP]");
     }
 
     #[test]

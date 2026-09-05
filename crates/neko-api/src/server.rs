@@ -442,14 +442,12 @@ async fn start_test(
             s.app.start_latency_current().await?
         }
         (TestModeWire::Latency, TestScopeWire::AllGroups) => s.app.start_latency_all().await?,
+        (TestModeWire::Speed, TestScopeWire::CurrentGroup) => s.app.start_speed_current().await?,
         (TestModeWire::Speed, TestScopeWire::Server) => {
-            let id = v.server_id.ok_or_else(|| {
-                ApiErr(PublicError::new(
-                    ErrorCode::InvalidArgument,
-                    "speed/server test requires server_id",
-                ))
-            })?;
-            s.app.start_speed_connected(id).await?
+            return Err(ApiErr(PublicError::new(
+                ErrorCode::InvalidArgument,
+                "single-server speed tests are not exposed; use current_group or all_groups",
+            )));
         }
         (TestModeWire::Speed, TestScopeWire::AllGroups) => s.app.start_speed_all().await?,
         (TestModeWire::Speed, TestScopeWire::ActiveConnections) => {

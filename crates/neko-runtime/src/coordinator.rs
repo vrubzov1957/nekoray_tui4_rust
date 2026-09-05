@@ -729,7 +729,10 @@ async fn detect_runtime_exit(
             failures.push(format!("TUN sing-box exited unexpectedly: {status}"));
         }
         if let Some(status) = aux_exit {
-            snapshot.applied.connections.retain(|connection| connection.primary);
+            snapshot
+                .applied
+                .connections
+                .retain(|connection| connection.primary);
             snapshot.applied.slots.aux = RuntimeStatus::Failed;
             failures.push(format!("AUX sing-box exited unexpectedly: {status}"));
         }

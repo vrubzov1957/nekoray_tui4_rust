@@ -660,7 +660,10 @@ mod tests {
             config["route"]["default_domain_resolver"]["server"],
             "direct"
         );
-        assert_eq!(config["outbounds"][0]["domain_resolver"]["server"], "direct");
+        assert_eq!(
+            config["outbounds"][0]["domain_resolver"]["server"],
+            "direct"
+        );
         assert_eq!(
             config["outbounds"][0]["uuid"],
             "f23bb427-c1f9-4373-876c-2f43e9f790f3"
@@ -680,7 +683,10 @@ mod tests {
             primary["route"]["default_domain_resolver"]["server"],
             "direct"
         );
-        assert_eq!(primary["outbounds"][0]["domain_resolver"]["server"], "direct");
+        assert_eq!(
+            primary["outbounds"][0]["domain_resolver"]["server"],
+            "direct"
+        );
         assert_eq!(primary["dns"]["servers"][2]["detour"], "proxy");
     }
 
@@ -811,10 +817,7 @@ mod tests {
         assert_eq!(route[2]["action"], "sniff");
         assert_eq!(route[3]["action"], "hijack-dns");
         assert_eq!(route[4]["domain"][0], "example.com");
-        assert_eq!(
-            cfg["route"]["default_domain_resolver"]["server"],
-            "direct"
-        );
+        assert_eq!(cfg["route"]["default_domain_resolver"]["server"], "direct");
         assert_eq!(cfg["dns"]["servers"][2]["detour"], "proxy");
         assert!(
             cfg["inbounds"][0]["route_exclude_address"]
@@ -843,7 +846,8 @@ mod tests {
             enabled: true,
             sort_order: 0,
         };
-        let error = validate_split_rule_capabilities(&[rule]).expect_err("legacy GeoIP must fail closed");
+        let error =
+            validate_split_rule_capabilities(&[rule]).expect_err("legacy GeoIP must fail closed");
         assert!(error.contains("rule-set migration"));
     }
 }

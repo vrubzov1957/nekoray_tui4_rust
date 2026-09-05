@@ -116,7 +116,8 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             let live = flows.iter().take(80).map(|flow| {
                 let target = flow.host.as_deref().or(flow.destination.as_deref()).unwrap_or("-");
                 let process = flow.process.as_deref().map_or(String::new(), |value| format!(" · {value}"));
-                format!("{:?} {:<4} {} -> {} · ↑{} ↓{}{}", flow.slot, flow.network.as_deref().unwrap_or("-"), flow.source.as_deref().unwrap_or("-"), target, flow.upload, flow.download, process)
+                let rule = flow.rule.as_deref().map_or(String::new(), |value| format!(" · rule={value}"));
+                format!("{:?} {:<4} {} -> {} · ↑{} ↓{}{}{}", flow.slot, flow.network.as_deref().unwrap_or("-"), flow.source.as_deref().unwrap_or("-"), target, flow.upload, flow.download, process, rule)
             }).collect::<Vec<_>>().join("\n");
             let error_line = error.as_deref().map_or(String::new(), |value| format!("\nController: {value}\n"));
             let body = format!(

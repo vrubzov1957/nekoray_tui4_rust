@@ -106,6 +106,12 @@ def check_architecture_constants() -> None:
     runtime_log = read("crates/neko-runtime/src/runtime_log.rs") + read("crates/neko-runtime/src/coordinator.rs")
     tui_main = read("bins/nekotui/src/main.rs")
     importer = read("crates/neko-import/src/lib.rs") + read("crates/neko-import/src/protocols/uri.rs")
+    normalize = read("crates/neko-import/src/normalize.rs")
+    client = read("crates/neko-api/src/client.rs")
+    store_catalog = read("crates/neko-store/src/catalog.rs")
+    domain_dto = read("crates/neko-domain/src/dto.rs")
+    process_adr = read("docs/adr/ADR-0013-process-attribution-observer.md")
+    clipboard = read("crates/neko-platform/src/clipboard.rs")
 
     checks = [
         ("DB queue capacity 128", "DB_QUEUE_CAPACITY: usize = 128" in actor),
@@ -191,6 +197,79 @@ def check_architecture_constants() -> None:
             "mode == BackendMode::Embedded" in control
             and "clear_runtime_desired" in control
             and "mode == BackendMode::Daemon" in control,
+        ),
+        (
+            "latency/speed hotkeys use current-group and all-groups scopes",
+            "start_speed_current" in control
+            and "start_speed_current" in client
+            and "client.start_speed_current()" in tui
+            and "KeyCode::Char('l') => Some(Action::Latency)" in read("crates/neko-tui/src/input.rs")
+            and "KeyCode::Char('L') => Some(Action::LatencyAll)" in read("crates/neko-tui/src/input.rs")
+            and "KeyCode::Char('s') => Some(Action::Speed)" in read("crates/neko-tui/src/input.rs")
+            and "KeyCode::Char('S') => Some(Action::SpeedAll)" in read("crates/neko-tui/src/input.rs")
+            and "single-server speed tests are not exposed" in read("crates/neko-api/src/server.rs")
+            and "start_speed_connected" not in client,
+        ),
+        (
+            "source URL/file imports carry provenance into atomic subscription groups",
+            "source_url: Option<String>" in domain_dto
+            and "apply_source_import" in control
+            and "ApplySourceImport" in actor
+            and "SourceImportApplyResult" in store_catalog
+            and "subscription group created" in control,
+        ),
+        (
+            "file-backed subscription groups can refresh",
+            'sub.source_type == "file"' in control
+            and 'load_import_source(&sub.url, SourceKind::File' in control,
+        ),
+        (
+            "source re-import updates imported shape without losing observed telemetry",
+            "existing_rows_for_group" in actor
+            and "preserve_observed_server_state" in actor
+            and "update_existing_server(&tx, server)" in actor
+            and 'assert_eq!(rows[0].latency_ms, Some(42))' in actor,
+        ),
+        (
+            "macOS Finder clipboard preserves copied files as file URLs",
+            "NSPasteboard" in clipboard
+            and "readObjectsForClasses" in clipboard
+            and 'Command::new("/usr/bin/osascript")' in clipboard
+            and "normalize_clipboard_file_url" in clipboard,
+        ),
+        (
+            "terminal-stable server names convert flags and strip unstable emoji/RTL",
+            "stable_display_name" in normalize
+            and "is_regional_indicator" in normalize
+            and "stable_table_name" in table
+            and '"[DE] Germany | [BL]"' in table,
+        ),
+        (
+            "test result cells style availability independently from row",
+            "test_result_display" in table
+            and "TestStatus::Unavailable" in table
+            and "theme::MUTED" in table
+            and "TestStatus::Available" in table
+            and "theme::GREEN" in table,
+        ),
+        (
+            "process attribution observes Clash flows and suppresses TUN bridge duplicates",
+            "spawn_connection_observer" in control
+            and "processPath" in control
+            and "connection_log_line" in control
+            and 'Some("tun-bridge-in")' in control
+            and "2 seconds" in process_adr,
+        ),
+        (
+            "AUX process attribution reuses the 250 ms accounting snapshot",
+            "fetch_aux_controller_snapshot" in control
+            and "aux_process_ready" in control
+            and "fetch_aux_connection_counters" not in control
+            and "250 ms" in process_adr,
+        ),
+        (
+            "sing-box compiler enables supported process discovery on all runtime planes",
+            compiler.count('"find_process":true') >= 3,
         ),
     ]
     for name, condition in checks:

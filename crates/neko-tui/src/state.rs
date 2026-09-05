@@ -1,9 +1,8 @@
 use neko_domain::{
-    BackendMode, GroupId, GroupSummary, Profile, ProfileId, ProfileMode, PublicLogEntry,
-    AppliedConnection, RuleAction, RuleId, RuleKind, RuntimeFlowSummary, RuntimeSlot,
-    RuntimeSnapshot, RuntimeStatus, ServerId, ServerSummary, SystemProxyStatus,
-    ServiceAction, ServiceSnapshot, SourceKind, SplitRule, StatusSnapshot, Subscription,
-    TrafficPoint,
+    AppliedConnection, BackendMode, GroupId, GroupSummary, Profile, ProfileId, ProfileMode,
+    PublicLogEntry, RuleAction, RuleId, RuleKind, RuntimeFlowSummary, RuntimeSlot, RuntimeSnapshot,
+    RuntimeStatus, ServerId, ServerSummary, ServiceAction, ServiceSnapshot, SourceKind, SplitRule,
+    StatusSnapshot, Subscription, SystemProxyStatus, TrafficPoint,
 };
 use std::collections::{HashMap, VecDeque};
 
@@ -349,21 +348,17 @@ impl UiState {
     }
 
     pub fn effective_connection(&self, server_id: ServerId) -> Option<&AppliedConnection> {
-        self.runtime
-            .applied
-            .connections
-            .iter()
-            .find(|connection| {
-                connection.server_id == server_id
-                    && runtime_slot_ready(
-                        &self.runtime,
-                        if connection.primary {
-                            RuntimeSlot::Primary
-                        } else {
-                            RuntimeSlot::Aux
-                        },
-                    )
-            })
+        self.runtime.applied.connections.iter().find(|connection| {
+            connection.server_id == server_id
+                && runtime_slot_ready(
+                    &self.runtime,
+                    if connection.primary {
+                        RuntimeSlot::Primary
+                    } else {
+                        RuntimeSlot::Aux
+                    },
+                )
+        })
     }
 
     pub fn effective_connection_count(&self) -> usize {

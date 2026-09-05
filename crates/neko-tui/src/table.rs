@@ -52,14 +52,7 @@ pub fn server_table<'a>(state: &'a UiState, area: Rect) -> (Table<'a>, usize) {
             neko_domain::ProtocolKind::Vmess => Style::default().fg(theme::PURPLE),
             _ => Style::default().fg(theme::YELLOW),
         };
-        let result = match (s.test_status, s.latency_ms, s.speed_down_mbps) {
-            (neko_domain::TestStatus::Running, _, _) => "testing…".into(),
-            (neko_domain::TestStatus::Available, Some(ms), Some(sp)) => format!("{ms}ms ↓{sp:.1}"),
-            (neko_domain::TestStatus::Available, Some(ms), _) => format!("{ms}ms"),
-            (neko_domain::TestStatus::Unavailable, _, _) => "unavailable".into(),
-            (neko_domain::TestStatus::Error, _, _) => "error".into(),
-            _ => String::new(),
-        };
+        let (result, result_style) = test_result_display(s);
         let traffic = if s.traffic_up_total + s.traffic_down_total > 0 {
             format!(
                 "↑{} ↓{}",
@@ -87,8 +80,8 @@ pub fn server_table<'a>(state: &'a UiState, area: Rect) -> (Table<'a>, usize) {
                     proto_style,
                 ))),
                 Cell::from(format!("{}:{}", s.address, s.port)),
-                Cell::from(s.name.to_string()),
-                Cell::from(result),
+                Cell::from(stable_table_name(s.name.as_ref())),
+                Cell::from(Line::from(Span::styled(result, result_style))),
                 Cell::from(traffic),
             ])
             .style(style),
@@ -117,6 +110,104 @@ pub fn server_table<'a>(state: &'a UiState, area: Rect) -> (Table<'a>, usize) {
         formatted,
     )
 }
+
+fn test_result_display(server: &neko_domain::ServerSummary) -> (String, Style) {
+    match (
+        server.test_status,
+        server.latency_ms,
+        server.speed_down_mbps,
+        server.speed_up_mbps,
+    ) {
+        (neko_domain::TestStatus::Running, _, _, _) => {
+            ("testing…".into(), Style::default().fg(theme::YELLOW))
+        }
+        (neko_domain::TestStatus::Available, Some(ms), Some(down), Some(up)) => (
+            format!("{ms}ms ↓{down:.1} ↑{up:.1}"),
+            Style::default().fg(theme::GREEN),
+        ),
+        (neko_domain::TestStatus::Available, Some(ms), Some(down), _) => (
+            format!("{ms}ms ↓{down:.1}"),
+            Style::default().fg(theme::GREEN),
+        ),
+        (neko_domain::TestStatus::Available, Some(ms), _, _) => {
+            (format!("{ms}ms"), Style::default().fg(theme::GREEN))
+        }
+        (neko_domain::TestStatus::Available, _, Some(down), Some(up)) => (
+            format!("↓{down:.1} ↑{up:.1}"),
+            Style::default().fg(theme::GREEN),
+        ),
+        (neko_domain::TestStatus::Available, _, Some(down), _) => {
+            (format!("↓{down:.1}"), Style::default().fg(theme::GREEN))
+        }
+        (neko_domain::TestStatus::Available, _, _, _) => {
+            ("available".into(), Style::default().fg(theme::GREEN))
+        }
+        (neko_domain::TestStatus::Unavailable, _, _, _) => {
+            ("unavailable".into(), Style::default().fg(theme::MUTED))
+        }
+        (neko_domain::TestStatus::Error, _, _, _) => {
+            ("error".into(), Style::default().fg(theme::RED))
+        }
+        _ => (String::new(), Style::default().fg(theme::MUTED)),
+    }
+}
+
+// Emoji presentation width is terminal-dependent even when unicode-width reports a stable
+// value. Mirror the reference UI policy at render time as a compatibility guard for names
+// already stored by earlier releases: country flags become ASCII [CC], unstable pictographs
+// and RTL/bidi runs are removed.
+fn stable_table_name(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    let mut space = false;
+    while let Some(ch) = chars.next() {
+        let cp = ch as u32;
+        if matches!(cp, 0x1f1e6..=0x1f1ff) {
+            if let Some(next) = chars
+                .peek()
+                .copied()
+                .filter(|next| matches!(*next as u32, 0x1f1e6..=0x1f1ff))
+            {
+                let _ = chars.next();
+                append_space(&mut out, &mut space);
+                out.push('[');
+                out.push(char::from_u32(u32::from(b'A') + cp - 0x1f1e6).unwrap_or('?'));
+                out.push(char::from_u32(u32::from(b'A') + next as u32 - 0x1f1e6).unwrap_or('?'));
+                out.push(']');
+                space = true;
+            } else {
+                space = !out.is_empty();
+            }
+            continue;
+        }
+        let unstable = matches!(cp, 0x200d | 0xfe0e | 0xfe0f | 0xe0020..=0xe007f | 0x1f000..=0x1faff | 0x2600..=0x27bf);
+        let rtl = matches!(cp, 0x0590..=0x08ff | 0xfb1d..=0xfdff | 0xfe70..=0xfeff | 0x200e..=0x200f | 0x202a..=0x202e | 0x2066..=0x2069);
+        if unstable || rtl || ch.is_control() || ch.is_whitespace() {
+            space = !out.is_empty();
+            continue;
+        }
+        append_space(&mut out, &mut space);
+        out.push(ch);
+    }
+    let mut value = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    while value.contains("| |") {
+        value = value.replace("| |", "|");
+    }
+    let value = value.trim_matches(|ch: char| ch == ' ' || ch == '|').trim();
+    if value.is_empty() {
+        "-".into()
+    } else {
+        value.into()
+    }
+}
+
+fn append_space(out: &mut String, space: &mut bool) {
+    if *space && !out.is_empty() && !out.ends_with(' ') {
+        out.push(' ');
+    }
+    *space = false;
+}
+
 fn responsive_widths(width: u16) -> Vec<Constraint> {
     if width < 78 {
         vec![
@@ -182,7 +273,7 @@ fn human_bytes(v: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::visible_projection_range;
+    use super::{stable_table_name, visible_projection_range};
 
     #[test]
     fn virtual_rows_are_bounded_by_viewport_not_catalog() {
@@ -191,6 +282,23 @@ mod tests {
         assert_eq!(at_10k.len(), 80);
         assert_eq!(at_100k.len(), 80);
         assert_eq!(at_100k.start, 50_000);
+    }
+
+    #[test]
+    fn stable_names_do_not_depend_on_emoji_width() {
+        assert_eq!(
+            stable_table_name("🇩🇪 Germany | 🌐 | [BL]"),
+            "[DE] Germany | [BL]"
+        );
+        assert_eq!(
+            stable_table_name("👨‍💻 Dev Server ⚡ fast"),
+            "Dev Server fast"
+        );
+        assert_eq!(
+            stable_table_name("🇸🇦 node مرحبا \u{202e}hidden"),
+            "[SA] node hidden"
+        );
+        assert_eq!(stable_table_name("🌐⚡"), "-");
     }
 
     #[test]

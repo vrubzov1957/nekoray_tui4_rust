@@ -45,8 +45,8 @@ pub fn parse_uri_with_warnings(input: &str, source: SourceMeta) -> Result<Parsed
         repaired_xray_tcp_http = xray_tcp_http_header(&query);
         repaired_xtls = lookup(&query, &["security"])
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("xtls"));
-        ignored_final_mask = lookup(&query, &["fm", "finalmask"])
-            .is_some_and(|value| !value.trim().is_empty());
+        ignored_final_mask =
+            lookup(&query, &["fm", "finalmask"]).is_some_and(|value| !value.trim().is_empty());
         let name = fragment_name(&url);
         let spec = match scheme.as_str() {
             "vless" => ServerSpec::Vless(parse_vless(&url, source)?),
@@ -102,7 +102,9 @@ pub fn parse_uri_with_warnings(input: &str, source: SourceMeta) -> Result<Parsed
     if ignored_final_mask {
         parsed.warnings.push(ImportWarning {
             code: "warn_finalmask_unsupported".into(),
-            message: "share link FinalMask/fm extension has no stock sing-box equivalent and is ignored".into(),
+            message:
+                "share link FinalMask/fm extension has no stock sing-box equivalent and is ignored"
+                    .into(),
         });
     }
     Ok(parsed)
@@ -212,7 +214,9 @@ fn prepare_hierarchical_credentials(value: &str) -> Result<(String, bool), Strin
 
     let authority_start = scheme_end + 3;
     let rest = &value[authority_start..];
-    let main_end = rest.find(|ch| matches!(ch, '?' | '#')).unwrap_or(rest.len());
+    let main_end = rest
+        .find(|ch| matches!(ch, '?' | '#'))
+        .unwrap_or(rest.len());
     let main = &rest[..main_end];
     let Some(at) = main.rfind('@') else {
         return Ok((value.to_owned(), false));

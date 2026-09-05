@@ -929,13 +929,8 @@ fn xray_transport(stream: Option<&Value>) -> Result<(neko_domain::Transport, boo
                     .and_then(|value| value.get("headers"))
                     .and_then(|headers| headers.get("Host").or_else(|| headers.get("host")))
                     .and_then(|value| string_list(Some(value)).first().cloned());
-                return transport_from_parts(
-                    "http",
-                    path.as_deref(),
-                    host.as_deref(),
-                    None,
-                )
-                .map(|transport| (transport, true));
+                return transport_from_parts("http", path.as_deref(), host.as_deref(), None)
+                    .map(|transport| (transport, true));
             }
             other => return Err(format!("unsupported Xray TCP header type: {other}")),
         }

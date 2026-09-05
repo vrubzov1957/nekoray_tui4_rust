@@ -288,11 +288,10 @@ fn run_networksetup(args: &[&str]) -> Result<String, PublicError> {
         .output()
         .map_err(io_error)?;
     if !out.status.success() {
-        return Err(PublicError::new(
-            ErrorCode::PermissionDenied,
-            "networksetup command failed",
-        )
-        .detail(String::from_utf8_lossy(&out.stderr).trim().to_owned()));
+        return Err(
+            PublicError::new(ErrorCode::PermissionDenied, "networksetup command failed")
+                .detail(String::from_utf8_lossy(&out.stderr).trim().to_owned()),
+        );
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }

@@ -157,14 +157,16 @@ impl ServerTester {
         cancellation: CancellationToken,
     ) -> Result<ServerTestResult, PublicError> {
         if cancellation.is_cancelled() {
-            return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled"));
+            return Err(PublicError::new(
+                ErrorCode::Cancelled,
+                "server test cancelled",
+            ));
         }
         std::fs::create_dir_all(self.root.as_ref()).map_err(io_error)?;
         set_private_dir(self.root.as_ref())?;
 
-        let (process, proxy_port, test_dir) = self
-            .start_test_proxy(spec, cancellation.clone())
-            .await?;
+        let (process, proxy_port, test_dir) =
+            self.start_test_proxy(spec, cancellation.clone()).await?;
         let result = async {
             let client = proxy_client(proxy_port, mode)?;
             match mode {
@@ -176,9 +178,7 @@ impl ServerTester {
                         ..ServerTestResult::default()
                     })
                 }
-                ServerTestMode::Speed => {
-                    probe_speed_session(&client, cancellation.clone()).await
-                }
+                ServerTestMode::Speed => probe_speed_session(&client, cancellation.clone()).await,
             }
         }
         .await;
@@ -188,7 +188,10 @@ impl ServerTester {
         match result {
             Ok(mut result) => {
                 if !result.available && !process_log.trim().is_empty() {
-                    let current = result.error.take().unwrap_or_else(|| "server probe failed".into());
+                    let current = result
+                        .error
+                        .take()
+                        .unwrap_or_else(|| "server probe failed".into());
                     result.error = Some(format!("{current}; sing-box: {process_log}"));
                 }
                 Ok(result)
@@ -203,9 +206,7 @@ impl ServerTester {
         cancellation: CancellationToken,
     ) -> Result<(RunningTestProxy, u16, PathBuf), PublicError> {
         let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let test_dir = self
-            .root
-            .join(format!("{}-{sequence}", std::process::id()));
+        let test_dir = self.root.join(format!("{}-{sequence}", std::process::id()));
         std::fs::create_dir_all(&test_dir).map_err(io_error)?;
         set_private_dir(&test_dir)?;
 
@@ -213,17 +214,17 @@ impl ServerTester {
         for attempt in 0..PROCESS_ATTEMPTS {
             if cancellation.is_cancelled() {
                 let _ = std::fs::remove_dir_all(&test_dir);
-                return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled"));
+                return Err(PublicError::new(
+                    ErrorCode::Cancelled,
+                    "server test cancelled",
+                ));
             }
-            let reservation = TcpListener::bind(SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-                0,
-            ))
-            .map_err(io_error)?;
+            let reservation =
+                TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                    .map_err(io_error)?;
             let port = reservation.local_addr().map_err(io_error)?.port();
-            let config = compile_test_config(spec, port).map_err(|message| {
-                PublicError::new(ErrorCode::SingBoxIncompatible, message)
-            })?;
+            let config = compile_test_config(spec, port)
+                .map_err(|message| PublicError::new(ErrorCode::SingBoxIncompatible, message))?;
             let config_path = test_dir.join(format!("config-{attempt}.json"));
             write_private_json(&config_path, &config)?;
             validate_config(&self.sing_box.path, &config_path).await?;
@@ -282,7 +283,10 @@ async fn wait_ready(
     let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
     loop {
         if cancellation.is_cancelled() {
-            return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled"));
+            return Err(PublicError::new(
+                ErrorCode::Cancelled,
+                "server test cancelled",
+            ));
         }
         if TcpStream::connect(address).await.is_ok() {
             return Ok(());
@@ -320,8 +324,11 @@ fn proxy_client(port: u16, mode: ServerTestMode) -> Result<Client, PublicError> 
         .user_agent("nekotui-rs/0.1 server-test")
         .build()
         .map_err(|error| {
-            PublicError::new(ErrorCode::Internal, "failed to build server-test HTTP client")
-                .detail(error.to_string())
+            PublicError::new(
+                ErrorCode::Internal,
+                "failed to build server-test HTTP client",
+            )
+            .detail(error.to_string())
         })
 }
 
@@ -384,7 +391,10 @@ async fn probe_speed_session(
     .ok()
     .and_then(Result::ok);
     if cancellation.is_cancelled() {
-        return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled"));
+        return Err(PublicError::new(
+            ErrorCode::Cancelled,
+            "server test cancelled",
+        ));
     }
 
     let remaining = SPEED_TIMEOUT.saturating_sub(session_started.elapsed());
@@ -397,16 +407,27 @@ async fn probe_speed_session(
     let throughput = tokio::time::timeout(remaining, async {
         let down = probe_download(client, cancellation.clone()).await;
         if cancellation.is_cancelled() {
-            return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled"));
+            return Err(PublicError::new(
+                ErrorCode::Cancelled,
+                "server test cancelled",
+            ));
         }
         let up = probe_upload(client, cancellation.clone()).await;
         if cancellation.is_cancelled() {
-            return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled"));
+            return Err(PublicError::new(
+                ErrorCode::Cancelled,
+                "server test cancelled",
+            ));
         }
         Ok((down, up))
     })
     .await
-    .map_err(|_| PublicError::new(ErrorCode::Timeout, "speed probe exceeded per-server timeout"))??;
+    .map_err(|_| {
+        PublicError::new(
+            ErrorCode::Timeout,
+            "speed probe exceeded per-server timeout",
+        )
+    })??;
     let (down, up) = throughput;
 
     let down_mbps = down.as_ref().ok().copied();
@@ -453,9 +474,8 @@ async fn probe_download(
         }
     }
     last_value.ok_or_else(|| {
-        last_error.unwrap_or_else(|| {
-            PublicError::new(ErrorCode::Timeout, "download speed probe failed")
-        })
+        last_error
+            .unwrap_or_else(|| PublicError::new(ErrorCode::Timeout, "download speed probe failed"))
     })
 }
 
@@ -647,13 +667,19 @@ fn set_private_dir(_path: &Path) -> Result<(), PublicError> {
 }
 
 fn http_error(error: reqwest::Error) -> PublicError {
-    PublicError::new(ErrorCode::ExternalProcessFailed, "HTTP probe through test proxy failed")
-        .detail(error.to_string())
+    PublicError::new(
+        ErrorCode::ExternalProcessFailed,
+        "HTTP probe through test proxy failed",
+    )
+    .detail(error.to_string())
 }
 
 fn io_error(error: std::io::Error) -> PublicError {
-    PublicError::new(ErrorCode::IoError, "server-test filesystem/process operation failed")
-        .detail(error.to_string())
+    PublicError::new(
+        ErrorCode::IoError,
+        "server-test filesystem/process operation failed",
+    )
+    .detail(error.to_string())
 }
 
 fn public_error_text(error: &PublicError) -> String {

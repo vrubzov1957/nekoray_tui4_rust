@@ -1,5 +1,5 @@
 use crate::{
-    StoredServer, SubscriptionReplaceResult,
+    SourceImportApplyResult, StoredServer, SubscriptionReplaceResult,
     groups::{group_kind_from_db, group_kind_to_db},
     migrations::{migrate, now_ms, prepare_migration_backup},
     profiles::{
@@ -100,6 +100,13 @@ enum DbMsg {
         expected_revision: u64,
         servers: Vec<StoredServer>,
         reply: Reply<(usize, usize, u64)>,
+    },
+    ApplySourceImport {
+        source_name: String,
+        source_url: String,
+        source_type: String,
+        servers: Vec<StoredServer>,
+        reply: Reply<SourceImportApplyResult>,
     },
     ReplaceSubscription {
         group_id: GroupId,
@@ -440,6 +447,25 @@ impl DbHandle {
         self.send(DbMsg::ApplyImport {
             group_id,
             expected_revision,
+            servers,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    pub async fn apply_source_import(
+        &self,
+        source_name: String,
+        source_url: String,
+        source_type: String,
+        servers: Vec<StoredServer>,
+    ) -> Result<SourceImportApplyResult, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ApplySourceImport {
+            source_name,
+            source_url,
+            source_type,
             servers,
             reply: tx,
         })
@@ -872,6 +898,16 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
         } => send_reply(
             reply,
             apply_import(conn, group_id, expected_revision, servers),
+        ),
+        DbMsg::ApplySourceImport {
+            source_name,
+            source_url,
+            source_type,
+            servers,
+            reply,
+        } => send_reply(
+            reply,
+            apply_source_import(conn, source_name, source_url, source_type, servers),
         ),
         DbMsg::ReplaceSubscription {
             group_id,
@@ -1524,9 +1560,130 @@ fn apply_import(
     Ok((inserted, duplicates, revision))
 }
 
+fn apply_source_import(
+    conn: &mut Connection,
+    source_name: String,
+    source_url: String,
+    source_type: String,
+    mut servers: Vec<StoredServer>,
+) -> Result<SourceImportApplyResult, PublicError> {
+    let name = source_name.trim();
+    let url = source_url.trim();
+    if name.is_empty() || url.is_empty() {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "source import requires a name and URL",
+        ));
+    }
+    let source_type = match source_type.trim() {
+        "file" => "file",
+        "http" => "http",
+        _ => "auto",
+    };
+    let tx = conn.transaction().map_err(db_error)?;
+    let existing: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT g.id,g.revision FROM groups g JOIN subscriptions s ON s.group_id=g.id WHERE lower(trim(g.name))=lower(trim(?1)) AND trim(s.url)=trim(?2) ORDER BY g.created_at,g.id LIMIT 1",
+            params![name, url],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let now = now_ms();
+    let (group_id, mut revision, group_created) = if let Some((id, revision)) = existing {
+        let group_id = GroupId::from_str(&id).map_err(|_| {
+            PublicError::new(
+                ErrorCode::DatabaseError,
+                "invalid group id in source import",
+            )
+        })?;
+        tx.execute(
+            "UPDATE subscriptions SET source_type=?1,enabled=1,updated_at=?2 WHERE group_id=?3",
+            params![source_type, now, group_id.to_string()],
+        )
+        .map_err(db_error)?;
+        (group_id, u64::try_from(revision).unwrap_or_default(), false)
+    } else {
+        let group_id = GroupId::new();
+        let next_sort: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(sort_order), -10) + 10 FROM groups",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        tx.execute(
+            "INSERT INTO groups(id,name,kind,revision,traffic_up_total,traffic_down_total,created_at,updated_at,sort_order) VALUES(?1,?2,'subscription',1,0,0,?3,?3,?4)",
+            params![group_id.to_string(), name, now, next_sort],
+        )
+        .map_err(db_error)?;
+        tx.execute(
+            "INSERT INTO subscriptions(id,group_id,url,source_type,enabled,source_rev,created_at,updated_at) VALUES(?1,?2,?3,?4,1,1,?5,?5)",
+            params![SubscriptionId::new().to_string(), group_id.to_string(), url, source_type, now],
+        )
+        .map_err(db_error)?;
+        (group_id, 1, true)
+    };
+
+    let existing = existing_rows_for_group(&tx, group_id)?;
+    let base_order: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM servers WHERE group_id=?1",
+            [group_id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    let mut inserted = 0usize;
+    let mut duplicates = 0usize;
+    let mut changed = false;
+    let mut seen = HashSet::new();
+    for server in &mut servers {
+        server.summary.group_id = group_id;
+        if !seen.insert(server.dedupe_key.clone()) {
+            duplicates = duplicates.saturating_add(1);
+            continue;
+        }
+        if let Some(old) = existing.get(&server.dedupe_key) {
+            server.summary.id = old.id;
+            server.summary.sort_order = old.sort_order;
+            preserve_observed_server_state(server, old);
+            update_existing_server(&tx, server)?;
+            duplicates = duplicates.saturating_add(1);
+            changed = true;
+        } else {
+            server.summary.sort_order =
+                base_order.saturating_add(i64::try_from(inserted).unwrap_or(i64::MAX));
+            let count = insert_server(&tx, server)?;
+            if count == 1 {
+                inserted = inserted.saturating_add(1);
+                changed = true;
+            } else {
+                duplicates = duplicates.saturating_add(1);
+            }
+        }
+    }
+    if changed {
+        tx.execute(
+            "UPDATE groups SET revision=revision+1,updated_at=?1 WHERE id=?2",
+            params![now, group_id.to_string()],
+        )
+        .map_err(db_error)?;
+        revision = revision.saturating_add(1);
+    }
+    tx.commit().map_err(db_error)?;
+    Ok(SourceImportApplyResult {
+        group_id,
+        group_created,
+        inserted,
+        duplicates,
+        revision,
+    })
+}
+
 #[derive(Debug, Clone)]
 struct ExistingRow {
     id: ServerId,
+    sort_order: i64,
     test_status: TestStatus,
     latency_ms: Option<u32>,
     speed_down_mbps: Option<f32>,
@@ -1535,6 +1692,51 @@ struct ExistingRow {
     traffic_down_total: u64,
     geo_country_code: Option<String>,
     geo_city: Option<String>,
+}
+
+fn existing_rows_for_group(
+    tx: &Transaction<'_>,
+    group_id: GroupId,
+) -> Result<HashMap<String, ExistingRow>, PublicError> {
+    let mut existing = HashMap::<String, ExistingRow>::new();
+    let mut stmt = tx.prepare("SELECT dedupe_key,id,sort_order,test_status,latency_ms,speed_down_mbps,speed_up_mbps,traffic_up_total,traffic_down_total,geo_country_code,geo_city FROM servers WHERE group_id=?1").map_err(db_error)?;
+    let rows = stmt
+        .query_map([group_id.to_string()], |row| {
+            let key: String = row.get(0)?;
+            let latency: Option<i64> = row.get(4)?;
+            Ok((
+                key,
+                ExistingRow {
+                    id: parse_id(row.get::<_, String>(1)?)?,
+                    sort_order: row.get(2)?,
+                    test_status: test_status_from_db(&row.get::<_, String>(3)?)?,
+                    latency_ms: latency.and_then(|v| u32::try_from(v).ok()),
+                    speed_down_mbps: row.get(5)?,
+                    speed_up_mbps: row.get(6)?,
+                    traffic_up_total: u64::try_from(row.get::<_, i64>(7)?).unwrap_or_default(),
+                    traffic_down_total: u64::try_from(row.get::<_, i64>(8)?).unwrap_or_default(),
+                    geo_country_code: row.get(9)?,
+                    geo_city: row.get(10)?,
+                },
+            ))
+        })
+        .map_err(db_error)?;
+    for row in rows {
+        let (key, value) = row.map_err(db_error)?;
+        existing.insert(key, value);
+    }
+    Ok(existing)
+}
+
+fn preserve_observed_server_state(server: &mut StoredServer, old: &ExistingRow) {
+    server.summary.test_status = old.test_status;
+    server.summary.latency_ms = old.latency_ms;
+    server.summary.speed_down_mbps = old.speed_down_mbps;
+    server.summary.speed_up_mbps = old.speed_up_mbps;
+    server.summary.traffic_up_total = old.traffic_up_total;
+    server.summary.traffic_down_total = old.traffic_down_total;
+    server.summary.geo_country_code = old.geo_country_code.clone().map(Into::into);
+    server.summary.geo_city = old.geo_city.clone().map(Into::into);
 }
 
 fn replace_subscription(
@@ -1563,35 +1765,7 @@ fn replace_subscription(
         ));
     }
 
-    let mut existing = HashMap::<String, ExistingRow>::new();
-    {
-        let mut stmt = tx.prepare("SELECT dedupe_key,id,test_status,latency_ms,speed_down_mbps,speed_up_mbps,traffic_up_total,traffic_down_total,geo_country_code,geo_city FROM servers WHERE group_id=?1").map_err(db_error)?;
-        let rows = stmt
-            .query_map([group_id.to_string()], |row| {
-                let key: String = row.get(0)?;
-                let latency: Option<i64> = row.get(3)?;
-                Ok((
-                    key,
-                    ExistingRow {
-                        id: parse_id(row.get::<_, String>(1)?)?,
-                        test_status: test_status_from_db(&row.get::<_, String>(2)?)?,
-                        latency_ms: latency.and_then(|v| u32::try_from(v).ok()),
-                        speed_down_mbps: row.get(4)?,
-                        speed_up_mbps: row.get(5)?,
-                        traffic_up_total: u64::try_from(row.get::<_, i64>(6)?).unwrap_or_default(),
-                        traffic_down_total: u64::try_from(row.get::<_, i64>(7)?)
-                            .unwrap_or_default(),
-                        geo_country_code: row.get(8)?,
-                        geo_city: row.get(9)?,
-                    },
-                ))
-            })
-            .map_err(db_error)?;
-        for row in rows {
-            let (key, value) = row.map_err(db_error)?;
-            existing.insert(key, value);
-        }
-    }
+    let existing = existing_rows_for_group(&tx, group_id)?;
 
     let mut kept_ids = HashSet::new();
     let mut inserted = 0usize;
@@ -1599,14 +1773,7 @@ fn replace_subscription(
     for server in &mut servers {
         if let Some(old) = existing.get(&server.dedupe_key) {
             server.summary.id = old.id;
-            server.summary.test_status = old.test_status;
-            server.summary.latency_ms = old.latency_ms;
-            server.summary.speed_down_mbps = old.speed_down_mbps;
-            server.summary.speed_up_mbps = old.speed_up_mbps;
-            server.summary.traffic_up_total = old.traffic_up_total;
-            server.summary.traffic_down_total = old.traffic_down_total;
-            server.summary.geo_country_code = old.geo_country_code.clone().map(Into::into);
-            server.summary.geo_city = old.geo_city.clone().map(Into::into);
+            preserve_observed_server_state(server, old);
             server.summary.update_rev = server.summary.update_rev.saturating_add(1);
             update_existing_server(&tx, server)?;
             kept_ids.insert(old.id);
@@ -2481,6 +2648,118 @@ fn explain_summary_query(conn: &Connection, group_id: GroupId) -> Result<Vec<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_stored_server(group_id: GroupId, port: u16) -> StoredServer {
+        let draft = neko_domain::ServerDraft {
+            name: format!("node-{port}"),
+            spec: neko_domain::ServerSpec::Socks(neko_domain::SocksSpec {
+                endpoint: neko_domain::Endpoint {
+                    host: "127.0.0.1".into(),
+                    port,
+                },
+                version: neko_domain::SocksVersion::V5,
+                username: None,
+                password: None,
+                source: neko_domain::SourceMeta {
+                    source_kind: neko_domain::SourceKind::Url,
+                    source_name: Some("sub.txt".into()),
+                    imported_at_ms: 0,
+                    original_format: neko_domain::ImportFormat::Uri,
+                },
+            }),
+            compatibility: RuntimeCompatibility::Supported,
+            canonical_uri: None,
+            dedupe_key: format!("socks:127.0.0.1:{port}"),
+        };
+        StoredServer::from_draft(ServerId::new(), group_id, 0, draft)
+    }
+
+    #[tokio::test]
+    async fn source_import_creates_and_reuses_subscription_group_atomically() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-source-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let default_group = db.list_groups().await.expect("groups").remove(0);
+        let first = db
+            .apply_source_import(
+                "sub.txt".into(),
+                "https://example.com/sub.txt".into(),
+                "http".into(),
+                vec![test_stored_server(default_group.id, 1080)],
+            )
+            .await
+            .expect("first source import");
+        assert!(first.group_created);
+        assert_ne!(first.group_id, default_group.id);
+        assert_eq!(first.inserted, 1);
+        let subscription = db
+            .subscription_for_group(first.group_id)
+            .await
+            .expect("subscription")
+            .expect("subscription exists");
+        assert_eq!(subscription.url, "https://example.com/sub.txt");
+        assert_eq!(subscription.source_type, "http");
+
+        let (_, rows) = db.list_summaries(first.group_id).await.expect("summaries");
+        let first_server = rows.first().expect("first imported server").clone();
+        db.patch_latency(first_server.id, TestStatus::Available, Some(42))
+            .await
+            .expect("patch latency before re-import");
+        let mut reimported = test_stored_server(default_group.id, 1080);
+        reimported.summary.name = "renamed-node".into();
+        let second = db
+            .apply_source_import(
+                "sub.txt".into(),
+                "https://example.com/sub.txt".into(),
+                "http".into(),
+                vec![reimported],
+            )
+            .await
+            .expect("second source import");
+        assert!(!second.group_created);
+        assert_eq!(second.group_id, first.group_id);
+        assert_eq!(second.inserted, 0);
+        assert_eq!(second.duplicates, 1);
+        let (_, rows) = db.list_summaries(first.group_id).await.expect("summaries");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, first_server.id);
+        assert_eq!(rows[0].name.as_ref(), "renamed-node");
+        assert_eq!(rows[0].test_status, TestStatus::Available);
+        assert_eq!(rows[0].latency_ms, Some(42));
+
+        let third = db
+            .apply_source_import(
+                "sub.txt".into(),
+                "https://example.com/sub.txt".into(),
+                "http".into(),
+                vec![test_stored_server(default_group.id, 1081)],
+            )
+            .await
+            .expect("third source import");
+        assert!(!third.group_created);
+        assert_eq!(third.group_id, first.group_id);
+        assert_eq!(third.inserted, 1);
+        let (_, rows) = db.list_summaries(first.group_id).await.expect("summaries");
+        assert_eq!(rows.len(), 2);
+
+        let renamed = db
+            .apply_source_import(
+                "Renamed By User".into(),
+                "https://example.com/sub.txt".into(),
+                "http".into(),
+                vec![test_stored_server(default_group.id, 1082)],
+            )
+            .await
+            .expect("same URL with independent source name");
+        assert!(renamed.group_created);
+        assert_ne!(renamed.group_id, first.group_id);
+        assert_eq!(renamed.inserted, 1);
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
 
     #[tokio::test]
     async fn summary_query_does_not_select_spec_json() {

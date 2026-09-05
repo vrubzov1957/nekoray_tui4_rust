@@ -9,8 +9,7 @@ use neko_domain::{
     InfoSnapshot, InstanceId, OperationId, OperationKind, OperationSnapshot, Profile, ProfileId,
     ProfileMode, PublicError, RuleAction, RuntimeCompatibility, RuntimeConnection,
     RuntimeFlowSummary, RuntimeSlot, RuntimeSnapshot, RuntimeStatus, ServerDetails, ServerId,
-    ServerPatch,
-    ServiceAction, ServiceSnapshot, SourceKind, SourceMeta, SplitRule, StatusSnapshot,
+    ServerPatch, ServiceAction, ServiceSnapshot, SourceKind, SourceMeta, SplitRule, StatusSnapshot,
     SystemProxySnapshot, SystemProxyStatus, TestStatus, TrafficPoint, TrafficScope,
 };
 use neko_import::{preview_text, source::SourceLimits};
@@ -19,7 +18,7 @@ use neko_runtime::{RuntimeHandle, ServerTestMode};
 use neko_store::{DbHandle, StoredServer, SystemProxyPersistedState};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
@@ -133,7 +132,10 @@ impl AppService {
                                 Ok(_) => {
                                     this.inner
                                         .events
-                                        .log("event", "persisted desired runtime recovered by daemon")
+                                        .log(
+                                            "event",
+                                            "persisted desired runtime recovered by daemon",
+                                        )
                                         .await
                                 }
                                 Err(err) => {
@@ -169,6 +171,7 @@ impl AppService {
             )
             .await;
         this.spawn_runtime_event_bridge();
+        this.spawn_connection_observer();
         this.spawn_traffic_collector();
         Ok(this)
     }
@@ -710,16 +713,19 @@ impl AppService {
         // and side-effect free while the application boundary handles URL/file/clipboard policy.
         // For manual/clipboard input a single URL or existing file path is treated as a source;
         // multi-line text is always parsed literally so an embedded URL cannot trigger a fetch.
-        let (body, actual_kind, actual_name, mut source_warnings) = self
+        let (body, actual_kind, actual_name, actual_url, mut source_warnings) = self
             .load_import_source(text, source_kind, source_name)
             .await?;
         let meta = SourceMeta {
             source_kind: actual_kind,
-            source_name: actual_name,
+            source_name: actual_name.clone(),
             imported_at_ms: now_ms(),
             original_format: neko_domain::ImportFormat::Mixed,
         };
         let mut preview = self.parse_import_body(body, meta).await?;
+        preview.source_kind = Some(actual_kind);
+        preview.source_name = actual_name;
+        preview.source_url = actual_url;
         if !source_warnings.is_empty() {
             source_warnings.append(&mut preview.warnings);
             preview.warnings = source_warnings;
@@ -746,7 +752,16 @@ impl AppService {
         input: &str,
         requested_kind: SourceKind,
         requested_name: Option<String>,
-    ) -> Result<(String, SourceKind, Option<String>, Vec<ImportWarning>), PublicError> {
+    ) -> Result<
+        (
+            String,
+            SourceKind,
+            Option<String>,
+            Option<String>,
+            Vec<ImportWarning>,
+        ),
+        PublicError,
+    > {
         let trimmed = input.trim();
         let single_line = !trimmed.is_empty() && !trimmed.contains('\n') && !trimmed.contains('\r');
         let wants_url = requested_kind == SourceKind::Url
@@ -775,22 +790,31 @@ impl AppService {
             }
             let (body, _, _) =
                 subscription_service::fetch(&self.inner.http, parsed.as_str(), None, None).await?;
+            let source_name = requested_name.or_else(|| Some(source_group_name_from_url(&parsed)));
+            let mut source_identity = parsed.clone();
+            source_identity.set_fragment(None);
             return Ok((
                 body,
                 SourceKind::Url,
-                requested_name.or_else(|| Some(redacted_source_label(&parsed))),
+                source_name,
+                Some(source_identity.to_string()),
                 warnings,
             ));
         }
 
         let explicit_file =
-            requested_kind == SourceKind::File || (single_line && trimmed.starts_with("file://"));
-        let implicit_file = matches!(requested_kind, SourceKind::Manual | SourceKind::Clipboard)
+            requested_kind == SourceKind::File || (single_line && is_file_url(trimmed));
+        let implicit_file = if matches!(requested_kind, SourceKind::Manual | SourceKind::Clipboard)
             && single_line
             && !trimmed.contains("://")
-            && tokio::fs::metadata(trimmed)
+        {
+            let candidate = import_path(trimmed)?;
+            tokio::fs::metadata(candidate)
                 .await
-                .is_ok_and(|meta| meta.is_file());
+                .is_ok_and(|meta| meta.is_file())
+        } else {
+            false
+        };
         if explicit_file || implicit_file {
             let path = import_path(trimmed)?;
             let metadata = tokio::fs::metadata(&path).await.map_err(|e| {
@@ -822,10 +846,20 @@ impl AppService {
                 path.file_name()
                     .map(|name| name.to_string_lossy().into_owned())
             });
-            return Ok((body, SourceKind::File, label, Vec::new()));
+            let canonical = tokio::fs::canonicalize(&path).await.unwrap_or(path);
+            let source_url = reqwest::Url::from_file_path(&canonical)
+                .ok()
+                .map(|url| url.to_string());
+            return Ok((body, SourceKind::File, label, source_url, Vec::new()));
         }
 
-        Ok((input.to_owned(), requested_kind, requested_name, Vec::new()))
+        Ok((
+            input.to_owned(),
+            requested_kind,
+            requested_name,
+            None,
+            Vec::new(),
+        ))
     }
 
     async fn parse_import_body(
@@ -864,21 +898,86 @@ impl AppService {
         let found = preview.found;
         let invalid = preview.invalid.len();
         let input_dupes = preview.duplicates_in_input;
+        let source_url = preview.source_url.clone();
+        let source_kind = preview.source_kind;
+        let source_name = preview
+            .source_name
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| "Imported".into());
+
+        if let Some(source_url) = source_url.filter(|url| !url.trim().is_empty()) {
+            if matches!(source_kind, Some(SourceKind::Url) | Some(SourceKind::File)) {
+                let servers = preview
+                    .servers
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, draft)| {
+                        StoredServer::from_draft(
+                            ServerId::new(),
+                            group_id,
+                            i64::try_from(index).unwrap_or(i64::MAX),
+                            draft,
+                        )
+                    })
+                    .collect();
+                let source_type = if source_kind == Some(SourceKind::File) {
+                    "file"
+                } else {
+                    "http"
+                };
+                let applied = self
+                    .inner
+                    .db
+                    .apply_source_import(source_name, source_url, source_type.into(), servers)
+                    .await?;
+                if self.inner.db.current_group().await? == Some(applied.group_id) {
+                    self.reload_catalog(applied.group_id, CatalogReason::Import)
+                        .await?;
+                }
+                self.inner
+                    .events
+                    .log(
+                        "success",
+                        format!(
+                            "source import applied: {} new servers{}",
+                            applied.inserted,
+                            if applied.group_created {
+                                " · subscription group created"
+                            } else {
+                                ""
+                            }
+                        ),
+                    )
+                    .await;
+                return Ok(neko_domain::ImportApplyResult {
+                    found,
+                    imported: applied.inserted,
+                    duplicates: input_dupes.saturating_add(applied.duplicates),
+                    invalid,
+                    revision: applied.revision,
+                    group_id: applied.group_id,
+                    group_created: applied.group_created,
+                    subscription_saved: true,
+                });
+            }
+        }
+
         let base_order = self
             .catalog(group_id)
             .await?
             .rows
             .last()
-            .map_or(0, |r| r.sort_order.saturating_add(1));
+            .map_or(0, |row| row.sort_order.saturating_add(1));
         let servers = preview
             .servers
             .into_iter()
             .enumerate()
-            .map(|(i, draft)| {
+            .map(|(index, draft)| {
                 StoredServer::from_draft(
                     ServerId::new(),
                     group_id,
-                    base_order.saturating_add(i64::try_from(i).unwrap_or(i64::MAX)),
+                    base_order.saturating_add(i64::try_from(index).unwrap_or(i64::MAX)),
                     draft,
                 )
             })
@@ -896,9 +995,12 @@ impl AppService {
         Ok(neko_domain::ImportApplyResult {
             found,
             imported,
-            duplicates: input_dupes + db_dupes,
+            duplicates: input_dupes.saturating_add(db_dupes),
             invalid,
             revision,
+            group_id,
+            group_created: false,
+            subscription_saved: false,
         })
     }
 
@@ -926,15 +1028,21 @@ impl AppService {
                 .log("warn", "subscription uses plain HTTP")
                 .await;
         }
-        let (body, etag, last_modified) = match subscription_service::fetch_cancellable(
-            &self.inner.http,
-            &sub.url,
-            sub.etag.as_deref(),
-            sub.last_modified.as_deref(),
-            cancellation,
-        )
-        .await
-        {
+        let source_result = if sub.source_type == "file" || sub.url.starts_with("file://") {
+            self.load_import_source(&sub.url, SourceKind::File, None)
+                .await
+                .map(|(body, _, _, _, _)| (body, None, None))
+        } else {
+            subscription_service::fetch_cancellable(
+                &self.inner.http,
+                &sub.url,
+                sub.etag.as_deref(),
+                sub.last_modified.as_deref(),
+                cancellation,
+            )
+            .await
+        };
+        let (body, etag, last_modified) = match source_result {
             Ok(value) => value,
             Err(err) => {
                 if err.code != ErrorCode::Cancelled {
@@ -1428,30 +1536,34 @@ impl AppService {
     pub async fn runtime_flows(&self) -> Result<Vec<RuntimeFlowSummary>, PublicError> {
         let runtime = self.inner.runtime.snapshot();
         let mut flows = Vec::new();
+        // TUN is the process-attribution authority for captured OS traffic. Query it before
+        // Primary so a modal shows the originating process rather than the internal bridge.
         let ports = [
             (
-                neko_domain::RuntimeSlot::Primary,
-                self.inner.cfg.app_config.controller_port,
-                runtime.applied.slots.primary,
-            ),
-            (
-                neko_domain::RuntimeSlot::Tun,
+                RuntimeSlot::Tun,
                 self.inner.cfg.app_config.controller_port.saturating_add(1),
-                runtime.applied.slots.tun,
             ),
             (
-                neko_domain::RuntimeSlot::Aux,
+                RuntimeSlot::Primary,
+                self.inner.cfg.app_config.controller_port,
+            ),
+            (
+                RuntimeSlot::Aux,
                 self.inner.cfg.app_config.controller_port.saturating_add(2),
-                runtime.applied.slots.aux,
             ),
         ];
-        for (slot, port, status) in ports {
-            if status != RuntimeStatus::Running {
+        for (slot, port) in ports {
+            if !runtime_slot_is_ready(&runtime, slot) {
                 continue;
             }
             match fetch_controller_flows(&self.inner.http, port, slot).await {
-                Ok(mut slot_flows) => flows.append(&mut slot_flows),
-                Err(err) if slot == neko_domain::RuntimeSlot::Primary => return Err(err),
+                Ok(mut slot_flows) => {
+                    if slot == RuntimeSlot::Primary {
+                        slot_flows.retain(|flow| !is_internal_tun_bridge(flow));
+                    }
+                    flows.append(&mut slot_flows);
+                }
+                Err(err) if slot == RuntimeSlot::Primary => return Err(err),
                 Err(err) => {
                     self.inner
                         .events
@@ -1467,6 +1579,7 @@ impl AppService {
                 break;
             }
         }
+        flows.sort_by_key(|flow| std::cmp::Reverse(flow.upload.saturating_add(flow.download)));
         Ok(flows)
     }
 
@@ -1658,18 +1771,26 @@ impl AppService {
             Err(error) => {
                 self.inner
                     .events
-                    .log("debug", format!("latency load failed for {}: {}", row.id, error.message))
+                    .log(
+                        "debug",
+                        format!("latency load failed for {}: {}", row.id, error.message),
+                    )
                     .await;
                 return;
             }
         };
         let previous_status = stored.summary.test_status;
         let previous_latency = stored.summary.latency_ms;
-        if matches!(&stored.compatibility, RuntimeCompatibility::Unsupported { .. }) {
-            self.patch_latency_result(row.id, TestStatus::Error, None).await;
+        if matches!(
+            &stored.compatibility,
+            RuntimeCompatibility::Unsupported { .. }
+        ) {
+            self.patch_latency_result(row.id, TestStatus::Error, None)
+                .await;
             return;
         }
-        self.patch_latency_result(row.id, TestStatus::Running, None).await;
+        self.patch_latency_result(row.id, TestStatus::Running, None)
+            .await;
         let result = self
             .inner
             .runtime
@@ -1683,7 +1804,10 @@ impl AppService {
         if let Some(error) = result.error.as_deref() {
             self.inner
                 .events
-                .log("debug", format!("latency probe failed for {}: {error}", row.id))
+                .log(
+                    "debug",
+                    format!("latency probe failed for {}: {error}", row.id),
+                )
                 .await;
         }
         let status = if result.available {
@@ -1714,7 +1838,10 @@ impl AppService {
             latency_ms: Some(latency_ms),
             ..ServerPatch::default()
         };
-        self.inner.catalog.patch(server_id, rev, patch.clone()).await;
+        self.inner
+            .catalog
+            .patch(server_id, rev, patch.clone())
+            .await;
         self.inner
             .events
             .emit(Event::ServerPatched {
@@ -1871,16 +1998,17 @@ impl AppService {
         Ok(snapshot)
     }
 
-    pub async fn start_speed_connected(
-        &self,
-        server_id: ServerId,
-    ) -> Result<OperationSnapshot, PublicError> {
-        self.start_speed_ids(
-            vec![server_id],
-            format!("server:{server_id}"),
-            "speed · current server",
-        )
-        .await
+    pub async fn start_speed_current(&self) -> Result<OperationSnapshot, PublicError> {
+        let cat = self
+            .inner
+            .catalog
+            .snapshot()
+            .await
+            .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "no active catalog"))?;
+        let group_id = cat.group_id;
+        let ids = cat.rows.into_iter().map(|row| row.id).collect::<Vec<_>>();
+        self.start_speed_ids(ids, format!("group:{group_id}"), "speed · current group")
+            .await
     }
 
     pub async fn start_speed_all(&self) -> Result<OperationSnapshot, PublicError> {
@@ -1949,7 +2077,10 @@ impl AppService {
                                 .events
                                 .log(
                                     "debug",
-                                    format!("speed probe state update failed for {server_id}: {}", error.message),
+                                    format!(
+                                        "speed probe state update failed for {server_id}: {}",
+                                        error.message
+                                    ),
                                 )
                                 .await;
                         }
@@ -2024,7 +2155,8 @@ impl AppService {
     }
 
     pub async fn speed_connected(&self, server_id: ServerId) -> Result<(), PublicError> {
-        self.probe_speed_server(server_id, CancellationToken::new()).await
+        self.probe_speed_server(server_id, CancellationToken::new())
+            .await
     }
 
     async fn probe_speed_server(
@@ -2041,7 +2173,10 @@ impl AppService {
         let previous_status = stored.summary.test_status;
         let previous_down = stored.summary.speed_down_mbps;
         let previous_up = stored.summary.speed_up_mbps;
-        if matches!(&stored.compatibility, RuntimeCompatibility::Unsupported { .. }) {
+        if matches!(
+            &stored.compatibility,
+            RuntimeCompatibility::Unsupported { .. }
+        ) {
             self.patch_speed_result(server_id, TestStatus::Error, None, None)
                 .await?;
             return Ok(());
@@ -2061,7 +2196,10 @@ impl AppService {
         if let Some(error) = result.error.as_deref() {
             self.inner
                 .events
-                .log("debug", format!("speed probe failed for {server_id}: {error}"))
+                .log(
+                    "debug",
+                    format!("speed probe failed for {server_id}: {error}"),
+                )
                 .await;
         }
         if let Some(latency_ms) = result.latency_ms {
@@ -2100,7 +2238,10 @@ impl AppService {
             speed_up_mbps: Some(up_mbps),
             ..ServerPatch::default()
         };
-        self.inner.catalog.patch(server_id, rev, patch.clone()).await;
+        self.inner
+            .catalog
+            .patch(server_id, rev, patch.clone())
+            .await;
         self.inner
             .events
             .emit(Event::ServerPatched {
@@ -2702,16 +2843,114 @@ impl AppService {
         });
     }
 
+    fn spawn_connection_observer(&self) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            // The reference implementation emits one semantic `conn:` event per Clash
+            // connection identity. Primary/TUN use the reference 2s cadence here; AUX process
+            // attribution piggybacks the existing 250ms accounting snapshot below so we do not
+            // decode the same potentially large /connections payload twice. The Connections
+            // modal remains the 1s on-demand live-flow surface.
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+            let mut generation = u64::MAX;
+            let mut seen: HashMap<RuntimeSlot, HashSet<String>> = HashMap::new();
+            let mut last_error: HashMap<RuntimeSlot, Instant> = HashMap::new();
+            loop {
+                interval.tick().await;
+                let runtime = this.inner.runtime.snapshot();
+                if runtime.applied.generation != generation {
+                    generation = runtime.applied.generation;
+                    seen.clear();
+                    last_error.clear();
+                }
+                let slots = [
+                    (
+                        RuntimeSlot::Tun,
+                        this.inner.cfg.app_config.controller_port.saturating_add(1),
+                    ),
+                    (
+                        RuntimeSlot::Primary,
+                        this.inner.cfg.app_config.controller_port,
+                    ),
+                ];
+                let mut any_ready = false;
+                for (slot, port) in slots {
+                    if !runtime_slot_is_ready(&runtime, slot) {
+                        seen.remove(&slot);
+                        continue;
+                    }
+                    any_ready = true;
+                    let flows = match fetch_controller_flows(&this.inner.http, port, slot).await {
+                        Ok(flows) => flows,
+                        Err(error) => {
+                            let should_log = last_error
+                                .get(&slot)
+                                .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(5));
+                            if should_log {
+                                this.inner
+                                    .events
+                                    .log(
+                                        "debug",
+                                        format!(
+                                            "connection attribution unavailable for {slot:?}: {}",
+                                            error.message
+                                        ),
+                                    )
+                                    .await;
+                                last_error.insert(slot, Instant::now());
+                            }
+                            continue;
+                        }
+                    };
+                    last_error.remove(&slot);
+                    let mut new_lines = Vec::new();
+                    {
+                        let slot_seen = seen.entry(slot).or_default();
+                        let mut current = HashSet::with_capacity(flows.len());
+                        for flow in flows {
+                            let id = if flow.id.trim().is_empty() {
+                                stable_flow_id(&flow)
+                            } else {
+                                flow.id.clone()
+                            };
+                            if id.is_empty() {
+                                continue;
+                            }
+                            current.insert(id.clone());
+                            if slot_seen.insert(id) {
+                                if let Some(line) = connection_log_line(&flow) {
+                                    new_lines.push(line);
+                                }
+                            }
+                        }
+                        if slot_seen.len() > 2048 {
+                            slot_seen.retain(|id| current.contains(id));
+                        }
+                    }
+                    for line in new_lines {
+                        this.inner.events.log("event", line).await;
+                    }
+                }
+                if !any_ready {
+                    seen.clear();
+                }
+            }
+        });
+    }
+
     fn spawn_traffic_collector(&self) {
         let this = self.clone();
         tokio::spawn(async move {
             // Controller traffic counters are cumulative. UI samples stay at 250 ms, while
             // persistent per-server totals are coalesced and flushed every 30 seconds as required
             // by the handbook. TUN is chained through Primary, so it is intentionally not added a
-            // second time. AUX is attributed by the deterministic aux-socks-in-N/aux-proxy-N tags.
+            // second time. AUX is attributed by the deterministic aux-socks-in-N/aux-proxy-N
+            // tags; the same snapshot also feeds bounded semantic process-attribution events.
             let mut previous_root: Option<(u64, u64, u64, u64)> = None;
             let mut pending: HashMap<ServerId, (u64, u64)> = HashMap::new();
             let mut aux_previous: HashMap<String, (ServerId, u64, u64)> = HashMap::new();
+            let mut aux_seen: HashSet<String> = HashSet::new();
+            let mut last_aux_error: Option<Instant> = None;
             let mut generation = 0u64;
             let mut last_flush = Instant::now();
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
@@ -2726,11 +2965,15 @@ impl AppService {
                     generation = runtime.applied.generation;
                     previous_root = None;
                     aux_previous.clear();
+                    aux_seen.clear();
+                    last_aux_error = None;
                 }
 
                 if runtime.applied.slots.primary != RuntimeStatus::Running {
                     previous_root = None;
                     aux_previous.clear();
+                    aux_seen.clear();
+                    last_aux_error = None;
                     if !pending.is_empty() {
                         flush_traffic_accounting(&this, &mut pending).await;
                     }
@@ -2743,20 +2986,51 @@ impl AppService {
                     this.inner.cfg.app_config.controller_port,
                 )
                 .await;
-                let aux = if runtime.applied.slots.aux == RuntimeStatus::Running {
-                    fetch_controller_totals(
+                let aux_running = runtime.applied.slots.aux == RuntimeStatus::Running;
+                let aux_process_ready = runtime_slot_is_ready(&runtime, RuntimeSlot::Aux);
+                if !aux_process_ready {
+                    aux_seen.clear();
+                }
+                let aux_snapshot = if aux_running {
+                    match fetch_aux_controller_snapshot(
                         &this.inner.http,
                         this.inner.cfg.app_config.controller_port.saturating_add(2),
                     )
                     .await
-                    .ok()
+                    {
+                        Ok(snapshot) => {
+                            last_aux_error = None;
+                            Some(snapshot)
+                        }
+                        Err(error) => {
+                            let should_log = last_aux_error
+                                .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(5));
+                            if should_log {
+                                this.inner
+                                    .events
+                                    .log(
+                                        "debug",
+                                        format!(
+                                            "AUX traffic/process attribution unavailable: {}",
+                                            error.message
+                                        ),
+                                    )
+                                    .await;
+                                last_aux_error = Some(Instant::now());
+                            }
+                            None
+                        }
+                    }
                 } else {
+                    last_aux_error = None;
                     None
                 };
                 let Ok((primary_up, primary_down)) = primary else {
                     continue;
                 };
-                let (aux_up, aux_down) = aux.unwrap_or((0, 0));
+                let (aux_up, aux_down) = aux_snapshot.as_ref().map_or((0, 0), |snapshot| {
+                    (snapshot.upload_total, snapshot.download_total)
+                });
                 let sample = (primary_up, primary_down, aux_up, aux_down);
                 if let Some((primary_prev, primary_down_prev, aux_prev, aux_down_prev)) =
                     previous_root.replace(sample)
@@ -2812,64 +3086,64 @@ impl AppService {
                     }
                 }
 
-                if runtime.applied.slots.aux == RuntimeStatus::Running {
+                if aux_running {
                     let aux_connections = runtime
                         .applied
                         .connections
                         .iter()
                         .filter(|connection| !connection.primary)
+                        .map(|connection| connection.server_id)
                         .collect::<Vec<_>>();
-                    if !aux_connections.is_empty() {
-                        match fetch_aux_connection_counters(
-                            &this.inner.http,
-                            this.inner.cfg.app_config.controller_port.saturating_add(2),
-                        )
-                        .await
-                        {
-                            Ok(counters) => {
-                                let mut observed = HashMap::new();
-                                for counter in counters {
-                                    let Some(connection) =
-                                        aux_connections.get(counter.aux_index.saturating_sub(1))
-                                    else {
-                                        continue;
-                                    };
-                                    let server_id = connection.server_id;
-                                    if let Some((previous_server, previous_up, previous_down)) =
-                                        aux_previous.get(&counter.connection_id).copied()
-                                    {
-                                        if previous_server == server_id {
-                                            add_pending_traffic(
-                                                &mut pending,
-                                                server_id,
-                                                counter.upload.saturating_sub(previous_up),
-                                                counter.download.saturating_sub(previous_down),
-                                            );
-                                        }
+                    if let Some(snapshot) = aux_snapshot {
+                        let mut observed = HashMap::new();
+                        let mut current = HashSet::with_capacity(snapshot.connections.len());
+                        let mut new_lines = Vec::new();
+                        for sample in snapshot.connections {
+                            let connection_id = sample.flow.id.clone();
+                            if !connection_id.is_empty() {
+                                current.insert(connection_id.clone());
+                                if aux_process_ready && aux_seen.insert(connection_id.clone()) {
+                                    if let Some(line) = connection_log_line(&sample.flow) {
+                                        new_lines.push(line);
                                     }
-                                    observed.insert(
-                                        counter.connection_id,
-                                        (server_id, counter.upload, counter.download),
+                                }
+                            }
+                            let Some(aux_index) = sample.aux_index else {
+                                continue;
+                            };
+                            let Some(server_id) =
+                                aux_connections.get(aux_index.saturating_sub(1)).copied()
+                            else {
+                                continue;
+                            };
+                            if let Some((previous_server, previous_up, previous_down)) =
+                                aux_previous.get(&connection_id).copied()
+                            {
+                                if previous_server == server_id {
+                                    add_pending_traffic(
+                                        &mut pending,
+                                        server_id,
+                                        sample.flow.upload.saturating_sub(previous_up),
+                                        sample.flow.download.saturating_sub(previous_down),
                                     );
                                 }
-                                aux_previous = observed;
                             }
-                            Err(error) => {
-                                this.inner
-                                    .events
-                                    .log(
-                                        "debug",
-                                        format!(
-                                            "AUX traffic attribution unavailable: {}",
-                                            error.message
-                                        ),
-                                    )
-                                    .await
-                            }
+                            observed.insert(
+                                connection_id,
+                                (server_id, sample.flow.upload, sample.flow.download),
+                            );
+                        }
+                        if aux_seen.len() > 2048 {
+                            aux_seen.retain(|id| current.contains(id));
+                        }
+                        aux_previous = observed;
+                        for line in new_lines {
+                            this.inner.events.log("event", line).await;
                         }
                     }
                 } else {
                     aux_previous.clear();
+                    aux_seen.clear();
                 }
 
                 if last_flush.elapsed() >= std::time::Duration::from_secs(30) {
@@ -2882,11 +3156,16 @@ impl AppService {
 }
 
 #[derive(Debug)]
-struct AuxConnectionCounter {
-    connection_id: String,
-    aux_index: usize,
-    upload: u64,
-    download: u64,
+struct AuxConnectionSample {
+    flow: RuntimeFlowSummary,
+    aux_index: Option<usize>,
+}
+
+#[derive(Debug)]
+struct AuxControllerSnapshot {
+    upload_total: u64,
+    download_total: u64,
+    connections: Vec<AuxConnectionSample>,
 }
 
 fn add_pending_traffic(
@@ -2961,22 +3240,22 @@ async fn flush_traffic_accounting(app: &AppService, pending: &mut HashMap<Server
     }
 }
 
-async fn fetch_aux_connection_counters(
+async fn fetch_aux_controller_snapshot(
     client: &reqwest::Client,
     port: u16,
-) -> Result<Vec<AuxConnectionCounter>, PublicError> {
+) -> Result<AuxControllerSnapshot, PublicError> {
     let url = format!("http://127.0.0.1:{port}/connections");
     let response = client
         .get(url)
         .timeout(std::time::Duration::from_millis(800))
         .send()
         .await
-        .map_err(|e| {
+        .map_err(|error| {
             PublicError::new(
                 ErrorCode::ExternalProcessFailed,
                 "sing-box AUX connection accounting query failed",
             )
-            .detail(e.to_string())
+            .detail(error.to_string())
         })?;
     if !response.status().is_success() {
         return Err(PublicError::new(
@@ -2984,63 +3263,51 @@ async fn fetch_aux_connection_counters(
             "sing-box AUX controller returned an accounting error",
         ));
     }
-    let payload: serde_json::Value = response.json().await.map_err(|e| {
+    let payload: serde_json::Value = response.json().await.map_err(|error| {
         PublicError::new(
             ErrorCode::ExternalProcessFailed,
             "invalid sing-box AUX accounting response",
         )
-        .detail(e.to_string())
+        .detail(error.to_string())
     })?;
+    let upload_total = payload
+        .get("uploadTotal")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let download_total = payload
+        .get("downloadTotal")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
     let Some(items) = payload
         .get("connections")
         .and_then(serde_json::Value::as_array)
     else {
-        return Ok(Vec::new());
-    };
-    let mut out = Vec::with_capacity(items.len().min(4096));
-    for connection in items.iter().take(4096) {
-        let metadata = connection
-            .get("metadata")
-            .unwrap_or(&serde_json::Value::Null);
-        let type_tag = json_string(metadata, "type").unwrap_or_default();
-        let chains = connection
-            .get("chains")
-            .and_then(serde_json::Value::as_array)
-            .map_or_else(Vec::new, |values| {
-                values
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .take(16)
-                    .collect::<Vec<_>>()
-            });
-        let aux_index = parse_aux_runtime_index(&type_tag)
-            .or_else(|| chains.iter().find_map(|tag| parse_aux_runtime_index(tag)));
-        let Some(aux_index) = aux_index else {
-            continue;
-        };
-        let connection_id = json_string(connection, "id")
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| {
-                format!(
-                    "aux-{aux_index}-{}-{}",
-                    json_string(metadata, "sourceIP").unwrap_or_default(),
-                    json_string(metadata, "sourcePort").unwrap_or_default()
-                )
-            });
-        out.push(AuxConnectionCounter {
-            connection_id,
-            aux_index,
-            upload: connection
-                .get("upload")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0),
-            download: connection
-                .get("download")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0),
+        return Ok(AuxControllerSnapshot {
+            upload_total,
+            download_total,
+            connections: Vec::new(),
         });
+    };
+
+    let mut connections = Vec::with_capacity(items.len().min(4096));
+    for connection in items.iter().take(4096) {
+        let flow = parse_runtime_flow(connection, RuntimeSlot::Aux);
+        let aux_index = flow
+            .inbound
+            .as_deref()
+            .and_then(parse_aux_runtime_index)
+            .or_else(|| {
+                flow.chains
+                    .iter()
+                    .find_map(|tag| parse_aux_runtime_index(tag))
+            });
+        connections.push(AuxConnectionSample { flow, aux_index });
     }
-    Ok(out)
+    Ok(AuxControllerSnapshot {
+        upload_total,
+        download_total,
+        connections,
+    })
 }
 
 fn parse_aux_runtime_index(value: &str) -> Option<usize> {
@@ -3060,20 +3327,20 @@ fn parse_aux_runtime_index(value: &str) -> Option<usize> {
 async fn fetch_controller_flows(
     client: &reqwest::Client,
     port: u16,
-    slot: neko_domain::RuntimeSlot,
+    slot: RuntimeSlot,
 ) -> Result<Vec<RuntimeFlowSummary>, PublicError> {
     let url = format!("http://127.0.0.1:{port}/connections");
     let response = client
         .get(url)
-        .timeout(std::time::Duration::from_millis(500))
+        .timeout(std::time::Duration::from_millis(1_200))
         .send()
         .await
-        .map_err(|e| {
+        .map_err(|error| {
             PublicError::new(
                 ErrorCode::ExternalProcessFailed,
                 "sing-box controller flow query failed",
             )
-            .detail(e.to_string())
+            .detail(error.to_string())
         })?;
     if !response.status().is_success() {
         return Err(PublicError::new(
@@ -3081,12 +3348,12 @@ async fn fetch_controller_flows(
             "sing-box controller returned an error while reading flows",
         ));
     }
-    let payload: serde_json::Value = response.json().await.map_err(|e| {
+    let payload: serde_json::Value = response.json().await.map_err(|error| {
         PublicError::new(
             ErrorCode::ExternalProcessFailed,
             "invalid sing-box controller flow response",
         )
-        .detail(e.to_string())
+        .detail(error.to_string())
     })?;
     let Some(items) = payload
         .get("connections")
@@ -3096,49 +3363,163 @@ async fn fetch_controller_flows(
     };
     let mut out = Vec::with_capacity(items.len().min(512));
     for connection in items.iter().take(512) {
-        let metadata = connection
-            .get("metadata")
-            .unwrap_or(&serde_json::Value::Null);
-        let source_ip = json_string(metadata, "sourceIP");
-        let source_port = json_string(metadata, "sourcePort");
-        let destination_ip = json_string(metadata, "destinationIP");
-        let destination_port = json_string(metadata, "destinationPort");
-        let source = join_host_port(source_ip.as_deref(), source_port.as_deref());
-        let destination = join_host_port(destination_ip.as_deref(), destination_port.as_deref());
-        let host = json_string(metadata, "host").filter(|v| !v.is_empty());
-        let process = json_string(metadata, "processPath")
-            .or_else(|| json_string(metadata, "process"))
-            .filter(|v| !v.is_empty());
-        let chains = connection
-            .get("chains")
-            .and_then(serde_json::Value::as_array)
-            .map_or_else(Vec::new, |values| {
-                values
-                    .iter()
-                    .filter_map(|value| value.as_str().map(str::to_owned))
-                    .take(16)
-                    .collect()
-            });
-        out.push(RuntimeFlowSummary {
-            id: json_string(connection, "id").unwrap_or_else(|| "-".into()),
-            slot,
-            network: json_string(metadata, "network"),
-            source,
-            destination,
-            host,
-            process,
-            upload: connection
-                .get("upload")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0),
-            download: connection
-                .get("download")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0),
-            chains,
-        });
+        out.push(parse_runtime_flow(connection, slot));
     }
     Ok(out)
+}
+
+fn parse_runtime_flow(connection: &serde_json::Value, slot: RuntimeSlot) -> RuntimeFlowSummary {
+    let metadata = connection
+        .get("metadata")
+        .unwrap_or(&serde_json::Value::Null);
+    let source_ip = json_string(metadata, "sourceIP");
+    let source_port = json_string(metadata, "sourcePort");
+    let destination_ip = json_string(metadata, "destinationIP");
+    let destination_port = json_string(metadata, "destinationPort");
+    let source = join_host_port(source_ip.as_deref(), source_port.as_deref());
+    let destination = join_host_port(destination_ip.as_deref(), destination_port.as_deref());
+    let host = json_string(metadata, "host").filter(|value| !value.is_empty());
+    let process = json_string(metadata, "process")
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            json_string(metadata, "processPath").and_then(|value| process_path_basename(&value))
+        });
+    let inbound = json_string(metadata, "type").and_then(|value| inbound_tag(&value));
+    let rule = json_string(connection, "rule")
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| {
+            json_string(connection, "rulePayload")
+                .filter(|payload| !payload.trim().is_empty())
+                .map_or(value.clone(), |payload| format!("{value}:{payload}"))
+        });
+    let chains = connection
+        .get("chains")
+        .and_then(serde_json::Value::as_array)
+        .map_or_else(Vec::new, |values| {
+            values
+                .iter()
+                .filter_map(|value| value.as_str().map(str::to_owned))
+                .take(16)
+                .collect()
+        });
+    let mut flow = RuntimeFlowSummary {
+        id: json_string(connection, "id").unwrap_or_default(),
+        slot,
+        network: json_string(metadata, "network"),
+        source,
+        destination,
+        host,
+        process,
+        inbound,
+        rule,
+        upload: connection
+            .get("upload")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        download: connection
+            .get("download")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        chains,
+    };
+    if flow.id.trim().is_empty() {
+        flow.id = stable_flow_id(&flow);
+    }
+    flow
+}
+
+fn process_path_basename(value: &str) -> Option<String> {
+    let normalized = value.trim().replace('\\', "/");
+    normalized
+        .rsplit('/')
+        .next()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn inbound_tag(value: &str) -> Option<String> {
+    value
+        .trim()
+        .rsplit('/')
+        .next()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn stable_flow_id(flow: &RuntimeFlowSummary) -> String {
+    format!(
+        "{:?}|{}|{}|{}|{}|{}|{}",
+        flow.slot,
+        flow.network.as_deref().unwrap_or(""),
+        flow.inbound.as_deref().unwrap_or(""),
+        flow.source.as_deref().unwrap_or(""),
+        flow.destination.as_deref().unwrap_or(""),
+        flow.host.as_deref().unwrap_or(""),
+        flow.process.as_deref().unwrap_or("")
+    )
+}
+
+fn is_internal_tun_bridge(flow: &RuntimeFlowSummary) -> bool {
+    flow.slot == RuntimeSlot::Primary && flow.inbound.as_deref() == Some("tun-bridge-in")
+}
+
+fn connection_log_line(flow: &RuntimeFlowSummary) -> Option<String> {
+    if is_internal_tun_bridge(flow) {
+        return None;
+    }
+    let target = connection_target(flow)?;
+    let process = flow
+        .process
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .or(flow.source.as_deref())
+        .unwrap_or("unknown-source");
+    let mut parts = vec![
+        "conn:".to_owned(),
+        process.to_owned(),
+        "->".to_owned(),
+        target,
+    ];
+    if !flow.chains.is_empty() {
+        parts.push("via".into());
+        parts.push(flow.chains.join(" > "));
+    }
+    if let Some(rule) = flow
+        .rule
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        parts.push(format!("rule={rule}"));
+    }
+    Some(parts.join(" "))
+}
+
+fn connection_target(flow: &RuntimeFlowSummary) -> Option<String> {
+    if let Some(host) = flow
+        .host
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        if let Some(destination) = flow.destination.as_deref() {
+            if let Some((_, port)) = destination.rsplit_once(':') {
+                let port = port.trim_matches(']');
+                if port.parse::<u16>().is_ok() {
+                    return Some(if host.contains(':') {
+                        format!("[{host}]:{port}")
+                    } else {
+                        format!("{host}:{port}")
+                    });
+                }
+            }
+        }
+        return Some(host.to_owned());
+    }
+    flow.destination
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned)
 }
 
 fn json_string(value: &serde_json::Value, key: &str) -> Option<String> {
@@ -3205,8 +3586,14 @@ async fn fetch_controller_totals(
     Ok((payload.upload_total, payload.download_total))
 }
 
+fn is_file_url(value: &str) -> bool {
+    value
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+}
+
 fn import_path(value: &str) -> Result<PathBuf, PublicError> {
-    if value.starts_with("file://") {
+    if is_file_url(value) {
         let url = reqwest::Url::parse(value).map_err(|e| {
             PublicError::new(ErrorCode::InvalidArgument, "invalid file URL").detail(e.to_string())
         })?;
@@ -3217,16 +3604,22 @@ fn import_path(value: &str) -> Result<PathBuf, PublicError> {
             )
         });
     }
+    if let Some(rest) = value.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return Ok(Path::new(&home).join(rest));
+        }
+    }
     Ok(Path::new(value).to_path_buf())
 }
 
-fn redacted_source_label(url: &reqwest::Url) -> String {
-    let mut safe = url.clone();
-    let _ = safe.set_username("");
-    let _ = safe.set_password(None);
-    safe.set_query(None);
-    safe.set_fragment(None);
-    safe.to_string()
+fn source_group_name_from_url(url: &reqwest::Url) -> String {
+    if let Some(segment) = url
+        .path_segments()
+        .and_then(|segments| segments.filter(|segment| !segment.is_empty()).last())
+    {
+        return segment.to_owned();
+    }
+    url.host_str().unwrap_or("Imported").to_owned()
 }
 
 fn rollback_proxy_enable(
@@ -3319,4 +3712,87 @@ fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |v| i64::try_from(v.as_millis()).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flow(slot: RuntimeSlot) -> RuntimeFlowSummary {
+        RuntimeFlowSummary {
+            id: String::new(),
+            slot,
+            network: Some("tcp".into()),
+            source: Some("127.0.0.1:50123".into()),
+            destination: Some("1.1.1.1:443".into()),
+            host: Some("example.com".into()),
+            process: Some("gh (user)".into()),
+            inbound: Some("tun-in".into()),
+            rule: Some("final:proxy".into()),
+            upload: 10,
+            download: 20,
+            chains: vec!["proxy".into()],
+        }
+    }
+
+    #[test]
+    fn process_path_falls_back_to_basename() {
+        assert_eq!(
+            process_path_basename(r"C:\Program Files\GitHub CLI\gh.exe").as_deref(),
+            Some("gh.exe")
+        );
+        assert_eq!(
+            process_path_basename("/usr/bin/curl").as_deref(),
+            Some("curl")
+        );
+    }
+
+    #[test]
+    fn semantic_connection_log_preserves_process_target_chain_and_rule() {
+        let item = flow(RuntimeSlot::Tun);
+        let line = connection_log_line(&item).expect("connection line");
+        assert!(line.contains("conn: gh (user) -> example.com:443"));
+        assert!(line.contains("via proxy"));
+        assert!(line.contains("rule=final:proxy"));
+        assert!(!stable_flow_id(&item).is_empty());
+    }
+
+    #[test]
+    fn primary_tun_bridge_is_not_double_logged() {
+        let mut item = flow(RuntimeSlot::Primary);
+        item.inbound = Some("tun-bridge-in".into());
+        assert!(is_internal_tun_bridge(&item));
+        assert!(connection_log_line(&item).is_none());
+    }
+
+    #[test]
+    fn clash_flow_parser_maps_process_path_inbound_and_rule() {
+        let raw = serde_json::json!({
+            "id": "",
+            "metadata": {
+                "network": "tcp",
+                "type": "socks/aux-socks-in-2",
+                "sourceIP": "127.0.0.1",
+                "sourcePort": "50123",
+                "destinationIP": "1.1.1.1",
+                "destinationPort": "443",
+                "host": "example.com",
+                "processPath": "/usr/bin/curl"
+            },
+            "chains": ["aux-proxy-2"],
+            "rule": "final",
+            "rulePayload": "proxy",
+            "upload": 10,
+            "download": 20
+        });
+        let parsed = parse_runtime_flow(&raw, RuntimeSlot::Aux);
+        assert_eq!(parsed.process.as_deref(), Some("curl"));
+        assert_eq!(parsed.inbound.as_deref(), Some("aux-socks-in-2"));
+        assert_eq!(parsed.rule.as_deref(), Some("final:proxy"));
+        assert!(!parsed.id.is_empty());
+        assert_eq!(
+            parsed.inbound.as_deref().and_then(parse_aux_runtime_index),
+            Some(2)
+        );
+    }
 }
