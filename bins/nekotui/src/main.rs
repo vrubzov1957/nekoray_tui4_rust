@@ -8,7 +8,9 @@ use neko_runtime::{RuntimeManager, SingBoxResolver};
 use neko_store::DbHandle;
 use serde::Deserialize;
 use std::{
+    fs::OpenOptions,
     path::{Path, PathBuf},
+    sync::Mutex,
     time::Duration,
 };
 
@@ -68,9 +70,10 @@ struct DaemonRecord {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    init_tracing();
     let paths = AppPaths::resolve().map_err(anyhow::Error::msg)?;
     paths.ensure().map_err(anyhow::Error::msg)?;
+    let interactive = cli.command.is_none() && !cli.self_check;
+    init_tracing(&paths, interactive)?;
 
     if cli.self_check {
         return self_check(&paths).await;
@@ -236,12 +239,57 @@ fn install_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn init_tracing() {
+fn init_tracing(paths: &AppPaths, interactive: bool) -> Result<()> {
     let filter = std::env::var("NEKOTUI_LOG").unwrap_or_else(|_| "info".into());
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .try_init();
+    if interactive {
+        // Never let tracing write to the terminal while Ratatui owns the alternate screen. The
+        // sing-box supervisor has a separate bounded public-log bridge for the event pane; this
+        // file keeps the full redacted tracing stream for diagnostics.
+        let path = paths.log_dir.join("nekotui.log");
+        rotate_log_on_start(&path).context("rotate interactive log")?;
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .with_context(|| format!("open interactive log {}", path.display()))?;
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .with_ansi(false)
+            .with_writer(Mutex::new(file))
+            .try_init()
+            .map_err(|error| anyhow::anyhow!("initialize file tracing: {error}"))?;
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .try_init()
+            .map_err(|error| anyhow::anyhow!("initialize stderr tracing: {error}"))?;
+    }
+    Ok(())
+}
+
+fn rotate_log_on_start(path: &Path) -> std::io::Result<()> {
+    const MAX_BYTES: u64 = 10 * 1024 * 1024;
+    const KEEP_ROTATED: usize = 4;
+    if std::fs::metadata(path).map_or(true, |metadata| metadata.len() < MAX_BYTES) {
+        return Ok(());
+    }
+    for index in (1..=KEEP_ROTATED).rev() {
+        let from = if index == 1 {
+            path.to_path_buf()
+        } else {
+            path.with_extension(format!("log.{}", index - 1))
+        };
+        let to = path.with_extension(format!("log.{index}"));
+        if index == KEEP_ROTATED {
+            let _ = std::fs::remove_file(&to);
+        }
+        if from.exists() {
+            std::fs::rename(from, to)?;
+        }
+    }
+    Ok(())
 }
 
 async fn self_check(paths: &AppPaths) -> Result<()> {

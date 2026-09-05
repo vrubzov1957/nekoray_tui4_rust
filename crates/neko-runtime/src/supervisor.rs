@@ -1,4 +1,9 @@
-use crate::{plan::SlotPlan, recovery::RuntimeJournalRecord, singbox::validate_config};
+use crate::{
+    plan::SlotPlan,
+    recovery::RuntimeJournalRecord,
+    runtime_log::{RuntimeLogLine, RuntimeLogStream},
+    singbox::validate_config,
+};
 use neko_domain::{ErrorCode, InstanceId, PublicError, RuntimeSlot};
 use neko_platform::{ProcessIdentity, elevation};
 use std::{
@@ -10,6 +15,7 @@ use tokio::{
     io::{AsyncBufReadExt, BufReader},
     net::TcpStream,
     process::{Child, Command},
+    sync::broadcast,
     task::JoinHandle,
 };
 
@@ -56,7 +62,12 @@ pub struct RunningSlot {
 }
 
 impl RunningSlot {
-    pub async fn start(binary: &Path, dir: &Path, plan: &SlotPlan) -> Result<Self, PublicError> {
+    pub async fn start(
+        binary: &Path,
+        dir: &Path,
+        plan: &SlotPlan,
+        log_tx: &broadcast::Sender<RuntimeLogLine>,
+    ) -> Result<Self, PublicError> {
         std::fs::create_dir_all(dir).map_err(io)?;
         #[cfg(unix)]
         {
@@ -129,14 +140,25 @@ impl RunningSlot {
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        let slot = plan.slot;
+        let stdout_log_tx = log_tx.clone();
+        let stderr_log_tx = log_tx.clone();
         // Drain both pipes concurrently. Reading stdout to EOF before stderr can deadlock a noisy
-        // sing-box process when the other OS pipe fills while the process is still alive.
+        // sing-box process when the other OS pipe fills while the process is still alive. Runtime
+        // lines are also sent through the bounded public-log bridge; tracing remains the file-log
+        // destination and must never write over the alternate-screen TUI.
         let log_task = Some(tokio::spawn(async move {
             let stdout_loop = async move {
                 if let Some(stream) = stdout {
                     let mut lines = BufReader::new(stream).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
-                        tracing::info!(target:"sing-box", stream="stdout", message=%redact(&line));
+                        let message = redact(&line);
+                        tracing::info!(target:"sing-box", stream="stdout", message=%message);
+                        let _ = stdout_log_tx.send(RuntimeLogLine {
+                            slot,
+                            stream: RuntimeLogStream::Stdout,
+                            message,
+                        });
                     }
                 }
             };
@@ -144,7 +166,13 @@ impl RunningSlot {
                 if let Some(stream) = stderr {
                     let mut lines = BufReader::new(stream).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
-                        tracing::info!(target:"sing-box", stream="stderr", message=%redact(&line));
+                        let message = redact(&line);
+                        tracing::info!(target:"sing-box", stream="stderr", message=%message);
+                        let _ = stderr_log_tx.send(RuntimeLogLine {
+                            slot,
+                            stream: RuntimeLogStream::Stderr,
+                            message,
+                        });
                     }
                 }
             };

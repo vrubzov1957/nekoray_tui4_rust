@@ -1,6 +1,7 @@
 use crate::{
     plan::RuntimePlan,
     recovery::RuntimeJournalRecord,
+    runtime_log::RuntimeLogLine,
     singbox::{CompileInput, SingBoxInfo, compile_plan},
     supervisor::{RunningSlot, prevalidate_slot},
     tester::{ServerTestMode, ServerTestResult, ServerTester},
@@ -15,16 +16,18 @@ use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
 };
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 const RUNTIME_QUEUE: usize = 64;
+const RUNTIME_LOG_QUEUE: usize = 512;
 
 #[derive(Debug, Clone)]
 pub struct RuntimeHandle {
     tx: mpsc::Sender<Command>,
     rx: watch::Receiver<RuntimeSnapshot>,
     journal_rx: watch::Receiver<Vec<RuntimeJournalRecord>>,
+    log_tx: broadcast::Sender<RuntimeLogLine>,
     tester: ServerTester,
 }
 
@@ -66,6 +69,8 @@ impl RuntimeManager {
         };
         let (wtx, wrx) = watch::channel(initial.clone());
         let (journal_tx, journal_rx) = watch::channel(Vec::<RuntimeJournalRecord>::new());
+        let (log_tx, _) = broadcast::channel(RUNTIME_LOG_QUEUE);
+        let runtime_log_tx = log_tx.clone();
         tokio::spawn(async move {
             let mut primary: Option<RunningSlot> = None;
             let mut tun: Option<RunningSlot> = None;
@@ -99,6 +104,7 @@ impl RuntimeManager {
                                     socks_port,
                                     controller_port,
                                     linux_auto_redirect,
+                                    &runtime_log_tx,
                                 )
                                 .await;
                                 let reply_result = match result {
@@ -149,6 +155,7 @@ impl RuntimeManager {
             tx,
             rx: wrx,
             journal_rx,
+            log_tx,
             tester,
         }
     }
@@ -166,6 +173,9 @@ impl RuntimeHandle {
     }
     pub fn journal_snapshot(&self) -> Vec<RuntimeJournalRecord> {
         self.journal_rx.borrow().clone()
+    }
+    pub fn subscribe_logs(&self) -> broadcast::Receiver<RuntimeLogLine> {
+        self.log_tx.subscribe()
     }
     pub async fn test_server(
         &self,
@@ -256,6 +266,7 @@ async fn apply(
     socks_port: u16,
     controller_port: u16,
     linux_auto_redirect: bool,
+    log_tx: &broadcast::Sender<RuntimeLogLine>,
 ) -> Result<RuntimeSnapshot, ApplyFailure> {
     let requested = desired.clone();
     if current.applied.generation > 0 && desired.generation <= current.applied.generation {
@@ -358,6 +369,7 @@ async fn apply(
         plan.primary.as_ref(),
         &sing.path,
         &paths.runtime_dir.join("primary"),
+        log_tx,
     )
     .await
     {
@@ -368,6 +380,7 @@ async fn apply(
         plan.aux.as_ref(),
         &sing.path,
         &paths.runtime_dir.join("aux"),
+        log_tx,
     )
     .await
     {
@@ -378,6 +391,7 @@ async fn apply(
         plan.tun.as_ref(),
         &sing.path,
         &paths.runtime_dir.join("tun"),
+        log_tx,
     )
     .await
     .err();
@@ -626,6 +640,7 @@ async fn apply_slot(
     plan: Option<&crate::plan::SlotPlan>,
     binary: &std::path::Path,
     dir: &std::path::Path,
+    log_tx: &broadcast::Sender<RuntimeLogLine>,
 ) -> Result<(), PublicError> {
     match (plan, slot.as_ref()) {
         (None, None) => Ok(()),
@@ -642,14 +657,14 @@ async fn apply_slot(
             if let Some(old) = slot.take() {
                 old.stop().await?;
             }
-            match RunningSlot::start(binary, dir, candidate).await {
+            match RunningSlot::start(binary, dir, candidate, log_tx).await {
                 Ok(running) => {
                     *slot = Some(running);
                     Ok(())
                 }
                 Err(start_error) => {
                     if let Some(previous_plan) = previous_plan {
-                        match RunningSlot::start(binary, dir, &previous_plan).await {
+                        match RunningSlot::start(binary, dir, &previous_plan, log_tx).await {
                             Ok(restored) => {
                                 *slot = Some(restored);
                                 Err(start_error.detail("new slot failed after preflight; previous validated slot was restored"))

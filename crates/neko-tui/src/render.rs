@@ -9,7 +9,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph, Wrap},
+    widgets::{Block, Borders, Paragraph},
 };
 
 pub fn draw(frame: &mut Frame, state: &mut UiState) {
@@ -52,49 +52,22 @@ fn render_server_panel(frame: &mut Frame, state: &mut UiState, area: Rect) {
         ])
         .split(area);
 
-    let tun = state.runtime.applied.slots.tun == neko_domain::RuntimeStatus::Running;
-    let socks = !state.runtime.applied.connections.is_empty();
-    let sys_proxy = state.status.system_proxy.status == neko_domain::SystemProxyStatus::Enabled;
-    let (state_label, accent) = if tun {
-        ("TUN", theme::PURPLE)
-    } else if sys_proxy {
-        ("SYSTEM", theme::PEACH)
-    } else if socks {
-        ("SOCKS", theme::GREEN)
-    } else {
-        ("IDLE", theme::MUTED)
-    };
-    let primary = state
-        .runtime
-        .applied
-        .connections
-        .iter()
-        .find(|c| c.primary)
-        .map(|c| c.socks_addr.to_string())
-        .unwrap_or_else(|| "-".into());
-    let aux = state
-        .runtime
-        .applied
-        .connections
-        .iter()
-        .filter(|c| !c.primary)
-        .count();
     let visible_start = state
         .catalog
         .cursor_pos(state.cursor_id)
-        .map_or(0, |p| p + 1);
+        .map_or(0, |position| position + 1);
+    let (header, header_bg) = header_line(
+        chunks[0].width,
+        visible_start,
+        state.catalog.projection.len(),
+        state,
+    );
     frame.render_widget(
-        Paragraph::new(header_line(
-            chunks[0].width,
-            state_label,
-            accent,
-            &primary,
-            aux,
-            visible_start,
-            state.catalog.projection.len(),
-            state,
-        ))
-        .style(Style::default().bg(theme::SURFACE)),
+        Paragraph::new(header).style(
+            Style::default()
+                .bg(header_bg)
+                .fg(theme::HEADER_TEXT),
+        ),
         chunks[0],
     );
 
@@ -180,34 +153,55 @@ fn render_server_panel(frame: &mut Frame, state: &mut UiState, area: Rect) {
 
 fn header_line(
     width: u16,
-    state_label: &str,
-    accent: ratatui::style::Color,
-    primary: &str,
-    aux: usize,
     visible_start: usize,
     total: usize,
     state: &UiState,
-) -> Line<'static> {
+) -> (Line<'static>, ratatui::style::Color) {
+    // Effective header state follows the Go reference and handbook §15.7. Persisted/applied
+    // intent alone never paints the UI as connected: a plane must also be observed ready.
+    let (state_marker, state_label, accent, background) = if state.tun_active() {
+        ("●", "TUN", theme::RED, theme::HEADER_TUN_SURFACE)
+    } else if state.system_proxy_active() {
+        ("●", "SYSTEM", theme::BLUE, theme::HEADER_SYSTEM_SURFACE)
+    } else if state.primary_active() {
+        ("●", "SOCKS", theme::GREEN, theme::HEADER_SOCKS_SURFACE)
+    } else if state.selected_id.is_some() {
+        ("◆", "SERVER SELECTED", theme::BLUE, theme::HEADER_IDLE_SURFACE)
+    } else {
+        ("○", "RUNTIME OFF", theme::HEADER_MUTED, theme::HEADER_IDLE_SURFACE)
+    };
+    let primary = state
+        .primary_connection()
+        .map(|connection| connection.socks_addr.to_string())
+        .unwrap_or_else(|| "-".into());
+    let aux = state
+        .runtime
+        .applied
+        .connections
+        .iter()
+        .filter(|connection| {
+            !connection.primary && state.effective_connection(connection.server_id).is_some()
+        })
+        .count();
+    let connection_count = state.effective_connection_count();
+    let detail = if state.primary_active() {
+        format!("  {primary} | {connection_count} SOCKS ({aux} AUX)")
+    } else if state.selected_id.is_some() {
+        "  runtime off".to_owned()
+    } else {
+        String::new()
+    };
     let left = format!(
-        " 🐱 NekoTUI — Proxy Servers  ● {state_label}  {primary} | {} SOCKS ({aux} AUX) | {visible_start}/{total} srv  [{:?}]",
-        state.runtime.applied.connections.len(),
+        " 🐱 NekoTUI — Proxy Servers  {state_marker} {state_label}{detail} | {visible_start}/{total} srv  [{:?}]",
         state.mode,
     );
     let runtime_buttons = [
-        (
-            "o",
-            "System SOCKS",
-            state.status.system_proxy.status == neko_domain::SystemProxyStatus::Enabled,
-        ),
-        (
-            "t",
-            "TUN",
-            state.runtime.applied.slots.tun == neko_domain::RuntimeStatus::Running,
-        ),
-        ("d", "Service", state.service.running),
+        ("o", "System SOCKS", state.system_proxy_active(), theme::BLUE),
+        ("t", "TUN", state.tun_active(), theme::RED),
+        ("d", "Service", state.service.running, theme::GREEN),
     ];
     let mut right = String::new();
-    for (key, label, _) in runtime_buttons {
+    for (key, label, _, _) in runtime_buttons {
         right.push_str(&format!("┤{key}├ {label} "));
     }
     let budget = usize::from(width);
@@ -217,32 +211,33 @@ fn header_line(
     let pad = if show_right {
         budget.saturating_sub(left_width + right_width)
     } else {
-        0
+        budget.saturating_sub(left_width)
     };
     let mut spans = vec![Span::styled(
         left,
         Style::default()
-            .bg(theme::SURFACE)
+            .bg(background)
             .fg(accent)
             .add_modifier(Modifier::BOLD),
     )];
+    spans.push(Span::styled(
+        " ".repeat(pad),
+        Style::default().bg(background).fg(theme::HEADER_TEXT),
+    ));
     if show_right {
-        spans.push(Span::raw(" ".repeat(pad)));
-        for (key, label, active) in runtime_buttons {
+        for (key, label, active, active_color) in runtime_buttons {
             let key_style = Style::default()
-                .bg(theme::MANTLE)
-                .fg(if active { theme::GREEN } else { theme::BLUE })
+                .bg(background)
+                .fg(if active { active_color } else { theme::HEADER_MUTED })
                 .add_modifier(Modifier::BOLD);
-            let label_style = Style::default().bg(theme::SURFACE).fg(if active {
-                theme::GREEN
-            } else {
-                theme::TEXT
-            });
+            let label_style = Style::default()
+                .bg(background)
+                .fg(if active { active_color } else { theme::HEADER_TEXT });
             spans.push(Span::styled(format!("┤{key}├"), key_style));
             spans.push(Span::styled(format!(" {label} "), label_style));
         }
     }
-    Line::from(spans)
+    (Line::from(spans), background)
 }
 
 fn group_bar_line(width: u16, left: String, subscription: bool) -> Line<'static> {
@@ -293,7 +288,17 @@ fn group_bar_line(width: u16, left: String, subscription: bool) -> Line<'static>
 }
 
 fn render_log(frame: &mut Frame, state: &UiState, area: Rect) {
-    let follow = if state.log_follow { "follow" } else { "paused" };
+    let title = if state.log_follow {
+        format!(" 📋 Log  {} lines · follow ", state.logs.len())
+    } else if state.log_unseen_lines > 0 {
+        format!(
+            " 📋 Log  {} lines · PAUSED +{} · End: follow ",
+            state.logs.len(),
+            state.log_unseen_lines
+        )
+    } else {
+        format!(" 📋 Log  {} lines · PAUSED · End: follow ", state.logs.len())
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(if state.focus == FocusPanel::Log {
@@ -301,7 +306,7 @@ fn render_log(frame: &mut Frame, state: &UiState, area: Rect) {
         } else {
             theme::BORDER
         }))
-        .title(format!(" Log  {} lines · {follow} ", state.logs.len()));
+        .title(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -327,22 +332,34 @@ fn render_log(frame: &mut Frame, state: &UiState, area: Rect) {
         .iter()
         .skip(start)
         .take(height)
-        .map(|e| {
-            let color = match e.level {
-                neko_domain::LogLevel::Error | neko_domain::LogLevel::Critical => theme::RED,
-                neko_domain::LogLevel::Warn => theme::YELLOW,
-                neko_domain::LogLevel::Success => theme::GREEN,
-                neko_domain::LogLevel::Subscription => theme::CYAN,
-                neko_domain::LogLevel::Event => theme::BLUE,
-                _ => theme::MUTED,
+        .map(|entry| {
+            let (marker, color, bold) = match entry.level {
+                neko_domain::LogLevel::Critical => ("✗", theme::RED, true),
+                neko_domain::LogLevel::Error => ("✗", theme::RED, false),
+                neko_domain::LogLevel::Warn => ("!", theme::YELLOW, false),
+                neko_domain::LogLevel::Event => ("▶", theme::BLUE, false),
+                neko_domain::LogLevel::Success => ("✓", theme::GREEN, false),
+                neko_domain::LogLevel::Subscription => ("↻", theme::CYAN, false),
+                neko_domain::LogLevel::Debug => ("·", theme::MUTED, false),
+                neko_domain::LogLevel::Info => ("·", theme::TEXT, false),
             };
+            let mut message_style = Style::default().fg(color);
+            if bold {
+                message_style = message_style.add_modifier(Modifier::BOLD);
+            }
             Line::from(vec![
-                Span::styled(format!("{:>6} ", e.seq), Style::default().fg(theme::MUTED)),
-                Span::styled(&e.message, Style::default().fg(color)),
+                Span::styled(
+                    format!("{} ", format_log_clock(entry.at_ms)),
+                    Style::default().fg(theme::MUTED),
+                ),
+                Span::styled(format!("{marker} "), Style::default().fg(color)),
+                Span::styled(entry.message.as_str(), message_style),
             ])
         })
         .collect::<Vec<_>>();
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), chunks[0]);
+    // Intentionally no Wrap: one event occupies exactly one viewport row, matching the Go TUI.
+    // Ratatui clips long lines to the panel width instead of corrupting vertical scroll geometry.
+    frame.render_widget(Paragraph::new(lines), chunks[0]);
 
     if graph_width > 0 {
         let graph_inner_width = usize::from(chunks[1].width.saturating_sub(2));
@@ -390,6 +407,17 @@ fn render_log(frame: &mut Frame, state: &UiState, area: Rect) {
             );
         }
     }
+}
+
+fn format_log_clock(at_ms: i64) -> String {
+    let day_ms = 86_400_000i64;
+    let seconds = at_ms.rem_euclid(day_ms) / 1000;
+    format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600,
+        (seconds / 60) % 60,
+        seconds % 60
+    )
 }
 
 fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {

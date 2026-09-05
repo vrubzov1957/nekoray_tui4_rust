@@ -108,9 +108,11 @@ pub fn render(frame: &mut Frame, state: &UiState) {
         }
 
         ModalState::Connections { flows, error } => {
-            let slots = state.runtime.applied.connections.iter().map(|c| format!(
-                "{} {} · {}{}", if c.primary { "PRIMARY" } else { "AUX" }, c.server_id, c.socks_addr, if c.share_lan { " · LAN" } else { "" }
-            )).collect::<Vec<_>>().join("\n");
+            let slots = state.runtime.applied.connections.iter()
+                .filter(|connection| state.effective_connection(connection.server_id).is_some())
+                .map(|c| format!(
+                    "{} {} · {}{}", if c.primary { "PRIMARY" } else { "AUX" }, c.server_id, c.socks_addr, if c.share_lan { " · LAN" } else { "" }
+                )).collect::<Vec<_>>().join("\n");
             let live = flows.iter().take(80).map(|flow| {
                 let target = flow.host.as_deref().or(flow.destination.as_deref()).unwrap_or("-");
                 let process = flow.process.as_deref().map_or(String::new(), |value| format!(" · {value}"));

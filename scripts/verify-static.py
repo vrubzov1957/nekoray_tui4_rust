@@ -100,6 +100,11 @@ def check_architecture_constants() -> None:
     compiler = read("crates/neko-runtime/src/singbox/compiler.rs")
     tester = read("crates/neko-runtime/src/tester.rs")
     reducer = read("crates/neko-tui/src/reducer.rs")
+    render = read("crates/neko-tui/src/render.rs")
+    theme = read("crates/neko-tui/src/theme.rs")
+    supervisor = read("crates/neko-runtime/src/supervisor.rs")
+    runtime_log = read("crates/neko-runtime/src/runtime_log.rs") + read("crates/neko-runtime/src/coordinator.rs")
+    tui_main = read("bins/nekotui/src/main.rs")
     importer = read("crates/neko-import/src/lib.rs") + read("crates/neko-import/src/protocols/uri.rs")
 
     checks = [
@@ -133,6 +138,59 @@ def check_architecture_constants() -> None:
         (
             "bounded nested Base64 import remains enabled",
             "limits.max_depth" in importer and "looks_like_base64_token(text.trim())" in importer,
+        ),
+        (
+            "runtime stdout/stderr uses bounded public-log bridge",
+            "RuntimeLogLine" in runtime_log
+            and "broadcast::channel(RUNTIME_LOG_QUEUE)" in runtime_log
+            and "stdout_log_tx.send(RuntimeLogLine" in supervisor
+            and "spawn_runtime_log_bridge" in control,
+        ),
+        (
+            "interactive tracing cannot overwrite Ratatui terminal",
+            'paths.log_dir.join("nekotui.log")' in tui_main
+            and ".with_writer(Mutex::new(file))" in tui_main
+            and "init_tracing(&paths, interactive)" in tui_main,
+        ),
+        (
+            "runtime presentation requires observed-ready planes",
+            "runtime_slot_ready" in tui
+            and "observed.slot == slot && observed.ready" in tui
+            and "effective_connection" in table,
+        ),
+        (
+            "system proxy status re-observes OS state",
+            "NativeSystemProxy.snapshot()" in control
+            and "system proxy differs from the state applied by NekoTUI" in control
+            and "runtime_slot_is_ready(&self.inner.runtime.snapshot(), RuntimeSlot::Primary)" in control,
+        ),
+        (
+            "Go-style runtime header palette is stateful",
+            "HEADER_IDLE_SURFACE" in theme
+            and "HEADER_SOCKS_SURFACE" in theme
+            and "HEADER_SYSTEM_SURFACE" in theme
+            and "HEADER_TUN_SURFACE" in theme
+            and "state.system_proxy_active()" in render
+            and "state.tun_active()" in render,
+        ),
+        (
+            "event log is one-row and tracks paused unseen lines",
+            "log_unseen_lines" in tui
+            and "format_log_clock" in render
+            and "Intentionally no Wrap" in render
+            and "PAUSED +{}" in render,
+        ),
+        (
+            "event hub owns log sequence and 5000-line ring",
+            "Log {" in event
+            and "const LOG_RING: usize = 5000" in event
+            and "let event_seq = seq.saturating_add(1)" in event,
+        ),
+        (
+            "embedded startup separates selection from runtime recovery",
+            "mode == BackendMode::Embedded" in control
+            and "clear_runtime_desired" in control
+            and "mode == BackendMode::Daemon" in control,
         ),
     ]
     for name, condition in checks:

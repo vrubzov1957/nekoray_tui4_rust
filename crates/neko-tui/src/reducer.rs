@@ -36,10 +36,14 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
         Action::Home if state.focus == FocusPanel::Log => {
             state.log_scroll = max_log_scroll(state.logs.len(), rows.log);
             state.log_follow = state.log_scroll == 0;
+            if state.log_follow {
+                state.log_unseen_lines = 0;
+            }
         }
         Action::End if state.focus == FocusPanel::Log => {
             state.log_scroll = 0;
             state.log_follow = true;
+            state.log_unseen_lines = 0;
         }
         Action::Up => move_cursor(state, -1, rows.servers),
         Action::Down => move_cursor(state, 1, rows.servers),
@@ -130,11 +134,15 @@ fn move_log(s: &mut UiState, delta: isize, rows: usize) {
     if max == 0 {
         s.log_scroll = 0;
         s.log_follow = true;
+        s.log_unseen_lines = 0;
         return;
     }
     let current = s.log_scroll.min(max);
     s.log_scroll = wrap_index(current, max + 1, delta);
     s.log_follow = s.log_scroll == 0;
+    if s.log_follow {
+        s.log_unseen_lines = 0;
+    }
 }
 
 pub(crate) fn max_log_scroll(total: usize, rows: usize) -> usize {

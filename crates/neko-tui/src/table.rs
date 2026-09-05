@@ -31,12 +31,9 @@ pub fn server_table<'a>(state: &'a UiState, area: Rect) -> (Table<'a>, usize) {
         };
         let cursor = state.cursor_id == Some(s.id);
         let selected = state.selected_id == Some(s.id);
-        let applied = state
-            .runtime
-            .applied
-            .connections
-            .iter()
-            .find(|c| c.server_id == s.id);
+        // A persisted/applied plan is not proof of a live connection. Mark a row connected only
+        // when the matching runtime plane is also observed ready.
+        let applied = state.effective_connection(s.id);
         let marker = if applied.is_some_and(|c| c.share_lan) {
             "="
         } else if applied.is_some_and(|c| c.primary) {

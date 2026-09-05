@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased — iteration 5
+
+- stopped interactive tracing from writing over Ratatui's alternate screen; normal TUI tracing now goes to the platform log directory while sing-box stdout/stderr is bridged into the bounded public event log;
+- rebuilt the event-log presentation around one event per visual row, Go-style severity markers/timestamps, paused unseen-line counts and robust ANSI/runtime-prefix sanitization;
+- made runtime connection markers, quit guards, graph activation, system-proxy eligibility and header state require both Applied state and an Observed `ready=true` runtime plane; persisted selection remains a separate `+` marker;
+- made system-proxy status re-observe the native OS state against the exact journaled applied snapshot before reporting it active, and tightened recovery to require an observed-ready Primary;
+- aligned the full server-header surface with the Go reference: idle gray, SOCKS green, system-proxy blue and TUN red, with TUN > system proxy > SOCKS > idle priority;
+- changed embedded startup recovery so stale remembered Desired runtime is not silently reconnected after crash cleanup; daemon mode retains continuity recovery. ADR-0012 records the policy;
+- fixed EventHub log sequence allocation to happen inside the single event owner, restored the handbook 5000-line public ring, and added runtime-log lag diagnostics;
+- added regression/static checks for observed runtime truth, terminal-safe tracing, header palette state and public runtime logging.
+
 ## Unreleased — iteration 4
 
 - fixed generated sing-box 1.12+/1.13 configs to use explicit `domain_resolver` / `route.default_domain_resolver` across disposable tests, Primary, AUX and TUN, and aligned Primary DNS roles with the Go reference so proxied DNS goes through the Primary outbound;

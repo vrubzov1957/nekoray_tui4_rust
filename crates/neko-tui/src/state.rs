@@ -1,6 +1,7 @@
 use neko_domain::{
     BackendMode, GroupId, GroupSummary, Profile, ProfileId, ProfileMode, PublicLogEntry,
-    RuleAction, RuleId, RuleKind, RuntimeFlowSummary, RuntimeSnapshot, ServerId, ServerSummary,
+    AppliedConnection, RuleAction, RuleId, RuleKind, RuntimeFlowSummary, RuntimeSlot,
+    RuntimeSnapshot, RuntimeStatus, ServerId, ServerSummary, SystemProxyStatus,
     ServiceAction, ServiceSnapshot, SourceKind, SplitRule, StatusSnapshot, Subscription,
     TrafficPoint,
 };
@@ -286,6 +287,7 @@ pub struct UiState {
     pub logs: Vec<PublicLogEntry>,
     pub log_scroll: usize,
     pub log_follow: bool,
+    pub log_unseen_lines: usize,
     pub graph: GraphMode,
     pub traffic: TrafficHistory,
     pub modal: Option<ModalState>,
@@ -321,6 +323,7 @@ impl UiState {
             logs: b.log_tail,
             log_scroll: 0,
             log_follow: true,
+            log_unseen_lines: 0,
             graph: GraphMode::Off,
             traffic: TrafficHistory::new(),
             modal: None,
@@ -343,5 +346,99 @@ impl UiState {
     pub fn current_subscription(&self) -> Option<&Subscription> {
         let group = self.status.current_group_id?;
         self.subscriptions.iter().find(|s| s.group_id == group)
+    }
+
+    pub fn effective_connection(&self, server_id: ServerId) -> Option<&AppliedConnection> {
+        self.runtime
+            .applied
+            .connections
+            .iter()
+            .find(|connection| {
+                connection.server_id == server_id
+                    && runtime_slot_ready(
+                        &self.runtime,
+                        if connection.primary {
+                            RuntimeSlot::Primary
+                        } else {
+                            RuntimeSlot::Aux
+                        },
+                    )
+            })
+    }
+
+    pub fn effective_connection_count(&self) -> usize {
+        self.runtime
+            .applied
+            .connections
+            .iter()
+            .filter(|connection| {
+                runtime_slot_ready(
+                    &self.runtime,
+                    if connection.primary {
+                        RuntimeSlot::Primary
+                    } else {
+                        RuntimeSlot::Aux
+                    },
+                )
+            })
+            .count()
+    }
+
+    pub fn primary_connection(&self) -> Option<&AppliedConnection> {
+        if !runtime_slot_ready(&self.runtime, RuntimeSlot::Primary) {
+            return None;
+        }
+        self.runtime
+            .applied
+            .connections
+            .iter()
+            .find(|connection| connection.primary)
+    }
+
+    pub fn primary_active(&self) -> bool {
+        self.primary_connection().is_some()
+    }
+
+    pub fn tun_active(&self) -> bool {
+        self.primary_active() && runtime_slot_ready(&self.runtime, RuntimeSlot::Tun)
+    }
+
+    pub fn system_proxy_active(&self) -> bool {
+        self.primary_active() && self.status.system_proxy.status == SystemProxyStatus::Enabled
+    }
+}
+
+pub(crate) fn runtime_slot_ready(runtime: &RuntimeSnapshot, slot: RuntimeSlot) -> bool {
+    let applied = match slot {
+        RuntimeSlot::Primary => runtime.applied.slots.primary,
+        RuntimeSlot::Tun => runtime.applied.slots.tun,
+        RuntimeSlot::Aux => runtime.applied.slots.aux,
+    };
+    applied == RuntimeStatus::Running
+        && runtime
+            .observed
+            .slots
+            .iter()
+            .any(|observed| observed.slot == slot && observed.ready)
+}
+
+#[cfg(test)]
+mod runtime_truth_tests {
+    use super::*;
+
+    #[test]
+    fn applied_running_without_observed_ready_is_not_active() {
+        let mut runtime = RuntimeSnapshot::default();
+        runtime.applied.slots.primary = RuntimeStatus::Running;
+        assert!(!runtime_slot_ready(&runtime, RuntimeSlot::Primary));
+
+        runtime.observed.slots.push(neko_domain::ObservedSlot {
+            slot: RuntimeSlot::Primary,
+            pid: Some(42),
+            ready: false,
+        });
+        assert!(!runtime_slot_ready(&runtime, RuntimeSlot::Primary));
+        runtime.observed.slots[0].ready = true;
+        assert!(runtime_slot_ready(&runtime, RuntimeSlot::Primary));
     }
 }

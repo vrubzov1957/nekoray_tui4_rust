@@ -8,7 +8,8 @@ use neko_domain::{
     DiagnosticsSnapshot, ErrorCode, Event, GroupId, GroupKind, GroupSummary, ImportWarning,
     InfoSnapshot, InstanceId, OperationId, OperationKind, OperationSnapshot, Profile, ProfileId,
     ProfileMode, PublicError, RuleAction, RuntimeCompatibility, RuntimeConnection,
-    RuntimeFlowSummary, RuntimeSnapshot, RuntimeStatus, ServerDetails, ServerId, ServerPatch,
+    RuntimeFlowSummary, RuntimeSlot, RuntimeSnapshot, RuntimeStatus, ServerDetails, ServerId,
+    ServerPatch,
     ServiceAction, ServiceSnapshot, SourceKind, SourceMeta, SplitRule, StatusSnapshot,
     SystemProxySnapshot, SystemProxyStatus, TestStatus, TrafficPoint, TrafficScope,
 };
@@ -83,43 +84,70 @@ impl AppService {
                 parse_jobs: Arc::new(Semaphore::new(2)),
             }),
         };
+        // Subscribe before any recovery/apply work so early sing-box startup output cannot be
+        // lost between process spawn and the TUI event subscription.
+        this.spawn_runtime_log_bridge();
         this.spawn_runtime_journal_bridge();
         if let Some(group) = this.inner.db.current_group().await? {
             this.reload_catalog(group, CatalogReason::GroupSwitch)
                 .await?;
         }
-        if this.inner.cfg.recover_runtime {
+        // Persisted selection and live runtime are intentionally different state. Embedded TUI
+        // startup has already terminated stale owned children in `recover_before_runtime_start`;
+        // replaying the old desired state here would turn remembered intent into a new live
+        // connection and make `+`/`*` indistinguishable to the user. A daemon, by contrast, is a
+        // continuity owner and may re-apply persisted desired runtime after safe crash recovery.
+        if this.inner.cfg.mode == BackendMode::Embedded {
             if let Ok(persisted) = this.inner.db.load_runtime_state().await {
-                if let Some(desired) = persisted
-                    .desired
-                    .filter(|d| d.socks_enabled && !d.connections.is_empty())
-                {
-                    if let Some(profile) = this
-                        .inner
+                if persisted.desired.is_some() {
+                    this.inner
                         .db
-                        .list_profiles()
-                        .await?
-                        .into_iter()
-                        .find(|p| p.id == desired.profile_id)
+                        .clear_runtime_desired(persisted.generation)
+                        .await?;
+                    this.inner
+                        .events
+                        .log(
+                            "debug",
+                            "embedded startup cleared stale desired runtime; persisted server selection is unchanged",
+                        )
+                        .await;
+                }
+            }
+        }
+        if this.inner.cfg.recover_runtime {
+            if this.inner.cfg.mode == BackendMode::Daemon {
+                if let Ok(persisted) = this.inner.db.load_runtime_state().await {
+                    if let Some(desired) = persisted
+                        .desired
+                        .filter(|d| d.socks_enabled && !d.connections.is_empty())
                     {
-                        match this.apply_runtime(desired, profile).await {
-                            Ok(_) => {
-                                this.inner
-                                    .events
-                                    .log("event", "persisted desired runtime recovered")
-                                    .await
-                            }
-                            Err(err) => {
-                                this.inner
-                                    .events
-                                    .log(
-                                        "warn",
-                                        format!(
-                                            "runtime recovery skipped/failed safely: {}",
-                                            err.message
-                                        ),
-                                    )
-                                    .await
+                        if let Some(profile) = this
+                            .inner
+                            .db
+                            .list_profiles()
+                            .await?
+                            .into_iter()
+                            .find(|p| p.id == desired.profile_id)
+                        {
+                            match this.apply_runtime(desired, profile).await {
+                                Ok(_) => {
+                                    this.inner
+                                        .events
+                                        .log("event", "persisted desired runtime recovered by daemon")
+                                        .await
+                                }
+                                Err(err) => {
+                                    this.inner
+                                        .events
+                                        .log(
+                                            "warn",
+                                            format!(
+                                                "runtime recovery skipped/failed safely: {}",
+                                                err.message
+                                            ),
+                                        )
+                                        .await
+                                }
                             }
                         }
                     }
@@ -1271,10 +1299,10 @@ impl AppService {
                         "Primary SOCKS must be running before system proxy can be enabled",
                     )
                 })?;
-            if runtime.applied.slots.primary != RuntimeStatus::Running {
+            if !runtime_slot_is_ready(&runtime, RuntimeSlot::Primary) {
                 return Err(PublicError::new(
                     ErrorCode::RuntimeConflict,
-                    "Primary SOCKS is not ready",
+                    "Primary SOCKS is not observed ready",
                 ));
             }
             let host = if primary.socks_addr.ip().is_unspecified() {
@@ -2406,7 +2434,7 @@ impl AppService {
             self.inner.events.log("warn", "system proxy changed externally while NekoTUI was down; previous settings were not overwritten").await;
             return;
         }
-        if self.inner.runtime.snapshot().applied.slots.primary == RuntimeStatus::Running {
+        if runtime_slot_is_ready(&self.inner.runtime.snapshot(), RuntimeSlot::Primary) {
             journal.status = "recovered_owned".into();
             let _ = self.inner.db.save_system_proxy_journal(journal).await;
             self.inner
@@ -2452,44 +2480,145 @@ impl AppService {
     }
 
     async fn system_proxy_status(&self) -> SystemProxySnapshot {
-        match self.inner.db.load_system_proxy_journal().await {
-            Ok(journal) if journal.status == "externally_modified" => SystemProxySnapshot {
+        let mut journal = match self.inner.db.load_system_proxy_journal().await {
+            Ok(journal) => journal,
+            Err(err) => {
+                return SystemProxySnapshot {
+                    status: SystemProxyStatus::Error,
+                    endpoint: None,
+                    message: Some(err.message),
+                };
+            }
+        };
+        if journal.status == "externally_modified" {
+            return SystemProxySnapshot {
                 status: SystemProxyStatus::ExternallyModified,
                 endpoint: None,
                 message: Some("system proxy ownership was lost to an external change".into()),
-            },
-            Ok(journal) if journal.enabled_by_us => {
-                let endpoint = self
-                    .inner
-                    .runtime
-                    .snapshot()
-                    .applied
-                    .connections
-                    .iter()
-                    .find(|c| c.primary)
-                    .map(|c| {
-                        SocketAddr::new(
-                            if c.socks_addr.ip().is_unspecified() {
-                                IpAddr::V4(Ipv4Addr::LOCALHOST)
-                            } else {
-                                c.socks_addr.ip()
-                            },
-                            c.socks_addr.port(),
-                        )
-                    });
-                SystemProxySnapshot {
-                    status: SystemProxyStatus::Enabled,
-                    endpoint,
-                    message: None,
+            };
+        }
+        if !journal.enabled_by_us {
+            return SystemProxySnapshot::default();
+        }
+
+        // A persisted ownership bit is only Desired/Applied state. Re-observe the OS before
+        // presenting system proxy as active so a manual `networksetup`/gsettings change cannot
+        // leave the blue header or status marker stuck on stale journal state.
+        let applied = match journal
+            .applied_state_json
+            .as_deref()
+            .ok_or_else(|| {
+                PublicError::new(
+                    ErrorCode::DatabaseError,
+                    "system proxy applied snapshot is missing",
+                )
+            })
+            .and_then(|value| serde_json::from_str::<ProxySnapshot>(value).map_err(json_error))
+        {
+            Ok(applied) => applied,
+            Err(error) => {
+                return SystemProxySnapshot {
+                    status: SystemProxyStatus::Error,
+                    endpoint: None,
+                    message: Some(error.message),
+                };
+            }
+        };
+        let current = match tokio::task::spawn_blocking(|| NativeSystemProxy.snapshot()).await {
+            Ok(Ok(current)) => current,
+            Ok(Err(error)) => {
+                return SystemProxySnapshot {
+                    status: SystemProxyStatus::Error,
+                    endpoint: None,
+                    message: Some(error.message),
+                };
+            }
+            Err(error) => {
+                return SystemProxySnapshot {
+                    status: SystemProxyStatus::Error,
+                    endpoint: None,
+                    message: Some(format!("system proxy observation failed: {error}")),
+                };
+            }
+        };
+        if current != applied {
+            journal.enabled_by_us = false;
+            journal.status = "externally_modified".into();
+            if let Err(error) = self.inner.db.save_system_proxy_journal(journal).await {
+                tracing::warn!(
+                    code=?error.code,
+                    message=%error.message,
+                    "failed to persist observed system proxy ownership loss"
+                );
+            }
+            return SystemProxySnapshot {
+                status: SystemProxyStatus::ExternallyModified,
+                endpoint: None,
+                message: Some(
+                    "system proxy differs from the state applied by NekoTUI; ownership was dropped"
+                        .into(),
+                ),
+            };
+        }
+
+        let endpoint = self
+            .inner
+            .runtime
+            .snapshot()
+            .applied
+            .connections
+            .iter()
+            .find(|connection| connection.primary)
+            .map(|connection| {
+                SocketAddr::new(
+                    if connection.socks_addr.ip().is_unspecified() {
+                        IpAddr::V4(Ipv4Addr::LOCALHOST)
+                    } else {
+                        connection.socks_addr.ip()
+                    },
+                    connection.socks_addr.port(),
+                )
+            });
+        SystemProxySnapshot {
+            status: SystemProxyStatus::Enabled,
+            endpoint,
+            message: None,
+        }
+    }
+
+    fn spawn_runtime_log_bridge(&self) {
+        let mut rx = self.inner.runtime.subscribe_logs();
+        let events = self.inner.events.clone();
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(line) => {
+                        let badge = match line.slot {
+                            RuntimeSlot::Primary => "",
+                            RuntimeSlot::Tun => "[TUN] ",
+                            RuntimeSlot::Aux => "[AUX] ",
+                        };
+                        events
+                            .log(
+                                runtime_log_level(&line.message),
+                                format!("{badge}{}", line.message),
+                            )
+                            .await;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        events
+                            .log(
+                                "warn",
+                                format!(
+                                    "runtime public log bridge dropped {skipped} line(s); file log remains authoritative"
+                                ),
+                            )
+                            .await;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
-            Ok(_) => SystemProxySnapshot::default(),
-            Err(err) => SystemProxySnapshot {
-                status: SystemProxyStatus::Error,
-                endpoint: None,
-                message: Some(err.message),
-            },
-        }
+        });
     }
 
     fn spawn_runtime_journal_bridge(&self) {
@@ -2532,7 +2661,7 @@ impl AppService {
             while rx.changed().await.is_ok() {
                 // `watch::Ref` is intentionally not held across any async send or rollback.
                 let snapshot = rx.borrow().clone();
-                let primary_running = snapshot.applied.slots.primary == RuntimeStatus::Running;
+                let primary_running = runtime_slot_is_ready(&snapshot, RuntimeSlot::Primary);
                 this.inner
                     .events
                     .emit(Event::RuntimeChanged { snapshot })
@@ -3145,6 +3274,47 @@ fn json_error(err: serde_json::Error) -> PublicError {
     )
     .detail(err.to_string())
 }
+fn runtime_slot_is_ready(snapshot: &RuntimeSnapshot, slot: RuntimeSlot) -> bool {
+    let applied = match slot {
+        RuntimeSlot::Primary => snapshot.applied.slots.primary,
+        RuntimeSlot::Tun => snapshot.applied.slots.tun,
+        RuntimeSlot::Aux => snapshot.applied.slots.aux,
+    };
+    applied == RuntimeStatus::Running
+        && snapshot
+            .observed
+            .slots
+            .iter()
+            .any(|observed| observed.slot == slot && observed.ready)
+}
+
+fn runtime_log_level(message: &str) -> &'static str {
+    let upper = message.to_ascii_uppercase();
+    if ["FATAL", "PANIC", "CRITICAL"]
+        .into_iter()
+        .any(|token| upper.contains(token))
+    {
+        "critical"
+    } else if ["ERROR", " ERR "]
+        .into_iter()
+        .any(|token| upper.contains(token))
+    {
+        "error"
+    } else if ["WARN", "WARNING"]
+        .into_iter()
+        .any(|token| upper.contains(token))
+    {
+        "warn"
+    } else if ["DEBUG", "TRACE"]
+        .into_iter()
+        .any(|token| upper.contains(token))
+    {
+        "debug"
+    } else {
+        "info"
+    }
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

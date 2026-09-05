@@ -14,3 +14,12 @@ pub const PURPLE: Color = Color::Rgb(203, 166, 247);
 pub const PEACH: Color = Color::Rgb(250, 179, 135);
 pub const CYAN: Color = Color::Rgb(148, 226, 213);
 pub const MAUVE: Color = Color::Rgb(203, 166, 247);
+
+// Go-reference header palette. The entire title row changes surface so runtime ownership is
+// legible at a glance: idle gray, SOCKS green, system proxy blue, TUN red.
+pub const HEADER_IDLE_SURFACE: Color = Color::Rgb(43, 45, 62);
+pub const HEADER_SOCKS_SURFACE: Color = Color::Rgb(41, 64, 57);
+pub const HEADER_SYSTEM_SURFACE: Color = Color::Rgb(41, 59, 82);
+pub const HEADER_TUN_SURFACE: Color = Color::Rgb(74, 45, 56);
+pub const HEADER_TEXT: Color = Color::Rgb(242, 244, 255);
+pub const HEADER_MUTED: Color = Color::Rgb(190, 196, 216);

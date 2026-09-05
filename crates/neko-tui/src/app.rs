@@ -117,7 +117,7 @@ fn run_blocking(
                     let mapped = map_key(key, state.modal.is_some());
                     if mapped == Some(Action::Quit) {
                         if state.mode == neko_domain::BackendMode::Embedded
-                            && !state.runtime.applied.connections.is_empty()
+                            && state.effective_connection_count() > 0
                         {
                             state.modal = Some(ModalState::QuitRuntime);
                             dirty = true;
@@ -204,12 +204,9 @@ fn perform_action(
                 state.flash = Some("selection saved · press Enter again to connect".into());
             } else {
                 let active_primary = state
-                    .runtime
-                    .applied
-                    .connections
-                    .iter()
-                    .any(|c| c.primary && c.server_id == id);
-                state.runtime = if active_primary && state.runtime.applied.connections.len() == 1 {
+                    .primary_connection()
+                    .is_some_and(|connection| connection.server_id == id);
+                state.runtime = if active_primary && state.effective_connection_count() == 1 {
                     rt.block_on(client.stop_runtime())?
                 } else {
                     rt.block_on(client.connect_primary(id))?
@@ -224,12 +221,8 @@ fn perform_action(
         Action::ToggleAuxPinned(digit) => {
             if let Some(id) = state.cursor_id {
                 let base = state
-                    .runtime
-                    .applied
-                    .connections
-                    .iter()
-                    .find(|c| c.primary)
-                    .map_or(2080, |c| c.socks_addr.port());
+                    .primary_connection()
+                    .map_or(2080, |connection| connection.socks_addr.port());
                 let port = base.checked_add(u16::from(digit)).ok_or_else(|| {
                     neko_domain::PublicError::new(
                         ErrorCode::InvalidArgument,
@@ -361,7 +354,7 @@ fn perform_action(
         Action::Tun => {
             state.runtime = rt.block_on(client.toggle_tun())?;
             state.flash = Some(
-                if state.runtime.applied.slots.tun == neko_domain::RuntimeStatus::Running {
+                if state.tun_active() {
                     "TUN enabled".into()
                 } else {
                     "TUN disabled".into()
@@ -417,20 +410,23 @@ fn perform_action(
                     info.sing_box_version.as_deref().unwrap_or("unresolved"),
                     state.runtime.applied.status,
                     state
-                        .runtime
-                        .applied
-                        .connections
-                        .iter()
-                        .find(|c| c.primary)
-                        .map_or("-".into(), |c| c.socks_addr.to_string()),
+                        .primary_connection()
+                        .map_or("-".into(), |connection| connection.socks_addr.to_string()),
                     state
                         .runtime
                         .applied
                         .connections
                         .iter()
-                        .filter(|c| !c.primary)
+                        .filter(|connection| {
+                            !connection.primary
+                                && state.effective_connection(connection.server_id).is_some()
+                        })
                         .count(),
-                    state.runtime.applied.slots.tun,
+                    if state.tun_active() {
+                        neko_domain::RuntimeStatus::Running
+                    } else {
+                        neko_domain::RuntimeStatus::Stopped
+                    },
                     state.status.system_proxy.status,
                     diag.catalog_size,
                     diag.catalog_revision,
@@ -1188,9 +1184,9 @@ fn apply_backend_event(
 ) {
     match env.event {
         Event::RuntimeChanged { snapshot } => {
-            let was_running = !state.runtime.applied.connections.is_empty();
-            let now_running = !snapshot.applied.connections.is_empty();
+            let was_running = state.primary_active();
             state.runtime = snapshot;
+            let now_running = state.primary_active();
             if !was_running && now_running && state.graph == GraphMode::Off {
                 state.graph = GraphMode::Primary;
             }
@@ -1215,6 +1211,7 @@ fn apply_backend_event(
                 // `log_scroll` is an offset from the tail. Keep the same logical lines on screen
                 // while new events arrive instead of letting a paused viewport drift forward.
                 state.log_scroll = state.log_scroll.saturating_add(appended);
+                state.log_unseen_lines = state.log_unseen_lines.saturating_add(appended);
             }
             state.logs.extend(entries);
             if state.logs.len() > 5000 {
@@ -1223,6 +1220,7 @@ fn apply_backend_event(
             }
             if state.log_follow {
                 state.log_scroll = 0;
+                state.log_unseen_lines = 0;
             } else {
                 state.log_scroll = state.log_scroll.min(state.logs.len().saturating_sub(1));
             }
