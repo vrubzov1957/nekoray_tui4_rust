@@ -398,6 +398,7 @@ fn decoded_container_text(text: String) -> Option<String> {
         || text.contains('\n')
         || text.trim_start().starts_with('{')
         || looks_like_yaml(&text)
+        || looks_like_base64_token(text.trim())
     {
         Some(text)
     } else {

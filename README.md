@@ -2,9 +2,9 @@
 
 `nekotui-rs` is a Rust/Ratatui behavioral replacement for the current Go/Bubble Tea NekoTUI. The implementation follows the repository copy of `docs/architecture/implementation-foundation-handbook-v1.md`; the supplied Go project and `nekotui.png` screenshot are behavioral/UX references, not an architectural template.
 
-Iteration **2** continues the working MVP/proof-of-concept from bootstrap 1.1. The current focus is startup correctness, parser compatibility/security regressions exposed by native testing, and restoring the handbook CI gates while preserving the large-list architecture. It is not advertised as a stable replacement release until the remaining native/runtime/release gates listed below have been completed.
+Iteration **4** continues the working MVP/proof-of-concept from iteration 3. The current focus is sing-box 1.13 configuration correctness, Go-reference compatibility mapping, reliable isolated reachability tests, and navigation/log parity while preserving the large-list architecture. It is not advertised as a stable replacement release until the native/runtime/release gates listed below have been completed.
 
-## Architecture implemented through iteration 2
+## Architecture implemented through iteration 4
 
 - Cargo MSRV `rust-version = 1.98.0` / edition 2024 for the current Homebrew developer baseline; the rustup/CI preferred toolchain remains pinned to Rust 1.98.1 per the handbook. Workspace boundaries remain domain, store, import, runtime, platform, control, local API and Ratatui TUI.
 - Compact `ServerSummary` / lazy `ServerSpec` split. The list/status paths do not deserialize `spec_json`.
@@ -12,9 +12,10 @@ Iteration **2** continues the working MVP/proof-of-concept from bootstrap 1.1. T
 - Visible-row-only Ratatui table virtualization. A 100k catalog still formats only the viewport rows on a draw.
 - One `AppService` shared by embedded and daemon modes. `nekotui --auto` probes the daemon first and falls back to embedded ownership only when it can safely acquire the runtime-owner lock.
 - Loopback bearer-authenticated Axum API with compact snapshots and bounded SSE replay rather than full-catalog status polling.
-- External pinned sing-box data plane. Runtime compilation loads only the selected Primary/AUX specs, pre-validates changed generated configs with `sing-box check`, and keeps Primary / TUN / AUX as independently supervised planes.
-- Linux/macOS TUN elevation paths, safe process identity/journaling/recovery, bounded local port allocation, system-proxy ownership snapshot/restore, runtime traffic collection and live connections.
-- Group/subscription/profile/split-rule flows, two-step Primary selection semantics, AUX/pinned-port/LAN-sharing behavior, latency and connected-server speed tests.
+- External pinned sing-box data plane. Runtime compilation loads only the selected Primary/AUX specs, pre-validates changed generated configs with `sing-box check`, and keeps Primary / TUN / AUX as independently supervised planes. Generated configs use the sing-box 1.12+ domain-resolver model explicitly for tests and all runtime planes.
+- Linux/macOS TUN elevation paths, safe process identity/journaling/recovery, bounded public SOCKS allocation, transactional system-proxy ownership/restore, runtime traffic collection and live connections. Primary process health is polled so an unexpected exit tears down dependent TUN/AUX state and triggers owned system-proxy restoration.
+- Group/subscription/profile/split-rule flows, two-step Primary selection semantics, AUX/pinned-port/LAN-sharing behavior, and disposable per-server sing-box latency/speed probes that do not mutate the selected live runtime. Latency runs with bounded concurrency 32 and speed with bounded concurrency 3.
+- The TUN topology remains the handbook/reference two-process design: the privileged TUN sing-box forwards to a loopback SOCKS bridge exposed by the unprivileged Primary sing-box, so remote credentials are compiled only into Primary.
 
 ## Flexible import and compatibility mapping
 
@@ -28,7 +29,7 @@ The importer is a deterministic compatibility pipeline over URL/Base64/JSON/YAML
 - Happ and Amnezia-compatible containers handled by the current compatibility layer;
 - legacy NekoTUI-shaped JSON entries.
 
-Before persistence/runtime compilation, entries go through a mapping/repair layer: transport aliases, missing protocol default ports, TLS inference, Reality inference/validation, `randomized -> random` fingerprint mapping, safe VLESS packet-encoding handling, Hysteria2/TUIC TLS enforcement, terminal-text sanitization, malformed-percent repair and the legacy opaque-Base64 VLESS form. Unsafe semantic guesses are rejected rather than silently coerced. Unsupported Shadowsocks SIP003 plugin metadata is retained for round-trip and marked runtime-incompatible.
+Before persistence/runtime compilation, entries go through a mapping/repair layer: transport aliases (including Xray TCP HTTP-header mapping), missing protocol default ports, TLS inference, Reality inference/validation, strict uTLS fingerprints, `randomized -> random`, safe VLESS packet-encoding semantics, runtime-only compact UUID canonicalization, Hysteria2/TUIC TLS enforcement, terminal-text sanitization, malformed-percent and malformed hierarchical credential repair, bounded nested Base64, and the legacy opaque-Base64 VLESS form. Unsafe semantic guesses are rejected rather than silently coerced. Unsupported Shadowsocks SIP003 plugin metadata is retained for round-trip and marked runtime-incompatible.
 
 Import stays two-phase in the product flow: preview reports detected format, valid/duplicate/invalid counts and repair warnings; apply is an atomic DB mutation against the expected group revision.
 
@@ -47,11 +48,11 @@ The header/toolbar/group bar render keycaps such as `┤t├ TUN`, `┤o├ Syst
 
 Implemented modal flows include help, add/import, import preview, details/edit/delete, new/rename/manage group, profile manager/editor, split rules/editor, service/daemon control, active connections, runtime info, TUN authorization, safe embedded quit and errors.
 
-`g` cycles the graph exactly `Off -> Primary -> All -> Off`. Traffic history is a bounded 600-sample ring and is rendered as dense Unicode Braille traces with separate upload/download autoscaling. Decorative star/meteor effects are isolated from catalog derivation and capped to the handbook budget.
+`g` cycles the graph exactly `Off -> Primary -> All -> Off`. Traffic history is a bounded 600-sample ring and is rendered as dense Unicode Braille traces with separate upload/download autoscaling. Decorative star/meteor effects are isolated from catalog derivation and capped to the handbook budget. The normal server/log content is split evenly before the one-line footer. Iteration 4 adds cyclic Up/Down/Page navigation for the server list and focused event log; log scrolling pauses follow, `End` resumes it, and a paused viewport remains anchored while new events arrive.
 
 ## Quick start on a machine with Rust
 
-The repository ships a committed resolved `Cargo.lock`, and developer/CI recipes treat it as immutable by default. The Cargo MSRV is `1.98.0` so the current Homebrew Rust 1.98.0 developer install can build the workspace; rustup/CI still prefers 1.98.1. The artifact-production environment used for iteration 2 does **not** contain Rust/Cargo, so native Rust validation must be run on a developer/CI machine:
+The repository ships a committed resolved `Cargo.lock`, and developer/CI recipes treat it as immutable by default. The Cargo MSRV is `1.98.0` so the current Homebrew Rust 1.98.0 developer install can build the workspace; rustup/CI still prefers 1.98.1. The artifact-production environment used for iteration 4 does **not** contain Rust/Cargo or sing-box, so native Rust and generated-config validation must be run on a developer/CI machine:
 
 ```sh
 just setup
@@ -89,12 +90,15 @@ python3 scripts/verify-static.py
 
 It checks TOML/workflows, bounded architecture constants, gross Rust delimiter balance, placeholder/shell-execution scans and an actual 100k-row SQLite compact-summary/query-plan smoke. It is supplemental and does not substitute for `cargo`.
 
-## Current iteration-2 limitations / gates before stable release
+## Current iteration-4 limitations / gates before stable release
 
-- Rust compilation, rustfmt, Clippy, Rust tests, cargo-deny and real generated-config `sing-box check` are still not executable in the artifact environment. The iteration-2 source fixes the concrete native failures reported in `t4-v1-fail.md`, but those Rust commands must be rerun on a target developer/CI machine before treating the result as build-validated.
+- Rust compilation, rustfmt, Clippy, Rust tests, cargo-deny and real generated-config `sing-box check` are not executable in the artifact environment. The structural verifier passes, but the Rust/native commands must be rerun on a target developer/CI machine before treating iteration 4 as build-validated.
+- The public Primary SOCKS and ordinary AUX ports are bounded/auto-allocated, but the internal TUN bridge/controller ports still use configured defaults rather than the handbook's bounded +64 collision shift. Traffic collection also assumes those configured controller ports, so this needs a coordinated runtime-plan/observed-state migration rather than a local allocator patch.
+- Legacy GeoIP/Geosite split-rule fields are no longer emitted to pinned sing-box 1.13. Enabled legacy geo rules now fail closed before live replacement; the trusted rule-set source/cache/integrity lifecycle is still to be implemented (ADR-0011).
+- Large all-server tests still persist/emit each server result individually. The handbook 32-results/100ms result batching remains important before treating 100k-scale mass testing as optimized.
 - The Windows native system-proxy and clipboard adapters are still fail-closed; the Windows TUN helper is a narrow proof boundary but does not yet implement the complete handbook SID-restricted named-pipe/challenge/watchdog design. Linux/macOS are substantially further along, but privileged/native paths still require native smoke tests.
 - The one-way legacy Go SQLite migration command is still conservative/non-mutating rather than a completed released-schema converter. Normal import can already map legacy NekoTUI JSON, but stable migration with backup/report/ID-history preservation remains a release-hardening item.
 - Signed updater switch/rollback, notarization/AuthentiCode, five-target packaging and the complete native installation matrix are not validated in this bootstrap.
 - `doctor --bundle` currently produces a redacted metadata summary file rather than the final zip/tar diagnostic bundle.
 
-See `docs/iteration_reports/nekotui-rs-iteration-2-report.md` for this iteration's exact changes/check status and `docs/iteration_reports/bootstrap-report-v1.1.md` for the broader pre-iteration parity audit.
+See `docs/iteration_reports/nekotui-rs-iteration-4-report.md` for this iteration's exact changes/check status, `docs/iteration_reports/nekotui-rs-iteration-3-report.md` for the previous runtime/data-plane iteration, and `docs/iteration_reports/bootstrap-report-v1.1.md` for the broader parity audit.

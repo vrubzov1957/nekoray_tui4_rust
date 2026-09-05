@@ -35,6 +35,9 @@ pub fn draw(frame: &mut Frame, state: &mut UiState) {
     render_server_panel(frame, state, lay.server);
     render_log(frame, state, lay.log);
     render_footer(frame, state, lay.footer);
+    if state.effects_enabled {
+        effects::render(frame, area, state.effects_tick);
+    }
     modal::render(frame, state);
 }
 
@@ -172,9 +175,6 @@ fn render_server_panel(frame: &mut Frame, state: &mut UiState, area: Rect) {
         ),
         chunks[3],
     );
-    if state.effects_enabled {
-        effects::render(frame, chunks[3], formatted, state.effects_tick);
-    }
     state.rows_formatted_this_frame = formatted;
 }
 
@@ -313,10 +313,13 @@ fn render_log(frame: &mut Frame, state: &UiState, area: Rect) {
     let chunks =
         Layout::horizontal([Constraint::Min(20), Constraint::Length(graph_width)]).split(inner);
     let height = usize::from(chunks[0].height);
+    let log_scroll = state
+        .log_scroll
+        .min(crate::reducer::max_log_scroll(state.logs.len(), height));
     let end = state
         .logs
         .len()
-        .saturating_sub(state.log_scroll)
+        .saturating_sub(log_scroll)
         .min(state.logs.len());
     let start = end.saturating_sub(height);
     let lines = state

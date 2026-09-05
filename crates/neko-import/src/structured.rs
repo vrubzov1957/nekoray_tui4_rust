@@ -519,7 +519,7 @@ fn xray_outbound(item: &Value, source: SourceMeta) -> Result<ParsedDraft, String
         _ => return Err(format!("unsupported Xray outbound protocol: {protocol}")),
     };
     let tls = xray_tls(stream);
-    let transport = xray_transport(stream)?;
+    let (transport, repaired_xray_tcp_http) = xray_transport(stream)?;
     let spec = match protocol.as_str() {
         "vless" => ServerSpec::Vless(VlessSpec {
             endpoint,
@@ -576,7 +576,14 @@ fn xray_outbound(item: &Value, source: SourceMeta) -> Result<ParsedDraft, String
         }),
         _ => unreachable!(),
     };
-    finish(&name, spec)
+    let mut parsed = finish(&name, spec)?;
+    if repaired_xray_tcp_http {
+        parsed.warnings.push(ImportWarning {
+            code: "repair_xray_tcp_http".into(),
+            message: "mapped Xray TCP HTTP-header transport to sing-box HTTP transport".into(),
+        });
+    }
+    Ok(parsed)
 }
 
 pub fn decode_amnezia(text: &str, source: &SourceMeta) -> Result<Vec<StructuredItem>, String> {
@@ -895,12 +902,46 @@ fn xray_tls(stream: Option<&Value>) -> TlsOptions {
     )
 }
 
-fn xray_transport(stream: Option<&Value>) -> Result<neko_domain::Transport, String> {
+fn xray_transport(stream: Option<&Value>) -> Result<(neko_domain::Transport, bool), String> {
     let Some(stream) = stream else {
-        return Ok(neko_domain::Transport::Tcp);
+        return Ok((neko_domain::Transport::Tcp, false));
     };
     let network = str_field(stream, &["network"]).unwrap_or_else(|| "tcp".into());
-    let key = match network.to_ascii_lowercase().as_str() {
+    let normalized = network.trim().to_ascii_lowercase();
+    if matches!(normalized.as_str(), "" | "tcp" | "raw" | "none") {
+        let tcp = stream
+            .get("tcpSettings")
+            .or_else(|| stream.get("tcp_settings"));
+        let header = tcp.and_then(|value| value.get("header"));
+        let header_type = header
+            .and_then(|value| str_field(value, &["type"]))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        match header_type.as_str() {
+            "" | "none" => return Ok((neko_domain::Transport::Tcp, false)),
+            "http" => {
+                let request = header.and_then(|value| value.get("request"));
+                let path = request
+                    .and_then(|value| value.get("path"))
+                    .and_then(|value| string_list(Some(value)).first().cloned());
+                let host = request
+                    .and_then(|value| value.get("headers"))
+                    .and_then(|headers| headers.get("Host").or_else(|| headers.get("host")))
+                    .and_then(|value| string_list(Some(value)).first().cloned());
+                return transport_from_parts(
+                    "http",
+                    path.as_deref(),
+                    host.as_deref(),
+                    None,
+                )
+                .map(|transport| (transport, true));
+            }
+            other => return Err(format!("unsupported Xray TCP header type: {other}")),
+        }
+    }
+
+    let key = match normalized.as_str() {
         "ws" | "websocket" => "wsSettings",
         "grpc" => "grpcSettings",
         "h2" | "http" | "http2" => "httpSettings",
@@ -927,6 +968,7 @@ fn xray_transport(stream: Option<&Value>) -> Result<neko_domain::Transport, Stri
         host.as_deref(),
         service.as_deref(),
     )
+    .map(|transport| (transport, false))
 }
 
 fn ensure_tls(mut tls: TlsOptions) -> TlsOptions {
@@ -1045,6 +1087,51 @@ mod tests {
         let v = serde_json::json!({"outbounds":[{"type":"vless","tag":"x","server":"example.com","server_port":443,"uuid":"00000000-0000-0000-0000-000000000001","tls":{"enabled":true}}]});
         let items = parse_singbox(&v, &source()).expect("recognized");
         assert_eq!(items.len(), 1);
+    }
+
+    #[test]
+    fn xray_tcp_http_header_maps_to_http_transport() {
+        let value = serde_json::json!({
+            "protocol":"vless",
+            "tag":"xray-http",
+            "settings":{
+                "vnext":[{
+                    "address":"example.com",
+                    "port":443,
+                    "users":[{"id":"11111111-1111-1111-1111-111111111111"}]
+                }]
+            },
+            "streamSettings":{
+                "network":"tcp",
+                "security":"tls",
+                "tcpSettings":{
+                    "header":{
+                        "type":"http",
+                        "request":{
+                            "path":["/probe"],
+                            "headers":{"Host":["cdn.example.com"]}
+                        }
+                    }
+                }
+            }
+        });
+        let parsed = xray_outbound(&value, source()).expect("xray mapping");
+        let ServerSpec::Vless(spec) = &parsed.draft.spec else {
+            panic!("expected VLESS");
+        };
+        assert_eq!(
+            spec.transport,
+            neko_domain::Transport::Http {
+                path: Some("/probe".into()),
+                host: Some("cdn.example.com".into()),
+            }
+        );
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "repair_xray_tcp_http")
+        );
     }
 
     #[test]

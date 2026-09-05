@@ -37,6 +37,7 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
     match &mut spec {
         ServerSpec::Vless(v) => {
             validate_uuid("vless uuid", v.uuid.expose())?;
+            warn_compact_uuid("VLESS", v.uuid.expose(), &mut warnings);
             normalize_transport(&mut v.transport, &mut warnings);
             normalize_tls(&mut v.tls, &mut warnings)?;
             if let Some(flow) = v.flow.as_mut() {
@@ -50,6 +51,15 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
             if let Some(packet) = v.packet_encoding.clone() {
                 match packet.trim().to_ascii_lowercase().as_str() {
                     "" => v.packet_encoding = None,
+                    "none" => {
+                        // Empty string is semantically distinct from omission in sing-box:
+                        // omitted means the VLESS xudp default, explicit empty disables it.
+                        v.packet_encoding = Some(String::new());
+                        warnings.push(warn(
+                            "repair_packet_encoding_none",
+                            "mapped packetEncoding=none to explicit disabled sing-box packet encoding",
+                        ));
+                    }
                     "xudp" => {
                         v.packet_encoding = None;
                         warnings.push(warn(
@@ -58,8 +68,7 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
                         ));
                     }
                     "packetaddr" => {
-                        v.packet_encoding = None;
-                        warnings.push(warn("repair_packet_encoding_packetaddr", "dropped packetEncoding=packetaddr; current sing-box renderer has no lossless field"));
+                        v.packet_encoding = Some("packetaddr".into());
                     }
                     other => return Err(format!("unsupported VLESS packet encoding: {other}")),
                 }
@@ -67,6 +76,7 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
         }
         ServerSpec::Vmess(v) => {
             validate_uuid("vmess uuid", v.uuid.expose())?;
+            warn_compact_uuid("VMess", v.uuid.expose(), &mut warnings);
             normalize_transport(&mut v.transport, &mut warnings);
             normalize_tls(&mut v.tls, &mut warnings)?;
             if let Some(security) = &mut v.security {
@@ -100,6 +110,9 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
             if v.password.expose().is_empty() {
                 return Err("shadowsocks password is empty".into());
             }
+            if has_invalid_printable_text(v.password.expose()) {
+                return Err("shadowsocks password contains invalid characters".into());
+            }
             if let Some(plugin) = v.plugin.as_mut() {
                 *plugin = plugin.trim().to_owned();
                 if !plugin.is_empty() {
@@ -128,6 +141,18 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
                 ));
             }
             normalize_tls(&mut v.tls, &mut warnings)?;
+            if v.tls.certificate_pin_sha256.is_some() {
+                if v.tls.allow_insecure {
+                    return Err(
+                        "hysteria2 pinSHA256 cannot be losslessly mapped while insecure TLS is enabled"
+                            .into(),
+                    );
+                }
+                warnings.push(warn(
+                    "hysteria2_pin_not_rendered",
+                    "Hysteria2 pinSHA256 is preserved for export but is not reinterpreted as a sing-box SPKI pin; normal certificate validation remains enabled",
+                ));
+            }
             if let Some(obfs) = v.obfs.as_mut() {
                 *obfs = obfs.trim().to_ascii_lowercase();
                 if obfs.is_empty() {
@@ -146,6 +171,7 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
         }
         ServerSpec::Tuic(v) => {
             validate_uuid("tuic uuid", v.uuid.expose())?;
+            warn_compact_uuid("TUIC", v.uuid.expose(), &mut warnings);
             if v.password.expose().trim().is_empty() {
                 return Err("tuic password is empty".into());
             }
@@ -184,6 +210,15 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
         ServerSpec::Socks(v) => {
             if !matches!(v.version, SocksVersion::V5) && v.password.is_some() {
                 return Err("SOCKS password requires SOCKS5".into());
+            }
+            if v.username
+                .as_ref()
+                .is_some_and(|value| has_invalid_printable_text(value.expose()))
+                || v.password
+                    .as_ref()
+                    .is_some_and(|value| has_invalid_printable_text(value.expose()))
+            {
+                return Err("SOCKS credentials contain invalid characters".into());
             }
         }
     }
@@ -281,6 +316,8 @@ fn normalize_tls(
         }
         if fp.is_empty() {
             tls.utls_fingerprint = None;
+        } else if !known_utls_fingerprint(fp) {
+            return Err(format!("unsupported sing-box uTLS fingerprint: {}", compact(fp)));
         }
     }
     let mut seen = HashSet::new();
@@ -295,6 +332,23 @@ fn normalize_tls(
         .take()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty());
+    if let Some(server_name) = tls.server_name.as_deref() {
+        if tls_server_name_has_port(server_name) {
+            warnings.push(warn(
+                "repair_tls_server_name_port_runtime",
+                "TLS server_name contains a numeric port; the sing-box mapper will strip the port at render time",
+            ));
+        } else if server_name.contains("://")
+            || server_name
+                .chars()
+                .any(|ch| matches!(ch, '/' | '?' | '#'))
+        {
+            warnings.push(warn(
+                "warn_tls_server_name_path",
+                "TLS server_name contains URL/path syntax; retained unchanged for diagnostics",
+            ));
+        }
+    }
     tls.certificate_pin_sha256 = tls
         .certificate_pin_sha256
         .take()
@@ -349,7 +403,19 @@ fn normalize_tls(
             "enabled TLS because TLS-specific fields are present",
         ));
     }
+    if tls.mode != TlsMode::Disabled && tls.allow_insecure {
+        warnings.push(warn(
+            "warn_tls_insecure",
+            "TLS certificate verification is disabled (allowInsecure)",
+        ));
+    }
     Ok(())
+}
+
+fn has_invalid_printable_text(value: &str) -> bool {
+    value
+        .chars()
+        .any(|ch| ch == '\u{fffd}' || ch.is_control())
 }
 
 fn validate_endpoint(host: &str, port: u16) -> Result<(), String> {
@@ -370,6 +436,45 @@ fn validate_uuid(label: &str, value: &str) -> Result<(), String> {
     uuid::Uuid::parse_str(value.trim())
         .map(|_| ())
         .map_err(|_| format!("{label} is invalid"))
+}
+
+fn warn_compact_uuid(label: &str, value: &str, warnings: &mut Vec<ImportWarning>) {
+    let raw = value.trim();
+    if raw.len() == 32 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        warnings.push(warn(
+            "repair_uuid_compact_runtime",
+            &format!(
+                "{label} compact 32-hex UUID will be rendered in canonical hyphenated form for sing-box"
+            ),
+        ));
+    }
+}
+
+fn known_utls_fingerprint(value: &str) -> bool {
+    matches!(
+        value,
+        "chrome"
+            | "firefox"
+            | "edge"
+            | "safari"
+            | "360"
+            | "qq"
+            | "ios"
+            | "android"
+            | "random"
+    )
+}
+
+fn tls_server_name_has_port(value: &str) -> bool {
+    let value = value.trim();
+    if value.starts_with('[') {
+        return value
+            .rsplit_once("]:")
+            .is_some_and(|(_, port)| port.parse::<u16>().is_ok());
+    }
+    value
+        .rsplit_once(':')
+        .is_some_and(|(host, port)| !host.contains(':') && port.parse::<u16>().is_ok())
 }
 
 fn known_shadowsocks_method(method: &str) -> bool {

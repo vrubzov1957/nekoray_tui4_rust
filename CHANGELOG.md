@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased — iteration 4
+
+- fixed generated sing-box 1.12+/1.13 configs to use explicit `domain_resolver` / `route.default_domain_resolver` across disposable tests, Primary, AUX and TUN, and aligned Primary DNS roles with the Go reference so proxied DNS goes through the Primary outbound;
+- extended compatibility mapping with runtime-only compact UUID canonicalization, Xray TCP HTTP-header mapping, VLESS packet-encoding parity, malformed hierarchical credential repair, strict uTLS/Reality/Hysteria2/SOCKS validation and additional stable repair diagnostics;
+- fixed bounded nested-Base64 recursion so the existing `nested-base64` compatibility fixture reaches its inner URI instead of being rejected after the first decode;
+- made latency-test failures retain bounded redacted stdout/stderr from the disposable sing-box and report individual probe target errors, making config/start/probe failures distinguishable instead of collapsing to `unavailable`;
+- added cyclic server-list and event-log navigation, correct per-pane page sizes, `Home`/`End` log semantics and paused-log viewport stability while new events arrive;
+- removed the reported dead `neko-control::app::io_error` helper and expanded regression tests/static architecture checks for the resolver, mapper, nested-import and navigation fixes;
+- fixed the iteration-4 native Ratatui compile regression where `Terminal::size()` returns `Size` but navigation geometry requires `Rect`; the call now uses Ratatui's `Size -> Rect` conversion before `navigation_rows`.
+
+## Unreleased — iteration 3
+
+- added disposable per-server sing-box test processes so latency and speed checks exercise the actual imported protocol without changing the selected Primary/TUN/AUX runtime;
+- added bounded all-groups latency/speed operations with cancellation, same-scope `test_busy` protection, and 32/3 concurrency limits;
+- added a 500 ms runtime child-health poll; unexpected Primary exit now marks the runtime failed, tears down TUN/AUX dependents and allows owned system-proxy state to be restored;
+- made system-proxy enable transactional and added administrator-authorized macOS `networksetup` writes while refusing states that cannot be restored exactly;
+- aligned the wide TUI split and decorative timing with the Go reference: half server/half log content, slow star-cohort changes and a periodic upper-right meteor under the 12 FPS handbook cap;
+- updated generated sing-box routing for 1.13 ICMP matching and fail closed on enabled legacy GeoIP/Geosite rules pending the ADR-0011 rule-set migration;
+- bounded `sing-box check`, strengthened config-error redaction, and restored the five handbook workflow skeletons.
+
 ## Unreleased — iteration 2
 
 - fixed the Tokio runtime-event bridge so a `watch::Ref` is not held across an async send, restoring `Send` safety for `tokio::spawn`;

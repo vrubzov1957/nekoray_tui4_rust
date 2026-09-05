@@ -211,6 +211,16 @@ impl RunningSlot {
         })
     }
 
+    pub fn poll_exit(&mut self) -> Result<Option<String>, PublicError> {
+        match self.child.try_wait().map_err(io)? {
+            Some(status) => {
+                self.finish();
+                Ok(Some(status.to_string()))
+            }
+            None => Ok(None),
+        }
+    }
+
     #[must_use]
     pub fn journal_record(&self, instance_id: InstanceId) -> RuntimeJournalRecord {
         RuntimeJournalRecord {

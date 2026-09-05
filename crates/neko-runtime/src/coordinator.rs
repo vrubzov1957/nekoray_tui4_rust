@@ -3,6 +3,7 @@ use crate::{
     recovery::RuntimeJournalRecord,
     singbox::{CompileInput, SingBoxInfo, compile_plan},
     supervisor::{RunningSlot, prevalidate_slot},
+    tester::{ServerTestMode, ServerTestResult, ServerTester},
 };
 use neko_domain::{
     AppliedConnection, AppliedRuntime, DesiredRuntime, ErrorCode, InstanceId, ObservedRuntime,
@@ -15,6 +16,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
 };
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio_util::sync::CancellationToken;
 
 const RUNTIME_QUEUE: usize = 64;
 
@@ -23,6 +25,7 @@ pub struct RuntimeHandle {
     tx: mpsc::Sender<Command>,
     rx: watch::Receiver<RuntimeSnapshot>,
     journal_rx: watch::Receiver<Vec<RuntimeJournalRecord>>,
+    tester: ServerTester,
 }
 
 #[derive(Debug)]
@@ -52,6 +55,7 @@ impl RuntimeManager {
         controller_port: u16,
         linux_auto_redirect: bool,
     ) -> RuntimeHandle {
+        let tester = ServerTester::new(sing_box.clone(), paths.runtime_dir.clone());
         let (tx, mut rx) = mpsc::channel(RUNTIME_QUEUE);
         let initial = RuntimeSnapshot {
             observed: ObservedRuntime {
@@ -67,54 +71,74 @@ impl RuntimeManager {
             let mut tun: Option<RunningSlot> = None;
             let mut aux: Option<RunningSlot> = None;
             let mut current = initial;
-            while let Some(cmd) = rx.recv().await {
-                match cmd {
-                    Command::Apply {
-                        desired,
-                        specs,
-                        profile,
-                        split_rules,
-                        reply,
-                    } => {
-                        let result = apply(
-                            &paths,
-                            &sing_box,
-                            &mut primary,
-                            &mut tun,
-                            &mut aux,
-                            &current,
-                            desired,
-                            specs,
-                            profile,
-                            split_rules,
-                            socks_port,
-                            controller_port,
-                            linux_auto_redirect,
-                        )
-                        .await;
-                        let reply_result = match result {
-                            Ok(snapshot) => {
-                                current = snapshot.clone();
-                                Ok(snapshot)
+            let mut health = tokio::time::interval(std::time::Duration::from_millis(500));
+            health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    command = rx.recv() => {
+                        let Some(cmd) = command else { break; };
+                        match cmd {
+                            Command::Apply {
+                                desired,
+                                specs,
+                                profile,
+                                split_rules,
+                                reply,
+                            } => {
+                                let result = apply(
+                                    &paths,
+                                    &sing_box,
+                                    &mut primary,
+                                    &mut tun,
+                                    &mut aux,
+                                    &current,
+                                    desired,
+                                    specs,
+                                    profile,
+                                    split_rules,
+                                    socks_port,
+                                    controller_port,
+                                    linux_auto_redirect,
+                                )
+                                .await;
+                                let reply_result = match result {
+                                    Ok(snapshot) => {
+                                        current = snapshot.clone();
+                                        Ok(snapshot)
+                                    }
+                                    Err(failure) => {
+                                        current = failure.snapshot;
+                                        Err(failure.error)
+                                    }
+                                };
+                                let _ = wtx.send(current.clone());
+                                let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux));
+                                let _ = reply.send(reply_result);
                             }
-                            Err(failure) => {
-                                current = failure.snapshot;
-                                Err(failure.error)
+                            Command::Stop { reply } => {
+                                let result =
+                                    stop_all(owner, &mut primary, &mut tun, &mut aux, &current).await;
+                                if let Ok(snapshot) = &result {
+                                    current = snapshot.clone();
+                                }
+                                let _ = wtx.send(current.clone());
+                                let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux));
+                                let _ = reply.send(result);
                             }
-                        };
-                        let _ = wtx.send(current.clone());
-                        let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux));
-                        let _ = reply.send(reply_result);
-                    }
-                    Command::Stop { reply } => {
-                        let result =
-                            stop_all(owner, &mut primary, &mut tun, &mut aux, &current).await;
-                        if let Ok(snapshot) = &result {
-                            current = snapshot.clone();
                         }
-                        let _ = wtx.send(current.clone());
-                        let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux));
-                        let _ = reply.send(result);
+                    }
+                    _ = health.tick() => {
+                        match detect_runtime_exit(owner, &mut primary, &mut tun, &mut aux, &current).await {
+                            Ok(Some(snapshot)) => {
+                                current = snapshot;
+                                let _ = wtx.send(current.clone());
+                                let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux));
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                tracing::warn!(code=?error.code, message=%error.message, "runtime health poll failed");
+                            }
+                        }
                     }
                 }
             }
@@ -125,6 +149,7 @@ impl RuntimeManager {
             tx,
             rx: wrx,
             journal_rx,
+            tester,
         }
     }
 }
@@ -141,6 +166,14 @@ impl RuntimeHandle {
     }
     pub fn journal_snapshot(&self) -> Vec<RuntimeJournalRecord> {
         self.journal_rx.borrow().clone()
+    }
+    pub async fn test_server(
+        &self,
+        spec: &ServerSpec,
+        mode: ServerTestMode,
+        cancellation: CancellationToken,
+    ) -> ServerTestResult {
+        self.tester.test(spec, mode, cancellation).await
     }
     pub async fn apply(
         &self,
@@ -637,6 +670,77 @@ async fn apply_slot(
             }
         }
     }
+}
+
+async fn detect_runtime_exit(
+    owner: RuntimeOwner,
+    primary: &mut Option<RunningSlot>,
+    tun: &mut Option<RunningSlot>,
+    aux: &mut Option<RunningSlot>,
+    current: &RuntimeSnapshot,
+) -> Result<Option<RuntimeSnapshot>, PublicError> {
+    let primary_exit = poll_exit(primary)?;
+    let tun_exit = poll_exit(tun)?;
+    let aux_exit = poll_exit(aux)?;
+    if primary_exit.is_none() && tun_exit.is_none() && aux_exit.is_none() {
+        return Ok(None);
+    }
+
+    let mut snapshot = current.clone();
+    if let Some(status) = primary_exit {
+        if let Some(slot) = tun.take() {
+            if let Err(error) = slot.stop().await {
+                tracing::warn!(code=?error.code, message=%error.message, "failed to stop TUN after Primary exit");
+            }
+        }
+        if let Some(slot) = aux.take() {
+            if let Err(error) = slot.stop().await {
+                tracing::warn!(code=?error.code, message=%error.message, "failed to stop AUX after Primary exit");
+            }
+        }
+        snapshot.applied.connections.clear();
+        snapshot.applied.status = RuntimeStatus::Failed;
+        snapshot.applied.slots.primary = RuntimeStatus::Failed;
+        snapshot.applied.slots.tun = RuntimeStatus::Stopped;
+        snapshot.applied.slots.aux = RuntimeStatus::Stopped;
+        snapshot.applied.last_error = Some(PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            format!("Primary sing-box exited unexpectedly: {status}"),
+        ));
+    } else {
+        let mut failures = Vec::new();
+        if let Some(status) = tun_exit {
+            snapshot.applied.slots.tun = RuntimeStatus::Failed;
+            failures.push(format!("TUN sing-box exited unexpectedly: {status}"));
+        }
+        if let Some(status) = aux_exit {
+            snapshot.applied.connections.retain(|connection| connection.primary);
+            snapshot.applied.slots.aux = RuntimeStatus::Failed;
+            failures.push(format!("AUX sing-box exited unexpectedly: {status}"));
+        }
+        snapshot.applied.status = if primary.is_some() {
+            RuntimeStatus::Degraded
+        } else {
+            RuntimeStatus::Failed
+        };
+        snapshot.applied.last_error = Some(PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            failures.join("; "),
+        ));
+    }
+    snapshot.observed = observed(owner, primary, tun, aux, &snapshot.applied.connections);
+    Ok(Some(snapshot))
+}
+
+fn poll_exit(slot: &mut Option<RunningSlot>) -> Result<Option<String>, PublicError> {
+    let Some(running) = slot.as_mut() else {
+        return Ok(None);
+    };
+    let status = running.poll_exit()?;
+    if status.is_some() {
+        *slot = None;
+    }
+    Ok(status)
 }
 
 async fn stop_all(

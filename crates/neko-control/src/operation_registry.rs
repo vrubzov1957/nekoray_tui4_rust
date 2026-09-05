@@ -17,12 +17,14 @@ pub struct OperationRegistry {
 struct Entry {
     snapshot: OperationSnapshot,
     cancellation: CancellationToken,
+    busy_key: Option<String>,
 }
 
 #[derive(Debug)]
 enum Msg {
     Begin {
         kind: OperationKind,
+        busy_key: Option<String>,
         total: Option<u64>,
         message: Option<String>,
         reply: oneshot::Sender<Result<(OperationSnapshot, CancellationToken), PublicError>>,
@@ -67,11 +69,29 @@ impl OperationRegistry {
                 match msg {
                     Msg::Begin {
                         kind,
+                        busy_key,
                         total,
                         message,
                         reply,
                     } => {
                         prune(&mut entries, &mut order);
+                        if let Some(key) = busy_key.as_deref() {
+                            if let Some(existing) = entries.values().find(|entry| {
+                                entry.busy_key.as_deref() == Some(key)
+                                    && matches!(
+                                        entry.snapshot.state,
+                                        OperationState::Running | OperationState::Pending
+                                    )
+                            }) {
+                                let mut error = PublicError::new(
+                                    ErrorCode::TestBusy,
+                                    "a test for this scope is already running",
+                                );
+                                error.operation_id = Some(existing.snapshot.id);
+                                let _ = reply.send(Err(error));
+                                continue;
+                            }
+                        }
                         if entries.len() >= OPERATION_HISTORY_LIMIT {
                             let _ = reply.send(Err(PublicError::new(
                                 ErrorCode::RuntimeBusy,
@@ -95,6 +115,7 @@ impl OperationRegistry {
                             Entry {
                                 snapshot: snapshot.clone(),
                                 cancellation: cancellation.clone(),
+                                busy_key,
                             },
                         );
                         order.push_back(id);
@@ -217,10 +238,33 @@ impl OperationRegistry {
         total: Option<u64>,
         message: Option<String>,
     ) -> Result<(OperationSnapshot, CancellationToken), PublicError> {
+        self.begin_inner(kind, None, total, message).await
+    }
+
+    pub async fn begin_test(
+        &self,
+        kind: OperationKind,
+        scope_key: impl Into<String>,
+        total: Option<u64>,
+        message: Option<String>,
+    ) -> Result<(OperationSnapshot, CancellationToken), PublicError> {
+        debug_assert!(matches!(kind, OperationKind::LatencyTest | OperationKind::SpeedTest));
+        self.begin_inner(kind, Some(scope_key.into()), total, message)
+            .await
+    }
+
+    async fn begin_inner(
+        &self,
+        kind: OperationKind,
+        busy_key: Option<String>,
+        total: Option<u64>,
+        message: Option<String>,
+    ) -> Result<(OperationSnapshot, CancellationToken), PublicError> {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(Msg::Begin {
                 kind,
+                busy_key,
                 total,
                 message,
                 reply: tx,
@@ -327,6 +371,49 @@ fn prune(entries: &mut HashMap<OperationId, Entry>, order: &mut VecDeque<Operati
         if let Some(id) = order.remove(position) {
             entries.remove(&id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn same_test_scope_is_busy_until_terminal() {
+        let registry = OperationRegistry::spawn();
+        let (first, _) = registry
+            .begin_test(
+                OperationKind::LatencyTest,
+                "group:one",
+                Some(1),
+                Some("latency".into()),
+            )
+            .await
+            .expect("first operation");
+        let error = registry
+            .begin_test(OperationKind::SpeedTest, "group:one", Some(1), None)
+            .await
+            .expect_err("same scope must be busy across test kinds");
+        assert_eq!(error.code, ErrorCode::TestBusy);
+        assert_eq!(error.operation_id, Some(first.id));
+        registry.finish(first.id, None).await.expect("finish");
+        registry
+            .begin_test(OperationKind::SpeedTest, "group:one", Some(1), None)
+            .await
+            .expect("scope released after finish");
+    }
+
+    #[tokio::test]
+    async fn different_test_scopes_can_run_concurrently() {
+        let registry = OperationRegistry::spawn();
+        registry
+            .begin_test(OperationKind::LatencyTest, "group:one", Some(1), None)
+            .await
+            .expect("first scope");
+        registry
+            .begin_test(OperationKind::LatencyTest, "group:two", Some(1), None)
+            .await
+            .expect("second scope");
     }
 }
 

@@ -97,6 +97,10 @@ def check_architecture_constants() -> None:
     traffic = read("crates/neko-tui/src/state.rs") + read("crates/neko-tui/src/traffic.rs")
     api = read("crates/neko-api/src/server.rs")
     table = read("crates/neko-tui/src/table.rs")
+    compiler = read("crates/neko-runtime/src/singbox/compiler.rs")
+    tester = read("crates/neko-runtime/src/tester.rs")
+    reducer = read("crates/neko-tui/src/reducer.rs")
+    importer = read("crates/neko-import/src/lib.rs") + read("crates/neko-import/src/protocols/uri.rs")
 
     checks = [
         ("DB queue capacity 128", "DB_QUEUE_CAPACITY: usize = 128" in actor),
@@ -109,6 +113,27 @@ def check_architecture_constants() -> None:
         ("normal API body max 1 MiB", "1024 * 1024" in api),
         ("import API body max 32 MiB", "32 * 1024 * 1024" in api),
         ("visible-row table slicing", "visible_projection_range" in table and "for projected in visible" in table),
+        (
+            "sing-box explicit domain resolvers",
+            '"default_domain_resolver"' in compiler and 'value["domain_resolver"]' in compiler,
+        ),
+        (
+            "primary DNS remote resolver detours through proxy",
+            '"type":"https"' in compiler.replace(" ", "")
+            and '"detour":"proxy"' in compiler.replace(" ", ""),
+        ),
+        (
+            "server tester captures bounded sing-box diagnostics",
+            "PROCESS_LOG_BYTES" in tester and "Stdio::piped()" in tester and "with_process_log" in tester,
+        ),
+        (
+            "server and event-log navigation wraps",
+            "wrap_index" in reducer and "move_log" in reducer and "max_log_scroll" in reducer,
+        ),
+        (
+            "bounded nested Base64 import remains enabled",
+            "limits.max_depth" in importer and "looks_like_base64_token(text.trim())" in importer,
+        ),
     ]
     for name, condition in checks:
         require(name, condition, "expected invariant marker not found")

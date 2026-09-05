@@ -1615,15 +1615,18 @@ dependencies = [
 name = "neko-runtime"
 version = "0.1.2"
 dependencies = [
+ "futures-util",
  "hex",
  "neko-domain",
  "neko-platform",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

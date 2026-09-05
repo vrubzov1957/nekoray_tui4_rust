@@ -177,20 +177,69 @@ fn parse_networksetup_proxy(raw: &str) -> MacProxyState {
 
 #[cfg(target_os = "macos")]
 fn native_apply(host: IpAddr, port: u16) -> Result<ProxySnapshot, PublicError> {
+    let before = native_snapshot()?;
+    ensure_macos_snapshot_restorable(&before)?;
+    let mut commands = Vec::<Vec<String>>::new();
     for service in network_services()? {
-        run_networksetup(&[
-            "-setsocksfirewallproxy",
-            &service,
-            &host.to_string(),
-            &port.to_string(),
-        ])?;
-        run_networksetup(&["-setsocksfirewallproxystate", &service, "on"])?;
+        commands.push(vec![
+            "-setsocksfirewallproxy".into(),
+            service.clone(),
+            host.to_string(),
+            port.to_string(),
+        ]);
+        commands.push(vec![
+            "-setsocksfirewallproxystate".into(),
+            service,
+            "on".into(),
+        ]);
     }
+    run_networksetup_privileged(&commands)?;
     native_snapshot()
 }
 
 #[cfg(target_os = "macos")]
 fn native_restore(snapshot: &ProxySnapshot) -> Result<(), PublicError> {
+    if snapshot.backend != "networksetup" {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "proxy snapshot backend mismatch",
+        ));
+    }
+    ensure_macos_snapshot_restorable(snapshot)?;
+    let Some(map) = snapshot.raw.as_object() else {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "invalid networksetup snapshot",
+        ));
+    };
+    let mut commands = Vec::<Vec<String>>::new();
+    for (service, value) in map {
+        let state: MacProxyState = serde_json::from_value(value.clone()).map_err(|e| {
+            PublicError::new(
+                ErrorCode::InvalidArgument,
+                "invalid networksetup service snapshot",
+            )
+            .detail(e.to_string())
+        })?;
+        if !state.server.is_empty() && state.port != 0 {
+            commands.push(vec![
+                "-setsocksfirewallproxy".into(),
+                service.clone(),
+                state.server,
+                state.port.to_string(),
+            ]);
+        }
+        commands.push(vec![
+            "-setsocksfirewallproxystate".into(),
+            service.clone(),
+            if state.enabled { "on" } else { "off" }.to_owned(),
+        ]);
+    }
+    run_networksetup_privileged(&commands)
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_macos_snapshot_restorable(snapshot: &ProxySnapshot) -> Result<(), PublicError> {
     if snapshot.backend != "networksetup" {
         return Err(PublicError::new(
             ErrorCode::InvalidArgument,
@@ -203,7 +252,7 @@ fn native_restore(snapshot: &ProxySnapshot) -> Result<(), PublicError> {
             "invalid networksetup snapshot",
         ));
     };
-    for (service, value) in map {
+    for value in map.values() {
         let state: MacProxyState = serde_json::from_value(value.clone()).map_err(|e| {
             PublicError::new(
                 ErrorCode::InvalidArgument,
@@ -211,19 +260,12 @@ fn native_restore(snapshot: &ProxySnapshot) -> Result<(), PublicError> {
             )
             .detail(e.to_string())
         })?;
-        if !state.server.is_empty() && state.port != 0 {
-            run_networksetup(&[
-                "-setsocksfirewallproxy",
-                service,
-                &state.server,
-                &state.port.to_string(),
-            ])?;
+        if state.authenticated {
+            return Err(PublicError::new(
+                ErrorCode::UnsupportedEnvironment,
+                "macOS has an authenticated SOCKS proxy configured; its password cannot be read, so exact rollback cannot be guaranteed",
+            ));
         }
-        run_networksetup(&[
-            "-setsocksfirewallproxystate",
-            service,
-            if state.enabled { "on" } else { "off" },
-        ])?;
     }
     Ok(())
 }
@@ -249,9 +291,53 @@ fn run_networksetup(args: &[&str]) -> Result<String, PublicError> {
         return Err(PublicError::new(
             ErrorCode::PermissionDenied,
             "networksetup command failed",
-        ));
+        )
+        .detail(String::from_utf8_lossy(&out.stderr).trim().to_owned()));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn run_networksetup_privileged(commands: &[Vec<String>]) -> Result<(), PublicError> {
+    if commands.is_empty() {
+        return Ok(());
+    }
+    let mut script = String::from("set -e\n");
+    for args in commands {
+        script.push_str("/usr/sbin/networksetup");
+        for arg in args {
+            script.push(' ');
+            script.push_str(&shell_quote(arg));
+        }
+        script.push('\n');
+    }
+    let out = std::process::Command::new("/usr/bin/osascript")
+        .args([
+            "-e",
+            "on run argv",
+            "-e",
+            "do shell script (item 1 of argv) with administrator privileges",
+            "-e",
+            "end run",
+            "--",
+        ])
+        .arg(script)
+        .output()
+        .map_err(io_error)?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(PublicError::new(
+            ErrorCode::PermissionDenied,
+            "administrator authorization for macOS system proxy was denied or failed",
+        )
+        .detail(String::from_utf8_lossy(&out.stderr).trim().to_owned()))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 #[cfg(windows)]

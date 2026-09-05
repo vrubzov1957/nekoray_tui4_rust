@@ -1,12 +1,18 @@
 use neko_domain::{ErrorCode, PublicError};
-use std::path::Path;
+use std::{path::Path, time::Duration};
+
+const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub async fn validate_config(binary: &Path, config: &Path) -> Result<(), PublicError> {
-    let out = tokio::process::Command::new(binary)
+    let mut command = tokio::process::Command::new(binary);
+    command
         .args(["check", "-c"])
         .arg(config)
-        .output()
+        .kill_on_drop(true);
+    let output = command.output();
+    let out = tokio::time::timeout(CHECK_TIMEOUT, output)
         .await
+        .map_err(|_| PublicError::new(ErrorCode::Timeout, "sing-box check timed out"))?
         .map_err(|e| {
             PublicError::new(
                 ErrorCode::ExternalProcessFailed,
@@ -25,11 +31,16 @@ pub async fn validate_config(binary: &Path, config: &Path) -> Result<(), PublicE
         .detail(redact(&stderr)))
     }
 }
-fn redact(text: &str) -> String {
+
+pub(crate) fn redact(text: &str) -> String {
     text.lines()
         .take(12)
         .map(|line| {
-            if line.to_ascii_lowercase().contains("password") {
+            let lower = line.to_ascii_lowercase();
+            if ["password", "authorization", "uuid", "private_key", "token"]
+                .iter()
+                .any(|needle| lower.contains(needle))
+            {
                 "<redacted>"
             } else {
                 line

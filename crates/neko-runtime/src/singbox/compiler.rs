@@ -35,6 +35,7 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
             ..RuntimePlan::default()
         });
     }
+    validate_split_rule_capabilities(&input.split_rules)?;
 
     let primary_conn = &desired.connections[0];
     let primary_spec = input
@@ -114,6 +115,25 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
     })
 }
 
+pub(crate) fn compile_test_config(spec: &ServerSpec, listen_port: u16) -> Result<Value, String> {
+    let mut proxy = outbound(spec)?;
+    proxy["tag"] = json!("proxy");
+    Ok(json!({
+        "log":{"level":"warn","timestamp":true},
+        "dns":{"servers":[{"type":"local","tag":"direct"}],"final":"direct"},
+        "inbounds":[
+            {"type":"mixed","tag":"test-in","listen":"127.0.0.1","listen_port":listen_port}
+        ],
+        "outbounds":[proxy,{"type":"direct","tag":"direct"},{"type":"block","tag":"block"}],
+        "route":{
+            "auto_detect_interface":true,
+            "rules":[],
+            "final":"proxy",
+            "default_domain_resolver":domain_resolver("direct")
+        }
+    }))
+}
+
 fn single_config(
     spec: &ServerSpec,
     listen: SocketAddr,
@@ -143,7 +163,13 @@ fn single_config(
         "experimental":{"clash_api":{"external_controller":format!("127.0.0.1:{controller_port}")}},
         "inbounds":inbounds,
         "outbounds":[proxy,{"type":"direct","tag":"direct"},{"type":"block","tag":"block"}],
-        "route":{"auto_detect_interface":true,"find_process":true,"rules":route_rules,"final":final_out}
+        "route":{
+            "auto_detect_interface":true,
+            "find_process":true,
+            "rules":route_rules,
+            "final":final_out,
+            "default_domain_resolver":domain_resolver("direct")
+        }
     }))
 }
 
@@ -169,6 +195,7 @@ fn compile_aux(
         inbounds.push(json!({"type":"socks","tag":in_tag,"listen":if conn.share_lan{"0.0.0.0"}else{"127.0.0.1"},"listen_port":port}));
         let mut out = outbound(spec)?;
         out["tag"] = json!(out_tag);
+        out["domain_resolver"] = domain_resolver("local");
         outbounds.push(out);
         rules.push(json!({"inbound":[in_tag],"outbound":out_tag}));
         listeners.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
@@ -176,10 +203,17 @@ fn compile_aux(
     outbounds.push(json!({"type":"direct","tag":"direct"}));
     let config = json!({
         "log":{"level":"info","timestamp":true},
+        "dns":{"servers":[{"type":"local","tag":"local"}],"final":"local"},
         "experimental":{"clash_api":{"external_controller":format!("127.0.0.1:{controller_port}")}},
         "inbounds":inbounds,
         "outbounds":outbounds,
-        "route":{"rules":rules,"final":"direct"}
+        "route":{
+            "auto_detect_interface":true,
+            "find_process":true,
+            "rules":rules,
+            "final":"direct",
+            "default_domain_resolver":domain_resolver("local")
+        }
     });
     Ok(Some(slot(
         RuntimeSlot::Aux,
@@ -200,7 +234,7 @@ fn tun_config(
 ) -> Value {
     // Infrastructure rules precede user rules. In particular, sing-box processes must never
     // recursively route their own remote sockets back into the TUN.
-    let mut rules = vec![json!({"inbound":["tun-in"],"protocol":"icmp","outbound":"direct"})];
+    let mut rules = vec![json!({"inbound":["tun-in"],"network":"icmp","outbound":"direct"})];
     let mut process_paths = runtime_process_paths
         .iter()
         .map(|v| v.trim())
@@ -231,7 +265,13 @@ fn tun_config(
             {"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":bridge_port,"version":"5"},
             {"type":"direct","tag":"direct"},{"type":"block","tag":"block"}
         ],
-        "route":{"auto_detect_interface":true,"find_process":true,"rules":rules,"final":profile_final(profile)}
+        "route":{
+            "auto_detect_interface":true,
+            "find_process":true,
+            "rules":rules,
+            "final":profile_final(profile),
+            "default_domain_resolver":domain_resolver("direct")
+        }
     })
 }
 
@@ -283,6 +323,19 @@ fn profile_final(profile: &Profile) -> &'static str {
     }
 }
 
+fn validate_split_rule_capabilities(split_rules: &[SplitRule]) -> Result<(), String> {
+    if let Some(rule) = split_rules
+        .iter()
+        .find(|rule| rule.enabled && matches!(rule.kind, RuleKind::Geosite | RuleKind::GeoIp))
+    {
+        return Err(format!(
+            "split rule {:?} uses legacy GeoIP/Geosite matching removed from sing-box 1.12; pinned sing-box 1.13 requires rule-set migration before this rule can be applied",
+            rule.kind
+        ));
+    }
+    Ok(())
+}
+
 fn compile_route_rules(split_rules: &[SplitRule]) -> Vec<Value> {
     let mut rules = split_rules.iter().filter(|r| r.enabled).collect::<Vec<_>>();
     rules.sort_by_key(|r| (r.sort_order, r.id));
@@ -314,15 +367,19 @@ fn route_rule(rule: &SplitRule) -> Option<Value> {
         RuleKind::IpCidr => ("ip_cidr", json!([value])),
         RuleKind::ProcessName => ("process_name", json!([value])),
         RuleKind::PackageName => ("package_name", json!([value])),
-        RuleKind::Geosite => ("geosite", json!([value])),
-        RuleKind::GeoIp => ("geoip", json!([value])),
+        RuleKind::Geosite | RuleKind::GeoIp => return None,
     };
     map.insert(key.into(), val);
     Some(Value::Object(map))
 }
 
 fn compile_dns(split_rules: &[SplitRule], profile: &Profile) -> Value {
-    let mut rules = Vec::new();
+    let mut rules = vec![json!({
+        "domain_suffix":[".local",".lan",".home",".home.arpa"],
+        "domain_regex":[r"^[^.]+\.?$"],
+        "action":"route",
+        "server":"local"
+    })];
     let mut ordered = split_rules.iter().filter(|r| r.enabled).collect::<Vec<_>>();
     ordered.sort_by_key(|r| (r.sort_order, r.id));
     for rule in ordered {
@@ -358,19 +415,31 @@ fn compile_dns(split_rules: &[SplitRule], profile: &Profile) -> Value {
     };
     json!({
         "servers":[
+            {"type":"local","tag":"local"},
             {"type":"local","tag":"direct"},
-            {"type":"tls","tag":"remote","server":"1.1.1.1","server_port":853}
+            {
+                "type":"https",
+                "tag":"remote",
+                "server":"1.1.1.1",
+                "server_port":443,
+                "path":"/dns-query",
+                "detour":"proxy",
+                "tls":{"enabled":true,"server_name":"cloudflare-dns.com"}
+            }
         ],
         "rules":rules,
-        "final":final_server,
-        "strategy":"prefer_ipv4"
+        "final":final_server
     })
 }
 
+fn domain_resolver(server: &str) -> Value {
+    json!({"server":server,"strategy":"prefer_ipv4"})
+}
+
 fn outbound(spec: &ServerSpec) -> Result<Value, String> {
-    Ok(match spec {
+    let mut value = match spec {
         ServerSpec::Vless(v) => {
-            let mut x = json!({"type":"vless","server":v.endpoint.host,"server_port":v.endpoint.port,"uuid":v.uuid.expose()});
+            let mut x = json!({"type":"vless","server":v.endpoint.host,"server_port":v.endpoint.port,"uuid":sing_box_uuid("vless uuid", v.uuid.expose())?});
             add_transport_tls(&mut x, &v.transport, &v.tls);
             if let Some(flow) = &v.flow {
                 x["flow"] = json!(flow);
@@ -381,7 +450,7 @@ fn outbound(spec: &ServerSpec) -> Result<Value, String> {
             x
         }
         ServerSpec::Vmess(v) => {
-            let mut x = json!({"type":"vmess","server":v.endpoint.host,"server_port":v.endpoint.port,"uuid":v.uuid.expose(),"security":v.security.clone().unwrap_or_else(||"auto".into()),"alter_id":v.alter_id});
+            let mut x = json!({"type":"vmess","server":v.endpoint.host,"server_port":v.endpoint.port,"uuid":sing_box_uuid("vmess uuid", v.uuid.expose())?,"security":v.security.clone().unwrap_or_else(||"auto".into()),"alter_id":v.alter_id});
             add_transport_tls(&mut x, &v.transport, &v.tls);
             x
         }
@@ -398,7 +467,10 @@ fn outbound(spec: &ServerSpec) -> Result<Value, String> {
         }
         ServerSpec::Hysteria2(v) => {
             let mut x = json!({"type":"hysteria2","server":v.endpoint.host,"server_port":v.endpoint.port,"password":v.password.expose()});
-            add_tls(&mut x, &v.tls);
+            // Hysteria share-link pinSHA256 is not the same semantic as sing-box's
+            // certificate_public_key_sha256. Keep the imported value for round-trip, but do not
+            // silently reinterpret it in generated runtime config (reference mapper parity).
+            add_tls_with_pin_policy(&mut x, &v.tls, false);
             if let Some(obfs) = &v.obfs {
                 x["obfs"] = json!({"type":obfs,"password":v.obfs_password.as_ref().map(|s|s.expose()).unwrap_or("")});
             }
@@ -411,7 +483,7 @@ fn outbound(spec: &ServerSpec) -> Result<Value, String> {
             x
         }
         ServerSpec::Tuic(v) => {
-            let mut x = json!({"type":"tuic","server":v.endpoint.host,"server_port":v.endpoint.port,"uuid":v.uuid.expose(),"password":v.password.expose(),"udp_over_stream":v.udp_over_stream});
+            let mut x = json!({"type":"tuic","server":v.endpoint.host,"server_port":v.endpoint.port,"uuid":sing_box_uuid("tuic uuid", v.uuid.expose())?,"password":v.password.expose(),"udp_over_stream":v.udp_over_stream});
             add_tls(&mut x, &v.tls);
             if let Some(cc) = &v.congestion_control {
                 x["congestion_control"] = json!(cc);
@@ -436,7 +508,15 @@ fn outbound(spec: &ServerSpec) -> Result<Value, String> {
             }
             x
         }
-    })
+    };
+    value["domain_resolver"] = domain_resolver("direct");
+    Ok(value)
+}
+
+fn sing_box_uuid(label: &str, raw: &str) -> Result<String, String> {
+    uuid::Uuid::parse_str(raw.trim())
+        .map(|value| value.hyphenated().to_string())
+        .map_err(|_| format!("{label} is invalid"))
 }
 
 fn add_transport_tls(x: &mut Value, transport: &Transport, tls: &neko_domain::TlsOptions) {
@@ -471,21 +551,41 @@ fn add_transport_tls(x: &mut Value, transport: &Transport, tls: &neko_domain::Tl
 }
 
 fn add_tls(x: &mut Value, tls: &neko_domain::TlsOptions) {
+    add_tls_with_pin_policy(x, tls, true);
+}
+
+fn add_tls_with_pin_policy(x: &mut Value, tls: &neko_domain::TlsOptions, render_pin: bool) {
     if tls.mode == TlsMode::Disabled {
         return;
     }
-    let mut value = json!({"enabled":true,"server_name":tls.server_name,"insecure":tls.allow_insecure,"alpn":tls.alpn});
+    let server_name = tls.server_name.as_deref().map(sing_box_server_name);
+    let mut value = json!({"enabled":true,"server_name":server_name,"insecure":tls.allow_insecure,"alpn":tls.alpn});
     if let Some(fp) = &tls.utls_fingerprint {
         value["utls"] = json!({"enabled":true,"fingerprint":fp});
     }
-    if let Some(pin) = &tls.certificate_pin_sha256 {
-        value["certificate_public_key_sha256"] = json!([pin]);
+    if render_pin {
+        if let Some(pin) = &tls.certificate_pin_sha256 {
+            value["certificate_public_key_sha256"] = json!([pin]);
+        }
     }
     if let Some(reality) = &tls.reality {
         value["reality"] =
             json!({"enabled":true,"public_key":reality.public_key,"short_id":reality.short_id});
     }
     x["tls"] = value;
+}
+
+fn sing_box_server_name(raw: &str) -> String {
+    let value = raw.trim();
+    if let Ok(socket) = value.parse::<std::net::SocketAddr>() {
+        return socket.ip().to_string();
+    }
+    if let Some((host, port)) = value.rsplit_once(':') {
+        if !host.is_empty() && port.parse::<u16>().is_ok() && !host.contains(':') {
+            return host.trim_matches(|ch| matches!(ch, '[' | ']')).to_owned();
+        }
+    }
+    value.to_owned()
 }
 
 fn slot(
@@ -510,7 +610,120 @@ fn slot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neko_domain::{GroupId, ProfileId, RuleId};
+    use neko_domain::{
+        Endpoint, GroupId, Hysteria2Spec, ImportFormat, ProfileId, RuleId, SecretString,
+        SourceKind, SourceMeta, TlsOptions, VlessSpec,
+    };
+
+    fn source() -> SourceMeta {
+        SourceMeta {
+            source_kind: SourceKind::Manual,
+            source_name: None,
+            imported_at_ms: 0,
+            original_format: ImportFormat::Uri,
+        }
+    }
+
+    fn global_profile() -> Profile {
+        Profile {
+            id: ProfileId::new(),
+            name: "p".into(),
+            mode: ProfileMode::GlobalProxy,
+            selected_group_id: None,
+            selected_server_id: None,
+            final_outbound: RuleAction::Proxy,
+            active: true,
+        }
+    }
+
+    #[test]
+    fn test_config_uses_explicit_modern_domain_resolvers() {
+        let spec = ServerSpec::Vless(VlessSpec {
+            endpoint: Endpoint {
+                host: "proxy.example".into(),
+                port: 443,
+            },
+            uuid: SecretString::new("f23bb427c1f94373876c2f43e9f790f3"),
+            flow: None,
+            transport: Transport::Tcp,
+            tls: TlsOptions {
+                mode: TlsMode::Tls,
+                server_name: Some("edge.example:443".into()),
+                ..TlsOptions::default()
+            },
+            packet_encoding: None,
+            source: source(),
+        });
+
+        let config = compile_test_config(&spec, 18080).expect("compile test config");
+        assert_eq!(
+            config["route"]["default_domain_resolver"]["server"],
+            "direct"
+        );
+        assert_eq!(config["outbounds"][0]["domain_resolver"]["server"], "direct");
+        assert_eq!(
+            config["outbounds"][0]["uuid"],
+            "f23bb427-c1f9-4373-876c-2f43e9f790f3"
+        );
+        assert_eq!(config["outbounds"][0]["tls"]["server_name"], "edge.example");
+
+        let primary = single_config(
+            &spec,
+            "127.0.0.1:2080".parse().expect("primary listen"),
+            9090,
+            &global_profile(),
+            &[],
+            None,
+        )
+        .expect("compile primary config");
+        assert_eq!(
+            primary["route"]["default_domain_resolver"]["server"],
+            "direct"
+        );
+        assert_eq!(primary["outbounds"][0]["domain_resolver"]["server"], "direct");
+        assert_eq!(primary["dns"]["servers"][2]["detour"], "proxy");
+    }
+
+    #[test]
+    fn primary_dns_routes_remote_queries_through_proxy() {
+        let dns = compile_dns(&[], &global_profile());
+        let servers = dns["servers"].as_array().expect("dns servers");
+        let remote = servers
+            .iter()
+            .find(|server| server["tag"] == "remote")
+            .expect("remote resolver");
+        assert_eq!(remote["type"], "https");
+        assert_eq!(remote["detour"], "proxy");
+        assert_eq!(remote["tls"]["server_name"], "cloudflare-dns.com");
+        assert_eq!(dns["rules"][0]["server"], "local");
+        assert_eq!(dns["final"], "remote");
+    }
+
+    #[test]
+    fn hysteria_share_pin_is_not_reinterpreted_as_spki_pin() {
+        let spec = ServerSpec::Hysteria2(Hysteria2Spec {
+            endpoint: Endpoint {
+                host: "hy.example".into(),
+                port: 443,
+            },
+            password: SecretString::new("secret"),
+            tls: TlsOptions {
+                mode: TlsMode::Tls,
+                server_name: Some("hy.example".into()),
+                certificate_pin_sha256: Some("deadbeef".into()),
+                ..TlsOptions::default()
+            },
+            obfs: None,
+            obfs_password: None,
+            up_mbps: None,
+            down_mbps: None,
+            source: source(),
+        });
+
+        let mapped = outbound(&spec).expect("map hysteria2 outbound");
+        assert!(mapped["tls"].get("certificate_public_key_sha256").is_none());
+        assert_eq!(mapped["domain_resolver"]["server"], "direct");
+    }
 
     #[test]
     fn http_transports_map_host_to_sing_box_host_header() {
@@ -592,16 +805,45 @@ mod tests {
             &["/opt/nekotui/bin/sing-box".into()],
         );
         let route = cfg["route"]["rules"].as_array().expect("rules");
-        assert_eq!(route[0]["protocol"], "icmp");
+        assert_eq!(route[0]["network"], "icmp");
         assert_eq!(route[1]["outbound"], "direct");
         assert_eq!(route[1]["process_path"][0], "/opt/nekotui/bin/sing-box");
         assert_eq!(route[2]["action"], "sniff");
         assert_eq!(route[3]["action"], "hijack-dns");
         assert_eq!(route[4]["domain"][0], "example.com");
+        assert_eq!(
+            cfg["route"]["default_domain_resolver"]["server"],
+            "direct"
+        );
+        assert_eq!(cfg["dns"]["servers"][2]["detour"], "proxy");
         assert!(
             cfg["inbounds"][0]["route_exclude_address"]
                 .as_array()
                 .is_some_and(|v| !v.is_empty())
         );
+    }
+
+    #[test]
+    fn legacy_geo_rules_fail_closed_for_pinned_sing_box() {
+        let profile = Profile {
+            id: ProfileId::new(),
+            name: "p".into(),
+            mode: ProfileMode::RuleBased,
+            selected_group_id: None,
+            selected_server_id: None,
+            final_outbound: RuleAction::Proxy,
+            active: true,
+        };
+        let rule = SplitRule {
+            id: RuleId::new(),
+            profile_id: profile.id,
+            action: RuleAction::Proxy,
+            kind: RuleKind::GeoIp,
+            value: "private".into(),
+            enabled: true,
+            sort_order: 0,
+        };
+        let error = validate_split_rule_capabilities(&[rule]).expect_err("legacy GeoIP must fail closed");
+        assert!(error.contains("rule-set migration"));
     }
 }

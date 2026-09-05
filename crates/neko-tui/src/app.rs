@@ -49,6 +49,7 @@ fn run_blocking(
     let mut state = UiState::from_bootstrap(bootstrap);
     let mut dirty = true;
     let mut last_resort = Instant::now();
+    let effects_started = Instant::now();
     let mut last_effect = Instant::now();
     let mut last_flow_refresh = Instant::now();
     loop {
@@ -62,10 +63,19 @@ fn run_blocking(
             last_resort = Instant::now();
             dirty = true;
         }
-        if state.effects_enabled && last_effect.elapsed() >= Duration::from_millis(83) {
-            state.effects_tick = state.effects_tick.wrapping_add(1);
-            last_effect = Instant::now();
-            dirty = true;
+        if state.effects_enabled {
+            let elapsed_ms = u64::try_from(effects_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let tick = elapsed_ms / crate::effects::FRAME_MS;
+            let cadence = if crate::effects::animation_active(tick) {
+                Duration::from_millis(crate::effects::FRAME_MS)
+            } else {
+                Duration::from_millis(500)
+            };
+            if tick != state.effects_tick && last_effect.elapsed() >= cadence {
+                state.effects_tick = tick;
+                last_effect = Instant::now();
+                dirty = true;
+            }
         }
         if matches!(state.modal.as_ref(), Some(ModalState::Connections { .. }))
             && last_flow_refresh.elapsed() >= Duration::from_secs(1)
@@ -125,15 +135,9 @@ fn run_blocking(
                         }
                     }
                     if let Some(action) = mapped {
-                        let viewport = usize::from(
-                            guard
-                                .terminal
-                                .size()
-                                .map_err(ioe)?
-                                .height
-                                .saturating_sub(12),
-                        )
-                        .max(1);
+                        let viewport = crate::layout::navigation_rows(
+                            guard.terminal.size().map_err(ioe)?.into(),
+                        );
                         reduce_local(&mut state, action, viewport);
                         if is_backend_action(action) {
                             if let Err(err) = perform_action(&client, &rt, &mut state, action) {
@@ -322,9 +326,9 @@ fn perform_action(
             }
         }
         Action::SpeedAll => {
-            let operation = rt.block_on(client.start_speed_all_connected())?;
+            let operation = rt.block_on(client.start_speed_all())?;
             upsert_operation(state, operation.clone());
-            state.flash = Some(format!("speed active set started · {}", operation.id));
+            state.flash = Some(format!("speed all started · {}", operation.id));
         }
         Action::Dedupe => {
             if let Some(group) = state.status.current_group_id {
@@ -1206,6 +1210,12 @@ fn apply_backend_event(
         }
         Event::TrafficSample { scope, sample } => state.traffic.push(scope, sample),
         Event::LogBatch { entries, .. } => {
+            let appended = entries.len();
+            if !state.log_follow {
+                // `log_scroll` is an offset from the tail. Keep the same logical lines on screen
+                // while new events arrive instead of letting a paused viewport drift forward.
+                state.log_scroll = state.log_scroll.saturating_add(appended);
+            }
             state.logs.extend(entries);
             if state.logs.len() > 5000 {
                 let drain = state.logs.len() - 5000;
@@ -1213,6 +1223,8 @@ fn apply_backend_event(
             }
             if state.log_follow {
                 state.log_scroll = 0;
+            } else {
+                state.log_scroll = state.log_scroll.min(state.logs.len().saturating_sub(1));
             }
         }
         Event::ServerPatched {

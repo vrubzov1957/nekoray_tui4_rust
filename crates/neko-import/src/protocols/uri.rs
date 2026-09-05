@@ -28,7 +28,11 @@ pub fn parse_uri_with_warnings(input: &str, source: SourceMeta) -> Result<Parsed
     let (control_safe, stripped_controls) = strip_uri_controls(raw);
     let (percent_safe, repaired_percent) = repair_malformed_percent_escapes(&control_safe);
     let (prepared, opaque_vless) = prepare_opaque_base64_vless(&percent_safe)?;
+    let (prepared, repaired_credentials) = prepare_hierarchical_credentials(&prepared)?;
     let lower = prepared.to_ascii_lowercase();
+    let mut repaired_xray_tcp_http = false;
+    let mut repaired_xtls = false;
+    let mut ignored_final_mask = false;
 
     let mut parsed = if lower.starts_with("vmess://") {
         parse_vmess_payload(&prepared, source)?
@@ -37,6 +41,12 @@ pub fn parse_uri_with_warnings(input: &str, source: SourceMeta) -> Result<Parsed
     } else {
         let url = Url::parse(&prepared).map_err(|e| format!("invalid URI: {e}"))?;
         let scheme = url.scheme().to_ascii_lowercase();
+        let query = query(&url);
+        repaired_xray_tcp_http = xray_tcp_http_header(&query);
+        repaired_xtls = lookup(&query, &["security"])
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("xtls"));
+        ignored_final_mask = lookup(&query, &["fm", "finalmask"])
+            .is_some_and(|value| !value.trim().is_empty());
         let name = fragment_name(&url);
         let spec = match scheme.as_str() {
             "vless" => ServerSpec::Vless(parse_vless(&url, source)?),
@@ -69,6 +79,30 @@ pub fn parse_uri_with_warnings(input: &str, source: SourceMeta) -> Result<Parsed
         parsed.warnings.push(ImportWarning {
             code: "repair_vless_opaque_base64".into(),
             message: "decoded non-standard opaque Base64 VLESS payload".into(),
+        });
+    }
+    if repaired_credentials {
+        parsed.warnings.push(ImportWarning {
+            code: "repair_uri_credentials".into(),
+            message: "escaped non-standard URI credentials before parsing".into(),
+        });
+    }
+    if repaired_xray_tcp_http {
+        parsed.warnings.push(ImportWarning {
+            code: "repair_xray_tcp_http".into(),
+            message: "mapped Xray TCP HTTP-header transport to sing-box HTTP transport".into(),
+        });
+    }
+    if repaired_xtls {
+        parsed.warnings.push(ImportWarning {
+            code: "repair_security_xtls".into(),
+            message: "mapped security=xtls to sing-box TLS".into(),
+        });
+    }
+    if ignored_final_mask {
+        parsed.warnings.push(ImportWarning {
+            code: "warn_finalmask_unsupported".into(),
+            message: "share link FinalMask/fm extension has no stock sing-box equivalent and is ignored".into(),
         });
     }
     Ok(parsed)
@@ -165,6 +199,74 @@ fn prepare_opaque_base64_vless(value: &str) -> Result<(String, bool), String> {
         prepared.push_str(fragment);
     }
     Ok((prepared, true))
+}
+
+fn prepare_hierarchical_credentials(value: &str) -> Result<(String, bool), String> {
+    let Some(scheme_end) = value.find("://") else {
+        return Ok((value.to_owned(), false));
+    };
+    let scheme = value[..scheme_end].trim().to_ascii_lowercase();
+    if matches!(scheme.as_str(), "vmess" | "ss") {
+        return Ok((value.to_owned(), false));
+    }
+
+    let authority_start = scheme_end + 3;
+    let rest = &value[authority_start..];
+    let main_end = rest.find(|ch| matches!(ch, '?' | '#')).unwrap_or(rest.len());
+    let main = &rest[..main_end];
+    let Some(at) = main.rfind('@') else {
+        return Ok((value.to_owned(), false));
+    };
+    let userinfo = &main[..at];
+    if userinfo.is_empty() {
+        return Ok((value.to_owned(), false));
+    }
+
+    let decoded = percent_encoding::percent_decode_str(userinfo)
+        .decode_utf8()
+        .map_err(|_| format!("decode {scheme} userinfo: invalid UTF-8"))?;
+    let encoded = if matches!(
+        scheme.as_str(),
+        "tuic" | "socks" | "socks5" | "socks4" | "socks4a"
+    ) {
+        if let Some((username, password)) = decoded.split_once(':') {
+            format!(
+                "{}:{}",
+                encode_userinfo_component(username),
+                encode_userinfo_component(password)
+            )
+        } else {
+            encode_userinfo_component(&decoded)
+        }
+    } else {
+        encode_userinfo_component(&decoded)
+    };
+
+    if encoded == userinfo && main.matches('@').count() == 1 {
+        return Ok((value.to_owned(), false));
+    }
+
+    let mut out = String::with_capacity(value.len() + 16);
+    out.push_str(&value[..authority_start]);
+    out.push_str(&encoded);
+    out.push_str(&main[at..]);
+    out.push_str(&rest[main_end..]);
+    Ok((out, true))
+}
+
+fn encode_userinfo_component(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes().iter().copied() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    out
 }
 
 fn finish(name: String, spec: ServerSpec) -> Result<ParsedDraft, String> {
@@ -505,12 +607,43 @@ pub fn transport_from_parts(
 
 fn parse_transport(q: &HashMap<String, String>) -> Result<Transport, String> {
     let kind = lookup(q, &["type", "network", "net"]).unwrap_or_else(|| "tcp".into());
+    if matches!(
+        kind.trim().to_ascii_lowercase().as_str(),
+        "" | "tcp" | "raw" | "none"
+    ) {
+        let header_type = lookup(q, &["headerType", "header_type"])
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        match header_type.as_str() {
+            "" | "none" => {}
+            "http" => {
+                return transport_from_parts(
+                    "http",
+                    lookup(q, &["path"]).as_deref(),
+                    lookup(q, &["host"]).as_deref(),
+                    None,
+                );
+            }
+            other => return Err(format!("unsupported Xray TCP header type: {other}")),
+        }
+    }
     transport_from_parts(
         &kind,
         lookup(q, &["path"]).as_deref(),
         lookup(q, &["host"]).as_deref(),
         lookup(q, &["serviceName", "service_name", "service-name"]).as_deref(),
     )
+}
+
+fn xray_tcp_http_header(q: &HashMap<String, String>) -> bool {
+    let kind = lookup(q, &["type", "network", "net"])
+        .unwrap_or_else(|| "tcp".into())
+        .trim()
+        .to_ascii_lowercase();
+    matches!(kind.as_str(), "" | "tcp" | "raw" | "none")
+        && lookup(q, &["headerType", "header_type"])
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("http"))
 }
 
 pub fn parse_tls_fields(
@@ -753,6 +886,113 @@ mod tests {
                 .warnings
                 .iter()
                 .any(|warning| warning.code == "repair_uri_percent")
+        );
+    }
+
+    #[test]
+    fn repairs_unescaped_hysteria_credentials_before_url_parsing() {
+        let parsed = parse_uri_with_warnings(
+            "hysteria2://pa/ss@example.com:443?sni=example.com#hy2",
+            source(),
+        )
+        .expect("parse repaired hysteria2");
+        let ServerSpec::Hysteria2(spec) = &parsed.draft.spec else {
+            panic!("expected Hysteria2");
+        };
+        assert_eq!(spec.password.expose(), "pa/ss");
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "repair_uri_credentials")
+        );
+    }
+
+    #[test]
+    fn maps_xray_tcp_http_header_to_http_transport() {
+        let parsed = parse_uri_with_warnings(
+            "vless://11111111-1111-1111-1111-111111111111@example.com:443?type=tcp&headerType=http&host=cdn.example.com&path=%2Fprobe&security=tls",
+            source(),
+        )
+        .expect("parse xray tcp http transport");
+        let ServerSpec::Vless(spec) = &parsed.draft.spec else {
+            panic!("expected VLESS");
+        };
+        assert_eq!(
+            spec.transport,
+            Transport::Http {
+                path: Some("/probe".into()),
+                host: Some("cdn.example.com".into()),
+            }
+        );
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "repair_xray_tcp_http")
+        );
+    }
+
+    #[test]
+    fn vless_packet_encoding_repairs_match_sing_box_semantics() {
+        let disabled = parse_uri_with_warnings(
+            "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=tls&packetEncoding=none",
+            source(),
+        )
+        .expect("parse packetEncoding=none");
+        let ServerSpec::Vless(disabled) = &disabled.draft.spec else {
+            panic!("expected VLESS");
+        };
+        assert_eq!(disabled.packet_encoding.as_deref(), Some(""));
+
+        let packetaddr = parse_uri_with_warnings(
+            "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=tls&packetEncoding=packetaddr",
+            source(),
+        )
+        .expect("parse packetEncoding=packetaddr");
+        let ServerSpec::Vless(packetaddr) = &packetaddr.draft.spec else {
+            panic!("expected VLESS");
+        };
+        assert_eq!(packetaddr.packet_encoding.as_deref(), Some("packetaddr"));
+    }
+
+    #[test]
+    fn compact_uuid_is_preserved_for_identity_but_marked_for_runtime_repair() {
+        let parsed = parse_uri_with_warnings(
+            "vless://f23bb427c1f94373876c2f43e9f790f3@example.com:443?security=tls",
+            source(),
+        )
+        .expect("parse compact uuid");
+        let ServerSpec::Vless(spec) = &parsed.draft.spec else {
+            panic!("expected VLESS");
+        };
+        assert_eq!(spec.uuid.expose(), "f23bb427c1f94373876c2f43e9f790f3");
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "repair_uuid_compact_runtime")
+        );
+    }
+
+    #[test]
+    fn reports_xtls_repair_and_unsupported_finalmask_extension() {
+        let parsed = parse_uri_with_warnings(
+            "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=xtls&fm=mask",
+            source(),
+        )
+        .expect("parse mapper diagnostics");
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "repair_security_xtls")
+        );
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "warn_finalmask_unsupported")
         );
     }
 

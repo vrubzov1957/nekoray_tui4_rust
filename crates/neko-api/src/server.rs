@@ -451,6 +451,7 @@ async fn start_test(
             })?;
             s.app.start_speed_connected(id).await?
         }
+        (TestModeWire::Speed, TestScopeWire::AllGroups) => s.app.start_speed_all().await?,
         (TestModeWire::Speed, TestScopeWire::ActiveConnections) => {
             s.app.start_speed_all_connected().await?
         }
