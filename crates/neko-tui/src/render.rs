@@ -4,6 +4,7 @@ use crate::{
     state::{FocusPanel, GraphMode, UiState},
     table, theme, traffic,
 };
+use neko_domain::{OperationKind, OperationState};
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
@@ -110,6 +111,7 @@ fn render_server_panel(frame: &mut Frame, state: &mut UiState, area: Rect) {
 
     let toolbar = button_line_from_registry(
         chunks[2].width,
+        state,
         &[
             Action::AddServers,
             Action::Paste,
@@ -478,7 +480,7 @@ fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {
     );
 }
 
-fn button_line_from_registry(width: u16, actions: &[Action]) -> Line<'static> {
+fn button_line_from_registry(width: u16, state: &UiState, actions: &[Action]) -> Line<'static> {
     let mut spans = Vec::new();
     let mut used = 0usize;
     let budget = usize::from(width);
@@ -493,21 +495,66 @@ fn button_line_from_registry(width: u16, actions: &[Action]) -> Line<'static> {
         if used.saturating_add(item_width) > budget {
             break;
         }
-        spans.push(Span::styled(
-            key,
+        let active = test_operation_active(state, *action);
+        let key_style = if active {
+            Style::default()
+                .bg(theme::BLUE)
+                .fg(theme::BASE)
+                .add_modifier(Modifier::BOLD)
+        } else {
             Style::default()
                 .bg(theme::SURFACE)
                 .fg(theme::BLUE)
-                .add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::styled(
-            label,
-            Style::default().bg(theme::BASE).fg(theme::TEXT),
-        ));
+                .add_modifier(Modifier::BOLD)
+        };
+        let label_style = if active {
+            Style::default()
+                .bg(theme::SURFACE)
+                .fg(theme::BLUE)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().bg(theme::BASE).fg(theme::TEXT)
+        };
+        spans.push(Span::styled(key, key_style));
+        spans.push(Span::styled(label, label_style));
         used = used.saturating_add(item_width);
     }
     Line::from(spans)
 }
+fn test_operation_active(state: &UiState, action: Action) -> bool {
+    let current_group_scope = state
+        .status
+        .current_group_id
+        .map(|id| format!("group:{id}"));
+    state.status.operations.iter().any(|operation| {
+        if !matches!(
+            operation.state,
+            OperationState::Pending | OperationState::Running
+        ) {
+            return false;
+        }
+        match action {
+            Action::Latency => {
+                operation.kind == OperationKind::LatencyTest
+                    && operation.scope.as_deref() == current_group_scope.as_deref()
+            }
+            Action::LatencyAll => {
+                operation.kind == OperationKind::LatencyTest
+                    && operation.scope.as_deref() == Some("all-groups")
+            }
+            Action::Speed => {
+                operation.kind == OperationKind::SpeedTest
+                    && operation.scope.as_deref() == current_group_scope.as_deref()
+            }
+            Action::SpeedAll => {
+                operation.kind == OperationKind::SpeedTest
+                    && operation.scope.as_deref() == Some("all-groups")
+            }
+            _ => false,
+        }
+    })
+}
+
 fn human_bytes(v: u64) -> String {
     if v >= 1_073_741_824 {
         format!("{:.1}G", v as f64 / 1_073_741_824.0)

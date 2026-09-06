@@ -1,5 +1,6 @@
 use futures_util::StreamExt;
 use neko_domain::{ErrorCode, PublicError};
+use neko_import::source::{SourceLimits, decode_text_bytes};
 use reqwest::redirect::Policy;
 use tokio_util::sync::CancellationToken;
 
@@ -141,11 +142,8 @@ pub async fn fetch_cancellable(
         body.extend_from_slice(&chunk);
     }
 
-    let text = String::from_utf8(body).map_err(|e| {
-        PublicError::new(ErrorCode::ParseFailed, "subscription is not UTF-8 text")
-            .detail(e.to_string())
-    })?;
-    Ok((text, new_etag, new_lm))
+    let decoded = decode_text_bytes(&body, SourceLimits::default())?;
+    Ok((decoded.text, new_etag, new_lm))
 }
 
 fn cancelled() -> PublicError {

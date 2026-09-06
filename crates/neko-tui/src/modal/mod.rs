@@ -51,13 +51,17 @@ pub fn render(frame: &mut Frame, state: &UiState) {
                 if *subscription { "subscription" } else { "manual" },
                 if *field == 0 { "name" } else { "url" },
             )).block(block.title(" New group ")), area),
-        ModalState::RenameGroup { name, .. } => frame.render_widget(
-            Paragraph::new(format!("Name: {name}\n\nType a new name · Ctrl+Enter saves · Esc cancels")).block(block.title(" Rename group ")), area),
+        ModalState::EditGroup { name, subscription, url, field, .. } => frame.render_widget(
+            Paragraph::new(format!(
+                "Name: {name}\nKind: {}\nURL: {url}\n\nField: {} · Tab switches field · Alt+Space toggles kind · Ctrl+Enter saves",
+                if *subscription { "subscription" } else { "manual" },
+                if *field == 0 { "name" } else { "url" },
+            )).block(block.title(" Edit group ")), area),
         ModalState::GroupManager { index } => {
             let body = state.groups.iter().enumerate().map(|(i, g)| {
                 format!("{} {:>2}. {} · {:?} · {} srv · rev {}", if i == *index { ">" } else { " " }, i + 1, g.name, g.kind, g.server_count, g.revision)
             }).collect::<Vec<_>>().join("\n");
-            frame.render_widget(Paragraph::new(format!("{body}\n\n↑↓ select · Shift+↑↓ / KJ reorder · Enter switch · N new · e rename · D delete · Esc close")).block(block.title(" Groups ")), area);
+            frame.render_widget(Paragraph::new(format!("{body}\n\n↑↓ select · Shift+↑↓ / KJ reorder · Enter switch · N new · e edit · D delete · Esc close")).block(block.title(" Groups ")), area);
         }
         ModalState::ProfileManager { index } => {
             let body = state.profiles.iter().enumerate().map(|(i, p)| {

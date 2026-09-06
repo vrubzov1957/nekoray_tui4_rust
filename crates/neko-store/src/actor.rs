@@ -60,6 +60,14 @@ enum DbMsg {
         expected_revision: u64,
         reply: Reply<GroupSummary>,
     },
+    UpdateGroup {
+        id: GroupId,
+        name: String,
+        kind: GroupKind,
+        subscription_url: Option<String>,
+        expected_revision: u64,
+        reply: Reply<GroupSummary>,
+    },
     DeleteGroup {
         id: GroupId,
         expected_revision: u64,
@@ -324,6 +332,27 @@ impl DbHandle {
         self.send(DbMsg::RenameGroup {
             id,
             name,
+            expected_revision,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    pub async fn update_group(
+        &self,
+        id: GroupId,
+        name: String,
+        kind: GroupKind,
+        subscription_url: Option<String>,
+        expected_revision: u64,
+    ) -> Result<GroupSummary, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::UpdateGroup {
+            id,
+            name,
+            kind,
+            subscription_url,
             expected_revision,
             reply: tx,
         })
@@ -855,6 +884,17 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
             expected_revision,
             reply,
         } => send_reply(reply, rename_group(conn, id, name, expected_revision)),
+        DbMsg::UpdateGroup {
+            id,
+            name,
+            kind,
+            subscription_url,
+            expected_revision,
+            reply,
+        } => send_reply(
+            reply,
+            update_group(conn, id, name, kind, subscription_url, expected_revision),
+        ),
         DbMsg::DeleteGroup {
             id,
             expected_revision,
@@ -1109,6 +1149,7 @@ fn test_status_from_db(value: &str) -> rusqlite::Result<TestStatus> {
     match value {
         "unknown" => Ok(TestStatus::Unknown),
         "running" => Ok(TestStatus::Running),
+        "reachable" => Ok(TestStatus::Reachable),
         "available" => Ok(TestStatus::Available),
         "unavailable" => Ok(TestStatus::Unavailable),
         "error" => Ok(TestStatus::Error),
@@ -1120,6 +1161,7 @@ fn test_status_to_db(value: TestStatus) -> &'static str {
     match value {
         TestStatus::Unknown => "unknown",
         TestStatus::Running => "running",
+        TestStatus::Reachable => "reachable",
         TestStatus::Available => "available",
         TestStatus::Unavailable => "unavailable",
         TestStatus::Error => "error",
@@ -1265,6 +1307,94 @@ fn rename_group(
             "group revision changed",
         ));
     }
+    get_group(conn, id)
+}
+
+fn update_group(
+    conn: &mut Connection,
+    id: GroupId,
+    name: String,
+    kind: GroupKind,
+    subscription_url: Option<String>,
+    expected_revision: u64,
+) -> Result<GroupSummary, PublicError> {
+    check_revision(conn, id, expected_revision)?;
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "group name cannot be empty",
+        ));
+    }
+    let subscription_url = subscription_url
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if kind == GroupKind::Subscription && subscription_url.is_none() {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "subscription group requires URL",
+        ));
+    }
+
+    let tx = conn.transaction().map_err(db_error)?;
+    let changed = tx
+        .execute(
+            "UPDATE groups SET name=?1,kind=?2,revision=revision+1,updated_at=?3 WHERE id=?4 AND revision=?5",
+            params![
+                name,
+                group_kind_to_db(kind),
+                now_ms(),
+                id.to_string(),
+                i64::try_from(expected_revision).unwrap_or(i64::MAX)
+            ],
+        )
+        .map_err(db_error)?;
+    if changed != 1 {
+        return Err(PublicError::new(
+            ErrorCode::StaleRevision,
+            "group revision changed",
+        ));
+    }
+
+    match kind {
+        GroupKind::Manual => {
+            tx.execute(
+                "DELETE FROM subscriptions WHERE group_id=?1",
+                [id.to_string()],
+            )
+            .map_err(db_error)?;
+        }
+        GroupKind::Subscription => {
+            let Some(url) = subscription_url else {
+                return Err(PublicError::new(
+                    ErrorCode::InvalidArgument,
+                    "subscription group requires URL",
+                ));
+            };
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM subscriptions WHERE group_id=?1",
+                    [id.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db_error)?;
+            if let Some(subscription_id) = existing {
+                tx.execute(
+                    "UPDATE subscriptions SET url=?1,enabled=1,source_rev=source_rev+1,last_error=NULL,updated_at=?2 WHERE id=?3",
+                    params![url, now_ms(), subscription_id],
+                )
+                .map_err(db_error)?;
+            } else {
+                tx.execute(
+                    "INSERT INTO subscriptions(id,group_id,url,source_type,enabled,source_rev,created_at,updated_at) VALUES(?1,?2,?3,'auto',1,1,?4,?4)",
+                    params![SubscriptionId::new().to_string(), id.to_string(), url, now_ms()],
+                )
+                .map_err(db_error)?;
+            }
+        }
+    }
+    tx.commit().map_err(db_error)?;
     get_group(conn, id)
 }
 
@@ -2756,6 +2886,91 @@ mod tests {
         assert!(renamed.group_created);
         assert_ne!(renamed.group_id, first.group_id);
         assert_eq!(renamed.inserted, 1);
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn group_settings_switch_manual_and_subscription_atomically() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-group-settings-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let group = db.list_groups().await.expect("groups").remove(0);
+
+        let subscribed = db
+            .update_group(
+                group.id,
+                "Remote nodes".into(),
+                GroupKind::Subscription,
+                Some("https://example.com/a.txt".into()),
+                group.revision,
+            )
+            .await
+            .expect("switch to subscription");
+        assert_eq!(subscribed.kind, GroupKind::Subscription);
+        assert_eq!(subscribed.name, "Remote nodes");
+        assert_eq!(subscribed.revision, group.revision + 1);
+        let first_subscription = db
+            .subscription_for_group(group.id)
+            .await
+            .expect("subscription query")
+            .expect("subscription exists");
+        assert_eq!(first_subscription.url, "https://example.com/a.txt");
+
+        let updated = db
+            .update_group(
+                group.id,
+                "Remote nodes".into(),
+                GroupKind::Subscription,
+                Some("https://example.com/b.txt".into()),
+                subscribed.revision,
+            )
+            .await
+            .expect("update subscription URL");
+        let second_subscription = db
+            .subscription_for_group(group.id)
+            .await
+            .expect("subscription query")
+            .expect("subscription exists");
+        assert_eq!(second_subscription.id, first_subscription.id);
+        assert_eq!(second_subscription.url, "https://example.com/b.txt");
+        assert_eq!(
+            second_subscription.source_rev,
+            first_subscription.source_rev + 1
+        );
+
+        let manual = db
+            .update_group(
+                group.id,
+                "Local nodes".into(),
+                GroupKind::Manual,
+                None,
+                updated.revision,
+            )
+            .await
+            .expect("switch to manual");
+        assert_eq!(manual.kind, GroupKind::Manual);
+        assert!(
+            db.subscription_for_group(group.id)
+                .await
+                .expect("subscription query")
+                .is_none()
+        );
+
+        let stale = db
+            .update_group(
+                group.id,
+                "stale".into(),
+                GroupKind::Manual,
+                None,
+                group.revision,
+            )
+            .await
+            .expect_err("old revision must fail");
+        assert_eq!(stale.code, ErrorCode::StaleRevision);
 
         drop(db);
         let _ = std::fs::remove_file(path);

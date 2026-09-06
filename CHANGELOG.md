@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased — iteration 7
+
+- completed group-manager editing for name, manual/subscription kind and subscription URL while preserving revision checks, reorder/switch/delete behavior and refreshing subscription state in both embedded/remote TUI flows;
+- made lowercase latency/speed tests start at the current cursor and continue downward in the active sort order, while uppercase all-group tests retain full-scope behavior;
+- exposed test operation scope in snapshots so the exact active `l`/`L`/`s`/`S` button can be highlighted and pressing that same action again cancels only that scope;
+- added two confidence tiers for server tests: a permissive HTTP/download discovery tier persists as blue `reachable`, while the existing stricter HTTPS/full-throughput tier persists as green `available`;
+- added bounded UTF-8 BOM, UTF-16 LE/BE (including BOM-less heuristic), Windows-1251/1252 decoding and sparse-control repair for large textual file/subscription inputs that were previously rejected as non-UTF-8/binary;
+- fixed generated TUN paths for relative application/XDG roots, restored stable per-user temporary runtime identity, and reworked Linux one-time TUN authorization around a private TUN-only sing-box copy with file capabilities, keeping Primary/AUX on the original unprivileged executable; macOS sudo authorization is retained for the controller session across TUN restarts;
+- completed an Xray fallback spike and ADR: Xray remains a deterministic indirect sidecar only for canonical semantics that cannot be represented losslessly by sing-box; runtime-error-based generic fallback is explicitly rejected until the domain/import migration is implemented;
+- removed per-row UUID string allocation from original-order projection/test ordering and expanded static/unit regression coverage for the iteration-7 behavior.
+
 ## Unreleased — iteration 6
 
 - aligned latency/speed hotkeys with the Go reference: `l`/`s` test the current group and `L`/`S` test all groups; the TUI no longer routes lowercase speed testing through the selected server;

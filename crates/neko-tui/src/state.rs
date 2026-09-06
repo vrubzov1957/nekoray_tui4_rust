@@ -116,12 +116,9 @@ impl UiCatalog {
     pub fn rebuild_projection(&mut self, sort: ServerSort) {
         self.projection = (0..self.summaries.len()).collect();
         match sort {
-            ServerSort::Original => self.projection.sort_by_key(|&i| {
-                (
-                    self.summaries[i].sort_order,
-                    self.summaries[i].id.to_string(),
-                )
-            }),
+            ServerSort::Original => self
+                .projection
+                .sort_by_key(|&i| (self.summaries[i].sort_order, self.summaries[i].id)),
             ServerSort::Name => self.projection.sort_by(|&a, &b| {
                 self.summaries[a]
                     .search_key
@@ -185,10 +182,13 @@ pub enum ModalState {
         url: String,
         field: u8,
     },
-    RenameGroup {
+    EditGroup {
         group_id: GroupId,
         revision: u64,
         name: String,
+        subscription: bool,
+        url: String,
+        field: u8,
     },
     GroupManager {
         index: usize,

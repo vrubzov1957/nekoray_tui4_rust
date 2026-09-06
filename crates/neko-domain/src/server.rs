@@ -34,6 +34,7 @@ impl fmt::Display for ProtocolKind {
 pub enum TestStatus {
     Unknown,
     Running,
+    Reachable,
     Available,
     Unavailable,
     Error,

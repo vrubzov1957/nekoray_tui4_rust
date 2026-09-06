@@ -1,6 +1,6 @@
 use neko_domain::{
     GroupId, GroupKind, OperationId, ProfileId, ProfileMode, RuleAction, ServerId, SourceKind,
-    SplitRule,
+    SplitRule, TestOrder,
 };
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +17,13 @@ pub struct CreateGroup {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenameGroup {
     pub name: String,
+    pub expected_revision: u64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateGroup {
+    pub name: String,
+    pub kind: GroupKind,
+    pub subscription_url: Option<String>,
     pub expected_revision: u64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,6 +124,8 @@ pub struct StartTest {
     pub mode: TestModeWire,
     pub scope: TestScopeWire,
     pub server_id: Option<ServerId>,
+    #[serde(default)]
+    pub order: TestOrder,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

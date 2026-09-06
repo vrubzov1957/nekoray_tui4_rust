@@ -104,6 +104,7 @@ impl OperationRegistry {
                             id,
                             kind,
                             state: OperationState::Running,
+                            scope: busy_key.clone(),
                             completed: 0,
                             total,
                             message,
@@ -399,6 +400,7 @@ mod tests {
             .expect_err("same scope must be busy across test kinds");
         assert_eq!(error.code, ErrorCode::TestBusy);
         assert_eq!(error.operation_id, Some(first.id));
+        assert_eq!(first.scope.as_deref(), Some("group:one"));
         registry.finish(first.id, None).await.expect("finish");
         registry
             .begin_test(OperationKind::SpeedTest, "group:one", Some(1), None)

@@ -5,7 +5,7 @@ use neko_domain::{
     CatalogSnapshot, DiagnosticsSnapshot, Event, EventEnvelope, GroupId, GroupKind, GroupSummary,
     ImportApplyResult, ImportPreview, InfoSnapshot, OperationId, OperationSnapshot, Profile,
     ProfileId, PublicError, RuntimeFlowSummary, RuntimeSnapshot, ServerDetails, ServerId,
-    ServiceAction, ServiceSnapshot, SourceKind, StatusSnapshot, SystemProxySnapshot,
+    ServiceAction, ServiceSnapshot, SourceKind, StatusSnapshot, SystemProxySnapshot, TestOrder,
 };
 use reqwest::Method;
 use serde::{Serialize, de::DeserializeOwned};
@@ -289,6 +289,42 @@ impl Client {
             }
         }
     }
+    pub async fn update_group(
+        &self,
+        group_id: GroupId,
+        name: String,
+        kind: GroupKind,
+        subscription_url: Option<String>,
+        expected_revision: u64,
+    ) -> Result<GroupSummary, PublicError> {
+        match self {
+            Self::Embedded(a) => {
+                a.update_group(group_id, name, kind, subscription_url, expected_revision)
+                    .await
+            }
+            Self::Remote(r) => {
+                r.request(
+                    Method::PATCH,
+                    &format!("/v1/groups/{group_id}/settings"),
+                    Some(value(&UpdateGroup {
+                        name,
+                        kind,
+                        subscription_url,
+                        expected_revision,
+                    })?),
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn subscriptions(&self) -> Result<Vec<neko_domain::Subscription>, PublicError> {
+        match self {
+            Self::Embedded(a) => a.subscriptions().await,
+            Self::Remote(r) => r.request(Method::GET, "/v1/subscriptions", None).await,
+        }
+    }
+
     pub async fn delete_group(
         &self,
         group_id: GroupId,
@@ -679,8 +715,17 @@ impl Client {
         }
     }
     pub async fn start_latency_current(&self) -> Result<OperationSnapshot, PublicError> {
+        self.start_latency_current_from(None, TestOrder::Original)
+            .await
+    }
+
+    pub async fn start_latency_current_from(
+        &self,
+        start_server_id: Option<ServerId>,
+        order: TestOrder,
+    ) -> Result<OperationSnapshot, PublicError> {
         match self {
-            Self::Embedded(a) => a.start_latency_current().await,
+            Self::Embedded(a) => a.start_latency_current_from(start_server_id, order).await,
             Self::Remote(r) => {
                 r.request(
                     Method::POST,
@@ -688,7 +733,8 @@ impl Client {
                     Some(value(&StartTest {
                         mode: TestModeWire::Latency,
                         scope: TestScopeWire::CurrentGroup,
-                        server_id: None,
+                        server_id: start_server_id,
+                        order,
                     })?),
                 )
                 .await
@@ -706,6 +752,7 @@ impl Client {
                         mode: TestModeWire::Latency,
                         scope: TestScopeWire::AllGroups,
                         server_id: None,
+                        order: TestOrder::Original,
                     })?),
                 )
                 .await
@@ -713,8 +760,17 @@ impl Client {
         }
     }
     pub async fn start_speed_current(&self) -> Result<OperationSnapshot, PublicError> {
+        self.start_speed_current_from(None, TestOrder::Original)
+            .await
+    }
+
+    pub async fn start_speed_current_from(
+        &self,
+        start_server_id: Option<ServerId>,
+        order: TestOrder,
+    ) -> Result<OperationSnapshot, PublicError> {
         match self {
-            Self::Embedded(a) => a.start_speed_current().await,
+            Self::Embedded(a) => a.start_speed_current_from(start_server_id, order).await,
             Self::Remote(r) => {
                 r.request(
                     Method::POST,
@@ -722,7 +778,8 @@ impl Client {
                     Some(value(&StartTest {
                         mode: TestModeWire::Speed,
                         scope: TestScopeWire::CurrentGroup,
-                        server_id: None,
+                        server_id: start_server_id,
+                        order,
                     })?),
                 )
                 .await
@@ -741,6 +798,7 @@ impl Client {
                         mode: TestModeWire::Speed,
                         scope: TestScopeWire::AllGroups,
                         server_id: None,
+                        order: TestOrder::Original,
                     })?),
                 )
                 .await
@@ -759,6 +817,7 @@ impl Client {
                         mode: TestModeWire::Speed,
                         scope: TestScopeWire::ActiveConnections,
                         server_id: None,
+                        order: TestOrder::Original,
                     })?),
                 )
                 .await

@@ -10,7 +10,7 @@ use neko_domain::{
     ProfileMode, PublicError, RuleAction, RuntimeCompatibility, RuntimeConnection,
     RuntimeFlowSummary, RuntimeSlot, RuntimeSnapshot, RuntimeStatus, ServerDetails, ServerId,
     ServerPatch, ServiceAction, ServiceSnapshot, SourceKind, SourceMeta, SplitRule, StatusSnapshot,
-    SystemProxySnapshot, SystemProxyStatus, TestStatus, TrafficPoint, TrafficScope,
+    SystemProxySnapshot, SystemProxyStatus, TestOrder, TestStatus, TrafficPoint, TrafficScope,
 };
 use neko_import::{preview_text, source::SourceLimits};
 use neko_platform::{AppConfig, AppPaths, NativeSystemProxy, ProxySnapshot, SystemProxyBackend};
@@ -450,6 +450,32 @@ impl AppService {
         Ok(group)
     }
 
+    pub async fn update_group(
+        &self,
+        group_id: GroupId,
+        name: String,
+        kind: GroupKind,
+        subscription_url: Option<String>,
+        expected_revision: u64,
+    ) -> Result<GroupSummary, PublicError> {
+        let group = self
+            .inner
+            .db
+            .update_group(group_id, name, kind, subscription_url, expected_revision)
+            .await?;
+        self.inner
+            .events
+            .emit(Event::GroupsChanged {
+                revision: now_ms() as u64,
+            })
+            .await;
+        Ok(group)
+    }
+
+    pub async fn subscriptions(&self) -> Result<Vec<neko_domain::Subscription>, PublicError> {
+        self.inner.db.list_subscriptions().await
+    }
+
     pub async fn reorder_groups(&self, ordered_ids: Vec<GroupId>) -> Result<(), PublicError> {
         self.inner.db.reorder_groups(ordered_ids).await?;
         self.inner
@@ -838,10 +864,24 @@ impl AppService {
                     "import file exceeds 64 MiB limit",
                 ));
             }
-            let body = String::from_utf8(bytes).map_err(|e| {
-                PublicError::new(ErrorCode::ParseFailed, "import file is not UTF-8 text")
-                    .detail(e.to_string())
-            })?;
+            let decoded = neko_import::source::decode_text_bytes(&bytes, SourceLimits::default())?;
+            let mut decode_warnings = Vec::new();
+            if decoded.encoding != "utf-8" {
+                decode_warnings.push(ImportWarning {
+                    code: "source_encoding_normalized".into(),
+                    message: format!("decoded import file as {}", decoded.encoding),
+                });
+            }
+            if decoded.sanitized_controls > 0 {
+                decode_warnings.push(ImportWarning {
+                    code: "source_controls_sanitized".into(),
+                    message: format!(
+                        "replaced {} sparse control byte(s) in otherwise textual input",
+                        decoded.sanitized_controls
+                    ),
+                });
+            }
+            let body = decoded.text;
             let label = requested_name.or_else(|| {
                 path.file_name()
                     .map(|name| name.to_string_lossy().into_owned())
@@ -850,7 +890,7 @@ impl AppService {
             let source_url = reqwest::Url::from_file_path(&canonical)
                 .ok()
                 .map(|url| url.to_string());
-            return Ok((body, SourceKind::File, label, source_url, Vec::new()));
+            return Ok((body, SourceKind::File, label, source_url, decode_warnings));
         }
 
         Ok((
@@ -1663,16 +1703,26 @@ impl AppService {
     }
 
     pub async fn start_latency_current(&self) -> Result<OperationSnapshot, PublicError> {
+        self.start_latency_current_from(None, TestOrder::Original)
+            .await
+    }
+
+    pub async fn start_latency_current_from(
+        &self,
+        start_server_id: Option<ServerId>,
+        order: TestOrder,
+    ) -> Result<OperationSnapshot, PublicError> {
         let cat = self
             .inner
             .catalog
             .snapshot()
             .await
             .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "no active catalog"))?;
+        let rows = test_rows_from(cat.rows, start_server_id, order)?;
         self.start_latency_rows(
-            cat.rows,
+            rows,
             format!("group:{}", cat.group_id),
-            "latency · current group",
+            "latency · current group · cursor down",
         )
         .await
     }
@@ -1810,8 +1860,10 @@ impl AppService {
                 )
                 .await;
         }
-        let status = if result.available {
+        let status = if result.available && result.strict {
             TestStatus::Available
+        } else if result.available {
+            TestStatus::Reachable
         } else {
             TestStatus::Unavailable
         };
@@ -1999,6 +2051,15 @@ impl AppService {
     }
 
     pub async fn start_speed_current(&self) -> Result<OperationSnapshot, PublicError> {
+        self.start_speed_current_from(None, TestOrder::Original)
+            .await
+    }
+
+    pub async fn start_speed_current_from(
+        &self,
+        start_server_id: Option<ServerId>,
+        order: TestOrder,
+    ) -> Result<OperationSnapshot, PublicError> {
         let cat = self
             .inner
             .catalog
@@ -2006,9 +2067,16 @@ impl AppService {
             .await
             .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "no active catalog"))?;
         let group_id = cat.group_id;
-        let ids = cat.rows.into_iter().map(|row| row.id).collect::<Vec<_>>();
-        self.start_speed_ids(ids, format!("group:{group_id}"), "speed · current group")
-            .await
+        let ids = test_rows_from(cat.rows, start_server_id, order)?
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>();
+        self.start_speed_ids(
+            ids,
+            format!("group:{group_id}"),
+            "speed · current group · cursor down",
+        )
+        .await
     }
 
     pub async fn start_speed_all(&self) -> Result<OperationSnapshot, PublicError> {
@@ -2202,15 +2270,18 @@ impl AppService {
                 )
                 .await;
         }
-        if let Some(latency_ms) = result.latency_ms {
-            self.patch_latency_result(server_id, TestStatus::Available, Some(latency_ms))
-                .await;
-        }
-        let status = if result.available {
+        let result_status = if result.available && result.strict {
             TestStatus::Available
+        } else if result.available {
+            TestStatus::Reachable
         } else {
             TestStatus::Unavailable
         };
+        if let Some(latency_ms) = result.latency_ms {
+            self.patch_latency_result(server_id, result_status, Some(latency_ms))
+                .await;
+        }
+        let status = result_status;
         self.patch_speed_result(
             server_id,
             status,
@@ -3461,6 +3532,39 @@ fn stable_flow_id(flow: &RuntimeFlowSummary) -> String {
     )
 }
 
+fn test_rows_from(
+    mut rows: Vec<neko_domain::ServerSummary>,
+    start_server_id: Option<ServerId>,
+    order: TestOrder,
+) -> Result<Vec<neko_domain::ServerSummary>, PublicError> {
+    match order {
+        TestOrder::Original => rows.sort_by_key(|row| (row.sort_order, row.id)),
+        TestOrder::Name => rows.sort_by(|a, b| a.search_key.cmp(&b.search_key)),
+        TestOrder::Latency => rows.sort_by_key(|row| row.latency_ms.unwrap_or(u32::MAX)),
+        TestOrder::Speed => rows.sort_by(|a, b| {
+            b.speed_down_mbps
+                .unwrap_or(-1.0)
+                .total_cmp(&a.speed_down_mbps.unwrap_or(-1.0))
+        }),
+        TestOrder::Traffic => rows.sort_by_key(|row| {
+            std::cmp::Reverse(row.traffic_down_total.saturating_add(row.traffic_up_total))
+        }),
+    }
+    let Some(start_server_id) = start_server_id else {
+        return Ok(rows);
+    };
+    let start = rows
+        .iter()
+        .position(|row| row.id == start_server_id)
+        .ok_or_else(|| {
+            PublicError::new(
+                ErrorCode::NotFound,
+                "test start cursor is no longer in the current group",
+            )
+        })?;
+    Ok(rows.split_off(start))
+}
+
 fn is_internal_tun_bridge(flow: &RuntimeFlowSummary) -> bool {
     flow.slot == RuntimeSlot::Primary && flow.inbound.as_deref() == Some("tun-bridge-in")
 }
@@ -3718,6 +3822,33 @@ fn now_ms() -> i64 {
 mod tests {
     use super::*;
 
+    fn test_summary(
+        group_id: GroupId,
+        id: ServerId,
+        sort_order: i64,
+        name: &'static str,
+    ) -> neko_domain::ServerSummary {
+        neko_domain::ServerSummary {
+            id,
+            group_id,
+            protocol: neko_domain::ProtocolKind::Socks,
+            address: "127.0.0.1".into(),
+            port: 1080,
+            name: name.into(),
+            geo_country_code: None,
+            geo_city: None,
+            test_status: TestStatus::Unknown,
+            latency_ms: None,
+            speed_down_mbps: None,
+            speed_up_mbps: None,
+            traffic_up_total: 0,
+            traffic_down_total: 0,
+            sort_order,
+            search_key: name.to_ascii_lowercase().into(),
+            update_rev: 0,
+        }
+    }
+
     fn flow(slot: RuntimeSlot) -> RuntimeFlowSummary {
         RuntimeFlowSummary {
             id: String::new(),
@@ -3763,6 +3894,27 @@ mod tests {
         item.inbound = Some("tun-bridge-in".into());
         assert!(is_internal_tun_bridge(&item));
         assert!(connection_log_line(&item).is_none());
+    }
+
+    #[test]
+    fn test_selection_starts_at_cursor_and_never_includes_rows_above_it() {
+        let group_id = GroupId::new();
+        let first = ServerId::new();
+        let cursor = ServerId::new();
+        let third = ServerId::new();
+        let rows = vec![
+            test_summary(group_id, third, 30, "third"),
+            test_summary(group_id, first, 10, "first"),
+            test_summary(group_id, cursor, 20, "cursor"),
+        ];
+
+        let selected =
+            test_rows_from(rows, Some(cursor), TestOrder::Original).expect("cursor must exist");
+        assert_eq!(
+            selected.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![cursor, third]
+        );
+        assert!(!selected.iter().any(|row| row.id == first));
     }
 
     #[test]

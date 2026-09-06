@@ -12,7 +12,8 @@ use crossterm::{
 };
 use neko_api::Client;
 use neko_domain::{
-    ErrorCode, Event, GroupKind, RuntimeStatus, ServiceAction, SourceKind, SystemProxyStatus,
+    ErrorCode, Event, GroupKind, OperationKind, OperationState, RuntimeStatus, ServiceAction,
+    SourceKind, SystemProxyStatus, TestOrder,
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
 use std::{
@@ -305,24 +306,55 @@ fn perform_action(
             ));
         }
         Action::Latency => {
-            let operation = rt.block_on(client.start_latency_current())?;
-            upsert_operation(state, operation.clone());
-            state.flash = Some(format!("latency test started · {}", operation.id));
+            if let Some(id) = active_test_operation(state, Action::Latency) {
+                let operation = rt.block_on(client.cancel_operation(id))?;
+                upsert_operation(state, operation);
+                state.flash = Some("latency test cancelled".into());
+            } else {
+                let operation = rt.block_on(
+                    client.start_latency_current_from(state.cursor_id, test_order(state.sort)),
+                )?;
+                upsert_operation(state, operation.clone());
+                state.flash = Some(format!(
+                    "latency test started from cursor · {}",
+                    operation.id
+                ));
+            }
         }
         Action::LatencyAll => {
-            let operation = rt.block_on(client.start_latency_all())?;
-            upsert_operation(state, operation.clone());
-            state.flash = Some(format!("latency all started · {}", operation.id));
+            if let Some(id) = active_test_operation(state, Action::LatencyAll) {
+                let operation = rt.block_on(client.cancel_operation(id))?;
+                upsert_operation(state, operation);
+                state.flash = Some("latency test cancelled".into());
+            } else {
+                let operation = rt.block_on(client.start_latency_all())?;
+                upsert_operation(state, operation.clone());
+                state.flash = Some(format!("latency all started · {}", operation.id));
+            }
         }
         Action::Speed => {
-            let operation = rt.block_on(client.start_speed_current())?;
-            upsert_operation(state, operation.clone());
-            state.flash = Some(format!("speed current group started · {}", operation.id));
+            if let Some(id) = active_test_operation(state, Action::Speed) {
+                let operation = rt.block_on(client.cancel_operation(id))?;
+                upsert_operation(state, operation);
+                state.flash = Some("speed test cancelled".into());
+            } else {
+                let operation = rt.block_on(
+                    client.start_speed_current_from(state.cursor_id, test_order(state.sort)),
+                )?;
+                upsert_operation(state, operation.clone());
+                state.flash = Some(format!("speed test started from cursor · {}", operation.id));
+            }
         }
         Action::SpeedAll => {
-            let operation = rt.block_on(client.start_speed_all())?;
-            upsert_operation(state, operation.clone());
-            state.flash = Some(format!("speed all started · {}", operation.id));
+            if let Some(id) = active_test_operation(state, Action::SpeedAll) {
+                let operation = rt.block_on(client.cancel_operation(id))?;
+                upsert_operation(state, operation);
+                state.flash = Some("speed test cancelled".into());
+            } else {
+                let operation = rt.block_on(client.start_speed_all())?;
+                upsert_operation(state, operation.clone());
+                state.flash = Some(format!("speed all started · {}", operation.id));
+            }
         }
         Action::Dedupe => {
             if let Some(group) = state.status.current_group_id {
@@ -479,6 +511,60 @@ fn preview_import(
     Ok(())
 }
 
+fn active_test_operation(state: &UiState, action: Action) -> Option<neko_domain::OperationId> {
+    state
+        .status
+        .operations
+        .iter()
+        .find(|operation| {
+            matches!(
+                operation.state,
+                OperationState::Pending | OperationState::Running
+            ) && operation_matches_action(state, operation, action)
+        })
+        .map(|operation| operation.id)
+}
+
+fn operation_matches_action(
+    state: &UiState,
+    operation: &neko_domain::OperationSnapshot,
+    action: Action,
+) -> bool {
+    let current_group_scope = state
+        .status
+        .current_group_id
+        .map(|id| format!("group:{id}"));
+    match action {
+        Action::Latency => {
+            operation.kind == OperationKind::LatencyTest
+                && operation.scope.as_deref() == current_group_scope.as_deref()
+        }
+        Action::LatencyAll => {
+            operation.kind == OperationKind::LatencyTest
+                && operation.scope.as_deref() == Some("all-groups")
+        }
+        Action::Speed => {
+            operation.kind == OperationKind::SpeedTest
+                && operation.scope.as_deref() == current_group_scope.as_deref()
+        }
+        Action::SpeedAll => {
+            operation.kind == OperationKind::SpeedTest
+                && operation.scope.as_deref() == Some("all-groups")
+        }
+        _ => false,
+    }
+}
+
+fn test_order(sort: crate::state::ServerSort) -> TestOrder {
+    match sort {
+        crate::state::ServerSort::Original => TestOrder::Original,
+        crate::state::ServerSort::Name => TestOrder::Name,
+        crate::state::ServerSort::Latency => TestOrder::Latency,
+        crate::state::ServerSort::Speed => TestOrder::Speed,
+        crate::state::ServerSort::Traffic => TestOrder::Traffic,
+    }
+}
+
 fn switch_group(
     client: &Client,
     rt: &tokio::runtime::Handle,
@@ -595,6 +681,7 @@ fn handle_modal_key(
                 let group =
                     rt.block_on(client.create_group(name.trim().to_owned(), kind, sub_url))?;
                 state.groups = rt.block_on(client.groups())?;
+                state.subscriptions = rt.block_on(client.subscriptions())?;
                 if state.status.current_group_id.is_none() {
                     switch_group_index(
                         client,
@@ -625,19 +712,48 @@ fn handle_modal_key(
             }
             state.modal = Some(modal);
         }
-        ModalState::RenameGroup {
+        ModalState::EditGroup {
             group_id,
             revision,
             name,
+            subscription,
+            url,
+            field,
         } => {
             if submit {
-                let renamed =
-                    rt.block_on(client.rename_group(*group_id, name.trim().to_owned(), *revision))?;
+                let kind = if *subscription {
+                    GroupKind::Subscription
+                } else {
+                    GroupKind::Manual
+                };
+                let subscription_url = (*subscription)
+                    .then(|| url.trim().to_owned())
+                    .filter(|value| !value.is_empty());
+                let updated = rt.block_on(client.update_group(
+                    *group_id,
+                    name.trim().to_owned(),
+                    kind,
+                    subscription_url,
+                    *revision,
+                ))?;
                 state.groups = rt.block_on(client.groups())?;
-                state.flash = Some(format!("group renamed: {}", renamed.name));
+                state.subscriptions = rt.block_on(client.subscriptions())?;
+                state.flash = Some(format!("group updated: {}", updated.name));
                 return Ok(true);
             }
-            edit_text(name, key, false);
+            match key.code {
+                KeyCode::Tab => *field = (*field + 1) % 2,
+                KeyCode::Char(' ') if key.modifiers.contains(KeyModifiers::ALT) => {
+                    *subscription = !*subscription
+                }
+                _ => {
+                    if *field == 0 {
+                        edit_text(name, key, false);
+                    } else {
+                        edit_text(url, key, false);
+                    }
+                }
+            }
             state.modal = Some(modal);
         }
         ModalState::ImportPreview { token, .. } if key.code == KeyCode::Enter => {
@@ -810,10 +926,19 @@ fn handle_modal_key(
                 }
                 KeyCode::Char('e') | KeyCode::Char('v') => {
                     if let Some(group) = state.groups.get(*index).cloned() {
-                        state.modal = Some(ModalState::RenameGroup {
+                        let url = state
+                            .subscriptions
+                            .iter()
+                            .find(|subscription| subscription.group_id == group.id)
+                            .map(|subscription| subscription.url.clone())
+                            .unwrap_or_default();
+                        state.modal = Some(ModalState::EditGroup {
                             group_id: group.id,
                             revision: group.revision,
                             name: group.name,
+                            subscription: group.kind == GroupKind::Subscription,
+                            url,
+                            field: 0,
                         });
                         return Ok(true);
                     }
@@ -822,6 +947,7 @@ fn handle_modal_key(
                     if let Some(group) = state.groups.get(*index).cloned() {
                         rt.block_on(client.delete_group(group.id, group.revision))?;
                         state.groups = rt.block_on(client.groups())?;
+                        state.subscriptions = rt.block_on(client.subscriptions())?;
                         let status = rt.block_on(client.status())?;
                         state.status = status.clone();
                         state.selected_id = status.selected_primary_server_id;
@@ -1300,6 +1426,9 @@ fn apply_backend_event(
         Event::GroupsChanged { .. } => {
             if let Ok(groups) = rt.block_on(client.groups()) {
                 state.groups = groups;
+            }
+            if let Ok(subscriptions) = rt.block_on(client.subscriptions()) {
+                state.subscriptions = subscriptions;
             }
         }
         Event::ProfilesChanged { .. } => {

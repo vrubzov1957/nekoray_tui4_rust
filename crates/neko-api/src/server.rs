@@ -61,6 +61,11 @@ impl ApiServer {
                 "/v1/groups/{id}",
                 axum::routing::patch(rename_group).delete(delete_group),
             )
+            .route(
+                "/v1/groups/{id}/settings",
+                axum::routing::patch(update_group),
+            )
+            .route("/v1/subscriptions", get(subscriptions))
             .route("/v1/groups/{id}/servers", get(catalog))
             .route("/v1/groups/{id}/uris", get(group_uris))
             .route("/v1/groups/dedupe", post(dedupe_group))
@@ -227,6 +232,24 @@ async fn rename_group(
         s.app.rename_group(id, v.name, v.expected_revision).await?,
     ))
 }
+async fn update_group(
+    State(s): State<ApiState>,
+    Path(id): Path<GroupId>,
+    Json(v): Json<UpdateGroup>,
+) -> Result<Json<neko_domain::GroupSummary>, ApiErr> {
+    Ok(Json(
+        s.app
+            .update_group(id, v.name, v.kind, v.subscription_url, v.expected_revision)
+            .await?,
+    ))
+}
+
+async fn subscriptions(
+    State(s): State<ApiState>,
+) -> Result<Json<Vec<neko_domain::Subscription>>, ApiErr> {
+    Ok(Json(s.app.subscriptions().await?))
+}
+
 async fn delete_group(
     State(s): State<ApiState>,
     Path(id): Path<GroupId>,
@@ -439,10 +462,14 @@ async fn start_test(
 ) -> Result<Json<neko_domain::OperationSnapshot>, ApiErr> {
     let snapshot = match (v.mode, v.scope) {
         (TestModeWire::Latency, TestScopeWire::CurrentGroup) => {
-            s.app.start_latency_current().await?
+            s.app
+                .start_latency_current_from(v.server_id, v.order)
+                .await?
         }
         (TestModeWire::Latency, TestScopeWire::AllGroups) => s.app.start_latency_all().await?,
-        (TestModeWire::Speed, TestScopeWire::CurrentGroup) => s.app.start_speed_current().await?,
+        (TestModeWire::Speed, TestScopeWire::CurrentGroup) => {
+            s.app.start_speed_current_from(v.server_id, v.order).await?
+        }
         (TestModeWire::Speed, TestScopeWire::Server) => {
             return Err(ApiErr(PublicError::new(
                 ErrorCode::InvalidArgument,

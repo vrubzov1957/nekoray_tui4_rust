@@ -112,6 +112,12 @@ def check_architecture_constants() -> None:
     domain_dto = read("crates/neko-domain/src/dto.rs")
     process_adr = read("docs/adr/ADR-0013-process-attribution-observer.md")
     clipboard = read("crates/neko-platform/src/clipboard.rs")
+    operation = read("crates/neko-domain/src/operation.rs")
+    source = read("crates/neko-import/src/source.rs")
+    elevation = read("crates/neko-platform/src/elevation.rs")
+    paths = read("crates/neko-platform/src/paths.rs")
+    tun_adr = read("docs/adr/ADR-0014-tun-session-authorization.md")
+    xray_adr = read("docs/adr/ADR-0015-xray-indirect-fallback.md")
 
     checks = [
         ("DB queue capacity 128", "DB_QUEUE_CAPACITY: usize = 128" in actor),
@@ -200,9 +206,9 @@ def check_architecture_constants() -> None:
         ),
         (
             "latency/speed hotkeys use current-group and all-groups scopes",
-            "start_speed_current" in control
-            and "start_speed_current" in client
-            and "client.start_speed_current()" in tui
+            "start_speed_current_from" in control
+            and "start_speed_current_from" in client
+            and "client.start_speed_current_from(" in tui
             and "KeyCode::Char('l') => Some(Action::Latency)" in read("crates/neko-tui/src/input.rs")
             and "KeyCode::Char('L') => Some(Action::LatencyAll)" in read("crates/neko-tui/src/input.rs")
             and "KeyCode::Char('s') => Some(Action::Speed)" in read("crates/neko-tui/src/input.rs")
@@ -270,6 +276,82 @@ def check_architecture_constants() -> None:
         (
             "sing-box compiler enables supported process discovery on all runtime planes",
             compiler.count('"find_process":true') >= 3,
+        ),
+        (
+            "group manager edits name/kind/subscription URL with revisioned persistence",
+            "UpdateGroup" in actor
+            and "fn update_group(" in actor
+            and '"/v1/groups/{id}/settings"' in api
+            and "ModalState::EditGroup" in tui
+            and "client.update_group(" in tui
+            and "client.subscriptions()" in tui,
+        ),
+        (
+            "current-group tests start at cursor in the active projection order",
+            "enum TestOrder" in operation
+            and "test_rows_from" in control
+            and "split_off(start)" in control
+            and "start_latency_current_from" in control
+            and "start_speed_current_from" in control
+            and "test_selection_starts_at_cursor_and_never_includes_rows_above_it" in control,
+        ),
+        (
+            "test operations expose scope for exact button highlight and repeat-to-cancel",
+            "pub scope: Option<String>" in operation
+            and "scope: busy_key.clone()" in read("crates/neko-control/src/operation_registry.rs")
+            and "active_test_operation(state, Action::Latency)" in tui
+            and "active_test_operation(state, Action::Speed)" in tui
+            and 'Some("all-groups")' in tui
+            and "test_operation_active(state, *action)" in render,
+        ),
+        (
+            "two-level test confidence maps discovery blue and strict success green",
+            "RELAXED_LATENCY_URLS" in tester
+            and "probe_latency_relaxed" in tester
+            and "pub strict: bool" in tester
+            and "TestStatus::Reachable" in control
+            and "TestStatus::Reachable" in table
+            and "theme::BLUE" in table
+            and "TestStatus::Available" in table
+            and "theme::GREEN" in table,
+        ),
+        (
+            "legacy textual imports decode without two full fallback copies",
+            "decode_text_bytes" in source
+            and "utf-16le" in source
+            and "windows-1251" in source
+            and "windows-1252" in source
+            and "single_byte_score" in source
+            and "let cp1251 = decode_single_byte" not in source
+            and "sanitize_or_reject_controls" in source
+            and "decode_text_bytes" in control
+            and "decode_text_bytes" in read("crates/neko-control/src/subscription_service.rs"),
+        ),
+        (
+            "TUN paths are absolute and Linux authorization is isolated to a TUN-only binary",
+            "absolute_without_io" in paths
+            and 'var_os("XDG_RUNTIME_DIR")' in paths
+            and "current_uid()?" in paths
+            and "std::process::id()" not in paths
+            and "prepare_linux_tun_capability_binary" in elevation
+            and 'cap_net_admin,cap_net_raw=ep' in elevation
+            and 'join(".tun-capability")' in elevation
+            and "Primary/AUX" in tun_adr
+            and "start_macos_sudo_keepalive_once" in elevation,
+        ),
+        (
+            "Xray fallback spike requires deterministic compatibility classification",
+            "Default remains sing-box" in xray_adr
+            and "RequiredBackend" in xray_adr
+            and "arbitrary sing-box startup/test failure" in xray_adr
+            and "loopback SOCKS" in xray_adr
+            and "implementation pending" in xray_adr,
+        ),
+        (
+            "original-order projection avoids per-row UUID string allocation",
+            "(row.sort_order, row.id)" in control
+            and "(self.summaries[i].sort_order, self.summaries[i].id)" in tui
+            and "row.id.to_string()" not in control[control.find("fn test_rows_from"):control.find("fn is_internal_tun_bridge")],
         ),
     ]
     for name, condition in checks:

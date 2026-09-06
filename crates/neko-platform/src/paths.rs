@@ -13,7 +13,7 @@ pub struct AppPaths {
 impl AppPaths {
     pub fn resolve() -> Result<Self, PublicError> {
         if let Some(home) = std::env::var_os("NEKOTUI_HOME") {
-            let root = PathBuf::from(home);
+            let root = absolute_without_io(PathBuf::from(home))?;
             return Ok(Self::under(root));
         }
         #[cfg(target_os = "linux")]
@@ -21,20 +21,27 @@ impl AppPaths {
             let base = directories::BaseDirs::new().ok_or_else(|| {
                 PublicError::new(ErrorCode::IoError, "cannot resolve user directories")
             })?;
-            let config = std::env::var_os("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| base.home_dir().join(".config"));
-            let data = std::env::var_os("XDG_DATA_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| base.home_dir().join(".local/share"));
-            let state = std::env::var_os("XDG_STATE_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| base.home_dir().join(".local/state"));
-            let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    std::env::temp_dir().join(format!("nekotui-{}", std::process::id()))
-                });
+            let config = absolute_without_io(
+                std::env::var_os("XDG_CONFIG_HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| base.home_dir().join(".config")),
+            )?;
+            let data = absolute_without_io(
+                std::env::var_os("XDG_DATA_HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| base.home_dir().join(".local/share")),
+            )?;
+            let state = absolute_without_io(
+                std::env::var_os("XDG_STATE_HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| base.home_dir().join(".local/state")),
+            )?;
+            let runtime = match std::env::var_os("XDG_RUNTIME_DIR") {
+                Some(value) => absolute_without_io(PathBuf::from(value))?,
+                None => absolute_without_io(
+                    std::env::temp_dir().join(format!("nekotui-{}", current_uid()?)),
+                )?,
+            };
             return Ok(Self {
                 config_dir: config.join("nekotui"),
                 data_dir: data.join("nekotui"),
@@ -48,25 +55,31 @@ impl AppPaths {
             let base = directories::BaseDirs::new().ok_or_else(|| {
                 PublicError::new(ErrorCode::IoError, "cannot resolve user directories")
             })?;
-            let app = base.home_dir().join("Library/Application Support/NekoTUI");
+            let app =
+                absolute_without_io(base.home_dir().join("Library/Application Support/NekoTUI"))?;
             return Ok(Self {
                 config_dir: app.clone(),
                 data_dir: app.clone(),
                 state_dir: app.clone(),
-                runtime_dir: std::env::temp_dir().join(format!("NekoTUI-{}", std::process::id())),
-                log_dir: base.home_dir().join("Library/Logs/NekoTUI"),
+                runtime_dir: absolute_without_io(
+                    std::env::temp_dir().join(format!("NekoTUI-{}", current_uid()?)),
+                )?,
+                log_dir: absolute_without_io(base.home_dir().join("Library/Logs/NekoTUI"))?,
             });
         }
         #[cfg(windows)]
         {
-            let roaming = std::env::var_os("APPDATA")
-                .map(PathBuf::from)
-                .ok_or_else(|| PublicError::new(ErrorCode::IoError, "APPDATA is not defined"))?;
-            let local = std::env::var_os("LOCALAPPDATA")
-                .map(PathBuf::from)
-                .ok_or_else(|| {
-                    PublicError::new(ErrorCode::IoError, "LOCALAPPDATA is not defined")
-                })?;
+            let roaming =
+                absolute_without_io(std::env::var_os("APPDATA").map(PathBuf::from).ok_or_else(
+                    || PublicError::new(ErrorCode::IoError, "APPDATA is not defined"),
+                )?)?;
+            let local = absolute_without_io(
+                std::env::var_os("LOCALAPPDATA")
+                    .map(PathBuf::from)
+                    .ok_or_else(|| {
+                        PublicError::new(ErrorCode::IoError, "LOCALAPPDATA is not defined")
+                    })?,
+            )?;
             let config = roaming.join("NekoTUI");
             let data = local.join("NekoTUI");
             return Ok(Self {
@@ -134,6 +147,26 @@ impl AppPaths {
 }
 
 #[cfg(unix)]
+fn current_uid() -> Result<u32, PublicError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let dirs = directories::BaseDirs::new()
+        .ok_or_else(|| PublicError::new(ErrorCode::IoError, "cannot resolve user directories"))?;
+    std::fs::metadata(dirs.home_dir())
+        .map(|metadata| metadata.uid())
+        .map_err(io_error)
+}
+
+fn absolute_without_io(path: PathBuf) -> Result<PathBuf, PublicError> {
+    if path.is_absolute() {
+        return Ok(path);
+    }
+    std::env::current_dir()
+        .map(|cwd| cwd.join(path))
+        .map_err(io_error)
+}
+
+#[cfg(unix)]
 fn set_private_dir(path: &Path) -> Result<(), PublicError> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(io_error)
@@ -144,4 +177,16 @@ fn set_private_dir(_path: &Path) -> Result<(), PublicError> {
 }
 fn io_error(err: std::io::Error) -> PublicError {
     PublicError::new(ErrorCode::IoError, "filesystem operation failed").detail(err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_runtime_root_is_made_absolute_before_tun_paths_are_built() {
+        let root = absolute_without_io(PathBuf::from("relative-nekotui-home")).unwrap();
+        assert!(root.is_absolute());
+        assert!(AppPaths::under(root).runtime_dir.is_absolute());
+    }
 }

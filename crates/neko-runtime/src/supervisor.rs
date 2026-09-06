@@ -92,8 +92,9 @@ impl RunningSlot {
 
         // Validation always uses the exact unprivileged resolved binary before a live slot is stopped.
         validate_config(binary, &config_path).await?;
-        let (mut command, readiness_timeout) = if plan.privileged {
+        let (mut command, readiness_timeout, process_privileged) = if plan.privileged {
             let elevated = elevation::tun_command(binary, &config_path, dir)?;
+            let process_privileged = elevated.process_privileged;
             let mut command = Command::new(elevated.program);
             command.args(elevated.args);
             for (key, value) in elevated.env {
@@ -102,11 +103,12 @@ impl RunningSlot {
             (
                 command,
                 Duration::from_secs(elevated.readiness_timeout_secs),
+                process_privileged,
             )
         } else {
             let mut command = Command::new(binary);
             command.arg("run").arg("-c").arg(&config_path);
-            (command, Duration::from_secs(10))
+            (command, Duration::from_secs(10), false)
         };
         command
             .stdin(Stdio::null())
@@ -224,7 +226,7 @@ impl RunningSlot {
                 }
             }
         }
-        let privilege_refresh_task = spawn_privilege_refresh(plan.privileged);
+        let privilege_refresh_task = spawn_privilege_refresh(process_privileged);
         Ok(Self {
             slot: plan.slot,
             pid,
@@ -234,7 +236,7 @@ impl RunningSlot {
             log_task,
             privilege_refresh_task,
             config_path,
-            privileged: plan.privileged,
+            privileged: process_privileged,
             process_start_id,
         })
     }
@@ -359,35 +361,9 @@ fn term_command(privileged: bool, pid: &str) -> Command {
     command
 }
 
-#[cfg(target_os = "macos")]
-fn spawn_privilege_refresh(privileged: bool) -> Option<JoinHandle<()>> {
-    if !privileged {
-        return None;
-    }
-    Some(tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(60));
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            match Command::new("/usr/bin/sudo")
-                .args(["-n", "-v"])
-                .status()
-                .await
-            {
-                Ok(status) if status.success() => {}
-                Ok(status) => {
-                    tracing::warn!(target:"nekotui::tun", %status, "macOS TUN sudo ticket refresh failed")
-                }
-                Err(error) => {
-                    tracing::warn!(target:"nekotui::tun", %error, "macOS TUN sudo ticket refresh could not run")
-                }
-            }
-        }
-    }))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn spawn_privilege_refresh(_privileged: bool) -> Option<JoinHandle<()>> {
+fn spawn_privilege_refresh(_process_privileged: bool) -> Option<JoinHandle<()>> {
+    // macOS authorization refresh is intentionally controller-session scoped in neko-platform,
+    // not tied to a particular TUN child. Linux capability-based TUN needs no keepalive.
     None
 }
 

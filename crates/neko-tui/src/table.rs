@@ -121,6 +121,27 @@ fn test_result_display(server: &neko_domain::ServerSummary) -> (String, Style) {
         (neko_domain::TestStatus::Running, _, _, _) => {
             ("testing…".into(), Style::default().fg(theme::YELLOW))
         }
+        (neko_domain::TestStatus::Reachable, Some(ms), Some(down), Some(up)) => (
+            format!("{ms}ms ↓{down:.1} ↑{up:.1}"),
+            Style::default().fg(theme::BLUE),
+        ),
+        (neko_domain::TestStatus::Reachable, Some(ms), Some(down), _) => (
+            format!("{ms}ms ↓{down:.1}"),
+            Style::default().fg(theme::BLUE),
+        ),
+        (neko_domain::TestStatus::Reachable, Some(ms), _, _) => {
+            (format!("{ms}ms"), Style::default().fg(theme::BLUE))
+        }
+        (neko_domain::TestStatus::Reachable, _, Some(down), Some(up)) => (
+            format!("↓{down:.1} ↑{up:.1}"),
+            Style::default().fg(theme::BLUE),
+        ),
+        (neko_domain::TestStatus::Reachable, _, Some(down), _) => {
+            (format!("↓{down:.1}"), Style::default().fg(theme::BLUE))
+        }
+        (neko_domain::TestStatus::Reachable, _, _, _) => {
+            ("reachable".into(), Style::default().fg(theme::BLUE))
+        }
         (neko_domain::TestStatus::Available, Some(ms), Some(down), Some(up)) => (
             format!("{ms}ms ↓{down:.1} ↑{up:.1}"),
             Style::default().fg(theme::GREEN),

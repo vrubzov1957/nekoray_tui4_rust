@@ -24,7 +24,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 const LATENCY_TIMEOUT: Duration = Duration::from_secs(8);
+const RELAXED_LATENCY_TIMEOUT: Duration = Duration::from_secs(3);
 const SPEED_TIMEOUT: Duration = Duration::from_secs(12);
+const RELAXED_SPEED_TIMEOUT: Duration = Duration::from_secs(5);
 const SPEED_LATENCY_BUDGET: Duration = Duration::from_secs(3);
 const READY_TIMEOUT: Duration = Duration::from_secs(2);
 const SPEED_WARMUP_BYTES: u64 = 256 * 1024;
@@ -101,6 +103,14 @@ const LATENCY_URLS: [&str; 2] = [
     "https://www.gstatic.com/generate_204",
     "https://cp.cloudflare.com/generate_204",
 ];
+// Discovery is intentionally more permissive, matching Throne's URL-test idea: prove that
+// application traffic can traverse the proxy without requiring the stricter HTTPS/throughput
+// contract. A discovery-only result is surfaced as blue `Reachable`; strict success is green.
+const RELAXED_LATENCY_URLS: [&str; 2] = [
+    "http://cp.cloudflare.com/",
+    "http://www.gstatic.com/generate_204",
+];
+const RELAXED_SPEED_URL: &str = "http://cachefly.cachefly.net/1mb.test";
 const SPEED_DOWNLOAD_BYTES: [u64; 2] = [8 * 1024 * 1024, 16 * 1024 * 1024];
 const SPEED_DOWNLOAD_URL: &str = "https://speed.cloudflare.com/__down";
 const SPEED_UPLOAD_URL: &str = "https://speed.cloudflare.com/__up";
@@ -114,6 +124,7 @@ pub enum ServerTestMode {
 #[derive(Debug, Clone, Default)]
 pub struct ServerTestResult {
     pub available: bool,
+    pub strict: bool,
     pub latency_ms: Option<u32>,
     pub speed_down_mbps: Option<f32>,
     pub speed_up_mbps: Option<f32>,
@@ -171,12 +182,45 @@ impl ServerTester {
             let client = proxy_client(proxy_port, mode)?;
             match mode {
                 ServerTestMode::Latency => {
-                    let latency_ms = probe_latency(&client, cancellation.clone()).await?;
-                    Ok(ServerTestResult {
-                        available: true,
-                        latency_ms: Some(latency_ms),
-                        ..ServerTestResult::default()
-                    })
+                    let relaxed = probe_latency_relaxed(&client, cancellation.clone()).await;
+                    if cancellation.is_cancelled() {
+                        return Err(PublicError::new(
+                            ErrorCode::Cancelled,
+                            "server test cancelled",
+                        ));
+                    }
+                    match probe_latency(&client, cancellation.clone()).await {
+                        Ok(latency_ms) => Ok(ServerTestResult {
+                            available: true,
+                            strict: true,
+                            latency_ms: Some(latency_ms),
+                            ..ServerTestResult::default()
+                        }),
+                        Err(strict_error) if strict_error.code == ErrorCode::Cancelled => {
+                            Err(strict_error)
+                        }
+                        Err(strict_error) => match relaxed {
+                            Ok(latency_ms) => Ok(ServerTestResult {
+                                available: true,
+                                strict: false,
+                                latency_ms: Some(latency_ms),
+                                error: Some(format!(
+                                    "strict latency probe failed after discovery success: {}",
+                                    public_error_text(&strict_error)
+                                )),
+                                ..ServerTestResult::default()
+                            }),
+                            Err(relaxed_error) => Err(PublicError::new(
+                                ErrorCode::Timeout,
+                                "discovery and strict latency probes failed",
+                            )
+                            .detail(format!(
+                                "discovery: {}; strict: {}",
+                                public_error_text(&relaxed_error),
+                                public_error_text(&strict_error)
+                            ))),
+                        },
+                    }
                 }
                 ServerTestMode::Speed => probe_speed_session(&client, cancellation.clone()).await,
             }
@@ -332,6 +376,52 @@ fn proxy_client(port: u16, mode: ServerTestMode) -> Result<Client, PublicError> 
         })
 }
 
+async fn probe_latency_relaxed(
+    client: &Client,
+    cancellation: CancellationToken,
+) -> Result<u32, PublicError> {
+    let mut attempts = futures_util::stream::FuturesUnordered::new();
+    for url in RELAXED_LATENCY_URLS {
+        let client = client.clone();
+        let cancellation = cancellation.clone();
+        attempts.push(async move {
+            let start = Instant::now();
+            let response = tokio::select! {
+                _ = cancellation.cancelled() => {
+                    return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled"));
+                }
+                response = tokio::time::timeout(
+                    RELAXED_LATENCY_TIMEOUT,
+                    client.get(url).header("Cache-Control", "no-store").send(),
+                ) => response
+                    .map_err(|_| PublicError::new(ErrorCode::Timeout, "discovery HTTP probe timed out"))?
+                    .map_err(|error| {
+                        PublicError::new(ErrorCode::ExternalProcessFailed, "discovery HTTP probe failed")
+                            .detail(format!("{url}: {error}"))
+                    })?,
+            };
+            // Throne-style discovery treats any HTTP response as proof that the outbound can carry
+            // application traffic. Status/content validation belongs to the strict tier below.
+            drop(response);
+            Ok(u32::try_from(start.elapsed().as_millis().max(1)).unwrap_or(u32::MAX))
+        });
+    }
+
+    let mut errors = Vec::with_capacity(RELAXED_LATENCY_URLS.len());
+    while let Some(result) = attempts.next().await {
+        match result {
+            Ok(latency_ms) => return Ok(latency_ms),
+            Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
+            Err(error) => errors.push(public_error_text(&error)),
+        }
+    }
+    let mut error = PublicError::new(ErrorCode::Timeout, "all discovery probe targets failed");
+    if !errors.is_empty() {
+        error = error.detail(errors.join(" | "));
+    }
+    Err(error)
+}
+
 async fn probe_latency(
     client: &Client,
     cancellation: CancellationToken,
@@ -376,6 +466,76 @@ async fn probe_latency(
 }
 
 async fn probe_speed_session(
+    client: &Client,
+    cancellation: CancellationToken,
+) -> Result<ServerTestResult, PublicError> {
+    let relaxed_latency = tokio::time::timeout(
+        RELAXED_LATENCY_TIMEOUT,
+        probe_latency_relaxed(client, cancellation.clone()),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok);
+    if cancellation.is_cancelled() {
+        return Err(PublicError::new(
+            ErrorCode::Cancelled,
+            "server test cancelled",
+        ));
+    }
+    let relaxed_down = tokio::time::timeout(
+        RELAXED_SPEED_TIMEOUT,
+        probe_download_url(client, RELAXED_SPEED_URL, cancellation.clone()),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok);
+    if cancellation.is_cancelled() {
+        return Err(PublicError::new(
+            ErrorCode::Cancelled,
+            "server test cancelled",
+        ));
+    }
+
+    match probe_speed_strict_session(client, cancellation.clone()).await {
+        Ok(result) if result.available => Ok(result),
+        Ok(strict_result) => {
+            if relaxed_latency.is_some() || relaxed_down.is_some() {
+                Ok(ServerTestResult {
+                    available: true,
+                    strict: false,
+                    latency_ms: relaxed_latency.or(strict_result.latency_ms),
+                    speed_down_mbps: relaxed_down,
+                    speed_up_mbps: None,
+                    error: strict_result.error.map(|error| {
+                        format!("strict speed probe failed after discovery success: {error}")
+                    }),
+                })
+            } else {
+                Ok(strict_result)
+            }
+        }
+        Err(error) if error.code == ErrorCode::Cancelled => Err(error),
+        Err(error) => {
+            if relaxed_latency.is_some() || relaxed_down.is_some() {
+                Ok(ServerTestResult {
+                    available: true,
+                    strict: false,
+                    latency_ms: relaxed_latency,
+                    speed_down_mbps: relaxed_down,
+                    speed_up_mbps: None,
+                    error: Some(format!(
+                        "strict speed probe failed after discovery success: {}",
+                        public_error_text(&error)
+                    )),
+                })
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+async fn probe_speed_strict_session(
     client: &Client,
     cancellation: CancellationToken,
 ) -> Result<ServerTestResult, PublicError> {
@@ -435,6 +595,7 @@ async fn probe_speed_session(
     if down_mbps.is_some() || up_mbps.is_some() {
         return Ok(ServerTestResult {
             available: true,
+            strict: true,
             latency_ms,
             speed_down_mbps: down_mbps,
             speed_up_mbps: up_mbps,
@@ -485,6 +646,14 @@ async fn probe_download_size(
     cancellation: CancellationToken,
 ) -> Result<f32, PublicError> {
     let url = format!("{SPEED_DOWNLOAD_URL}?bytes={target_bytes}");
+    probe_download_url(client, &url, cancellation).await
+}
+
+async fn probe_download_url(
+    client: &Client,
+    url: &str,
+    cancellation: CancellationToken,
+) -> Result<f32, PublicError> {
     let response = tokio::select! {
         _ = cancellation.cancelled() => return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled")),
         response = client.get(url).header("Cache-Control", "no-store").send() => response.map_err(http_error)?,
