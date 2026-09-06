@@ -156,6 +156,12 @@ fn apply_patch(row: &mut ServerSummary, update_rev: u64, patch: ServerPatch) {
     if let Some(value) = patch.speed_up_mbps {
         row.speed_up_mbps = value;
     }
+    if let Some(value) = patch.geo_country_code {
+        row.geo_country_code = value.map(Into::into);
+    }
+    if let Some(value) = patch.geo_city {
+        row.geo_city = value.map(Into::into);
+    }
     if let Some(value) = patch.traffic_up_total {
         row.traffic_up_total = value;
     }

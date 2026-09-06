@@ -42,6 +42,23 @@ The in-place iteration-8 hotfix now:
 
 This exact upstream tag remains an immutable GitHub release (`v1.13.21`). The legacy asset URL used by the manifest resolves through GitHub's release-asset endpoint; direct artifact download/checksum execution is still not possible from this container because outbound DNS is disabled.
 
+### 0.2 Third follow-up: authoritative two-level speed verdicts and non-destructive GeoIP
+
+The next native test exposed a state-flow bug in the iteration-7/8 confidence model: speed testing reused relaxed latency as availability evidence. A node that had previously become blue `Reachable` could therefore remain blue even when the current speed data path failed. The Go reference also showed that speed modes collect exit GeoIP through the tested proxy and preserve older Geo when a later lookup/test fails. Throne's simple-download path was used as the permissive data-path reference rather than treating latency alone as speed reachability.
+
+This in-place iteration-8 follow-up now:
+
+- treats the **current speed test as authoritative** for the row's current `test_status`; if both the bounded quick-download tier and the full throughput tier fail, the persisted status becomes `Unavailable` regardless of older blue/green latency evidence;
+- requires real payload for the relaxed speed tier: request up to 256 KiB and require at least 64 KiB of response data, with an 8 s permissive timeout and Cloudflare/CacheFly targets; quick data-path success with strict failure is blue `Reachable`;
+- keeps the existing full download/upload session as strict evidence; any successful strict throughput result is green `Available`; strict latency remains best-effort metadata and does not gate throughput;
+- starts GeoIP lookup concurrently with speed through the **same disposable proxied HTTP client** and races several providers (`ip-api`, `ipapi.co`, `ipwho.is`, Cloudflare trace), preferring country+city and accepting country-only fallback;
+- stores Geo only when a valid new country observation exists. A speed failure, latency failure, Geo timeout/provider error, cancellation restore, import refresh or other result without new Geo leaves the previous country/city untouched;
+- persists the final speed verdict, optional latency/speed values and successful Geo in one DB/event patch, removing the old transient latency-status write that could race the speed verdict;
+- renders Geo like the Go reference as `name [CC, City]` / `name [CC]` at presentation time, without mutating the canonical stored server name;
+- adds store/TUI/runtime regression coverage and structural guards for the exact "old blue -> current speed unavailable" and "failed test must not erase Geo" cases.
+
+The current Rust schema already has canonical `geo_country_code` and `geo_city`, so this follow-up reuses those fields and does not introduce a migration. Go's additional exit-IP/ASN/provider-confidence fields remain outside this narrow fix.
+
 ## 1. Inputs, roles and repository assessment
 
 The inputs were kept in separate roles; reference trees were not merged into Rust code.
@@ -199,8 +216,10 @@ Important parity items still outstanding are listed under Known limitations rath
 | `bins/nekotui/src/main.rs` | initialize shared file logging without corrupting interactive TUI stderr |
 | `bins/nekotuid/src/main.rs` | initialize same rotating logger for daemon mode |
 | `crates/neko-domain/src/server.rs` | definitive-unavailable predicate + Reachable regression invariant |
-| `crates/neko-store/src/actor.rs` | exact-unavailable SQL cleanup + persistence regression for Reachable/Error |
-| `crates/neko-control/src/app.rs` | use domain cleanup predicate for live-runtime conflict check |
+| `crates/neko-domain/src/event.rs` | extend incremental server patches with optional/non-destructive Geo country/city updates |
+| `crates/neko-store/src/actor.rs` | exact-unavailable cleanup plus authoritative speed verdict/Geo persistence; failed speed/latency regressions preserve prior Geo |
+| `crates/neko-control/src/app.rs` | use domain cleanup predicate; persist speed status/metrics/Geo atomically so current speed can replace older blue evidence without erasing Geo on failure |
+| `crates/neko-control/src/catalog.rs` | apply incremental Geo country/city patches to the in-memory compact catalog |
 | `crates/neko-import/Cargo.toml` | tracing dependency for pipeline diagnostics |
 | `crates/neko-import/src/lib.rs` | safe validate/parse/preview pipeline telemetry |
 | `crates/neko-import/src/source.rs` | safe decode/encoding/control-sanitization telemetry |
@@ -208,6 +227,7 @@ Important parity items still outstanding are listed under Known limitations rath
 | `crates/neko-platform/src/lib.rs` | export logging module/API |
 | `crates/neko-platform/src/logging.rs` | new bounded non-blocking rotating full/lite/import file logger |
 | `crates/neko-runtime/src/singbox/compiler.rs` | platform-specific TUN fields; omit forced macOS interface/stack; tests |
+| `crates/neko-runtime/src/tester.rs` | two-level speed evidence with real quick payload proof, concurrent proxied GeoIP provider fallback and non-fatal Geo diagnostics |
 | `crates/neko-runtime/src/supervisor.rs` | stable `sing_box` tracing target so lite filtering can reduce runtime chatter |
 | `tools/xtask/src/main.rs` | Xray fetch/verify, generic upstream support, old-Intel-macOS sing-box compatibility selection, concrete-asset cache identity, actionable native version-check diagnostics, two-runtime packaging/check, manifest-deserialization regression |
 | `upstream/sing-box.toml` | GitHub metadata plus pinned v1.13.21 legacy macOS 10.13 amd64 compatibility asset; compatibility target key quoted so `10.13` remains one TOML key |
@@ -219,7 +239,9 @@ Important parity items still outstanding are listed under Known limitations rath
 | `scripts/prepare-release-metadata.sh` | bake repository into installers and generate release checksums/version metadata |
 | `scripts/test-install-sh.sh` | network-free Unix installer/launcher/uninstall smoke |
 | `scripts/test-release-packaging.sh` | network-free five-target archive + metadata assembly smoke |
-| `scripts/verify-static.py` | iteration-8 status/TUN/Xray/logging/manual-CI invariants plus schema-level sing-box/Xray manifest validation and old-macOS bootstrap regression guard |
+| `crates/neko-tui/src/app.rs` | consume incremental Geo patches without forcing catalog reloads |
+| `crates/neko-tui/src/table.rs` | render non-mutating Go-style `[CC, City]` Geo suffix and preserve blue/green result styling |
+| `scripts/verify-static.py` | iteration-8 status/TUN/Xray/logging/manual-CI invariants plus two-level speed/Geo preservation guards, upstream schema validation and old-macOS bootstrap regression guard |
 | `docs/release.md` | exact manual release/install procedure and stable blockers |
 | `docs/architecture/implementation-foundation-handbook-v1.md` | implementation-aligned Xray/logging/just/release rules |
 | `docs/adr/ADR-0014-tun-session-authorization.md` | macOS sing-box-owned utun naming/stack decision |
@@ -237,12 +259,14 @@ Important parity items still outstanding are listed under Known limitations rath
 5. **Pre-stable automation is manual-only.** Workflows validate/build artifacts but have no automatic triggers and no release publication permission.
 6. **`just dev` optimizes the edit/run loop, not correctness gates.** Expensive checks are explicit commands and remain release prerequisites.
 7. **Logging follows the Rust handbook's security policy, not Go's raw sensitive import-debug corpus.** Import diagnostics are isolated but sanitized. Writers are bounded/non-blocking and rotate at the current handbook's 10 MiB / five-file policy.
+8. **Speed availability must be based on speed data-path evidence.** Relaxed latency is useful metadata but cannot keep a failed speed test blue; the current speed run may downgrade older evidence to `Unavailable`.
+9. **GeoIP is monotonic observational metadata.** Only a successful proxied Geo observation may replace country/city; unrelated test failures and missing Geo observations must preserve the previous value. The TUI adds the suffix at render time instead of rewriting server names.
 
 ## 5. Checks
 
 | Command / check | Status | Result / reason |
 |---|---|---|
-| `PYTHONDONTWRITEBYTECODE=1 python3 scripts/verify-static.py` | **passed** | 59 passed, 0 failed; includes TOML parse, schema-level validation of sing-box/Xray upstream manifests, manual-only workflows, old-macOS sing-box bootstrap invariant, iteration-8 invariants and 100k compact SQLite query smoke (~0.23 s in artifact container) |
+| `PYTHONDONTWRITEBYTECODE=1 python3 scripts/verify-static.py` | **passed** | 62 passed, 0 failed; includes two-level speed/Geo preservation guards, a SQLite old-blue -> unavailable/Geo-preservation smoke, TOML/upstream schema validation, manual-only workflows, old-macOS sing-box bootstrap invariant, Rust delimiter scan and 100k compact SQLite query smoke (~0.25 s in artifact container) |
 | `sh -n scripts/install.sh` | **passed** | shell syntax |
 | `sh -n scripts/prepare-release-metadata.sh` | **passed** | shell syntax |
 | `sh -n scripts/test-install-sh.sh` | **passed** | shell syntax |
@@ -251,6 +275,7 @@ Important parity items still outstanding are listed under Known limitations rath
 | `sh scripts/test-install-sh.sh` | **passed** | fake local release, checksum verification, launcher execution, uninstall, config preservation |
 | `sh scripts/test-release-packaging.sh` | **passed** | all five fake platform bundles archived; metadata/checksums generated; placeholders rejected; temporary `dist` cleaned |
 | `cargo test -p neko-domain -p neko-import -p neko-store --locked` | **not-run** | exact user-reported command; `cargo`/`rustc` are not installed in the artifact environment |
+| `cargo test -p neko-runtime -p neko-control -p neko-tui --locked` | **not-run** | new speed/Geo/runtime/TUI regressions require the Rust toolchain, which is unavailable here |
 | `cargo fmt --all -- --check` | **not-run** | `cargo`/`rustfmt` unavailable |
 | `cargo check --workspace --all-targets --locked` | **not-run** | Rust toolchain unavailable |
 | `cargo test --workspace --locked` | **not-run** | Rust toolchain unavailable |
@@ -327,6 +352,25 @@ In TUI select a working server and press `t` to enable TUN. Verify:
 
 Produce at least one blue `Reachable`, one green `Available`, one `Error` and one real `Unavailable` result in the same group. Press `u`. Only the `Unavailable` row should be removed; blue Reachable and Error evidence must remain.
 
+### Manual two-level speed / GeoIP verification
+
+Use a group containing a mix of working and failing nodes. First run latency so at least one row is blue, then run speed from that row downward. Verify:
+
+1. a node whose current quick and strict speed data paths both fail becomes `Unavailable` even if the prior latency result was blue;
+2. a node that transfers the quick proof but fails the full throughput check finishes blue `Reachable`;
+3. a node with full throughput evidence finishes green `Available`;
+4. successful speed GeoIP adds a suffix such as `[NL, Amsterdam]` or `[NL]`;
+5. after Geo is present, force a later latency failure and a later speed/Geo failure — the suffix must remain unchanged;
+6. cancelling a running speed test restores the previous test/speed state and does not erase Geo.
+
+For focused native regressions:
+
+```sh
+cargo test -p neko-store speed_verdict_overrides_old_reachable_without_erasing_geo --locked
+cargo test -p neko-runtime normalize_geoip --locked
+cargo test -p neko-tui geo_suffix_is_rendered_without_mutating_the_stored_name --locked
+```
+
 ### Logging verification
 
 With default `file_log_mode = full`, exercise normal traffic, a runtime line and an import. Expected TUI log locations:
@@ -369,6 +413,7 @@ just release-check
 - Logging now has isolated full/lite/import streams and bounded rotation, but diagnostic dropped/write-error counters are not yet exposed through `DiagnosticsSnapshot`, the full secret-bait redaction suite is still pending, and error-priority bypass under queue saturation has not been added.
 - The internal TUN bridge/controller port plan still needs the handbook's bounded collision shifting rather than configured fixed defaults.
 - Large all-server test results are still persisted/emitted individually; the handbook 32-results/100ms batching remains an important large-list optimization.
+- Speed GeoIP currently persists the canonical country code/city fields that already exist in the Rust schema. Go-reference exit IP, ASN/ISP, provider source/confidence and dedicated Geo cache timestamps are not yet modeled.
 - Legacy GeoIP/Geosite rule-set migration/cache/integrity remains incomplete and fails closed for unsupported legacy rules.
 - Windows system proxy/clipboard and the full SID-restricted helper/challenge/watchdog boundary remain incomplete compared with the handbook.
 - One-way legacy Go SQLite migration and final `doctor --bundle` archive are still incomplete.
@@ -376,7 +421,7 @@ just release-check
 
 ## 8. What matters for the next iteration
 
-1. Re-run `just run` first to verify the sing-box compatibility fetch, then run the focused user test and `just verify-fast` on the real Rust machine; fix any compiler/rustfmt/Clippy/native failures against this exact archive before adding another wide feature slice.
+1. Re-run `just run`, then the focused store/runtime/TUI speed+Geo tests and `just verify-fast` on the real Rust machine; fix any compiler/rustfmt/Clippy/native failures against this exact archive before adding another wide feature slice.
 2. Run macOS TUN on/off/restart and capture the first startup + authorization log if any failure remains.
 3. Run the manual GitHub native/release workflows once, especially Windows installer and Linux arm64/container packaging.
 4. Implement ADR-0015's **canonical Xray fields -> `RequiredBackend` classifier -> Xray sidecar** as one coherent slice; do not fallback to Xray on arbitrary sing-box errors.

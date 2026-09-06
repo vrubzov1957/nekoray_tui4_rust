@@ -26,7 +26,9 @@ use tokio_util::sync::CancellationToken;
 const LATENCY_TIMEOUT: Duration = Duration::from_secs(8);
 const RELAXED_LATENCY_TIMEOUT: Duration = Duration::from_secs(3);
 const SPEED_TIMEOUT: Duration = Duration::from_secs(12);
-const RELAXED_SPEED_TIMEOUT: Duration = Duration::from_secs(5);
+const RELAXED_SPEED_TIMEOUT: Duration = Duration::from_secs(8);
+const GEOIP_PROVIDER_TIMEOUT: Duration = Duration::from_secs(2);
+const GEOIP_POST_SPEED_GRACE: Duration = Duration::from_millis(500);
 const SPEED_LATENCY_BUDGET: Duration = Duration::from_secs(3);
 const READY_TIMEOUT: Duration = Duration::from_secs(2);
 const SPEED_WARMUP_BYTES: u64 = 256 * 1024;
@@ -110,7 +112,12 @@ const RELAXED_LATENCY_URLS: [&str; 2] = [
     "http://cp.cloudflare.com/",
     "http://www.gstatic.com/generate_204",
 ];
-const RELAXED_SPEED_URL: &str = "http://cachefly.cachefly.net/1mb.test";
+const RELAXED_SPEED_URLS: [&str; 2] = [
+    "https://speed.cloudflare.com/__down?bytes=262144",
+    "http://cachefly.cachefly.net/1mb.test",
+];
+const RELAXED_SPEED_PROOF_BYTES: u64 = 64 * 1024;
+const RELAXED_SPEED_SAMPLE_BYTES: u64 = 256 * 1024;
 const SPEED_DOWNLOAD_BYTES: [u64; 2] = [8 * 1024 * 1024, 16 * 1024 * 1024];
 const SPEED_DOWNLOAD_URL: &str = "https://speed.cloudflare.com/__down";
 const SPEED_UPLOAD_URL: &str = "https://speed.cloudflare.com/__up";
@@ -128,6 +135,9 @@ pub struct ServerTestResult {
     pub latency_ms: Option<u32>,
     pub speed_down_mbps: Option<f32>,
     pub speed_up_mbps: Option<f32>,
+    pub geo_country_code: Option<String>,
+    pub geo_city: Option<String>,
+    pub geo_error: Option<String>,
     pub error: Option<String>,
 }
 
@@ -222,7 +232,47 @@ impl ServerTester {
                         },
                     }
                 }
-                ServerTestMode::Speed => probe_speed_session(&client, cancellation.clone()).await,
+                ServerTestMode::Speed => {
+                    let geo_client = client.clone();
+                    let geo_cancellation = cancellation.clone();
+                    let mut geo_task =
+                        tokio::spawn(
+                            async move { probe_geoip(&geo_client, geo_cancellation).await },
+                        );
+                    let mut result = match probe_speed_session(&client, cancellation.clone()).await
+                    {
+                        Ok(result) => result,
+                        Err(error) => {
+                            geo_task.abort();
+                            return Err(error);
+                        }
+                    };
+                    if cancellation.is_cancelled() {
+                        geo_task.abort();
+                        return Err(PublicError::new(
+                            ErrorCode::Cancelled,
+                            "server test cancelled",
+                        ));
+                    }
+                    match tokio::time::timeout(GEOIP_POST_SPEED_GRACE, &mut geo_task).await {
+                        Ok(Ok(Ok(geo))) => {
+                            result.geo_country_code = Some(geo.country_code);
+                            result.geo_city = geo.city;
+                        }
+                        Ok(Ok(Err(error))) => {
+                            result.geo_error = Some(public_error_text(&error));
+                        }
+                        Ok(Err(error)) => {
+                            result.geo_error = Some(format!("geoip task failed: {error}"));
+                        }
+                        Err(_) => {
+                            geo_task.abort();
+                            result.geo_error =
+                                Some("geoip lookup did not finish before post-speed grace".into());
+                        }
+                    }
+                    Ok(result)
+                }
             }
         }
         .await;
@@ -465,6 +515,208 @@ async fn probe_latency(
     Err(error)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GeoIpResult {
+    country_code: String,
+    city: Option<String>,
+}
+
+async fn probe_geoip(
+    client: &Client,
+    cancellation: CancellationToken,
+) -> Result<GeoIpResult, PublicError> {
+    let mut attempts = futures_util::stream::FuturesUnordered::new();
+    for provider in ["ip-api", "ipapi.co", "ipwho.is", "cloudflare-trace"] {
+        let client = client.clone();
+        let cancellation = cancellation.clone();
+        attempts.push(async move {
+            tokio::time::timeout(
+                GEOIP_PROVIDER_TIMEOUT,
+                probe_geoip_provider(&client, provider, cancellation),
+            )
+            .await
+            .map_err(|_| {
+                PublicError::new(
+                    ErrorCode::Timeout,
+                    format!("geoip provider {provider} timed out"),
+                )
+            })?
+        });
+    }
+
+    let mut country_only = None;
+    let mut errors = Vec::new();
+    while let Some(result) = attempts.next().await {
+        match result {
+            Ok(geo)
+                if geo
+                    .city
+                    .as_deref()
+                    .is_some_and(|city| !city.trim().is_empty()) =>
+            {
+                return Ok(geo);
+            }
+            Ok(geo) => {
+                if country_only.is_none() {
+                    country_only = Some(geo);
+                }
+            }
+            Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
+            Err(error) => errors.push(public_error_text(&error)),
+        }
+    }
+    if let Some(geo) = country_only {
+        return Ok(geo);
+    }
+    let mut error = PublicError::new(
+        ErrorCode::ExternalProcessFailed,
+        "all proxied geoip providers failed",
+    );
+    if !errors.is_empty() {
+        error = error.detail(errors.join(" | "));
+    }
+    Err(error)
+}
+
+async fn probe_geoip_provider(
+    client: &Client,
+    provider: &str,
+    cancellation: CancellationToken,
+) -> Result<GeoIpResult, PublicError> {
+    match provider {
+        "ip-api" => {
+            #[derive(serde::Deserialize)]
+            struct Response {
+                #[serde(default)]
+                status: String,
+                #[serde(default, rename = "countryCode")]
+                country_code: Option<String>,
+                #[serde(default)]
+                city: Option<String>,
+            }
+            let body: Response = geoip_get_json(
+                client,
+                "http://ip-api.com/json/?fields=status,countryCode,city,query",
+                cancellation,
+            )
+            .await?;
+            if body.status != "success" {
+                return Err(PublicError::new(
+                    ErrorCode::ExternalProcessFailed,
+                    "ip-api returned non-success status",
+                ));
+            }
+            normalize_geoip(body.country_code, body.city)
+        }
+        "ipapi.co" => {
+            #[derive(serde::Deserialize)]
+            struct Response {
+                #[serde(default)]
+                country_code: Option<String>,
+                #[serde(default)]
+                city: Option<String>,
+                #[serde(default)]
+                error: bool,
+            }
+            let body: Response =
+                geoip_get_json(client, "https://ipapi.co/json/", cancellation).await?;
+            if body.error {
+                return Err(PublicError::new(
+                    ErrorCode::ExternalProcessFailed,
+                    "ipapi.co returned an error response",
+                ));
+            }
+            normalize_geoip(body.country_code, body.city)
+        }
+        "ipwho.is" => {
+            #[derive(serde::Deserialize)]
+            struct Response {
+                #[serde(default)]
+                success: bool,
+                #[serde(default)]
+                country_code: Option<String>,
+                #[serde(default)]
+                city: Option<String>,
+            }
+            let body: Response = geoip_get_json(client, "https://ipwho.is/", cancellation).await?;
+            if !body.success {
+                return Err(PublicError::new(
+                    ErrorCode::ExternalProcessFailed,
+                    "ipwho.is returned an error response",
+                ));
+            }
+            normalize_geoip(body.country_code, body.city)
+        }
+        "cloudflare-trace" => {
+            let response = tokio::select! {
+                _ = cancellation.cancelled() => return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled")),
+                response = client
+                    .get("https://www.cloudflare.com/cdn-cgi/trace")
+                    .header("User-Agent", "NekoTUI-GeoIP/1.0")
+                    .send() => response.map_err(http_error)?,
+            };
+            if !response.status().is_success() {
+                return Err(PublicError::new(
+                    ErrorCode::ExternalProcessFailed,
+                    format!("cloudflare trace returned HTTP {}", response.status()),
+                ));
+            }
+            let text = response.text().await.map_err(http_error)?;
+            let country = text
+                .lines()
+                .find_map(|line| line.strip_prefix("loc="))
+                .unwrap_or_default();
+            normalize_geoip(Some(country.to_owned()), None)
+        }
+        _ => Err(PublicError::new(
+            ErrorCode::Internal,
+            "unknown geoip provider",
+        )),
+    }
+}
+
+async fn geoip_get_json<T: serde::de::DeserializeOwned>(
+    client: &Client,
+    url: &str,
+    cancellation: CancellationToken,
+) -> Result<T, PublicError> {
+    let response = tokio::select! {
+        _ = cancellation.cancelled() => return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled")),
+        response = client
+            .get(url)
+            .header("Accept", "application/json")
+            .header("User-Agent", "NekoTUI-GeoIP/1.0")
+            .send() => response.map_err(http_error)?,
+    };
+    if !response.status().is_success() {
+        return Err(PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            format!("geoip request {url} returned HTTP {}", response.status()),
+        ));
+    }
+    response.json::<T>().await.map_err(http_error)
+}
+
+fn normalize_geoip(
+    country_code: Option<String>,
+    city: Option<String>,
+) -> Result<GeoIpResult, PublicError> {
+    let country_code = country_code.unwrap_or_default();
+    let country_code = country_code.trim().to_ascii_uppercase();
+    if country_code.len() != 2 || !country_code.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        return Err(PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            "geoip provider returned invalid country code",
+        ));
+    }
+    let city = city.unwrap_or_default();
+    let city = city.trim();
+    Ok(GeoIpResult {
+        country_code,
+        city: (!city.is_empty()).then(|| city.to_owned()),
+    })
+}
+
 async fn probe_speed_session(
     client: &Client,
     cancellation: CancellationToken,
@@ -482,13 +734,12 @@ async fn probe_speed_session(
             "server test cancelled",
         ));
     }
-    let relaxed_down = tokio::time::timeout(
-        RELAXED_SPEED_TIMEOUT,
-        probe_download_url(client, RELAXED_SPEED_URL, cancellation.clone()),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok);
+
+    // The relaxed speed tier must prove a real data path, not merely HTTP reachability.
+    // This mirrors Throne/NekoTUI quick-speed semantics: a small bounded download that
+    // receives enough payload is blue Reachable evidence. Latency-only success is metadata
+    // and is never allowed to keep a failed speed test blue.
+    let relaxed_speed = probe_speed_relaxed(client, cancellation.clone()).await;
     if cancellation.is_cancelled() {
         return Err(PublicError::new(
             ErrorCode::Cancelled,
@@ -496,43 +747,163 @@ async fn probe_speed_session(
         ));
     }
 
-    match probe_speed_strict_session(client, cancellation.clone()).await {
-        Ok(result) if result.available => Ok(result),
-        Ok(strict_result) => {
-            if relaxed_latency.is_some() || relaxed_down.is_some() {
-                Ok(ServerTestResult {
-                    available: true,
-                    strict: false,
-                    latency_ms: relaxed_latency.or(strict_result.latency_ms),
-                    speed_down_mbps: relaxed_down,
-                    speed_up_mbps: None,
-                    error: strict_result.error.map(|error| {
-                        format!("strict speed probe failed after discovery success: {error}")
-                    }),
-                })
-            } else {
-                Ok(strict_result)
+    let strict = probe_speed_strict_session(client, cancellation.clone()).await;
+    match strict {
+        Ok(mut result) if result.available => {
+            if result.latency_ms.is_none() {
+                result.latency_ms = relaxed_latency;
             }
+            Ok(result)
         }
+        Ok(strict_result) => match relaxed_speed {
+            Ok(relaxed_down) => Ok(ServerTestResult {
+                available: true,
+                strict: false,
+                latency_ms: relaxed_latency.or(strict_result.latency_ms),
+                speed_down_mbps: Some(relaxed_down),
+                speed_up_mbps: None,
+                error: strict_result.error.map(|error| {
+                    format!("strict speed probe failed after quick data-path success: {error}")
+                }),
+                ..ServerTestResult::default()
+            }),
+            Err(relaxed_error) => Ok(ServerTestResult {
+                available: false,
+                strict: false,
+                latency_ms: relaxed_latency.or(strict_result.latency_ms),
+                error: Some(combine_speed_probe_errors(
+                    Some(&relaxed_error),
+                    strict_result.error,
+                )),
+                ..ServerTestResult::default()
+            }),
+        },
         Err(error) if error.code == ErrorCode::Cancelled => Err(error),
-        Err(error) => {
-            if relaxed_latency.is_some() || relaxed_down.is_some() {
-                Ok(ServerTestResult {
-                    available: true,
-                    strict: false,
-                    latency_ms: relaxed_latency,
-                    speed_down_mbps: relaxed_down,
-                    speed_up_mbps: None,
-                    error: Some(format!(
-                        "strict speed probe failed after discovery success: {}",
-                        public_error_text(&error)
-                    )),
-                })
-            } else {
-                Err(error)
-            }
+        Err(strict_error) => match relaxed_speed {
+            Ok(relaxed_down) => Ok(ServerTestResult {
+                available: true,
+                strict: false,
+                latency_ms: relaxed_latency,
+                speed_down_mbps: Some(relaxed_down),
+                speed_up_mbps: None,
+                error: Some(format!(
+                    "strict speed probe failed after quick data-path success: {}",
+                    public_error_text(&strict_error)
+                )),
+                ..ServerTestResult::default()
+            }),
+            Err(relaxed_error) => Ok(ServerTestResult {
+                available: false,
+                strict: false,
+                latency_ms: relaxed_latency,
+                error: Some(combine_speed_probe_errors(
+                    Some(&relaxed_error),
+                    Some(public_error_text(&strict_error)),
+                )),
+                ..ServerTestResult::default()
+            }),
+        },
+    }
+}
+
+fn combine_speed_probe_errors(relaxed: Option<&PublicError>, strict: Option<String>) -> String {
+    let mut parts = Vec::with_capacity(2);
+    if let Some(error) = relaxed {
+        parts.push(format!("quick speed: {}", public_error_text(error)));
+    }
+    if let Some(error) = strict.filter(|value| !value.trim().is_empty()) {
+        parts.push(format!("strict speed: {error}"));
+    }
+    if parts.is_empty() {
+        "speed probe failed or returned zero".into()
+    } else {
+        parts.join("; ")
+    }
+}
+
+async fn probe_speed_relaxed(
+    client: &Client,
+    cancellation: CancellationToken,
+) -> Result<f32, PublicError> {
+    let mut attempts = futures_util::stream::FuturesUnordered::new();
+    for url in RELAXED_SPEED_URLS {
+        let client = client.clone();
+        let cancellation = cancellation.clone();
+        attempts.push(async move {
+            tokio::time::timeout(
+                RELAXED_SPEED_TIMEOUT,
+                probe_relaxed_download_url(&client, url, cancellation),
+            )
+            .await
+            .map_err(|_| {
+                PublicError::new(ErrorCode::Timeout, "quick speed data-path probe timed out")
+            })?
+        });
+    }
+
+    let mut errors = Vec::with_capacity(RELAXED_SPEED_URLS.len());
+    while let Some(result) = attempts.next().await {
+        match result {
+            Ok(mbps) => return Ok(mbps),
+            Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
+            Err(error) => errors.push(public_error_text(&error)),
         }
     }
+    let mut error = PublicError::new(
+        ErrorCode::Timeout,
+        "all quick speed data-path targets failed",
+    );
+    if !errors.is_empty() {
+        error = error.detail(errors.join(" | "));
+    }
+    Err(error)
+}
+
+async fn probe_relaxed_download_url(
+    client: &Client,
+    url: &str,
+    cancellation: CancellationToken,
+) -> Result<f32, PublicError> {
+    let started = Instant::now();
+    let response = tokio::select! {
+        _ = cancellation.cancelled() => return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled")),
+        response = client
+            .get(url)
+            .header("Cache-Control", "no-store")
+            .header("User-Agent", "nekotui-quick-speed/1.0")
+            .send() => response.map_err(http_error)?,
+    };
+    let status = response.status();
+    if status.is_client_error() || status.is_server_error() {
+        return Err(PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            format!("quick speed download {url} returned HTTP {status}"),
+        ));
+    }
+
+    let mut stream = response.bytes_stream();
+    let mut total = 0u64;
+    while total < RELAXED_SPEED_SAMPLE_BYTES {
+        let Some(next) = tokio::select!(
+            _ = cancellation.cancelled() => return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled")),
+            next = stream.next() => next,
+        ) else {
+            break;
+        };
+        let chunk = next.map_err(http_error)?;
+        total = total.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+    }
+    if total < RELAXED_SPEED_PROOF_BYTES {
+        return Err(PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            format!(
+                "quick speed data proof read only {total}/{} bytes from {url}",
+                RELAXED_SPEED_PROOF_BYTES
+            ),
+        ));
+    }
+    let elapsed = started.elapsed().as_secs_f64().max(0.001);
+    Ok(((total as f64 * 8.0) / elapsed / 1_000_000.0) as f32)
 }
 
 async fn probe_speed_strict_session(
@@ -599,7 +970,7 @@ async fn probe_speed_strict_session(
             latency_ms,
             speed_down_mbps: down_mbps,
             speed_up_mbps: up_mbps,
-            error: None,
+            ..ServerTestResult::default()
         });
     }
 
@@ -870,4 +1241,27 @@ fn with_process_log(mut error: PublicError, process_log: &str) -> PublicError {
         format!("{detail}; sing-box: {process_log}")
     });
     error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_geoip;
+
+    #[test]
+    fn normalize_geoip_accepts_country_and_optional_city() {
+        let geo =
+            normalize_geoip(Some(" nl ".into()), Some(" Amsterdam ".into())).expect("valid geo");
+        assert_eq!(geo.country_code, "NL");
+        assert_eq!(geo.city.as_deref(), Some("Amsterdam"));
+
+        let country_only = normalize_geoip(Some("jp".into()), None).expect("country-only geo");
+        assert_eq!(country_only.country_code, "JP");
+        assert_eq!(country_only.city, None);
+    }
+
+    #[test]
+    fn normalize_geoip_rejects_invalid_country_code() {
+        assert!(normalize_geoip(Some("unknown".into()), Some("X".into())).is_err());
+        assert!(normalize_geoip(None, None).is_err());
+    }
 }

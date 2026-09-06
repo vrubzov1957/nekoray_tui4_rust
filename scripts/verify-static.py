@@ -409,6 +409,34 @@ def check_architecture_constants() -> None:
             and "theme::GREEN" in table,
         ),
         (
+            "speed confidence requires quick payload evidence before blue and strict throughput for green",
+            "RELAXED_SPEED_URLS" in tester
+            and "RELAXED_SPEED_PROOF_BYTES" in tester
+            and "RELAXED_SPEED_SAMPLE_BYTES" in tester
+            and "probe_speed_relaxed" in tester
+            and "quick data-path success" in tester
+            and "Latency-only success is metadata" in tester
+            and "relaxed_latency.is_some() || relaxed_down.is_some()" not in tester
+            and "result.available && result.strict" in control
+            and "TestStatus::Reachable" in control
+            and "TestStatus::Unavailable" in control,
+        ),
+        (
+            "speed GeoIP is proxied, persisted on success, and preserved on failed tests",
+            "probe_geoip(" in tester
+            and "ip-api" in tester
+            and "ipapi.co" in tester
+            and "ipwho.is" in tester
+            and "cloudflare-trace" in tester
+            and "NekoTUI-GeoIP/1.0" in tester
+            and "geo_country_code=CASE WHEN ?5 IS NULL THEN geo_country_code ELSE ?5 END" in actor
+            and "geo_city=CASE WHEN ?5 IS NULL THEN geo_city ELSE ?6 END" in actor
+            and "speed_verdict_overrides_old_reachable_without_erasing_geo" in actor
+            and "stable_table_display_name" in table
+            and "[{country}, {city}]" in table
+            and "patch_latency_result(server_id, result_status" not in control,
+        ),
+        (
             "legacy textual imports decode without two full fallback copies",
             "decode_text_bytes" in source
             and "utf-16le" in source
@@ -631,6 +659,29 @@ def check_sqlite_100k() -> None:
         result = conn.execute(query, (gid,)).fetchall()
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         require("100k compact summary row count", len(result) == 100_000, f"got {len(result)}")
+
+        # Exercise the SQL semantics used by DbHandle::patch_speed: the current speed verdict
+        # replaces the current status/speed fields, but an absent Geo observation preserves Geo
+        # and an absent speed-latency measurement preserves the previous latency value.
+        probe_id = result[0][0]
+        conn.execute(
+            "UPDATE servers SET test_status='reachable',latency_ms=71,speed_down_mbps=12.5,geo_country_code='DE',geo_city='Frankfurt' WHERE id=?",
+            (probe_id,),
+        )
+        conn.execute(
+            "UPDATE servers SET test_status=?,latency_ms=CASE WHEN ? IS NULL THEN latency_ms ELSE ? END,speed_down_mbps=?,speed_up_mbps=?,geo_country_code=CASE WHEN ? IS NULL THEN geo_country_code ELSE ? END,geo_city=CASE WHEN ? IS NULL THEN geo_city ELSE ? END WHERE id=?",
+            ("unavailable", None, None, None, None, None, None, None, None, probe_id),
+        )
+        speed_geo = conn.execute(
+            "SELECT test_status,latency_ms,speed_down_mbps,speed_up_mbps,geo_country_code,geo_city FROM servers WHERE id=?",
+            (probe_id,),
+        ).fetchone()
+        require(
+            "SQLite speed verdict overrides old blue while preserving prior Geo",
+            speed_geo == ("unavailable", 71, None, None, "DE", "Frankfurt"),
+            repr(speed_geo),
+        )
+
         # Timing is informational because the artifact container is not reference hardware.
         print(f"INFO  100k compact SQLite summary: {elapsed_ms:.1f} ms in artifact container")
         conn.close()

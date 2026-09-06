@@ -2246,11 +2246,11 @@ impl AppService {
             &stored.compatibility,
             RuntimeCompatibility::Unsupported { .. }
         ) {
-            self.patch_speed_result(server_id, TestStatus::Error, None, None)
+            self.patch_speed_result(server_id, TestStatus::Error, None, None, None, None, None)
                 .await?;
             return Ok(());
         }
-        self.patch_speed_result(server_id, TestStatus::Running, None, None)
+        self.patch_speed_result(server_id, TestStatus::Running, None, None, None, None, None)
             .await?;
         let result = self
             .inner
@@ -2258,8 +2258,16 @@ impl AppService {
             .test_server(&stored.spec, ServerTestMode::Speed, cancellation.clone())
             .await;
         if cancellation.is_cancelled() {
-            self.patch_speed_result(server_id, previous_status, previous_down, previous_up)
-                .await?;
+            self.patch_speed_result(
+                server_id,
+                previous_status,
+                None,
+                previous_down,
+                previous_up,
+                None,
+                None,
+            )
+            .await?;
             return Ok(());
         }
         if let Some(error) = result.error.as_deref() {
@@ -2271,6 +2279,15 @@ impl AppService {
                 )
                 .await;
         }
+        if let Some(error) = result.geo_error.as_deref() {
+            self.inner
+                .events
+                .log(
+                    "debug",
+                    format!("speed geoip lookup failed for {server_id}: {error}"),
+                )
+                .await;
+        }
         let result_status = if result.available && result.strict {
             TestStatus::Available
         } else if result.available {
@@ -2278,16 +2295,16 @@ impl AppService {
         } else {
             TestStatus::Unavailable
         };
-        if let Some(latency_ms) = result.latency_ms {
-            self.patch_latency_result(server_id, result_status, Some(latency_ms))
-                .await;
-        }
-        let status = result_status;
+        // Persist the speed verdict, optional latency metadata and optional GeoIP as one DB/event
+        // patch. This avoids a transient latency-status write racing the authoritative speed result.
         self.patch_speed_result(
             server_id,
-            status,
+            result_status,
+            result.latency_ms,
             result.speed_down_mbps,
             result.speed_up_mbps,
+            result.geo_country_code,
+            result.geo_city,
         )
         .await
     }
@@ -2296,20 +2313,35 @@ impl AppService {
         &self,
         server_id: ServerId,
         status: TestStatus,
+        latency_ms: Option<u32>,
         down_mbps: Option<f32>,
         up_mbps: Option<f32>,
+        geo_country_code: Option<String>,
+        geo_city: Option<String>,
     ) -> Result<(), PublicError> {
+        let geo_observed = geo_country_code.is_some();
+        let patch = ServerPatch {
+            test_status: Some(status),
+            latency_ms: latency_ms.map(Some),
+            speed_down_mbps: Some(down_mbps),
+            speed_up_mbps: Some(up_mbps),
+            geo_country_code: geo_country_code.clone().map(|value| Some(value)),
+            geo_city: geo_observed.then_some(geo_city.clone()),
+            ..ServerPatch::default()
+        };
         let rev = self
             .inner
             .db
-            .patch_speed(server_id, status, down_mbps, up_mbps)
+            .patch_speed(
+                server_id,
+                status,
+                latency_ms,
+                down_mbps,
+                up_mbps,
+                geo_country_code,
+                geo_city,
+            )
             .await?;
-        let patch = ServerPatch {
-            test_status: Some(status),
-            speed_down_mbps: Some(down_mbps),
-            speed_up_mbps: Some(up_mbps),
-            ..ServerPatch::default()
-        };
         self.inner
             .catalog
             .patch(server_id, rev, patch.clone())

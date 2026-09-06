@@ -208,8 +208,11 @@ enum DbMsg {
     PatchSpeed {
         server_id: ServerId,
         status: TestStatus,
+        latency_ms: Option<u32>,
         down_mbps: Option<f32>,
         up_mbps: Option<f32>,
+        geo_country_code: Option<String>,
+        geo_city: Option<String>,
         reply: Reply<u64>,
     },
     AddTraffic {
@@ -792,15 +795,21 @@ impl DbHandle {
         &self,
         server_id: ServerId,
         status: TestStatus,
+        latency_ms: Option<u32>,
         down_mbps: Option<f32>,
         up_mbps: Option<f32>,
+        geo_country_code: Option<String>,
+        geo_city: Option<String>,
     ) -> Result<u64, PublicError> {
         let (tx, rx) = oneshot::channel();
         self.send(DbMsg::PatchSpeed {
             server_id,
             status,
+            latency_ms,
             down_mbps,
             up_mbps,
+            geo_country_code,
+            geo_city,
             reply: tx,
         })
         .await?;
@@ -1063,12 +1072,24 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
         DbMsg::PatchSpeed {
             server_id,
             status,
+            latency_ms,
             down_mbps,
             up_mbps,
+            geo_country_code,
+            geo_city,
             reply,
         } => send_reply(
             reply,
-            patch_speed(conn, server_id, status, down_mbps, up_mbps),
+            patch_speed(
+                conn,
+                server_id,
+                status,
+                latency_ms,
+                down_mbps,
+                up_mbps,
+                geo_country_code,
+                geo_city,
+            ),
         ),
         DbMsg::AddTraffic {
             server_id,
@@ -2597,10 +2618,31 @@ fn patch_speed(
     conn: &Connection,
     server_id: ServerId,
     status: TestStatus,
+    latency_ms: Option<u32>,
     down_mbps: Option<f32>,
     up_mbps: Option<f32>,
+    geo_country_code: Option<String>,
+    geo_city: Option<String>,
 ) -> Result<u64, PublicError> {
-    let changed = conn.execute("UPDATE servers SET test_status=?1,speed_down_mbps=?2,speed_up_mbps=?3,last_test_at=?4,update_rev=update_rev+1,updated_at=?4 WHERE id=?5", params![test_status_to_db(status),down_mbps,up_mbps,now_ms(),server_id.to_string()]).map_err(db_error)?;
+    // Speed is the current availability verdict and therefore always replaces test_status and
+    // speed metrics. Latency is best-effort metadata: a speed test that cannot measure it must
+    // not erase a prior latency value. GeoIP is even more conservative: only a successful lookup
+    // supplies geo_country_code; failures pass None and preserve both existing geo fields.
+    let changed = conn
+        .execute(
+            "UPDATE servers SET test_status=?1,latency_ms=CASE WHEN ?2 IS NULL THEN latency_ms ELSE ?2 END,speed_down_mbps=?3,speed_up_mbps=?4,geo_country_code=CASE WHEN ?5 IS NULL THEN geo_country_code ELSE ?5 END,geo_city=CASE WHEN ?5 IS NULL THEN geo_city ELSE ?6 END,last_test_at=?7,update_rev=update_rev+1,updated_at=?7 WHERE id=?8",
+            params![
+                test_status_to_db(status),
+                latency_ms.map(i64::from),
+                down_mbps,
+                up_mbps,
+                geo_country_code,
+                geo_city,
+                now_ms(),
+                server_id.to_string()
+            ],
+        )
+        .map_err(db_error)?;
     if changed == 0 {
         return Err(PublicError::new(ErrorCode::NotFound, "server not found"));
     }
@@ -3017,6 +3059,77 @@ mod tests {
         assert!(!ids.contains(&unavailable_id));
         assert!(ids.contains(&reachable_id));
         assert!(ids.contains(&error_id));
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn speed_verdict_overrides_old_reachable_without_erasing_geo() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-speed-geo-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let group = db.list_groups().await.expect("groups").remove(0);
+
+        let mut server = test_stored_server(group.id, 1083);
+        server.summary.test_status = TestStatus::Reachable;
+        server.summary.latency_ms = Some(71);
+        server.summary.speed_down_mbps = Some(12.5);
+        server.summary.geo_country_code = Some("DE".into());
+        server.summary.geo_city = Some("Frankfurt".into());
+        let server_id = server.summary.id;
+        db.apply_import(group.id, group.revision, vec![server])
+            .await
+            .expect("seed server");
+
+        db.patch_speed(
+            server_id,
+            TestStatus::Unavailable,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("failed speed verdict");
+        let (_, rows) = db.list_summaries(group.id).await.expect("summaries");
+        let row = rows.iter().find(|row| row.id == server_id).expect("server");
+        assert_eq!(row.test_status, TestStatus::Unavailable);
+        assert_eq!(row.latency_ms, Some(71));
+        assert_eq!(row.speed_down_mbps, None);
+        assert_eq!(row.speed_up_mbps, None);
+        assert_eq!(row.geo_country_code.as_deref(), Some("DE"));
+        assert_eq!(row.geo_city.as_deref(), Some("Frankfurt"));
+
+        db.patch_latency(server_id, TestStatus::Error, None)
+            .await
+            .expect("failed latency verdict");
+        let (_, rows) = db.list_summaries(group.id).await.expect("summaries");
+        let row = rows.iter().find(|row| row.id == server_id).expect("server");
+        assert_eq!(row.test_status, TestStatus::Error);
+        assert_eq!(row.geo_country_code.as_deref(), Some("DE"));
+        assert_eq!(row.geo_city.as_deref(), Some("Frankfurt"));
+
+        db.patch_speed(
+            server_id,
+            TestStatus::Available,
+            Some(33),
+            Some(88.0),
+            Some(7.0),
+            Some("JP".into()),
+            Some("Tokyo".into()),
+        )
+        .await
+        .expect("successful speed geo refresh");
+        let (_, rows) = db.list_summaries(group.id).await.expect("summaries");
+        let row = rows.iter().find(|row| row.id == server_id).expect("server");
+        assert_eq!(row.test_status, TestStatus::Available);
+        assert_eq!(row.latency_ms, Some(33));
+        assert_eq!(row.geo_country_code.as_deref(), Some("JP"));
+        assert_eq!(row.geo_city.as_deref(), Some("Tokyo"));
 
         drop(db);
         let _ = std::fs::remove_file(path);

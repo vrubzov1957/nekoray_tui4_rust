@@ -80,7 +80,11 @@ pub fn server_table<'a>(state: &'a UiState, area: Rect) -> (Table<'a>, usize) {
                     proto_style,
                 ))),
                 Cell::from(format!("{}:{}", s.address, s.port)),
-                Cell::from(stable_table_name(s.name.as_ref())),
+                Cell::from(stable_table_display_name(
+                    s.name.as_ref(),
+                    s.geo_country_code.as_deref(),
+                    s.geo_city.as_deref(),
+                )),
                 Cell::from(Line::from(Span::styled(result, result_style))),
                 Cell::from(traffic),
             ])
@@ -177,6 +181,23 @@ fn test_result_display(server: &neko_domain::ServerSummary) -> (String, Style) {
 // value. Mirror the reference UI policy at render time as a compatibility guard for names
 // already stored by earlier releases: country flags become ASCII [CC], unstable pictographs
 // and RTL/bidi runs are removed.
+fn stable_table_display_name(name: &str, country_code: Option<&str>, city: Option<&str>) -> String {
+    let base = stable_table_name(name);
+    let country = country_code
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_ascii_uppercase());
+    let Some(country) = country else {
+        return base;
+    };
+    let city = city.map(str::trim).filter(|value| !value.is_empty());
+    let combined = match city {
+        Some(city) => format!("{base} [{country}, {city}]"),
+        None => format!("{base} [{country}]"),
+    };
+    stable_table_name(&combined)
+}
+
 fn stable_table_name(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -294,7 +315,7 @@ fn human_bytes(v: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{stable_table_name, visible_projection_range};
+    use super::{stable_table_display_name, stable_table_name, visible_projection_range};
 
     #[test]
     fn virtual_rows_are_bounded_by_viewport_not_catalog() {
@@ -320,6 +341,22 @@ mod tests {
             "[SA] node hidden"
         );
         assert_eq!(stable_table_name("🌐⚡"), "-");
+    }
+
+    #[test]
+    fn geo_suffix_is_rendered_without_mutating_the_stored_name() {
+        assert_eq!(
+            stable_table_display_name("GB SHADOWSOCKS", Some("nl"), Some("Amsterdam")),
+            "GB SHADOWSOCKS [NL, Amsterdam]"
+        );
+        assert_eq!(
+            stable_table_display_name("PL node", Some("pl"), None),
+            "PL node [PL]"
+        );
+        assert_eq!(
+            stable_table_display_name("plain", None, Some("ignored")),
+            "plain"
+        );
     }
 
     #[test]

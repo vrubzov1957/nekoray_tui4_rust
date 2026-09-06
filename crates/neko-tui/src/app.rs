@@ -1392,6 +1392,12 @@ fn apply_backend_event(
                     if let Some(v) = patch.speed_up_mbps {
                         row.speed_up_mbps = v;
                     }
+                    if let Some(v) = patch.geo_country_code {
+                        row.geo_country_code = v.map(Into::into);
+                    }
+                    if let Some(v) = patch.geo_city {
+                        row.geo_city = v.map(Into::into);
+                    }
                     if let Some(v) = patch.traffic_up_total {
                         row.traffic_up_total = v;
                     }

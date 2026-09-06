@@ -2,6 +2,8 @@
 
 ## Unreleased — iteration 8
 
+- made the current speed test authoritative over older latency evidence: a failed quick+strict speed session now persists `Unavailable` even if the row was previously blue, while a real bounded quick-download proof is blue `Reachable` and full throughput success is green `Available`;
+- added Go/Throne-aligned GeoIP collection during speed testing through the same disposable local proxy, with concurrent provider fallback and non-destructive persistence: successful country/city refreshes are shown as `name [CC, City]`, while failed speed/latency/Geo probes never erase previously known GeoIP;
 - fixed the iteration-8 sing-box legacy macOS manifest key: TOML keys containing `10.13` are now quoted so serde sees one flat target entry; added schema-level upstream-manifest verification and an xtask regression that deserializes both sing-box and Xray manifests, preventing the `missing field url` bootstrap regression;
 - fixed local sing-box bootstrap on Intel macOS 10.15/11 by selecting the upstream legacy macOS 10.13 compatibility asset; cache stamps now include the concrete upstream asset and failed version checks report process status/stdout/stderr instead of a generic error;
 - hardened the existing `Reachable` status contract with domain/store regressions and exact DB round-trip coverage; destructive `u` cleanup now removes only strict `unavailable` rows and preserves blue reachable/transient-error evidence;
