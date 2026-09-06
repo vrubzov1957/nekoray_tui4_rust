@@ -10,3 +10,16 @@ Public release packaging must retain upstream notices/source-compliance informat
 
 The bootstrap repository intentionally does not bundle a sing-box binary. `just sing-box`/`xtask sing-box`
 downloads the exact version and verifies the target-specific literal SHA-256 pin before extraction.
+
+Xray-core
+---------
+Upstream: https://github.com/XTLS/Xray-core
+Pinned bootstrap version: 26.3.27
+License: MPL-2.0 (upstream license: https://github.com/XTLS/Xray-core/blob/v26.3.27/LICENSE)
+Runtime model: external executable; not linked into the Rust application.
+The release package includes Xray only as a side backend candidate. Runtime selection remains
+compatibility-driven; arbitrary sing-box failures must not cause an Xray fallback.
+
+During the pre-stable Xray integration, `xtask xray` verifies the downloaded release archive
+against the SHA-256 digest returned by GitHub's release API. Literal target hashes in
+`upstream/xray.toml` are still required before Xray is considered a stable pinned dependency.

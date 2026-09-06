@@ -1,6 +1,6 @@
 # ADR-0015: Xray is a deterministic indirect fallback, not a second default runtime
 
-Status: Accepted (implementation pending)  
+Status: Accepted (bootstrap packaged; runtime classifier/sidecar pending)  
 Date: 2026-09-06
 
 ## Context
@@ -55,11 +55,12 @@ Implement Xray support in a later migration with the following fixed boundary:
 
 ## Consequences
 
-This iteration does **not** pretend to deliver Xray runtime parity. The decision deliberately blocks
-an unsafe partial implementation until the import/domain model can preserve the semantics the
-classifier needs. The next Xray implementation slice should start with canonical model/parser and
-classifier fixtures ported from the Go reference, then add resolver/config generation, then the
-sidecar supervisor/tester integration.
+The release/developer toolchain may fetch and package the pinned Xray executable as an inert runtime
+dependency candidate, but this does **not** mean Xray runtime parity is delivered. Runtime selection
+remains blocked until the import/domain model preserves the semantics the classifier needs. The next
+Xray implementation slice should start with canonical model/parser and classifier fixtures ported
+from the Go reference, then add resolver/config generation, then the sidecar supervisor/tester
+integration.
 
 The chosen topology preserves the existing high-performance Ratatui/store/control design and keeps
 sing-box as the single owner of routing/TUN/accounting while still allowing Xray-only egress when it

@@ -2508,7 +2508,7 @@ fn drop_unavailable(
     let tx = conn.transaction().map_err(db_error)?;
     let changed = tx
         .execute(
-            "DELETE FROM servers WHERE group_id=?1 AND test_status IN ('unavailable','error')",
+            "DELETE FROM servers WHERE group_id=?1 AND test_status='unavailable'",
             [group_id.to_string()],
         )
         .map_err(db_error)?;
@@ -2971,6 +2971,52 @@ mod tests {
             .await
             .expect_err("old revision must fail");
         assert_eq!(stale.code, ErrorCode::StaleRevision);
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn drop_unavailable_keeps_reachable_and_error_evidence() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-drop-unavailable-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let group = db.list_groups().await.expect("groups").remove(0);
+
+        let mut unavailable = test_stored_server(group.id, 1080);
+        unavailable.summary.test_status = TestStatus::Unavailable;
+        let unavailable_id = unavailable.summary.id;
+        let mut reachable = test_stored_server(group.id, 1081);
+        reachable.summary.test_status = TestStatus::Reachable;
+        let reachable_id = reachable.summary.id;
+        let mut error = test_stored_server(group.id, 1082);
+        error.summary.test_status = TestStatus::Error;
+        let error_id = error.summary.id;
+
+        let (inserted, duplicates, applied_revision) = db
+            .apply_import(
+                group.id,
+                group.revision,
+                vec![unavailable, reachable, error],
+            )
+            .await
+            .expect("seed rows");
+        assert_eq!(inserted, 3);
+        assert_eq!(duplicates, 0);
+        let (removed, revision) = db
+            .drop_unavailable(group.id, applied_revision)
+            .await
+            .expect("drop unavailable");
+        assert_eq!(removed, 1);
+        assert_eq!(revision, applied_revision + 1);
+
+        let (_, rows) = db.list_summaries(group.id).await.expect("summaries");
+        let ids = rows.iter().map(|row| row.id).collect::<Vec<_>>();
+        assert!(!ids.contains(&unavailable_id));
+        assert!(ids.contains(&reachable_id));
+        assert!(ids.contains(&error_id));
 
         drop(db);
         let _ = std::fs::remove_file(path);

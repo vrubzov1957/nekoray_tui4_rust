@@ -88,6 +88,15 @@ pub fn decode_text_bytes(bytes: &[u8], limits: SourceLimits) -> Result<DecodedTe
 
     let (text, sanitized_controls) = sanitize_or_reject_controls(text)?;
     validate_source(&text, limits)?;
+    tracing::debug!(
+        target: "neko_import::pipeline",
+        stage = "decode",
+        source_bytes = bytes.len(),
+        decoded_bytes = text.len(),
+        encoding,
+        sanitized_controls,
+        "import source decoded"
+    );
     Ok(DecodedText {
         text,
         encoding,

@@ -155,7 +155,7 @@ impl RunningSlot {
                     let mut lines = BufReader::new(stream).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
                         let message = redact(&line);
-                        tracing::info!(target:"sing-box", stream="stdout", message=%message);
+                        tracing::info!(target:"sing_box", stream="stdout", message=%message);
                         let _ = stdout_log_tx.send(RuntimeLogLine {
                             slot,
                             stream: RuntimeLogStream::Stdout,
@@ -169,7 +169,7 @@ impl RunningSlot {
                     let mut lines = BufReader::new(stream).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
                         let message = redact(&line);
-                        tracing::info!(target:"sing-box", stream="stderr", message=%message);
+                        tracing::info!(target:"sing_box", stream="stderr", message=%message);
                         let _ = stderr_log_tx.send(RuntimeLogLine {
                             slot,
                             stream: RuntimeLogStream::Stderr,

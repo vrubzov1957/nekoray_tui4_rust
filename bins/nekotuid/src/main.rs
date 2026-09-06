@@ -3,7 +3,10 @@ use clap::{Parser, Subcommand};
 use neko_api::ApiServer;
 use neko_control::{AppService, AppServiceConfig};
 use neko_domain::{BackendMode, InstanceId, RuntimeOwner};
-use neko_platform::{AppConfig, AppPaths, OwnerLock, ProcessIdentity, owner_lock::OwnerKind};
+use neko_platform::{
+    AppConfig, AppPaths, LogComponent, OwnerLock, ProcessIdentity, init_logging,
+    owner_lock::OwnerKind,
+};
 use neko_runtime::{RuntimeManager, SingBoxResolver};
 use neko_store::DbHandle;
 use serde::Serialize;
@@ -52,7 +55,6 @@ struct Discovery {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    init_tracing();
     match cli.command {
         Command::Run { addr } => run(addr).await,
         Command::Service { action } => service(action),
@@ -65,6 +67,14 @@ async fn run(addr: SocketAddr) -> Result<()> {
     let paths = AppPaths::resolve().map_err(anyhow::Error::msg)?;
     paths.ensure().map_err(anyhow::Error::msg)?;
     let cfg = AppConfig::load_or_create(&paths).map_err(anyhow::Error::msg)?;
+    let logging = init_logging(&paths, cfg.file_log_mode, LogComponent::Daemon, true)
+        .map_err(anyhow::Error::msg)?;
+    tracing::info!(
+        full_log = ?logging.paths().full,
+        lite_log = %logging.paths().lite.display(),
+        import_log = %logging.paths().import.display(),
+        "daemon file logging initialized"
+    );
     let instance = InstanceId::new();
     let _owner =
         OwnerLock::acquire(&paths, OwnerKind::Daemon, instance).map_err(anyhow::Error::msg)?;
@@ -212,11 +222,4 @@ fn install_root() -> PathBuf {
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."))
-}
-fn init_tracing() {
-    let filter = std::env::var("NEKOTUI_LOG").unwrap_or_else(|_| "info".into());
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .try_init();
 }

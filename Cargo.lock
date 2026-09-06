@@ -1594,6 +1594,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tracing",
  "url",
  "uuid",
  "yaml_serde",
@@ -1607,6 +1608,7 @@ dependencies = [
  "neko-domain",
  "serde",
  "serde_json",
+ "tracing-subscriber",
  "uuid",
  "windows",
 ]

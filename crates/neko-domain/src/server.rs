@@ -40,6 +40,15 @@ pub enum TestStatus {
     Error,
 }
 
+impl TestStatus {
+    /// True only when the strict test has positively established that the node is unavailable.
+    /// Discovery-only failures and transient errors are deliberately not destructive evidence.
+    #[must_use]
+    pub const fn is_definitively_unavailable(self) -> bool {
+        matches!(self, Self::Unavailable)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerSummary {
     pub id: ServerId,
@@ -436,4 +445,16 @@ pub struct ServerDraft {
     pub compatibility: RuntimeCompatibility,
     pub canonical_uri: Option<String>,
     pub dedupe_key: String,
+}
+
+#[cfg(test)]
+mod test_status_tests {
+    use super::TestStatus;
+
+    #[test]
+    fn reachable_is_a_first_class_non_destructive_status() {
+        assert!(!TestStatus::Reachable.is_definitively_unavailable());
+        assert!(!TestStatus::Error.is_definitively_unavailable());
+        assert!(TestStatus::Unavailable.is_definitively_unavailable());
+    }
 }

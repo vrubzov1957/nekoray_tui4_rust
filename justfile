@@ -6,7 +6,7 @@ _default:
 setup:
     rustc --version
     cargo --version
-    just sing-box
+    just upstreams
     cargo check --workspace --all-targets --locked
 
 build:
@@ -17,6 +17,11 @@ build-release:
 
 sing-box:
     cargo run -p xtask --locked -- sing-box
+
+xray:
+    cargo run -p xtask --locked -- xray
+
+upstreams: sing-box xray
 
 run: sing-box
     NEKOTUI_HOME=target/dev-home NEKOTUI_SING_BOX=target/nekotui-tools/bin/sing-box cargo run -p nekotui --locked --
@@ -30,10 +35,7 @@ run-daemon: sing-box
 run-remote:
     NEKOTUI_HOME=target/dev-home cargo run -p nekotui --locked -- --remote
 
-dev:
-    cargo fmt --all -- --check
-    cargo test -p neko-domain -p neko-import -p neko-store --locked
-    just run-embedded
+dev: run
 
 test:
     cargo test --workspace --locked
@@ -92,8 +94,12 @@ verify:
     cargo deny check
     cargo doc --workspace --no-deps --locked
 
-sing-box-check:
+upstream-check:
     cargo run -p xtask --locked -- upstream-check
+
+sing-box-check: upstream-check
+
+xray-check: upstream-check
 
 generate-perf:
     cargo run -p xtask --locked -- generate-perf --count 100000

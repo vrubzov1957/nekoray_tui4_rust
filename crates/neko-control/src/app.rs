@@ -708,10 +708,11 @@ impl AppService {
             .iter()
             .map(|c| c.server_id)
             .collect::<Vec<_>>();
-        if catalog.rows.iter().any(|r| {
-            applied.contains(&r.id)
-                && matches!(r.test_status, TestStatus::Unavailable | TestStatus::Error)
-        }) {
+        if catalog
+            .rows
+            .iter()
+            .any(|r| applied.contains(&r.id) && r.test_status.is_definitively_unavailable())
+        {
             return Err(PublicError::new(
                 ErrorCode::RuntimeConflict,
                 "an active runtime server is marked unavailable; disconnect it before dropping unavailable rows",

@@ -1,5 +1,6 @@
 version = "1.13.21"
 source_repository = "https://github.com/SagerNet/sing-box"
+github_repository = "SagerNet/sing-box"
 license = "GPL-3.0-or-later"
 
 [target.x86_64-unknown-linux-gnu]
@@ -17,6 +18,16 @@ member = "/sing-box"
 [target.x86_64-apple-darwin]
 url = "https://github.com/SagerNet/sing-box/releases/download/v1.13.21/sing-box-1.13.21-darwin-amd64.tar.gz"
 sha256 = "61093d79211a6ae7b707d30f07be35b1167ca8366bf0dbc06ee5fb35c90dc9e8"
+archive = "tar.gz"
+member = "/sing-box"
+
+# The normal 1.13.21 Darwin amd64 build is produced with Go 1.25 and therefore is not
+# compatible with macOS 10.15/11. xtask selects this upstream-provided compatibility build
+# automatically for local runs on Intel macOS < 12. Explicit cross-target packaging keeps using
+# the normal x86_64-apple-darwin asset so release artifacts retain the full standard build tags.
+[target."x86_64-apple-darwin-legacy-macos-10.13"]
+url = "https://github.com/SagerNet/sing-box/releases/download/v1.13.21/sing-box-1.13.21-darwin-amd64-legacy-macos-10.13.tar.gz"
+sha256 = "4475aa81feb19c2090e48fca376bba1fc2df197657f05ce00d2041c78978d9d7"
 archive = "tar.gz"
 member = "/sing-box"
 

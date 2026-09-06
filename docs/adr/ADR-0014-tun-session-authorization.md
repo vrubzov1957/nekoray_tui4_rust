@@ -45,6 +45,10 @@ runtime-plane privilege separation.
    the lease; process exit ends it. NekoTUI never calls `sudo -k`.
 7. No shell interpolation is introduced. TUN executable/config must still be absolute and the config
    must still be below the owned runtime directory.
+8. On macOS the generated sing-box TUN inbound does **not** force `interface_name = "nekotui0"` or a
+   Linux-style stack. Both the Go reference and Throne leave the interface name empty on Darwin so
+   sing-box can allocate a valid `utun*` device. Linux/other supported paths retain the explicit
+   `nekotui0`/`system` fields where applicable.
 
 ## Consequences
 

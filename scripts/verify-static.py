@@ -52,6 +52,65 @@ def check_toml() -> None:
     ok(f"TOML parse ({len(files)} files)")
 
 
+def check_upstream_manifest_schema() -> None:
+    required_targets = {
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-apple-darwin",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc",
+    }
+    for name in ("sing-box", "xray"):
+        path = ROOT / "upstream" / f"{name}.toml"
+        try:
+            with path.open("rb") as fh:
+                manifest = tomllib.load(fh)
+        except Exception as exc:  # pragma: no cover - diagnostic script
+            fail(f"{name} upstream manifest schema", f"parse failed: {exc}")
+            continue
+
+        targets = manifest.get("target")
+        if not isinstance(targets, dict):
+            fail(f"{name} upstream manifest schema", "missing [target] table")
+            continue
+
+        missing = sorted(required_targets - set(targets))
+        malformed: list[str] = []
+        for target_name, spec in targets.items():
+            if not isinstance(spec, dict):
+                malformed.append(f"{target_name}: target spec is not a table")
+                continue
+            missing_fields = [field for field in ("url", "archive", "member") if not isinstance(spec.get(field), str) or not spec.get(field)]
+            if missing_fields:
+                malformed.append(f"{target_name}: missing/non-string {','.join(missing_fields)}")
+            sha = spec.get("sha256")
+            if sha is not None and not isinstance(sha, str):
+                malformed.append(f"{target_name}: sha256 is not a string")
+            elif isinstance(sha, str) and sha and (len(sha) != 64 or any(ch not in '0123456789abcdefABCDEF' for ch in sha)):
+                malformed.append(f"{target_name}: sha256 is not 64 hex chars")
+
+        if missing:
+            malformed.append(f"missing targets: {missing}")
+
+        if name == "sing-box":
+            legacy = "x86_64-apple-darwin-legacy-macos-10.13"
+            spec = targets.get(legacy)
+            if not isinstance(spec, dict):
+                malformed.append(
+                    "legacy macOS target is not a flat target key; quote target keys containing dots"
+                )
+            elif not str(spec.get("url", "")).endswith(
+                "sing-box-1.13.21-darwin-amd64-legacy-macos-10.13.tar.gz"
+            ):
+                malformed.append("legacy macOS target has unexpected URL")
+
+        require(
+            f"{name} upstream manifest schema",
+            not malformed,
+            "; ".join(malformed),
+        )
+
+
 def check_yaml() -> None:
     files = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
     if not files:
@@ -69,6 +128,19 @@ def check_yaml() -> None:
         fail("workflow YAML", f"{path.relative_to(ROOT)}: {exc}")
         return
     ok(f"workflow YAML ({len(files)} files)")
+    trigger_failures = []
+    for path in files:
+        text = path.read_text(encoding="utf-8")
+        if "  workflow_dispatch:" not in text:
+            trigger_failures.append(f"{path.name}: missing workflow_dispatch")
+        for automatic in ("  push:", "  pull_request:", "  pull_request_target:", "  schedule:"):
+            if f"\n{automatic}" in text:
+                trigger_failures.append(f"{path.name}: automatic trigger {automatic.strip()}")
+    require(
+        "all GitHub workflows are manual-only for pre-stable phase",
+        not trigger_failures,
+        "; ".join(trigger_failures),
+    )
 
 
 def check_no_placeholders_or_shell() -> None:
@@ -118,6 +190,18 @@ def check_architecture_constants() -> None:
     paths = read("crates/neko-platform/src/paths.rs")
     tun_adr = read("docs/adr/ADR-0014-tun-session-authorization.md")
     xray_adr = read("docs/adr/ADR-0015-xray-indirect-fallback.md")
+    dev_adr = read("docs/adr/ADR-0017-dev-recipe-is-direct-run.md")
+    handbook = read("docs/architecture/implementation-foundation-handbook-v1.md")
+    domain_server = read("crates/neko-domain/src/server.rs")
+    platform_logging = read("crates/neko-platform/src/logging.rs")
+    xtask = read("tools/xtask/src/main.rs")
+    xray_manifest = read("upstream/xray.toml")
+    singbox_manifest = read("upstream/sing-box.toml")
+    justfile = read("justfile")
+    ci_workflow = read(".github/workflows/ci.yml")
+    release_workflow = read(".github/workflows/release.yml")
+    install_sh = read("scripts/install.sh")
+    install_ps1 = read("scripts/install.ps1")
 
     checks = [
         ("DB queue capacity 128", "DB_QUEUE_CAPACITY: usize = 128" in actor),
@@ -159,10 +243,19 @@ def check_architecture_constants() -> None:
             and "spawn_runtime_log_bridge" in control,
         ),
         (
-            "interactive tracing cannot overwrite Ratatui terminal",
-            'paths.log_dir.join("nekotui.log")' in tui_main
-            and ".with_writer(Mutex::new(file))" in tui_main
-            and "init_tracing(&paths, interactive)" in tui_main,
+            "interactive tracing uses rotating file streams without writing into Ratatui",
+            "init_logging(&paths" in tui_main
+            and 'format!("{stem}-lite.log")' in platform_logging
+            and 'format!("{stem}-import.log")' in platform_logging
+            and "DEFAULT_MAX_BYTES: u64 = 10 * 1024 * 1024" in platform_logging
+            and "DEFAULT_ROTATED_FILES: usize = 4" in platform_logging
+            and "RotatingWriter" in platform_logging
+            and "sync_channel(DEFAULT_LOG_QUEUE_CAPACITY)" in platform_logging
+            and "TrySendError::Full" in platform_logging
+            and "dropped_events" in platform_logging
+            and "sing_box=warn" in platform_logging
+            and 'target: "neko_import::pipeline"' in importer
+            and 'target: "neko_import::pipeline"' in source,
         ),
         (
             "runtime presentation requires observed-ready planes",
@@ -340,12 +433,74 @@ def check_architecture_constants() -> None:
             and "start_macos_sudo_keepalive_once" in elevation,
         ),
         (
-            "Xray fallback spike requires deterministic compatibility classification",
+            "sing-box bootstrap selects upstream legacy Darwin amd64 asset on old local macOS",
+            '[target."x86_64-apple-darwin-legacy-macos-10.13"]' in singbox_manifest
+            and 'sing-box-1.13.21-darwin-amd64-legacy-macos-10.13.tar.gz' in singbox_manifest
+            and '4475aa81feb19c2090e48fca376bba1fc2df197657f05ce00d2041c78978d9d7' in singbox_manifest
+            and "select_asset_target_for_macos_major" in xtask
+            and "host_macos_major" in xtask
+            and 'x86_64-apple-darwin-legacy-macos-10.13' in xtask
+            and "macOS < 12 detected" in xtask
+            and 'let expected_stamp = format!("{}\\n{target}\\n{asset_target}", manifest.version);' in xtask
+            and "stdout={stdout:?} stderr={stderr:?}" in xtask
+            and "old_intel_macos_uses_legacy_sing_box_asset_for_local_fetch" in xtask
+            and "modern_or_explicit_macos_fetch_keeps_standard_asset" in xtask,
+        ),
+        (
+            "Xray fallback remains classifier-gated while verified packaging is staged",
             "Default remains sing-box" in xray_adr
             and "RequiredBackend" in xray_adr
             and "arbitrary sing-box startup/test failure" in xray_adr
             and "loopback SOCKS" in xray_adr
-            and "implementation pending" in xray_adr,
+            and 'version = "26.3.27"' in xray_manifest
+            and 'github_repository = "XTLS/Xray-core"' in xray_manifest
+            and "Command::Xray" in xtask
+            and "fetch_xray" in xtask
+            and "release_digest" in xtask
+            and "let xray = fetch_xray(Some(target)).await?" in xtask,
+        ),
+        (
+            "reachable status is coherent across domain/store and destructive cleanup is strict",
+            "Reachable," in domain_server
+            and "is_definitively_unavailable" in domain_server
+            and '"reachable" => Ok(TestStatus::Reachable)' in actor
+            and 'TestStatus::Reachable => "reachable"' in actor
+            and "test_status='unavailable'" in actor
+            and "test_status IN ('unavailable','error')" not in actor
+            and "drop_unavailable_keeps_reachable_and_error_evidence" in actor,
+        ),
+        (
+            "macOS TUN lets sing-box allocate utun instead of forcing nekotui0",
+            'if os != "macos"' in compiler
+            and 'inbound["interface_name"] = json!("nekotui0")' in compiler
+            and "macos_tun_leaves_interface_name_and_stack_to_sing_box" in compiler,
+        ),
+        (
+            "developer run is direct and upstream recipes include Xray",
+            "dev: run" in justfile
+            and "xray:" in justfile
+            and "upstreams: sing-box xray" in justfile
+            and "xray-check: upstream-check" in justfile
+            and "just dev` is a direct alias" in dev_adr
+            and "ADR-0017" in handbook
+            and "bin/xray" in handbook,
+        ),
+        (
+            "release workflow is manual and packages verified sing-box plus Xray",
+            "workflow_dispatch:" in release_workflow
+            and "cargo run -p xtask --locked -- package" in release_workflow
+            and "scripts/prepare-release-metadata.sh" in release_workflow
+            and "scripts/test-release-packaging.sh" in release_workflow
+            and "image: ubuntu:20.04" in release_workflow
+            and "ubuntu-24.04-arm" in release_workflow
+            and "macos-15-intel" in release_workflow
+            and "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a" in release_workflow
+            and "cargo install cargo-deny --version 0.20.2 --locked" in ci_workflow
+            and "cargo install cargo-deny --version 0.20.2 --locked" in release_workflow
+            and "cargo deny check" in ci_workflow
+            and "cargo deny check" in release_workflow
+            and "bin/xray" in install_sh
+            and "bin\\xray.exe" in install_ps1,
         ),
         (
             "original-order projection avoids per-row UUID string allocation",
@@ -494,6 +649,7 @@ def check_archive_hygiene() -> None:
 def main() -> int:
     print(f"nekotui-rs bootstrap static verifier: {ROOT}")
     check_toml()
+    check_upstream_manifest_schema()
     check_yaml()
     check_no_placeholders_or_shell()
     check_architecture_constants()

@@ -249,13 +249,11 @@ fn tun_config(
     rules.push(json!({"inbound":["tun-in"],"protocol":"dns","action":"hijack-dns"}));
     rules.extend(compile_route_rules(split_rules));
     let mut tun_inbound = json!({
-        "type":"tun","tag":"tun-in","interface_name":"nekotui0","address":["172.19.0.1/30"],"mtu":9000,
+        "type":"tun","tag":"tun-in","address":["172.19.0.1/30"],"mtu":9000,
         "auto_route":true,"strict_route":true,
         "route_exclude_address":tun_route_exclusions()
     });
-    if cfg!(target_os = "linux") {
-        tun_inbound["auto_redirect"] = json!(linux_auto_redirect);
-    }
+    apply_tun_platform_fields(&mut tun_inbound, std::env::consts::OS, linux_auto_redirect);
     json!({
         "log":{"level":"info","timestamp":true},
         "dns":compile_dns(split_rules, profile),
@@ -273,6 +271,18 @@ fn tun_config(
             "default_domain_resolver":domain_resolver("direct")
         }
     })
+}
+
+fn apply_tun_platform_fields(inbound: &mut Value, os: &str, linux_auto_redirect: bool) {
+    // macOS only accepts utun-style names for this backend. Both the Go reference and Throne let
+    // sing-box allocate the device there instead of forcing a Linux-style interface name.
+    if os != "macos" {
+        inbound["interface_name"] = json!("nekotui0");
+        inbound["stack"] = json!("system");
+    }
+    if os == "linux" {
+        inbound["auto_redirect"] = json!(linux_auto_redirect);
+    }
 }
 
 fn tun_route_exclusions() -> Vec<&'static str> {
@@ -780,6 +790,24 @@ mod tests {
         let compiled = compile_route_rules(&rules);
         assert_eq!(compiled[0]["action"], "reject");
         let _ = GroupId::new();
+    }
+
+    #[test]
+    fn macos_tun_leaves_interface_name_and_stack_to_sing_box() {
+        let mut inbound = json!({"type":"tun"});
+        apply_tun_platform_fields(&mut inbound, "macos", true);
+        assert!(inbound.get("interface_name").is_none());
+        assert!(inbound.get("stack").is_none());
+        assert!(inbound.get("auto_redirect").is_none());
+    }
+
+    #[test]
+    fn linux_tun_uses_named_system_stack_and_requested_auto_redirect() {
+        let mut inbound = json!({"type":"tun"});
+        apply_tun_platform_fields(&mut inbound, "linux", false);
+        assert_eq!(inbound["interface_name"], "nekotui0");
+        assert_eq!(inbound["stack"], "system");
+        assert_eq!(inbound["auto_redirect"], false);
     }
 
     #[test]

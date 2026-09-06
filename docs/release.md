@@ -1,5 +1,125 @@
-# Release notes for maintainers
+# Manual pre-stable release and installer workflow
 
-A public stable build is intentionally blocked while any `upstream/sing-box.toml` SHA-256 field is empty. Generate/update literal upstream digests, run all native gates, real `sing-box check` fixtures, package smoke tests and platform signing/notarization before removing the guard.
+Iteration 8 intentionally keeps **all GitHub Actions manual-only**. The repository can build and
+assemble release assets, but it does not create/publish a GitHub Release automatically yet.
 
-The bootstrap `xtask sing-box` verifies GitHub's release-asset SHA-256 dynamically for development fetches. This is adequate for a dev bootstrap, not the handbook's final stable supply-chain pin.
+## Runtime dependency supply chain
+
+Two external runtime executables are staged by `xtask`:
+
+- sing-box `1.13.21` from `SagerNet/sing-box`; every supported target has a literal SHA-256 in
+  `upstream/sing-box.toml`;
+- Xray `26.3.27` from `XTLS/Xray-core`; target asset names match the Go reference. During the current
+  pre-stable integration, `xtask` checks the downloaded archive against the SHA-256 `digest` from the
+  exact tagged GitHub release API. The empty `sha256` fields in `upstream/xray.toml` are an explicit
+  stable-release blocker: copy reviewed literal hashes there before calling Xray a stable pinned
+  dependency.
+
+Developer recipes:
+
+```sh
+just sing-box
+just xray
+just upstreams
+just upstream-check
+just xray-check
+```
+
+`just setup` runs `just upstreams`. `xtask package` always stages both `bin/sing-box` and `bin/xray`.
+The Xray binary is currently an inert packaged backend candidate: ADR-0015 still requires canonical
+Xray-only fields, `RequiredBackend`, resolver/config generation and sidecar lifecycle before runtime
+traffic may select it.
+
+## Local release preflight
+
+On a machine with Rust 1.98.1 and `just`:
+
+```sh
+just verify
+just build-release
+just package
+```
+
+For an explicit native target:
+
+```sh
+just package-target x86_64-apple-darwin
+```
+
+The package stage verifies the exact external runtime artifact before copying it into `dist/`.
+
+## Manual GitHub Actions build
+
+Open **Actions -> Release build (manual) -> Run workflow** and enter the exact workspace version,
+for example `v0.1.2`. Equivalent GitHub CLI invocation:
+
+```sh
+gh workflow run release.yml -f version=v0.1.2
+```
+
+The workflow does not publish a release. It performs:
+
+1. request/version validation;
+2. static verifier + installer smoke;
+3. fmt/check/test/clippy plus pinned `cargo-deny 0.20.2` native preflight;
+4. native builds for Linux amd64/arm64, macOS amd64/arm64 and Windows amd64; Linux runs inside an Ubuntu 20.04 build container so release binaries stay on the handbook's glibc 2.31 baseline;
+5. verified sing-box + Xray staging through `xtask package`;
+6. stable archive naming (`nekotui-linux-amd64.tar.gz`, etc.);
+7. assembly of `version.txt`, `checksums.txt`, Unix `install`/`install.sh` and Windows `install.ps1`;
+8. upload of a single `release-bundle-vX.Y.Z` workflow artifact.
+
+Every third-party GitHub Action is pinned to a full commit SHA. The workflow has `contents: read` and
+contains no release-write credentials.
+
+## Manual publication
+
+After all native jobs and manual smoke checks pass, a maintainer may create a GitHub **draft** release
+for the same `vX.Y.Z` and upload every file from `release-bundle-vX.Y.Z`. Do not upload only a subset
+of target archives as a stable release.
+
+Before public stable publication, the foundation handbook still requires signing/notarization,
+SBOM/notices, provenance/attestation, signed `update.json`, native self-check/doctor bundle smoke and
+literal Xray target hashes. Those gates are not bypassed by this manual pre-stable workflow.
+
+## User install scripts
+
+Once the generated installer assets are attached to a release, Unix installation can use the baked
+repository script:
+
+```sh
+curl -fsSL https://github.com/OWNER/REPO/releases/latest/download/install -o /tmp/nekotui-install
+sh /tmp/nekotui-install
+```
+
+A specific release can be selected with `--version vX.Y.Z`. The script verifies the platform archive
+against `checksums.txt`, requires both sing-box and Xray inside the bundle, installs under the user
+account (`~/.local/lib/nekotui` on Linux; Application Support on macOS), and creates launchers in
+`~/.local/bin` unless overridden by environment variables.
+
+Windows users download `install.ps1` and run it with PowerShell. It uses `%LOCALAPPDATA%`, verifies the
+archive with `Get-FileHash`, and creates stable `.cmd` launchers. Normal installation is unprivileged;
+TUN authorization remains a runtime concern.
+
+Uninstall preserves user configuration by default:
+
+```sh
+sh /tmp/nekotui-install --uninstall
+```
+
+Use `--purge-config` only when the user explicitly wants application data/config/state removed.
+
+## Installer/release smoke
+
+The repository provides network-free installer and release-packaging smokes:
+
+```sh
+sh scripts/test-install-sh.sh
+sh scripts/test-release-packaging.sh
+```
+
+The installer smoke builds a fake local release mirror, verifies checksums, installs a versioned bundle
+containing both runtime executables, executes the launcher, uninstalls, and confirms user config is
+preserved. The release-packaging smoke stages all five fake target bundles, archives them with the same
+script used by Actions, generates installer/checksum metadata, rejects unexpanded repository placeholders,
+and cleans its artifacts. PowerShell syntax/install smoke must run on a Windows native runner before stable
+publication.

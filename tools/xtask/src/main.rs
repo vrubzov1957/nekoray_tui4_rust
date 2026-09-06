@@ -15,9 +15,14 @@ struct Cli {
     #[command(subcommand)]
     command: Command,
 }
+
 #[derive(Debug, Subcommand)]
 enum Command {
     SingBox {
+        #[arg(long)]
+        target: Option<String>,
+    },
+    Xray {
         #[arg(long)]
         target: Option<String>,
     },
@@ -31,13 +36,16 @@ enum Command {
     },
     UpstreamCheck,
 }
+
 #[derive(Debug, Deserialize)]
 struct Manifest {
     version: String,
     source_repository: String,
+    github_repository: String,
     license: String,
     target: std::collections::HashMap<String, Target>,
 }
+
 #[derive(Debug, Deserialize)]
 struct Target {
     url: String,
@@ -45,10 +53,15 @@ struct Target {
     archive: String,
     member: String,
 }
+
 #[derive(Debug, Deserialize)]
 struct GithubRelease {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
     assets: Vec<GithubAsset>,
 }
+
 #[derive(Debug, Deserialize)]
 struct GithubAsset {
     name: String,
@@ -60,8 +73,12 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::SingBox { target } => {
-            let p = fetch_sing_box(target.as_deref()).await?;
-            println!("{}", p.display());
+            let path = fetch_sing_box(target.as_deref()).await?;
+            println!("{}", path.display());
+        }
+        Command::Xray { target } => {
+            let path = fetch_xray(target.as_deref()).await?;
+            println!("{}", path.display());
         }
         Command::GeneratePerf { count } => generate_perf(count)?,
         Command::Package { target } => package(target.as_deref()).await?,
@@ -69,11 +86,12 @@ async fn main() -> Result<()> {
     }
     Ok(())
 }
-fn manifest() -> Result<Manifest> {
-    let text =
-        std::fs::read_to_string("upstream/sing-box.toml").context("read upstream/sing-box.toml")?;
-    toml::from_str(&text).context("parse upstream/sing-box.toml")
+
+fn read_manifest(path: &str) -> Result<Manifest> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("read {path}"))?;
+    toml::from_str(&text).with_context(|| format!("parse {path}"))
 }
+
 fn host_target() -> Result<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
@@ -84,58 +102,122 @@ fn host_target() -> Result<&'static str> {
         other => Err(anyhow::anyhow!("unsupported host target: {other:?}")),
     }
 }
+
+fn select_asset_target(tool: &str, target: &str, explicit_target: bool) -> String {
+    let macos_major = host_macos_major();
+    let selected = select_asset_target_for_macos_major(tool, target, explicit_target, macos_major);
+    if selected != target {
+        println!("macOS < 12 detected; using sing-box legacy macOS 10.13 compatibility asset");
+    }
+    selected
+}
+
+fn select_asset_target_for_macos_major(
+    tool: &str,
+    target: &str,
+    explicit_target: bool,
+    macos_major: Option<u32>,
+) -> String {
+    if tool == "sing-box"
+        && !explicit_target
+        && target == "x86_64-apple-darwin"
+        && macos_major.is_some_and(|major| major < 12)
+    {
+        return "x86_64-apple-darwin-legacy-macos-10.13".to_string();
+    }
+    target.to_string()
+}
+
+fn host_macos_major() -> Option<u32> {
+    if std::env::consts::OS != "macos" {
+        return None;
+    }
+    let output = std::process::Command::new("sw_vers")
+        .arg("-productVersion")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .split('.')
+        .next()?
+        .parse()
+        .ok()
+}
+
 async fn fetch_sing_box(target: Option<&str>) -> Result<PathBuf> {
+    fetch_upstream("sing-box", "upstream/sing-box.toml", "sing-box", target).await
+}
+
+async fn fetch_xray(target: Option<&str>) -> Result<PathBuf> {
+    fetch_upstream("xray", "upstream/xray.toml", "xray", target).await
+}
+
+async fn fetch_upstream(
+    tool: &str,
+    manifest_path: &str,
+    binary_stem: &str,
+    target: Option<&str>,
+) -> Result<PathBuf> {
+    let explicit_target = target.is_some();
     let target = target
         .map(str::to_string)
         .unwrap_or(host_target()?.to_string());
-    let m = manifest()?;
-    let spec = m
+    let manifest = read_manifest(manifest_path)?;
+    let asset_target = select_asset_target(tool, &target, explicit_target);
+    let spec = manifest
         .target
-        .get(&target)
-        .with_context(|| format!("no sing-box asset for {target}"))?;
-    let bin_name = if target.contains("windows") {
-        "sing-box.exe"
+        .get(&asset_target)
+        .with_context(|| format!("no {tool} asset for {asset_target}"))?;
+    let binary_name = if target.contains("windows") {
+        format!("{binary_stem}.exe")
     } else {
-        "sing-box"
+        binary_stem.to_string()
     };
-    let out = PathBuf::from("target/nekotui-tools/bin").join(bin_name);
-    let stamp = PathBuf::from("target/nekotui-tools")
-        .join(format!("sing-box-{}.version", target.replace('/', "-")));
-    if out.exists() {
-        if let Ok(cached) = std::fs::read_to_string(&stamp) {
-            if cached.trim() == m.version {
-                println!(
-                    "using cached sing-box {} ({}, {})",
-                    m.version, m.license, m.source_repository
-                );
-                return Ok(out);
-            }
-        }
+    let out = PathBuf::from("target/nekotui-tools/bin").join(&binary_name);
+    // The binary path is intentionally stable for local launchers, but its cache stamp includes
+    // both the requested target and the concrete upstream asset. Without both, an old-macOS
+    // compatibility fetch or alternating cross-target package build could silently reuse the
+    // wrong executable.
+    let stamp = PathBuf::from("target/nekotui-tools").join(format!("{tool}.stamp"));
+    let expected_stamp = format!("{}\n{target}\n{asset_target}", manifest.version);
+    if out.exists()
+        && std::fs::read_to_string(&stamp).is_ok_and(|cached| cached.trim_end() == expected_stamp)
+    {
+        println!(
+            "using cached {tool} {} ({asset_target}; {}, {})",
+            manifest.version, manifest.license, manifest.source_repository
+        );
+        return Ok(out);
     }
+
     println!(
-        "fetching sing-box {} ({}, {})",
-        m.version, m.license, m.source_repository
+        "fetching {tool} {} ({asset_target}; {}, {})",
+        manifest.version, manifest.license, manifest.source_repository
     );
     let bytes = reqwest::Client::new()
         .get(&spec.url)
         .send()
         .await
-        .context("download sing-box")?
+        .with_context(|| format!("download {tool}"))?
         .error_for_status()
-        .context("sing-box HTTP status")?
+        .with_context(|| format!("{tool} HTTP status"))?
         .bytes()
         .await
-        .context("read sing-box body")?;
+        .with_context(|| format!("read {tool} body"))?;
     let actual = hex::encode(Sha256::digest(&bytes));
-    let expected = match spec.sha256.as_deref().filter(|v| v.len() == 64) {
-        Some(v) => v.to_string(),
-        None => release_digest(&m.version, &spec.url).await?,
+    let expected = match spec.sha256.as_deref().filter(|value| value.len() == 64) {
+        Some(value) => value.to_string(),
+        None => release_digest(&manifest.github_repository, &manifest.version, &spec.url).await?,
     };
-    if actual != expected {
+    if !actual.eq_ignore_ascii_case(&expected) {
         return Err(anyhow::anyhow!(
-            "sing-box checksum mismatch: expected {expected}, got {actual}"
+            "{tool} checksum mismatch: expected {expected}, got {actual}"
         ));
     }
+
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -145,22 +227,44 @@ async fn fetch_sing_box(target: Option<&str>) -> Result<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755))?;
     }
-    let version = std::process::Command::new(&out)
-        .arg("version")
-        .output()
-        .context("run downloaded sing-box")?;
-    if !version.status.success() {
-        return Err(anyhow::anyhow!("downloaded sing-box version check failed"));
+    strip_quarantine(&out)?;
+
+    if target == host_target()? {
+        let output = std::process::Command::new(&out)
+            .arg("version")
+            .output()
+            .with_context(|| format!("run downloaded {tool}"))?;
+        if !output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(anyhow::anyhow!(
+                "downloaded {tool} version check failed: status={} stdout={stdout:?} stderr={stderr:?}",
+                output.status
+            ));
+        }
+        let reported = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if !reported.contains(&manifest.version) {
+            return Err(anyhow::anyhow!(
+                "downloaded {tool} did not report pinned version {}",
+                manifest.version
+            ));
+        }
     }
+
     if let Some(parent) = stamp.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&stamp, &m.version)?;
+    std::fs::write(&stamp, format!("{expected_stamp}\n"))?;
     Ok(out)
 }
-async fn release_digest(version: &str, url: &str) -> Result<String> {
+
+async fn release_digest(repository: &str, version: &str, url: &str) -> Result<String> {
     let asset = url.rsplit('/').next().context("asset name")?;
-    let api = format!("https://api.github.com/repos/SagerNet/sing-box/releases/tags/v{version}");
+    let api = format!("https://api.github.com/repos/{repository}/releases/tags/v{version}");
     let release = reqwest::Client::new()
         .get(api)
         .header(reqwest::header::USER_AGENT, "nekotui-rs-xtask")
@@ -170,17 +274,40 @@ async fn release_digest(version: &str, url: &str) -> Result<String> {
         .error_for_status()?
         .json::<GithubRelease>()
         .await?;
+    if release.draft || release.prerelease || release.tag_name != format!("v{version}") {
+        return Err(anyhow::anyhow!(
+            "GitHub release metadata for {repository} v{version} is not the expected stable tag"
+        ));
+    }
     let digest = release
         .assets
         .into_iter()
-        .find(|a| a.name == asset)
-        .and_then(|a| a.digest)
+        .find(|candidate| candidate.name == asset)
+        .and_then(|candidate| candidate.digest)
         .context("release asset has no SHA-256 digest; pin sha256 in manifest")?;
     digest
         .strip_prefix("sha256:")
         .map(str::to_string)
         .context("unexpected GitHub digest format")
 }
+
+fn strip_quarantine(out: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("xattr")
+            .args(["-cr", out.to_str().context("non-UTF8 output path")?])
+            .status()
+            .with_context(|| format!("clear quarantine attributes on {}", out.display()))?;
+        if !status.success() {
+            return Err(anyhow::anyhow!(
+                "failed to clear quarantine attributes on {}: {status}",
+                out.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn extract_member(bytes: &[u8], archive: &str, member: &str, out: &Path) -> Result<()> {
     match archive {
         "tar.gz" => {
@@ -190,8 +317,8 @@ fn extract_member(bytes: &[u8], archive: &str, member: &str, out: &Path) -> Resu
                 let mut entry = entry?;
                 let path = entry.path()?.to_path_buf();
                 if path.to_string_lossy().ends_with(member) {
-                    let mut f = File::create(out)?;
-                    std::io::copy(&mut entry, &mut f)?;
+                    let mut file = File::create(out)?;
+                    std::io::copy(&mut entry, &mut file)?;
                     return Ok(());
                 }
             }
@@ -199,11 +326,11 @@ fn extract_member(bytes: &[u8], archive: &str, member: &str, out: &Path) -> Resu
         }
         "zip" => {
             let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
-            for i in 0..archive.len() {
-                let mut f = archive.by_index(i)?;
-                if f.name().ends_with(member) {
+            for index in 0..archive.len() {
+                let mut file = archive.by_index(index)?;
+                if file.name().ends_with(member) {
                     let mut out_file = File::create(out)?;
-                    std::io::copy(&mut f, &mut out_file)?;
+                    std::io::copy(&mut file, &mut out_file)?;
                     return Ok(());
                 }
             }
@@ -212,11 +339,12 @@ fn extract_member(bytes: &[u8], archive: &str, member: &str, out: &Path) -> Resu
         other => Err(anyhow::anyhow!("unsupported archive type {other}")),
     }
 }
+
 fn generate_perf(count: usize) -> Result<()> {
     let path = PathBuf::from(format!("fixtures/perf/servers-{count}.jsonl"));
-    let mut f = File::create(&path)?;
-    for i in 0..count {
-        let proto = match i % 7 {
+    let mut file = File::create(&path)?;
+    for index in 0..count {
+        let proto = match index % 7 {
             0 => "vless",
             1 => "vmess",
             2 => "shadowsocks",
@@ -226,9 +354,9 @@ fn generate_perf(count: usize) -> Result<()> {
             _ => "socks",
         };
         writeln!(
-            f,
+            file,
             "{}",
-            serde_json::json!({"index":i,"protocol":proto,"address":format!("node-{}.example.test",i%1000),"port":10000+(i%50000),"name":format!("Synthetic Node {i:06}"),"latency_ms":if i%5==0{serde_json::Value::Null}else{serde_json::json!(20+i%500)},"traffic_up_total":i*1024,"traffic_down_total":i*4096})
+            serde_json::json!({"index":index,"protocol":proto,"address":format!("node-{}.example.test",index%1000),"port":10000+(index%50000),"name":format!("Synthetic Node {index:06}"),"latency_ms":if index%5==0{serde_json::Value::Null}else{serde_json::json!(20+index%500)},"traffic_up_total":index*1024,"traffic_down_total":index*4096})
         )?;
     }
     println!(
@@ -238,13 +366,16 @@ fn generate_perf(count: usize) -> Result<()> {
     );
     Ok(())
 }
+
 async fn package(target: Option<&str>) -> Result<()> {
     let target = target.unwrap_or(host_target()?);
-    let sing = fetch_sing_box(Some(target)).await?;
+    let sing_box = fetch_sing_box(Some(target)).await?;
+    let xray = fetch_xray(Some(target)).await?;
     let root = PathBuf::from(format!(
         "dist/nekotui-{}-{target}",
         env!("CARGO_PKG_VERSION")
     ));
+    let native_host = target == host_target()?;
     if root.exists() {
         std::fs::remove_dir_all(&root)?;
     }
@@ -255,24 +386,51 @@ async fn package(target: Option<&str>) -> Result<()> {
         ""
     };
     for name in ["nekotui", "nekotuid"] {
-        let src = PathBuf::from(format!("target/{target}/release/{name}{exe}"));
-        let fallback = PathBuf::from(format!("target/release/{name}{exe}"));
-        let actual = if src.exists() { src } else { fallback };
+        let target_build = PathBuf::from(format!("target/{target}/release/{name}{exe}"));
+        let host_build = PathBuf::from(format!("target/release/{name}{exe}"));
+        let actual = if target_build.exists() {
+            target_build
+        } else if native_host && host_build.exists() {
+            host_build
+        } else {
+            return Err(anyhow::anyhow!(
+                "missing release binary for target {target}: {}",
+                target_build.display()
+            ));
+        };
         std::fs::copy(&actual, root.join(format!("{name}{exe}")))
             .with_context(|| format!("copy {}", actual.display()))?;
     }
     if target.contains("windows") {
-        let helper = PathBuf::from("target/release/nekotui-win-helper.exe");
-        if helper.exists() {
-            std::fs::copy(helper, root.join("nekotui-win-helper.exe"))?;
-        }
+        let target_helper =
+            PathBuf::from(format!("target/{target}/release/nekotui-win-helper.exe"));
+        let host_helper = PathBuf::from("target/release/nekotui-win-helper.exe");
+        let helper = if target_helper.exists() {
+            target_helper
+        } else if native_host && host_helper.exists() {
+            host_helper
+        } else {
+            return Err(anyhow::anyhow!(
+                "missing Windows helper for target {target}: {}",
+                target_helper.display()
+            ));
+        };
+        std::fs::copy(helper, root.join("nekotui-win-helper.exe"))?;
     }
     std::fs::copy(
-        sing,
+        sing_box,
         root.join("bin").join(if target.contains("windows") {
             "sing-box.exe"
         } else {
             "sing-box"
+        }),
+    )?;
+    std::fs::copy(
+        xray,
+        root.join("bin").join(if target.contains("windows") {
+            "xray.exe"
+        } else {
+            "xray"
         }),
     )?;
     for name in ["THIRD_PARTY_NOTICES", "README.md"] {
@@ -283,21 +441,78 @@ async fn package(target: Option<&str>) -> Result<()> {
     println!("package staged at {}", root.display());
     Ok(())
 }
+
 async fn upstream_check() -> Result<()> {
-    let m = manifest()?;
-    let api = "https://api.github.com/repos/SagerNet/sing-box/releases/latest";
-    let v: reqwest::Client = reqwest::Client::new();
-    let json: serde_json::Value = v
-        .get(api)
-        .header(reqwest::header::USER_AGENT, "nekotui-rs-xtask")
-        .send()
-        .await?
-        .json()
-        .await?;
-    println!(
-        "pinned={} latest={}",
-        m.version,
-        json["tag_name"].as_str().unwrap_or("unknown")
-    );
+    for (name, path) in [
+        ("sing-box", "upstream/sing-box.toml"),
+        ("xray", "upstream/xray.toml"),
+    ] {
+        let manifest = read_manifest(path)?;
+        let api = format!(
+            "https://api.github.com/repos/{}/releases/latest",
+            manifest.github_repository
+        );
+        let json: serde_json::Value = reqwest::Client::new()
+            .get(api)
+            .header(reqwest::header::USER_AGENT, "nekotui-rs-xtask")
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        println!(
+            "{name}: pinned={} latest={}",
+            manifest.version,
+            json["tag_name"].as_str().unwrap_or("unknown")
+        );
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Manifest, select_asset_target_for_macos_major};
+
+    #[test]
+    fn upstream_manifests_deserialize_with_flat_target_keys() {
+        let sing_box: Manifest = toml::from_str(include_str!("../../../upstream/sing-box.toml"))
+            .expect("sing-box manifest must deserialize");
+        let legacy = sing_box
+            .target
+            .get("x86_64-apple-darwin-legacy-macos-10.13")
+            .expect("legacy macOS target must be a flat target key");
+        assert!(
+            legacy
+                .url
+                .ends_with("sing-box-1.13.21-darwin-amd64-legacy-macos-10.13.tar.gz")
+        );
+
+        let xray: Manifest = toml::from_str(include_str!("../../../upstream/xray.toml"))
+            .expect("Xray manifest must deserialize");
+        assert!(xray.target.contains_key("x86_64-apple-darwin"));
+    }
+
+    #[test]
+    fn old_intel_macos_uses_legacy_sing_box_asset_for_local_fetch() {
+        assert_eq!(
+            select_asset_target_for_macos_major("sing-box", "x86_64-apple-darwin", false, Some(10),),
+            "x86_64-apple-darwin-legacy-macos-10.13"
+        );
+        assert_eq!(
+            select_asset_target_for_macos_major("sing-box", "x86_64-apple-darwin", false, Some(11),),
+            "x86_64-apple-darwin-legacy-macos-10.13"
+        );
+    }
+
+    #[test]
+    fn modern_or_explicit_macos_fetch_keeps_standard_asset() {
+        assert_eq!(
+            select_asset_target_for_macos_major("sing-box", "x86_64-apple-darwin", false, Some(12),),
+            "x86_64-apple-darwin"
+        );
+        assert_eq!(
+            select_asset_target_for_macos_major("sing-box", "x86_64-apple-darwin", true, Some(10),),
+            "x86_64-apple-darwin"
+        );
+    }
 }

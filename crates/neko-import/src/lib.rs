@@ -24,25 +24,70 @@ use neko_domain::{
     ServerDraft, SourceMeta,
 };
 use serde_json::Value;
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Instant};
 
 pub fn preview_text(
     input: &str,
     source: SourceMeta,
     limits: SourceLimits,
 ) -> Result<ImportPreview, PublicError> {
-    validate_source(input, limits)?;
+    let started = Instant::now();
+    let source_kind = source.source_kind;
+    let source_bytes = input.len();
+    if let Err(error) = validate_source(input, limits) {
+        tracing::warn!(
+            target: "neko_import::pipeline",
+            stage = "validate",
+            ?source_kind,
+            source_bytes,
+            error = %error,
+            "import source validation failed"
+        );
+        return Err(error);
+    }
     let detected = detect_format(input);
     let mut state = ParseState::new(detected, limits);
-    parse_container(input, source, 0, &mut state)?;
-    let found = state.servers.len() + state.invalid.len() + state.duplicates;
+    if let Err(error) = parse_container(input, source, 0, &mut state) {
+        tracing::warn!(
+            target: "neko_import::pipeline",
+            stage = "parse",
+            ?source_kind,
+            ?detected,
+            source_bytes,
+            entries_seen = state.entries_seen,
+            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+            error = %error,
+            "import preview failed"
+        );
+        return Err(error);
+    }
+    let imported = state.servers.len();
+    let invalid = state.invalid.len();
+    let duplicates = state.duplicates;
+    let warnings = state.warnings.len();
+    let found = imported + invalid + duplicates;
+    tracing::info!(
+        target: "neko_import::pipeline",
+        stage = "preview",
+        ?source_kind,
+        ?detected,
+        source_bytes,
+        entries_seen = state.entries_seen,
+        found,
+        imported,
+        invalid,
+        duplicates,
+        warnings,
+        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+        "import preview completed"
+    );
     Ok(ImportPreview {
         token: String::new(),
         detected_format: detected,
         servers: state.servers,
         warnings: state.warnings,
         invalid: state.invalid,
-        duplicates_in_input: state.duplicates,
+        duplicates_in_input: duplicates,
         found,
         source_kind: None,
         source_name: None,

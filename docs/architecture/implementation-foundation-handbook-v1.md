@@ -2422,7 +2422,8 @@ IDs are acceptable; group/server display names are omitted from normal structure
 ### 16.2 Log destinations
 
 - stderr during explicit CLI commands/dev;
-- rotating file log in platform state/log dir;
+- rotating full/lite file logs in platform state/log dir;
+- dedicated private import-pipeline file stream for sanitized parse/decode/apply diagnostics;
 - bounded in-memory public log ring for TUI/SSE.
 
 Default production rotation:
@@ -2430,7 +2431,8 @@ Default production rotation:
 - max 10 MiB/file;
 - keep 5 files;
 - `full` mode includes debug-ish operational context without secrets;
-- `lite` mode info+ and reduced process chatter.
+- `lite` mode info+ and reduced process chatter;
+- import-pipeline stream is isolated from full/lite and never records raw URI/body/credentials.
 
 Use a non-blocking writer. If debug logs are dropped under pressure, increment diagnostic counter. Error/critical entries should bypass low-priority filtering where practical.
 
@@ -2534,7 +2536,8 @@ Keep environment surface intentionally small:
 
 ```text
 NEKOTUI_HOME              developer/test path override only
-NEKOTUI_SING_BOX          developer sing-box override only
+NEKOTUI_SING_BOX          developer/bundled sing-box override only
+NEKOTUI_XRAY              packaged Xray override; consumed only after ADR-0015 runtime classifier lands
 NEKOTUI_LOG               tracing filter override
 RUST_BACKTRACE            standard Rust behavior
 ```
@@ -2553,14 +2556,14 @@ Canonical `justfile` recipes:
 
 ```text
 just                       list recipes
-just setup                 verify Rust/tooling; prepare host sing-box
+just setup                 verify Rust/tooling; prepare pinned host runtime executables
 just build                 cargo build --workspace --locked
 just build-release         cargo build --workspace --release --locked
 just run                   run TUI --auto using dev data dir
 just run-embedded          run TUI --embedded
 just run-daemon            run daemon foreground
 just run-remote            run TUI --remote
-just dev                   fmt-check + targeted tests + run TUI with debug logs
+just dev                   direct interactive alias of `just run` (ADR-0017)
 just test                  cargo test --workspace --locked
 just test-nextest          cargo nextest run --workspace --locked if installed
 just test-native           target-specific integration tests on host
@@ -2577,8 +2580,12 @@ just deny                  cargo deny check
 just check                 cargo check --workspace --all-targets --locked
 just verify-fast           fmt-check + check + unit tests + clippy
 just verify                full non-privileged PR gate
-just sing-box              xtask download/verify pinned host artifact
-just sing-box-check        check upstream stable version without changing pin
+just sing-box              xtask download/verify pinned host sing-box
+just xray                  xtask download/verify pinned host Xray candidate
+just upstreams             prepare both pinned host runtime executables
+just upstream-check        report upstream stable versions without changing pins
+just sing-box-check        compatibility alias of `just upstream-check`
+just xray-check            compatibility alias of `just upstream-check`
 just generate-perf         deterministic perf fixtures
 just doctor-dev            run doctor against dev root
 just package               host release bundle
@@ -2593,7 +2600,7 @@ Recipes MUST be non-destructive by default. Anything that modifies service/syste
 
 `xtask` owns:
 
-- pinned sing-box download/checksum validation;
+- pinned sing-box/Xray download and integrity validation;
 - release archive assembly;
 - build metadata generation;
 - update manifest generation/signing;
@@ -2613,6 +2620,7 @@ GIT_COMMIT
 BUILD_DATE_UTC
 DISTRIBUTION = dev|standalone|nightly
 SING_BOX_VERSION
+XRAY_VERSION
 API_MAJOR/API_MINOR
 DB_SCHEMA_VERSION
 ```
@@ -2814,6 +2822,7 @@ nekotui-<version>-<target>/
   nekotui
   nekotuid
   bin/sing-box
+  bin/xray
   LICENSES/
   THIRD_PARTY_NOTICES
   README.txt
@@ -2827,9 +2836,10 @@ Windows additionally includes:
   nekotuid.exe
   nekotui-win-helper.exe
   bin/sing-box.exe
+  bin/xray.exe
 ```
 
-No runtime download of “latest sing-box”. Bundle contains exact tested binary.
+No runtime download of “latest sing-box” or “latest Xray”. Bundle contains the reviewed runtime binaries for the release; runtime selection of Xray remains governed by ADR-0015.
 
 ### 20.3 Install root
 
@@ -2875,7 +2885,11 @@ sha256 = "..."
 
 `xtask upstream fetch` refuses checksum mismatch. Release bundle includes license/source compliance metadata. Project branding must not imply upstream affiliation.
 
-### 20.5 Signing
+### 20.5 Xray fallback supply chain
+
+`upstream/xray.toml` records the reviewed Xray version and exact release assets for the same target matrix. Xray is packaged only as the deterministic ADR-0015 fallback candidate; sing-box remains the default backend. Stable release promotion requires literal reviewed SHA-256 values for every Xray target. During the pre-stable bootstrap only, tooling MAY verify the exact tagged GitHub release asset digest as an explicit temporary gate; an empty literal hash therefore blocks stable publication.
+
+### 20.6 Signing
 
 - macOS binaries/archive: codesign; public distribution notarized;
 - Windows executables: Authenticode when release credentials are available for public stable channel;
@@ -2885,7 +2899,7 @@ sha256 = "..."
 
 Release signing secrets exist only in protected release environment, never PR jobs.
 
-### 20.6 Update manifest
+### 20.7 Update manifest
 
 `update.json` shape:
 
@@ -2897,6 +2911,7 @@ Release signing secrets exist only in protected release environment, never PR jo
   "api_major": 1,
   "db_schema": 1,
   "sing_box_version": "1.13.21",
+  "xray_version": "26.3.27",
   "published_at": "...",
   "targets": {
     "x86_64-unknown-linux-gnu": {
@@ -2910,7 +2925,7 @@ Release signing secrets exist only in protected release environment, never PR jo
 
 Stable lookup uses release channel endpoint equivalent to GitHub `releases/latest/download/update.json`; nightly uses fixed `nightly` release asset. Repository/update base is compile-time release metadata, not an arbitrary server supplied by downloaded manifest.
 
-### 20.7 Updater algorithm
+### 20.8 Updater algorithm
 
 1. GET manifest + signature over HTTPS with timeout;
 2. verify Ed25519 signature **before** trusting artifact URL/version;
@@ -2918,7 +2933,7 @@ Stable lookup uses release channel endpoint equivalent to GitHub `releases/lates
 4. download archive to private temp with size cap;
 5. verify SHA-256;
 6. extract with path traversal/symlink escape protection;
-7. verify expected binaries and bundled sing-box version;
+7. verify expected binaries and bundled sing-box/Xray versions;
 8. run extracted `nekotui --self-check` against isolated paths;
 9. install into new `versions/<version>` directory;
 10. ask/perform graceful daemon stop;
@@ -2931,7 +2946,7 @@ Stable lookup uses release channel endpoint equivalent to GitHub `releases/lates
 
 DB migrations are forward-only, so automatic binary rollback after a schema migration is allowed only when previous binary advertises compatibility with the new schema. Otherwise updater reports failed update and leaves new binary for manual diagnosis rather than corrupting DB.
 
-### 20.8 Release versioning
+### 20.9 Release versioning
 
 App uses SemVer. API major and DB schema are independent integers.
 
@@ -2939,7 +2954,7 @@ Release requires:
 
 - clean git tag `vX.Y.Z`;
 - exact Cargo.lock;
-- exact sing-box pin/checksums;
+- exact sing-box and Xray pins/checksums;
 - CHANGELOG entry;
 - migration compatibility matrix update;
 - perf release run;

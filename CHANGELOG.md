@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased — iteration 8
+
+- fixed the iteration-8 sing-box legacy macOS manifest key: TOML keys containing `10.13` are now quoted so serde sees one flat target entry; added schema-level upstream-manifest verification and an xtask regression that deserializes both sing-box and Xray manifests, preventing the `missing field url` bootstrap regression;
+- fixed local sing-box bootstrap on Intel macOS 10.15/11 by selecting the upstream legacy macOS 10.13 compatibility asset; cache stamps now include the concrete upstream asset and failed version checks report process status/stdout/stderr instead of a generic error;
+- hardened the existing `Reachable` status contract with domain/store regressions and exact DB round-trip coverage; destructive `u` cleanup now removes only strict `unavailable` rows and preserves blue reachable/transient-error evidence;
+- fixed macOS TUN generation to leave `interface_name`/stack unset so sing-box allocates a valid `utun*` device, matching the Go and Throne references instead of forcing invalid `nekotui0`;
+- added pinned Xray 26.3.27 bootstrap/release fetching beside sing-box, target-specific verified asset selection, package inclusion, third-party notices and advisory upstream checks while leaving runtime backend selection gated by ADR-0015;
+- made all GitHub workflows manual-only for the pre-stable phase and expanded the release workflow into a five-target native build/package/archive/metadata pipeline with SHA-pinned Actions, pinned `cargo-deny 0.20.2`, network-free packaging smoke, and no automatic publication;
+- added versioned GitHub release installers for Unix and Windows, archive/checksum metadata generation, a network-free Unix installer smoke, and release documentation;
+- changed `just dev` to be a direct run recipe and added `just xray`, `just upstreams`, `just upstream-check` and `just xray-check`;
+- moved file diagnostics into shared bounded non-blocking platform logging with 10 MiB rotation, five-file retention, full/lite separation, reduced sing-box chatter, queue/write-error counters, and a private import-pipeline stream with encoding/count/timing events; removed the stale unused `tracing-appender` workspace dependency that was absent from the committed lockfile;
+- strengthened static verification for the status cleanup, macOS TUN shape, manual workflow policy, Xray packaging, installer and logging invariants.
+
 ## Unreleased — iteration 7
 
 - completed group-manager editing for name, manual/subscription kind and subscription URL while preserving revision checks, reorder/switch/delete behavior and refreshing subscription state in both embedded/remote TUI flows;
