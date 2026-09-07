@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod actor;
+mod backup;
 mod catalog;
 mod groups;
 mod migrations;
@@ -8,6 +9,9 @@ mod profiles;
 mod runtime_journal;
 
 pub use actor::{DbHandle, StoreMetrics};
+pub use backup::{
+    ConfigRestorePlan, ConfigRestoreResult, RestoreGroup, RestoreProfile, RestoreSubscription,
+};
 pub use catalog::{SourceImportApplyResult, StoredServer, SubscriptionReplaceResult};
 pub use runtime_journal::{
     RuntimePersistedState, RuntimeSlotPersistedState, SystemProxyPersistedState,

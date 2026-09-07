@@ -2,10 +2,11 @@ use crate::wire::*;
 use futures_util::StreamExt;
 use neko_control::AppService;
 use neko_domain::{
-    CatalogSnapshot, DiagnosticsSnapshot, Event, EventEnvelope, GroupId, GroupKind, GroupSummary,
-    ImportApplyResult, ImportPreview, InfoSnapshot, OperationId, OperationSnapshot, Profile,
-    ProfileId, PublicError, RuntimeFlowSummary, RuntimeSnapshot, ServerDetails, ServerId,
-    ServiceAction, ServiceSnapshot, SourceKind, StatusSnapshot, SystemProxySnapshot, TestOrder,
+    CatalogSnapshot, ConfigImportResult, DiagnosticsSnapshot, Event, EventEnvelope, GroupId,
+    GroupKind, GroupSummary, ImportApplyResult, ImportPreview, InfoSnapshot, OperationId,
+    OperationSnapshot, Profile, ProfileId, PublicError, RuntimeFlowSummary, RuntimeSnapshot,
+    ServerDetails, ServerId, ServiceAction, ServiceSnapshot, SourceKind, StatusSnapshot,
+    SystemProxySnapshot, TestOrder,
 };
 use reqwest::Method;
 use serde::{Serialize, de::DeserializeOwned};
@@ -84,6 +85,43 @@ impl RemoteClient {
             .detail(e.to_string())
         })
     }
+    async fn request_text<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: String,
+    ) -> Result<T, PublicError> {
+        let res = self
+            .http
+            .request(method, format!("{}{}", self.base, path))
+            .bearer_auth(&self.token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            // Full restore validates and rewrites the catalog transactionally; large backups may
+            // legitimately exceed the normal 15-second daemon request budget.
+            .timeout(Duration::from_secs(120))
+            .body(body)
+            .send()
+            .await
+            .map_err(net)?;
+        if !res.status().is_success() {
+            let status = res.status();
+            return match res.json::<PublicError>().await {
+                Ok(error) => Err(error),
+                Err(_) => Err(PublicError::new(
+                    neko_domain::ErrorCode::Internal,
+                    format!("daemon API returned {status}"),
+                )),
+            };
+        }
+        res.json::<T>().await.map_err(|error| {
+            PublicError::new(
+                neko_domain::ErrorCode::Internal,
+                "daemon response decode failed",
+            )
+            .detail(error.to_string())
+        })
+    }
+
     async fn unit(
         &self,
         method: Method,
@@ -529,6 +567,13 @@ impl Client {
         match self {
             Self::Embedded(a) => a.export_json_v1().await,
             Self::Remote(r) => r.request(Method::GET, "/v1/export/json", None).await,
+        }
+    }
+
+    pub async fn import_json_v1(&self, text: String) -> Result<ConfigImportResult, PublicError> {
+        match self {
+            Self::Embedded(a) => a.import_json_v1(&text).await,
+            Self::Remote(r) => r.request_text(Method::POST, "/v1/import/json", text).await,
         }
     }
 

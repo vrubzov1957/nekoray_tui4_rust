@@ -166,6 +166,9 @@ def check_architecture_constants() -> None:
     runtime = read("crates/neko-runtime/src/coordinator.rs")
     event = read("crates/neko-control/src/event_hub.rs")
     tui = read("crates/neko-tui/src/app.rs") + read("crates/neko-tui/src/state.rs")
+    tui_input = read("crates/neko-tui/src/input.rs")
+    tui_modal = read("crates/neko-tui/src/modal/mod.rs")
+    server_details = read("crates/neko-tui/src/server_details.rs")
     traffic = read("crates/neko-tui/src/state.rs") + read("crates/neko-tui/src/traffic.rs")
     api = read("crates/neko-api/src/server.rs")
     table = read("crates/neko-tui/src/table.rs")
@@ -178,10 +181,14 @@ def check_architecture_constants() -> None:
     runtime_log = read("crates/neko-runtime/src/runtime_log.rs") + read("crates/neko-runtime/src/coordinator.rs")
     tui_main = read("bins/nekotui/src/main.rs")
     importer = read("crates/neko-import/src/lib.rs") + read("crates/neko-import/src/protocols/uri.rs")
+    detector = read("crates/neko-import/src/detector.rs")
     normalize = read("crates/neko-import/src/normalize.rs")
     client = read("crates/neko-api/src/client.rs")
     store_catalog = read("crates/neko-store/src/catalog.rs")
     domain_dto = read("crates/neko-domain/src/dto.rs")
+    backup = read("crates/neko-control/src/backup.rs")
+    transfer = read("crates/neko-platform/src/transfer.rs")
+    backup_adr = read("docs/adr/ADR-0019-full-config-backup-restore.md")
     process_adr = read("docs/adr/ADR-0013-process-attribution-observer.md")
     clipboard = read("crates/neko-platform/src/clipboard.rs")
     operation = read("crates/neko-domain/src/operation.rs")
@@ -193,13 +200,20 @@ def check_architecture_constants() -> None:
     dev_adr = read("docs/adr/ADR-0017-dev-recipe-is-direct-run.md")
     handbook = read("docs/architecture/implementation-foundation-handbook-v1.md")
     domain_server = read("crates/neko-domain/src/server.rs")
+    xray_runtime = read("crates/neko-runtime/src/xray/mod.rs")
+    store_migrations = read("crates/neko-store/src/migrations.rs")
+    run_dev = read("scripts/run-dev.sh")
     platform_logging = read("crates/neko-platform/src/logging.rs")
     xtask = read("tools/xtask/src/main.rs")
     xray_manifest = read("upstream/xray.toml")
     singbox_manifest = read("upstream/sing-box.toml")
     justfile = read("justfile")
-    ci_workflow = read(".github/workflows/ci.yml")
-    release_workflow = read(".github/workflows/release.yml")
+    # The authoritative iteration-9 baseline is missing workflow files. Keep the verifier
+    # diagnostic instead of crashing here so all non-workflow architecture checks still run.
+    ci_path = ROOT / ".github/workflows/ci.yml"
+    release_path = ROOT / ".github/workflows/release.yml"
+    ci_workflow = ci_path.read_text(encoding="utf-8") if ci_path.exists() else ""
+    release_workflow = release_path.read_text(encoding="utf-8") if release_path.exists() else ""
     install_sh = read("scripts/install.sh")
     install_ps1 = read("scripts/install.ps1")
 
@@ -213,6 +227,53 @@ def check_architecture_constants() -> None:
         ("traffic graph bounded 600", "600" in traffic),
         ("normal API body max 1 MiB", "1024 * 1024" in api),
         ("import API body max 32 MiB", "32 * 1024 * 1024" in api),
+        ("full-config restore API body max 64 MiB", "64 * 1024 * 1024" in api),
+        (
+            "selected-server details expose copy/edit/delete without raw debug dump",
+            '"Raw URI"' in server_details
+            and '"Traffic",' in server_details
+            and 'format!("{label:<label_width$} │ {value}")' in server_details
+            and "pub(crate) fn format" in server_details
+            and "Y copy URI · E edit · D delete · Esc close" in tui_modal
+            and "KeyCode::Char('e') => Some(Action::Details)" in tui_input
+            and "KeyCode::Char('v') => Some(Action::Details)" in tui_input,
+        ),
+        (
+            "full JSON backup/restore preserves IDs and uses a private bounded file path",
+            'pub schema: String' in backup
+            and 'pub id: ServerId' in backup
+            and 'pub settings: AppConfig' in backup
+            and '.mode(0o600)' in transfer
+            and 'configuration backup exceeds the 64 MiB safety limit' in transfer
+            and 'file://' in transfer
+            and 'stop proxy/TUN runtime before restoring the full configuration' in control
+            and 'filesystem/SQLite atomicity' in backup_adr,
+        ),
+        (
+            "server toolbar removes top-row/group duplicates and service label is bracketed",
+            "Action::RefreshSubscription" not in render[render.find("let toolbar ="):render.find("fn header_line")]
+            and "Action::GroupManager" not in render[render.find("let toolbar ="):render.find("fn header_line")]
+            and "Action::SystemProxy" not in render[render.find("let toolbar ="):render.find("fn header_line")]
+            and "Service: [installed]" in render
+            and "Service: [not installed]" in render,
+        ),
+        (
+            "import detector keeps cheap early classification and bounded malformed fallback",
+            "trimmed.to_ascii_lowercase()" not in detector
+            and "starts_with_ascii_case_insensitive" in detector
+            and "json_parse_fallback" in importer
+            and "yaml_parse_fallback" in importer
+            and "leading_uri_line_preserves_spaces_in_fragment_name" in importer,
+        ),
+        (
+            "GeoIP probes follow reference provider priority under one shared budget",
+            tester.find('"cloudflare-trace"') < tester.find('"ip-api"')
+            < tester.find('"ipapi.co"') < tester.find('"ipwho.is"')
+            and tester.find('"cloudflare-trace"') >= 0
+            and "GEOIP_OVERALL_BUDGET" in tester
+            and "for provider in GEOIP_PROVIDERS" in tester
+            and "FuturesUnordered" not in tester[tester.find("async fn probe_geoip("):tester.find("async fn probe_geoip_provider")],
+        ),
         ("visible-row table slicing", "visible_projection_range" in table and "for projected in visible" in table),
         (
             "sing-box explicit domain resolvers",
@@ -475,17 +536,43 @@ def check_architecture_constants() -> None:
             and "modern_or_explicit_macos_fetch_keeps_standard_asset" in xtask,
         ),
         (
-            "Xray fallback remains classifier-gated while verified packaging is staged",
+            "Xray fallback is classifier-gated, persisted and supervised without generic retry",
             "Default remains sing-box" in xray_adr
             and "RequiredBackend" in xray_adr
-            and "arbitrary sing-box startup/test failure" in xray_adr
+            and "Arbitrary sing-box startup/test failure" in xray_adr
             and "loopback SOCKS" in xray_adr
+            and "pub enum RequiredBackend" in domain_server
+            and "required_backend(&self)" in domain_server
+            and "runtime_backend" in store_migrations
+            and "RunningXray" in xray_runtime
+            and '.args(["run", "-test", "-config"])' in xray_runtime
+            and "synthetic_socks_spec" in xray_runtime
+            and "RequiredBackend::Xray" in tester
+            and "RequiredBackend::Xray" in runtime
+            and "protocol_badge" in table
+            and "label.push('x')" in table
             and 'version = "26.3.27"' in xray_manifest
             and 'github_repository = "XTLS/Xray-core"' in xray_manifest
             and "Command::Xray" in xtask
             and "fetch_xray" in xtask
             and "release_digest" in xtask
             and "let xray = fetch_xray(Some(target)).await?" in xtask,
+        ),
+        (
+            "footer uses severity colors, dual core versions and terminal test counts",
+            "FlashSeverity::Neutral => theme::MUTED" in render
+            and "FlashSeverity::Success => theme::GREEN" in render
+            and "FlashSeverity::Error => theme::RED" in render
+            and 'sing-box {} · xray {}' in render
+            and ".fg(theme::MUTED)" in render
+            and "latency complete · {completed}/{total} · light" in control
+            and "speed complete · {completed}/{total} · light" in control,
+        ),
+        (
+            "BOM-less UTF-16 heuristic precedes UTF-8 fast path",
+            source.find("likely_utf16(bytes)") < source.find("std::str::from_utf8(bytes)")
+            and "decodes_short_utf16le_without_bom_by_nul_pattern" in source
+            and "decodes_utf16be_without_bom_by_nul_pattern" in source,
         ),
         (
             "reachable status is coherent across domain/store and destructive cleanup is strict",
@@ -509,6 +596,7 @@ def check_architecture_constants() -> None:
             and "xray:" in justfile
             and "upstreams: sing-box xray" in justfile
             and "xray-check: upstream-check" in justfile
+            and "NEKOTUI_XRAY" in run_dev
             and "just dev` is a direct alias" in dev_adr
             and "ADR-0017" in handbook
             and "bin/xray" in handbook,

@@ -1,0 +1,638 @@
+use neko_domain::{
+    Endpoint, ErrorCode, PublicError, ServerSpec, SocksSpec, SocksVersion, TlsMode, TlsOptions,
+    Transport,
+};
+use neko_platform::AppConfig;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    net::TcpStream,
+    process::{Child, Command},
+    task::JoinHandle,
+};
+use tokio_util::sync::CancellationToken;
+
+const READY_TIMEOUT: Duration = Duration::from_secs(3);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[derive(Debug, Clone)]
+pub struct XrayInfo {
+    pub path: PathBuf,
+    pub version: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct XrayResolver {
+    pub install_root: PathBuf,
+    pub release_mode: bool,
+}
+
+impl XrayResolver {
+    pub fn resolve_optional(&self, cfg: &AppConfig) -> Result<Option<XrayInfo>, PublicError> {
+        let candidate = if let Some(path) =
+            cfg.xray_path.as_deref().filter(|v| !v.trim().is_empty())
+        {
+            Some(PathBuf::from(path))
+        } else {
+            let bundled =
+                self.install_root
+                    .join("bin")
+                    .join(if cfg!(windows) { "xray.exe" } else { "xray" });
+            if bundled.exists() {
+                Some(bundled)
+            } else if !self.release_mode {
+                std::env::var_os("NEKOTUI_XRAY").map(PathBuf::from)
+            } else {
+                None
+            }
+        };
+        let Some(candidate) = candidate else {
+            return Ok(None);
+        };
+        let absolute = std::fs::canonicalize(&candidate).map_err(|error| {
+            PublicError::new(ErrorCode::NotFound, "Xray binary cannot be resolved")
+                .detail(format!("{}: {error}", candidate.display()))
+        })?;
+        inspect(&absolute).map(Some)
+    }
+}
+
+fn inspect(path: &Path) -> Result<XrayInfo, PublicError> {
+    let output = std::process::Command::new(path)
+        .arg("version")
+        .output()
+        .map_err(|error| {
+            PublicError::new(
+                ErrorCode::ExternalProcessFailed,
+                "failed to execute Xray version",
+            )
+            .detail(error.to_string())
+        })?;
+    if !output.status.success() {
+        return Err(PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            "Xray version command failed",
+        ));
+    }
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let version = text.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let first = fields.next()?;
+        if !first.eq_ignore_ascii_case("xray") {
+            return None;
+        }
+        Some(fields.next()?.trim_start_matches('v').to_owned())
+    });
+    let Some(version) = version else {
+        return Err(PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            "cannot parse Xray version output",
+        ));
+    };
+    Ok(XrayInfo {
+        path: path.to_path_buf(),
+        version,
+    })
+}
+
+#[derive(Debug)]
+pub(crate) struct RunningXray {
+    child: Child,
+    config_path: PathBuf,
+    socks_port: u16,
+    semantic_hash: String,
+    log_task: Option<JoinHandle<()>>,
+}
+
+impl RunningXray {
+    pub(crate) async fn start(
+        info: &XrayInfo,
+        runtime_dir: &Path,
+        spec: &ServerSpec,
+        cancellation: CancellationToken,
+    ) -> Result<Self, PublicError> {
+        if cancellation.is_cancelled() {
+            return Err(PublicError::new(
+                ErrorCode::Cancelled,
+                "Xray startup cancelled",
+            ));
+        }
+        std::fs::create_dir_all(runtime_dir).map_err(io_error)?;
+        set_private_dir(runtime_dir)?;
+        let reservation = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .map_err(io_error)?;
+        let socks_port = reservation.local_addr().map_err(io_error)?.port();
+        let semantic_hash = semantic_hash(spec)?;
+        let config = generate_config(spec, socks_port)?;
+        let config_path =
+            runtime_dir.join(format!("xray-{}-{socks_port}.json", std::process::id()));
+        write_private_json(&config_path, &config)?;
+        if let Err(error) = validate_config(&info.path, &config_path).await {
+            let _ = std::fs::remove_file(&config_path);
+            return Err(error);
+        }
+        drop(reservation);
+
+        let mut command = Command::new(&info.path);
+        command
+            .args(["run", "-config"])
+            .arg(&config_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                let _ = std::fs::remove_file(&config_path);
+                return Err(PublicError::new(
+                    ErrorCode::ExternalProcessFailed,
+                    "failed to start Xray sidecar",
+                )
+                .detail(error.to_string()));
+            }
+        };
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let log_task = Some(tokio::spawn(async move {
+            let stdout_loop = async move {
+                if let Some(stream) = stdout {
+                    let mut lines = BufReader::new(stream).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        tracing::info!(target: "xray", stream = "stdout", message = %redact(&line));
+                    }
+                }
+            };
+            let stderr_loop = async move {
+                if let Some(stream) = stderr {
+                    let mut lines = BufReader::new(stream).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        tracing::info!(target: "xray", stream = "stderr", message = %redact(&line));
+                    }
+                }
+            };
+            tokio::join!(stdout_loop, stderr_loop);
+        }));
+
+        let mut running = Self {
+            child,
+            config_path,
+            socks_port,
+            semantic_hash,
+            log_task,
+        };
+        if let Err(error) = running.wait_ready(cancellation).await {
+            let _ = running.stop().await;
+            return Err(error);
+        }
+        Ok(running)
+    }
+
+    #[must_use]
+    pub(crate) fn socks_port(&self) -> u16 {
+        self.socks_port
+    }
+
+    pub(crate) fn matches(&self, spec: &ServerSpec) -> bool {
+        semantic_hash(spec).is_ok_and(|value| value == self.semantic_hash)
+    }
+
+    pub(crate) fn poll_exit(&mut self) -> Result<Option<String>, PublicError> {
+        let status = self.child.try_wait().map_err(io_error)?;
+        if status.is_some() {
+            self.finish();
+        }
+        Ok(status.map(|value| value.to_string()))
+    }
+
+    pub(crate) async fn stop(mut self) -> Result<(), PublicError> {
+        if self.child.try_wait().map_err(io_error)?.is_none() {
+            #[cfg(unix)]
+            {
+                if let Some(pid) = self.child.id() {
+                    let _ = Command::new("/bin/kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .status()
+                        .await;
+                    if tokio::time::timeout(Duration::from_secs(3), self.child.wait())
+                        .await
+                        .is_err()
+                    {
+                        let _ = self.child.start_kill();
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+                    }
+                } else {
+                    let _ = self.child.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = self.child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+            }
+        }
+        self.finish();
+        Ok(())
+    }
+
+    fn finish(&mut self) {
+        if let Some(task) = self.log_task.take() {
+            task.abort();
+        }
+        let _ = std::fs::remove_file(&self.config_path);
+    }
+
+    async fn wait_ready(&mut self, cancellation: CancellationToken) -> Result<(), PublicError> {
+        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), self.socks_port);
+        let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
+        loop {
+            if cancellation.is_cancelled() {
+                return Err(PublicError::new(
+                    ErrorCode::Cancelled,
+                    "Xray startup cancelled",
+                ));
+            }
+            if TcpStream::connect(address).await.is_ok() {
+                return Ok(());
+            }
+            if let Some(status) = self.child.try_wait().map_err(io_error)? {
+                return Err(PublicError::new(
+                    ErrorCode::ExternalProcessFailed,
+                    format!("Xray sidecar exited during startup: {status}"),
+                ));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(PublicError::new(
+                    ErrorCode::Timeout,
+                    format!("Xray sidecar did not bind 127.0.0.1:{}", self.socks_port),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+}
+
+pub(crate) fn synthetic_socks_spec(spec: &ServerSpec, port: u16) -> ServerSpec {
+    ServerSpec::Socks(SocksSpec {
+        endpoint: Endpoint {
+            host: "127.0.0.1".to_owned(),
+            port,
+        },
+        version: SocksVersion::V5,
+        username: None,
+        password: None,
+        source: spec.source().clone(),
+    })
+}
+
+async fn validate_config(binary: &Path, config_path: &Path) -> Result<(), PublicError> {
+    let output = tokio::time::timeout(
+        CHECK_TIMEOUT,
+        Command::new(binary)
+            .args(["run", "-test", "-config"])
+            .arg(config_path)
+            .output(),
+    )
+    .await
+    .map_err(|_| PublicError::new(ErrorCode::Timeout, "Xray config validation timed out"))?
+    .map_err(|error| {
+        PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            "failed to validate Xray config",
+        )
+        .detail(error.to_string())
+    })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let detail = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Err(PublicError::new(
+        ErrorCode::UnsupportedProtocol,
+        "server cannot be represented safely by the Xray sidecar",
+    )
+    .detail(redact(detail.trim())))
+}
+
+fn generate_config(spec: &ServerSpec, socks_port: u16) -> Result<Value, PublicError> {
+    let outbound = outbound(spec)?;
+    Ok(json!({
+        "log": {"loglevel": "warning"},
+        "inbounds": [{
+            "listen": "127.0.0.1",
+            "port": socks_port,
+            "protocol": "socks",
+            "tag": "nekotui-in",
+            "settings": {"auth": "noauth", "udp": true, "ip": "127.0.0.1"}
+        }],
+        "outbounds": [outbound]
+    }))
+}
+
+fn outbound(spec: &ServerSpec) -> Result<Value, PublicError> {
+    let endpoint = spec.endpoint();
+    let (protocol, settings, stream) = match spec {
+        ServerSpec::Vless(value) => {
+            let flow = value.flow.as_deref().unwrap_or("").trim();
+            if !matches!(flow, "" | "xtls-rprx-vision" | "xtls-rprx-vision-udp443") {
+                return Err(unsupported(format!("unsupported Xray VLESS flow: {flow}")));
+            }
+            let mut settings = json!({
+                "address": endpoint.host.as_str(),
+                "port": endpoint.port,
+                "id": value.uuid.expose(),
+                "encryption": "none"
+            });
+            if !flow.is_empty() {
+                settings["flow"] = json!(flow);
+            }
+            (
+                "vless",
+                settings,
+                stream_settings(&value.transport, &value.tls, None)?,
+            )
+        }
+        ServerSpec::Vmess(value) => (
+            "vmess",
+            json!({
+                "address": endpoint.host.as_str(),
+                "port": endpoint.port,
+                "id": value.uuid.expose(),
+                "security": value.security.as_deref().unwrap_or("auto")
+            }),
+            stream_settings(&value.transport, &value.tls, None)?,
+        ),
+        ServerSpec::Trojan(value) => (
+            "trojan",
+            json!({
+                "address": endpoint.host.as_str(),
+                "port": endpoint.port,
+                "password": value.password.expose()
+            }),
+            stream_settings(&value.transport, &value.tls, None)?,
+        ),
+        ServerSpec::Shadowsocks(value) => {
+            if value
+                .plugin
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty())
+            {
+                return Err(unsupported(
+                    "Shadowsocks plugin cannot be represented losslessly by the Xray sidecar",
+                ));
+            }
+            (
+                "shadowsocks",
+                json!({
+                    "address": endpoint.host.as_str(),
+                    "port": endpoint.port,
+                    "method": value.method.as_str(),
+                    "password": value.password.expose()
+                }),
+                json!({"method": "raw", "security": "none", "rawSettings": {}}),
+            )
+        }
+        ServerSpec::Hysteria2(value) => {
+            if value.obfs.as_deref().is_some_and(|v| !v.trim().is_empty())
+                || value.obfs_password.is_some()
+                || value.up_mbps.is_some()
+                || value.down_mbps.is_some()
+                || value.tls.certificate_pin_sha256.is_some()
+            {
+                return Err(unsupported(
+                    "Hysteria2 obfs/bandwidth/pin fields are not yet losslessly rendered by Xray",
+                ));
+            }
+            (
+                "hysteria",
+                json!({"address": endpoint.host.as_str(), "port": endpoint.port, "version": 2}),
+                stream_settings(&Transport::Tcp, &value.tls, Some(value.password.expose()))?,
+            )
+        }
+        ServerSpec::Tuic(_) | ServerSpec::Socks(_) => {
+            return Err(unsupported(format!(
+                "protocol {} is not enabled for the Xray sidecar",
+                spec.protocol()
+            )));
+        }
+    };
+    Ok(json!({
+        "protocol": protocol,
+        "settings": settings,
+        "streamSettings": stream,
+        "tag": "proxy"
+    }))
+}
+
+fn stream_settings(
+    transport: &Transport,
+    tls: &TlsOptions,
+    hysteria_auth: Option<&str>,
+) -> Result<Value, PublicError> {
+    if tls.certificate_pin_sha256.is_some() {
+        return Err(unsupported(
+            "certificate pinning is not yet rendered by the Xray sidecar",
+        ));
+    }
+    let (method, settings_key, settings) = if let Some(auth) = hysteria_auth {
+        (
+            "hysteria",
+            "hysteriaSettings",
+            json!({"version": 2, "auth": auth}),
+        )
+    } else {
+        match transport {
+            Transport::Tcp => ("raw", "rawSettings", json!({})),
+            Transport::WebSocket { path, host } => {
+                let mut settings = json!({});
+                if !path.is_empty() {
+                    settings["path"] = json!(path);
+                }
+                if let Some(host) = host.as_deref().filter(|v| !v.is_empty()) {
+                    settings["host"] = json!(host);
+                }
+                ("websocket", "wsSettings", settings)
+            }
+            Transport::Grpc { service_name } => {
+                let mut settings = json!({});
+                if !service_name.is_empty() {
+                    settings["serviceName"] = json!(service_name);
+                }
+                ("grpc", "grpcSettings", settings)
+            }
+            Transport::HttpUpgrade { path, host } => {
+                let mut settings = json!({});
+                if !path.is_empty() {
+                    settings["path"] = json!(path);
+                }
+                if let Some(host) = host.as_deref().filter(|v| !v.is_empty()) {
+                    settings["host"] = json!(host);
+                }
+                ("httpupgrade", "httpupgradeSettings", settings)
+            }
+            Transport::Http { .. } => {
+                return Err(unsupported(
+                    "legacy HTTP/H2 transport cannot be losslessly mapped to current Xray",
+                ));
+            }
+        }
+    };
+    let mut stream = json!({"method": method, "security": "none"});
+    stream[settings_key] = settings;
+    match tls.mode {
+        TlsMode::Disabled => {}
+        TlsMode::Tls => {
+            stream["security"] = json!("tls");
+            let mut options = json!({"allowInsecure": tls.allow_insecure});
+            append_tls_fields(&mut options, tls);
+            stream["tlsSettings"] = options;
+        }
+        TlsMode::Reality => {
+            let reality = tls
+                .reality
+                .as_ref()
+                .ok_or_else(|| unsupported("REALITY mode is missing the required public key"))?;
+            stream["security"] = json!("reality");
+            let mut options = json!({
+                "password": reality.public_key.as_str(),
+                "fingerprint": tls.utls_fingerprint.as_deref().unwrap_or("chrome")
+            });
+            if let Some(sni) = tls.server_name.as_deref().filter(|v| !v.is_empty()) {
+                options["serverName"] = json!(sni);
+            }
+            if let Some(short_id) = reality.short_id.as_deref().filter(|v| !v.is_empty()) {
+                options["shortId"] = json!(short_id);
+            }
+            stream["realitySettings"] = options;
+        }
+    }
+    Ok(stream)
+}
+
+fn append_tls_fields(options: &mut Value, tls: &TlsOptions) {
+    if let Some(sni) = tls.server_name.as_deref().filter(|v| !v.is_empty()) {
+        options["serverName"] = json!(sni);
+    }
+    if let Some(fp) = tls.utls_fingerprint.as_deref().filter(|v| !v.is_empty()) {
+        options["fingerprint"] = json!(fp);
+    }
+    if !tls.alpn.is_empty() {
+        options["alpn"] = json!(&tls.alpn);
+    }
+}
+
+fn semantic_hash(spec: &ServerSpec) -> Result<String, PublicError> {
+    let bytes = serde_json::to_vec(spec).map_err(|error| {
+        PublicError::new(
+            ErrorCode::Internal,
+            "failed to hash Xray server specification",
+        )
+        .detail(error.to_string())
+    })?;
+    Ok(hex::encode(Sha256::digest(bytes)))
+}
+
+fn write_private_json(path: &Path, value: &Value) -> Result<(), PublicError> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(|error| {
+        PublicError::new(ErrorCode::Internal, "failed to serialize Xray config")
+            .detail(error.to_string())
+    })?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    use std::io::Write;
+    let mut file = options.open(path).map_err(io_error)?;
+    file.write_all(&bytes).map_err(io_error)?;
+    file.sync_all().map_err(io_error)
+}
+
+fn set_private_dir(path: &Path) -> Result<(), PublicError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(io_error)?;
+    }
+    Ok(())
+}
+
+fn unsupported(message: impl Into<String>) -> PublicError {
+    PublicError::new(ErrorCode::UnsupportedProtocol, message)
+}
+
+fn io_error(error: std::io::Error) -> PublicError {
+    PublicError::new(
+        ErrorCode::IoError,
+        "Xray filesystem/process operation failed",
+    )
+    .detail(error.to_string())
+}
+
+fn redact(value: &str) -> String {
+    let lower = value.to_ascii_lowercase();
+    if ["password", "authorization", "uuid", "private_key", "token"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        "<redacted Xray output>".to_owned()
+    } else {
+        value.chars().take(4096).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neko_domain::{ImportFormat, SecretString, SourceKind, SourceMeta, TlsOptions, VlessSpec};
+
+    fn source() -> SourceMeta {
+        SourceMeta {
+            source_kind: SourceKind::Manual,
+            source_name: None,
+            imported_at_ms: 0,
+            original_format: ImportFormat::Uri,
+        }
+    }
+
+    #[test]
+    fn xray_vless_config_uses_loopback_socks_sidecar() {
+        let spec = ServerSpec::Vless(VlessSpec {
+            endpoint: Endpoint {
+                host: "example.com".into(),
+                port: 443,
+            },
+            uuid: SecretString::new("00000000-0000-0000-0000-000000000001"),
+            flow: Some("xtls-rprx-vision-udp443".into()),
+            transport: Transport::Tcp,
+            tls: TlsOptions::default(),
+            packet_encoding: None,
+            source: source(),
+        });
+        let config = generate_config(&spec, 10809).unwrap();
+        assert_eq!(config["inbounds"][0]["listen"], "127.0.0.1");
+        assert_eq!(config["inbounds"][0]["port"], 10809);
+        assert_eq!(config["outbounds"][0]["protocol"], "vless");
+        assert_eq!(
+            config["outbounds"][0]["settings"]["flow"],
+            "xtls-rprx-vision-udp443"
+        );
+    }
+}

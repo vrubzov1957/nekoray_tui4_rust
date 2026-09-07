@@ -36,6 +36,7 @@ impl StoredServer {
                 id,
                 group_id,
                 protocol,
+                required_backend: draft.spec.required_backend(),
                 address: endpoint.host.into(),
                 port: endpoint.port,
                 name: name.into(),

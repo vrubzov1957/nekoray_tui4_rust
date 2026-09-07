@@ -2539,7 +2539,7 @@ Keep environment surface intentionally small:
 ```text
 NEKOTUI_HOME              developer/test path override only
 NEKOTUI_SING_BOX          developer/bundled sing-box override only
-NEKOTUI_XRAY              packaged Xray override; consumed only after ADR-0015 runtime classifier lands
+NEKOTUI_XRAY              developer/packaged Xray override for deterministic ADR-0015 auxiliary fallback
 NEKOTUI_LOG               tracing filter override
 RUST_BACKTRACE            standard Rust behavior
 ```

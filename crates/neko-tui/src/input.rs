@@ -42,7 +42,7 @@ pub fn map_key(mut k: KeyEvent, modal_active: bool) -> Option<Action> {
         KeyCode::Char('_') => Some(Action::ToggleLan),
         KeyCode::Char('a') => Some(Action::AddServers),
         KeyCode::Char('p') => Some(Action::Paste),
-        KeyCode::Char('e') => Some(Action::Edit),
+        KeyCode::Char('e') => Some(Action::Details),
         KeyCode::Char('v') => Some(Action::Details),
         KeyCode::Char('D') | KeyCode::Delete => Some(Action::Delete),
         KeyCode::Char('y') => Some(Action::CopyServerUri),

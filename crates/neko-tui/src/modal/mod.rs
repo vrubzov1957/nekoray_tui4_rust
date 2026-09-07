@@ -17,6 +17,7 @@ pub fn render(frame: &mut Frame, state: &UiState) {
     };
     let (px, py) = match modal {
         ModalState::Help => (82, 86),
+        ModalState::ServerDetails { .. } => (82, 82),
         _ => (74, 72),
     };
     let area = centered(px, py, frame.area());
@@ -41,7 +42,12 @@ pub fn render(frame: &mut Frame, state: &UiState) {
         }
         ModalState::AddServers { input, title, .. } => frame.render_widget(
             Paragraph::new(input.as_str()).block(block.title(format!(" {title} · Ctrl+Enter preview · Esc cancel "))).wrap(Wrap { trim: false }), area),
-        ModalState::ServerDetails { title, body } => frame.render_widget(Paragraph::new(body.as_str()).block(block.title(format!(" {title} "))).wrap(Wrap { trim: false }), area),
+        ModalState::ServerDetails { title, body, .. } => frame.render_widget(
+            Paragraph::new(body.as_str())
+                .block(block.title(format!(" {title} · Y copy URI · E edit · D delete · Esc close ")))
+                .wrap(Wrap { trim: false }),
+            area,
+        ),
         ModalState::EditServer { input, .. } => frame.render_widget(
             Paragraph::new(input.as_str()).block(block.title(" Edit server · one URI/config · Ctrl+Enter save · Esc cancel ")).wrap(Wrap { trim: false }), area),
         ModalState::ConfirmDelete => frame.render_widget(Paragraph::new("Delete cursor server? Enter confirms, Esc cancels.").block(block.title(" Confirm delete ")), area),
@@ -119,6 +125,16 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             frame.render_widget(Paragraph::new(format!(
                 "Detected: {format}\nValid: {valid}\nDuplicates: {duplicates}\nInvalid: {invalid}\n\nMapping / repair warnings:\n{warning_text}\n\nEnter applies atomically · Esc cancels"
             )).block(block.title(" Import preview ")).wrap(Wrap { trim: false }), area);
+        }
+        ModalState::ConfigImportConfirm { source, bytes, .. } => {
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "Source: {source}\nSize: {bytes} bytes\n\nThis is a FULL configuration restore. Groups, servers, subscriptions, profiles, split rules and app settings will replace the current configuration. Runtime must be stopped.\n\nThe backup contains proxy credentials. Its raw JSON is intentionally not shown in this dialog.\n\nEnter / Ctrl+S  restore configuration\nEsc             cancel"
+                ))
+                .block(block.title(" Restore full JSON configuration "))
+                .wrap(Wrap { trim: false }),
+                area,
+            );
         }
         ModalState::TunAuthorization { message } => frame.render_widget(Paragraph::new(format!("{message}\n\nThe normal daemon stays unprivileged; only the TUN sidecar/helper may elevate.\nEsc closes this message.")).block(block.title(" TUN authorization ")).wrap(Wrap { trim: false }), area),
         ModalState::BackendTransition { target, uninstall_service } => {

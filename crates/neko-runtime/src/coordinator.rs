@@ -5,11 +5,12 @@ use crate::{
     singbox::{CompileInput, SingBoxInfo, compile_plan},
     supervisor::{RunningSlot, prevalidate_slot},
     tester::{ServerTestMode, ServerTestResult, ServerTester},
+    xray::{RunningXray, XrayInfo, synthetic_socks_spec},
 };
 use neko_domain::{
     AppliedConnection, AppliedRuntime, DesiredRuntime, ErrorCode, InstanceId, ObservedRuntime,
-    ObservedSlot, Profile, PublicError, RuntimeOwner, RuntimeSnapshot, RuntimeStatus, ServerId,
-    ServerSpec, SlotStates, SplitRule,
+    ObservedSlot, Profile, PublicError, RequiredBackend, RuntimeOwner, RuntimeSnapshot,
+    RuntimeStatus, ServerId, ServerSpec, SlotStates, SplitRule,
 };
 use neko_platform::AppPaths;
 use std::{
@@ -52,13 +53,14 @@ impl RuntimeManager {
     pub fn spawn(
         paths: AppPaths,
         sing_box: SingBoxInfo,
+        xray: Option<XrayInfo>,
         owner: RuntimeOwner,
         instance_id: InstanceId,
         socks_port: u16,
         controller_port: u16,
         linux_auto_redirect: bool,
     ) -> RuntimeHandle {
-        let tester = ServerTester::new(sing_box.clone(), paths.runtime_dir.clone());
+        let tester = ServerTester::new(sing_box.clone(), xray.clone(), paths.runtime_dir.clone());
         let (tx, mut rx) = mpsc::channel(RUNTIME_QUEUE);
         let initial = RuntimeSnapshot {
             observed: ObservedRuntime {
@@ -73,6 +75,7 @@ impl RuntimeManager {
         let runtime_log_tx = log_tx.clone();
         tokio::spawn(async move {
             let mut primary: Option<RunningSlot> = None;
+            let mut primary_xray: Option<RunningXray> = None;
             let mut tun: Option<RunningSlot> = None;
             let mut aux: Option<RunningSlot> = None;
             let mut current = initial;
@@ -93,7 +96,9 @@ impl RuntimeManager {
                                 let result = apply(
                                     &paths,
                                     &sing_box,
+                                    xray.as_ref(),
                                     &mut primary,
+                                    &mut primary_xray,
                                     &mut tun,
                                     &mut aux,
                                     &current,
@@ -123,7 +128,15 @@ impl RuntimeManager {
                             }
                             Command::Stop { reply } => {
                                 let result =
-                                    stop_all(owner, &mut primary, &mut tun, &mut aux, &current).await;
+                                    stop_all(
+                                        owner,
+                                        &mut primary,
+                                        &mut primary_xray,
+                                        &mut tun,
+                                        &mut aux,
+                                        &current,
+                                    )
+                                    .await;
                                 if let Ok(snapshot) = &result {
                                     current = snapshot.clone();
                                 }
@@ -134,7 +147,14 @@ impl RuntimeManager {
                         }
                     }
                     _ = health.tick() => {
-                        match detect_runtime_exit(owner, &mut primary, &mut tun, &mut aux, &current).await {
+                        match detect_runtime_exit(
+                            owner,
+                            &mut primary,
+                            &mut primary_xray,
+                            &mut tun,
+                            &mut aux,
+                            &current,
+                        ).await {
                             Ok(Some(snapshot)) => {
                                 current = snapshot;
                                 let _ = wtx.send(current.clone());
@@ -148,7 +168,15 @@ impl RuntimeManager {
                     }
                 }
             }
-            let _ = stop_all(owner, &mut primary, &mut tun, &mut aux, &current).await;
+            let _ = stop_all(
+                owner,
+                &mut primary,
+                &mut primary_xray,
+                &mut tun,
+                &mut aux,
+                &current,
+            )
+            .await;
             let _ = journal_tx.send(Vec::new());
         });
         RuntimeHandle {
@@ -255,12 +283,14 @@ fn apply_failure(
 async fn apply(
     paths: &AppPaths,
     sing: &SingBoxInfo,
+    xray: Option<&XrayInfo>,
     primary: &mut Option<RunningSlot>,
+    primary_xray: &mut Option<RunningXray>,
     tun: &mut Option<RunningSlot>,
     aux: &mut Option<RunningSlot>,
     current: &RuntimeSnapshot,
     desired: DesiredRuntime,
-    specs: HashMap<ServerId, ServerSpec>,
+    mut specs: HashMap<ServerId, ServerSpec>,
     profile: Profile,
     split_rules: Vec<SplitRule>,
     socks_port: u16,
@@ -302,7 +332,83 @@ async fn apply(
     if let Err(error) = validate_requested_ports(&desired, current) {
         return Err(apply_failure(current, desired, error, primary, tun, aux));
     }
+
+    // Xray is an auxiliary egress backend only. sing-box keeps ownership of user-facing SOCKS,
+    // routing, TUN and accounting. Only a canonical server whose semantics explicitly require
+    // Xray is bridged through a loopback SOCKS sidecar; ordinary nodes remain on sing-box.
+    for connection in desired.connections.iter().skip(1) {
+        if specs
+            .get(&connection.server_id)
+            .is_some_and(|spec| spec.required_backend() == RequiredBackend::Xray)
+        {
+            return Err(apply_failure(
+                current,
+                desired,
+                PublicError::new(
+                    ErrorCode::UnsupportedProtocol,
+                    "Xray-backed AUX connections are not enabled yet; use this node as Primary",
+                ),
+                primary,
+                tun,
+                aux,
+            ));
+        }
+    }
+
+    let primary_id = desired
+        .connections
+        .first()
+        .map(|connection| connection.server_id);
+    let xray_source_spec = primary_id
+        .and_then(|id| specs.get(&id))
+        .filter(|spec| spec.required_backend() == RequiredBackend::Xray)
+        .cloned();
+    let mut candidate_xray = None;
+    if let (Some(server_id), Some(source_spec)) = (primary_id, xray_source_spec.as_ref()) {
+        let port = if let Some(running) = primary_xray
+            .as_ref()
+            .filter(|running| running.matches(source_spec))
+        {
+            running.socks_port()
+        } else {
+            let Some(info) = xray else {
+                return Err(apply_failure(
+                    current,
+                    desired,
+                    PublicError::new(
+                        ErrorCode::NotFound,
+                        "this server requires Xray, but the Xray executable is unavailable",
+                    ),
+                    primary,
+                    tun,
+                    aux,
+                ));
+            };
+            match RunningXray::start(
+                info,
+                &paths.runtime_dir.join("xray-primary"),
+                source_spec,
+                CancellationToken::new(),
+            )
+            .await
+            {
+                Ok(running) => {
+                    let port = running.socks_port();
+                    candidate_xray = Some(running);
+                    port
+                }
+                Err(error) => {
+                    return Err(apply_failure(current, desired, error, primary, tun, aux));
+                }
+            }
+        };
+        specs.insert(server_id, synthetic_socks_spec(source_spec, port));
+    }
+
     let mut runtime_process_paths = vec![sing.path.to_string_lossy().into_owned()];
+    if let Some(info) = xray {
+        runtime_process_paths.push(info.path.to_string_lossy().into_owned());
+    }
     if let Ok(current_exe) = std::env::current_exe() {
         runtime_process_paths.push(current_exe.to_string_lossy().into_owned());
     }
@@ -320,6 +426,9 @@ async fn apply(
     }) {
         Ok(plan) => plan,
         Err(message) => {
+            if let Some(running) = candidate_xray.take() {
+                let _ = running.stop().await;
+            }
             return Err(apply_failure(
                 current,
                 desired,
@@ -358,6 +467,9 @@ async fn apply(
         .await,
     ] {
         if let Err(error) = result {
+            if let Some(running) = candidate_xray.take() {
+                let _ = running.stop().await;
+            }
             return Err(apply_failure(current, desired, error, primary, tun, aux));
         }
     }
@@ -373,8 +485,29 @@ async fn apply(
     )
     .await
     {
+        if let Some(running) = candidate_xray.take() {
+            let _ = running.stop().await;
+        }
         return Err(apply_failure(current, desired, error, primary, tun, aux));
     }
+
+    // The sing-box Primary is now bound to either the new/reused Xray loopback sidecar or directly
+    // to the remote server. Only after that handoff is live do we retire the old sidecar.
+    if xray_source_spec.is_some() {
+        if let Some(new_xray) = candidate_xray.take() {
+            if let Some(old_xray) = primary_xray.take() {
+                if let Err(error) = old_xray.stop().await {
+                    tracing::warn!(code=?error.code, message=%error.message, "failed to stop replaced Xray sidecar");
+                }
+            }
+            *primary_xray = Some(new_xray);
+        }
+    } else if let Some(old_xray) = primary_xray.take() {
+        if let Err(error) = old_xray.stop().await {
+            tracing::warn!(code=?error.code, message=%error.message, "failed to stop unused Xray sidecar");
+        }
+    }
+
     if let Err(error) = apply_slot(
         aux,
         plan.aux.as_ref(),
@@ -690,10 +823,48 @@ async fn apply_slot(
 async fn detect_runtime_exit(
     owner: RuntimeOwner,
     primary: &mut Option<RunningSlot>,
+    primary_xray: &mut Option<RunningXray>,
     tun: &mut Option<RunningSlot>,
     aux: &mut Option<RunningSlot>,
     current: &RuntimeSnapshot,
 ) -> Result<Option<RuntimeSnapshot>, PublicError> {
+    let xray_exit = if let Some(running) = primary_xray.as_mut() {
+        let status = running.poll_exit()?;
+        if status.is_some() {
+            *primary_xray = None;
+        }
+        status
+    } else {
+        None
+    };
+    if let Some(status) = xray_exit {
+        if let Some(running) = tun.take() {
+            if let Err(error) = running.stop().await {
+                tracing::warn!(code=?error.code, message=%error.message, "failed to stop TUN after Xray exit");
+            }
+        }
+        if let Some(running) = aux.take() {
+            if let Err(error) = running.stop().await {
+                tracing::warn!(code=?error.code, message=%error.message, "failed to stop AUX after Xray exit");
+            }
+        }
+        if let Some(running) = primary.take() {
+            if let Err(error) = running.stop().await {
+                tracing::warn!(code=?error.code, message=%error.message, "failed to stop Primary after Xray exit");
+            }
+        }
+        let mut snapshot = current.clone();
+        snapshot.applied.connections.clear();
+        snapshot.applied.status = RuntimeStatus::Failed;
+        snapshot.applied.slots = SlotStates::default();
+        snapshot.applied.last_error = Some(PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            format!("Xray sidecar exited unexpectedly: {status}"),
+        ));
+        snapshot.observed = observed(owner, primary, tun, aux, &snapshot.applied.connections);
+        return Ok(Some(snapshot));
+    }
+
     let primary_exit = poll_exit(primary)?;
     let tun_exit = poll_exit(tun)?;
     let aux_exit = poll_exit(aux)?;
@@ -703,6 +874,11 @@ async fn detect_runtime_exit(
 
     let mut snapshot = current.clone();
     if let Some(status) = primary_exit {
+        if let Some(xray) = primary_xray.take() {
+            if let Err(error) = xray.stop().await {
+                tracing::warn!(code=?error.code, message=%error.message, "failed to stop Xray after Primary exit");
+            }
+        }
         if let Some(slot) = tun.take() {
             if let Err(error) = slot.stop().await {
                 tracing::warn!(code=?error.code, message=%error.message, "failed to stop TUN after Primary exit");
@@ -764,6 +940,7 @@ fn poll_exit(slot: &mut Option<RunningSlot>) -> Result<Option<String>, PublicErr
 async fn stop_all(
     owner: RuntimeOwner,
     primary: &mut Option<RunningSlot>,
+    primary_xray: &mut Option<RunningXray>,
     tun: &mut Option<RunningSlot>,
     aux: &mut Option<RunningSlot>,
     current: &RuntimeSnapshot,
@@ -776,6 +953,9 @@ async fn stop_all(
     }
     if let Some(slot) = primary.take() {
         slot.stop().await?;
+    }
+    if let Some(xray) = primary_xray.take() {
+        xray.stop().await?;
     }
     let mut snapshot = current.clone();
     snapshot.desired = None;

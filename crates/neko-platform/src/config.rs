@@ -3,27 +3,27 @@ use neko_domain::{ErrorCode, PublicError};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EffectsMode {
     Auto,
     On,
     Off,
 }
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileLogMode {
     Full,
     Lite,
 }
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateChannel {
     Stable,
     Nightly,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub schema_version: u32,
@@ -33,6 +33,7 @@ pub struct AppConfig {
     pub file_log_mode: FileLogMode,
     pub update_channel: UpdateChannel,
     pub sing_box_path: Option<String>,
+    pub xray_path: Option<String>,
     pub linux_tun_auto_redirect: bool,
     pub subscription_http_warning: bool,
 }
@@ -46,6 +47,7 @@ impl Default for AppConfig {
             file_log_mode: FileLogMode::Full,
             update_channel: UpdateChannel::Stable,
             sing_box_path: None,
+            xray_path: None,
             linux_tun_auto_redirect: true,
             subscription_http_warning: true,
         }
@@ -61,13 +63,10 @@ impl AppConfig {
         }
         let bytes = std::fs::read(&path).map_err(io_error)?;
         match serde_json::from_slice::<Self>(&bytes) {
-            Ok(cfg) if cfg.schema_version == 1 && cfg.socks_port > 0 && cfg.controller_port > 0 => {
+            Ok(cfg) => {
+                cfg.validate()?;
                 Ok(cfg)
             }
-            Ok(_) => Err(PublicError::new(
-                ErrorCode::InvalidArgument,
-                "config-v1.json contains unsupported or unsafe values",
-            )),
             Err(err) => {
                 let corrupt = path.with_extension(format!("corrupt.{}", unix_ms()));
                 std::fs::rename(&path, corrupt).map_err(io_error)?;
@@ -78,6 +77,16 @@ impl AppConfig {
             }
         }
     }
+    pub fn validate(&self) -> Result<(), PublicError> {
+        if self.schema_version != 1 || self.socks_port == 0 || self.controller_port == 0 {
+            return Err(PublicError::new(
+                ErrorCode::InvalidArgument,
+                "config-v1 contains unsupported or unsafe values",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn store(&self, paths: &AppPaths) -> Result<(), PublicError> {
         let path = paths.config_file();
         let tmp = path.with_extension("json.tmp");

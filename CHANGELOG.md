@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased — iteration 10
+
+- fixed the native follow-up reported in `it10_test.md`: the server-details formatter is crate-private and BOM-less short UTF-16 BE/LE is detected before the byte-valid UTF-8 fast path, addressing the two importer regressions without weakening dense-binary rejection;
+- made the selected-server details body an explicit aligned two-column `label │ value` view so labels and values each share a stable left edge;
+- made footer flash severity semantic (neutral muted gray, success green, error red), made completed latency/speed events retain `tested/total` plus light/full counts, and changed the idle runtime-version segment to muted gray with both sing-box and Xray versions;
+- implemented the first deterministic Xray runtime slice from ADR-0015: persisted `RequiredBackend`, `x` protocol badges such as `VLESSx`/`SSx`, configured/bundled/dev Xray resolution, prevalidated owner-only sidecar config, bounded loopback-SOCKS lifecycle, tester/Primary parity, and fail-closed Xray-backed AUX; ordinary nodes remain on sing-box and arbitrary sing-box failures never select Xray;
+- aligned the represented classifier subset with the Go reference: legacy VLESS vision-udp443, selected Xray-only Shadowsocks methods and represented Xray-only TLS fingerprints can select Xray, while plain HY2 remains native sing-box until typed FinalMask/XHTTP/mKCP semantics are preserved instead of guessed;
+- expanded selected-server `e`/`v` details to protocol/runtime/test/traffic/source/raw-URI fields with in-modal canonical-URI copy, raw-URI edit and delete actions;
+- added versioned full configuration JSON backup/restore preserving stable groups/subscriptions/server IDs/profiles/rules/settings while excluding runtime observation/journals/tokens, with owner-only file export, copied-path import, destructive confirmation and stopped-runtime enforcement;
+- removed duplicated group/profile/system/TUN actions from the server toolbar, changed service state labels to `Service: [installed]` / `Service: [not installed]`, and made the group-bar hint collapse preserve essential state/actions at narrower widths;
+- restored the Go reference GeoIP provider priority (Cloudflare, ip-api.com, ipapi.co, ipwho.is) under a shared three-second budget instead of racing public providers, preserving country-only fallback while preferring a later city-bearing answer;
+- reworked import detection around allocation-light early scheme/structured checks with bounded JSON/YAML/Base64/mixed recovery, including malformed structured-config fallback and complete leading-URI line preservation for field configs whose display fragments contain spaces;
+- added ADR-0019 for full-backup replacement semantics, stable identity preservation, SQLite transaction scope and the explicit filesystem/SQLite compensating rollback boundary.
+
 ## Unreleased — iteration 9
 
 - split persistent service installation from active backend selection in the TUI: Service manages installed/autostart state while Engine explicitly switches Temporary/Background through a disconnect/reconnect confirmation boundary;

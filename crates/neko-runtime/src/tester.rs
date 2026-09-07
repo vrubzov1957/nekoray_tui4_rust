@@ -1,8 +1,9 @@
-use crate::singbox::{
-    SingBoxInfo, compiler::compile_test_config, validate_config, validator::redact,
+use crate::{
+    singbox::{SingBoxInfo, compiler::compile_test_config, validate_config, validator::redact},
+    xray::{RunningXray, XrayInfo, synthetic_socks_spec},
 };
 use futures_util::StreamExt;
-use neko_domain::{ErrorCode, PublicError, ServerSpec};
+use neko_domain::{ErrorCode, PublicError, RequiredBackend, ServerSpec};
 use reqwest::{Body, Client, Proxy};
 use std::{
     collections::VecDeque,
@@ -28,6 +29,8 @@ const RELAXED_LATENCY_TIMEOUT: Duration = Duration::from_secs(3);
 const SPEED_TIMEOUT: Duration = Duration::from_secs(12);
 const RELAXED_SPEED_TIMEOUT: Duration = Duration::from_secs(8);
 const GEOIP_PROVIDER_TIMEOUT: Duration = Duration::from_secs(2);
+const GEOIP_OVERALL_BUDGET: Duration = Duration::from_secs(3);
+const GEOIP_PROVIDERS: [&str; 4] = ["cloudflare-trace", "ip-api", "ipapi.co", "ipwho.is"];
 const GEOIP_POST_SPEED_GRACE: Duration = Duration::from_millis(500);
 const SPEED_LATENCY_BUDGET: Duration = Duration::from_secs(3);
 const READY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -144,14 +147,16 @@ pub struct ServerTestResult {
 #[derive(Debug, Clone)]
 pub struct ServerTester {
     sing_box: SingBoxInfo,
+    xray: Option<XrayInfo>,
     root: Arc<PathBuf>,
 }
 
 impl ServerTester {
     #[must_use]
-    pub fn new(sing_box: SingBoxInfo, runtime_dir: PathBuf) -> Self {
+    pub fn new(sing_box: SingBoxInfo, xray: Option<XrayInfo>, runtime_dir: PathBuf) -> Self {
         Self {
             sing_box,
+            xray,
             root: Arc::new(runtime_dir.join("tests")),
         }
     }
@@ -172,6 +177,33 @@ impl ServerTester {
     }
 
     async fn run(
+        &self,
+        spec: &ServerSpec,
+        mode: ServerTestMode,
+        cancellation: CancellationToken,
+    ) -> Result<ServerTestResult, PublicError> {
+        if spec.required_backend() != RequiredBackend::Xray {
+            return self.run_sing_box(spec, mode, cancellation).await;
+        }
+        let xray = self.xray.as_ref().ok_or_else(|| {
+            PublicError::new(
+                ErrorCode::NotFound,
+                "this server requires Xray, but the Xray executable is unavailable",
+            )
+        })?;
+        let sidecar =
+            RunningXray::start(xray, &self.root.join("xray"), spec, cancellation.clone()).await?;
+        let bridged = synthetic_socks_spec(spec, sidecar.socks_port());
+        let result = self.run_sing_box(&bridged, mode, cancellation).await;
+        let stop_result = sidecar.stop().await;
+        match (result, stop_result) {
+            (Ok(result), Ok(())) => Ok(result),
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+        }
+    }
+
+    async fn run_sing_box(
         &self,
         spec: &ServerSpec,
         mode: ServerTestMode,
@@ -525,28 +557,38 @@ async fn probe_geoip(
     client: &Client,
     cancellation: CancellationToken,
 ) -> Result<GeoIpResult, PublicError> {
-    let mut attempts = futures_util::stream::FuturesUnordered::new();
-    for provider in ["ip-api", "ipapi.co", "ipwho.is", "cloudflare-trace"] {
-        let client = client.clone();
-        let cancellation = cancellation.clone();
-        attempts.push(async move {
-            tokio::time::timeout(
-                GEOIP_PROVIDER_TIMEOUT,
-                probe_geoip_provider(&client, provider, cancellation),
-            )
-            .await
-            .map_err(|_| {
-                PublicError::new(
-                    ErrorCode::Timeout,
-                    format!("geoip provider {provider} timed out"),
-                )
-            })?
-        });
-    }
-
+    // Match the field-tested Go provider priority instead of racing providers. Cloudflare is a
+    // cheap country-only first answer; the following providers progressively enrich it with a
+    // city. Sequential priority also avoids amplifying public-API rate limits for every server.
+    let deadline = tokio::time::Instant::now() + GEOIP_OVERALL_BUDGET;
     let mut country_only = None;
     let mut errors = Vec::new();
-    while let Some(result) = attempts.next().await {
+    for provider in GEOIP_PROVIDERS {
+        if cancellation.is_cancelled() {
+            return Err(PublicError::new(
+                ErrorCode::Cancelled,
+                "server test cancelled",
+            ));
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            errors.push("geoip overall budget exhausted".to_owned());
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let timeout = GEOIP_PROVIDER_TIMEOUT.min(remaining);
+        let result = tokio::time::timeout(
+            timeout,
+            probe_geoip_provider(client, provider, cancellation.clone()),
+        )
+        .await
+        .map_err(|_| {
+            PublicError::new(
+                ErrorCode::Timeout,
+                format!("geoip provider {provider} timed out"),
+            )
+        })
+        .and_then(|result| result);
         match result {
             Ok(geo)
                 if geo
@@ -715,6 +757,19 @@ fn normalize_geoip(
         country_code,
         city: (!city.is_empty()).then(|| city.to_owned()),
     })
+}
+
+#[cfg(test)]
+mod geoip_tests {
+    use super::GEOIP_PROVIDERS;
+
+    #[test]
+    fn geoip_provider_priority_matches_reference() {
+        assert_eq!(
+            GEOIP_PROVIDERS,
+            ["cloudflare-trace", "ip-api", "ipapi.co", "ipwho.is"]
+        );
+    }
 }
 
 async fn probe_speed_session(

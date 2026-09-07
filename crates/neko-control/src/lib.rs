@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+mod backup;
 pub mod catalog;
 pub mod diagnostics;
 pub mod event_hub;

@@ -16,6 +16,8 @@ pub struct InfoSnapshot {
     pub instance_id: InstanceId,
     pub capabilities: Vec<String>,
     pub sing_box_version: Option<String>,
+    #[serde(default)]
+    pub xray_version: Option<String>,
     pub mode: BackendMode,
     #[serde(default = "default_true")]
     pub effects_enabled: bool,
@@ -128,6 +130,17 @@ pub struct ImportApplyResult {
     pub group_id: crate::GroupId,
     pub group_created: bool,
     pub subscription_saved: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigImportResult {
+    pub groups: usize,
+    pub servers: usize,
+    pub subscriptions: usize,
+    pub profiles: usize,
+    pub rules: usize,
+    /// `true` when restored process-level settings differ from the currently running backend.
+    pub restart_required: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

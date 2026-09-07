@@ -7,7 +7,7 @@ use neko_platform::{
     AppConfig, AppPaths, LogComponent, OwnerLock, ProcessIdentity, init_logging,
     owner_lock::OwnerKind,
 };
-use neko_runtime::{RuntimeManager, SingBoxResolver};
+use neko_runtime::{RuntimeManager, SingBoxResolver, XrayResolver};
 use neko_store::DbHandle;
 use serde::Deserialize;
 use std::{
@@ -249,9 +249,22 @@ async fn embedded(
         release_mode: false,
     };
     let sing = resolver.resolve(&cfg)?;
+    let xray = match (XrayResolver {
+        install_root: install_root(),
+        release_mode: false,
+    })
+    .resolve_optional(&cfg)
+    {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(message=%error.message, detail=?error.detail, "Xray auxiliary backend is unavailable");
+            None
+        }
+    };
     let runtime = RuntimeManager::spawn(
         paths.clone(),
         sing.clone(),
+        xray.clone(),
         RuntimeOwner::EmbeddedTui,
         instance,
         cfg.socks_port,
@@ -263,6 +276,7 @@ async fn embedded(
             mode: BackendMode::Embedded,
             app_version: env!("CARGO_PKG_VERSION").into(),
             sing_box_version: Some(sing.version),
+            xray_version: xray.as_ref().map(|info| info.version.clone()),
             instance_id: instance,
             paths: paths.clone(),
             app_config: cfg,

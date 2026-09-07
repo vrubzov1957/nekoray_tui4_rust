@@ -8,6 +8,7 @@ pub mod layout;
 pub mod modal;
 pub mod reducer;
 pub mod render;
+mod server_details;
 pub mod state;
 pub mod table;
 pub mod theme;

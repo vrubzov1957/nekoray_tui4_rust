@@ -1,7 +1,7 @@
 use crate::{
     action::{Action, BINDINGS},
     effects, layout, modal,
-    state::{FocusPanel, GraphMode, UiState},
+    state::{FlashSeverity, FocusPanel, GraphMode, UiState},
     table, theme, traffic,
 };
 use neko_domain::{OperationKind, OperationState};
@@ -115,16 +115,11 @@ fn render_server_panel(frame: &mut Frame, state: &mut UiState, area: Rect) {
         &[
             Action::AddServers,
             Action::Paste,
-            Action::Edit,
+            Action::Details,
             Action::Latency,
             Action::Speed,
             Action::Dedupe,
             Action::DropUnavailable,
-            Action::RefreshSubscription,
-            Action::GroupManager,
-            Action::ProfileManager,
-            Action::SystemProxy,
-            Action::Tun,
         ],
     );
     frame.render_widget(
@@ -213,9 +208,9 @@ fn header_line(
         (
             "d",
             if state.service.installed {
-                "Service: installed".to_owned()
+                "Service: [installed]".to_owned()
             } else {
-                "Service: not installed".to_owned()
+                "Service: [not installed]".to_owned()
             },
             state.service.installed,
             theme::GREEN,
@@ -291,24 +286,46 @@ fn header_line(
     (Line::from(spans), background)
 }
 
-fn group_bar_line(width: u16, left: String, subscription: bool) -> Line<'static> {
+fn group_bar_line(width: u16, mut left: String, subscription: bool) -> Line<'static> {
     let mut actions = vec![
         ("[", "prev"),
         ("]", "next"),
         ("G", "groups"),
         ("P", "profiles"),
+        ("N", "new"),
+        ("R", "refresh all"),
         ("?", "help"),
     ];
     if subscription {
         actions.insert(2, ("U", "refresh"));
     }
-    let right = actions
-        .iter()
-        .map(|(key, label)| format!("┤{key}├ {label} "))
-        .collect::<String>();
     let budget = usize::from(width);
+    if unicode_width::UnicodeWidthStr::width(left.as_str()) > budget {
+        left = truncate(&left, budget);
+    }
     let left_width = unicode_width::UnicodeWidthStr::width(left.as_str());
-    let right_width = unicode_width::UnicodeWidthStr::width(right.as_str());
+
+    // Handbook §15.8: collapse low-priority right-side hints one by one instead of making the
+    // whole action strip disappear. The left group/profile/source state remains authoritative.
+    while actions.len() > 2 {
+        let right_width = actions
+            .iter()
+            .map(|(key, label)| {
+                unicode_width::UnicodeWidthStr::width(format!("┤{key}├ {label} ").as_str())
+            })
+            .sum::<usize>();
+        if left_width.saturating_add(right_width).saturating_add(1) <= budget {
+            break;
+        }
+        actions.pop();
+    }
+
+    let right_width = actions
+        .iter()
+        .map(|(key, label)| {
+            unicode_width::UnicodeWidthStr::width(format!("┤{key}├ {label} ").as_str())
+        })
+        .sum::<usize>();
     let show_right = left_width.saturating_add(right_width).saturating_add(1) <= budget;
     let pad = if show_right {
         budget.saturating_sub(left_width + right_width)
@@ -546,10 +563,15 @@ fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {
     }
 
     if let Some(msg) = &state.flash {
+        let color = match state.flash_severity {
+            FlashSeverity::Neutral => theme::MUTED,
+            FlashSeverity::Success => theme::GREEN,
+            FlashSeverity::Error => theme::RED,
+        };
         frame.render_widget(
             Paragraph::new(Line::from(vec![Span::styled(
                 format!(" {msg}"),
-                Style::default().bg(theme::MANTLE).fg(theme::YELLOW),
+                Style::default().bg(theme::MANTLE).fg(color),
             )]))
             .style(Style::default().bg(theme::MANTLE)),
             area,
@@ -561,11 +583,17 @@ fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {
     let mut used = 0usize;
     let budget = usize::from(area.width);
     let version = format!(
-        " sing-box {} ",
+        " sing-box {} · xray {} ",
         state
             .status
             .info
             .sing_box_version
+            .as_deref()
+            .unwrap_or("unresolved"),
+        state
+            .status
+            .info
+            .xray_version
             .as_deref()
             .unwrap_or("unresolved")
     );
@@ -599,10 +627,7 @@ fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {
         ));
         spans.push(Span::styled(
             version,
-            Style::default()
-                .bg(theme::MANTLE)
-                .fg(theme::GREEN)
-                .add_modifier(Modifier::BOLD),
+            Style::default().bg(theme::MANTLE).fg(theme::MUTED),
         ));
     }
     frame.render_widget(

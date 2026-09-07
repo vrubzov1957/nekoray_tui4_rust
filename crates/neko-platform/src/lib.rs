@@ -10,6 +10,7 @@ pub mod paths;
 pub mod process;
 pub mod service;
 pub mod system_proxy;
+pub mod transfer;
 
 pub use config::{AppConfig, EffectsMode, FileLogMode, UpdateChannel};
 pub use identity::{ProcessIdentity, ProcessInstance};

@@ -1,66 +1,134 @@
 use neko_domain::ImportFormat;
 
+const URI_SCHEMES: &[&str] = &[
+    "vless://",
+    "vmess://",
+    "ss://",
+    "trojan://",
+    "socks://",
+    "socks5://",
+    "socks4://",
+    "socks4a://",
+    "tuic://",
+    "hy2://",
+    "hysteria2://",
+    "hysteria://",
+    "wireguard://",
+];
+
+/// Cheap first-stage classifier. It deliberately avoids allocating a lower-cased copy of the
+/// whole subscription: multi-megabyte URI lists are the common path and should stay O(n) with a
+/// tiny constant. Structured parsers and Base64 decoding are deferred to the container stage.
 #[must_use]
 pub fn detect_format(input: &str) -> ImportFormat {
     let trimmed = input.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("happ://") {
+    if trimmed.is_empty() {
+        return ImportFormat::Mixed;
+    }
+    if starts_with_ascii_case_insensitive(trimmed, "happ://") {
         return ImportFormat::Happ;
     }
-    if lower.starts_with("vpn://") || lower.starts_with("amnezia://") {
+    if starts_with_ascii_case_insensitive(trimmed, "vpn://")
+        || starts_with_ascii_case_insensitive(trimmed, "amnezia://")
+    {
         return ImportFormat::Amnezia;
     }
-    if lower.starts_with("vless://")
-        || lower.starts_with("vmess://")
-        || lower.starts_with("ss://")
-        || lower.starts_with("trojan://")
-        || lower.starts_with("socks://")
-        || lower.starts_with("socks5://")
-        || lower.starts_with("socks4://")
-        || lower.starts_with("socks4a://")
-        || lower.starts_with("tuic://")
-        || lower.starts_with("hy2://")
-        || lower.starts_with("hysteria2://")
-        || lower.starts_with("hysteria://")
-        || lower.starts_with("wireguard://")
+    if URI_SCHEMES
+        .iter()
+        .any(|scheme| starts_with_ascii_case_insensitive(trimmed, scheme))
     {
         return ImportFormat::Uri;
     }
+
+    // Happ metadata and Clash/Mihomo markers are cheap textual signatures seen in field imports.
+    // Check these before general mixed-text extraction, but do not run a YAML parser here.
+    if contains_ascii_case_insensitive(trimmed, "#profile-title:")
+        || contains_ascii_case_insensitive(trimmed, "#subscription-userinfo:")
+        || contains_ascii_case_insensitive(trimmed, "#support-url:")
+        || contains_ascii_case_insensitive(trimmed, "#announcement:")
+    {
+        return ImportFormat::Happ;
+    }
+    if contains_ascii_case_insensitive(trimmed, "proxies:")
+        || contains_ascii_case_insensitive(trimmed, "proxy-providers:")
+    {
+        return ImportFormat::ClashYaml;
+    }
+
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        if lower.contains("\"outbounds\"")
-            && (lower.contains("\"type\"") || lower.contains("\"settings\""))
+        if contains_ascii_case_insensitive(trimmed, "\"outbounds\"")
+            && (contains_ascii_case_insensitive(trimmed, "\"type\"")
+                || contains_ascii_case_insensitive(trimmed, "\"settings\""))
         {
-            if lower.contains("\"streamsettings\"") || lower.contains("\"vnext\"") {
+            if contains_ascii_case_insensitive(trimmed, "\"streamsettings\"")
+                || contains_ascii_case_insensitive(trimmed, "\"vnext\"")
+            {
                 return ImportFormat::XrayJson;
             }
             return ImportFormat::SingBoxJson;
         }
         return ImportFormat::NekoJson;
     }
-    if lower.contains("proxies:") || lower.contains("proxy-providers:") {
-        return ImportFormat::ClashYaml;
-    }
+
     if trimmed.lines().any(|line| {
-        let l = line.trim().to_ascii_lowercase();
-        [
-            "vless://",
-            "vmess://",
-            "ss://",
-            "trojan://",
-            "socks://",
-            "socks5://",
-            "socks4://",
-            "socks4a://",
-            "tuic://",
-            "hy2://",
-            "hysteria2://",
-            "hysteria://",
-            "wireguard://",
-        ]
-        .iter()
-        .any(|p| l.starts_with(p))
+        let line = line.trim_start();
+        URI_SCHEMES
+            .iter()
+            .any(|scheme| starts_with_ascii_case_insensitive(line, scheme))
     }) {
         return ImportFormat::Mixed;
     }
     ImportFormat::Base64
+}
+
+#[must_use]
+pub(crate) fn starts_with_ascii_case_insensitive(value: &str, prefix: &str) -> bool {
+    value
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+#[must_use]
+pub(crate) fn contains_ascii_case_insensitive(value: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    value
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_scheme_detection_is_ascii_case_insensitive() {
+        assert_eq!(
+            detect_format("  VLESS://id@example.com:443"),
+            ImportFormat::Uri
+        );
+        assert_eq!(detect_format("HAPP://crypto/abc"), ImportFormat::Happ);
+    }
+
+    #[test]
+    fn structured_markers_are_detected_without_full_parse() {
+        assert_eq!(
+            detect_format("proxies:\n  - name: test\n    type: ss"),
+            ImportFormat::ClashYaml
+        );
+        assert_eq!(
+            detect_format(r#"{"outbounds":[{"type":"vless"}]}"#),
+            ImportFormat::SingBoxJson
+        );
+    }
+
+    #[test]
+    fn large_uri_list_stays_on_the_cheap_uri_path() {
+        let line = "vless://00000000-0000-0000-0000-000000000001@example.com:443?security=tls#x\n";
+        let input = line.repeat(4_000);
+        assert_eq!(detect_format(&input), ImportFormat::Uri);
+    }
 }

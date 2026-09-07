@@ -75,10 +75,7 @@ pub fn server_table<'a>(state: &'a UiState, area: Rect) -> (Table<'a>, usize) {
                 Cell::from(selected_mark),
                 Cell::from(marker),
                 Cell::from(format!("{:>4}", projected + 1)),
-                Cell::from(Line::from(Span::styled(
-                    s.protocol.to_string(),
-                    proto_style,
-                ))),
+                Cell::from(Line::from(Span::styled(protocol_badge(s), proto_style))),
                 Cell::from(format!("{}:{}", s.address, s.port)),
                 Cell::from(stable_table_display_name(
                     s.name.as_ref(),
@@ -113,6 +110,14 @@ pub fn server_table<'a>(state: &'a UiState, area: Rect) -> (Table<'a>, usize) {
         Table::new(rows, widths).header(header).column_spacing(1),
         formatted,
     )
+}
+
+fn protocol_badge(server: &neko_domain::ServerSummary) -> String {
+    let mut label = server.protocol.to_string();
+    if server.required_backend == neko_domain::RequiredBackend::Xray {
+        label.push('x');
+    }
+    label
 }
 
 fn test_result_display(server: &neko_domain::ServerSummary) -> (String, Style) {
@@ -257,8 +262,8 @@ fn responsive_widths(width: u16) -> Vec<Constraint> {
             Constraint::Length(0),
             Constraint::Length(1),
             Constraint::Length(4),
-            Constraint::Length(6),
-            Constraint::Length(16),
+            Constraint::Length(7),
+            Constraint::Length(15),
             Constraint::Min(6),
             Constraint::Length(0),
             Constraint::Length(0),
@@ -269,8 +274,8 @@ fn responsive_widths(width: u16) -> Vec<Constraint> {
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(4),
-            Constraint::Length(6),
-            Constraint::Length(18),
+            Constraint::Length(7),
+            Constraint::Length(17),
             Constraint::Min(6),
             Constraint::Length(12),
             Constraint::Length(0),
@@ -315,7 +320,13 @@ fn human_bytes(v: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{stable_table_display_name, stable_table_name, visible_projection_range};
+    use super::{
+        protocol_badge, stable_table_display_name, stable_table_name, visible_projection_range,
+    };
+    use neko_domain::{
+        GroupId, ProtocolKind, RequiredBackend, ServerId, ServerSummary, TestStatus,
+    };
+    use std::sync::Arc;
 
     #[test]
     fn virtual_rows_are_bounded_by_viewport_not_catalog() {
@@ -357,6 +368,35 @@ mod tests {
             stable_table_display_name("plain", None, Some("ignored")),
             "plain"
         );
+    }
+
+    #[test]
+    fn xray_backend_is_visible_in_protocol_badge() {
+        let summary = ServerSummary {
+            id: ServerId::new(),
+            group_id: GroupId::new(),
+            protocol: ProtocolKind::Vless,
+            required_backend: RequiredBackend::Xray,
+            address: Arc::from("example.com"),
+            port: 443,
+            name: Arc::from("xray-node"),
+            geo_country_code: None,
+            geo_city: None,
+            test_status: TestStatus::Unknown,
+            latency_ms: None,
+            speed_down_mbps: None,
+            speed_up_mbps: None,
+            traffic_up_total: 0,
+            traffic_down_total: 0,
+            sort_order: 0,
+            search_key: Arc::from("xray-node"),
+            update_rev: 1,
+        };
+        assert_eq!(protocol_badge(&summary), "VLESSx");
+
+        let mut sing_box = summary;
+        sing_box.required_backend = RequiredBackend::SingBox;
+        assert_eq!(protocol_badge(&sing_box), "VLESS");
     }
 
     #[test]

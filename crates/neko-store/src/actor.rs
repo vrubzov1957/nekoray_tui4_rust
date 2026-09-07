@@ -1,5 +1,6 @@
 use crate::{
-    SourceImportApplyResult, StoredServer, SubscriptionReplaceResult,
+    ConfigRestorePlan, ConfigRestoreResult, SourceImportApplyResult, StoredServer,
+    SubscriptionReplaceResult,
     groups::{group_kind_from_db, group_kind_to_db},
     migrations::{migrate, now_ms, prepare_migration_backup},
     profiles::{
@@ -12,8 +13,8 @@ use crate::{
 };
 use neko_domain::{
     DesiredRuntime, ErrorCode, GroupId, GroupKind, GroupSummary, Profile, ProfileId, ProfileMode,
-    PublicError, RuleAction, RuleId, RuntimeCompatibility, ServerId, ServerSpec, ServerSummary,
-    SplitRule, Subscription, SubscriptionId, TestStatus,
+    PublicError, RequiredBackend, RuleAction, RuleId, RuntimeCompatibility, ServerId, ServerSpec,
+    ServerSummary, SplitRule, Subscription, SubscriptionId, TestStatus,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, types::Type};
 use std::{
@@ -108,6 +109,10 @@ enum DbMsg {
         expected_revision: u64,
         servers: Vec<StoredServer>,
         reply: Reply<(usize, usize, u64)>,
+    },
+    RestoreConfig {
+        plan: ConfigRestorePlan,
+        reply: Reply<ConfigRestoreResult>,
     },
     ApplySourceImport {
         source_name: String,
@@ -483,6 +488,15 @@ impl DbHandle {
             reply: tx,
         })
         .await?;
+        recv(rx).await
+    }
+
+    pub async fn restore_config(
+        &self,
+        plan: ConfigRestorePlan,
+    ) -> Result<ConfigRestoreResult, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::RestoreConfig { plan, reply: tx }).await?;
         recv(rx).await
     }
 
@@ -948,6 +962,7 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
             reply,
             apply_import(conn, group_id, expected_revision, servers),
         ),
+        DbMsg::RestoreConfig { plan, reply } => send_reply(reply, restore_config(conn, plan)),
         DbMsg::ApplySourceImport {
             source_name,
             source_url,
@@ -1150,6 +1165,21 @@ fn protocol_from_db(value: &str) -> rusqlite::Result<neko_domain::ProtocolKind> 
         "tuic" => Ok(ProtocolKind::Tuic),
         "socks" => Ok(ProtocolKind::Socks),
         other => Err(invalid_db(format!("unknown protocol {other}"))),
+    }
+}
+
+fn backend_to_db(value: RequiredBackend) -> &'static str {
+    match value {
+        RequiredBackend::SingBox => "sing_box",
+        RequiredBackend::Xray => "xray",
+    }
+}
+
+fn backend_from_db(value: &str) -> rusqlite::Result<RequiredBackend> {
+    match value {
+        "sing_box" => Ok(RequiredBackend::SingBox),
+        "xray" => Ok(RequiredBackend::Xray),
+        _ => Err(invalid_db("invalid runtime backend")),
     }
 }
 
@@ -1573,31 +1603,32 @@ fn mark_subscription_result(
 
 fn row_summary(row: &Row<'_>) -> rusqlite::Result<ServerSummary> {
     let port_raw: i64 = row.get(3)?;
-    let latency: Option<i64> = row.get(9)?;
-    let up: i64 = row.get(12)?;
-    let down: i64 = row.get(13)?;
+    let latency: Option<i64> = row.get(10)?;
+    let up: i64 = row.get(13)?;
+    let down: i64 = row.get(14)?;
     Ok(ServerSummary {
         id: parse_id(row.get::<_, String>(0)?)?,
         group_id: parse_id(row.get::<_, String>(1)?)?,
         protocol: protocol_from_db(&row.get::<_, String>(2)?)?,
-        address: row.get::<_, String>(4)?.into(),
+        required_backend: backend_from_db(&row.get::<_, String>(4)?)?,
+        address: row.get::<_, String>(5)?.into(),
         port: u16::try_from(port_raw).map_err(|_| invalid_db("invalid server port"))?,
-        name: row.get::<_, String>(5)?.into(),
-        geo_country_code: row.get::<_, Option<String>>(6)?.map(Into::into),
-        geo_city: row.get::<_, Option<String>>(7)?.map(Into::into),
-        test_status: test_status_from_db(&row.get::<_, String>(8)?)?,
+        name: row.get::<_, String>(6)?.into(),
+        geo_country_code: row.get::<_, Option<String>>(7)?.map(Into::into),
+        geo_city: row.get::<_, Option<String>>(8)?.map(Into::into),
+        test_status: test_status_from_db(&row.get::<_, String>(9)?)?,
         latency_ms: latency.and_then(|v| u32::try_from(v).ok()),
-        speed_down_mbps: row.get(10)?,
-        speed_up_mbps: row.get(11)?,
+        speed_down_mbps: row.get(11)?,
+        speed_up_mbps: row.get(12)?,
         traffic_up_total: u64::try_from(up).unwrap_or_default(),
         traffic_down_total: u64::try_from(down).unwrap_or_default(),
-        sort_order: row.get(14)?,
-        search_key: row.get::<_, String>(15)?.into(),
-        update_rev: u64::try_from(row.get::<_, i64>(16)?).unwrap_or_default(),
+        sort_order: row.get(15)?,
+        search_key: row.get::<_, String>(16)?.into(),
+        update_rev: u64::try_from(row.get::<_, i64>(17)?).unwrap_or_default(),
     })
 }
 
-const SUMMARY_COLUMNS: &str = "id,group_id,protocol,port,address,name,geo_country_code,geo_city,test_status,latency_ms,speed_down_mbps,speed_up_mbps,traffic_up_total,traffic_down_total,sort_order,search_key,update_rev";
+const SUMMARY_COLUMNS: &str = "id,group_id,protocol,port,runtime_backend,address,name,geo_country_code,geo_city,test_status,latency_ms,speed_down_mbps,speed_up_mbps,traffic_up_total,traffic_down_total,sort_order,search_key,update_rev";
 
 fn list_summaries(
     conn: &Connection,
@@ -1624,13 +1655,13 @@ fn get_server(conn: &Connection, server_id: ServerId) -> Result<Option<StoredSer
     );
     conn.query_row(&sql, [server_id.to_string()], |row| {
         let summary = row_summary(row)?;
-        let spec_json: String = row.get(17)?;
+        let spec_json: String = row.get(18)?;
         let spec: ServerSpec = serde_json::from_str(&spec_json).map_err(|err| {
-            rusqlite::Error::FromSqlConversionFailure(17, Type::Text, Box::new(err))
+            rusqlite::Error::FromSqlConversionFailure(18, Type::Text, Box::new(err))
         })?;
-        let canonical_uri: Option<String> = row.get(18)?;
-        let dedupe_key: String = row.get(19)?;
-        let meta: Option<String> = row.get(20)?;
+        let canonical_uri: Option<String> = row.get(19)?;
+        let dedupe_key: String = row.get(20)?;
+        let meta: Option<String> = row.get(21)?;
         let compatibility = meta
             .as_deref()
             .and_then(read_compatibility)
@@ -1672,9 +1703,9 @@ fn insert_server(tx: &Transaction<'_>, server: &StoredServer) -> Result<usize, P
     let meta_json = compatibility_json(&server.compatibility)?;
     let now = now_ms();
     tx.execute(
-        "INSERT OR IGNORE INTO servers(id,group_id,protocol,address,port,name,geo_country_code,geo_city,dedupe_schema,dedupe_key,sort_order,test_status,latency_ms,speed_down_mbps,speed_up_mbps,traffic_up_total,traffic_down_total,search_key,update_rev,spec_schema_version,spec_json,canonical_uri,source_meta_json,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,1,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,1,?19,?20,?21,?22,?22)",
+        "INSERT OR IGNORE INTO servers(id,group_id,protocol,runtime_backend,address,port,name,geo_country_code,geo_city,dedupe_schema,dedupe_key,sort_order,test_status,latency_ms,speed_down_mbps,speed_up_mbps,traffic_up_total,traffic_down_total,search_key,update_rev,spec_schema_version,spec_json,canonical_uri,source_meta_json,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,1,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,1,?20,?21,?22,?23,?23)",
         params![
-            server.summary.id.to_string(), server.summary.group_id.to_string(), protocol_to_db(server.summary.protocol), server.summary.address.as_ref(), i64::from(server.summary.port), server.summary.name.as_ref(), server.summary.geo_country_code.as_deref(), server.summary.geo_city.as_deref(), server.dedupe_key, server.summary.sort_order, test_status_to_db(server.summary.test_status), server.summary.latency_ms.map(i64::from), server.summary.speed_down_mbps, server.summary.speed_up_mbps, i64::try_from(server.summary.traffic_up_total).unwrap_or(i64::MAX), i64::try_from(server.summary.traffic_down_total).unwrap_or(i64::MAX), server.summary.search_key.as_ref(), i64::try_from(server.summary.update_rev).unwrap_or(i64::MAX), spec_json, server.canonical_uri, meta_json, now
+            server.summary.id.to_string(), server.summary.group_id.to_string(), protocol_to_db(server.summary.protocol), backend_to_db(server.summary.required_backend), server.summary.address.as_ref(), i64::from(server.summary.port), server.summary.name.as_ref(), server.summary.geo_country_code.as_deref(), server.summary.geo_city.as_deref(), server.dedupe_key, server.summary.sort_order, test_status_to_db(server.summary.test_status), server.summary.latency_ms.map(i64::from), server.summary.speed_down_mbps, server.summary.speed_up_mbps, i64::try_from(server.summary.traffic_up_total).unwrap_or(i64::MAX), i64::try_from(server.summary.traffic_down_total).unwrap_or(i64::MAX), server.summary.search_key.as_ref(), i64::try_from(server.summary.update_rev).unwrap_or(i64::MAX), spec_json, server.canonical_uri, meta_json, now
         ],
     ).map_err(db_error)
 }
@@ -1709,6 +1740,240 @@ fn apply_import(
     };
     tx.commit().map_err(db_error)?;
     Ok((inserted, duplicates, revision))
+}
+
+fn restore_config(
+    conn: &mut Connection,
+    mut plan: ConfigRestorePlan,
+) -> Result<ConfigRestoreResult, PublicError> {
+    if plan.groups.is_empty() || plan.profiles.is_empty() {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "configuration backup must contain at least one group and profile",
+        ));
+    }
+
+    let mut group_ids = HashSet::new();
+    let mut server_ids = HashSet::new();
+    let mut subscription_ids = HashSet::new();
+    let mut server_group = HashMap::new();
+    let mut subscription_count = 0usize;
+    let mut server_count = 0usize;
+    for group in &mut plan.groups {
+        if group.name.trim().is_empty() || !group_ids.insert(group.id) {
+            return Err(PublicError::new(
+                ErrorCode::InvalidArgument,
+                "configuration backup contains an empty or duplicate group",
+            ));
+        }
+        match (group.kind, group.subscription.as_ref()) {
+            (GroupKind::Subscription, Some(subscription)) => {
+                let source_type = subscription.source_type.trim();
+                if subscription.url.trim().is_empty()
+                    || !matches!(source_type, "auto" | "file" | "http")
+                    || !subscription_ids.insert(subscription.id)
+                {
+                    return Err(PublicError::new(
+                        ErrorCode::InvalidArgument,
+                        "configuration backup contains an invalid subscription",
+                    ));
+                }
+                subscription_count = subscription_count.saturating_add(1);
+            }
+            (GroupKind::Subscription, None) => {
+                return Err(PublicError::new(
+                    ErrorCode::InvalidArgument,
+                    "subscription group is missing subscription settings",
+                ));
+            }
+            (GroupKind::Manual, Some(_)) => {
+                return Err(PublicError::new(
+                    ErrorCode::InvalidArgument,
+                    "manual group cannot carry subscription settings",
+                ));
+            }
+            (GroupKind::Manual, None) => {}
+        }
+        let mut dedupe_keys = HashSet::new();
+        for server in &mut group.servers {
+            if !server_ids.insert(server.summary.id)
+                || server.dedupe_key.trim().is_empty()
+                || !dedupe_keys.insert(server.dedupe_key.clone())
+            {
+                return Err(PublicError::new(
+                    ErrorCode::InvalidArgument,
+                    "configuration backup contains duplicate or invalid servers",
+                ));
+            }
+            server.summary.group_id = group.id;
+            server_group.insert(server.summary.id, group.id);
+            server_count = server_count.saturating_add(1);
+        }
+    }
+    if !group_ids.contains(&plan.current_group_id) {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "configuration backup current group does not exist",
+        ));
+    }
+
+    let mut profile_ids = HashSet::new();
+    let mut rule_ids = HashSet::new();
+    let mut active_profile_id = None;
+    let mut rule_count = 0usize;
+    for restored in &mut plan.profiles {
+        let profile = &restored.profile;
+        if profile.name.trim().is_empty() || !profile_ids.insert(profile.id) {
+            return Err(PublicError::new(
+                ErrorCode::InvalidArgument,
+                "configuration backup contains an empty or duplicate profile",
+            ));
+        }
+        if profile.active && active_profile_id.replace(profile.id).is_some() {
+            return Err(PublicError::new(
+                ErrorCode::InvalidArgument,
+                "configuration backup contains more than one active profile",
+            ));
+        }
+        if let Some(group_id) = profile.selected_group_id
+            && !group_ids.contains(&group_id)
+        {
+            return Err(PublicError::new(
+                ErrorCode::InvalidArgument,
+                "profile selection references a missing group",
+            ));
+        }
+        if let Some(server_id) = profile.selected_server_id {
+            let Some(group_id) = server_group.get(&server_id).copied() else {
+                return Err(PublicError::new(
+                    ErrorCode::InvalidArgument,
+                    "profile selection references a missing server",
+                ));
+            };
+            if profile.selected_group_id != Some(group_id) {
+                return Err(PublicError::new(
+                    ErrorCode::InvalidArgument,
+                    "profile server selection belongs to a different group",
+                ));
+            }
+        }
+        for rule in &mut restored.rules {
+            if rule.value.trim().is_empty() || !rule_ids.insert(rule.id) {
+                return Err(PublicError::new(
+                    ErrorCode::InvalidArgument,
+                    "configuration backup contains an empty or duplicate split rule",
+                ));
+            }
+            rule.profile_id = profile.id;
+            rule_count = rule_count.saturating_add(1);
+        }
+    }
+    let Some(active_profile_id) = active_profile_id else {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "configuration backup must contain one active profile",
+        ));
+    };
+
+    let tx = conn.transaction().map_err(db_error)?;
+    tx.execute("DELETE FROM split_rules", [])
+        .map_err(db_error)?;
+    tx.execute("DELETE FROM profiles", []).map_err(db_error)?;
+    tx.execute("DELETE FROM servers", []).map_err(db_error)?;
+    tx.execute("DELETE FROM subscriptions", [])
+        .map_err(db_error)?;
+    tx.execute("DELETE FROM groups", []).map_err(db_error)?;
+    let now = now_ms();
+
+    for (index, group) in plan.groups.iter().enumerate() {
+        let sort_order = i64::try_from(index).unwrap_or(i64::MAX).saturating_mul(10);
+        tx.execute(
+            "INSERT INTO groups(id,name,kind,revision,traffic_up_total,traffic_down_total,created_at,updated_at,sort_order) VALUES(?1,?2,?3,1,0,0,?4,?4,?5)",
+            params![
+                group.id.to_string(),
+                group.name.trim(),
+                group_kind_to_db(group.kind),
+                now,
+                sort_order
+            ],
+        )
+        .map_err(db_error)?;
+        if let Some(subscription) = &group.subscription {
+            tx.execute(
+                "INSERT INTO subscriptions(id,group_id,url,source_type,enabled,user_agent,source_rev,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,1,?7,?7)",
+                params![
+                    subscription.id.to_string(),
+                    group.id.to_string(),
+                    subscription.url.trim(),
+                    subscription.source_type.trim(),
+                    if subscription.enabled { 1i64 } else { 0i64 },
+                    subscription.user_agent.as_deref(),
+                    now
+                ],
+            )
+            .map_err(db_error)?;
+        }
+        for server in &group.servers {
+            if insert_server(&tx, server)? != 1 {
+                return Err(PublicError::new(
+                    ErrorCode::InvalidArgument,
+                    "configuration backup server could not be restored uniquely",
+                ));
+            }
+        }
+    }
+
+    for restored in &plan.profiles {
+        let profile = &restored.profile;
+        tx.execute(
+            "INSERT INTO profiles(id,name,mode,selected_group_id,selected_server_id,final_outbound,active,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)",
+            params![
+                profile.id.to_string(),
+                profile.name.trim(),
+                profile_mode_to_db(profile.mode),
+                profile.selected_group_id.map(|id| id.to_string()),
+                profile.selected_server_id.map(|id| id.to_string()),
+                rule_action_to_db(profile.final_outbound),
+                if profile.active { 1i64 } else { 0i64 },
+                now
+            ],
+        )
+        .map_err(db_error)?;
+        for rule in &restored.rules {
+            tx.execute(
+                "INSERT INTO split_rules(id,profile_id,action,kind,value,enabled,sort_order,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)",
+                params![
+                    rule.id.to_string(),
+                    profile.id.to_string(),
+                    rule_action_to_db(rule.action),
+                    rule_kind_to_db(rule.kind),
+                    rule.value.trim(),
+                    if rule.enabled { 1i64 } else { 0i64 },
+                    rule.sort_order,
+                    now
+                ],
+            )
+            .map_err(db_error)?;
+        }
+    }
+    tx.execute(
+        "UPDATE app_state SET current_group_id=?1,current_profile_id=?2,updated_at=?3 WHERE id=1",
+        params![
+            plan.current_group_id.to_string(),
+            active_profile_id.to_string(),
+            now
+        ],
+    )
+    .map_err(db_error)?;
+    tx.commit().map_err(db_error)?;
+
+    Ok(ConfigRestoreResult {
+        groups: plan.groups.len(),
+        servers: server_count,
+        subscriptions: subscription_count,
+        profiles: plan.profiles.len(),
+        rules: rule_count,
+    })
 }
 
 fn apply_source_import(
@@ -1996,8 +2261,8 @@ fn update_existing_server(tx: &Transaction<'_>, server: &StoredServer) -> Result
     })?;
     let meta_json = compatibility_json(&server.compatibility)?;
     tx.execute(
-        "UPDATE servers SET protocol=?1,address=?2,port=?3,name=?4,geo_country_code=?5,geo_city=?6,sort_order=?7,test_status=?8,latency_ms=?9,speed_down_mbps=?10,speed_up_mbps=?11,traffic_up_total=?12,traffic_down_total=?13,search_key=?14,update_rev=update_rev+1,spec_schema_version=1,spec_json=?15,canonical_uri=?16,source_meta_json=?17,updated_at=?18 WHERE id=?19",
-        params![protocol_to_db(server.summary.protocol),server.summary.address.as_ref(),i64::from(server.summary.port),server.summary.name.as_ref(),server.summary.geo_country_code.as_deref(),server.summary.geo_city.as_deref(),server.summary.sort_order,test_status_to_db(server.summary.test_status),server.summary.latency_ms.map(i64::from),server.summary.speed_down_mbps,server.summary.speed_up_mbps,i64::try_from(server.summary.traffic_up_total).unwrap_or(i64::MAX),i64::try_from(server.summary.traffic_down_total).unwrap_or(i64::MAX),server.summary.search_key.as_ref(),spec_json,server.canonical_uri,meta_json,now_ms(),server.summary.id.to_string()],
+        "UPDATE servers SET protocol=?1,runtime_backend=?2,address=?3,port=?4,name=?5,geo_country_code=?6,geo_city=?7,sort_order=?8,test_status=?9,latency_ms=?10,speed_down_mbps=?11,speed_up_mbps=?12,traffic_up_total=?13,traffic_down_total=?14,search_key=?15,update_rev=update_rev+1,spec_schema_version=1,spec_json=?16,canonical_uri=?17,source_meta_json=?18,updated_at=?19 WHERE id=?20",
+        params![protocol_to_db(server.summary.protocol),backend_to_db(server.summary.required_backend),server.summary.address.as_ref(),i64::from(server.summary.port),server.summary.name.as_ref(),server.summary.geo_country_code.as_deref(),server.summary.geo_city.as_deref(),server.summary.sort_order,test_status_to_db(server.summary.test_status),server.summary.latency_ms.map(i64::from),server.summary.speed_down_mbps,server.summary.speed_up_mbps,i64::try_from(server.summary.traffic_up_total).unwrap_or(i64::MAX),i64::try_from(server.summary.traffic_down_total).unwrap_or(i64::MAX),server.summary.search_key.as_ref(),spec_json,server.canonical_uri,meta_json,now_ms(),server.summary.id.to_string()],
     ).map_err(db_error)?;
     Ok(())
 }
@@ -2928,6 +3193,89 @@ mod tests {
         assert!(renamed.group_created);
         assert_ne!(renamed.group_id, first.group_id);
         assert_eq!(renamed.inserted, 1);
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn full_config_restore_replaces_config_in_one_database_transaction() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-restore-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let old_group = db.list_groups().await.expect("groups").remove(0);
+
+        let group_id = GroupId::new();
+        let server = test_stored_server(group_id, 1180);
+        let server_id = server.summary.id;
+        let profile_id = ProfileId::new();
+        let profile = Profile {
+            id: profile_id,
+            name: "Restored".into(),
+            mode: ProfileMode::GlobalProxy,
+            selected_group_id: Some(group_id),
+            selected_server_id: Some(server_id),
+            final_outbound: RuleAction::Proxy,
+            active: true,
+        };
+        let rule = SplitRule {
+            id: RuleId::new(),
+            profile_id,
+            action: RuleAction::Proxy,
+            kind: neko_domain::RuleKind::Suffix,
+            value: "example.com".into(),
+            enabled: true,
+            sort_order: 0,
+        };
+        let restored = db
+            .restore_config(ConfigRestorePlan {
+                current_group_id: group_id,
+                groups: vec![crate::RestoreGroup {
+                    id: group_id,
+                    name: "Restored group".into(),
+                    kind: GroupKind::Manual,
+                    subscription: None,
+                    servers: vec![server],
+                }],
+                profiles: vec![crate::RestoreProfile {
+                    profile,
+                    rules: vec![rule],
+                }],
+            })
+            .await
+            .expect("restore config");
+
+        assert_eq!(restored.groups, 1);
+        assert_eq!(restored.servers, 1);
+        assert_eq!(restored.profiles, 1);
+        assert_eq!(restored.rules, 1);
+        assert_eq!(
+            db.current_group().await.expect("current group"),
+            Some(group_id)
+        );
+        let groups = db.list_groups().await.expect("restored groups");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].id, group_id);
+        assert_ne!(groups[0].id, old_group.id);
+        let (_, rows) = db
+            .list_summaries(group_id)
+            .await
+            .expect("restored summaries");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, server_id);
+        let profiles = db.list_profiles().await.expect("restored profiles");
+        assert_eq!(profiles.len(), 1);
+        assert!(profiles[0].active);
+        assert_eq!(profiles[0].selected_server_id, Some(server_id));
+        assert_eq!(
+            db.list_split_rules(profile_id)
+                .await
+                .expect("restored rules")
+                .len(),
+            1
+        );
 
         drop(db);
         let _ = std::fs::remove_file(path);

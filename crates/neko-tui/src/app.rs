@@ -2,8 +2,8 @@ use crate::{
     action::Action,
     input::map_key,
     reducer::reduce_local,
-    render,
-    state::{BackendTransitionRequest, GraphMode, ModalState, UiState},
+    render, server_details,
+    state::{BackendTransitionRequest, FlashSeverity, GraphMode, ModalState, UiState},
 };
 use crossterm::{
     event::{self, Event as CEvent, KeyCode, KeyModifiers},
@@ -204,6 +204,7 @@ fn is_backend_action(action: Action) -> bool {
             | Action::CopyServerUri
             | Action::CopyGroupUris
             | Action::ExportJson
+            | Action::ImportJson
             | Action::Latency
             | Action::LatencyAll
             | Action::Speed
@@ -239,7 +240,7 @@ fn perform_action(
             if state.selected_id != Some(id) {
                 rt.block_on(client.select_server(id))?;
                 state.selected_id = Some(id);
-                state.set_flash("selection saved · press Enter again to connect".into());
+                state.set_notice("selection saved · press Enter again to connect".into());
             } else {
                 let active_primary = state
                     .primary_connection()
@@ -281,24 +282,14 @@ fn perform_action(
         }
         Action::Details => {
             if let Some(id) = state.cursor_id {
-                let d = rt.block_on(client.server_details(id))?;
+                let details = rt.block_on(client.server_details(id))?;
+                let title = details.summary.name.to_string();
+                let body = server_details::format(&details);
                 state.modal = Some(ModalState::ServerDetails {
-                    title: d.summary.name.to_string(),
-                    body: format!(
-                        "ID: {}\nProtocol: {}\nEndpoint: {}:{}\nCompatibility: {:?}\nTest: {:?}\nTraffic: ↑{} ↓{}\nCanonical URI: {}\n\nNormalized spec (secret fields are redacted in Debug):\n{:#?}",
-                        d.summary.id,
-                        d.summary.protocol,
-                        d.summary.address,
-                        d.summary.port,
-                        d.compatibility,
-                        d.summary.test_status,
-                        d.summary.traffic_up_total,
-                        d.summary.traffic_down_total,
-                        d.canonical_uri
-                            .as_deref()
-                            .unwrap_or("not losslessly representable as URI"),
-                        d.spec,
-                    ),
+                    server_id: id,
+                    title,
+                    body,
+                    canonical_uri: details.canonical_uri,
                 });
             }
         }
@@ -333,23 +324,40 @@ fn perform_action(
         }
         Action::ExportJson => {
             let json = rt.block_on(client.export_json_v1())?;
-            neko_platform::clipboard::write_text(&json)?;
+            let path = neko_platform::transfer::save_private_json_export(&json)?;
+            let clipboard = neko_platform::clipboard::write_text(&json);
+            let copy_status = if clipboard.is_ok() {
+                " · copied to clipboard"
+            } else {
+                " · clipboard unavailable"
+            };
             state.set_flash(format!(
-                "JSON v1 copied to clipboard · {} bytes",
-                json.len()
+                "config backup saved: {}{} · contains credentials",
+                path.display(),
+                copy_status
             ));
+        }
+        Action::ImportJson => {
+            let clipboard = neko_platform::clipboard::read_text()?;
+            let source = neko_platform::transfer::read_json_import_source(&clipboard)?;
+            let bytes = source.contents.len();
+            state.modal = Some(ModalState::ConfigImportConfirm {
+                source: source.label,
+                json: source.contents,
+                bytes,
+            });
         }
         Action::Latency => {
             if let Some(id) = active_test_operation(state, Action::Latency) {
                 let operation = rt.block_on(client.cancel_operation(id))?;
                 upsert_operation(state, operation);
-                state.set_flash("latency test cancelled".into());
+                state.set_notice("latency test cancelled".into());
             } else {
                 let operation = rt.block_on(
                     client.start_latency_current_from(state.cursor_id, test_order(state.sort)),
                 )?;
                 upsert_operation(state, operation.clone());
-                state.set_flash(format!(
+                state.set_notice(format!(
                     "latency test started from cursor · {}",
                     operation.id
                 ));
@@ -359,35 +367,35 @@ fn perform_action(
             if let Some(id) = active_test_operation(state, Action::LatencyAll) {
                 let operation = rt.block_on(client.cancel_operation(id))?;
                 upsert_operation(state, operation);
-                state.set_flash("latency test cancelled".into());
+                state.set_notice("latency test cancelled".into());
             } else {
                 let operation = rt.block_on(client.start_latency_all())?;
                 upsert_operation(state, operation.clone());
-                state.set_flash(format!("latency all started · {}", operation.id));
+                state.set_notice(format!("latency all started · {}", operation.id));
             }
         }
         Action::Speed => {
             if let Some(id) = active_test_operation(state, Action::Speed) {
                 let operation = rt.block_on(client.cancel_operation(id))?;
                 upsert_operation(state, operation);
-                state.set_flash("speed test cancelled".into());
+                state.set_notice("speed test cancelled".into());
             } else {
                 let operation = rt.block_on(
                     client.start_speed_current_from(state.cursor_id, test_order(state.sort)),
                 )?;
                 upsert_operation(state, operation.clone());
-                state.set_flash(format!("speed test started from cursor · {}", operation.id));
+                state.set_notice(format!("speed test started from cursor · {}", operation.id));
             }
         }
         Action::SpeedAll => {
             if let Some(id) = active_test_operation(state, Action::SpeedAll) {
                 let operation = rt.block_on(client.cancel_operation(id))?;
                 upsert_operation(state, operation);
-                state.set_flash("speed test cancelled".into());
+                state.set_notice("speed test cancelled".into());
             } else {
                 let operation = rt.block_on(client.start_speed_all())?;
                 upsert_operation(state, operation.clone());
-                state.set_flash(format!("speed all started · {}", operation.id));
+                state.set_notice(format!("speed all started · {}", operation.id));
             }
         }
         Action::Dedupe => {
@@ -510,13 +518,14 @@ fn perform_action(
             let diag = rt.block_on(client.diagnostics())?;
             state.modal = Some(ModalState::Info {
                 body: format!(
-                    "Mode: {:?}\nApp: {}\nAPI: {}.{}\nBackend: {}\nsing-box: {}\nRuntime: {:?}\nPrimary: {}\nAUX: {}\nTUN: {:?}\nSystem proxy: {:?}\nCatalog: {} rows / rev {}\nDB queue: {}\nEvent seq/replay: {}/{}\nRendered rows last frame: {}",
+                    "Mode: {:?}\nApp: {}\nAPI: {}.{}\nBackend: {}\nsing-box: {}\nXray: {}\nRuntime: {:?}\nPrimary: {}\nAUX: {}\nTUN: {:?}\nSystem proxy: {:?}\nCatalog: {} rows / rev {}\nDB queue: {}\nEvent seq/replay: {}/{}\nRendered rows last frame: {}",
                     info.mode,
                     info.app_version,
                     info.api_major,
                     info.api_minor,
                     info.instance_id,
                     info.sing_box_version.as_deref().unwrap_or("unresolved"),
+                    info.xray_version.as_deref().unwrap_or("unresolved"),
                     state.runtime.applied.status,
                     state
                         .primary_connection()
@@ -552,13 +561,13 @@ fn perform_action(
             if let Some(id) = state.status.current_group_id {
                 let operation = rt.block_on(client.start_refresh_subscription(id))?;
                 upsert_operation(state, operation.clone());
-                state.set_flash(format!("subscription refresh started · {}", operation.id));
+                state.set_notice(format!("subscription refresh started · {}", operation.id));
             }
         }
         Action::RefreshAll => {
             let operation = rt.block_on(client.start_refresh_all_subscriptions())?;
             upsert_operation(state, operation.clone());
-            state.set_flash(format!("refresh all started · {}", operation.id));
+            state.set_notice(format!("refresh all started · {}", operation.id));
         }
         _ => {}
     }
@@ -716,9 +725,50 @@ fn handle_modal_key(
         || (key.code == KeyCode::Enter
             && matches!(
                 &modal,
-                ModalState::ImportPreview { .. } | ModalState::ConfirmDelete
+                ModalState::ImportPreview { .. }
+                    | ModalState::ConfigImportConfirm { .. }
+                    | ModalState::ConfirmDelete
             ));
     match &mut modal {
+        ModalState::ServerDetails {
+            server_id,
+            canonical_uri,
+            ..
+        } => {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    let Some(uri) = canonical_uri.as_deref() else {
+                        state.modal = Some(ModalState::Error {
+                            message: "this normalized server has no lossless canonical URI to copy"
+                                .into(),
+                        });
+                        return Ok(true);
+                    };
+                    if let Err(error) = neko_platform::clipboard::write_text(uri) {
+                        state.modal = Some(ModalState::Error {
+                            message: error.message,
+                        });
+                        return Ok(true);
+                    }
+                    state.set_flash("canonical server URI copied".into());
+                }
+                KeyCode::Char('e') | KeyCode::Char('E') => {
+                    let input = canonical_uri.clone().unwrap_or_default();
+                    state.modal = Some(ModalState::EditServer {
+                        server_id: *server_id,
+                        input,
+                    });
+                    return Ok(true);
+                }
+                KeyCode::Char('D') | KeyCode::Delete => {
+                    state.cursor_id = Some(*server_id);
+                    state.modal = Some(ModalState::ConfirmDelete);
+                    return Ok(true);
+                }
+                _ => {}
+            }
+            state.modal = Some(modal);
+        }
         ModalState::AddServers {
             input, source_kind, ..
         } => {
@@ -833,6 +883,32 @@ fn handle_modal_key(
                 }
             }
             state.modal = Some(modal);
+        }
+        ModalState::ConfigImportConfirm { json, .. } if submit || key.code == KeyCode::Enter => {
+            let result = match rt.block_on(client.import_json_v1(json.clone())) {
+                Ok(result) => result,
+                Err(error) => {
+                    state.modal = Some(ModalState::Error {
+                        message: error.message,
+                    });
+                    return Ok(true);
+                }
+            };
+            let bootstrap = rt.block_on(client.bootstrap())?;
+            let service = state.service.clone();
+            let mut fresh = UiState::from_bootstrap(bootstrap);
+            fresh.service = service;
+            *state = fresh;
+            let restart = if result.restart_required {
+                " · restart backend to apply restored settings"
+            } else {
+                ""
+            };
+            state.set_flash(format!(
+                "config restored · {} groups · {} servers · {} profiles · {} rules{}",
+                result.groups, result.servers, result.profiles, result.rules, restart
+            ));
+            return Ok(true);
         }
         ModalState::ImportPreview { token, .. } if key.code == KeyCode::Enter => {
             let Some(group) = state.status.current_group_id else {
@@ -1425,8 +1501,15 @@ fn apply_backend_event(
                 .message
                 .clone()
                 .unwrap_or_else(|| format!("{:?}", snapshot.state));
+            let severity = match snapshot.state {
+                OperationState::Finished => FlashSeverity::Success,
+                OperationState::Failed => FlashSeverity::Error,
+                OperationState::Cancelled | OperationState::Pending | OperationState::Running => {
+                    FlashSeverity::Neutral
+                }
+            };
             upsert_operation(state, snapshot);
-            state.set_flash(message);
+            state.set_flash_with_severity(message, severity);
         }
         Event::TrafficSample { scope, sample } => state.traffic.push(scope, sample),
         Event::LogBatch { entries, .. } => {
@@ -1528,6 +1611,7 @@ fn apply_backend_event(
                 let graph = state.graph;
                 let service = state.service.clone();
                 let flash = state.flash.clone();
+                let flash_severity = state.flash_severity;
                 let flash_expires_at = state.flash_expires_at;
                 let backend_transition = state.backend_transition;
                 *state = UiState::from_bootstrap(b);
@@ -1535,6 +1619,7 @@ fn apply_backend_event(
                 state.graph = graph;
                 state.service = rt.block_on(client.service_status()).unwrap_or(service);
                 state.flash = flash;
+                state.flash_severity = flash_severity;
                 state.flash_expires_at = flash_expires_at;
                 state.backend_transition = backend_transition;
             }
@@ -1544,6 +1629,7 @@ fn apply_backend_event(
 }
 
 fn show_error(state: &mut UiState, err: neko_domain::PublicError) {
+    state.set_error_flash(err.message.clone());
     if err.code == ErrorCode::TunAuthorizationRequired {
         state.modal = Some(ModalState::TunAuthorization {
             message: err.message,

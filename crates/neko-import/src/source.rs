@@ -71,8 +71,9 @@ pub fn decode_text_bytes(bytes: &[u8], limits: SourceLimits) -> Result<DecodedTe
         (decode_utf16(&bytes[2..], true)?, "utf-16le")
     } else if bytes.starts_with(&[0xFE, 0xFF]) {
         (decode_utf16(&bytes[2..], false)?, "utf-16be")
-    } else if let Ok(text) = std::str::from_utf8(bytes) {
-        (text.to_owned(), "utf-8")
+    // BOM-less UTF-16 containing only ASCII code points is also byte-valid UTF-8 because NUL
+    // is legal in UTF-8. Detect the strong alternating-NUL signature before the UTF-8 fast path;
+    // otherwise short field configs such as `ss://` are misclassified as binary later.
     } else if let Some(little_endian) = likely_utf16(bytes) {
         (
             decode_utf16(bytes, little_endian)?,
@@ -82,6 +83,8 @@ pub fn decode_text_bytes(bytes: &[u8], limits: SourceLimits) -> Result<DecodedTe
                 "utf-16be-heuristic"
             },
         )
+    } else if let Ok(text) = std::str::from_utf8(bytes) {
+        (text.to_owned(), "utf-8")
     } else {
         decode_legacy_text(bytes)?
     };

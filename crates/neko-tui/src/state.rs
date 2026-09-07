@@ -32,6 +32,13 @@ pub enum ServerSort {
     Traffic,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlashSeverity {
+    Neutral,
+    Success,
+    Error,
+}
+
 #[derive(Debug, Clone)]
 pub struct TrafficHistory {
     pub primary: VecDeque<TrafficPoint>,
@@ -172,8 +179,10 @@ pub enum ModalState {
         title: String,
     },
     ServerDetails {
+        server_id: ServerId,
         title: String,
         body: String,
+        canonical_uri: Option<String>,
     },
     EditServer {
         server_id: ServerId,
@@ -237,6 +246,11 @@ pub enum ModalState {
         duplicates: usize,
         warnings: Vec<String>,
     },
+    ConfigImportConfirm {
+        source: String,
+        json: String,
+        bytes: usize,
+    },
     TunAuthorization {
         message: String,
     },
@@ -279,6 +293,7 @@ pub struct UiState {
     pub traffic: TrafficHistory,
     pub modal: Option<ModalState>,
     pub flash: Option<String>,
+    pub flash_severity: FlashSeverity,
     pub flash_expires_at: Option<Instant>,
     pub rows_formatted_this_frame: usize,
     pub projection_dirty: bool,
@@ -317,6 +332,7 @@ impl UiState {
             traffic: TrafficHistory::new(),
             modal: None,
             flash: None,
+            flash_severity: FlashSeverity::Neutral,
             flash_expires_at: None,
             rows_formatted_this_frame: 0,
             projection_dirty: false,
@@ -328,7 +344,20 @@ impl UiState {
     }
 
     pub fn set_flash(&mut self, message: String) {
+        self.set_flash_with_severity(message, FlashSeverity::Success);
+    }
+
+    pub fn set_notice(&mut self, message: String) {
+        self.set_flash_with_severity(message, FlashSeverity::Neutral);
+    }
+
+    pub fn set_error_flash(&mut self, message: String) {
+        self.set_flash_with_severity(message, FlashSeverity::Error);
+    }
+
+    pub fn set_flash_with_severity(&mut self, message: String, severity: FlashSeverity) {
         self.flash = Some(message);
+        self.flash_severity = severity;
         self.flash_expires_at = Some(Instant::now() + FOOTER_EVENT_TTL);
     }
 
@@ -339,6 +368,7 @@ impl UiState {
                 .is_some_and(|expires_at| now >= expires_at)
         {
             self.flash = None;
+            self.flash_severity = FlashSeverity::Neutral;
             self.flash_expires_at = None;
             true
         } else {

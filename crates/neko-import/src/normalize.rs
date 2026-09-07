@@ -130,7 +130,10 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
                 *flow = flow.trim().to_ascii_lowercase();
                 if flow.is_empty() {
                     v.flow = None;
-                } else if flow != "xtls-rprx-vision" {
+                } else if !matches!(
+                    flow.as_str(),
+                    "xtls-rprx-vision" | "xtls-rprx-vision-udp443"
+                ) {
                     return Err(format!("unsupported VLESS flow: {flow}"));
                 }
             }
@@ -403,10 +406,7 @@ fn normalize_tls(
         if fp.is_empty() {
             tls.utls_fingerprint = None;
         } else if !known_utls_fingerprint(fp) {
-            return Err(format!(
-                "unsupported sing-box uTLS fingerprint: {}",
-                compact(fp)
-            ));
+            return Err(format!("unsupported TLS fingerprint: {}", compact(fp)));
         }
     }
     let mut seen = HashSet::new();
@@ -538,8 +538,18 @@ fn warn_compact_uuid(label: &str, value: &str, warnings: &mut Vec<ImportWarning>
 fn known_utls_fingerprint(value: &str) -> bool {
     matches!(
         value,
-        "chrome" | "firefox" | "edge" | "safari" | "360" | "qq" | "ios" | "android" | "random"
-    )
+        "chrome"
+            | "firefox"
+            | "edge"
+            | "safari"
+            | "360"
+            | "qq"
+            | "ios"
+            | "android"
+            | "random"
+            | "unsafe"
+            | "randomizednoalpn"
+    ) || value.starts_with("hello")
 }
 
 fn tls_server_name_has_port(value: &str) -> bool {
@@ -575,6 +585,8 @@ fn known_shadowsocks_method(method: &str) -> bool {
             | "rc4-md5"
             | "chacha20-ietf"
             | "xchacha20"
+            | "chacha20-poly1305"
+            | "xchacha20-poly1305"
     )
 }
 

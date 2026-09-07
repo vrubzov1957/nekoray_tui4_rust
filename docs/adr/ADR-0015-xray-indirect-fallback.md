@@ -1,67 +1,78 @@
 # ADR-0015: Xray is a deterministic indirect fallback, not a second default runtime
 
-Status: Accepted (bootstrap packaged; runtime classifier/sidecar pending)  
+Status: Accepted (initial semantic classifier + sidecar runtime implemented; canonical XHTTP/FinalMask/mKCP preservation remains pending)
 Date: 2026-09-06
+Updated: 2026-09-08 (iteration 10 follow-up)
 
 ## Context
 
-The Rust project currently normalizes supported inputs directly into `ServerSpec` shapes that the
-sing-box compiler understands. That is intentionally compact and fast, but it also means Xray-only
-semantics are rejected or lost too early. The current Go reference has already evolved beyond that
-model: it classifies a node's required backend and uses Xray only for semantics that cannot be
-preserved by stock sing-box, including examples such as XHTTP/splitHTTP, valid FinalMask metadata,
-legacy `xtls-rprx-vision-udp443`, selected Xray-only Shadowsocks ciphers, and selected transport/TLS
-fingerprint cases.
+The Rust project normalizes supported inputs into a compact canonical `ServerSpec` and keeps the
+list path on `ServerSummary`. sing-box remains the default data plane. The Go reference also carries
+some configurations whose semantics cannot be represented losslessly by stock sing-box and routes
+only those configurations through Xray.
 
-A naive "if sing-box fails, try Xray" fallback would be wrong. Runtime failures can mean bad
-credentials, DNS, blocked endpoints, malformed configuration or local resource conflicts; silently
-switching backend after such failures would hide the root cause and make tests/runtime disagree.
-The Rust domain also does not yet preserve XHTTP/FinalMask and related backend-relevant fields, so a
-sidecar supervisor by itself would still be unable to reconstruct the original semantics.
+A naive "if sing-box fails, try Xray" fallback is wrong. Runtime failures can mean bad credentials,
+DNS, blocked endpoints, malformed configuration or local resource conflicts. Backend choice must be
+a pure semantic decision made before runtime startup so tests and live connections take the same
+path.
 
-Current upstream documentation was rechecked during the spike: Xray exposes XHTTP as a distinct
-transport and supports FinalMask-style transport composition, while sing-box retains its own native
-transport model. The fallback therefore needs an explicit semantic classifier, not runtime-error
-heuristics.
+Iteration 10 implements the first coherent Xray runtime slice for semantics already preserved by the
+Rust canonical model. The list projection persists the chosen `RequiredBackend`, while full specs are
+classified on import/update. The current represented Xray-required cases include legacy VLESS
+`xtls-rprx-vision-udp443`, the Xray-only Shadowsocks methods `chacha20-poly1305` and
+`xchacha20-poly1305`, and selected Xray-only TLS fingerprints on protocols whose canonical model can
+preserve them. Ordinary Hysteria2 deliberately remains on sing-box, matching the Go reference;
+HY2 becomes Xray-backed only after its Xray-only semantics (notably valid FinalMask) are preserved
+canonically instead of guessed from an unrelated field.
+
+The Rust canonical model still does not preserve XHTTP/splitHTTP, FinalMask, or mKCP-specific Xray
+semantics. Those shapes must not be falsely advertised as supported or routed from an opaque raw
+blob merely to obtain an `x` badge.
 
 ## Decision
 
-Implement Xray support in a later migration with the following fixed boundary:
-
-1. **Preserve before classifying.** Extend canonical import/domain representation so backend-relevant
-   fields survive parse, dedupe and persistence. Do not store an opaque raw blob as the executable
-   source of truth.
-2. **Default remains sing-box.** A pure `RequiredBackend`/compatibility classifier selects Xray only
-   when a lossless sing-box mapping is impossible and a validated Xray mapping exists. Invalid or
-   unsupported input remains an explicit incompatibility; arbitrary sing-box startup/test failure
-   never triggers backend switching.
-3. **Indirect sidecar topology.** For an Xray-required server, supervise a bounded local Xray process
-   exposing a loopback SOCKS listener. The existing sing-box Primary/TUN/AUX plane targets that
-   loopback SOCKS egress. This keeps routing, TUN chaining, Clash accounting and system-proxy
-   ownership in the existing sing-box control plane instead of creating a parallel application
-   runtime architecture.
-4. **Same classifier for tests and live runtime.** Latency/speed tests must instantiate the same
-   required backend path as connection runtime; otherwise a node could test green and fail when
-   selected, or vice versa.
-5. **Prevalidate before replacement.** Resolve Xray from configured path / `NEKOTUI_XRAY` / bundled
-   location / PATH, canonicalize it, validate generated Xray config and wait for bounded loopback
-   readiness before replacing a live sing-box slot. Sidecar lifecycle is journaled/redacted and
-   bounded like existing runtime children.
-6. **Stable IDs and dedupe include backend semantics.** XHTTP mode/extra, FinalMask and any other
-   backend-relevant normalized fields participate where required so a sing-box-compatible node is
-   not accidentally collapsed with a semantically distinct Xray-only node.
-7. **No generic permanent Xray plane.** Xray processes exist only for servers that deterministically
-   require them and are stopped when no owned runtime/test path references them.
+1. **Preserve before classifying.** Backend-relevant fields must survive parse, dedupe and
+   persistence before they can influence `RequiredBackend`. Do not use an opaque source blob as the
+   executable source of truth.
+2. **Default remains sing-box.** `ServerSpec::required_backend()` is deterministic and selects Xray
+   only for canonical semantics that sing-box cannot represent losslessly and the Xray renderer can
+   validate. Arbitrary sing-box startup/test failure never changes the backend.
+3. **Persist the list projection.** `servers.runtime_backend` stores `sing_box` / `xray`; migration 3
+   backfills it by deserializing each existing canonical spec once. Hot list rendering therefore
+   never reparses `spec_json` just to add the backend badge.
+4. **Indirect sidecar topology.** An Xray-required Primary/test starts a bounded local Xray process
+   exposing loopback SOCKS. Existing sing-box remains the owner of user-facing SOCKS, TUN/routing,
+   accounting and system-proxy behavior and targets that local sidecar as egress.
+5. **Same classifier for tests and live runtime.** Latency/speed tests instantiate exactly the same
+   Xray sidecar path as a Primary connection. A server must not test through one engine and connect
+   through another.
+6. **Prevalidate before replacement.** Xray config is written owner-only, checked with
+   `xray run -test -config`, started, and required to bind its loopback socket within a bounded
+   deadline before a live sing-box Primary is handed over. Process output is bounded/redacted.
+7. **Explicit Xray resolution.** Resolve from configured path, bundled release location, or
+   `NEKOTUI_XRAY` in development. Release mode does not depend on ambient `PATH` discovery.
+8. **No generic permanent Xray plane.** The sidecar exists only while an Xray-required test/Primary
+   owns it and is stopped on replacement, runtime stop, or child failure. Current iteration-10
+   connection integration is Primary-only; Xray-backed AUX remains fail-closed rather than silently
+   changing topology.
+9. **Visible backend is semantic.** Server badges append `x` (`VLESSx`, `SSx`, etc.) only when the
+   persisted `RequiredBackend` is Xray. The details modal exposes the same backend decision.
+10. **Continue the canonical migration before widening classification.** XHTTP/splitHTTP,
+    FinalMask and mKCP must be added as typed canonical fields with parser/export/dedupe fixtures,
+    then rendered and validated by Xray, before their classifier branches are enabled. Plain HY2
+    remains sing-box until that migration makes a trustworthy `HY2x` decision possible.
 
 ## Consequences
 
-The release/developer toolchain may fetch and package the pinned Xray executable as an inert runtime
-dependency candidate, but this does **not** mean Xray runtime parity is delivered. Runtime selection
-remains blocked until the import/domain model preserves the semantics the classifier needs. The next
-Xray implementation slice should start with canonical model/parser and classifier fixtures ported
-from the Go reference, then add resolver/config generation, then the sidecar supervisor/tester
-integration.
+The packaged Xray binary is no longer inert: it is an auxiliary runtime dependency for the
+implemented semantic subset. Developer/release startup resolves and reports both sing-box and Xray
+versions, and an Xray-required row can be tested and used as Primary through the indirect sidecar.
 
-The chosen topology preserves the existing high-performance Ratatui/store/control design and keeps
-sing-box as the single owner of routing/TUN/accounting while still allowing Xray-only egress when it
-is genuinely required.
+The implementation intentionally does **not** claim complete Go Xray parity yet. XHTTP/splitHTTP,
+FinalMask and mKCP preservation are still model/parser work; Xray-backed AUX and explicit sidecar
+journal records are also remaining lifecycle work. These gaps are fail-closed and are not replaced by
+runtime-error fallback or raw-config execution.
+
+This preserves the high-performance Ratatui/store/control architecture: sing-box remains the normal
+runtime and sole routing/TUN/accounting owner, while Xray is paid for only when canonical semantics
+deterministically require it.

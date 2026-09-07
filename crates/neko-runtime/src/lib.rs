@@ -9,8 +9,10 @@ pub mod singbox;
 pub mod supervisor;
 pub mod tester;
 pub mod traffic;
+mod xray;
 
 pub use coordinator::{RuntimeHandle, RuntimeManager};
 pub use runtime_log::{RuntimeLogLine, RuntimeLogStream};
 pub use singbox::{SingBoxInfo, SingBoxResolver};
 pub use tester::{ServerTestMode, ServerTestResult};
+pub use xray::{XrayInfo, XrayResolver};

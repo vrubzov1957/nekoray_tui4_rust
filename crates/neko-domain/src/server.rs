@@ -29,6 +29,23 @@ impl fmt::Display for ProtocolKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequiredBackend {
+    #[default]
+    SingBox,
+    Xray,
+}
+
+impl fmt::Display for RequiredBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::SingBox => "sing-box",
+            Self::Xray => "xray",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TestStatus {
@@ -54,6 +71,8 @@ pub struct ServerSummary {
     pub id: ServerId,
     pub group_id: GroupId,
     pub protocol: ProtocolKind,
+    #[serde(default)]
+    pub required_backend: RequiredBackend,
     pub address: Arc<str>,
     pub port: u16,
     pub name: Arc<str>,
@@ -425,6 +444,57 @@ impl ServerSpec {
     }
 
     #[must_use]
+    pub fn required_backend(&self) -> RequiredBackend {
+        fn tls_requires_xray(tls: &TlsOptions) -> bool {
+            if tls.mode == TlsMode::Disabled {
+                return false;
+            }
+            let Some(fp) = tls.utls_fingerprint.as_deref() else {
+                return false;
+            };
+            let fp = fp.trim().to_ascii_lowercase();
+            fp == "unsafe" || fp == "randomizednoalpn" || fp.starts_with("hello")
+        }
+
+        match self {
+            Self::Vless(v) => {
+                v.flow
+                    .as_deref()
+                    .is_some_and(|flow| flow.trim().eq_ignore_ascii_case("xtls-rprx-vision-udp443"))
+                    || tls_requires_xray(&v.tls)
+            }
+            Self::Vmess(v) => tls_requires_xray(&v.tls),
+            Self::Shadowsocks(v) => matches!(
+                v.method.trim().to_ascii_lowercase().as_str(),
+                "chacha20-poly1305" | "xchacha20-poly1305"
+            ),
+            Self::Trojan(v) => tls_requires_xray(&v.tls),
+            // Keep ordinary Hysteria2 on sing-box, matching the Go reference. Xray becomes
+            // necessary for HY2 only when backend-specific canonical semantics (notably a valid
+            // FinalMask) are preserved by the domain model. Routing every HY2 node through Xray
+            // merely because Xray can speak the protocol would violate the auxiliary-fallback
+            // boundary recorded in ADR-0015.
+            Self::Hysteria2(_) => false,
+            Self::Tuic(_) | Self::Socks(_) => false,
+        }
+        .then_some(RequiredBackend::Xray)
+        .unwrap_or(RequiredBackend::SingBox)
+    }
+
+    #[must_use]
+    pub fn source(&self) -> &SourceMeta {
+        match self {
+            Self::Vless(v) => &v.source,
+            Self::Vmess(v) => &v.source,
+            Self::Shadowsocks(v) => &v.source,
+            Self::Trojan(v) => &v.source,
+            Self::Hysteria2(v) => &v.source,
+            Self::Tuic(v) => &v.source,
+            Self::Socks(v) => &v.source,
+        }
+    }
+
+    #[must_use]
     pub fn endpoint(&self) -> &Endpoint {
         match self {
             Self::Vless(v) => &v.endpoint,
@@ -449,12 +519,84 @@ pub struct ServerDraft {
 
 #[cfg(test)]
 mod test_status_tests {
-    use super::TestStatus;
+    use super::{
+        Endpoint, Hysteria2Spec, ImportFormat, RequiredBackend, SecretString, ServerSpec,
+        ShadowsocksSpec, SourceKind, SourceMeta, TestStatus, TlsMode, TlsOptions, Transport,
+        VlessSpec,
+    };
 
     #[test]
     fn reachable_is_a_first_class_non_destructive_status() {
         assert!(!TestStatus::Reachable.is_definitively_unavailable());
         assert!(!TestStatus::Error.is_definitively_unavailable());
         assert!(TestStatus::Unavailable.is_definitively_unavailable());
+    }
+
+    fn source() -> SourceMeta {
+        SourceMeta {
+            source_kind: SourceKind::Manual,
+            source_name: None,
+            imported_at_ms: 0,
+            original_format: ImportFormat::Uri,
+        }
+    }
+
+    #[test]
+    fn xray_classifier_is_semantic_and_defaults_to_sing_box() {
+        let ordinary = ServerSpec::Vless(VlessSpec {
+            endpoint: Endpoint {
+                host: "example.com".into(),
+                port: 443,
+            },
+            uuid: SecretString::new("00000000-0000-0000-0000-000000000001"),
+            flow: Some("xtls-rprx-vision".into()),
+            transport: Transport::Tcp,
+            tls: TlsOptions {
+                mode: TlsMode::Reality,
+                ..TlsOptions::default()
+            },
+            packet_encoding: None,
+            source: source(),
+        });
+        assert_eq!(ordinary.required_backend(), RequiredBackend::SingBox);
+
+        let mut xray = ordinary.clone();
+        let ServerSpec::Vless(vless) = &mut xray else {
+            unreachable!()
+        };
+        vless.flow = Some("xtls-rprx-vision-udp443".into());
+        assert_eq!(xray.required_backend(), RequiredBackend::Xray);
+
+        let xray_ss = ServerSpec::Shadowsocks(ShadowsocksSpec {
+            endpoint: Endpoint {
+                host: "example.com".into(),
+                port: 8388,
+            },
+            method: "chacha20-poly1305".into(),
+            password: SecretString::new("secret"),
+            plugin: None,
+            plugin_opts: None,
+            source: source(),
+        });
+        assert_eq!(xray_ss.required_backend(), RequiredBackend::Xray);
+
+        let plain_hy2 = ServerSpec::Hysteria2(Hysteria2Spec {
+            endpoint: Endpoint {
+                host: "example.com".into(),
+                port: 443,
+            },
+            password: SecretString::new("secret"),
+            tls: TlsOptions {
+                mode: TlsMode::Tls,
+                utls_fingerprint: Some("unsafe".into()),
+                ..TlsOptions::default()
+            },
+            obfs: None,
+            obfs_password: None,
+            up_mbps: None,
+            down_mbps: None,
+            source: source(),
+        });
+        assert_eq!(plain_hy2.required_backend(), RequiredBackend::SingBox);
     }
 }

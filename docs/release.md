@@ -26,9 +26,11 @@ just xray-check
 ```
 
 `just setup` runs `just upstreams`. `xtask package` always stages both `bin/sing-box` and `bin/xray`.
-The Xray binary is currently an inert packaged backend candidate: ADR-0015 still requires canonical
-Xray-only fields, `RequiredBackend`, resolver/config generation and sidecar lifecycle before runtime
-traffic may select it.
+Iteration 10 now consumes Xray as a deterministic auxiliary sidecar for the canonical Xray-only
+semantics that Rust currently preserves. sing-box remains the default and still owns the public
+SOCKS/TUN/routing/accounting plane. ADR-0015 records the deliberately incomplete boundary:
+XHTTP/splitHTTP, FinalMask/mKCP canonical preservation and Xray-backed AUX are not enabled by a
+runtime-error fallback and remain fail-closed until their typed migration is implemented.
 
 ## Local release preflight
 

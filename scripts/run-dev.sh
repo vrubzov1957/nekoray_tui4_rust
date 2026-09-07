@@ -11,12 +11,14 @@ if [ "${1:-}" = "--daemon" ]; then
 fi
 
 sing_box="$root/target/nekotui-tools/bin/sing-box"
+xray="$root/target/nekotui-tools/bin/xray"
 daemon_bin="$root/target/debug/nekotuid"
 launcher="$root/target/nekotui-dev/bin/nekotuid"
 
 case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*)
         sing_box="$root/target/nekotui-tools/bin/sing-box.exe"
+        xray="$root/target/nekotui-tools/bin/xray.exe"
         daemon_bin="$root/target/debug/nekotuid.exe"
         launcher="$daemon_bin"
         ;;
@@ -24,7 +26,12 @@ esac
 
 if [ ! -f "$sing_box" ]; then
     echo "pinned sing-box is missing: $sing_box" >&2
-    echo "run: just sing-box" >&2
+    echo "run: just upstreams" >&2
+    exit 1
+fi
+if [ ! -f "$xray" ]; then
+    echo "pinned Xray is missing: $xray" >&2
+    echo "run: just upstreams" >&2
     exit 1
 fi
 
@@ -43,6 +50,7 @@ set -eu
 root="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
 export NEKOTUI_HOME="$root/target/dev-home"
 export NEKOTUI_SING_BOX="$root/target/nekotui-tools/bin/sing-box"
+export NEKOTUI_XRAY="$root/target/nekotui-tools/bin/xray"
 exec "$root/target/debug/nekotuid" "$@"
 LAUNCHER
         chmod 0755 "$launcher"
@@ -51,6 +59,7 @@ esac
 
 export NEKOTUI_HOME="$root/target/dev-home"
 export NEKOTUI_SING_BOX="$sing_box"
+export NEKOTUI_XRAY="$xray"
 export NEKOTUI_DAEMON_EXE="$launcher"
 if [ "$daemon_foreground" -eq 1 ]; then
     exec "$daemon_bin" run "$@"

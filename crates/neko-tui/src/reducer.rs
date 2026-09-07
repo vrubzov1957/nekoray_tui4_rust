@@ -82,13 +82,6 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
                 title: "Add servers · URI / config / URL / file path".into(),
             })
         }
-        Action::ImportJson => {
-            state.modal = Some(ModalState::AddServers {
-                input: String::new(),
-                source_kind: SourceKind::Manual,
-                title: "Import JSON / config / URL / file path".into(),
-            })
-        }
         Action::Delete => {
             if state.cursor_id.is_some() {
                 state.modal = Some(ModalState::ConfirmDelete);

@@ -11,7 +11,7 @@ pub mod structured;
 
 use crate::{
     container::{decode_base64_text, decode_wrapped_scheme},
-    detector::detect_format,
+    detector::{detect_format, starts_with_ascii_case_insensitive},
     protocols::parse_uri_with_warnings,
     source::{SourceLimits, validate_source},
     structured::{
@@ -182,7 +182,8 @@ fn parse_container(
     }
 
     if matches!(state.detected, ImportFormat::Amnezia)
-        || trimmed.to_ascii_lowercase().starts_with("vpn://")
+        || starts_with_ascii_case_insensitive(trimmed, "vpn://")
+        || starts_with_ascii_case_insensitive(trimmed, "amnezia://")
     {
         match decode_amnezia(trimmed, &source) {
             Ok(items) => {
@@ -197,7 +198,7 @@ fn parse_container(
         }
     }
 
-    if trimmed.to_ascii_lowercase().starts_with("happ://") {
+    if starts_with_ascii_case_insensitive(trimmed, "happ://") {
         match decode_happ_payload(trimmed) {
             Ok(Some(inner)) => return parse_container(&inner, source, depth + 1, state),
             Ok(None) => {
@@ -212,21 +213,36 @@ fn parse_container(
         }
     }
 
-    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
-        if let Some(items) = parse_singbox(&value, &source) {
-            state.structured(items)?;
-            return Ok(());
-        }
-        if let Some(items) = parse_xray(&value, &source) {
-            state.structured(items)?;
-            return Ok(());
-        }
-        if parse_neko_json(&value, &source, state)? {
-            return Ok(());
+    let json_candidate = matches!(
+        state.detected,
+        ImportFormat::SingBoxJson | ImportFormat::XrayJson | ImportFormat::NekoJson
+    ) || trimmed.starts_with('{')
+        || trimmed.starts_with('[');
+    if json_candidate {
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(value) => {
+                if let Some(items) = parse_singbox(&value, &source) {
+                    state.structured(items)?;
+                    return Ok(());
+                }
+                if let Some(items) = parse_xray(&value, &source) {
+                    state.structured(items)?;
+                    return Ok(());
+                }
+                if parse_neko_json(&value, &source, state)? {
+                    return Ok(());
+                }
+            }
+            Err(error) => state.warnings.push(ImportWarning {
+                code: "json_parse_fallback".into(),
+                message: format!(
+                    "structured JSON parse failed; trying bounded mixed-text recovery: {error}"
+                ),
+            }),
         }
     }
 
-    if looks_like_yaml(trimmed) {
+    if matches!(state.detected, ImportFormat::ClashYaml) || looks_like_yaml(trimmed) {
         match yaml_serde::from_str::<Value>(trimmed) {
             Ok(value) => {
                 if let Some(items) = parse_clash(&value, &source) {
@@ -362,20 +378,32 @@ fn extract_candidates(input: &str) -> Vec<String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let lower = line.to_ascii_lowercase();
+        // Match the field-tested Go importer: when a physical line itself begins with a
+        // supported share URI, keep the complete line as one candidate. In particular this
+        // preserves raw spaces in URI fragments/display names instead of truncating at the first
+        // whitespace. Embedded/multi-URI lines still use the bounded scanner below.
+        if has_known_scheme(line) {
+            let candidate = trim_proxy_candidate(line);
+            if !candidate.is_empty() {
+                out.push(candidate.to_owned());
+            }
+            continue;
+        }
+
         let mut starts = Vec::new();
         for &scheme in PROXY_SCHEMES {
             let mut from = 0usize;
-            while let Some(pos) = lower[from..].find(scheme) {
-                let start = from + pos;
-                // The short `ss://` scheme is a suffix of `vless://`.  Treat a scheme as a
-                // candidate only at a word boundary, matching the legacy importer's `\b...://`
-                // behavior. Without this, every VLESS URI is incorrectly split into `vle` plus a
-                // bogus Shadowsocks URI.
+            while let Some(relative) = find_ascii_case_insensitive(&line[from..], scheme) {
+                let start = from + relative;
+                // The short `ss://` scheme is a suffix of `vless://`. Treat a scheme as a
+                // candidate only at a word boundary, matching the legacy importer.
                 if is_scheme_boundary(line, start) {
                     starts.push(start);
                 }
-                from = start + scheme.len();
+                from = start.saturating_add(scheme.len());
+                if from >= line.len() {
+                    break;
+                }
             }
         }
         if starts.is_empty() {
@@ -388,9 +416,7 @@ fn extract_candidates(input: &str) -> Vec<String> {
         starts.dedup();
         for (idx, start) in starts.iter().copied().enumerate() {
             let end = starts.get(idx + 1).copied().unwrap_or(line.len());
-            let chunk = line[start..end]
-                .trim()
-                .trim_matches(|c: char| matches!(c, ',' | ';' | '"' | '\'' | ')' | '('));
+            let chunk = trim_proxy_candidate(&line[start..end]);
             let chunk = chunk.split_whitespace().next().unwrap_or(chunk);
             if !chunk.is_empty() {
                 out.push(chunk.to_owned());
@@ -398,6 +424,27 @@ fn extract_candidates(input: &str) -> Vec<String> {
         }
     }
     out
+}
+
+fn trim_proxy_candidate(value: &str) -> &str {
+    value
+        .trim()
+        .trim_matches(|character: char| matches!(character, '"' | '\'' | '`'))
+        .trim_end_matches(|character: char| {
+            character.is_whitespace()
+                || matches!(character, '.' | ',' | ';' | ')' | ']' | '}' | '>')
+        })
+        .trim()
+}
+
+fn find_ascii_case_insensitive(value: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    value
+        .as_bytes()
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 fn is_scheme_boundary(input: &str, byte_index: usize) -> bool {
@@ -411,8 +458,10 @@ fn is_scheme_boundary(input: &str, byte_index: usize) -> bool {
 }
 
 fn has_known_scheme(value: &str) -> bool {
-    let lower = value.trim_start().to_ascii_lowercase();
-    PROXY_SCHEMES.iter().any(|&s| lower.starts_with(s))
+    let value = value.trim_start();
+    PROXY_SCHEMES
+        .iter()
+        .any(|scheme| starts_with_ascii_case_insensitive(value, scheme))
 }
 fn looks_like_yaml(value: &str) -> bool {
     value.contains("proxies:") || value.contains("proxy-providers:")
@@ -432,8 +481,9 @@ fn decode_probable_base64(value: &str) -> Option<String> {
     decoded_container_text(decode_base64_text(&compact)?)
 }
 fn decode_wrapped(value: &str) -> Option<String> {
-    let lower = value.to_ascii_lowercase();
-    if !(lower.starts_with("base64://") || lower.starts_with("b64://")) {
+    if !(starts_with_ascii_case_insensitive(value, "base64://")
+        || starts_with_ascii_case_insensitive(value, "b64://"))
+    {
         return None;
     }
     decoded_container_text(decode_wrapped_scheme(value)?)
@@ -476,6 +526,56 @@ mod tests {
     fn mixed_text_extracts_embedded_uri() {
         let p=preview_text("prefix vless://00000000-0000-0000-0000-000000000001@example.com:443?security=tls#x suffix",source(),SourceLimits::default()).expect("preview");
         assert_eq!(p.servers.len(), 1);
+    }
+
+    #[test]
+    fn malformed_json_falls_back_to_embedded_uri_recovery() {
+        let input = r#"{"broken": [ prefix vless://00000000-0000-0000-0000-000000000001@example.com:443?security=tls#x suffix"#;
+        let preview = preview_text(input, source(), SourceLimits::default()).expect("preview");
+        assert_eq!(preview.servers.len(), 1);
+        assert!(
+            preview
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "json_parse_fallback")
+        );
+    }
+
+    #[test]
+    fn xray_required_vless_semantics_survive_import_classification() {
+        let preview = preview_text(
+            "vless://00000000-0000-0000-0000-000000000001@example.com:443?security=tls&flow=xtls-rprx-vision-udp443#xray-flow",
+            source(),
+            SourceLimits::default(),
+        )
+        .expect("xray preview");
+        assert_eq!(preview.servers.len(), 1);
+        assert_eq!(
+            preview.servers[0].spec.required_backend(),
+            neko_domain::RequiredBackend::Xray
+        );
+        assert!(preview.servers[0].compatibility.is_supported());
+    }
+
+    #[test]
+    fn leading_uri_line_preserves_spaces_in_fragment_name() {
+        let uri = "vless://00000000-0000-0000-0000-000000000001@example.com:443?security=tls#Field Node Name";
+        let candidates = extract_candidates(uri);
+        assert_eq!(candidates, vec![uri.to_owned()]);
+    }
+
+    #[test]
+    fn leading_uri_line_trims_trailing_wrapper_punctuation() {
+        let candidates = extract_candidates(
+            "  vless://00000000-0000-0000-0000-000000000001@example.com:443?security=tls#Node Name;  ",
+        );
+        assert_eq!(
+            candidates,
+            vec![
+                "vless://00000000-0000-0000-0000-000000000001@example.com:443?security=tls#Node Name"
+                    .to_owned(),
+            ]
+        );
     }
 
     #[test]

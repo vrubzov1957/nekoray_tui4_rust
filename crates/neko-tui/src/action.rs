@@ -135,7 +135,13 @@ pub const BINDINGS: &[Binding] = &[
         HotkeyContext::Servers,
         true
     ),
-    bind!("e", "edit", Action::Edit, HotkeyContext::Servers, true),
+    bind!(
+        "e",
+        "details",
+        Action::Details,
+        HotkeyContext::Servers,
+        true
+    ),
     bind!(
         "v",
         "details",

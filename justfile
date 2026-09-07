@@ -23,16 +23,16 @@ xray:
 
 upstreams: sing-box xray
 
-run: sing-box
+run: upstreams
     sh scripts/run-dev.sh
 
-run-embedded: sing-box
+run-embedded: upstreams
     sh scripts/run-dev.sh --embedded
 
-run-daemon: sing-box
+run-daemon: upstreams
     sh scripts/run-dev.sh --daemon
 
-run-remote: sing-box
+run-remote: upstreams
     sh scripts/run-dev.sh --remote
 
 dev: run
@@ -104,8 +104,8 @@ xray-check: upstream-check
 generate-perf:
     cargo run -p xtask --locked -- generate-perf --count 100000
 
-doctor-dev:
-    NEKOTUI_HOME=target/dev-home NEKOTUI_SING_BOX=target/nekotui-tools/bin/sing-box cargo run -p nekotui --locked -- doctor
+doctor-dev: upstreams
+    NEKOTUI_HOME=target/dev-home NEKOTUI_SING_BOX=target/nekotui-tools/bin/sing-box NEKOTUI_XRAY=target/nekotui-tools/bin/xray cargo run -p nekotui --locked -- doctor
 
 package:
     cargo build --workspace --release --locked

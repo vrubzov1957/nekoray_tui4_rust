@@ -182,6 +182,7 @@ mod tests {
             id,
             group_id,
             protocol: ProtocolKind::Socks,
+            required_backend: neko_domain::RequiredBackend::SingBox,
             address: Arc::from("127.0.0.1"),
             port: 1080,
             name: Arc::from("node"),

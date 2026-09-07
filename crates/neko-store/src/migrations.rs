@@ -1,4 +1,4 @@
-use neko_domain::{GroupId, ProfileId};
+use neko_domain::{GroupId, ProfileId, ServerSpec};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     path::{Path, PathBuf},
@@ -7,7 +7,8 @@ use std::{
 
 const MIGRATION_1: &str = include_str!("../migrations/0001_initial.sql");
 const MIGRATION_2: &str = include_str!("../migrations/0002_group_sort_order.sql");
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 2;
+const MIGRATION_3: &str = include_str!("../migrations/0003_runtime_backend.sql");
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
@@ -93,6 +94,36 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         tx.execute_batch(MIGRATION_2)?;
         tx.execute(
             "INSERT INTO schema_migrations(version, applied_at) VALUES(2, ?1)",
+            [now_ms()],
+        )?;
+        tx.commit()?;
+        current = 2;
+    }
+    if current < 3 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_3)?;
+        {
+            let mut stmt = tx.prepare("SELECT id,spec_json FROM servers")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut updates = Vec::new();
+            for row in rows {
+                let (id, spec_json) = row?;
+                if let Ok(spec) = serde_json::from_str::<ServerSpec>(&spec_json) {
+                    updates.push((id, spec.required_backend().to_string().replace('-', "_")));
+                }
+            }
+            drop(stmt);
+            for (id, backend) in updates {
+                tx.execute(
+                    "UPDATE servers SET runtime_backend=?1 WHERE id=?2",
+                    rusqlite::params![backend, id],
+                )?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(3, ?1)",
             [now_ms()],
         )?;
         tx.commit()?;

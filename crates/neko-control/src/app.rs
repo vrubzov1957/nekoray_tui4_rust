@@ -1,17 +1,24 @@
 use crate::{
-    catalog::CatalogHandle, event_hub::EventHub, import_registry::ImportRegistry,
-    operation_registry::OperationRegistry, subscription_service,
+    backup::{
+        BACKUP_APP, BACKUP_FORMAT, BACKUP_SCHEMA, BACKUP_VERSION, BackupGroup, BackupProfile,
+        BackupServer, BackupSubscription, ConfigBackupV1, parse_restore,
+    },
+    catalog::CatalogHandle,
+    event_hub::EventHub,
+    import_registry::ImportRegistry,
+    operation_registry::OperationRegistry,
+    subscription_service,
 };
 use futures_util::{StreamExt, stream};
 use neko_domain::{
-    BackendMode, BootstrapSnapshot, CatalogReason, CatalogSnapshot, DesiredRuntime,
-    DiagnosticsSnapshot, ErrorCode, Event, GroupId, GroupKind, GroupSummary, ImportWarning,
-    InfoSnapshot, InstanceId, OperationId, OperationKind, OperationSnapshot, Profile, ProfileId,
-    ProfileMode, PublicError, RuleAction, RuntimeCompatibility, RuntimeConnection,
-    RuntimeFlowSummary, RuntimeSlot, RuntimeSnapshot, RuntimeStatus, ServerDetails, ServerId,
-    ServerPatch, ServiceAction, ServiceSnapshot, SourceKind, SourceMeta, SplitRule, StatusSnapshot,
-    SystemProxySnapshot, SystemProxyStatus, TestOrder, TestProgressSummary, TestStatus,
-    TrafficPoint, TrafficScope,
+    BackendMode, BootstrapSnapshot, CatalogReason, CatalogSnapshot, ConfigImportResult,
+    DesiredRuntime, DiagnosticsSnapshot, ErrorCode, Event, GroupId, GroupKind, GroupSummary,
+    ImportWarning, InfoSnapshot, InstanceId, OperationId, OperationKind, OperationSnapshot,
+    Profile, ProfileId, ProfileMode, PublicError, RuleAction, RuntimeCompatibility,
+    RuntimeConnection, RuntimeFlowSummary, RuntimeSlot, RuntimeSnapshot, RuntimeStatus,
+    ServerDetails, ServerId, ServerPatch, ServiceAction, ServiceSnapshot, SourceKind, SourceMeta,
+    SplitRule, StatusSnapshot, SystemProxySnapshot, SystemProxyStatus, TestOrder,
+    TestProgressSummary, TestStatus, TrafficPoint, TrafficScope,
 };
 use neko_import::{preview_text, source::SourceLimits};
 use neko_platform::{AppConfig, AppPaths, NativeSystemProxy, ProxySnapshot, SystemProxyBackend};
@@ -38,6 +45,7 @@ pub struct AppServiceConfig {
     pub mode: BackendMode,
     pub app_version: String,
     pub sing_box_version: Option<String>,
+    pub xray_version: Option<String>,
     pub instance_id: InstanceId,
     pub paths: AppPaths,
     pub app_config: AppConfig,
@@ -204,6 +212,7 @@ impl AppService {
                 "bulk_mutations".into(),
             ],
             sing_box_version: self.inner.cfg.sing_box_version.clone(),
+            xray_version: self.inner.cfg.xray_version.clone(),
             mode: self.inner.cfg.mode,
             effects_enabled: !matches!(
                 self.inner.cfg.app_config.effects,
@@ -1845,7 +1854,13 @@ impl AppService {
             if let Ok(finished) = this
                 .inner
                 .operations
-                .finish(id, Some(format!("latency complete · {completed} servers")))
+                .finish(
+                    id,
+                    Some(format!(
+                        "latency complete · {completed}/{total} · light {} · full {}",
+                        summary.reachable, summary.available
+                    )),
+                )
                 .await
             {
                 this.inner
@@ -2305,7 +2320,13 @@ impl AppService {
             if let Ok(done) = this
                 .inner
                 .operations
-                .finish(id, Some(format!("speed probes complete · {completed}")))
+                .finish(
+                    id,
+                    Some(format!(
+                        "speed complete · {completed}/{total} · light {} · full {}",
+                        summary.reachable, summary.available
+                    )),
+                )
                 .await
             {
                 this.inner
@@ -2528,56 +2549,150 @@ impl AppService {
         Ok((uris.join("\n"), skipped))
     }
 
-    /// Lossless-ish application JSON v1 snapshot. Runtime journals, daemon token and PIDs are
-    /// deliberately excluded. Secret-bearing specs are included because this is an explicit export.
+    /// Versioned, lossless application configuration snapshot. Runtime journals, daemon tokens,
+    /// PIDs and observed test/traffic telemetry are deliberately excluded. Secret-bearing server
+    /// specs are included because this is an explicit backup operation and the platform writer
+    /// stores exported files with owner-only permissions where the OS supports them.
     pub async fn export_json_v1(&self) -> Result<String, PublicError> {
         let groups = self.inner.db.list_groups().await?;
         let subscriptions = self.inner.db.list_subscriptions().await?;
         let profiles = self.inner.db.list_profiles().await?;
-        let mut group_values = Vec::with_capacity(groups.len());
-        for group in &groups {
+        let current_group_id = self.inner.db.current_group().await?.ok_or_else(|| {
+            PublicError::new(
+                ErrorCode::Conflict,
+                "cannot export configuration without a current group",
+            )
+        })?;
+
+        let mut backup_groups = Vec::with_capacity(groups.len());
+        for group in groups {
+            let subscription = subscriptions
+                .iter()
+                .find(|subscription| subscription.group_id == group.id)
+                .map(|subscription| BackupSubscription {
+                    id: subscription.id,
+                    url: subscription.url.clone(),
+                    source_type: subscription.source_type.clone(),
+                    enabled: subscription.enabled,
+                    user_agent: subscription.user_agent.clone(),
+                });
             let (_, rows) = self.inner.db.list_summaries(group.id).await?;
             let mut servers = Vec::with_capacity(rows.len());
             for row in rows {
                 if let Some(stored) = self.inner.db.get_server(row.id).await? {
-                    servers.push(serde_json::json!({
-                        "name": stored.summary.name,
-                        "spec": stored.spec,
-                        "compatibility": stored.compatibility,
-                        "canonical_uri": stored.canonical_uri,
-                        "dedupe_key": stored.dedupe_key,
-                    }));
+                    servers.push(BackupServer {
+                        id: stored.summary.id,
+                        name: stored.summary.name.to_string(),
+                        sort_order: stored.summary.sort_order,
+                        spec: stored.spec,
+                        compatibility: stored.compatibility,
+                        canonical_uri: stored.canonical_uri,
+                        dedupe_key: stored.dedupe_key,
+                    });
                 }
             }
-            group_values.push(serde_json::json!({
-                "id": group.id,
-                "name": group.name,
-                "kind": group.kind,
-                "servers": servers,
-            }));
+            backup_groups.push(BackupGroup {
+                id: group.id,
+                name: group.name,
+                kind: group.kind,
+                subscription,
+                servers,
+            });
         }
-        let mut profile_values = Vec::with_capacity(profiles.len());
-        for profile in &profiles {
-            profile_values.push(serde_json::json!({
-                "profile": profile,
-                "rules": self.inner.db.list_split_rules(profile.id).await?,
-            }));
+
+        let mut backup_profiles = Vec::with_capacity(profiles.len());
+        for profile in profiles {
+            let rules = self.inner.db.list_split_rules(profile.id).await?;
+            backup_profiles.push(BackupProfile { profile, rules });
         }
-        let value = serde_json::json!({
-            "schema": 1,
-            "format": "nekotui-rs-json-v1",
-            "groups": group_values,
-            "subscriptions": subscriptions,
-            "profiles": profile_values,
-            "settings": {
-                "socks_port": self.inner.cfg.app_config.socks_port,
-                "controller_port": self.inner.cfg.app_config.controller_port,
-                "effects": self.inner.cfg.app_config.effects,
-            }
-        });
-        serde_json::to_string_pretty(&value).map_err(|e| {
+
+        let backup = ConfigBackupV1 {
+            app: BACKUP_APP.to_owned(),
+            schema: BACKUP_SCHEMA.to_owned(),
+            version: BACKUP_VERSION,
+            schema_version: 1,
+            format: BACKUP_FORMAT.to_owned(),
+            exported_at_ms: now_ms(),
+            current_group_id,
+            settings: AppConfig::load_or_create(&self.inner.cfg.paths)?,
+            groups: backup_groups,
+            profiles: backup_profiles,
+        };
+        serde_json::to_string_pretty(&backup).map_err(|error| {
             PublicError::new(ErrorCode::Internal, "JSON export serialization failed")
-                .detail(e.to_string())
+                .detail(error.to_string())
+        })
+    }
+
+    /// Restore an explicit full configuration backup. This path is intentionally separate from
+    /// the normal server importer: a full restore is destructive replacement and therefore only
+    /// runs while runtime is stopped and after the UI has asked for confirmation.
+    pub async fn import_json_v1(&self, text: &str) -> Result<ConfigImportResult, PublicError> {
+        let runtime = self.inner.runtime.snapshot();
+        if runtime.desired.is_some()
+            || runtime.applied.status != RuntimeStatus::Stopped
+            || runtime.observed.slots.iter().any(|slot| slot.ready)
+        {
+            return Err(PublicError::new(
+                ErrorCode::RuntimeConflict,
+                "stop proxy/TUN runtime before restoring the full configuration",
+            ));
+        }
+
+        let (settings, plan) = parse_restore(text)?;
+        let current_group_id = plan.current_group_id;
+        let restart_required = settings != self.inner.cfg.app_config;
+        let previous_settings = self.inner.cfg.app_config.clone();
+
+        // AppConfig has an atomic owner-only writer. Write it first; if SQLite validation or the
+        // transaction fails, restore the previous file so a failed import never leaves settings
+        // from a backup paired with the old catalog.
+        settings.store(&self.inner.cfg.paths)?;
+        let restored = match self.inner.db.restore_config(plan).await {
+            Ok(restored) => restored,
+            Err(error) => {
+                if let Err(rollback_error) = previous_settings.store(&self.inner.cfg.paths) {
+                    return Err(error.detail(format!(
+                        "database restore failed and settings rollback also failed: {}",
+                        rollback_error.message
+                    )));
+                }
+                return Err(error);
+            }
+        };
+
+        self.reload_catalog(current_group_id, CatalogReason::Import)
+            .await?;
+        self.inner
+            .events
+            .emit(Event::GroupsChanged {
+                revision: now_ms() as u64,
+            })
+            .await;
+        self.inner
+            .events
+            .emit(Event::ProfilesChanged {
+                revision: now_ms() as u64,
+            })
+            .await;
+        self.inner
+            .events
+            .log(
+                "success",
+                format!(
+                    "full configuration restored: {} group(s), {} server(s), {} profile(s)",
+                    restored.groups, restored.servers, restored.profiles
+                ),
+            )
+            .await;
+
+        Ok(ConfigImportResult {
+            groups: restored.groups,
+            servers: restored.servers,
+            subscriptions: restored.subscriptions,
+            profiles: restored.profiles,
+            rules: restored.rules,
+            restart_required,
         })
     }
 
@@ -3999,6 +4114,7 @@ mod tests {
             id,
             group_id,
             protocol: neko_domain::ProtocolKind::Socks,
+            required_backend: neko_domain::RequiredBackend::SingBox,
             address: "127.0.0.1".into(),
             port: 1080,
             name: name.into(),

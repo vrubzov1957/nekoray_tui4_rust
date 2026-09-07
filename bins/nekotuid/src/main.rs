@@ -7,7 +7,7 @@ use neko_platform::{
     AppConfig, AppPaths, LogComponent, OwnerLock, ProcessIdentity, init_logging,
     owner_lock::OwnerKind,
 };
-use neko_runtime::{RuntimeManager, SingBoxResolver};
+use neko_runtime::{RuntimeManager, SingBoxResolver, XrayResolver};
 use neko_store::DbHandle;
 use serde::Serialize;
 use std::{
@@ -97,9 +97,22 @@ async fn run(addr: SocketAddr) -> Result<()> {
         .resolve(&cfg)
         .map_err(anyhow::Error::msg)
         .context("sing-box is required; run `just sing-box`")?;
+    let xray = match (XrayResolver {
+        install_root: install_root(),
+        release_mode: false,
+    })
+    .resolve_optional(&cfg)
+    {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(message=%error.message, detail=?error.detail, "Xray auxiliary backend is unavailable");
+            None
+        }
+    };
     let runtime = RuntimeManager::spawn(
         paths.clone(),
         sing.clone(),
+        xray.clone(),
         RuntimeOwner::Daemon,
         instance,
         cfg.socks_port,
@@ -111,6 +124,7 @@ async fn run(addr: SocketAddr) -> Result<()> {
             mode: BackendMode::Daemon,
             app_version: env!("CARGO_PKG_VERSION").into(),
             sing_box_version: Some(sing.version),
+            xray_version: xray.as_ref().map(|info| info.version.clone()),
             instance_id: instance,
             paths: paths.clone(),
             app_config: cfg,

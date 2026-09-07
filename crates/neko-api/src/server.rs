@@ -50,7 +50,7 @@ impl ApiServer {
     ) -> Result<(), PublicError> {
         let state = ApiState { app, token };
         // Normal API commands are intentionally capped at 1 MiB. Import is the only endpoint
-        // family allowed to accept the larger 32 MiB envelope from the handbook.
+        // family allowed to accept the larger bounded envelope from the handbook.
         let normal = Router::new()
             .route("/v1/info", get(info))
             .route("/v1/bootstrap", get(bootstrap))
@@ -131,8 +131,12 @@ impl ApiServer {
             .route("/v1/import/preview", post(import_preview))
             .route("/v1/import/apply", post(import_apply))
             .layer(DefaultBodyLimit::max(32 * 1024 * 1024));
+        let config_import = Router::new()
+            .route("/v1/import/json", post(import_json))
+            .layer(DefaultBodyLimit::max(64 * 1024 * 1024));
         let router = normal
             .merge(import)
+            .merge(config_import)
             .layer(middleware::from_fn_with_state(
                 state.clone(),
                 require_local_auth,
@@ -382,6 +386,12 @@ async fn import_apply(
             .apply_import(v.group_id, v.expected_revision, v.token)
             .await?,
     ))
+}
+async fn import_json(
+    State(s): State<ApiState>,
+    text: String,
+) -> Result<Json<neko_domain::ConfigImportResult>, ApiErr> {
+    Ok(Json(s.app.import_json_v1(&text).await?))
 }
 async fn refresh_subscription(
     State(s): State<ApiState>,
