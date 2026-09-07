@@ -144,10 +144,13 @@ fn likely_utf16(bytes: &[u8]) -> Option<bool> {
         .step_by(2)
         .filter(|&&b| b == 0)
         .count();
-    let threshold = pairs / 3;
-    if odd_zero > threshold && even_zero < pairs / 10 {
+    // Compare ratios without integer division. The old `pairs / 10` floor became zero for
+    // short valid UTF-16 samples (for example five code units), so `0 < 0` rejected the exact
+    // BOM-less pattern the heuristic is meant to recognize. The sample is bounded to 4096 bytes,
+    // therefore these products cannot overflow `usize`.
+    if odd_zero.saturating_mul(3) > pairs && even_zero.saturating_mul(10) < pairs {
         Some(true)
-    } else if even_zero > threshold && odd_zero < pairs / 10 {
+    } else if even_zero.saturating_mul(3) > pairs && odd_zero.saturating_mul(10) < pairs {
         Some(false)
     } else {
         None
@@ -291,6 +294,14 @@ mod decode_tests {
         let decoded = decode_text_bytes(&bytes, SourceLimits::default()).unwrap();
         assert_eq!(decoded.text, "ss://");
         assert_eq!(decoded.encoding, "utf-16be-heuristic");
+    }
+
+    #[test]
+    fn decodes_short_utf16le_without_bom_by_nul_pattern() {
+        let bytes = [b's', 0, b's', 0, b':', 0, b'/', 0, b'/', 0];
+        let decoded = decode_text_bytes(&bytes, SourceLimits::default()).unwrap();
+        assert_eq!(decoded.text, "ss://");
+        assert_eq!(decoded.encoding, "utf-16le-heuristic");
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use neko_domain::{
     ErrorCode, OperationId, OperationKind, OperationSnapshot, OperationState, PublicError,
+    TestProgressSummary,
 };
 use std::collections::{HashMap, VecDeque};
 use tokio::sync::{mpsc, oneshot};
@@ -33,6 +34,7 @@ enum Msg {
         id: OperationId,
         completed: u64,
         message: Option<String>,
+        test_progress: Option<TestProgressSummary>,
         reply: oneshot::Sender<Result<OperationSnapshot, PublicError>>,
     },
     Finish {
@@ -109,6 +111,11 @@ impl OperationRegistry {
                             total,
                             message,
                             error: None,
+                            test_progress: matches!(
+                                kind,
+                                OperationKind::LatencyTest | OperationKind::SpeedTest
+                            )
+                            .then_some(TestProgressSummary::default()),
                         };
                         let cancellation = CancellationToken::new();
                         entries.insert(
@@ -126,6 +133,7 @@ impl OperationRegistry {
                         id,
                         completed,
                         message,
+                        test_progress,
                         reply,
                     } => {
                         let result = entries
@@ -144,6 +152,9 @@ impl OperationRegistry {
                                         .map_or(completed, |total| completed.min(total));
                                     if message.is_some() {
                                         entry.snapshot.message = message;
+                                    }
+                                    if let Some(summary) = test_progress {
+                                        entry.snapshot.test_progress = Some(summary);
                                     }
                                 }
                                 entry.snapshot.clone()
@@ -290,6 +301,27 @@ impl OperationRegistry {
                 id,
                 completed,
                 message,
+                test_progress: None,
+                reply: tx,
+            })
+            .await
+            .map_err(closed)?;
+        rx.await.map_err(closed)?
+    }
+
+    pub async fn test_progress(
+        &self,
+        id: OperationId,
+        completed: u64,
+        summary: TestProgressSummary,
+    ) -> Result<OperationSnapshot, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Msg::Progress {
+                id,
+                completed,
+                message: None,
+                test_progress: Some(summary),
                 reply: tx,
             })
             .await
@@ -419,6 +451,39 @@ mod tests {
             .begin_test(OperationKind::LatencyTest, "group:two", Some(1), None)
             .await
             .expect("second scope");
+    }
+
+    #[tokio::test]
+    async fn structured_test_progress_survives_finish() {
+        let registry = OperationRegistry::spawn();
+        let (operation, _) = registry
+            .begin_test(OperationKind::LatencyTest, "all-groups", Some(7), None)
+            .await
+            .expect("test operation");
+        assert_eq!(
+            operation.test_progress,
+            Some(TestProgressSummary::default())
+        );
+
+        let summary = TestProgressSummary {
+            reachable: 2,
+            available: 3,
+            unavailable: 1,
+            errors: 0,
+        };
+        let progress = registry
+            .test_progress(operation.id, 6, summary)
+            .await
+            .expect("progress");
+        assert_eq!(progress.completed, 6);
+        assert_eq!(progress.test_progress, Some(summary));
+
+        let finished = registry
+            .finish(operation.id, Some("done".into()))
+            .await
+            .expect("finish");
+        assert_eq!(finished.completed, 7);
+        assert_eq!(finished.test_progress, Some(summary));
     }
 }
 

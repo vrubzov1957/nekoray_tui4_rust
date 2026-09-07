@@ -3,7 +3,7 @@ use crate::{
     input::map_key,
     reducer::reduce_local,
     render,
-    state::{GraphMode, ModalState, UiState, service_actions},
+    state::{BackendTransitionRequest, GraphMode, ModalState, UiState},
 };
 use crossterm::{
     event::{self, Event as CEvent, KeyCode, KeyModifiers},
@@ -12,8 +12,8 @@ use crossterm::{
 };
 use neko_api::Client;
 use neko_domain::{
-    ErrorCode, Event, GroupKind, OperationKind, OperationState, RuntimeStatus, ServiceAction,
-    SourceKind, SystemProxyStatus, TestOrder,
+    BackendMode, ErrorCode, Event, GroupKind, OperationKind, OperationState, RuntimeStatus,
+    ServiceAction, SourceKind, SystemProxyStatus, TestOrder,
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
 use std::{
@@ -22,11 +22,28 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-pub async fn run(client: Client) -> Result<(), neko_domain::PublicError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOutcome {
+    Quit,
+    BackendTransition {
+        target: BackendMode,
+        uninstall_service: bool,
+    },
+}
+
+pub async fn run(client: Client) -> Result<RunOutcome, neko_domain::PublicError> {
     let bootstrap = client.bootstrap().await?;
+    let service =
+        client
+            .service_status()
+            .await
+            .unwrap_or_else(|error| neko_domain::ServiceSnapshot {
+                message: Some(format!("service status unavailable: {}", error.message)),
+                ..neko_domain::ServiceSnapshot::default()
+            });
     let mut events = client.events().await?;
     let (tx, rx) = mpsc::channel(512);
-    tokio::spawn(async move {
+    let event_task = tokio::spawn(async move {
         while let Some(event) = events.recv().await {
             if tx.send(event).await.is_err() {
                 break;
@@ -34,22 +51,30 @@ pub async fn run(client: Client) -> Result<(), neko_domain::PublicError> {
         }
     });
     let handle = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || run_blocking(client, bootstrap, rx, handle))
-        .await
-        .map_err(|e| {
-            neko_domain::PublicError::new(ErrorCode::Internal, "TUI task failed")
-                .detail(e.to_string())
-        })?
+    let result =
+        tokio::task::spawn_blocking(move || run_blocking(client, bootstrap, service, rx, handle))
+            .await
+            .map_err(|e| {
+                neko_domain::PublicError::new(ErrorCode::Internal, "TUI task failed")
+                    .detail(e.to_string())
+            });
+    // Backend switching can re-enter the TUI several times in one process. Abort the old event
+    // pump explicitly so a quiet SSE/local stream cannot survive forever after its UI receiver is
+    // dropped and retain a stale backend connection.
+    event_task.abort();
+    result?
 }
 
 fn run_blocking(
     client: Client,
     bootstrap: neko_domain::BootstrapSnapshot,
+    service: neko_domain::ServiceSnapshot,
     mut backend_rx: mpsc::Receiver<neko_domain::EventEnvelope>,
     rt: tokio::runtime::Handle,
-) -> Result<(), neko_domain::PublicError> {
+) -> Result<RunOutcome, neko_domain::PublicError> {
     let mut guard = TerminalGuard::enter()?;
     let mut state = UiState::from_bootstrap(bootstrap);
+    state.service = service;
     let mut dirty = true;
     let mut last_resort = Instant::now();
     let effects_started = Instant::now();
@@ -58,6 +83,9 @@ fn run_blocking(
     loop {
         while let Ok(env) = backend_rx.try_recv() {
             apply_backend_event(&mut state, env, &client, &rt);
+            dirty = true;
+        }
+        if state.expire_flash(Instant::now()) {
             dirty = true;
         }
         if state.projection_dirty && last_resort.elapsed() >= Duration::from_millis(250) {
@@ -155,7 +183,12 @@ fn run_blocking(
             }
         }
     }
-    Ok(())
+    Ok(state
+        .backend_transition
+        .map_or(RunOutcome::Quit, |request| RunOutcome::BackendTransition {
+            target: request.target,
+            uninstall_service: request.uninstall_service,
+        }))
 }
 
 fn is_backend_action(action: Action) -> bool {
@@ -181,6 +214,7 @@ fn is_backend_action(action: Action) -> bool {
             | Action::SystemProxy
             | Action::Tun
             | Action::Service
+            | Action::Engine
             | Action::Autostart
             | Action::Info
             | Action::Connections
@@ -205,7 +239,7 @@ fn perform_action(
             if state.selected_id != Some(id) {
                 rt.block_on(client.select_server(id))?;
                 state.selected_id = Some(id);
-                state.flash = Some("selection saved · press Enter again to connect".into());
+                state.set_flash("selection saved · press Enter again to connect".into());
             } else {
                 let active_primary = state
                     .primary_connection()
@@ -287,20 +321,20 @@ fn perform_action(
                     )
                 })?;
                 neko_platform::clipboard::write_text(&uri)?;
-                state.flash = Some("canonical server URI copied".into());
+                state.set_flash("canonical server URI copied".into());
             }
         }
         Action::CopyGroupUris => {
             if let Some(group) = state.status.current_group_id {
                 let result = rt.block_on(client.group_uris(group))?;
                 neko_platform::clipboard::write_text(&result.text)?;
-                state.flash = Some(format!("group URIs copied · {} skipped", result.skipped));
+                state.set_flash(format!("group URIs copied · {} skipped", result.skipped));
             }
         }
         Action::ExportJson => {
             let json = rt.block_on(client.export_json_v1())?;
             neko_platform::clipboard::write_text(&json)?;
-            state.flash = Some(format!(
+            state.set_flash(format!(
                 "JSON v1 copied to clipboard · {} bytes",
                 json.len()
             ));
@@ -309,13 +343,13 @@ fn perform_action(
             if let Some(id) = active_test_operation(state, Action::Latency) {
                 let operation = rt.block_on(client.cancel_operation(id))?;
                 upsert_operation(state, operation);
-                state.flash = Some("latency test cancelled".into());
+                state.set_flash("latency test cancelled".into());
             } else {
                 let operation = rt.block_on(
                     client.start_latency_current_from(state.cursor_id, test_order(state.sort)),
                 )?;
                 upsert_operation(state, operation.clone());
-                state.flash = Some(format!(
+                state.set_flash(format!(
                     "latency test started from cursor · {}",
                     operation.id
                 ));
@@ -325,60 +359,60 @@ fn perform_action(
             if let Some(id) = active_test_operation(state, Action::LatencyAll) {
                 let operation = rt.block_on(client.cancel_operation(id))?;
                 upsert_operation(state, operation);
-                state.flash = Some("latency test cancelled".into());
+                state.set_flash("latency test cancelled".into());
             } else {
                 let operation = rt.block_on(client.start_latency_all())?;
                 upsert_operation(state, operation.clone());
-                state.flash = Some(format!("latency all started · {}", operation.id));
+                state.set_flash(format!("latency all started · {}", operation.id));
             }
         }
         Action::Speed => {
             if let Some(id) = active_test_operation(state, Action::Speed) {
                 let operation = rt.block_on(client.cancel_operation(id))?;
                 upsert_operation(state, operation);
-                state.flash = Some("speed test cancelled".into());
+                state.set_flash("speed test cancelled".into());
             } else {
                 let operation = rt.block_on(
                     client.start_speed_current_from(state.cursor_id, test_order(state.sort)),
                 )?;
                 upsert_operation(state, operation.clone());
-                state.flash = Some(format!("speed test started from cursor · {}", operation.id));
+                state.set_flash(format!("speed test started from cursor · {}", operation.id));
             }
         }
         Action::SpeedAll => {
             if let Some(id) = active_test_operation(state, Action::SpeedAll) {
                 let operation = rt.block_on(client.cancel_operation(id))?;
                 upsert_operation(state, operation);
-                state.flash = Some("speed test cancelled".into());
+                state.set_flash("speed test cancelled".into());
             } else {
                 let operation = rt.block_on(client.start_speed_all())?;
                 upsert_operation(state, operation.clone());
-                state.flash = Some(format!("speed all started · {}", operation.id));
+                state.set_flash(format!("speed all started · {}", operation.id));
             }
         }
         Action::Dedupe => {
             if let Some(group) = state.status.current_group_id {
                 let result = rt.block_on(client.dedupe_group(group, state.catalog.revision))?;
                 reload_current(client, rt, state)?;
-                state.flash = Some(format!("dedupe complete · {} removed", result.changed));
+                state.set_flash(format!("dedupe complete · {} removed", result.changed));
             }
         }
         Action::GlobalDedupe => {
             let changed = rt.block_on(client.dedupe_all())?;
             reload_current(client, rt, state)?;
-            state.flash = Some(format!("global dedupe complete · {changed} removed"));
+            state.set_flash(format!("global dedupe complete · {changed} removed"));
         }
         Action::DropUnavailable => {
             if let Some(group) = state.status.current_group_id {
                 let result = rt.block_on(client.drop_unavailable(group, state.catalog.revision))?;
                 reload_current(client, rt, state)?;
-                state.flash = Some(format!("dropped {} unavailable server(s)", result.changed));
+                state.set_flash(format!("dropped {} unavailable server(s)", result.changed));
             }
         }
         Action::SystemProxy => {
             let enable = state.status.system_proxy.status != SystemProxyStatus::Enabled;
             state.status.system_proxy = rt.block_on(client.set_system_proxy(enable))?;
-            state.flash = Some(if enable {
+            state.set_flash(if enable {
                 "system proxy enabled".into()
             } else {
                 "system proxy restored".into()
@@ -386,33 +420,77 @@ fn perform_action(
         }
         Action::Tun => {
             state.runtime = rt.block_on(client.toggle_tun())?;
-            state.flash = Some(if state.tun_active() {
+            state.set_flash(if state.tun_active() {
                 "TUN enabled".into()
             } else {
                 "TUN disabled".into()
             });
         }
         Action::Service => {
-            let snapshot = rt.block_on(client.service_status())?;
-            state.service = snapshot.clone();
-            state.modal = Some(ModalState::Service { snapshot, index: 0 });
+            let current = rt.block_on(client.service_status())?;
+            let supported = current.supported;
+            let installed = current.installed;
+            state.service = current;
+            if !supported {
+                return Err(neko_domain::PublicError::new(
+                    ErrorCode::UnsupportedEnvironment,
+                    "background service is not supported on this platform",
+                ));
+            }
+            if !installed {
+                let updated = rt.block_on(client.service_action(ServiceAction::Install))?;
+                state.service = updated;
+                state.set_flash("service installed · autostart enabled".into());
+            } else if state.mode == BackendMode::Daemon {
+                state.modal = Some(ModalState::BackendTransition {
+                    target: BackendMode::Embedded,
+                    uninstall_service: true,
+                });
+            } else {
+                let updated = rt.block_on(client.service_action(ServiceAction::Uninstall))?;
+                state.service = updated;
+                state.set_flash("service removed".into());
+            }
+        }
+        Action::Engine => {
+            let current = rt.block_on(client.service_status())?;
+            let installed = current.installed;
+            state.service = current;
+            if !installed {
+                return Err(neko_domain::PublicError::new(
+                    ErrorCode::InvalidArgument,
+                    "install the background service before switching engine",
+                ));
+            }
+            let target = match state.mode {
+                BackendMode::Embedded => BackendMode::Daemon,
+                BackendMode::Daemon => BackendMode::Embedded,
+            };
+            state.modal = Some(ModalState::BackendTransition {
+                target,
+                uninstall_service: false,
+            });
         }
         Action::Autostart => {
             let current = rt.block_on(client.service_status())?;
-            state.service = current.clone();
-            if !current.installed {
+            let installed = current.installed;
+            let autostart = current.autostart;
+            state.service = current;
+            if !installed {
                 return Err(neko_domain::PublicError::new(
                     ErrorCode::InvalidArgument,
                     "install the daemon service before changing autostart",
                 ));
             }
-            let action = if current.autostart {
+            let action = if autostart {
                 ServiceAction::DisableAutostart
             } else {
                 ServiceAction::EnableAutostart
             };
             let updated = rt.block_on(client.service_action(action))?;
-            state.flash = Some(if updated.autostart {
+            let autostart = updated.autostart;
+            state.service = updated;
+            state.set_flash(if autostart {
                 "service autostart enabled".into()
             } else {
                 "service autostart disabled".into()
@@ -474,13 +552,13 @@ fn perform_action(
             if let Some(id) = state.status.current_group_id {
                 let operation = rt.block_on(client.start_refresh_subscription(id))?;
                 upsert_operation(state, operation.clone());
-                state.flash = Some(format!("subscription refresh started · {}", operation.id));
+                state.set_flash(format!("subscription refresh started · {}", operation.id));
             }
         }
         Action::RefreshAll => {
             let operation = rt.block_on(client.start_refresh_all_subscriptions())?;
             upsert_operation(state, operation.clone());
-            state.flash = Some(format!("refresh all started · {}", operation.id));
+            state.set_flash(format!("refresh all started · {}", operation.id));
         }
         _ => {}
     }
@@ -694,7 +772,7 @@ fn handle_modal_key(
                             .unwrap_or(0),
                     )?;
                 }
-                state.flash = Some(format!("group created: {}", group.name));
+                state.set_flash(format!("group created: {}", group.name));
                 return Ok(true);
             }
             match key.code {
@@ -738,7 +816,7 @@ fn handle_modal_key(
                 ))?;
                 state.groups = rt.block_on(client.groups())?;
                 state.subscriptions = rt.block_on(client.subscriptions())?;
-                state.flash = Some(format!("group updated: {}", updated.name));
+                state.set_flash(format!("group updated: {}", updated.name));
                 return Ok(true);
             }
             match key.code {
@@ -782,7 +860,7 @@ fn handle_modal_key(
             } else {
                 reload_current(client, rt, state)?;
             }
-            state.flash = Some(format!(
+            state.set_flash(format!(
                 "imported {} · duplicates {} · invalid {}{}",
                 result.imported,
                 result.duplicates,
@@ -818,7 +896,7 @@ fn handle_modal_key(
                 ))?;
                 reload_current(client, rt, state)?;
                 state.cursor_id = Some(details.summary.id);
-                state.flash = Some(format!("server saved: {}", details.summary.name));
+                state.set_flash(format!("server saved: {}", details.summary.name));
                 return Ok(true);
             }
             if mapped == Some(Action::Paste) {
@@ -846,12 +924,46 @@ fn handle_modal_key(
             };
             rt.block_on(client.delete_server(group, server, state.catalog.revision))?;
             reload_current(client, rt, state)?;
-            state.flash = Some("server deleted".into());
+            state.set_flash("server deleted".into());
+        }
+        ModalState::BackendTransition {
+            target,
+            uninstall_service,
+        } if submit || key.code == KeyCode::Enter => {
+            let active_operations = state
+                .status
+                .operations
+                .iter()
+                .filter(|operation| {
+                    matches!(
+                        operation.state,
+                        OperationState::Pending | OperationState::Running
+                    )
+                })
+                .map(|operation| operation.id)
+                .collect::<Vec<_>>();
+            for operation_id in active_operations {
+                match rt.block_on(client.cancel_operation(operation_id)) {
+                    Ok(snapshot) => upsert_operation(state, snapshot),
+                    Err(error) if error.code == ErrorCode::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            // Switching ownership is intentionally a disconnect/reconnect boundary. Stopping the
+            // current AppService runtime before the outer process handoff keeps owner-lock and
+            // system-proxy semantics transactional without teaching the TUI platform details.
+            state.runtime = rt.block_on(client.stop_runtime())?;
+            state.backend_transition = Some(BackendTransitionRequest {
+                target: *target,
+                uninstall_service: *uninstall_service,
+            });
+            state.exit_requested = true;
+            return Ok(true);
         }
         ModalState::QuitRuntime if submit || key.code == KeyCode::Enter => {
             state.runtime = rt.block_on(client.stop_runtime())?;
             state.exit_requested = true;
-            state.flash = Some("runtime stopped safely".into());
+            state.set_flash("runtime stopped safely".into());
             return Ok(true);
         }
         ModalState::GroupManager { index } => {
@@ -865,7 +977,7 @@ fn handle_modal_key(
                                 state.groups.iter().map(|group| group.id).collect(),
                             ),
                         )?;
-                        state.flash = Some("group moved up".into());
+                        state.set_flash("group moved up".into());
                     }
                 }
                 KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
@@ -877,7 +989,7 @@ fn handle_modal_key(
                                 state.groups.iter().map(|group| group.id).collect(),
                             ),
                         )?;
-                        state.flash = Some("group moved down".into());
+                        state.set_flash("group moved down".into());
                     }
                 }
                 KeyCode::Char('K') => {
@@ -889,7 +1001,7 @@ fn handle_modal_key(
                                 state.groups.iter().map(|group| group.id).collect(),
                             ),
                         )?;
-                        state.flash = Some("group moved up".into());
+                        state.set_flash("group moved up".into());
                     }
                 }
                 KeyCode::Char('J') => {
@@ -901,7 +1013,7 @@ fn handle_modal_key(
                                 state.groups.iter().map(|group| group.id).collect(),
                             ),
                         )?;
-                        state.flash = Some("group moved down".into());
+                        state.set_flash("group moved down".into());
                     }
                 }
                 KeyCode::Up | KeyCode::Char('k') => *index = index.saturating_sub(1),
@@ -984,7 +1096,7 @@ fn handle_modal_key(
                         state.profiles = rt.block_on(client.profiles())?;
                         state.status.active_profile_id = Some(active.id);
                         state.selected_id = active.selected_server_id;
-                        state.flash = Some(format!("active profile: {}", active.name));
+                        state.set_flash(format!("active profile: {}", active.name));
                         return Ok(true);
                     }
                 }
@@ -1029,7 +1141,7 @@ fn handle_modal_key(
                         if !state.profiles.is_empty() {
                             *index = (*index).min(state.profiles.len() - 1);
                         }
-                        state.flash = Some(format!("profile deleted: {}", profile.name));
+                        state.set_flash(format!("profile deleted: {}", profile.name));
                     }
                 }
                 _ => {}
@@ -1059,7 +1171,7 @@ fn handle_modal_key(
                     ))?
                 };
                 state.profiles = rt.block_on(client.profiles())?;
-                state.flash = Some(format!("profile saved: {}", saved.name));
+                state.set_flash(format!("profile saved: {}", saved.name));
                 return Ok(true);
             }
             match key.code {
@@ -1073,42 +1185,6 @@ fn handle_modal_key(
                     *final_outbound = cycle_rule_action(*final_outbound, 1)
                 }
                 _ if *field == 0 => edit_text(name, key, false),
-                _ => {}
-            }
-            state.modal = Some(modal);
-        }
-        ModalState::Service { snapshot, index } => {
-            let actions = service_actions(snapshot);
-            match key.code {
-                KeyCode::Up | KeyCode::Char('k') => *index = index.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if !actions.is_empty() {
-                        *index = (*index + 1).min(actions.len() - 1);
-                    }
-                }
-                KeyCode::Char('r') => {
-                    *snapshot = rt.block_on(client.service_status())?;
-                    state.service = snapshot.clone();
-                    let count = service_actions(snapshot).len();
-                    if count > 0 {
-                        *index = (*index).min(count - 1);
-                    } else {
-                        *index = 0;
-                    }
-                }
-                KeyCode::Enter => {
-                    if let Some((label, action)) = actions.get(*index).copied() {
-                        *snapshot = rt.block_on(client.service_action(action))?;
-                        state.service = snapshot.clone();
-                        let count = service_actions(snapshot).len();
-                        if count > 0 {
-                            *index = (*index).min(count - 1);
-                        } else {
-                            *index = 0;
-                        }
-                        state.flash = Some(format!("service: {}", label.to_ascii_lowercase()));
-                    }
-                }
                 _ => {}
             }
             state.modal = Some(modal);
@@ -1169,7 +1245,7 @@ fn handle_modal_key(
                     let updated =
                         rt.block_on(client.replace_split_rules(*profile_id, rules.clone()))?;
                     *rules = updated;
-                    state.flash = Some("split rule toggled".into());
+                    state.set_flash("split rule toggled".into());
                 }
                 KeyCode::Char('D') | KeyCode::Delete => {
                     if *index < rules.len() {
@@ -1179,7 +1255,7 @@ fn handle_modal_key(
                         if !rules.is_empty() {
                             *index = (*index).min(rules.len() - 1);
                         }
-                        state.flash = Some("split rule deleted".into());
+                        state.set_flash("split rule deleted".into());
                     }
                 }
                 _ => {}
@@ -1223,7 +1299,7 @@ fn handle_modal_key(
                 }
                 let _ = rt.block_on(client.replace_split_rules(*profile_id, rules))?;
                 state.profiles = rt.block_on(client.profiles())?;
-                state.flash = Some("split rule saved".into());
+                state.set_flash("split rule saved".into());
                 return Ok(true);
             }
             match key.code {
@@ -1350,7 +1426,7 @@ fn apply_backend_event(
                 .clone()
                 .unwrap_or_else(|| format!("{:?}", snapshot.state));
             upsert_operation(state, snapshot);
-            state.flash = Some(message);
+            state.set_flash(message);
         }
         Event::TrafficSample { scope, sample } => state.traffic.push(scope, sample),
         Event::LogBatch { entries, .. } => {
@@ -1450,9 +1526,17 @@ fn apply_backend_event(
             if let Ok(b) = rt.block_on(client.bootstrap()) {
                 let traffic = state.traffic.clone();
                 let graph = state.graph;
+                let service = state.service.clone();
+                let flash = state.flash.clone();
+                let flash_expires_at = state.flash_expires_at;
+                let backend_transition = state.backend_transition;
                 *state = UiState::from_bootstrap(b);
                 state.traffic = traffic;
                 state.graph = graph;
+                state.service = rt.block_on(client.service_status()).unwrap_or(service);
+                state.flash = flash;
+                state.flash_expires_at = flash_expires_at;
+                state.backend_transition = backend_transition;
             }
         }
         _ => {}

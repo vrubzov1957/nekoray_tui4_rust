@@ -154,9 +154,9 @@ fn service(action: ServiceAction) -> Result<()> {
             neko_platform::service::status().map_err(anyhow::Error::msg)?
         ),
         ServiceAction::Install => {
-            let exe = std::env::current_exe()?;
-            neko_platform::service::install(&exe).map_err(anyhow::Error::msg)?;
-            println!("service definition installed");
+            neko_platform::service::perform(neko_domain::ServiceAction::Install)
+                .map_err(anyhow::Error::msg)?;
+            println!("service definition installed with autostart enabled");
         }
         ServiceAction::Uninstall => {
             neko_platform::service::uninstall().map_err(anyhow::Error::msg)?;

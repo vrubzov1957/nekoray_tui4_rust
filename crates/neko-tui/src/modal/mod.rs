@@ -1,7 +1,7 @@
 use crate::{
     action::{BINDINGS, HotkeyContext},
     layout::centered,
-    state::{ModalState, UiState, service_actions},
+    state::{ModalState, UiState},
     theme,
 };
 use ratatui::{
@@ -94,23 +94,6 @@ pub fn render(frame: &mut Frame, state: &UiState) {
                 if *enabled { "yes" } else { "no" }
             )).block(block.title(title)).wrap(Wrap { trim: false }), area);
         }
-        ModalState::Service { snapshot, index } => {
-            let status = if !snapshot.supported { "unsupported" } else if snapshot.running { "running" } else if snapshot.installed { "installed / stopped" } else { "not installed" };
-            let actions = service_actions(snapshot);
-            let action_lines = if actions.is_empty() {
-                "  No service actions are available on this platform.".to_owned()
-            } else {
-                actions.iter().enumerate().map(|(i, (label, _))| format!("{} {}", if i == *index { ">" } else { " " }, label)).collect::<Vec<_>>().join("\n")
-            };
-            let program = snapshot.program.as_deref().unwrap_or("-");
-            let expected = snapshot.expected_program.as_deref().unwrap_or("-");
-            let note = snapshot.message.as_deref().unwrap_or("");
-            frame.render_widget(Paragraph::new(format!(
-                "State: {status}\nAutostart: {}\nInstalled program: {program}\nExpected program:  {expected}\n{}\n\n{action_lines}\n\n↑↓ select · Enter action · r refresh · Esc close",
-                if snapshot.autostart { "on" } else { "off" }, note
-            )).block(block.title(" Service / daemon ")).wrap(Wrap { trim: false }), area);
-        }
-
         ModalState::Connections { flows, error } => {
             let slots = state.runtime.applied.connections.iter()
                 .filter(|connection| state.effective_connection(connection.server_id).is_some())
@@ -138,6 +121,30 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             )).block(block.title(" Import preview ")).wrap(Wrap { trim: false }), area);
         }
         ModalState::TunAuthorization { message } => frame.render_widget(Paragraph::new(format!("{message}\n\nThe normal daemon stays unprivileged; only the TUN sidecar/helper may elevate.\nEsc closes this message.")).block(block.title(" TUN authorization ")).wrap(Wrap { trim: false }), area),
+        ModalState::BackendTransition { target, uninstall_service } => {
+            let target_name = match target {
+                neko_domain::BackendMode::Embedded => "Temporary (embedded)",
+                neko_domain::BackendMode::Daemon => "Background (service)",
+            };
+            let title = if *uninstall_service {
+                " Remove background service "
+            } else {
+                " Switch engine "
+            };
+            let action = if *uninstall_service {
+                "The installed background service will be removed and the Temporary engine will be opened."
+            } else {
+                "The backend engine will be switched."
+            };
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "{action}\n\nTarget: {target_name}\n\nThe current proxy/TUN connection will be disconnected. After the switch, connect to the desired server again.\n\nEnter / Ctrl+S  confirm\nEsc             cancel"
+                ))
+                .block(block.title(title))
+                .wrap(Wrap { trim: false }),
+                area,
+            );
+        }
         ModalState::QuitRuntime => frame.render_widget(Paragraph::new("Embedded mode owns the running sing-box processes.\n\nEnter / Ctrl+S  stop runtime and quit safely\nEsc             cancel\n\nLeaving runtime behind is intentionally unavailable without a successful daemon handoff.").block(block.title(" Runtime is active ")).wrap(Wrap { trim: false }), area),
         ModalState::Error { message } => frame.render_widget(Paragraph::new(message.as_str()).block(block.title(" Error ")).wrap(Wrap { trim: false }), area),
     }

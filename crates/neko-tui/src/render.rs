@@ -125,7 +125,6 @@ fn render_server_panel(frame: &mut Frame, state: &mut UiState, area: Rect) {
             Action::ProfileManager,
             Action::SystemProxy,
             Action::Tun,
-            Action::Service,
         ],
     );
     frame.render_widget(
@@ -199,28 +198,61 @@ fn header_line(
     } else {
         String::new()
     };
-    let left = format!(
+    let mut left = format!(
         " 🐱 NekoTUI — Proxy Servers  {state_marker} {state_label}{detail} | {visible_start}/{total} srv  [{:?}]",
         state.mode,
     );
-    let runtime_buttons = [
+    let mut runtime_buttons = vec![
         (
             "o",
-            "System SOCKS",
+            "System SOCKS".to_owned(),
             state.system_proxy_active(),
             theme::BLUE,
         ),
-        ("t", "TUN", state.tun_active(), theme::RED),
-        ("d", "Service", state.service.running, theme::GREEN),
+        ("t", "TUN".to_owned(), state.tun_active(), theme::RED),
+        (
+            "d",
+            if state.service.installed {
+                "Service: installed".to_owned()
+            } else {
+                "Service: not installed".to_owned()
+            },
+            state.service.installed,
+            theme::GREEN,
+        ),
     ];
+    if state.service.installed {
+        runtime_buttons.push((
+            "b",
+            match state.mode {
+                neko_domain::BackendMode::Embedded => "Engine: Temporary".to_owned(),
+                neko_domain::BackendMode::Daemon => "Engine: Background".to_owned(),
+            },
+            true,
+            if state.mode == neko_domain::BackendMode::Daemon {
+                theme::GREEN
+            } else {
+                theme::BLUE
+            },
+        ));
+    }
     let mut right = String::new();
-    for (key, label, _, _) in runtime_buttons {
+    for (key, label, _, _) in &runtime_buttons {
         right.push_str(&format!("┤{key}├ {label} "));
     }
     let budget = usize::from(width);
-    let left_width = unicode_width::UnicodeWidthStr::width(left.as_str());
     let right_width = unicode_width::UnicodeWidthStr::width(right.as_str());
-    let show_right = left_width.saturating_add(right_width).saturating_add(1) <= budget;
+    // The service/engine controls are state, not decoration. Prefer truncating the descriptive
+    // left side over making the right-side virtual buttons disappear on ordinary 120–160 col
+    // terminals. Extremely narrow terminals still fall back to the global minimum-size guard.
+    let show_right = right_width < budget;
+    if show_right {
+        let max_left = budget.saturating_sub(right_width.saturating_add(1));
+        if unicode_width::UnicodeWidthStr::width(left.as_str()) > max_left {
+            left = truncate(&left, max_left);
+        }
+    }
+    let left_width = unicode_width::UnicodeWidthStr::width(left.as_str());
     let pad = if show_right {
         budget.saturating_sub(left_width + right_width)
     } else {
@@ -443,15 +475,108 @@ fn format_log_clock(at_ms: i64) -> String {
 }
 
 fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {
+    let mut active_tests = state
+        .status
+        .operations
+        .iter()
+        .rev()
+        .filter(|operation| {
+            matches!(
+                operation.state,
+                OperationState::Pending | OperationState::Running
+            ) && matches!(
+                operation.kind,
+                OperationKind::LatencyTest | OperationKind::SpeedTest
+            )
+        })
+        .take(2)
+        .peekable();
+
+    if active_tests.peek().is_some() {
+        let mut spans = Vec::new();
+        let mut used = 0usize;
+        let budget = usize::from(area.width);
+        for operation in active_tests {
+            let kind = match operation.kind {
+                OperationKind::LatencyTest => "latency",
+                OperationKind::SpeedTest => "speed",
+                _ => "test",
+            };
+            let total = operation
+                .total
+                .map_or_else(|| "?".to_owned(), |value| value.to_string());
+            let progress = operation.test_progress.unwrap_or_default();
+            let prefix = format!(" {kind} {}/{total} · ", operation.completed);
+            let light = format!("light {}", progress.reachable);
+            let full = format!(" · full {}", progress.available);
+            let suffix = "  ";
+            let item_width = unicode_width::UnicodeWidthStr::width(prefix.as_str())
+                + unicode_width::UnicodeWidthStr::width(light.as_str())
+                + unicode_width::UnicodeWidthStr::width(full.as_str())
+                + suffix.len();
+            if used.saturating_add(item_width) > budget {
+                break;
+            }
+            spans.push(Span::styled(
+                prefix,
+                Style::default().bg(theme::MANTLE).fg(theme::TEXT),
+            ));
+            spans.push(Span::styled(
+                light,
+                Style::default()
+                    .bg(theme::MANTLE)
+                    .fg(theme::BLUE)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(
+                full,
+                Style::default()
+                    .bg(theme::MANTLE)
+                    .fg(theme::GREEN)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::raw(suffix));
+            used = used.saturating_add(item_width);
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)).style(Style::default().bg(theme::MANTLE)),
+            area,
+        );
+        return;
+    }
+
+    if let Some(msg) = &state.flash {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![Span::styled(
+                format!(" {msg}"),
+                Style::default().bg(theme::MANTLE).fg(theme::YELLOW),
+            )]))
+            .style(Style::default().bg(theme::MANTLE)),
+            area,
+        );
+        return;
+    }
+
     let mut spans = Vec::new();
     let mut used = 0usize;
     let budget = usize::from(area.width);
+    let version = format!(
+        " sing-box {} ",
+        state
+            .status
+            .info
+            .sing_box_version
+            .as_deref()
+            .unwrap_or("unresolved")
+    );
+    let version_width = unicode_width::UnicodeWidthStr::width(version.as_str());
+    let left_budget = budget.saturating_sub(version_width.saturating_add(1));
     for binding in BINDINGS.iter().filter(|b| b.footer) {
         let key = format!("┤{}├", binding.key);
         let label = format!(" {}  ", binding.label);
         let width = unicode_width::UnicodeWidthStr::width(key.as_str())
             + unicode_width::UnicodeWidthStr::width(label.as_str());
-        if used.saturating_add(width) > budget {
+        if used.saturating_add(width) > left_budget {
             break;
         }
         spans.push(Span::styled(
@@ -467,11 +592,17 @@ fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {
         ));
         used = used.saturating_add(width);
     }
-    if let Some(msg) = &state.flash {
-        spans.clear();
+    if version_width <= budget {
         spans.push(Span::styled(
-            format!(" {msg}"),
-            Style::default().bg(theme::MANTLE).fg(theme::YELLOW),
+            " ".repeat(budget.saturating_sub(used + version_width)),
+            Style::default().bg(theme::MANTLE),
+        ));
+        spans.push(Span::styled(
+            version,
+            Style::default()
+                .bg(theme::MANTLE)
+                .fg(theme::GREEN)
+                .add_modifier(Modifier::BOLD),
         ));
     }
     frame.render_widget(
@@ -567,6 +698,9 @@ fn human_bytes(v: u64) -> String {
     }
 }
 fn truncate(value: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
     if value.chars().count() <= max {
         value.into()
     } else {

@@ -10,7 +10,8 @@ use neko_domain::{
     ProfileMode, PublicError, RuleAction, RuntimeCompatibility, RuntimeConnection,
     RuntimeFlowSummary, RuntimeSlot, RuntimeSnapshot, RuntimeStatus, ServerDetails, ServerId,
     ServerPatch, ServiceAction, ServiceSnapshot, SourceKind, SourceMeta, SplitRule, StatusSnapshot,
-    SystemProxySnapshot, SystemProxyStatus, TestOrder, TestStatus, TrafficPoint, TrafficScope,
+    SystemProxySnapshot, SystemProxyStatus, TestOrder, TestProgressSummary, TestStatus,
+    TrafficPoint, TrafficScope,
 };
 use neko_import::{preview_text, source::SourceLimits};
 use neko_platform::{AppConfig, AppPaths, NativeSystemProxy, ProxySnapshot, SystemProxyBackend};
@@ -22,10 +23,15 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
+
+const LATENCY_TEST_PARALLELISM: usize = 32;
+const SPEED_TEST_PARALLELISM: usize = 3;
+const TEST_PROGRESS_BATCH: u64 = 32;
+const TEST_PROGRESS_MAX_DELAY: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone)]
 pub struct AppServiceConfig {
@@ -1766,32 +1772,75 @@ impl AppService {
         let id = snapshot.id;
         tokio::spawn(async move {
             let mut completed = 0u64;
-            for chunk in rows.chunks(32) {
-                if cancellation.is_cancelled() {
-                    return;
+            let mut summary = TestProgressSummary::default();
+            let mut published_completed = 0u64;
+            let mut published_at = Instant::now();
+
+            #[cfg(not(feature = "full-parallel-tests"))]
+            {
+                // The default deliberately keeps the historical batch barrier. That makes the
+                // request cadence less like a permanently saturated scanner, which is useful on
+                // providers where a regular high-concurrency pattern can attract DPI/throttling.
+                for chunk in rows.chunks(LATENCY_TEST_PARALLELISM) {
+                    if cancellation.is_cancelled() {
+                        return;
+                    }
+                    let batch = chunk.to_vec();
+                    let mut probes = stream::iter(batch.into_iter().map(|row| {
+                        let this = this.clone();
+                        let cancellation = cancellation.clone();
+                        async move { this.probe_latency_row(row, cancellation).await }
+                    }))
+                    .buffer_unordered(LATENCY_TEST_PARALLELISM);
+                    while let Some(status) = probes.next().await {
+                        if cancellation.is_cancelled() {
+                            return;
+                        }
+                        completed = completed.saturating_add(1);
+                        if let Some(status) = status {
+                            summary.record(status);
+                        }
+                        if completed.saturating_sub(published_completed) >= TEST_PROGRESS_BATCH
+                            || published_at.elapsed() >= TEST_PROGRESS_MAX_DELAY
+                        {
+                            this.publish_test_progress(id, completed, summary).await;
+                            published_completed = completed;
+                            published_at = Instant::now();
+                        }
+                    }
                 }
-                let batch = chunk.to_vec();
-                stream::iter(batch.into_iter().map(|row| {
+            }
+
+            #[cfg(feature = "full-parallel-tests")]
+            {
+                // Opt-in work-conserving mode: as soon as one slot completes, the next server is
+                // admitted. This removes batch-tail idle time while keeping the same hard limit.
+                let mut probes = stream::iter(rows.into_iter().map(|row| {
                     let this = this.clone();
                     let cancellation = cancellation.clone();
-                    async move {
-                        this.probe_latency_row(row, cancellation).await;
-                    }
+                    async move { this.probe_latency_row(row, cancellation).await }
                 }))
-                .buffer_unordered(32)
-                .collect::<Vec<_>>()
-                .await;
-                completed =
-                    completed.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
-                if cancellation.is_cancelled() {
-                    return;
+                .buffer_unordered(LATENCY_TEST_PARALLELISM);
+                while let Some(status) = probes.next().await {
+                    if cancellation.is_cancelled() {
+                        return;
+                    }
+                    completed = completed.saturating_add(1);
+                    if let Some(status) = status {
+                        summary.record(status);
+                    }
+                    if completed.saturating_sub(published_completed) >= TEST_PROGRESS_BATCH
+                        || published_at.elapsed() >= TEST_PROGRESS_MAX_DELAY
+                    {
+                        this.publish_test_progress(id, completed, summary).await;
+                        published_completed = completed;
+                        published_at = Instant::now();
+                    }
                 }
-                if let Ok(progress) = this.inner.operations.progress(id, completed, None).await {
-                    this.inner
-                        .events
-                        .emit(Event::OperationProgress { snapshot: progress })
-                        .await;
-                }
+            }
+
+            if completed != published_completed {
+                this.publish_test_progress(id, completed, summary).await;
             }
             if let Ok(finished) = this
                 .inner
@@ -1812,13 +1861,13 @@ impl AppService {
         &self,
         row: neko_domain::ServerSummary,
         cancellation: CancellationToken,
-    ) {
+    ) -> Option<TestStatus> {
         if cancellation.is_cancelled() {
-            return;
+            return None;
         }
         let stored = match self.inner.db.get_server(row.id).await {
             Ok(Some(stored)) => stored,
-            Ok(None) => return,
+            Ok(None) => return Some(TestStatus::Error),
             Err(error) => {
                 self.inner
                     .events
@@ -1827,7 +1876,7 @@ impl AppService {
                         format!("latency load failed for {}: {}", row.id, error.message),
                     )
                     .await;
-                return;
+                return Some(TestStatus::Error);
             }
         };
         let previous_status = stored.summary.test_status;
@@ -1838,7 +1887,7 @@ impl AppService {
         ) {
             self.patch_latency_result(row.id, TestStatus::Error, None)
                 .await;
-            return;
+            return Some(TestStatus::Error);
         }
         self.patch_latency_result(row.id, TestStatus::Running, None)
             .await;
@@ -1850,7 +1899,7 @@ impl AppService {
         if cancellation.is_cancelled() {
             self.patch_latency_result(row.id, previous_status, previous_latency)
                 .await;
-            return;
+            return None;
         }
         if let Some(error) = result.error.as_deref() {
             self.inner
@@ -1870,6 +1919,26 @@ impl AppService {
         };
         self.patch_latency_result(row.id, status, result.latency_ms)
             .await;
+        Some(status)
+    }
+
+    async fn publish_test_progress(
+        &self,
+        id: OperationId,
+        completed: u64,
+        summary: TestProgressSummary,
+    ) {
+        if let Ok(progress) = self
+            .inner
+            .operations
+            .test_progress(id, completed, summary)
+            .await
+        {
+            self.inner
+                .events
+                .emit(Event::OperationProgress { snapshot: progress })
+                .await;
+        }
     }
 
     async fn patch_latency_result(
@@ -2132,43 +2201,106 @@ impl AppService {
         let id = snapshot.id;
         tokio::spawn(async move {
             let mut completed = 0u64;
-            for chunk in ids.chunks(3) {
-                if cancellation.is_cancelled() {
-                    return;
+            let mut summary = TestProgressSummary::default();
+            let mut published_completed = 0u64;
+            let mut published_at = Instant::now();
+
+            #[cfg(not(feature = "full-parallel-tests"))]
+            {
+                // Keep bounded batch waves by default for the same provider/DPI reason as
+                // latency testing. The opt-in feature below removes only the batch barrier.
+                for chunk in ids.chunks(SPEED_TEST_PARALLELISM) {
+                    if cancellation.is_cancelled() {
+                        return;
+                    }
+                    let batch = chunk.to_vec();
+                    let mut probes = stream::iter(batch.into_iter().map(|server_id| {
+                        let this = this.clone();
+                        let cancellation = cancellation.clone();
+                        async move {
+                            match this.probe_speed_server(server_id, cancellation).await {
+                                Ok(status) => status,
+                                Err(error) => {
+                                    this.inner
+                                        .events
+                                        .log(
+                                            "debug",
+                                            format!(
+                                                "speed probe state update failed for {server_id}: {}",
+                                                error.message
+                                            ),
+                                        )
+                                        .await;
+                                    Some(TestStatus::Error)
+                                }
+                            }
+                        }
+                    }))
+                    .buffer_unordered(SPEED_TEST_PARALLELISM);
+                    while let Some(status) = probes.next().await {
+                        if cancellation.is_cancelled() {
+                            return;
+                        }
+                        completed = completed.saturating_add(1);
+                        if let Some(status) = status {
+                            summary.record(status);
+                        }
+                        if completed.saturating_sub(published_completed) >= TEST_PROGRESS_BATCH
+                            || published_at.elapsed() >= TEST_PROGRESS_MAX_DELAY
+                        {
+                            this.publish_test_progress(id, completed, summary).await;
+                            published_completed = completed;
+                            published_at = Instant::now();
+                        }
+                    }
                 }
-                let batch = chunk.to_vec();
-                stream::iter(batch.into_iter().map(|server_id| {
+            }
+
+            #[cfg(feature = "full-parallel-tests")]
+            {
+                let mut probes = stream::iter(ids.into_iter().map(|server_id| {
                     let this = this.clone();
                     let cancellation = cancellation.clone();
                     async move {
-                        if let Err(error) = this.probe_speed_server(server_id, cancellation).await {
-                            this.inner
-                                .events
-                                .log(
-                                    "debug",
-                                    format!(
-                                        "speed probe state update failed for {server_id}: {}",
-                                        error.message
-                                    ),
-                                )
-                                .await;
+                        match this.probe_speed_server(server_id, cancellation).await {
+                            Ok(status) => status,
+                            Err(error) => {
+                                this.inner
+                                    .events
+                                    .log(
+                                        "debug",
+                                        format!(
+                                            "speed probe state update failed for {server_id}: {}",
+                                            error.message
+                                        ),
+                                    )
+                                    .await;
+                                Some(TestStatus::Error)
+                            }
                         }
                     }
                 }))
-                .buffer_unordered(3)
-                .collect::<Vec<_>>()
-                .await;
-                completed =
-                    completed.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
-                if cancellation.is_cancelled() {
-                    return;
+                .buffer_unordered(SPEED_TEST_PARALLELISM);
+                while let Some(status) = probes.next().await {
+                    if cancellation.is_cancelled() {
+                        return;
+                    }
+                    completed = completed.saturating_add(1);
+                    if let Some(status) = status {
+                        summary.record(status);
+                    }
+                    if completed.saturating_sub(published_completed) >= TEST_PROGRESS_BATCH
+                        || published_at.elapsed() >= TEST_PROGRESS_MAX_DELAY
+                    {
+                        this.publish_test_progress(id, completed, summary).await;
+                        published_completed = completed;
+                        published_at = Instant::now();
+                    }
                 }
-                if let Ok(progress) = this.inner.operations.progress(id, completed, None).await {
-                    this.inner
-                        .events
-                        .emit(Event::OperationProgress { snapshot: progress })
-                        .await;
-                }
+            }
+
+            if completed != published_completed {
+                this.publish_test_progress(id, completed, summary).await;
             }
             if let Ok(done) = this
                 .inner
@@ -2214,7 +2346,7 @@ impl AppService {
         stream::iter(rows.into_iter().map(move |row| {
             let this = this.clone();
             async move {
-                this.probe_latency_row(row, CancellationToken::new()).await;
+                let _ = this.probe_latency_row(row, CancellationToken::new()).await;
             }
         }))
         .buffer_unordered(32)
@@ -2226,15 +2358,16 @@ impl AppService {
     pub async fn speed_connected(&self, server_id: ServerId) -> Result<(), PublicError> {
         self.probe_speed_server(server_id, CancellationToken::new())
             .await
+            .map(|_| ())
     }
 
     async fn probe_speed_server(
         &self,
         server_id: ServerId,
         cancellation: CancellationToken,
-    ) -> Result<(), PublicError> {
+    ) -> Result<Option<TestStatus>, PublicError> {
         if cancellation.is_cancelled() {
-            return Ok(());
+            return Ok(None);
         }
         let Some(stored) = self.inner.db.get_server(server_id).await? else {
             return Err(PublicError::new(ErrorCode::NotFound, "server not found"));
@@ -2248,7 +2381,7 @@ impl AppService {
         ) {
             self.patch_speed_result(server_id, TestStatus::Error, None, None, None, None, None)
                 .await?;
-            return Ok(());
+            return Ok(Some(TestStatus::Error));
         }
         self.patch_speed_result(server_id, TestStatus::Running, None, None, None, None, None)
             .await?;
@@ -2268,7 +2401,7 @@ impl AppService {
                 None,
             )
             .await?;
-            return Ok(());
+            return Ok(None);
         }
         if let Some(error) = result.error.as_deref() {
             self.inner
@@ -2306,7 +2439,8 @@ impl AppService {
             result.geo_country_code,
             result.geo_city,
         )
-        .await
+        .await?;
+        Ok(Some(result_status))
     }
 
     async fn patch_speed_result(

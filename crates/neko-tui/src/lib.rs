@@ -13,4 +13,4 @@ pub mod table;
 pub mod theme;
 pub mod traffic;
 
-pub use app::run;
+pub use app::{RunOutcome, run};

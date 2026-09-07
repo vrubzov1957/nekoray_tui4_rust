@@ -1,4 +1,4 @@
-use crate::{OperationId, PublicError};
+use crate::{OperationId, PublicError, TestStatus};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +33,28 @@ pub enum OperationState {
     Cancelled,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestProgressSummary {
+    /// Relaxed/light probe succeeded (`TestStatus::Reachable`).
+    pub reachable: u64,
+    /// Full/strict probe succeeded (`TestStatus::Available`).
+    pub available: u64,
+    pub unavailable: u64,
+    pub errors: u64,
+}
+
+impl TestProgressSummary {
+    pub fn record(&mut self, status: TestStatus) {
+        match status {
+            TestStatus::Reachable => self.reachable = self.reachable.saturating_add(1),
+            TestStatus::Available => self.available = self.available.saturating_add(1),
+            TestStatus::Unavailable => self.unavailable = self.unavailable.saturating_add(1),
+            TestStatus::Error => self.errors = self.errors.saturating_add(1),
+            TestStatus::Unknown | TestStatus::Running => {}
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OperationSnapshot {
     pub id: OperationId,
@@ -44,4 +66,6 @@ pub struct OperationSnapshot {
     pub total: Option<u64>,
     pub message: Option<String>,
     pub error: Option<PublicError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_progress: Option<TestProgressSummary>,
 }

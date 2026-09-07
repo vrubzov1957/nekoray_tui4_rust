@@ -1741,7 +1741,9 @@ RestartSec=2
 WantedBy=default.target
 ```
 
-Installer substitutes exact absolute install path; service manager never edits unrelated units.
+Installer substitutes an exact absolute stable daemon entrypoint; it MAY be the versioned-current launcher rather
+than a raw version directory. Service manager never edits unrelated units, and service registration MUST continue
+to resolve the active `current` release after an installer version switch (ADR-0018).
 
 #### System proxy
 
@@ -2563,7 +2565,7 @@ just run                   run TUI --auto using dev data dir
 just run-embedded          run TUI --embedded
 just run-daemon            run daemon foreground
 just run-remote            run TUI --remote
-just dev                   direct interactive alias of `just run` (ADR-0017)
+just dev                   direct interactive alias of `just run`; prepares dev daemon entrypoint (ADR-0017/0018)
 just test                  cargo test --workspace --locked
 just test-nextest          cargo nextest run --workspace --locked if installed
 just test-native           target-specific integration tests on host
@@ -2855,7 +2857,7 @@ Linux/macOS CLI:
 ~/.local/bin/nekotuid  -> ../lib/nekotui/current/nekotuid
 ```
 
-macOS installer may use an equivalent Application Support install root when required by signing; launcher semantics remain versioned-current.
+macOS installer may use an equivalent Application Support install root when required by signing; launcher semantics remain versioned-current. A pre-stable script implementation may use executable wrapper launchers plus an atomic `current` pointer file instead of filesystem symlinks, provided `nekotui` and `nekotuid` both resolve the same active version and service registration targets the stable daemon launcher.
 
 Windows:
 

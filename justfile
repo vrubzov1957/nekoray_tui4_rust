@@ -24,16 +24,16 @@ xray:
 upstreams: sing-box xray
 
 run: sing-box
-    NEKOTUI_HOME=target/dev-home NEKOTUI_SING_BOX=target/nekotui-tools/bin/sing-box cargo run -p nekotui --locked --
+    sh scripts/run-dev.sh
 
 run-embedded: sing-box
-    NEKOTUI_HOME=target/dev-home NEKOTUI_SING_BOX=target/nekotui-tools/bin/sing-box cargo run -p nekotui --locked -- --embedded
+    sh scripts/run-dev.sh --embedded
 
 run-daemon: sing-box
-    NEKOTUI_HOME=target/dev-home NEKOTUI_SING_BOX=target/nekotui-tools/bin/sing-box cargo run -p nekotuid --locked -- run
+    sh scripts/run-dev.sh --daemon
 
-run-remote:
-    NEKOTUI_HOME=target/dev-home cargo run -p nekotui --locked -- --remote
+run-remote: sing-box
+    sh scripts/run-dev.sh --remote
 
 dev: run
 

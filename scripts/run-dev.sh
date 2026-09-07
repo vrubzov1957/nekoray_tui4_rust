@@ -1,0 +1,58 @@
+#!/bin/sh
+set -eu
+
+root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+cd "$root"
+
+daemon_foreground=0
+if [ "${1:-}" = "--daemon" ]; then
+    daemon_foreground=1
+    shift
+fi
+
+sing_box="$root/target/nekotui-tools/bin/sing-box"
+daemon_bin="$root/target/debug/nekotuid"
+launcher="$root/target/nekotui-dev/bin/nekotuid"
+
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        sing_box="$root/target/nekotui-tools/bin/sing-box.exe"
+        daemon_bin="$root/target/debug/nekotuid.exe"
+        launcher="$daemon_bin"
+        ;;
+esac
+
+if [ ! -f "$sing_box" ]; then
+    echo "pinned sing-box is missing: $sing_box" >&2
+    echo "run: just sing-box" >&2
+    exit 1
+fi
+
+# `cargo run -p nekotui` only guarantees the TUI binary is built. Service installation is a
+# first-class UI action, so the development launch path must also materialize `nekotuid` before
+# the TUI starts. Cargo remains incremental, therefore this is cheap when the daemon is unchanged.
+cargo build -p nekotuid --locked
+[ -f "$daemon_bin" ] || { echo "daemon build did not produce $daemon_bin" >&2; exit 1; }
+
+case "$(uname -s)" in
+    Darwin|Linux)
+        mkdir -p "$(dirname -- "$launcher")"
+        cat > "$launcher" <<'LAUNCHER'
+#!/bin/sh
+set -eu
+root="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
+export NEKOTUI_HOME="$root/target/dev-home"
+export NEKOTUI_SING_BOX="$root/target/nekotui-tools/bin/sing-box"
+exec "$root/target/debug/nekotuid" "$@"
+LAUNCHER
+        chmod 0755 "$launcher"
+        ;;
+esac
+
+export NEKOTUI_HOME="$root/target/dev-home"
+export NEKOTUI_SING_BOX="$sing_box"
+export NEKOTUI_DAEMON_EXE="$launcher"
+if [ "$daemon_foreground" -eq 1 ]; then
+    exec "$daemon_bin" run "$@"
+fi
+exec cargo run -p nekotui --locked -- "$@"

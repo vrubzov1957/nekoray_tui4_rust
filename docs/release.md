@@ -50,6 +50,11 @@ The package stage verifies the exact external runtime artifact before copying it
 
 ## Manual GitHub Actions build
 
+> Iteration-9 baseline note: the authoritative/current archive does not contain `.github/workflows/*`.
+> The workflow contract below remains the intended release design, but it is not runnable from this
+> snapshot until those files are restored from an authoritative source. Use the local preflight/package
+> commands above in the meantime; do not reconstruct CI from prose during an unrelated release.
+
 Open **Actions -> Release build (manual) -> Run workflow** and enter the exact workspace version,
 for example `v0.1.2`. Equivalent GitHub CLI invocation:
 
@@ -86,15 +91,25 @@ literal Xray target hashes. Those gates are not bypassed by this manual pre-stab
 Once the generated installer assets are attached to a release, Unix installation can use the baked
 repository script:
 
+Either pipe the baked installer directly or save it first:
+
 ```sh
+curl -fsSL https://github.com/OWNER/REPO/releases/latest/download/install | sh
+# bash is also supported:
+curl -fsSL https://github.com/OWNER/REPO/releases/latest/download/install | bash
+# or save it first:
 curl -fsSL https://github.com/OWNER/REPO/releases/latest/download/install -o /tmp/nekotui-install
 sh /tmp/nekotui-install
 ```
 
 A specific release can be selected with `--version vX.Y.Z`. The script verifies the platform archive
-against `checksums.txt`, requires both sing-box and Xray inside the bundle, installs under the user
+against `checksums.txt`, requires `nekotui`, `nekotuid`, sing-box and Xray inside the bundle, installs under the user
 account (`~/.local/lib/nekotui` on Linux; Application Support on macOS), and creates launchers in
-`~/.local/bin` unless overridden by environment variables.
+`~/.local/bin` unless overridden by environment variables. The Unix `nekotui` launcher exports a stable daemon
+entrypoint (`NEKOTUI_DAEMON_EXE`) that resolves through the `nekotuid` launcher/current pointer instead of pinning
+a service definition to one version directory. If a service definition already exists during reinstall/upgrade, the
+installer refreshes it through the new launcher; if it was running, it is restarted after the version switch so the
+active daemon cannot silently remain on the previous release. End-user installation never builds Rust sources.
 
 Windows users download `install.ps1` and run it with PowerShell. It uses `%LOCALAPPDATA%`, verifies the
 archive with `Get-FileHash`, and creates stable `.cmd` launchers. Normal installation is unprivileged;
@@ -117,9 +132,10 @@ sh scripts/test-install-sh.sh
 sh scripts/test-release-packaging.sh
 ```
 
-The installer smoke builds a fake local release mirror, verifies checksums, installs a versioned bundle
-containing both runtime executables, executes the launcher, uninstalls, and confirms user config is
-preserved. The release-packaging smoke stages all five fake target bundles, archives them with the same
-script used by Actions, generates installer/checksum metadata, rejects unexpanded repository placeholders,
-and cleans its artifacts. PowerShell syntax/install smoke must run on a Windows native runner before stable
-publication.
+The installer smoke builds a fake local release mirror, verifies checksums, exercises the documented `curl | bash`
+pipeline (the POSIX `curl | sh` form uses the same script), installs a versioned bundle containing both application binaries and both runtime executables, verifies the
+stable daemon launcher contract, refreshes a simulated pre-existing service definition, uninstalls, and confirms user
+config is preserved. The release-packaging smoke stages all five fake target bundles, asserts each archive contains
+`nekotuid`, archives them with the same script used by Actions, generates installer/checksum metadata, validates the
+baked repository installer sentinel, and cleans its artifacts. PowerShell syntax/install smoke must run on a Windows
+native runner before stable publication.

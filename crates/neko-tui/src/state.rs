@@ -1,12 +1,16 @@
 use neko_domain::{
     AppliedConnection, BackendMode, GroupId, GroupSummary, Profile, ProfileId, ProfileMode,
     PublicLogEntry, RuleAction, RuleId, RuleKind, RuntimeFlowSummary, RuntimeSlot, RuntimeSnapshot,
-    RuntimeStatus, ServerId, ServerSummary, ServiceAction, ServiceSnapshot, SourceKind, SplitRule,
-    StatusSnapshot, Subscription, SystemProxyStatus, TrafficPoint,
+    RuntimeStatus, ServerId, ServerSummary, ServiceSnapshot, SourceKind, SplitRule, StatusSnapshot,
+    Subscription, SystemProxyStatus, TrafficPoint,
 };
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, VecDeque},
+    time::{Duration, Instant},
+};
 
 pub const TRAFFIC_HISTORY_LIMIT: usize = 600;
+pub const FOOTER_EVENT_TTL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusPanel {
@@ -218,10 +222,6 @@ pub enum ModalState {
         enabled: bool,
         field: u8,
     },
-    Service {
-        snapshot: ServiceSnapshot,
-        index: usize,
-    },
     Connections {
         flows: Vec<RuntimeFlowSummary>,
         error: Option<String>,
@@ -240,32 +240,20 @@ pub enum ModalState {
     TunAuthorization {
         message: String,
     },
+    BackendTransition {
+        target: BackendMode,
+        uninstall_service: bool,
+    },
     QuitRuntime,
     Error {
         message: String,
     },
 }
 
-pub fn service_actions(snapshot: &ServiceSnapshot) -> Vec<(&'static str, ServiceAction)> {
-    if !snapshot.supported {
-        return Vec::new();
-    }
-    if !snapshot.installed {
-        return vec![("Install service", ServiceAction::Install)];
-    }
-    let mut actions = Vec::with_capacity(3);
-    if snapshot.running {
-        actions.push(("Stop service", ServiceAction::Stop));
-    } else {
-        actions.push(("Start service", ServiceAction::Start));
-    }
-    if snapshot.autostart {
-        actions.push(("Disable autostart", ServiceAction::DisableAutostart));
-    } else {
-        actions.push(("Enable autostart", ServiceAction::EnableAutostart));
-    }
-    actions.push(("Uninstall service", ServiceAction::Uninstall));
-    actions
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackendTransitionRequest {
+    pub target: BackendMode,
+    pub uninstall_service: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -291,11 +279,13 @@ pub struct UiState {
     pub traffic: TrafficHistory,
     pub modal: Option<ModalState>,
     pub flash: Option<String>,
+    pub flash_expires_at: Option<Instant>,
     pub rows_formatted_this_frame: usize,
     pub projection_dirty: bool,
     pub effects_enabled: bool,
     pub effects_tick: u64,
     pub exit_requested: bool,
+    pub backend_transition: Option<BackendTransitionRequest>,
 }
 impl UiState {
     pub fn from_bootstrap(b: neko_domain::BootstrapSnapshot) -> Self {
@@ -327,11 +317,32 @@ impl UiState {
             traffic: TrafficHistory::new(),
             modal: None,
             flash: None,
+            flash_expires_at: None,
             rows_formatted_this_frame: 0,
             projection_dirty: false,
             effects_enabled: b.info.effects_enabled,
             effects_tick: 0,
             exit_requested: false,
+            backend_transition: None,
+        }
+    }
+
+    pub fn set_flash(&mut self, message: String) {
+        self.flash = Some(message);
+        self.flash_expires_at = Some(Instant::now() + FOOTER_EVENT_TTL);
+    }
+
+    pub fn expire_flash(&mut self, now: Instant) -> bool {
+        if self.flash.is_some()
+            && self
+                .flash_expires_at
+                .is_some_and(|expires_at| now >= expires_at)
+        {
+            self.flash = None;
+            self.flash_expires_at = None;
+            true
+        } else {
+            false
         }
     }
     pub fn current_group_index(&self) -> Option<usize> {

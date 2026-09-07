@@ -8,6 +8,13 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# Default server tests intentionally retain bounded batches. A work-conserving queue is useful
+# for controlled/performance environments, but a permanently saturated probe pattern is easier
+# for providers/DPI systems to classify and throttle. Enable this only when that trade-off is OK.
+full-parallel-tests = []
+
 [dependencies]
 neko-domain = { path = "../neko-domain" }
 neko-store = { path = "../neko-store" }

@@ -10,7 +10,6 @@ pub fn map_key(mut k: KeyEvent, modal_active: bool) -> Option<Action> {
             KeyCode::Char('c') if ctrl => return Some(Action::Quit),
             KeyCode::Char('v') => return Some(Action::Paste),
             KeyCode::Char('s') | KeyCode::Enter if modal_active => return Some(Action::Submit),
-            KeyCode::Char('s') if !modal_active => return Some(Action::Service),
             _ => {}
         }
     }
@@ -62,6 +61,7 @@ pub fn map_key(mut k: KeyEvent, modal_active: bool) -> Option<Action> {
         KeyCode::Char('o') => Some(Action::SystemProxy),
         KeyCode::Char('t') => Some(Action::Tun),
         KeyCode::Char('d') => Some(Action::Service),
+        KeyCode::Char('b') => Some(Action::Engine),
         KeyCode::Char('A') => Some(Action::Autostart),
         KeyCode::Char('i') => Some(Action::Info),
         KeyCode::Char('m') => Some(Action::Connections),
@@ -154,5 +154,7 @@ mod tests {
         assert_eq!(map_key(key, false), Some(Action::Graph));
         let key = KeyEvent::new(KeyCode::Char('З'), KeyModifiers::SHIFT);
         assert_eq!(map_key(key, false), Some(Action::ProfileManager));
+        let key = KeyEvent::new(KeyCode::Char('и'), KeyModifiers::NONE);
+        assert_eq!(map_key(key, false), Some(Action::Engine));
     }
 }

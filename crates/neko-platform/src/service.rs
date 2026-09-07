@@ -1,5 +1,8 @@
 use neko_domain::{ErrorCode, PublicError, ServiceAction, ServiceSnapshot};
-use std::path::{Path, PathBuf};
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -64,6 +67,12 @@ pub fn install(exe: &Path) -> Result<(), PublicError> {
             "daemon executable path must be absolute",
         ));
     }
+    if !exe.is_file() {
+        return Err(
+            PublicError::new(ErrorCode::NotFound, "daemon executable does not exist")
+                .detail(exe.to_string_lossy().into_owned()),
+        );
+    }
     #[cfg(target_os = "linux")]
     {
         let path = linux_unit_path()?;
@@ -119,6 +128,11 @@ pub fn install(exe: &Path) -> Result<(), PublicError> {
 }
 
 pub fn uninstall() -> Result<(), PublicError> {
+    if !matches!(status(), Ok(ServiceStatus::NotInstalled)) {
+        // Disable the login/startup registration before removing the definition. On systemd this
+        // also removes the wants symlink, avoiding a dangling autostart entry after uninstall.
+        let _ = set_autostart(false);
+    }
     let _ = stop();
     #[cfg(target_os = "linux")]
     {
@@ -195,8 +209,13 @@ pub fn stop() -> Result<(), PublicError> {
     #[cfg(target_os = "macos")]
     {
         let uid = current_uid()?;
-        let target = format!("gui/{uid}/app.nekotui.nekotuid");
-        return command("/bin/launchctl", &["kill", "SIGTERM", &target]);
+        let domain = format!("gui/{uid}");
+        let plist = mac_plist_path()?;
+        let path = plist.to_string_lossy().into_owned();
+        // `kill` only terminates the current process and KeepAlive may immediately relaunch it.
+        // `bootout` removes the job from the current GUI domain while leaving the plist installed,
+        // which is the temporary-engine contract: stopped now, still eligible at the next login.
+        return command("/bin/launchctl", &["bootout", &domain, &path]);
     }
     #[cfg(windows)]
     {
@@ -266,7 +285,17 @@ pub fn snapshot() -> Result<ServiceSnapshot, PublicError> {
 
 pub fn perform(action: ServiceAction) -> Result<ServiceSnapshot, PublicError> {
     match action {
-        ServiceAction::Install => install(&default_daemon_exe()?)?,
+        ServiceAction::Install => {
+            let exe = default_daemon_exe()?;
+            install(&exe)?;
+            // "Install" is the persistent-service operation exposed by the TUI. It installs and
+            // enables autostart, but deliberately does not start the daemon: starting it while an
+            // embedded owner is live would violate the single-runtime-owner invariant.
+            if let Err(error) = set_autostart(true) {
+                let _ = uninstall();
+                return Err(error);
+            }
+        }
         ServiceAction::Uninstall => uninstall()?,
         ServiceAction::Start => start()?,
         ServiceAction::Stop => stop()?,
@@ -276,8 +305,32 @@ pub fn perform(action: ServiceAction) -> Result<ServiceSnapshot, PublicError> {
     snapshot()
 }
 
+pub const DAEMON_EXE_ENV: &str = "NEKOTUI_DAEMON_EXE";
+
 pub fn default_daemon_exe() -> Result<PathBuf, PublicError> {
     let current = std::env::current_exe().map_err(io)?;
+    let configured = std::env::var_os(DAEMON_EXE_ENV);
+    resolve_daemon_exe(&current, configured.as_deref())
+}
+
+fn resolve_daemon_exe(current: &Path, configured: Option<&OsStr>) -> Result<PathBuf, PublicError> {
+    if let Some(configured) = configured {
+        let configured = PathBuf::from(configured);
+        let candidate = if configured.is_absolute() {
+            configured
+        } else {
+            std::env::current_dir().map_err(io)?.join(configured)
+        };
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        return Err(PublicError::new(
+            ErrorCode::NotFound,
+            format!("{DAEMON_EXE_ENV} does not point to a daemon executable"),
+        )
+        .detail(candidate.to_string_lossy().into_owned()));
+    }
+
     let daemon_name = if cfg!(windows) {
         "nekotuid.exe"
     } else {
@@ -285,19 +338,23 @@ pub fn default_daemon_exe() -> Result<PathBuf, PublicError> {
     };
     if current
         .file_name()
-        .is_some_and(|name| name == std::ffi::OsStr::new(daemon_name))
+        .is_some_and(|name| name == OsStr::new(daemon_name))
+        && current.is_file()
     {
-        return Ok(current);
+        return Ok(current.to_path_buf());
     }
     let sibling = current.with_file_name(daemon_name);
-    if sibling.exists() {
+    if sibling.is_file() {
         Ok(sibling)
     } else {
         Err(PublicError::new(
             ErrorCode::NotFound,
-            "nekotuid executable is not next to the current executable",
+            "nekotuid executable is unavailable; build the daemon or use the packaged launcher",
         )
-        .detail(sibling.to_string_lossy().into_owned()))
+        .detail(format!(
+            "checked sibling {} and optional {DAEMON_EXE_ENV}",
+            sibling.display()
+        )))
     }
 }
 
@@ -420,4 +477,71 @@ fn xml_escape(v: &str) -> String {
 }
 fn io(e: std::io::Error) -> PublicError {
     PublicError::new(ErrorCode::IoError, "service operation failed").detail(e.to_string())
+}
+
+#[cfg(test)]
+mod service_path_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir() -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "nekotui-service-path-{}-{stamp}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn explicit_daemon_launcher_wins_over_binary_sibling() {
+        let root = temp_dir();
+        std::fs::create_dir_all(&root).unwrap();
+        let current = root.join(if cfg!(windows) {
+            "nekotui.exe"
+        } else {
+            "nekotui"
+        });
+        let sibling = root.join(if cfg!(windows) {
+            "nekotuid.exe"
+        } else {
+            "nekotuid"
+        });
+        let launcher = root.join(if cfg!(windows) {
+            "stable-daemon.cmd"
+        } else {
+            "stable-daemon"
+        });
+        std::fs::write(&current, b"ui").unwrap();
+        std::fs::write(&sibling, b"daemon").unwrap();
+        std::fs::write(&launcher, b"launcher").unwrap();
+
+        let resolved = resolve_daemon_exe(&current, Some(launcher.as_os_str())).unwrap();
+        assert_eq!(resolved, launcher);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sibling_daemon_is_fallback_when_no_launcher_is_configured() {
+        let root = temp_dir();
+        std::fs::create_dir_all(&root).unwrap();
+        let current = root.join(if cfg!(windows) {
+            "nekotui.exe"
+        } else {
+            "nekotui"
+        });
+        let sibling = root.join(if cfg!(windows) {
+            "nekotuid.exe"
+        } else {
+            "nekotuid"
+        });
+        std::fs::write(&current, b"ui").unwrap();
+        std::fs::write(&sibling, b"daemon").unwrap();
+
+        let resolved = resolve_daemon_exe(&current, None).unwrap();
+        assert_eq!(resolved, sibling);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

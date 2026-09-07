@@ -2,6 +2,7 @@
 set -eu
 
 repository="@REPOSITORY@"
+repository_placeholder="@""REPOSITORY@"
 version="latest"
 force=0
 uninstall=0
@@ -46,8 +47,51 @@ case "$(uname -s)" in
     *) echo "unsupported operating system; Windows users should run install.ps1" >&2; exit 1 ;;
 esac
 
+absolutize() {
+    case "$1" in
+        /*) printf '%s\n' "$1" ;;
+        *) printf '%s/%s\n' "$(pwd)" "$1" ;;
+    esac
+}
+install_root="$(absolutize "$install_root")"
+bin_dir="$(absolutize "$bin_dir")"
+
+service_definition_exists() {
+    case "$os" in
+        linux) [ -f "$HOME/.config/systemd/user/nekotuid.service" ] ;;
+        darwin) [ -f "$HOME/Library/LaunchAgents/app.nekotui.nekotuid.plist" ] ;;
+        *) return 1 ;;
+    esac
+}
+
+service_is_running() {
+    case "$os" in
+        linux)
+            command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet nekotuid.service >/dev/null 2>&1
+            ;;
+        darwin)
+            uid="$(id -u 2>/dev/null || true)"
+            [ -n "$uid" ] && /bin/launchctl print "gui/$uid/app.nekotui.nekotuid" >/dev/null 2>&1
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+service_installed_before=0
+service_running_before=0
+if service_definition_exists; then
+    service_installed_before=1
+    if service_is_running; then
+        service_running_before=1
+    fi
+fi
+
+if [ -z "$repository" ] || [ "$repository" = "$repository_placeholder" ]; then
+    echo "invalid GitHub repository: $repository; pass --repo owner/name" >&2
+    exit 2
+fi
 case "$repository" in
-    ""|@REPOSITORY@|*://*|*/*/*) echo "invalid GitHub repository: $repository; pass --repo owner/name" >&2; exit 2 ;;
+    *://*|*/*/*) echo "invalid GitHub repository: $repository; pass --repo owner/name" >&2; exit 2 ;;
     */*) ;;
     *) echo "invalid GitHub repository: $repository; expected owner/name" >&2; exit 2 ;;
 esac
@@ -63,6 +107,11 @@ if [ -f "$current_file" ]; then
 fi
 
 if [ "$uninstall" -eq 1 ]; then
+    if [ "$service_installed_before" -eq 1 ] && [ -x "$bin_dir/nekotuid" ]; then
+        if ! "$bin_dir/nekotuid" service uninstall >/dev/null 2>&1; then
+            echo "warning: could not unregister the existing background service; remove it manually before the next login" >&2
+        fi
+    fi
     rm -f "$bin_dir/nekotui" "$bin_dir/nekotuid"
     rm -rf "$install_root"
     if [ "$purge_config" -eq 1 ]; then
@@ -169,6 +218,7 @@ write_launcher() {
     target="$bin_dir/$name"
     tmp_launcher="$target.tmp.$$"
     root_escaped="$(printf '%s' "$install_root" | sed "s/'/'\\''/g")"
+    daemon_escaped="$(printf '%s' "$bin_dir/nekotuid" | sed "s/'/'\\''/g")"
     cat > "$tmp_launcher" <<LAUNCHER
 #!/bin/sh
 set -eu
@@ -176,6 +226,7 @@ root='$root_escaped'
 version=\$(tr -d '\\r\\n ' < "\$root/current")
 export NEKOTUI_SING_BOX="\$root/versions/\$version/bin/sing-box"
 export NEKOTUI_XRAY="\$root/versions/\$version/bin/xray"
+export NEKOTUI_DAEMON_EXE='$daemon_escaped'
 exec "\$root/versions/\$version/$name" "\$@"
 LAUNCHER
     chmod 0755 "$tmp_launcher"
@@ -187,6 +238,20 @@ write_launcher nekotuid
 current_tmp="$install_root/.current.tmp.$$"
 printf '%s\n' "$release_version" > "$current_tmp"
 mv "$current_tmp" "$current_file"
+
+# Existing service definitions from older builds may point directly at a versioned `nekotuid`.
+# Re-register them through the stable launcher so future upgrades follow `current` automatically.
+# If the daemon was already running, restart it after the pointer switch so the active service and
+# installed application cannot silently remain on different versions.
+if [ "$service_installed_before" -eq 1 ]; then
+    echo "Refreshing existing background service definition..."
+    "$bin_dir/nekotuid" service install >/dev/null
+    if [ "$service_running_before" -eq 1 ]; then
+        echo "Restarting background service to activate $release_version; active proxy/TUN connections may be interrupted."
+        "$bin_dir/nekotuid" service stop >/dev/null
+        "$bin_dir/nekotuid" service start >/dev/null
+    fi
+fi
 
 echo "Installed NekoTUI: ${current_version:-none} -> $release_version"
 echo "Application files: $release_dir"

@@ -34,6 +34,7 @@ pub enum Action {
     SystemProxy,
     Tun,
     Service,
+    Engine,
     Autostart,
     Info,
     Connections,
@@ -266,8 +267,15 @@ pub const BINDINGS: &[Binding] = &[
     bind!("t", "TUN", Action::Tun, HotkeyContext::Runtime, true),
     bind!(
         "d",
-        "service",
+        "install/remove service",
         Action::Service,
+        HotkeyContext::Runtime,
+        true
+    ),
+    bind!(
+        "b",
+        "switch engine",
+        Action::Engine,
         HotkeyContext::Runtime,
         true
     ),

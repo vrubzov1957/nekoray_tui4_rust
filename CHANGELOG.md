@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased — iteration 9
+
+- split persistent service installation from active backend selection in the TUI: Service manages installed/autostart state while Engine explicitly switches Temporary/Background through a disconnect/reconnect confirmation boundary;
+- upgraded the footer into a 10-second event surface with idle hotkey/core-version fallback and non-expiring structured latency/speed progress while tests are active;
+- added the disabled-by-default `full-parallel-tests` scheduler feature, preserving the existing 32/3 limits while optionally removing chunk-tail idle time;
+- made development service control self-contained: `just run`/`just dev` incrementally build `nekotuid`, and Linux/macOS dev launches register a daemon wrapper that preserves the same isolated dev home and pinned sing-box path across service-manager startup;
+- added a stable explicit daemon entrypoint for service registration, refreshed existing Unix service definitions through the version-following installer launcher, and strengthened `curl | sh`/archive packaging smoke coverage so released users receive a prebuilt daemon rather than needing Rust/Cargo;
+- fixed release-installer repository placeholder validation so baking `@REPOSITORY@` no longer also rewrites the sentinel into an always-invalid repository check;
+- fixed short BOM-less UTF-16 BE/LE detection exposed by native iteration-9 tests by replacing integer-divided zero-lane thresholds with direct ratio comparisons.
+
 ## Unreleased — iteration 8
 
 - made the current speed test authoritative over older latency evidence: a failed quick+strict speed session now persists `Unavailable` even if the row was previously blue, while a real bounded quick-download proof is blue `Reachable` and full throughput success is green `Available`;

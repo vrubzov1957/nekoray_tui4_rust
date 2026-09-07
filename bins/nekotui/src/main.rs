@@ -106,19 +106,98 @@ async fn main() -> Result<()> {
     // `--auto` is explicit documentation of the default behavior. It does not need a separate
     // branch; keeping it in the CLI makes scripts self-describing.
     let _auto = cli.auto;
-    let (_owner, client) = if cli.remote {
+    let mut backend = if cli.remote {
         (None, Client::Remote(require_remote(&paths).await?))
     } else if cli.embedded {
-        let (owner, client) = embedded(&paths, cfg, !cli.safe)
+        let (owner, client) = embedded(&paths, cfg.clone(), !cli.safe)
             .await
             .map_err(anyhow::Error::msg)?;
         (Some(owner), client)
     } else {
-        auto_backend(&paths, cfg, !cli.safe).await?
+        auto_backend(&paths, cfg.clone(), !cli.safe).await?
     };
 
-    neko_tui::run(client).await.map_err(anyhow::Error::msg)?;
+    loop {
+        let (owner, client) = backend;
+        let outcome = neko_tui::run(client).await.map_err(anyhow::Error::msg)?;
+        // Embedded ownership must be released before starting the daemon. In remote mode this is
+        // simply `None`, but keeping one handoff path makes the single-owner ordering explicit.
+        drop(owner);
+
+        match outcome {
+            neko_tui::RunOutcome::Quit => break,
+            neko_tui::RunOutcome::BackendTransition {
+                target: BackendMode::Daemon,
+                uninstall_service: false,
+            } => {
+                neko_platform::service::start().map_err(anyhow::Error::msg)?;
+                let remote = wait_remote(&paths, Duration::from_secs(5)).await?;
+                backend = (None, Client::Remote(remote));
+            }
+            neko_tui::RunOutcome::BackendTransition {
+                target: BackendMode::Embedded,
+                uninstall_service,
+            } => {
+                if uninstall_service {
+                    neko_platform::service::uninstall().map_err(anyhow::Error::msg)?;
+                } else {
+                    neko_platform::service::stop().map_err(anyhow::Error::msg)?;
+                }
+                let (owner, client) =
+                    embedded_after_daemon(&paths, cfg.clone(), Duration::from_secs(5)).await?;
+                backend = (Some(owner), client);
+            }
+            neko_tui::RunOutcome::BackendTransition {
+                target: BackendMode::Daemon,
+                uninstall_service: true,
+            } => {
+                return Err(anyhow::anyhow!(
+                    "invalid backend transition: cannot uninstall service while switching to background"
+                ));
+            }
+        }
+    }
     Ok(())
+}
+
+async fn wait_remote(paths: &AppPaths, timeout: Duration) -> Result<RemoteClient> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_error = None;
+    loop {
+        match try_remote(paths).await {
+            Ok(Some(remote)) => return Ok(remote),
+            Ok(None) => {}
+            Err(error) => last_error = Some(error.to_string()),
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(anyhow::anyhow!(
+                "background service did not become ready within {}s{}",
+                timeout.as_secs(),
+                last_error.map_or_else(String::new, |error| format!(": {error}"))
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn embedded_after_daemon(
+    paths: &AppPaths,
+    cfg: AppConfig,
+    timeout: Duration,
+) -> Result<(OwnerLock, Client)> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match embedded(paths, cfg.clone(), false).await {
+            Ok(backend) => return Ok(backend),
+            Err(error)
+                if error.code == ErrorCode::RuntimeOwnedElsewhere
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(error) => return Err(anyhow::Error::msg(error)),
+        }
+    }
 }
 
 async fn auto_backend(

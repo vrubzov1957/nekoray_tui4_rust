@@ -6,8 +6,9 @@ param(
     [switch]$PurgeConfig
 )
 $ErrorActionPreference = "Stop"
+$RepositoryPlaceholder = "@" + "REPOSITORY@"
 
-if ($Repository -eq "@REPOSITORY@" -or $Repository -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or $Repository.Contains("..")) {
+if ($Repository -eq $RepositoryPlaceholder -or $Repository -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or $Repository.Contains("..")) {
     throw "Invalid GitHub repository '$Repository'; pass -Repository owner/name"
 }
 
