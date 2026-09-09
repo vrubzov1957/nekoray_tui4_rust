@@ -51,23 +51,72 @@ pub fn render(frame: &mut Frame, state: &UiState) {
         ModalState::EditServer { input, .. } => frame.render_widget(
             Paragraph::new(input.as_str()).block(block.title(" Edit server · one URI/config · Ctrl+Enter save · Esc cancel ")).wrap(Wrap { trim: false }), area),
         ModalState::ConfirmDelete => frame.render_widget(Paragraph::new("Delete cursor server? Enter confirms, Esc cancels.").block(block.title(" Confirm delete ")), area),
-        ModalState::NewGroup { name, subscription, url, field } => frame.render_widget(
-            Paragraph::new(format!(
-                "Name: {name}\nKind: {}\nURL: {url}\n\nField: {} · Tab switches field · Alt+Space toggles kind · Ctrl+Enter saves",
-                if *subscription { "subscription" } else { "manual" },
-                if *field == 0 { "name" } else { "url" },
-            )).block(block.title(" New group ")), area),
-        ModalState::EditGroup { name, subscription, url, field, .. } => frame.render_widget(
-            Paragraph::new(format!(
-                "Name: {name}\nKind: {}\nURL: {url}\n\nField: {} · Tab switches field · Alt+Space toggles kind · Ctrl+Enter saves",
-                if *subscription { "subscription" } else { "manual" },
-                if *field == 0 { "name" } else { "url" },
-            )).block(block.title(" Edit group ")), area),
-        ModalState::GroupManager { index } => {
+        ModalState::NewGroup { name, subscription, url, field, error, manager_index, .. } => {
+            let active = match *field { 0 => "name", 1 => "kind", _ => "url" };
+            let error_line = error.as_deref().map_or(String::new(), |value| format!("\n\nError: {value}"));
+            let back = if manager_index.is_some() { "back to groups" } else { "cancel" };
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "{} Name: {name}\n{} Kind: {}\n{} URL: {}{}\n\nField: {active} · Tab/Shift+Tab switches · ←/→/Space toggles kind · Ctrl+Enter saves · Esc {back}{error_line}",
+                    if *field == 0 { ">" } else { " " },
+                    if *field == 1 { ">" } else { " " },
+                    if *subscription { "subscription" } else { "manual" },
+                    if *field == 2 { ">" } else { " " },
+                    if *subscription { url.as_str() } else { "(disabled for manual group)" },
+                    if *subscription && url.trim().is_empty() { "  [required]" } else { "" },
+                ))
+                .block(block.title(" New group "))
+                .wrap(Wrap { trim: false }),
+                area,
+            );
+        }
+        ModalState::EditGroup { name, subscription, url, field, error, manager_index, .. } => {
+            let active = match *field { 0 => "name", 1 => "kind", _ => "url" };
+            let error_line = error.as_deref().map_or(String::new(), |value| format!("\n\nError: {value}"));
+            let back = if manager_index.is_some() { "back to groups" } else { "cancel" };
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "{} Name: {name}\n{} Kind: {}\n{} URL: {}{}\n\nField: {active} · Tab/Shift+Tab switches · ←/→/Space toggles kind · Ctrl+Enter saves · Esc {back}{error_line}",
+                    if *field == 0 { ">" } else { " " },
+                    if *field == 1 { ">" } else { " " },
+                    if *subscription { "subscription" } else { "manual" },
+                    if *field == 2 { ">" } else { " " },
+                    if *subscription { url.as_str() } else { "(disabled for manual group)" },
+                    if *subscription && url.trim().is_empty() { "  [required]" } else { "" },
+                ))
+                .block(block.title(" Edit group "))
+                .wrap(Wrap { trim: false }),
+                area,
+            );
+        }
+        ModalState::GroupDeleteConfirm { name, error, .. } => {
+            let error_line = error.as_deref().map_or(String::new(), |value| format!("\n\nError: {value}"));
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "Delete group '{name}'?\n\nThis keeps the store/runtime invariants: the last group and an actively used group cannot be removed.\n\nEnter confirms · Esc returns to group manager{error_line}"
+                ))
+                .block(block.title(" Delete group "))
+                .wrap(Wrap { trim: false }),
+                area,
+            );
+        }
+        ModalState::GroupManager { index, error } => {
+            let current_id = state.status.current_group_id;
             let body = state.groups.iter().enumerate().map(|(i, g)| {
-                format!("{} {:>2}. {} · {:?} · {} srv · rev {}", if i == *index { ">" } else { " " }, i + 1, g.name, g.kind, g.server_count, g.revision)
+                let selected = if i == *index { ">" } else { " " };
+                let current = if Some(g.id) == current_id { "*" } else { " " };
+                format!("{selected}{current} {:>2}. {} · {:?} · {} srv · rev {}", i + 1, g.name, g.kind, g.server_count, g.revision)
             }).collect::<Vec<_>>().join("\n");
-            frame.render_widget(Paragraph::new(format!("{body}\n\n↑↓ select · Shift+↑↓ / KJ reorder · Enter switch · N new · e edit · D delete · Esc close")).block(block.title(" Groups ")), area);
+            let body = if body.is_empty() { "(no groups)".into() } else { body };
+            let error_line = error.as_deref().map_or(String::new(), |value| format!("\n\nError: {value}"));
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "{body}\n\n* current · ↑↓ select · Shift+↑↓ / KJ reorder · Enter switch · N new · e edit · D delete · r reload · Esc close{error_line}"
+                ))
+                .block(block.title(" Groups "))
+                .wrap(Wrap { trim: false }),
+                area,
+            );
         }
         ModalState::ProfileManager { index } => {
             let body = state.profiles.iter().enumerate().map(|(i, p)| {

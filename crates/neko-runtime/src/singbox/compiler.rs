@@ -465,10 +465,34 @@ fn outbound(spec: &ServerSpec) -> Result<Value, String> {
             x
         }
         ServerSpec::Shadowsocks(v) => {
-            if v.plugin.is_some() {
-                return Err("SIP003 Shadowsocks plugins are preserved during import but are runtime-incompatible in MVP".into());
+            let mut x = json!({"type":"shadowsocks","server":v.endpoint.host,"server_port":v.endpoint.port,"method":v.method,"password":v.password.expose()});
+            if let Some(raw_plugin) = v
+                .plugin
+                .as_deref()
+                .map(str::trim)
+                .filter(|plugin| !plugin.is_empty())
+            {
+                let (plugin, inline_opts) = raw_plugin
+                    .split_once(';')
+                    .map_or((raw_plugin, None), |(plugin, opts)| (plugin, Some(opts)));
+                let plugin = plugin.trim().to_ascii_lowercase();
+                if !matches!(plugin.as_str(), "obfs-local" | "v2ray-plugin") {
+                    return Err(format!(
+                        "unsupported Shadowsocks SIP003 plugin for sing-box: {plugin}"
+                    ));
+                }
+                x["plugin"] = json!(plugin);
+                let opts = v
+                    .plugin_opts
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|opts| !opts.is_empty())
+                    .or_else(|| inline_opts.map(str::trim).filter(|opts| !opts.is_empty()));
+                if let Some(opts) = opts {
+                    x["plugin_opts"] = json!(opts);
+                }
             }
-            json!({"type":"shadowsocks","server":v.endpoint.host,"server_port":v.endpoint.port,"method":v.method,"password":v.password.expose()})
+            x
         }
         ServerSpec::Trojan(v) => {
             let mut x = json!({"type":"trojan","server":v.endpoint.host,"server_port":v.endpoint.port,"password":v.password.expose()});
@@ -622,7 +646,7 @@ mod tests {
     use super::*;
     use neko_domain::{
         Endpoint, GroupId, Hysteria2Spec, ImportFormat, ProfileId, RuleId, SecretString,
-        SourceKind, SourceMeta, TlsOptions, VlessSpec,
+        ShadowsocksSpec, SourceKind, SourceMeta, TlsOptions, VlessSpec,
     };
 
     fn source() -> SourceMeta {
@@ -713,6 +737,43 @@ mod tests {
         assert_eq!(remote["tls"]["server_name"], "cloudflare-dns.com");
         assert_eq!(dns["rules"][0]["server"], "local");
         assert_eq!(dns["final"], "remote");
+    }
+
+    #[test]
+    fn shadowsocks_sip003_plugin_maps_to_sing_box_fields() {
+        let spec = ServerSpec::Shadowsocks(ShadowsocksSpec {
+            endpoint: Endpoint {
+                host: "ss.example".into(),
+                port: 8388,
+            },
+            method: "aes-128-gcm".into(),
+            password: SecretString::new("secret"),
+            plugin: Some("obfs-local".into()),
+            plugin_opts: Some("obfs=http;obfs-host=cdn.example".into()),
+            source: source(),
+        });
+
+        let mapped = outbound(&spec).expect("map supported SIP003 plugin");
+        assert_eq!(mapped["plugin"], "obfs-local");
+        assert_eq!(mapped["plugin_opts"], "obfs=http;obfs-host=cdn.example");
+    }
+
+    #[test]
+    fn shadowsocks_unknown_sip003_plugin_fails_closed() {
+        let spec = ServerSpec::Shadowsocks(ShadowsocksSpec {
+            endpoint: Endpoint {
+                host: "ss.example".into(),
+                port: 8388,
+            },
+            method: "aes-128-gcm".into(),
+            password: SecretString::new("secret"),
+            plugin: Some("mystery-plugin;mode=test".into()),
+            plugin_opts: None,
+            source: source(),
+        });
+
+        let error = outbound(&spec).expect_err("unknown SIP003 plugin must fail closed");
+        assert!(error.contains("unsupported Shadowsocks SIP003 plugin"));
     }
 
     #[test]

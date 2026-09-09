@@ -1,7 +1,10 @@
 # Manual pre-stable release and installer workflow
 
-Iteration 8 intentionally keeps **all GitHub Actions manual-only**. The repository can build and
-assemble release assets, but it does not create/publish a GitHub Release automatically yet.
+Iteration 11 keeps **all GitHub Actions manual-only** while restoring the repository CI/release
+surface. Nothing runs on push, pull request, tag, cron or other automatic repository events yet.
+`ci.yml`, `native.yml`, `extended.yml` and `release.yml` are started only with
+`workflow_dispatch` so the pre-stable project can exercise the complete gates without silently
+burning runner time or publishing artifacts because somebody pushed a branch.
 
 ## Runtime dependency supply chain
 
@@ -26,7 +29,7 @@ just xray-check
 ```
 
 `just setup` runs `just upstreams`. `xtask package` always stages both `bin/sing-box` and `bin/xray`.
-Iteration 10 now consumes Xray as a deterministic auxiliary sidecar for the canonical Xray-only
+The current codebase consumes Xray as a deterministic auxiliary sidecar for the canonical Xray-only
 semantics that Rust currently preserves. sing-box remains the default and still owns the public
 SOCKS/TUN/routing/accounting plane. ADR-0015 records the deliberately incomplete boundary:
 XHTTP/splitHTTP, FinalMask/mKCP canonical preservation and Xray-backed AUX are not enabled by a
@@ -50,43 +53,53 @@ just package-target x86_64-apple-darwin
 
 The package stage verifies the exact external runtime artifact before copying it into `dist/`.
 
-## Manual GitHub Actions build
+## Manual GitHub Actions gates
 
-> Iteration-9 baseline note: the authoritative/current archive does not contain `.github/workflows/*`.
-> The workflow contract below remains the intended release design, but it is not runnable from this
-> snapshot until those files are restored from an authoritative source. Use the local preflight/package
-> commands above in the meantime; do not reconstruct CI from prose during an unrelated release.
+The repository contains four manual-only workflows:
 
-Open **Actions -> Release build (manual) -> Run workflow** and enter the exact workspace version,
-for example `v0.1.2`. Equivalent GitHub CLI invocation:
+- **CI verification (manual)**: static architecture checks, rustfmt, workspace check/tests,
+  parser/store/API-control/TUI test lanes, Clippy, rustdoc, pinned `cargo-deny 0.20.2`, installer
+  smoke and release-packaging smoke;
+- **Native platform matrix (manual)**: native build/test/check on Linux amd64/arm64, macOS
+  Intel/Apple Silicon and Windows amd64;
+- **Extended verification (manual)**: upstream runtime-manifest verification, dependency policy,
+  the 100k-row TUI performance fixture and installer/package smokes;
+- **Release build (manual)**: full preflight, five native release packages, verified sing-box +
+  Xray staging, stable archives, checksums/installers and one aggregate release bundle.
+
+All external GitHub Actions used by these workflows are pinned to full commit SHAs. Normal jobs
+have `contents: read`; only the explicitly requested draft-publication job receives
+`contents: write`.
+
+To build a release bundle, open **Actions -> Release build (manual) -> Run workflow** and enter the
+exact workspace version, for example `v0.1.2`. Equivalent GitHub CLI invocation:
 
 ```sh
-gh workflow run release.yml -f version=v0.1.2
+gh workflow run release.yml -f version=v0.1.2 -f publish_draft=false
 ```
 
-The workflow does not publish a release. It performs:
+The default (`publish_draft=false`) only produces workflow artifacts. It performs:
 
-1. request/version validation;
-2. static verifier + installer smoke;
-3. fmt/check/test/clippy plus pinned `cargo-deny 0.20.2` native preflight;
-4. native builds for Linux amd64/arm64, macOS amd64/arm64 and Windows amd64; Linux runs inside an Ubuntu 20.04 build container so release binaries stay on the handbook's glibc 2.31 baseline;
+1. requested/workspace version validation;
+2. static verifier + full Rust preflight + pinned `cargo-deny` + release-packaging smoke;
+3. native builds for Linux amd64/arm64, macOS amd64/arm64 and Windows amd64;
+4. Linux release builds inside Ubuntu 20.04 containers to retain the handbook glibc 2.31 baseline;
 5. verified sing-box + Xray staging through `xtask package`;
 6. stable archive naming (`nekotui-linux-amd64.tar.gz`, etc.);
-7. assembly of `version.txt`, `checksums.txt`, Unix `install`/`install.sh` and Windows `install.ps1`;
+7. assembly of `version.txt`, `checksums.txt`, Unix `install`/`install.sh` and Windows
+   `install.ps1`;
 8. upload of a single `release-bundle-vX.Y.Z` workflow artifact.
 
-Every third-party GitHub Action is pinned to a full commit SHA. The workflow has `contents: read` and
-contains no release-write credentials.
+Setting the manual input `publish_draft=true` adds one final, explicitly privileged job that creates
+or updates a **draft** GitHub Release and uploads the complete bundle. There is still no automatic
+tag-triggered publication and no workflow publishes a non-draft release.
 
-## Manual publication
+## Stable-publication gates
 
-After all native jobs and manual smoke checks pass, a maintainer may create a GitHub **draft** release
-for the same `vX.Y.Z` and upload every file from `release-bundle-vX.Y.Z`. Do not upload only a subset
-of target archives as a stable release.
-
-Before public stable publication, the foundation handbook still requires signing/notarization,
-SBOM/notices, provenance/attestation, signed `update.json`, native self-check/doctor bundle smoke and
-literal Xray target hashes. Those gates are not bypassed by this manual pre-stable workflow.
+A successful manual workflow is not, by itself, approval for a public stable release. Before stable
+publication the foundation handbook still requires signing/notarization, SBOM/notices,
+provenance/attestation, signed `update.json`, native self-check/doctor bundle smoke and literal Xray
+target hashes. Those gates are not bypassed by the manual pre-stable workflow.
 
 ## User install scripts
 

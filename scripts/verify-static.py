@@ -142,6 +142,20 @@ def check_yaml() -> None:
         "; ".join(trigger_failures),
     )
 
+    action_pin_failures = []
+    action_pattern = re.compile(r"^\s*uses:\s+[^@\s]+@([^#\s]+)", re.MULTILINE)
+    for path in files:
+        text = path.read_text(encoding="utf-8")
+        for match in action_pattern.finditer(text):
+            revision = match.group(1)
+            if not re.fullmatch(r"[0-9a-fA-F]{40}", revision):
+                action_pin_failures.append(f"{path.name}: unpinned action revision {revision!r}")
+    require(
+        "all GitHub Actions uses are pinned to full commit SHAs",
+        not action_pin_failures,
+        "; ".join(action_pin_failures),
+    )
+
 
 def check_no_placeholders_or_shell() -> None:
     implementation_roots = [ROOT / "crates", ROOT / "bins", ROOT / "tools"]
@@ -208,8 +222,8 @@ def check_architecture_constants() -> None:
     xray_manifest = read("upstream/xray.toml")
     singbox_manifest = read("upstream/sing-box.toml")
     justfile = read("justfile")
-    # The authoritative iteration-9 baseline is missing workflow files. Keep the verifier
-    # diagnostic instead of crashing here so all non-workflow architecture checks still run.
+    # Workflow files are still loaded defensively so a partially checked-out tree yields useful
+    # architecture diagnostics instead of aborting the entire supplemental verifier.
     ci_path = ROOT / ".github/workflows/ci.yml"
     release_path = ROOT / ".github/workflows/release.yml"
     ci_workflow = ci_path.read_text(encoding="utf-8") if ci_path.exists() else ""
@@ -224,7 +238,7 @@ def check_architecture_constants() -> None:
         ("UI event queue 512", "mpsc::channel::<UiEvent>(512)" in tui or "mpsc::channel(512)" in tui),
         ("SSE replay count 4096", "4096" in event),
         ("SSE replay bytes 8 MiB", "8*1024*1024" in event.replace(" ", "")),
-        ("traffic graph bounded 600", "600" in traffic),
+        ("traffic graph bounded 600", "TRAFFIC_HISTORY_LIMIT: usize = 600" in traffic),
         ("normal API body max 1 MiB", "1024 * 1024" in api),
         ("import API body max 32 MiB", "32 * 1024 * 1024" in api),
         ("full-config restore API body max 64 MiB", "64 * 1024 * 1024" in api),
@@ -439,6 +453,60 @@ def check_architecture_constants() -> None:
             and "ModalState::EditGroup" in tui
             and "client.update_group(" in tui
             and "client.subscriptions()" in tui,
+        ),
+        (
+            "group manager is a complete persistent create/switch/edit/reorder/delete workflow",
+            "ModalState::GroupManager { index, error }" in tui
+            and "ModalState::GroupDeleteConfirm" in tui
+            and "manager_index: Some(*index)" in tui
+            and "move_group_transactional" in tui
+            and "client.reorder_groups(" in tui
+            and "refresh_group_context" in tui
+            and "GroupDeleteConfirm" in tui_modal
+            and "Shift+↑↓" in tui_modal
+            and "N new" in tui_modal
+            and "D delete" in tui_modal,
+        ),
+        (
+            "traffic graph uses committed one-second history, visible-window peaks and cached connection metadata",
+            "GRAPH_FRAME_INTERVAL: Duration = Duration::from_millis(100)" in tui
+            and "TRAFFIC_GRAPH_SAMPLE_INTERVAL: Duration = Duration::from_secs(1)" in control
+            and "counter_rate(primary_base, current_primary)" in control
+            and "elapsed < TRAFFIC_GRAPH_SAMPLE_INTERVAL" in control
+            and "rates.primary_up.saturating_add(rates.aux_up)" in control
+            and "rates.primary_down.saturating_add(rates.aux_down)" in control
+            and "TRAFFIC_GRAPH_AUX_FRESHNESS" in control
+            and "last.at_ms.div_euclid(1_000) >= second" in traffic
+            and "TRAFFIC_HISTORY_LIMIT: usize = 600" in traffic
+            and "let advanced = state.traffic.push(scope, sample);" in tui
+            and "if visible && advanced" in tui
+            and "let up_peak = max_value(&up);" in traffic
+            and "let down_peak = max_value(&down);" in traffic
+            and "TrafficWindow::from_history" in traffic
+            and "fit_connection_label" in traffic
+            and "ensure_traffic_connection_meta" in tui
+            and "*only primary" in traffic
+            and "traffic_sample_visible" in tui
+            and "replace_runtime" in tui
+            and "effective_connection_count() > 0 && state.graph != GraphMode::Off" in render
+            and "inner.height >= 4" in render
+            and "frame.render_widget(Clear, graph_rect)" in render
+            and "Paragraph::new(lines), inner" in render
+            and "GraphMode::Off => GraphMode::Primary" in reducer
+            and "GraphMode::Primary => GraphMode::All" in reducer
+            and "GraphMode::All => GraphMode::Off" in reducer,
+        ),
+        (
+            "Shadowsocks SIP003 support is lossless for sing-box whitelist and fail-closed otherwise",
+            "known_sing_box_shadowsocks_plugin" in normalize
+            and '"obfs-local" | "v2ray-plugin"' in normalize
+            and 'reason_code: "shadowsocks_sip003_plugin"' in normalize
+            and 'reason_code: "shadowsocks_sip003_backend_conflict"' in normalize
+            and "clash_shadowsocks_plugin_opts" in read("crates/neko-import/src/structured.rs")
+            and 'x["plugin"] = json!(plugin)' in compiler
+            and 'x["plugin_opts"] = json!(opts)' in compiler
+            and "unsupported Shadowsocks SIP003 plugin for sing-box" in compiler
+            and "shadowsocks_sip003_plugin_maps_to_sing_box_fields" in compiler,
         ),
         (
             "current-group tests start at cursor in the active projection order",

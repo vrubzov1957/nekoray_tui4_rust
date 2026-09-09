@@ -3294,12 +3294,13 @@ impl AppService {
     fn spawn_traffic_collector(&self) {
         let this = self.clone();
         tokio::spawn(async move {
-            // Controller traffic counters are cumulative. UI samples stay at 250 ms, while
-            // persistent per-server totals are coalesced and flushed every 30 seconds as required
-            // by the handbook. TUN is chained through Primary, so it is intentionally not added a
-            // second time. AUX is attributed by the deterministic aux-socks-in-N/aux-proxy-N
-            // tags; the same snapshot also feeds bounded semantic process-attribution events.
-            let mut previous_root: Option<(u64, u64, u64, u64)> = None;
+            // Controller counters are cumulative. Keep the 250 ms accounting poll so short-lived
+            // AUX flows are not lost, but emit the visual graph at the Go reference's one-second
+            // cadence. TUN is chained through Primary, so it is intentionally not added a second
+            // time. AUX is attributed by deterministic aux-socks-in-N/aux-proxy-N tags; the same
+            // snapshot also feeds bounded semantic process-attribution events.
+            let mut previous_primary: Option<(u64, u64)> = None;
+            let mut graph_sampler = TrafficGraphSampler::new();
             let mut pending: HashMap<ServerId, (u64, u64)> = HashMap::new();
             let mut aux_previous: HashMap<String, (ServerId, u64, u64)> = HashMap::new();
             let mut aux_seen: HashSet<String> = HashSet::new();
@@ -3316,14 +3317,16 @@ impl AppService {
                         flush_traffic_accounting(&this, &mut pending).await;
                     }
                     generation = runtime.applied.generation;
-                    previous_root = None;
+                    previous_primary = None;
+                    graph_sampler.reset();
                     aux_previous.clear();
                     aux_seen.clear();
                     last_aux_error = None;
                 }
 
                 if runtime.applied.slots.primary != RuntimeStatus::Running {
-                    previous_root = None;
+                    previous_primary = None;
+                    graph_sampler.reset();
                     aux_previous.clear();
                     aux_seen.clear();
                     last_aux_error = None;
@@ -3381,49 +3384,14 @@ impl AppService {
                 let Ok((primary_up, primary_down)) = primary else {
                     continue;
                 };
-                let (aux_up, aux_down) = aux_snapshot.as_ref().map_or((0, 0), |snapshot| {
-                    (snapshot.upload_total, snapshot.download_total)
-                });
-                let sample = (primary_up, primary_down, aux_up, aux_down);
-                if let Some((primary_prev, primary_down_prev, aux_prev, aux_down_prev)) =
-                    previous_root.replace(sample)
+                let aux_totals = aux_snapshot
+                    .as_ref()
+                    .map(|snapshot| (snapshot.upload_total, snapshot.download_total));
+                if let Some((primary_prev, primary_down_prev)) =
+                    previous_primary.replace((primary_up, primary_down))
                 {
                     let primary_up_delta = primary_up.saturating_sub(primary_prev);
                     let primary_down_delta = primary_down.saturating_sub(primary_down_prev);
-                    let up_rate = primary_up_delta.saturating_mul(4);
-                    let down_rate = primary_down_delta.saturating_mul(4);
-                    let all_up_rate = primary_up
-                        .saturating_add(aux_up)
-                        .saturating_sub(primary_prev.saturating_add(aux_prev))
-                        .saturating_mul(4);
-                    let all_down_rate = primary_down
-                        .saturating_add(aux_down)
-                        .saturating_sub(primary_down_prev.saturating_add(aux_down_prev))
-                        .saturating_mul(4);
-                    let at_ms = now_ms();
-                    this.inner
-                        .events
-                        .emit(Event::TrafficSample {
-                            scope: TrafficScope::Primary,
-                            sample: TrafficPoint {
-                                at_ms,
-                                up_bps: up_rate,
-                                down_bps: down_rate,
-                            },
-                        })
-                        .await;
-                    this.inner
-                        .events
-                        .emit(Event::TrafficSample {
-                            scope: TrafficScope::All,
-                            sample: TrafficPoint {
-                                at_ms,
-                                up_bps: all_up_rate,
-                                down_bps: all_down_rate,
-                            },
-                        })
-                        .await;
-
                     if let Some(primary_connection) = runtime
                         .applied
                         .connections
@@ -3437,6 +3405,37 @@ impl AppService {
                             primary_down_delta,
                         );
                     }
+                }
+
+                if let Some(rates) = graph_sampler.observe(
+                    (primary_up, primary_down),
+                    aux_totals,
+                    aux_running,
+                    Instant::now(),
+                ) {
+                    let at_ms = now_ms();
+                    this.inner
+                        .events
+                        .emit(Event::TrafficSample {
+                            scope: TrafficScope::Primary,
+                            sample: TrafficPoint {
+                                at_ms,
+                                up_bps: rates.primary_up,
+                                down_bps: rates.primary_down,
+                            },
+                        })
+                        .await;
+                    this.inner
+                        .events
+                        .emit(Event::TrafficSample {
+                            scope: TrafficScope::All,
+                            sample: TrafficPoint {
+                                at_ms,
+                                up_bps: rates.primary_up.saturating_add(rates.aux_up),
+                                down_bps: rates.primary_down.saturating_add(rates.aux_down),
+                            },
+                        })
+                        .await;
                 }
 
                 if aux_running {
@@ -3519,6 +3518,148 @@ struct AuxControllerSnapshot {
     upload_total: u64,
     download_total: u64,
     connections: Vec<AuxConnectionSample>,
+}
+
+const TRAFFIC_GRAPH_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+const TRAFFIC_GRAPH_AUX_FRESHNESS: Duration = Duration::from_millis(1_500);
+
+#[derive(Debug, Clone, Copy)]
+struct TrafficCounterSnapshot {
+    up: u64,
+    down: u64,
+    at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrafficGraphRates {
+    primary_up: u64,
+    primary_down: u64,
+    aux_up: u64,
+    aux_down: u64,
+}
+
+/// Converts fast cumulative controller polls into the one-second rate samples consumed by the
+/// graph. Primary and AUX have independent baselines so a temporary AUX controller failure cannot
+/// turn a reconnect into an artificial aggregate spike.
+#[derive(Debug, Default)]
+struct TrafficGraphSampler {
+    primary_base: Option<TrafficCounterSnapshot>,
+    aux_base: Option<TrafficCounterSnapshot>,
+    latest_aux: Option<TrafficCounterSnapshot>,
+}
+
+impl TrafficGraphSampler {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn observe(
+        &mut self,
+        primary: (u64, u64),
+        aux: Option<(u64, u64)>,
+        aux_running: bool,
+        now: Instant,
+    ) -> Option<TrafficGraphRates> {
+        let current_primary = TrafficCounterSnapshot {
+            up: primary.0,
+            down: primary.1,
+            at: now,
+        };
+
+        if let (true, Some((up, down))) = (aux_running, aux) {
+            let current_aux = TrafficCounterSnapshot { up, down, at: now };
+            self.latest_aux = Some(current_aux);
+            if self.aux_base.is_none() {
+                self.aux_base = Some(current_aux);
+            }
+        } else if !aux_running {
+            self.aux_base = None;
+            self.latest_aux = None;
+        }
+
+        let Some(primary_base) = self.primary_base else {
+            self.primary_base = Some(current_primary);
+            return None;
+        };
+        let elapsed = now.checked_duration_since(primary_base.at)?;
+        if elapsed < TRAFFIC_GRAPH_SAMPLE_INTERVAL {
+            return None;
+        }
+
+        let (primary_up, primary_down) =
+            counter_rate(primary_base, current_primary).unwrap_or((0, 0));
+        self.primary_base = Some(current_primary);
+
+        let (aux_up, aux_down) = if aux_running {
+            match self.latest_aux {
+                Some(latest)
+                    if now
+                        .checked_duration_since(latest.at)
+                        .unwrap_or(Duration::ZERO)
+                        <= TRAFFIC_GRAPH_AUX_FRESHNESS =>
+                {
+                    // Do not annualize a just-recovered 100-500 ms AUX fragment into a full
+                    // second. The Go reference consumes completed controller rate samples; here
+                    // cumulative counters must reach one complete graph interval before they are
+                    // allowed to affect the right-most bar or the visible peak/scale.
+                    let rates = self.aux_base.and_then(|base| {
+                        let elapsed = latest.at.checked_duration_since(base.at)?;
+                        if elapsed < TRAFFIC_GRAPH_SAMPLE_INTERVAL {
+                            return None;
+                        }
+                        counter_rate(base, latest)
+                    });
+                    if rates.is_some() {
+                        self.aux_base = Some(latest);
+                    }
+                    rates.unwrap_or((0, 0))
+                }
+                _ => {
+                    // Once AUX is stale, discard its old baseline. A later recovery seeds a fresh
+                    // interval instead of dumping all bytes accumulated during the gap into one
+                    // graph point.
+                    self.aux_base = None;
+                    (0, 0)
+                }
+            }
+        } else {
+            (0, 0)
+        };
+
+        Some(TrafficGraphRates {
+            primary_up,
+            primary_down,
+            aux_up,
+            aux_down,
+        })
+    }
+}
+
+fn counter_rate(
+    base: TrafficCounterSnapshot,
+    current: TrafficCounterSnapshot,
+) -> Option<(u64, u64)> {
+    if current.up < base.up || current.down < base.down {
+        return None;
+    }
+    let elapsed = current.at.checked_duration_since(base.at)?;
+    if elapsed.is_zero() {
+        return None;
+    }
+    Some((
+        bytes_per_second(current.up - base.up, elapsed),
+        bytes_per_second(current.down - base.down, elapsed),
+    ))
+}
+
+fn bytes_per_second(bytes: u64, elapsed: Duration) -> u64 {
+    let nanos = elapsed.as_nanos().max(1);
+    let value = u128::from(bytes).saturating_mul(1_000_000_000) / nanos;
+    u64::try_from(value).unwrap_or(u64::MAX)
 }
 
 fn add_pending_traffic(
@@ -4177,6 +4318,166 @@ mod tests {
         item.inbound = Some("tun-bridge-in".into());
         assert!(is_internal_tun_bridge(&item));
         assert!(connection_log_line(&item).is_none());
+    }
+
+    #[test]
+    fn traffic_graph_sampler_emits_one_second_primary_and_all_rates() {
+        let t0 = Instant::now();
+        let mut sampler = TrafficGraphSampler::new();
+        assert!(
+            sampler
+                .observe((1_000, 2_000), Some((500, 700)), true, t0)
+                .is_none()
+        );
+        assert!(
+            sampler
+                .observe(
+                    (1_250, 2_500),
+                    Some((625, 875)),
+                    true,
+                    t0 + Duration::from_millis(250),
+                )
+                .is_none()
+        );
+
+        let rates = sampler
+            .observe(
+                (2_000, 4_000),
+                Some((1_000, 1_400)),
+                true,
+                t0 + Duration::from_secs(1),
+            )
+            .expect("one-second sample");
+        assert_eq!(rates.primary_up, 1_000);
+        assert_eq!(rates.primary_down, 2_000);
+        assert_eq!(rates.aux_up, 500);
+        assert_eq!(rates.aux_down, 700);
+        assert_eq!(rates.primary_up + rates.aux_up, 1_500);
+        assert_eq!(rates.primary_down + rates.aux_down, 2_700);
+    }
+
+    #[test]
+    fn traffic_graph_sampler_uses_actual_elapsed_time_for_primary_rate() {
+        let t0 = Instant::now();
+        let mut sampler = TrafficGraphSampler::new();
+        assert!(sampler.observe((0, 0), None, false, t0).is_none());
+        let rates = sampler
+            .observe(
+                (1_250, 2_500),
+                None,
+                false,
+                t0 + Duration::from_millis(1_250),
+            )
+            .expect("closed primary interval");
+        assert_eq!(rates.primary_up, 1_000);
+        assert_eq!(rates.primary_down, 2_000);
+    }
+
+    #[test]
+    fn traffic_graph_sampler_does_not_extrapolate_partial_aux_recovery() {
+        let t0 = Instant::now();
+        let mut sampler = TrafficGraphSampler::new();
+        sampler.observe((0, 0), Some((0, 0)), true, t0);
+        let first = sampler
+            .observe(
+                (1_000, 1_000),
+                Some((1_000, 1_000)),
+                true,
+                t0 + Duration::from_secs(1),
+            )
+            .expect("first graph sample");
+        assert_eq!(first.aux_up, 1_000);
+
+        let stale = sampler
+            .observe(
+                (2_600, 2_600),
+                None,
+                true,
+                t0 + Duration::from_millis(2_600),
+            )
+            .expect("primary continues while AUX is stale");
+        assert_eq!(stale.aux_up, 0);
+
+        // AUX comes back only 100 ms before the next Primary graph boundary. Treat that as a
+        // baseline, not as a 10x annualized one-second rate.
+        assert!(
+            sampler
+                .observe(
+                    (3_400, 3_400),
+                    Some((5_000, 5_000)),
+                    true,
+                    t0 + Duration::from_millis(3_400),
+                )
+                .is_none()
+        );
+        let partial = sampler
+            .observe(
+                (3_600, 3_600),
+                Some((5_200, 5_200)),
+                true,
+                t0 + Duration::from_millis(3_600),
+            )
+            .expect("primary graph boundary");
+        assert_eq!(partial.aux_up, 0);
+        assert_eq!(partial.aux_down, 0);
+
+        let recovered = sampler
+            .observe(
+                (4_600, 4_600),
+                Some((6_200, 6_200)),
+                true,
+                t0 + Duration::from_millis(4_600),
+            )
+            .expect("full AUX interval");
+        assert_eq!(recovered.aux_up, 1_000);
+        assert_eq!(recovered.aux_down, 1_000);
+    }
+
+    #[test]
+    fn traffic_graph_sampler_drops_stale_aux_baseline_without_recovery_spike() {
+        let t0 = Instant::now();
+        let mut sampler = TrafficGraphSampler::new();
+        sampler.observe((0, 0), Some((0, 0)), true, t0);
+        let first = sampler
+            .observe(
+                (1_000, 1_000),
+                Some((1_000, 1_000)),
+                true,
+                t0 + Duration::from_secs(1),
+            )
+            .expect("first graph sample");
+        assert_eq!(first.aux_up, 1_000);
+
+        let stale = sampler
+            .observe(
+                (2_600, 2_600),
+                None,
+                true,
+                t0 + Duration::from_millis(2_600),
+            )
+            .expect("primary continues while AUX is stale");
+        assert_eq!(stale.aux_up, 0);
+
+        assert!(
+            sampler
+                .observe(
+                    (2_750, 2_750),
+                    Some((5_000, 5_000)),
+                    true,
+                    t0 + Duration::from_millis(2_750),
+                )
+                .is_none()
+        );
+        let recovered = sampler
+            .observe(
+                (3_600, 3_600),
+                Some((6_000, 6_000)),
+                true,
+                t0 + Duration::from_millis(3_600),
+            )
+            .expect("recovered graph sample");
+        assert!(recovered.aux_up < 2_000);
+        assert!(recovered.aux_down < 2_000);
     }
 
     #[test]

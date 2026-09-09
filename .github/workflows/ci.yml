@@ -1,0 +1,81 @@
+name: CI verification (manual)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manual-ci-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  verify:
+    name: fmt + check + test + clippy + deny + docs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
+          rustup default 1.98.1
+          rustc --version
+          cargo --version
+
+      - name: Static architecture verifier
+        run: python3 scripts/verify-static.py
+
+      - name: Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Workspace check
+        run: cargo check --workspace --all-targets --locked
+
+      - name: Workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Workspace tests with all features
+        run: cargo test --workspace --all-features --locked
+
+      - name: Parser tests
+        run: cargo test -p neko-import --locked
+
+      - name: Store tests
+        run: cargo test -p neko-store --locked
+
+      - name: API and control tests
+        run: cargo test -p neko-api -p neko-control --locked
+
+      - name: TUI and golden tests
+        run: cargo test -p neko-tui --locked
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --locked
+
+      - name: Install pinned cargo-deny
+        run: cargo install cargo-deny --version 0.20.2 --locked
+
+      - name: Dependency policy
+        run: cargo deny check
+
+      - name: Installer smoke
+        run: sh scripts/test-install-sh.sh
+
+      - name: Release packaging smoke
+        run: sh scripts/test-release-packaging.sh

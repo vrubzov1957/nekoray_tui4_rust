@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased — iteration 11
+
+- restored a manual-only GitHub Actions surface with primary CI, five-platform native verification, extended upstream/performance/package checks, and an opt-in draft release workflow; all external Actions are full-SHA pinned and no push/PR/tag/schedule trigger is enabled yet;
+- completed the `G` group-manager workflow so create, switch, edit, transactional reorder, delete confirmation and reload remain inside the manager with inline API errors and revision-aware persistence;
+- implemented lossless sing-box Shadowsocks SIP003 mapping for the runtime-supported `obfs-local` and `v2ray-plugin` plugins, including deterministic Clash `plugin-opts` conversion; unknown plugins and plugin/cipher backend conflicts remain fail-closed instead of being routed heuristically to Xray;
+- added the connection-gated Primary/All traffic graph in the upper-right of the log pane with the exact `Off -> Primary -> All -> Off` cycle, narrow-terminal rate fallback, independent bounded histories and no log-geometry reflow; the follow-up aligns it with the Go reference at one history sample per second while retaining the handbook's 600-sample history bound, visible-window peak labels and a `*only primary` note while AUX is active;
+- introduced traffic-specific UI invalidation/coalescing with a 100 ms graph frame floor, then tightened the source path so controller accounting can remain at 250 ms while graph events are emitted only once per second; Primary rates use the primary controller only, All adds the independently sampled AUX controller, and stale AUX recovery cannot create a cumulative catch-up spike;
+- hardened the iteration-11 graph follow-up around committed samples: published one-second buckets are immutable, visible `↑`/`↓` values are peaks from the exact braille window, partial AUX recovery cannot be annualized into a false spike, and the four-row overlay now shows the connected endpoint plus `[CC, City]` and a compact `(group)` label without per-frame catalog work;
+- extended the supplemental static verifier with full-SHA workflow checks and iteration-11 group/graph/SIP003 architecture invariants.
+
 ## Unreleased — iteration 10
 
 - fixed the native follow-up reported in `it10_test.md`: the server-details formatter is crate-private and BOM-less short UTF-16 BE/LE is detected before the byte-valid UTF-8 fast path, addressing the two importer regressions without weakening dense-binary rejection;

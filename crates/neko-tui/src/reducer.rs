@@ -56,11 +56,15 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
             }
         }
         Action::Graph => {
-            state.graph = match state.graph {
-                GraphMode::Off => GraphMode::Primary,
-                GraphMode::Primary => GraphMode::All,
-                GraphMode::All => GraphMode::Off,
-            }
+            state.graph = if state.effective_connection_count() == 0 {
+                GraphMode::Off
+            } else {
+                match state.graph {
+                    GraphMode::Off => GraphMode::Primary,
+                    GraphMode::Primary => GraphMode::All,
+                    GraphMode::All => GraphMode::Off,
+                }
+            };
         }
         Action::Sort(n) => {
             state.sort = match n {
@@ -93,11 +97,14 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
                 subscription: false,
                 url: String::new(),
                 field: 0,
+                manager_index: None,
+                error: None,
             })
         }
         Action::GroupManager => {
             state.modal = Some(ModalState::GroupManager {
                 index: state.current_group_index().unwrap_or(0),
+                error: None,
             })
         }
         Action::ProfileManager => {

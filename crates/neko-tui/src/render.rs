@@ -10,7 +10,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Block, Borders, Clear, Paragraph},
 };
 
 pub fn draw(frame: &mut Frame, state: &mut UiState) {
@@ -381,14 +381,10 @@ fn render_log(frame: &mut Frame, state: &UiState, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let graph_width = if state.graph != GraphMode::Off && inner.width >= 72 {
-        (inner.width / 3).clamp(24, 44)
-    } else {
-        0
-    };
-    let chunks =
-        Layout::horizontal([Constraint::Min(20), Constraint::Length(graph_width)]).split(inner);
-    let height = usize::from(chunks[0].height);
+    // The log keeps its full geometry regardless of graph mode. The graph is a bounded overlay in
+    // the upper-right corner, matching the Go reference without forcing log reflow on every traffic
+    // sample or when the user toggles telemetry.
+    let height = usize::from(inner.height);
     let log_scroll = state
         .log_scroll
         .min(crate::reducer::max_log_scroll(state.logs.len(), height));
@@ -430,32 +426,54 @@ fn render_log(frame: &mut Frame, state: &UiState, area: Rect) {
         .collect::<Vec<_>>();
     // Intentionally no Wrap: one event occupies exactly one viewport row, matching the Go TUI.
     // Ratatui clips long lines to the panel width instead of corrupting vertical scroll geometry.
-    frame.render_widget(Paragraph::new(lines), chunks[0]);
+    frame.render_widget(Paragraph::new(lines), inner);
 
-    if graph_width > 0 {
-        let graph_inner_width = usize::from(chunks[1].width.saturating_sub(2));
+    let graph_visible = state.effective_connection_count() > 0 && state.graph != GraphMode::Off;
+    if graph_visible && inner.width >= 72 && inner.height >= 4 {
+        // Match the reference chart density: up to 48 braille cells, two committed one-second
+        // samples per cell. The extra cell is only the left divider, not part of the timeline.
+        let graph_content_width = (inner.width / 3).clamp(18, 48);
+        let graph_width = graph_content_width.saturating_add(1).min(inner.width);
+        let graph_rect = Rect {
+            x: inner.right().saturating_sub(graph_width),
+            y: inner.y,
+            width: graph_width,
+            height: inner.height.min(4),
+        };
+        let has_aux = state.runtime.applied.connections.iter().any(|connection| {
+            !connection.primary && state.effective_connection(connection.server_id).is_some()
+        });
+        let connection = state
+            .traffic_connection
+            .as_ref()
+            .map(|meta| traffic::ConnectionLabel {
+                endpoint: &meta.endpoint,
+                country: meta.country.as_deref(),
+                city: meta.city.as_deref(),
+                group: Some(meta.group_label.as_str()),
+            });
         let graph_lines = traffic::render_lines(
             &state.traffic,
             state.graph,
-            graph_inner_width,
+            usize::from(graph_content_width),
+            has_aux,
+            connection,
             Style::default().fg(theme::PEACH),
             Style::default().fg(theme::PURPLE),
         );
-        let title = match state.graph {
-            GraphMode::Primary => " Traffic · Primary ",
-            GraphMode::All => " Traffic · All ",
-            GraphMode::Off => " Traffic ",
-        };
+        frame.render_widget(Clear, graph_rect);
         frame.render_widget(
-            Paragraph::new(graph_lines).block(
-                Block::default()
-                    .borders(Borders::LEFT)
-                    .border_style(Style::default().fg(theme::BORDER))
-                    .title(title),
-            ),
-            chunks[1],
+            Paragraph::new(graph_lines)
+                .style(Style::default().bg(theme::MANTLE))
+                .block(
+                    Block::default()
+                        .borders(Borders::LEFT)
+                        .border_style(Style::default().fg(theme::BORDER))
+                        .style(Style::default().bg(theme::MANTLE)),
+                ),
+            graph_rect,
         );
-    } else if state.graph != GraphMode::Off && inner.width >= 30 {
+    } else if graph_visible && inner.width >= 30 {
         let points = state.traffic.active(state.graph);
         if let Some(last) = points.back() {
             let text = format!(
@@ -472,8 +490,9 @@ fn render_log(frame: &mut Frame, state: &UiState, area: Rect) {
                 width,
                 height: 1,
             };
+            frame.render_widget(Clear, rect);
             frame.render_widget(
-                Paragraph::new(text).style(Style::default().fg(theme::PURPLE)),
+                Paragraph::new(text).style(Style::default().bg(theme::MANTLE).fg(theme::PURPLE)),
                 rect,
             );
         }

@@ -1,0 +1,223 @@
+name: Release build (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact release version, for example v0.1.2
+        required: true
+        type: string
+      publish_draft:
+        description: Create or update a GitHub draft release after every package succeeds
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate requested version
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          case "$RELEASE_VERSION" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "version must look like vX.Y.Z" >&2; exit 2 ;;
+          esac
+          workspace="v$(python3 - <<'PY'
+          import tomllib
+          with open('Cargo.toml','rb') as f:
+              print(tomllib.load(f)['workspace']['package']['version'])
+          PY
+          )"
+          test "$RELEASE_VERSION" = "$workspace" || {
+            echo "requested $RELEASE_VERSION does not match workspace $workspace" >&2
+            exit 2
+          }
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
+          rustup default 1.98.1
+      - name: Static verifier
+        run: python3 scripts/verify-static.py
+      - name: Native release preflight
+        run: |
+          cargo fmt --all -- --check
+          cargo check --workspace --all-targets --locked
+          cargo test --workspace --locked
+          cargo test --workspace --all-features --locked
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Install pinned cargo-deny
+        run: cargo install cargo-deny --version 0.20.2 --locked
+      - name: Dependency policy
+        run: cargo deny check
+      - name: Release packaging smoke
+        run: sh scripts/test-release-packaging.sh
+
+  linux:
+    needs: preflight
+    name: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux amd64 glibc 2.31
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            artifact: release-linux-amd64
+          - label: Linux arm64 glibc 2.31
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            artifact: release-linux-arm64
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: ubuntu:20.04
+    timeout-minutes: 90
+    steps:
+      - name: Install container prerequisites
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential pkg-config libssl-dev python3 tar gzip unzip
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.98.1
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build native release binaries
+        shell: bash
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --workspace --release --locked --target "${{ matrix.target }}"
+      - name: Stage verified runtimes and application bundle
+        shell: bash
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo run -p xtask --locked -- package --target "${{ matrix.target }}"
+          python3 scripts/archive-release.py "${{ matrix.target }}"
+      - name: Upload platform archive
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/nekotui-*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  native-package:
+    needs: preflight
+    name: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS Intel
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            artifact: release-darwin-amd64
+            archive: dist/nekotui-darwin-amd64.tar.gz
+          - label: macOS Apple Silicon
+            runner: macos-15
+            target: aarch64-apple-darwin
+            artifact: release-darwin-arm64
+            archive: dist/nekotui-darwin-arm64.tar.gz
+          - label: Windows amd64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            artifact: release-windows-amd64
+            archive: dist/nekotui-windows-amd64.zip
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal
+          rustup default 1.98.1
+      - name: Build native release binaries
+        run: cargo build --workspace --release --locked --target "${{ matrix.target }}"
+      - name: Stage verified runtimes and archive bundle
+        shell: bash
+        run: |
+          cargo run -p xtask --locked -- package --target "${{ matrix.target }}"
+          python3 scripts/archive-release.py "${{ matrix.target }}"
+      - name: Upload platform archive
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.archive }}
+          if-no-files-found: error
+          retention-days: 14
+
+  assemble:
+    needs: [linux, native-package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download all platform archives
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Prepare checksums and installers
+        shell: bash
+        run: sh scripts/prepare-release-metadata.sh "$GITHUB_REPOSITORY" "${{ inputs.version }}" dist
+      - name: Upload complete release bundle
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-bundle-${{ inputs.version }}
+          path: dist
+          if-no-files-found: error
+          retention-days: 30
+
+  publish-draft:
+    if: ${{ inputs.publish_draft }}
+    needs: assemble
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - name: Download complete release bundle
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-bundle-${{ inputs.version }}
+          path: dist
+      - name: Create or update draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          if gh release view "$RELEASE_VERSION" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_VERSION" dist/* --clobber
+            gh release edit "$RELEASE_VERSION" --draft --title "$RELEASE_VERSION"
+          else
+            gh release create "$RELEASE_VERSION" dist/* --draft --title "$RELEASE_VERSION" --generate-notes
+          fi

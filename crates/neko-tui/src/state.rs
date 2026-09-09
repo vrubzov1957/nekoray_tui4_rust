@@ -39,6 +39,16 @@ pub enum FlashSeverity {
     Error,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrafficConnectionMeta {
+    pub server_id: ServerId,
+    pub group_id: GroupId,
+    pub endpoint: String,
+    pub country: Option<String>,
+    pub city: Option<String>,
+    pub group_label: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct TrafficHistory {
     pub primary: VecDeque<TrafficPoint>,
@@ -51,18 +61,31 @@ impl TrafficHistory {
             all: VecDeque::with_capacity(TRAFFIC_HISTORY_LIMIT),
         }
     }
-    pub fn push(&mut self, scope: neko_domain::TrafficScope, point: TrafficPoint) {
+    /// Commit one completed graph sample into a one-second bucket.
+    ///
+    /// The collector owns provisional/high-frequency counter observations. Once it publishes a
+    /// `TrafficSample`, that point is immutable UI history. Duplicate or out-of-order buckets are
+    /// ignored instead of rewriting the last visible column. This prevents a late/replayed event
+    /// or a sub-second producer from making already-drawn braille columns and visible-peak labels
+    /// jump after they were committed.
+    pub fn push(&mut self, scope: neko_domain::TrafficScope, mut point: TrafficPoint) -> bool {
         let ring = match scope {
             neko_domain::TrafficScope::Primary => &mut self.primary,
             neko_domain::TrafficScope::All => &mut self.all,
         };
-        if ring.back().is_some_and(|last| last.at_ms == point.at_ms) {
-            ring.pop_back();
+        let second = point.at_ms.div_euclid(1_000);
+        point.at_ms = second.saturating_mul(1_000);
+        if ring
+            .back()
+            .is_some_and(|last| last.at_ms.div_euclid(1_000) >= second)
+        {
+            return false;
         }
         ring.push_back(point);
         while ring.len() > TRAFFIC_HISTORY_LIMIT {
             ring.pop_front();
         }
+        true
     }
     pub fn active(&self, mode: GraphMode) -> &VecDeque<TrafficPoint> {
         match mode {
@@ -194,6 +217,8 @@ pub enum ModalState {
         subscription: bool,
         url: String,
         field: u8,
+        manager_index: Option<usize>,
+        error: Option<String>,
     },
     EditGroup {
         group_id: GroupId,
@@ -202,9 +227,19 @@ pub enum ModalState {
         subscription: bool,
         url: String,
         field: u8,
+        manager_index: Option<usize>,
+        error: Option<String>,
+    },
+    GroupDeleteConfirm {
+        group_id: GroupId,
+        revision: u64,
+        name: String,
+        manager_index: usize,
+        error: Option<String>,
     },
     GroupManager {
         index: usize,
+        error: Option<String>,
     },
     ProfileManager {
         index: usize,
@@ -291,6 +326,7 @@ pub struct UiState {
     pub log_unseen_lines: usize,
     pub graph: GraphMode,
     pub traffic: TrafficHistory,
+    pub traffic_connection: Option<TrafficConnectionMeta>,
     pub modal: Option<ModalState>,
     pub flash: Option<String>,
     pub flash_severity: FlashSeverity,
@@ -310,7 +346,7 @@ impl UiState {
             cursor = c.rows.first().map(|r| r.id);
             cursor = catalog.replace(c.revision, c.rows, ServerSort::Original, cursor);
         }
-        Self {
+        let mut state = Self {
             mode: b.info.mode,
             status: b.status.clone(),
             service: ServiceSnapshot::default(),
@@ -330,6 +366,7 @@ impl UiState {
             log_unseen_lines: 0,
             graph: GraphMode::Off,
             traffic: TrafficHistory::new(),
+            traffic_connection: None,
             modal: None,
             flash: None,
             flash_severity: FlashSeverity::Neutral,
@@ -340,7 +377,12 @@ impl UiState {
             effects_tick: 0,
             exit_requested: false,
             backend_transition: None,
+        };
+        if state.effective_connection_count() > 0 {
+            state.graph = GraphMode::Primary;
         }
+        state.sync_traffic_connection_from_catalog();
+        state
     }
 
     pub fn set_flash(&mut self, message: String) {
@@ -442,6 +484,134 @@ impl UiState {
     pub fn system_proxy_active(&self) -> bool {
         self.primary_active() && self.status.system_proxy.status == SystemProxyStatus::Enabled
     }
+
+    /// Replace the runtime snapshot while keeping graph activation tied to observed-ready
+    /// connections. User-selected Off is preserved while a runtime stays active; a fresh
+    /// inactive -> active transition defaults to the Primary graph, matching the reference UI.
+    pub fn replace_runtime(&mut self, runtime: RuntimeSnapshot) {
+        let was_active = self.effective_connection_count() > 0;
+        self.runtime = runtime;
+        let now_active = self.effective_connection_count() > 0;
+        if !now_active {
+            self.graph = GraphMode::Off;
+        } else if !was_active {
+            self.graph = GraphMode::Primary;
+        }
+        self.sync_traffic_connection_from_catalog();
+    }
+
+    pub fn clear_traffic_connection(&mut self) {
+        self.traffic_connection = None;
+    }
+
+    pub fn set_traffic_connection_summary(&mut self, summary: &ServerSummary) {
+        let Some(primary_id) = self
+            .primary_connection()
+            .map(|connection| connection.server_id)
+        else {
+            self.traffic_connection = None;
+            return;
+        };
+        if summary.id != primary_id {
+            return;
+        }
+        let group_label = self
+            .groups
+            .iter()
+            .find(|group| group.id == summary.group_id)
+            .map(|group| group.name.trim())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| summary.group_id.to_string());
+        let endpoint = if summary.address.trim().is_empty() {
+            summary.name.trim().to_owned()
+        } else {
+            summary.address.trim().to_owned()
+        };
+        self.traffic_connection = Some(TrafficConnectionMeta {
+            server_id: summary.id,
+            group_id: summary.group_id,
+            endpoint,
+            country: summary
+                .geo_country_code
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            city: summary
+                .geo_city
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            group_label,
+        });
+    }
+
+    /// Refresh the small Primary graph header snapshot from the currently loaded compact catalog.
+    /// If the user switches to another group while the runtime stays connected, an existing
+    /// snapshot for the same Primary is retained; the caller may resolve it through `server_details`
+    /// without making graph rendering depend on catalog membership.
+    pub fn sync_traffic_connection_from_catalog(&mut self) -> bool {
+        let Some(primary_id) = self
+            .primary_connection()
+            .map(|connection| connection.server_id)
+        else {
+            let changed = self.traffic_connection.take().is_some();
+            return changed;
+        };
+        if let Some(summary) = self
+            .catalog
+            .summaries
+            .iter()
+            .find(|summary| summary.id == primary_id)
+            .cloned()
+        {
+            let before = self.traffic_connection.clone();
+            self.set_traffic_connection_summary(&summary);
+            return self.traffic_connection != before;
+        }
+        if self
+            .traffic_connection
+            .as_ref()
+            .is_some_and(|meta| meta.server_id == primary_id)
+        {
+            return false;
+        }
+        self.traffic_connection = None;
+        true
+    }
+
+    pub fn refresh_traffic_connection_group_label(&mut self) -> bool {
+        let Some(meta) = self.traffic_connection.as_mut() else {
+            return false;
+        };
+        let next = self
+            .groups
+            .iter()
+            .find(|group| group.id == meta.group_id)
+            .map(|group| group.name.trim())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| meta.group_id.to_string());
+        if meta.group_label == next {
+            return false;
+        }
+        meta.group_label = next;
+        true
+    }
+
+    #[must_use]
+    pub fn traffic_sample_visible(&self, scope: neko_domain::TrafficScope) -> bool {
+        if self.effective_connection_count() == 0 {
+            return false;
+        }
+        matches!(
+            (self.graph, scope),
+            (GraphMode::Primary, neko_domain::TrafficScope::Primary)
+                | (GraphMode::All, neko_domain::TrafficScope::All)
+        )
+    }
 }
 
 pub(crate) fn runtime_slot_ready(runtime: &RuntimeSnapshot, slot: RuntimeSlot) -> bool {
@@ -476,5 +646,95 @@ mod runtime_truth_tests {
         assert!(!runtime_slot_ready(&runtime, RuntimeSlot::Primary));
         runtime.observed.slots[0].ready = true;
         assert!(runtime_slot_ready(&runtime, RuntimeSlot::Primary));
+    }
+
+    #[test]
+    fn traffic_history_keeps_committed_seconds_immutable() {
+        let mut history = TrafficHistory::new();
+        assert!(history.push(
+            neko_domain::TrafficScope::Primary,
+            TrafficPoint {
+                at_ms: 1_250,
+                up_bps: 10,
+                down_bps: 20,
+            },
+        ));
+        assert!(!history.push(
+            neko_domain::TrafficScope::Primary,
+            TrafficPoint {
+                at_ms: 1_900,
+                up_bps: 30,
+                down_bps: 40,
+            },
+        ));
+        assert!(!history.push(
+            neko_domain::TrafficScope::Primary,
+            TrafficPoint {
+                at_ms: 900,
+                up_bps: 999,
+                down_bps: 999,
+            },
+        ));
+        assert_eq!(history.primary.len(), 1);
+        let committed = history.primary.back().expect("traffic point");
+        assert_eq!(committed.at_ms, 1_000);
+        assert_eq!((committed.up_bps, committed.down_bps), (10, 20));
+
+        assert!(history.push(
+            neko_domain::TrafficScope::Primary,
+            TrafficPoint {
+                at_ms: 2_010,
+                up_bps: 50,
+                down_bps: 60,
+            },
+        ));
+        assert_eq!(history.primary.len(), 2);
+    }
+
+    #[test]
+    fn traffic_history_is_bounded_to_handbook_limit() {
+        let mut history = TrafficHistory::new();
+        for second in 1..=TRAFFIC_HISTORY_LIMIT + 25 {
+            assert!(history.push(
+                neko_domain::TrafficScope::Primary,
+                TrafficPoint {
+                    at_ms: i64::try_from(second).expect("second") * 1_000,
+                    up_bps: u64::try_from(second).expect("rate"),
+                    down_bps: 0,
+                },
+            ));
+        }
+        assert_eq!(history.primary.len(), TRAFFIC_HISTORY_LIMIT);
+        assert_eq!(history.primary.front().expect("oldest retained").up_bps, 26);
+        assert_eq!(
+            history.primary.back().expect("newest retained").up_bps,
+            u64::try_from(TRAFFIC_HISTORY_LIMIT + 25).expect("rate")
+        );
+    }
+
+    #[test]
+    fn traffic_history_keeps_primary_and_all_independent() {
+        let mut history = TrafficHistory::new();
+        history.push(
+            neko_domain::TrafficScope::Primary,
+            TrafficPoint {
+                at_ms: 5_000,
+                up_bps: 100,
+                down_bps: 200,
+            },
+        );
+        history.push(
+            neko_domain::TrafficScope::All,
+            TrafficPoint {
+                at_ms: 5_000,
+                up_bps: 300,
+                down_bps: 500,
+            },
+        );
+        assert_eq!(
+            history.active(GraphMode::Primary).back().unwrap().up_bps,
+            100
+        );
+        assert_eq!(history.active(GraphMode::All).back().unwrap().up_bps, 300);
     }
 }

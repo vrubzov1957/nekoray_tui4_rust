@@ -679,7 +679,7 @@ mod tests {
     }
 
     #[test]
-    fn shadowsocks_plugin_is_preserved_but_runtime_incompatible() {
+    fn supported_shadowsocks_plugin_is_runtime_compatible() {
         let preview = preview_text(&fixture("clash-mihomo"), source(), SourceLimits::default())
             .expect("clash preview");
         let plugin = preview
@@ -687,8 +687,14 @@ mod tests {
             .iter()
             .find(|server| server.name == "clash-ss-plugin")
             .expect("plugin server");
-        assert!(
-            matches!(plugin.compatibility, neko_domain::RuntimeCompatibility::Unsupported { ref reason_code, .. } if reason_code == "shadowsocks_sip003_plugin")
-        );
+        assert!(matches!(
+            plugin.compatibility,
+            neko_domain::RuntimeCompatibility::Supported
+        ));
+        let neko_domain::ServerSpec::Shadowsocks(spec) = &plugin.spec else {
+            panic!("expected Shadowsocks");
+        };
+        assert_eq!(spec.plugin.as_deref(), Some("v2ray-plugin"));
+        assert_eq!(spec.plugin_opts.as_deref(), Some("mode=websocket"));
     }
 }

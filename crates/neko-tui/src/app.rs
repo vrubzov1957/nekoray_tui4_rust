@@ -3,7 +3,7 @@ use crate::{
     input::map_key,
     reducer::reduce_local,
     render, server_details,
-    state::{BackendTransitionRequest, FlashSeverity, GraphMode, ModalState, UiState},
+    state::{BackendTransitionRequest, FlashSeverity, ModalState, UiState},
 };
 use crossterm::{
     event::{self, Event as CEvent, KeyCode, KeyModifiers},
@@ -21,6 +21,15 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
+
+const GRAPH_FRAME_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UiInvalidation {
+    None,
+    Traffic,
+    Full,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunOutcome {
@@ -75,14 +84,23 @@ fn run_blocking(
     let mut guard = TerminalGuard::enter()?;
     let mut state = UiState::from_bootstrap(bootstrap);
     state.service = service;
+    ensure_traffic_connection_meta(&mut state, &client, &rt);
     let mut dirty = true;
+    let mut traffic_dirty = false;
+    let mut last_graph_draw = Instant::now();
     let mut last_resort = Instant::now();
     let effects_started = Instant::now();
     let mut last_effect = Instant::now();
     let mut last_flow_refresh = Instant::now();
     loop {
         while let Ok(env) = backend_rx.try_recv() {
-            apply_backend_event(&mut state, env, &client, &rt);
+            match apply_backend_event(&mut state, env, &client, &rt) {
+                UiInvalidation::None => {}
+                UiInvalidation::Traffic => traffic_dirty = true,
+                UiInvalidation::Full => dirty = true,
+            }
+        }
+        if traffic_dirty && last_graph_draw.elapsed() >= GRAPH_FRAME_INTERVAL {
             dirty = true;
         }
         if state.expire_flash(Instant::now()) {
@@ -141,6 +159,8 @@ fn run_blocking(
                 .draw(|f| render::draw(f, &mut state))
                 .map_err(ioe)?;
             dirty = false;
+            traffic_dirty = false;
+            last_graph_draw = Instant::now();
         }
         if event::poll(Duration::from_millis(25)).map_err(ioe)? {
             match event::read().map_err(ioe)? {
@@ -245,16 +265,18 @@ fn perform_action(
                 let active_primary = state
                     .primary_connection()
                     .is_some_and(|connection| connection.server_id == id);
-                state.runtime = if active_primary && state.effective_connection_count() == 1 {
+                let runtime = if active_primary && state.effective_connection_count() == 1 {
                     rt.block_on(client.stop_runtime())?
                 } else {
                     rt.block_on(client.connect_primary(id))?
                 };
+                state.replace_runtime(runtime);
             }
         }
         Action::ToggleAux => {
             if let Some(id) = state.cursor_id {
-                state.runtime = rt.block_on(client.toggle_aux(id, None))?;
+                let runtime = rt.block_on(client.toggle_aux(id, None))?;
+                state.replace_runtime(runtime);
             }
         }
         Action::ToggleAuxPinned(digit) => {
@@ -268,12 +290,14 @@ fn perform_action(
                         "pinned AUX port overflow",
                     )
                 })?;
-                state.runtime = rt.block_on(client.toggle_aux(id, Some(port)))?;
+                let runtime = rt.block_on(client.toggle_aux(id, Some(port)))?;
+                state.replace_runtime(runtime);
             }
         }
         Action::ToggleLan => {
             if let Some(id) = state.cursor_id {
-                state.runtime = rt.block_on(client.toggle_lan(id))?;
+                let runtime = rt.block_on(client.toggle_lan(id))?;
+                state.replace_runtime(runtime);
             }
         }
         Action::Paste => {
@@ -427,7 +451,8 @@ fn perform_action(
             });
         }
         Action::Tun => {
-            state.runtime = rt.block_on(client.toggle_tun())?;
+            let runtime = rt.block_on(client.toggle_tun())?;
+            state.replace_runtime(runtime);
             state.set_flash(if state.tun_active() {
                 "TUN enabled".into()
             } else {
@@ -708,6 +733,74 @@ fn reload_current(
     Ok(())
 }
 
+fn refresh_group_lists(
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+    state: &mut UiState,
+) -> Result<(), neko_domain::PublicError> {
+    state.groups = rt.block_on(client.groups())?;
+    state.subscriptions = rt.block_on(client.subscriptions())?;
+    Ok(())
+}
+
+fn refresh_group_context(
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+    state: &mut UiState,
+) -> Result<(), neko_domain::PublicError> {
+    refresh_group_lists(client, rt, state)?;
+    let status = rt.block_on(client.status())?;
+    let runtime = status.runtime.clone();
+    state.selected_id = status.selected_primary_server_id;
+    state.status = status;
+    state.replace_runtime(runtime);
+    if let Some(group_id) = state.status.current_group_id {
+        let c = rt.block_on(client.catalog(group_id))?;
+        state.status.current_group_revision = Some(c.revision);
+        state.status.current_group_server_count = u32::try_from(c.total).unwrap_or(u32::MAX);
+        state.cursor_id = state
+            .catalog
+            .replace(c.revision, c.rows, state.sort, state.cursor_id);
+        state.viewport_start = 0;
+    }
+    Ok(())
+}
+
+fn move_group_transactional(
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+    state: &mut UiState,
+    index: &mut usize,
+    delta: isize,
+) -> Result<bool, neko_domain::PublicError> {
+    if state.groups.len() <= 1 || *index >= state.groups.len() {
+        return Ok(false);
+    }
+    let next = if delta < 0 {
+        (*index).saturating_sub(delta.unsigned_abs())
+    } else {
+        (*index)
+            .saturating_add(delta as usize)
+            .min(state.groups.len() - 1)
+    };
+    if next == *index {
+        return Ok(false);
+    }
+    let mut reordered = state.groups.clone();
+    reordered.swap(*index, next);
+    rt.block_on(client.reorder_groups(reordered.iter().map(|group| group.id).collect()))?;
+    state.groups = reordered;
+    *index = next;
+    Ok(true)
+}
+
+fn public_error_text(error: &neko_domain::PublicError) -> String {
+    error.detail.as_deref().map_or_else(
+        || error.message.clone(),
+        |detail| format!("{}\n{}", error.message, detail),
+    )
+}
+
 fn handle_modal_key(
     client: &Client,
     rt: &tokio::runtime::Handle,
@@ -719,6 +812,28 @@ fn handle_modal_key(
         return Ok(false);
     };
     if key.code == KeyCode::Esc {
+        match &modal {
+            ModalState::NewGroup {
+                manager_index: Some(index),
+                ..
+            }
+            | ModalState::EditGroup {
+                manager_index: Some(index),
+                ..
+            } => {
+                state.modal = Some(ModalState::GroupManager {
+                    index: (*index).min(state.groups.len().saturating_sub(1)),
+                    error: None,
+                });
+            }
+            ModalState::GroupDeleteConfirm { manager_index, .. } => {
+                state.modal = Some(ModalState::GroupManager {
+                    index: (*manager_index).min(state.groups.len().saturating_sub(1)),
+                    error: None,
+                });
+            }
+            _ => {}
+        }
         return Ok(true);
     }
     let submit = mapped == Some(Action::Submit)
@@ -728,6 +843,7 @@ fn handle_modal_key(
                 ModalState::ImportPreview { .. }
                     | ModalState::ConfigImportConfirm { .. }
                     | ModalState::ConfirmDelete
+                    | ModalState::GroupDeleteConfirm { .. }
             ));
     match &mut modal {
         ModalState::ServerDetails {
@@ -796,6 +912,8 @@ fn handle_modal_key(
             subscription,
             url,
             field,
+            manager_index,
+            error,
         } => {
             if submit {
                 let kind = if *subscription {
@@ -805,37 +923,66 @@ fn handle_modal_key(
                 };
                 let sub_url = (*subscription)
                     .then(|| url.trim().to_owned())
-                    .filter(|v| !v.is_empty());
-                let group =
-                    rt.block_on(client.create_group(name.trim().to_owned(), kind, sub_url))?;
-                state.groups = rt.block_on(client.groups())?;
-                state.subscriptions = rt.block_on(client.subscriptions())?;
-                if state.status.current_group_id.is_none() {
-                    switch_group_index(
-                        client,
-                        rt,
-                        state,
-                        state
+                    .filter(|value| !value.is_empty());
+                match rt.block_on(client.create_group(name.trim().to_owned(), kind, sub_url)) {
+                    Ok(group) => {
+                        let mut refresh_error = refresh_group_lists(client, rt, state)
+                            .err()
+                            .map(|err| public_error_text(&err));
+                        let new_index = state
                             .groups
                             .iter()
-                            .position(|g| g.id == group.id)
-                            .unwrap_or(0),
-                    )?;
-                }
-                state.set_flash(format!("group created: {}", group.name));
-                return Ok(true);
-            }
-            match key.code {
-                KeyCode::Tab => *field = (*field + 1) % 2,
-                KeyCode::Char(' ') if key.modifiers.contains(KeyModifiers::ALT) => {
-                    *subscription = !*subscription
-                }
-                _ => {
-                    if *field == 0 {
-                        edit_text(name, key, false);
-                    } else {
-                        edit_text(url, key, false);
+                            .position(|candidate| candidate.id == group.id)
+                            .unwrap_or_else(|| state.groups.len().saturating_sub(1));
+                        if state.status.current_group_id.is_none() {
+                            if let Err(err) = switch_group_index(client, rt, state, new_index) {
+                                refresh_error = Some(public_error_text(&err));
+                            }
+                        }
+                        state.set_flash(format!("group created: {}", group.name));
+                        if manager_index.is_some() {
+                            state.modal = Some(ModalState::GroupManager {
+                                index: new_index,
+                                error: refresh_error,
+                            });
+                        } else if let Some(message) = refresh_error {
+                            state.set_error_flash(message);
+                        }
+                        return Ok(true);
                     }
+                    Err(err) => {
+                        *error = Some(public_error_text(&err));
+                    }
+                }
+            } else {
+                match key.code {
+                    KeyCode::Tab => {
+                        *field = (*field + 1) % 3;
+                        *error = None;
+                    }
+                    KeyCode::BackTab => {
+                        *field = (*field + 2) % 3;
+                        *error = None;
+                    }
+                    KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if *field == 1 => {
+                        *subscription = !*subscription;
+                        *error = None;
+                    }
+                    KeyCode::Enter => {
+                        *field = (*field + 1) % 3;
+                        *error = None;
+                    }
+                    _ => match *field {
+                        0 => {
+                            edit_text(name, key, false);
+                            *error = None;
+                        }
+                        2 if *subscription => {
+                            edit_text(url, key, false);
+                            *error = None;
+                        }
+                        _ => {}
+                    },
                 }
             }
             state.modal = Some(modal);
@@ -847,6 +994,8 @@ fn handle_modal_key(
             subscription,
             url,
             field,
+            manager_index,
+            error,
         } => {
             if submit {
                 let kind = if *subscription {
@@ -857,29 +1006,68 @@ fn handle_modal_key(
                 let subscription_url = (*subscription)
                     .then(|| url.trim().to_owned())
                     .filter(|value| !value.is_empty());
-                let updated = rt.block_on(client.update_group(
+                match rt.block_on(client.update_group(
                     *group_id,
                     name.trim().to_owned(),
                     kind,
                     subscription_url,
                     *revision,
-                ))?;
-                state.groups = rt.block_on(client.groups())?;
-                state.subscriptions = rt.block_on(client.subscriptions())?;
-                state.set_flash(format!("group updated: {}", updated.name));
-                return Ok(true);
-            }
-            match key.code {
-                KeyCode::Tab => *field = (*field + 1) % 2,
-                KeyCode::Char(' ') if key.modifiers.contains(KeyModifiers::ALT) => {
-                    *subscription = !*subscription
-                }
-                _ => {
-                    if *field == 0 {
-                        edit_text(name, key, false);
-                    } else {
-                        edit_text(url, key, false);
+                )) {
+                    Ok(updated) => {
+                        let refresh_error = refresh_group_lists(client, rt, state)
+                            .err()
+                            .map(|err| public_error_text(&err));
+                        let updated_index = state
+                            .groups
+                            .iter()
+                            .position(|candidate| candidate.id == updated.id)
+                            .or(*manager_index)
+                            .unwrap_or(0)
+                            .min(state.groups.len().saturating_sub(1));
+                        state.set_flash(format!("group updated: {}", updated.name));
+                        if manager_index.is_some() {
+                            state.modal = Some(ModalState::GroupManager {
+                                index: updated_index,
+                                error: refresh_error,
+                            });
+                        } else if let Some(message) = refresh_error {
+                            state.set_error_flash(message);
+                        }
+                        return Ok(true);
                     }
+                    Err(err) => {
+                        *error = Some(public_error_text(&err));
+                    }
+                }
+            } else {
+                match key.code {
+                    KeyCode::Tab => {
+                        *field = (*field + 1) % 3;
+                        *error = None;
+                    }
+                    KeyCode::BackTab => {
+                        *field = (*field + 2) % 3;
+                        *error = None;
+                    }
+                    KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if *field == 1 => {
+                        *subscription = !*subscription;
+                        *error = None;
+                    }
+                    KeyCode::Enter => {
+                        *field = (*field + 1) % 3;
+                        *error = None;
+                    }
+                    _ => match *field {
+                        0 => {
+                            edit_text(name, key, false);
+                            *error = None;
+                        }
+                        2 if *subscription => {
+                            edit_text(url, key, false);
+                            *error = None;
+                        }
+                        _ => {}
+                    },
                 }
             }
             state.modal = Some(modal);
@@ -1028,7 +1216,8 @@ fn handle_modal_key(
             // Switching ownership is intentionally a disconnect/reconnect boundary. Stopping the
             // current AppService runtime before the outer process handoff keeps owner-lock and
             // system-proxy semantics transactional without teaching the TUI platform details.
-            state.runtime = rt.block_on(client.stop_runtime())?;
+            let runtime = rt.block_on(client.stop_runtime())?;
+            state.replace_runtime(runtime);
             state.backend_transition = Some(BackendTransitionRequest {
                 target: *target,
                 uninstall_service: *uninstall_service,
@@ -1037,71 +1226,82 @@ fn handle_modal_key(
             return Ok(true);
         }
         ModalState::QuitRuntime if submit || key.code == KeyCode::Enter => {
-            state.runtime = rt.block_on(client.stop_runtime())?;
+            let runtime = rt.block_on(client.stop_runtime())?;
+            state.replace_runtime(runtime);
             state.exit_requested = true;
             state.set_flash("runtime stopped safely".into());
             return Ok(true);
         }
-        ModalState::GroupManager { index } => {
+        ModalState::GroupDeleteConfirm {
+            group_id,
+            revision,
+            name,
+            manager_index,
+            error,
+        } => {
+            if submit {
+                match rt.block_on(client.delete_group(*group_id, *revision)) {
+                    Ok(()) => {
+                        let refresh_error = refresh_group_context(client, rt, state)
+                            .err()
+                            .map(|err| public_error_text(&err));
+                        let next_index = (*manager_index).min(state.groups.len().saturating_sub(1));
+                        state.set_flash(format!("group deleted: {name}"));
+                        state.modal = Some(ModalState::GroupManager {
+                            index: next_index,
+                            error: refresh_error,
+                        });
+                        return Ok(true);
+                    }
+                    Err(err) => {
+                        *error = Some(public_error_text(&err));
+                    }
+                }
+            }
+            state.modal = Some(modal);
+        }
+        ModalState::GroupManager { index, error } => {
+            let reorder_delta = match key.code {
+                KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => Some(-1),
+                KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => Some(1),
+                KeyCode::Char('K') => Some(-1),
+                KeyCode::Char('J') => Some(1),
+                _ => None,
+            };
+            if let Some(delta) = reorder_delta {
+                match move_group_transactional(client, rt, state, index, delta) {
+                    Ok(true) => {
+                        *error = None;
+                        state.set_flash(if delta < 0 {
+                            "group moved up".into()
+                        } else {
+                            "group moved down".into()
+                        });
+                    }
+                    Ok(false) => {}
+                    Err(err) => *error = Some(public_error_text(&err)),
+                }
+                state.modal = Some(modal);
+                return Ok(true);
+            }
+
             match key.code {
-                KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                    if *index > 0 && *index < state.groups.len() {
-                        state.groups.swap(*index, *index - 1);
-                        *index -= 1;
-                        rt.block_on(
-                            client.reorder_groups(
-                                state.groups.iter().map(|group| group.id).collect(),
-                            ),
-                        )?;
-                        state.set_flash("group moved up".into());
-                    }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *index = (*index).saturating_sub(1);
+                    *error = None;
                 }
-                KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                    if *index + 1 < state.groups.len() {
-                        state.groups.swap(*index, *index + 1);
-                        *index += 1;
-                        rt.block_on(
-                            client.reorder_groups(
-                                state.groups.iter().map(|group| group.id).collect(),
-                            ),
-                        )?;
-                        state.set_flash("group moved down".into());
-                    }
-                }
-                KeyCode::Char('K') => {
-                    if *index > 0 && *index < state.groups.len() {
-                        state.groups.swap(*index, *index - 1);
-                        *index -= 1;
-                        rt.block_on(
-                            client.reorder_groups(
-                                state.groups.iter().map(|group| group.id).collect(),
-                            ),
-                        )?;
-                        state.set_flash("group moved up".into());
-                    }
-                }
-                KeyCode::Char('J') => {
-                    if *index + 1 < state.groups.len() {
-                        state.groups.swap(*index, *index + 1);
-                        *index += 1;
-                        rt.block_on(
-                            client.reorder_groups(
-                                state.groups.iter().map(|group| group.id).collect(),
-                            ),
-                        )?;
-                        state.set_flash("group moved down".into());
-                    }
-                }
-                KeyCode::Up | KeyCode::Char('k') => *index = index.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => {
                     if !state.groups.is_empty() {
                         *index = (*index + 1).min(state.groups.len() - 1);
                     }
+                    *error = None;
                 }
                 KeyCode::Enter => {
                     let selected = *index;
-                    switch_group_index(client, rt, state, selected)?;
-                    return Ok(true);
+                    match switch_group_index(client, rt, state, selected) {
+                        Ok(()) => *error = None,
+                        Err(err) => *error = Some(public_error_text(&err)),
+                    }
                 }
                 KeyCode::Char('N') => {
                     state.modal = Some(ModalState::NewGroup {
@@ -1109,10 +1309,12 @@ fn handle_modal_key(
                         subscription: false,
                         url: String::new(),
                         field: 0,
+                        manager_index: Some(*index),
+                        error: None,
                     });
                     return Ok(true);
                 }
-                KeyCode::Char('e') | KeyCode::Char('v') => {
+                KeyCode::Char('e') | KeyCode::Char('v') | KeyCode::Char('E') => {
                     if let Some(group) = state.groups.get(*index).cloned() {
                         let url = state
                             .subscriptions
@@ -1127,31 +1329,30 @@ fn handle_modal_key(
                             subscription: group.kind == GroupKind::Subscription,
                             url,
                             field: 0,
+                            manager_index: Some(*index),
+                            error: None,
                         });
                         return Ok(true);
                     }
                 }
                 KeyCode::Char('D') | KeyCode::Delete => {
                     if let Some(group) = state.groups.get(*index).cloned() {
-                        rt.block_on(client.delete_group(group.id, group.revision))?;
-                        state.groups = rt.block_on(client.groups())?;
-                        state.subscriptions = rt.block_on(client.subscriptions())?;
-                        let status = rt.block_on(client.status())?;
-                        state.status = status.clone();
-                        state.selected_id = status.selected_primary_server_id;
-                        state.runtime = status.runtime;
-                        if let Some(group_id) = state.status.current_group_id {
-                            let c = rt.block_on(client.catalog(group_id))?;
-                            state.cursor_id = state.catalog.replace(
-                                c.revision,
-                                c.rows,
-                                state.sort,
-                                state.cursor_id,
-                            );
-                        }
-                        if !state.groups.is_empty() {
-                            *index = (*index).min(state.groups.len() - 1);
-                        }
+                        state.modal = Some(ModalState::GroupDeleteConfirm {
+                            group_id: group.id,
+                            revision: group.revision,
+                            name: group.name,
+                            manager_index: *index,
+                            error: None,
+                        });
+                        return Ok(true);
+                    }
+                }
+                KeyCode::Char('r') => {
+                    if let Err(err) = refresh_group_lists(client, rt, state) {
+                        *error = Some(public_error_text(&err));
+                    } else {
+                        *index = (*index).min(state.groups.len().saturating_sub(1));
+                        *error = None;
                     }
                 }
                 _ => {}
@@ -1476,26 +1677,59 @@ fn cycle_enum<T: Copy + PartialEq>(values: &[T], current: T, delta: i8) -> T {
     values[next]
 }
 
+fn ensure_traffic_connection_meta(
+    state: &mut UiState,
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+) -> bool {
+    let Some(primary_id) = state
+        .primary_connection()
+        .map(|connection| connection.server_id)
+    else {
+        let changed = state.traffic_connection.is_some();
+        state.clear_traffic_connection();
+        return changed;
+    };
+
+    let mut changed = state.sync_traffic_connection_from_catalog();
+    if state
+        .traffic_connection
+        .as_ref()
+        .is_some_and(|meta| meta.server_id == primary_id)
+    {
+        return changed;
+    }
+
+    // Runtime transitions are rare, so resolving one compact server snapshot here keeps rendering
+    // O(1) and also works when the user browses another group while the Primary remains connected.
+    if let Ok(details) = rt.block_on(client.server_details(primary_id)) {
+        let before = state.traffic_connection.clone();
+        state.set_traffic_connection_summary(&details.summary);
+        changed |= state.traffic_connection != before;
+    }
+    changed
+}
+
 fn apply_backend_event(
     state: &mut UiState,
     env: neko_domain::EventEnvelope,
     client: &Client,
     rt: &tokio::runtime::Handle,
-) {
+) -> UiInvalidation {
     match env.event {
         Event::RuntimeChanged { snapshot } => {
-            let was_running = state.primary_active();
-            state.runtime = snapshot;
-            let now_running = state.primary_active();
-            if !was_running && now_running && state.graph == GraphMode::Off {
-                state.graph = GraphMode::Primary;
-            }
-            if !now_running {
-                state.graph = GraphMode::Off;
-            }
+            state.replace_runtime(snapshot);
+            ensure_traffic_connection_meta(state, client, rt);
+            UiInvalidation::Full
         }
-        Event::SystemProxyChanged { snapshot } => state.status.system_proxy = snapshot,
-        Event::OperationProgress { snapshot } => upsert_operation(state, snapshot),
+        Event::SystemProxyChanged { snapshot } => {
+            state.status.system_proxy = snapshot;
+            UiInvalidation::Full
+        }
+        Event::OperationProgress { snapshot } => {
+            upsert_operation(state, snapshot);
+            UiInvalidation::Full
+        }
         Event::OperationFinished { snapshot } => {
             let message = snapshot
                 .message
@@ -1510,8 +1744,17 @@ fn apply_backend_event(
             };
             upsert_operation(state, snapshot);
             state.set_flash_with_severity(message, severity);
+            UiInvalidation::Full
         }
-        Event::TrafficSample { scope, sample } => state.traffic.push(scope, sample),
+        Event::TrafficSample { scope, sample } => {
+            let visible = state.traffic_sample_visible(scope);
+            let advanced = state.traffic.push(scope, sample);
+            if visible && advanced {
+                UiInvalidation::Traffic
+            } else {
+                UiInvalidation::None
+            }
+        }
         Event::LogBatch { entries, .. } => {
             let appended = entries.len();
             if !state.log_follow {
@@ -1531,12 +1774,14 @@ fn apply_backend_event(
             } else {
                 state.log_scroll = state.log_scroll.min(state.logs.len().saturating_sub(1));
             }
+            UiInvalidation::Full
         }
         Event::ServerPatched {
             id,
             update_rev,
             patch,
         } => {
+            let mut changed = false;
             if let Some(row) = state.catalog.row_mut(id) {
                 if update_rev >= row.update_rev {
                     if let Some(v) = patch.test_status {
@@ -1564,6 +1809,7 @@ fn apply_backend_event(
                         row.traffic_down_total = v;
                     }
                     row.update_rev = update_rev;
+                    changed = true;
                     if matches!(
                         state.sort,
                         crate::state::ServerSort::Latency
@@ -1573,6 +1819,12 @@ fn apply_backend_event(
                         state.projection_dirty = true;
                     }
                 }
+            }
+            if changed {
+                state.sync_traffic_connection_from_catalog();
+                UiInvalidation::Full
+            } else {
+                UiInvalidation::None
             }
         }
         Event::CatalogInvalidated { group_id, .. } => {
@@ -1585,46 +1837,78 @@ fn apply_backend_event(
                     state.status.current_group_revision = Some(c.revision);
                     state.status.current_group_server_count =
                         u32::try_from(c.total).unwrap_or(u32::MAX);
+                    state.sync_traffic_connection_from_catalog();
+                    return UiInvalidation::Full;
                 }
             }
+            UiInvalidation::None
         }
         Event::GroupsChanged { .. } => {
+            let mut changed = false;
             if let Ok(groups) = rt.block_on(client.groups()) {
                 state.groups = groups;
+                state.refresh_traffic_connection_group_label();
+                changed = true;
             }
             if let Ok(subscriptions) = rt.block_on(client.subscriptions()) {
                 state.subscriptions = subscriptions;
+                changed = true;
+            }
+            if changed {
+                UiInvalidation::Full
+            } else {
+                UiInvalidation::None
             }
         }
         Event::ProfilesChanged { .. } => {
+            let mut changed = false;
             if let Ok(profiles) = rt.block_on(client.profiles()) {
                 state.profiles = profiles;
+                changed = true;
             }
             if let Ok(status) = rt.block_on(client.status()) {
+                let runtime = status.runtime.clone();
                 state.selected_id = status.selected_primary_server_id;
                 state.status = status;
+                state.replace_runtime(runtime);
+                ensure_traffic_connection_meta(state, client, rt);
+                changed = true;
+            }
+            if changed {
+                UiInvalidation::Full
+            } else {
+                UiInvalidation::None
             }
         }
         Event::ResyncRequired { .. } => {
             if let Ok(b) = rt.block_on(client.bootstrap()) {
                 let traffic = state.traffic.clone();
                 let graph = state.graph;
+                let was_active = state.effective_connection_count() > 0;
                 let service = state.service.clone();
                 let flash = state.flash.clone();
                 let flash_severity = state.flash_severity;
                 let flash_expires_at = state.flash_expires_at;
                 let backend_transition = state.backend_transition;
                 *state = UiState::from_bootstrap(b);
+                let now_active = state.effective_connection_count() > 0;
                 state.traffic = traffic;
-                state.graph = graph;
+                if was_active && now_active {
+                    // Resync is not a new connection. Preserve the user's graph mode, including
+                    // an explicit Off, instead of unexpectedly turning traffic telemetry back on.
+                    state.graph = graph;
+                }
                 state.service = rt.block_on(client.service_status()).unwrap_or(service);
                 state.flash = flash;
                 state.flash_severity = flash_severity;
                 state.flash_expires_at = flash_expires_at;
                 state.backend_transition = backend_transition;
+                UiInvalidation::Full
+            } else {
+                UiInvalidation::None
             }
         }
-        _ => {}
+        _ => UiInvalidation::None,
     }
 }
 

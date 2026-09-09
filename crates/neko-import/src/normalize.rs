@@ -202,20 +202,50 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
             if has_invalid_printable_text(v.password.expose()) {
                 return Err("shadowsocks password contains invalid characters".into());
             }
-            if let Some(plugin) = v.plugin.as_mut() {
-                *plugin = plugin.trim().to_owned();
-                if !plugin.is_empty() {
-                    compatibility = RuntimeCompatibility::Unsupported {
-                        reason_code: "shadowsocks_sip003_plugin".into(),
-                        message: format!(
-                            "SIP003 plugin '{plugin}' is preserved for export but is not executable by the current sing-box compiler"
-                        ),
-                    };
-                    warnings.push(warn(
-                        "unsupported_shadowsocks_plugin",
-                        "Shadowsocks SIP003 plugin was preserved but marked runtime-incompatible",
-                    ));
+            if let Some(raw_plugin) = v.plugin.take() {
+                let (plugin, inline_opts) = split_shadowsocks_plugin(&raw_plugin);
+                if plugin.is_empty() {
+                    v.plugin_opts = None;
+                } else {
+                    let explicit_opts = v
+                        .plugin_opts
+                        .take()
+                        .map(|value| value.trim().to_owned())
+                        .filter(|value| !value.is_empty());
+                    v.plugin_opts = explicit_opts.or(inline_opts);
+                    v.plugin = Some(plugin.clone());
+                    if !known_sing_box_shadowsocks_plugin(&plugin) {
+                        compatibility = RuntimeCompatibility::Unsupported {
+                            reason_code: "shadowsocks_sip003_plugin".into(),
+                            message: format!(
+                                "SIP003 plugin '{plugin}' is preserved for export but is not supported by the pinned sing-box runtime; Xray has no lossless SIP003 plugin field"
+                            ),
+                        };
+                        warnings.push(warn(
+                            "unsupported_shadowsocks_plugin",
+                            "unknown Shadowsocks SIP003 plugin was preserved for export but marked runtime-incompatible",
+                        ));
+                    } else if matches!(
+                        v.method.as_str(),
+                        "chacha20-poly1305" | "xchacha20-poly1305"
+                    ) {
+                        compatibility = RuntimeCompatibility::Unsupported {
+                            reason_code: "shadowsocks_sip003_backend_conflict".into(),
+                            message: format!(
+                                "SIP003 plugin '{plugin}' is supported by sing-box, but cipher '{}' currently requires the Xray sidecar and Xray cannot represent SIP003 plugin options losslessly",
+                                v.method
+                            ),
+                        };
+                        warnings.push(warn(
+                            "shadowsocks_plugin_backend_conflict",
+                            "Shadowsocks plugin and cipher require different runtime backends; server was preserved but marked runtime-incompatible",
+                        ));
+                    }
                 }
+            } else {
+                // Plugin options without a plugin have no SIP003 meaning. Avoid carrying a stale
+                // option string into exports or runtime compilation.
+                v.plugin_opts = None;
             }
         }
         ServerSpec::Hysteria2(v) => {
@@ -564,6 +594,29 @@ fn tls_server_name_has_port(value: &str) -> bool {
         .is_some_and(|(host, port)| !host.contains(':') && port.parse::<u16>().is_ok())
 }
 
+fn split_shadowsocks_plugin(value: &str) -> (String, Option<String>) {
+    let value = value.trim();
+    if value.is_empty() {
+        return (String::new(), None);
+    }
+    let (plugin, options) = value
+        .split_once(';')
+        .map_or((value, None), |(plugin, options)| (plugin, Some(options)));
+    let plugin = plugin.trim().to_ascii_lowercase();
+    let options = options
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    (plugin, options)
+}
+
+fn known_sing_box_shadowsocks_plugin(plugin: &str) -> bool {
+    matches!(
+        plugin.trim().to_ascii_lowercase().as_str(),
+        "obfs-local" | "v2ray-plugin"
+    )
+}
+
 fn known_shadowsocks_method(method: &str) -> bool {
     matches!(
         method,
@@ -738,6 +791,78 @@ mod tests {
             draft.canonical_uri.as_deref(),
             Some("socks5://127.0.0.1:1080#local")
         );
+    }
+
+    fn ss_spec(method: &str, plugin: Option<&str>, plugin_opts: Option<&str>) -> ServerSpec {
+        ServerSpec::Shadowsocks(neko_domain::ShadowsocksSpec {
+            endpoint: neko_domain::Endpoint {
+                host: "ss.example".into(),
+                port: 8388,
+            },
+            method: method.into(),
+            password: neko_domain::SecretString::new("secret"),
+            plugin: plugin.map(str::to_owned),
+            plugin_opts: plugin_opts.map(str::to_owned),
+            source: neko_domain::SourceMeta {
+                source_kind: neko_domain::SourceKind::Manual,
+                source_name: None,
+                imported_at_ms: 0,
+                original_format: neko_domain::ImportFormat::Uri,
+            },
+        })
+    }
+
+    #[test]
+    fn supported_sip003_plugin_is_normalized_without_runtime_rejection() {
+        let mapped = normalize_for_sing_box(
+            "ss",
+            ss_spec(
+                "aes-128-gcm",
+                Some(" ObFs-LoCaL;obfs=http;obfs-host=cdn.example "),
+                None,
+            ),
+        )
+        .expect("normalize supported plugin");
+        assert!(matches!(
+            mapped.compatibility,
+            RuntimeCompatibility::Supported
+        ));
+        let ServerSpec::Shadowsocks(spec) = mapped.spec else {
+            panic!("expected Shadowsocks");
+        };
+        assert_eq!(spec.plugin.as_deref(), Some("obfs-local"));
+        assert_eq!(
+            spec.plugin_opts.as_deref(),
+            Some("obfs=http;obfs-host=cdn.example")
+        );
+    }
+
+    #[test]
+    fn unknown_sip003_plugin_remains_preserved_but_unsupported() {
+        let mapped = normalize_for_sing_box(
+            "ss",
+            ss_spec("aes-128-gcm", Some("mystery-plugin;mode=test"), None),
+        )
+        .expect("preserve unknown plugin");
+        assert!(matches!(
+            mapped.compatibility,
+            RuntimeCompatibility::Unsupported { ref reason_code, .. }
+                if reason_code == "shadowsocks_sip003_plugin"
+        ));
+    }
+
+    #[test]
+    fn sip003_plugin_with_xray_only_cipher_fails_closed_at_compatibility_layer() {
+        let mapped = normalize_for_sing_box(
+            "ss",
+            ss_spec("chacha20-poly1305", Some("obfs-local"), Some("obfs=http")),
+        )
+        .expect("preserve backend-conflicting server");
+        assert!(matches!(
+            mapped.compatibility,
+            RuntimeCompatibility::Unsupported { ref reason_code, .. }
+                if reason_code == "shadowsocks_sip003_backend_conflict"
+        ));
     }
 
     #[test]

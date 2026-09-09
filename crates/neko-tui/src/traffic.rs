@@ -5,43 +5,92 @@ use ratatui::{
     text::{Line, Span},
 };
 use std::collections::VecDeque;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-/// Render two independently autoscaled braille traces. A braille cell has two horizontal dot
-/// columns and four vertical dots, giving useful history density in the small log overlay.
+/// Presentation metadata for the Primary runtime connection shown in the graph header.
+///
+/// The Go reference deliberately shows the endpoint, geo and a compact group label rather than
+/// doing a per-frame lookup or formatting the complete server row. The Rust UI receives the same
+/// already-resolved metadata from `UiState`.
+#[derive(Debug, Clone, Copy)]
+pub struct ConnectionLabel<'a> {
+    pub endpoint: &'a str,
+    pub country: Option<&'a str>,
+    pub city: Option<&'a str>,
+    pub group: Option<&'a str>,
+}
+
+#[derive(Debug)]
+struct TrafficWindow {
+    up: Vec<f64>,
+    down: Vec<f64>,
+    up_peak: f64,
+    down_peak: f64,
+    up_scale: f64,
+    down_scale: f64,
+}
+
+impl TrafficWindow {
+    fn from_history(points: &VecDeque<TrafficPoint>, width: usize) -> Self {
+        let (up, down) = samples(points, width.saturating_mul(2));
+        let up_peak = max_value(&up);
+        let down_peak = max_value(&down);
+        let up_scale = smart_scale(&up);
+        let down_scale = smart_scale(&down);
+        Self {
+            up,
+            down,
+            up_peak,
+            down_peak,
+            up_scale,
+            down_scale,
+        }
+    }
+}
+
+/// Render the compact four-line braille graph used by the Go reference.
+///
+/// One terminal cell carries two time samples and four vertical dots. The `↑` / `↓` labels are
+/// the maximum raw rates from exactly the same visible sample window that is sent to the braille
+/// renderer. They are intentionally *not* the latest/current rate and are also not a second,
+/// independently-computed axis value.
 pub fn render_lines(
     history: &TrafficHistory,
     mode: GraphMode,
     width: usize,
+    has_aux: bool,
+    connection: Option<ConnectionLabel<'_>>,
     up_style: Style,
     down_style: Style,
 ) -> Vec<Line<'static>> {
     if width < 8 || mode == GraphMode::Off {
         return Vec::new();
     }
-    let points = history.active(mode);
-    let (up, down) = samples(points, width.saturating_sub(1) * 2);
-    let up_scale = smart_scale(&up);
-    let down_scale = smart_scale(&down);
-    let up_graph = braille(&up, width, up_scale, true);
-    let down_graph = braille(&down, width, down_scale, false);
-    let label = match mode {
-        GraphMode::Primary => "PRIMARY",
-        GraphMode::All => "ALL",
-        GraphMode::Off => "",
+
+    let window = TrafficWindow::from_history(history.active(mode), width);
+    let up_graph = braille(&window.up, width, window.up_scale, true);
+    let down_graph = braille(&window.down, width, window.down_scale, false);
+
+    let up_label = format!("↑ {}", format_rate(window.up_peak));
+    let top_right_width = width
+        .saturating_sub(display_width(&up_label))
+        .saturating_sub(2);
+    let connection_label = connection
+        .map(|parts| fit_connection_label(parts, top_right_width))
+        .unwrap_or_default();
+
+    let down_label = format!("↓ {}", format_rate(window.down_peak));
+    let scope_note = if mode == GraphMode::Primary && has_aux {
+        "*only primary"
+    } else {
+        ""
     };
-    let latest_up = points.back().map_or(0.0, |p| p.up_bps as f64);
-    let latest_down = points.back().map_or(0.0, |p| p.down_bps as f64);
+
     vec![
-        Line::from(vec![
-            Span::styled(format!("↑ {:>9} ", format_rate(latest_up)), up_style),
-            Span::raw(format!("{label} · auto {}", format_rate(up_scale))),
-        ]),
+        compose_label_line(up_label, &connection_label, width, up_style),
         Line::from(Span::styled(up_graph, up_style)),
         Line::from(Span::styled(down_graph, down_style)),
-        Line::from(vec![
-            Span::styled(format!("↓ {:>9} ", format_rate(latest_down)), down_style),
-            Span::raw(format!("auto {}", format_rate(down_scale))),
-        ]),
+        compose_label_line(down_label, scope_note, width, down_style),
     ]
 }
 
@@ -49,14 +98,18 @@ fn samples(points: &VecDeque<TrafficPoint>, target: usize) -> (Vec<f64>, Vec<f64
     let target = target.max(1);
     let mut up = vec![0.0; target];
     let mut down = vec![0.0; target];
-    let skip = points.len().saturating_sub(target);
-    let values = points.iter().skip(skip).collect::<Vec<_>>();
-    let offset = target.saturating_sub(values.len());
-    for (i, p) in values.into_iter().enumerate() {
+    let available = points.len().min(target);
+    let skip = points.len().saturating_sub(available);
+    let offset = target.saturating_sub(available);
+    for (i, p) in points.iter().skip(skip).enumerate() {
         up[offset + i] = p.up_bps as f64;
         down[offset + i] = p.down_bps as f64;
     }
     (up, down)
+}
+
+fn max_value(values: &[f64]) -> f64 {
+    values.iter().copied().fold(0.0, f64::max)
 }
 
 fn smart_scale(values: &[f64]) -> f64 {
@@ -69,7 +122,14 @@ fn smart_scale(values: &[f64]) -> f64 {
         return 1024.0;
     }
     nonzero.sort_by(f64::total_cmp);
-    let p95 = nonzero[((nonzero.len() - 1) * 95) / 100];
+    // Go reference: ceil(0.95*n)-1, clamped to the non-zero sample range.
+    let p95_index = nonzero
+        .len()
+        .saturating_mul(95)
+        .div_ceil(100)
+        .saturating_sub(1)
+        .min(nonzero.len() - 1);
+    let p95 = nonzero[p95_index];
     let max = *nonzero.last().unwrap_or(&1.0);
     (p95 * 1.35).max(max * 0.60).max(1024.0)
 }
@@ -122,6 +182,130 @@ fn set_dot(masks: &mut [u8], dot_x: usize, y: usize) {
     masks[cell] |= bit;
 }
 
+fn compose_label_line(left: String, right: &str, width: usize, style: Style) -> Line<'static> {
+    let left = truncate_display(&left, width);
+    if right.is_empty()
+        || display_width(&left).saturating_add(display_width(right).saturating_add(2)) > width
+    {
+        return Line::from(Span::styled(left, style));
+    }
+    let pad = width
+        .saturating_sub(display_width(&left))
+        .saturating_sub(display_width(right));
+    Line::from(vec![
+        Span::styled(left, style),
+        Span::raw(" ".repeat(pad)),
+        Span::raw(right.to_owned()),
+    ])
+}
+
+/// Fit endpoint + geo + group into the graph header using the same preference order as the Go
+/// reference. Group names are compacted to seven display cells before parentheses are added.
+fn fit_connection_label(parts: ConnectionLabel<'_>, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+
+    let endpoint = parts.endpoint.trim();
+    if endpoint.is_empty() {
+        return String::new();
+    }
+
+    let country = parts
+        .country
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_uppercase)
+        .unwrap_or_default();
+    let city = parts.city.map(str::trim).filter(|value| !value.is_empty());
+    let geo = match (country.is_empty(), city) {
+        (false, Some(city)) => format!("[{country}, {city}]"),
+        (false, None) => format!("[{country}]"),
+        (true, _) => String::new(),
+    };
+
+    let group = parts
+        .group
+        .map(|value| value.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|value| !value.is_empty())
+        .map(|value| format!("({})", truncate_display(&value, 7)))
+        .unwrap_or_default();
+
+    let all = join_parts(&[endpoint, &geo, &group]);
+    if display_width(&all) <= width {
+        return all;
+    }
+
+    let suffix = join_parts(&[&geo, &group]);
+    let suffix_width = display_width(&suffix);
+    if !suffix.is_empty() && width.saturating_sub(suffix_width).saturating_sub(1) >= 8 {
+        let endpoint_width = width.saturating_sub(suffix_width).saturating_sub(1);
+        return format!("{} {suffix}", truncate_display(endpoint, endpoint_width));
+    }
+
+    if !country.is_empty() {
+        let country_geo = format!("[{country}]");
+        let compact_suffix = join_parts(&[&country_geo, &group]);
+        let compact_width = display_width(&compact_suffix);
+        if width.saturating_sub(compact_width).saturating_sub(1) >= 8 {
+            let endpoint_width = width.saturating_sub(compact_width).saturating_sub(1);
+            return format!(
+                "{} {compact_suffix}",
+                truncate_display(endpoint, endpoint_width)
+            );
+        }
+    }
+
+    if !geo.is_empty() {
+        let geo_width = display_width(&geo);
+        if width.saturating_sub(geo_width).saturating_sub(1) >= 8 {
+            let endpoint_width = width.saturating_sub(geo_width).saturating_sub(1);
+            return format!("{} {geo}", truncate_display(endpoint, endpoint_width));
+        }
+    }
+
+    truncate_display(endpoint, width)
+}
+
+fn join_parts(parts: &[&str]) -> String {
+    parts
+        .iter()
+        .map(|part| part.trim())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn display_width(value: &str) -> usize {
+    UnicodeWidthStr::width(value)
+}
+
+fn truncate_display(value: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if display_width(value) <= width {
+        return value.to_owned();
+    }
+    if width == 1 {
+        return "…".to_owned();
+    }
+
+    let content_width = width - 1;
+    let mut used = 0usize;
+    let mut out = String::new();
+    for ch in value.chars() {
+        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used.saturating_add(ch_width) > content_width {
+            break;
+        }
+        out.push(ch);
+        used = used.saturating_add(ch_width);
+    }
+    out.push('…');
+    out
+}
+
 pub fn format_rate(v: f64) -> String {
     if v < 1024.0 {
         return format!("{v:.0} B/s");
@@ -138,15 +322,18 @@ pub fn format_rate(v: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn braille_width_is_catalog_independent() {
         let values = vec![0.0, 1024.0, 4096.0, 2048.0];
         assert_eq!(braille(&values, 2, 4096.0, true).chars().count(), 2);
     }
+
     #[test]
     fn autoscale_has_floor() {
         assert!(smart_scale(&[1.0, 2.0]) >= 1024.0);
     }
+
     #[test]
     fn autoscale_resists_single_spike() {
         let mut values = vec![1024.0; 99];
@@ -154,5 +341,211 @@ mod tests {
         let scale = smart_scale(&values);
         assert!(scale < 1024.0 * 1024.0);
         assert!(scale >= 1024.0 * 1024.0 * 0.60);
+    }
+
+    #[test]
+    fn labels_use_visible_peak_not_latest_sample() {
+        let mut history = TrafficHistory::new();
+        history.push(
+            neko_domain::TrafficScope::Primary,
+            TrafficPoint {
+                at_ms: 1_000,
+                up_bps: 300 * 1024,
+                down_bps: 220 * 1024,
+            },
+        );
+        history.push(
+            neko_domain::TrafficScope::Primary,
+            TrafficPoint {
+                at_ms: 2_000,
+                up_bps: 10 * 1024,
+                down_bps: 20 * 1024,
+            },
+        );
+        let lines = render_lines(
+            &history,
+            GraphMode::Primary,
+            24,
+            true,
+            None,
+            Style::default(),
+            Style::default(),
+        );
+        assert!(format!("{:?}", lines[0]).contains("300 KB/s"));
+        assert!(format!("{:?}", lines[3]).contains("220 KB/s"));
+        assert!(format!("{:?}", lines[3]).contains("*only primary"));
+    }
+
+    #[test]
+    fn visible_peak_stays_until_the_peak_leaves_the_visible_window() {
+        let mut history = TrafficHistory::new();
+        history.push(
+            neko_domain::TrafficScope::Primary,
+            TrafficPoint {
+                at_ms: 1_000,
+                up_bps: 512 * 1024,
+                down_bps: 384 * 1024,
+            },
+        );
+        for second in 2..=12 {
+            history.push(
+                neko_domain::TrafficScope::Primary,
+                TrafficPoint {
+                    at_ms: second * 1_000,
+                    up_bps: 8 * 1024,
+                    down_bps: 12 * 1024,
+                },
+            );
+        }
+
+        // width=8 renders exactly the last 16 samples, so the older 512/384 KiB peak is still
+        // visible even though the newest/current sample is much smaller.
+        let lines = render_lines(
+            &history,
+            GraphMode::Primary,
+            8,
+            false,
+            None,
+            Style::default(),
+            Style::default(),
+        );
+        assert!(format!("{:?}", lines[0]).contains("512 KB/s"));
+        assert!(format!("{:?}", lines[3]).contains("384 KB/s"));
+
+        for second in 13..=17 {
+            history.push(
+                neko_domain::TrafficScope::Primary,
+                TrafficPoint {
+                    at_ms: second * 1_000,
+                    up_bps: 8 * 1024,
+                    down_bps: 12 * 1024,
+                },
+            );
+        }
+        let lines = render_lines(
+            &history,
+            GraphMode::Primary,
+            8,
+            false,
+            None,
+            Style::default(),
+            Style::default(),
+        );
+        assert!(format!("{:?}", lines[0]).contains("8 KB/s"));
+        assert!(format!("{:?}", lines[3]).contains("12 KB/s"));
+    }
+
+    #[test]
+    fn duplicate_current_second_cannot_mutate_rendered_history() {
+        let mut history = TrafficHistory::new();
+        assert!(history.push(
+            neko_domain::TrafficScope::Primary,
+            TrafficPoint {
+                at_ms: 1_100,
+                up_bps: 128 * 1024,
+                down_bps: 64 * 1024,
+            },
+        ));
+        let before = format!(
+            "{:?}",
+            render_lines(
+                &history,
+                GraphMode::Primary,
+                18,
+                false,
+                None,
+                Style::default(),
+                Style::default(),
+            )
+        );
+
+        assert!(!history.push(
+            neko_domain::TrafficScope::Primary,
+            TrafficPoint {
+                at_ms: 1_900,
+                up_bps: 8 * 1024 * 1024,
+                down_bps: 8 * 1024 * 1024,
+            },
+        ));
+        let after = format!(
+            "{:?}",
+            render_lines(
+                &history,
+                GraphMode::Primary,
+                18,
+                false,
+                None,
+                Style::default(),
+                Style::default(),
+            )
+        );
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn visible_peak_excludes_offscreen_history() {
+        let mut history = TrafficHistory::new();
+        history.push(
+            neko_domain::TrafficScope::All,
+            TrafficPoint {
+                at_ms: 1_000,
+                up_bps: 10 * 1024 * 1024,
+                down_bps: 10 * 1024 * 1024,
+            },
+        );
+        for second in 2..=60 {
+            history.push(
+                neko_domain::TrafficScope::All,
+                TrafficPoint {
+                    at_ms: second * 1_000,
+                    up_bps: 300 * 1024,
+                    down_bps: 200 * 1024,
+                },
+            );
+        }
+        let lines = render_lines(
+            &history,
+            GraphMode::All,
+            20,
+            false,
+            None,
+            Style::default(),
+            Style::default(),
+        );
+        assert!(format!("{:?}", lines[0]).contains("300 KB/s"));
+        assert!(!format!("{:?}", lines[0]).contains("10.0 MB/s"));
+    }
+
+    #[test]
+    fn header_matches_reference_endpoint_geo_and_group_shape() {
+        let label = fit_connection_label(
+            ConnectionLabel {
+                endpoint: "edge.example.com",
+                country: Some("pl"),
+                city: Some("Warsaw"),
+                group: Some("All Config Premium"),
+            },
+            48,
+        );
+        assert!(label.contains("edge.example.com"));
+        assert!(label.contains("[PL, Warsaw]"));
+        assert!(label.contains("(All Co…)"));
+        assert!(display_width(&label) <= 48);
+    }
+
+    #[test]
+    fn header_prefers_geo_and_group_when_endpoint_must_be_trimmed() {
+        let label = fit_connection_label(
+            ConnectionLabel {
+                endpoint: "very-long-edge-name.example.net",
+                country: Some("PL"),
+                city: Some("Warsaw"),
+                group: Some("All Config"),
+            },
+            30,
+        );
+        assert!(display_width(&label) <= 30);
+        assert!(label.contains("[PL"));
+        assert!(label.contains("(All Co…)"));
     }
 }

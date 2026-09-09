@@ -398,7 +398,7 @@ fn clash_proxy(v: &Value, source: SourceMeta) -> Result<ParsedDraft, String> {
                 str_field(v, &["password"]).ok_or("Clash SS password is missing")?,
             ),
             plugin: str_field(v, &["plugin"]),
-            plugin_opts: v.get("plugin-opts").map(|x| compact_json(x)),
+            plugin_opts: clash_shadowsocks_plugin_opts(v)?,
             source,
         }),
         "trojan" => ServerSpec::Trojan(TrojanSpec {
@@ -987,8 +987,58 @@ fn xray_last_config(v: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .map(str::to_owned)
 }
-fn compact_json(v: &Value) -> String {
-    serde_json::to_string(v).unwrap_or_default()
+fn clash_shadowsocks_plugin_opts(v: &Value) -> Result<Option<String>, String> {
+    let Some(raw) = v.get("plugin-opts").or_else(|| v.get("plugin_opts")) else {
+        return Ok(None);
+    };
+    if let Some(value) = raw.as_str() {
+        let value = value.trim();
+        return Ok((!value.is_empty()).then(|| value.to_owned()));
+    }
+    let Some(options) = raw.as_object() else {
+        return Err("Clash Shadowsocks plugin-opts must be a string or mapping".into());
+    };
+    let plugin = str_field(v, &["plugin"])
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let mut keys = options.keys().collect::<Vec<_>>();
+    keys.sort();
+    let mut encoded = Vec::with_capacity(keys.len());
+    for key in keys {
+        let mapped_key = match (plugin.as_str(), key.as_str()) {
+            ("obfs-local", "mode") => "obfs",
+            ("obfs-local", "host") => "obfs-host",
+            _ => key.as_str(),
+        };
+        if mapped_key.contains(';') || mapped_key.contains('=') || mapped_key.trim().is_empty() {
+            return Err(format!(
+                "Clash Shadowsocks plugin option key cannot be encoded safely: {mapped_key:?}"
+            ));
+        }
+        let Some(value) = options.get(key) else {
+            continue;
+        };
+        match value {
+            Value::Null | Value::Bool(false) => {}
+            Value::Bool(true) => encoded.push(mapped_key.to_owned()),
+            Value::String(value) => {
+                if value.contains(';') || value.contains('\r') || value.contains('\n') {
+                    return Err(format!(
+                        "Clash Shadowsocks plugin option '{mapped_key}' contains an unsafe separator"
+                    ));
+                }
+                encoded.push(format!("{mapped_key}={value}"));
+            }
+            Value::Number(value) => encoded.push(format!("{mapped_key}={value}")),
+            Value::Array(_) | Value::Object(_) => {
+                return Err(format!(
+                    "Clash Shadowsocks plugin option '{mapped_key}' must be scalar"
+                ));
+            }
+        }
+    }
+    Ok((!encoded.is_empty()).then(|| encoded.join(";")))
 }
 
 fn str_field(v: &Value, names: &[&str]) -> Option<String> {
@@ -1126,6 +1176,34 @@ mod tests {
                 .warnings
                 .iter()
                 .any(|warning| warning.code == "repair_xray_tcp_http")
+        );
+    }
+
+    #[test]
+    fn clash_obfs_plugin_options_map_to_sip003_syntax() {
+        let value = serde_json::json!({
+            "proxies":[{
+                "name":"ss-obfs",
+                "type":"ss",
+                "server":"ss.example",
+                "port":8388,
+                "cipher":"aes-128-gcm",
+                "password":"secret",
+                "plugin":"obfs-local",
+                "plugin-opts":{"mode":"http","host":"cdn.example"}
+            }]
+        });
+        let items = parse_clash(&value, &source()).expect("recognized clash");
+        let StructuredItem::Server(parsed) = &items[0] else {
+            panic!("expected server");
+        };
+        let ServerSpec::Shadowsocks(spec) = &parsed.draft.spec else {
+            panic!("expected Shadowsocks");
+        };
+        assert_eq!(spec.plugin.as_deref(), Some("obfs-local"));
+        assert_eq!(
+            spec.plugin_opts.as_deref(),
+            Some("obfs-host=cdn.example;obfs=http")
         );
     }
 
