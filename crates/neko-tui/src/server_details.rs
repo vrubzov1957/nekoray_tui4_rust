@@ -242,6 +242,13 @@ fn append_transport(rows: &mut Vec<(&'static str, String)>, transport: &Transpor
                 rows.push(("Host", host.to_owned()));
             }
         }
+        Transport::Xhttp { path, host, mode } => {
+            rows.push(("Path", nonempty_or(path, "/").to_owned()));
+            if let Some(host) = host.as_deref().filter(|value| !value.is_empty()) {
+                rows.push(("Host", host.to_owned()));
+            }
+            rows.push(("Mode", mode.as_str().to_owned()));
+        }
     }
 }
 
@@ -252,6 +259,7 @@ fn transport_label(transport: &Transport) -> &'static str {
         Transport::Grpc { .. } => "gRPC",
         Transport::Http { .. } => "HTTP",
         Transport::HttpUpgrade { .. } => "HTTP Upgrade",
+        Transport::Xhttp { .. } => "XHTTP",
     }
 }
 

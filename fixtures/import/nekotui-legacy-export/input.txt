@@ -95,13 +95,15 @@
           "obfs_password": "obfs-secret"
         },
         {
-          "name": "unsupported xhttp",
+          "name": "xhttp-1",
           "type": "vless",
           "address": "xhttp.example.com",
           "port": 443,
           "uuid": "11111111-1111-1111-1111-111111111111",
           "security": "tls",
-          "network": "xhttp"
+          "network": "xhttp",
+          "path": "/assets/v1/sync",
+          "mode": "packet-up"
         }
       ]
     }

@@ -85,6 +85,12 @@ fn transport(w: &mut CanonicalWriter, value: &Transport) {
             w.field("path", path);
             w.field("host", host.as_deref().unwrap_or(""));
         }
+        Transport::Xhttp { path, host, mode } => {
+            w.field("transport", "xhttp");
+            w.field("path", path);
+            w.field("host", host.as_deref().unwrap_or(""));
+            w.field("mode", mode.as_str());
+        }
     }
 }
 

@@ -579,12 +579,13 @@ fn now_ms() -> i64 {
 mod tests {
     use super::*;
     use crate::backup::parse_restore;
-    use neko_domain::TestStatus;
+    use neko_domain::{RequiredBackend, TestStatus};
 
     /// Committed legacy portable export fixture (see `fixtures/import/nekotui-legacy-export`).
     /// Kept as a file so the store-level restore test and these unit tests share one source. The
-    /// fixture is deliberately redundant: a repeated node, an unsupported protocol, an unsupported
-    /// transport and an empty split rule keep the adapter's repair path covered.
+    /// fixture is deliberately redundant: a repeated node, an unsupported protocol, a transport that
+    /// only the auxiliary Xray backend can render and an empty split rule keep the adapter's repair
+    /// path covered.
     const LEGACY_EXPORT: &str =
         include_str!("../../../fixtures/import/nekotui-legacy-export/input.txt");
 
@@ -648,8 +649,16 @@ mod tests {
                 .source_type,
             "file"
         );
-        // Shadowsocks, Trojan and Hysteria2 map; the unsupported xhttp transport does not.
-        assert_eq!(file_group.servers.len(), 3);
+        // Shadowsocks, Trojan and Hysteria2 map; the xhttp node maps too, as a typed canonical
+        // transport that the classifier routes to the auxiliary Xray sidecar.
+        assert_eq!(file_group.servers.len(), 4);
+        let xhttp = file_group
+            .servers
+            .iter()
+            .find(|server| server.summary.name.as_ref() == "xhttp-1")
+            .expect("the xhttp node must survive the legacy restore");
+        assert_eq!(xhttp.summary.address.as_ref(), "xhttp.example.com");
+        assert_eq!(xhttp.summary.required_backend, RequiredBackend::Xray);
 
         let active = document
             .plan
@@ -763,7 +772,7 @@ mod tests {
         assert_eq!(result.groups, 3);
         assert_eq!(result.profiles, 2);
         assert_eq!(result.subscriptions, 2);
-        assert_eq!(result.servers, 5);
+        assert_eq!(result.servers, 6);
         assert_eq!(result.rules, 3);
 
         let mut stored = 0usize;

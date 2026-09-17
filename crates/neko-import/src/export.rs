@@ -1,5 +1,5 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use neko_domain::{ServerSpec, SocksVersion, TlsMode, Transport};
+use neko_domain::{ServerSpec, SocksVersion, TlsMode, Transport, XhttpMode};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::json;
 
@@ -28,6 +28,13 @@ pub fn canonical_uri(spec: &ServerSpec, name: &str) -> Option<String> {
             obj["net"] = json!(net);
             obj["path"] = json!(path);
             obj["host"] = json!(host);
+            // The v2rayN VMess shape has no XHTTP mode slot. Carry it as an extra key so our own
+            // importer round-trips losslessly; other clients ignore it and fall back to `auto`.
+            if let Transport::Xhttp { mode, .. } = &v.transport {
+                if *mode != XhttpMode::Auto {
+                    obj["mode"] = json!(mode.as_str());
+                }
+            }
             obj["tls"] = json!(if v.tls.mode == TlsMode::Disabled {
                 ""
             } else {
@@ -210,6 +217,18 @@ fn push_transport(out: &mut Vec<(&'static str, String)>, transport: &Transport) 
                 out.push(("host", h.clone()));
             }
         }
+        Transport::Xhttp { path, host, mode } => {
+            out.push(("type", "xhttp".into()));
+            out.push(("path", path.clone()));
+            if let Some(h) = host {
+                out.push(("host", h.clone()));
+            }
+            // `auto` is the documented Xray default, so emitting it would only add noise to the
+            // canonical URI. Omitting it round-trips to the same value.
+            if *mode != XhttpMode::Auto {
+                out.push(("mode", mode.as_str().into()));
+            }
+        }
     }
 }
 fn transport_fields(t: &Transport) -> (&'static str, String, String) {
@@ -229,5 +248,8 @@ fn transport_fields(t: &Transport) -> (&'static str, String, String) {
             path.clone(),
             host.clone().unwrap_or_default(),
         ),
+        Transport::Xhttp { path, host, .. } => {
+            ("xhttp", path.clone(), host.clone().unwrap_or_default())
+        }
     }
 }

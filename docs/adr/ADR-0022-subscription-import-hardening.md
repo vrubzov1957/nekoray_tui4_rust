@@ -1,7 +1,8 @@
 # ADR-0022: Import hardening for real-world subscription sources
 
-Status: Accepted
+Status: Accepted (decision 7 superseded by ADR-0023)
 Date: 2026-09-17
+Updated: 2026-09-17 (decision 7 superseded by ADR-0023)
 
 ## Context
 
@@ -46,6 +47,9 @@ future change does not mistake them for unfinished work:
   rather than a UUID. A full scan confirmed no UUID appears anywhere else in those lines.
 - 44 links using the `xhttp` transport, which stock sing-box does not implement (it exists only in
   third-party forks such as `sing-box-extended`; the pinned upstream is sing-box 1.13.21).
+  **Reclassified in ADR-0023:** XHTTP is not unrecoverable. It has no sing-box rendering, but the
+  project ships an auxiliary Xray sidecar that speaks it natively, so it became a typed canonical
+  transport instead of a rejection.
 - 1 Reality link truncated after `type=tcp`, with no public key anywhere in the line.
 
 ## Decision

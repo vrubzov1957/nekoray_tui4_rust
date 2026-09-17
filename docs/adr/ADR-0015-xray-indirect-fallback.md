@@ -1,8 +1,9 @@
 # ADR-0015: Xray is a deterministic indirect fallback, not a second default runtime
 
-Status: Accepted (initial semantic classifier + sidecar runtime implemented; canonical XHTTP/FinalMask/mKCP preservation remains pending)
+Status: Accepted (initial semantic classifier + sidecar runtime implemented; canonical XHTTP preservation implemented per decision 10, FinalMask/mKCP preservation remains pending)
 Date: 2026-09-06
 Updated: 2026-09-08 (iteration 10 follow-up)
+Updated: 2026-09-17 (decision 10 satisfied for XHTTP — see ADR-0023)
 
 ## Context
 
@@ -68,8 +69,8 @@ The packaged Xray binary is no longer inert: it is an auxiliary runtime dependen
 implemented semantic subset. Developer/release startup resolves and reports both sing-box and Xray
 versions, and an Xray-required row can be tested and used as Primary through the indirect sidecar.
 
-The implementation intentionally does **not** claim complete Go Xray parity yet. XHTTP/splitHTTP,
-FinalMask and mKCP preservation are still model/parser work; Xray-backed AUX and explicit sidecar
+The implementation intentionally does **not** claim complete Go Xray parity yet. FinalMask and mKCP
+preservation are still model/parser work; Xray-backed AUX and explicit sidecar
 journal records are also remaining lifecycle work. These gaps are fail-closed and are not replaced by
 runtime-error fallback or raw-config execution.
 

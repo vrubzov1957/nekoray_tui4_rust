@@ -415,6 +415,14 @@ fn normalize_transport(transport: &mut neko_domain::Transport, warnings: &mut Ve
                 *host = None;
             }
         }
+        neko_domain::Transport::Xhttp { path, host, .. } => {
+            if path.trim().is_empty() {
+                *path = "/".into();
+            }
+            if host.as_ref().is_some_and(|v| v.trim().is_empty()) {
+                *host = None;
+            }
+        }
         neko_domain::Transport::Tcp => {}
     }
     let _ = warnings;

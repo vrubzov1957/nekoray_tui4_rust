@@ -636,7 +636,7 @@ mod tests {
             ("nested-base64", 1, 0),
             ("vless-opaque-base64", 1, 0),
             ("malformed-partial", 2, 1),
-            ("aggregator-artifacts", 10, 3),
+            ("aggregator-artifacts", 11, 2),
         ];
         for (name, valid, invalid) in cases {
             let preview = preview_text(&fixture(name), source(), SourceLimits::default())
@@ -648,7 +648,7 @@ mod tests {
 
     /// Subscription aggregators mangle share links in a handful of repeatable ways. Every shape in
     /// this fixture was observed in a real multi-megabyte subscription dump, and each one must be
-    /// repaired rather than rejected — except the three whose intent is genuinely unrecoverable.
+    /// repaired rather than rejected — except the two whose intent is genuinely unrecoverable.
     #[test]
     fn aggregator_artifacts_are_repaired_instead_of_rejected() {
         let preview = preview_text(
@@ -658,8 +658,8 @@ mod tests {
         )
         .expect("aggregator preview");
         assert_eq!(preview.found, 13);
-        assert_eq!(preview.servers.len(), 10);
-        assert_eq!(preview.invalid.len(), 3);
+        assert_eq!(preview.servers.len(), 11);
+        assert_eq!(preview.invalid.len(), 2);
 
         for code in ["repair_html_entities", "repair_scheme_mislabel"] {
             assert!(
@@ -685,6 +685,29 @@ mod tests {
             transport_of(&preview, "EE-589"),
             Some(neko_domain::Transport::WebSocket { .. })
         ));
+
+        // XHTTP is preserved as a typed transport and classified onto the Xray sidecar instead of
+        // being rejected, because stock sing-box cannot carry it.
+        let xhttp = preview
+            .servers
+            .iter()
+            .find(|server| server.name.ends_with("LV-1247"))
+            .expect("xhttp node");
+        let neko_domain::ServerSpec::Vless(spec) = &xhttp.spec else {
+            panic!("expected VLESS");
+        };
+        assert_eq!(
+            spec.transport,
+            neko_domain::Transport::Xhttp {
+                path: "/SecondPart".into(),
+                host: None,
+                mode: neko_domain::XhttpMode::Auto,
+            }
+        );
+        assert_eq!(
+            xhttp.spec.required_backend(),
+            neko_domain::RequiredBackend::Xray
+        );
 
         // `&amp;` hides `pbk=`, which used to be reported as a missing Reality public key.
         let reality = preview
@@ -716,11 +739,6 @@ mod tests {
             .iter()
             .map(|entry| entry.message.as_str())
             .collect();
-        assert!(
-            reasons
-                .iter()
-                .any(|reason| reason.contains("no xhttp transport"))
-        );
         assert!(
             reasons
                 .iter()

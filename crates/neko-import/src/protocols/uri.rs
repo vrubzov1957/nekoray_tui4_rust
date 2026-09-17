@@ -3,7 +3,7 @@ use base64::{Engine as _, engine::general_purpose};
 use neko_domain::{
     Endpoint, Hysteria2Spec, ImportFormat, ImportWarning, RealityOptions, SecretString,
     ServerDraft, ServerSpec, ShadowsocksSpec, SocksSpec, SocksVersion, SourceMeta, TlsMode,
-    TlsOptions, Transport, TrojanSpec, TuicSpec, VlessSpec, VmessSpec,
+    TlsOptions, Transport, TrojanSpec, TuicSpec, VlessSpec, VmessSpec, XhttpMode,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -531,10 +531,25 @@ fn parse_ss(input: &str, source: SourceMeta) -> Result<ParsedDraft, String> {
 pub fn parse_vmess_payload(input: &str, mut source: SourceMeta) -> Result<ParsedDraft, String> {
     source.original_format = ImportFormat::Uri;
     let encoded = strip_prefix_ci(input, "vmess://").ok_or("invalid VMess URI")?;
+    // v2rayN appends the display name as a URI fragment (`vmess://<base64>#<name>`). The fragment
+    // is not part of the Base64 payload, so it must be split off before decoding.
+    let (payload, fragment) = encoded
+        .split_once('#')
+        .map_or((encoded, None), |(head, tail)| (head, Some(tail)));
     let raw =
-        decode_base64(encoded).map_err(|_| "VMess payload is not valid base64".to_string())?;
-    let value: Value =
+        decode_base64(payload).map_err(|_| "VMess payload is not valid base64".to_string())?;
+    let mut value: Value =
         serde_json::from_slice(&raw).map_err(|e| format!("invalid VMess JSON: {e}"))?;
+    // The payload's own `ps`/`name` wins; the fragment is only a fallback when the JSON carries no
+    // name at all, which keeps the normalizer's single naming path authoritative.
+    if value.get("ps").is_none() && value.get("name").is_none() {
+        let from_fragment = fragment
+            .map(|fragment| normalize_name(&percent_decode(fragment)))
+            .filter(|name| !name.trim().is_empty());
+        if let (Some(name), Some(object)) = (from_fragment, value.as_object_mut()) {
+            object.insert("ps".into(), Value::String(name));
+        }
+    }
     parse_vmess_object(&value, source)
 }
 
@@ -583,6 +598,7 @@ pub fn parse_vmess_object(value: &Value, source: SourceMeta) -> Result<ParsedDra
             .get("serviceName")
             .or_else(|| value.get("service_name"))
             .and_then(Value::as_str),
+        value.get("mode").and_then(Value::as_str),
     )?;
     let mut tls = TlsOptions {
         mode: if tls_enabled {
@@ -681,11 +697,14 @@ fn transport_kind_token(kind: &str) -> String {
     trimmed[..end].to_ascii_lowercase()
 }
 
+/// Map a source format's transport fields onto the canonical transport. `mode` is only meaningful
+/// for XHTTP, and `service` only for gRPC; every other kind ignores the fields that do not apply.
 pub fn transport_from_parts(
     kind: &str,
     path: Option<&str>,
     host: Option<&str>,
     service: Option<&str>,
+    mode: Option<&str>,
 ) -> Result<Transport, String> {
     match transport_kind_token(kind).as_str() {
         "" | "tcp" | "raw" | "none" => Ok(Transport::Tcp),
@@ -704,12 +723,14 @@ pub fn transport_from_parts(
             path: path.unwrap_or("/").to_string(),
             host: nonempty_str(host),
         }),
-        // XHTTP is a Project X transport that stock sing-box does not implement; only third-party
-        // forks ship it. Mapping it onto plain HTTP would produce a server that cannot connect, so
-        // the entry is reported instead of being silently mistranslated.
-        "xhttp" | "splithttp" => {
-            Err("sing-box has no xhttp transport (it exists only in third-party forks)".into())
-        }
+        // XHTTP (formerly `splithttp`) is a Project X transport with no stock sing-box equivalent.
+        // It is preserved as a typed canonical transport so the server is classified onto the
+        // auxiliary Xray sidecar rather than rejected or mistranslated (ADR-0015 decision 10).
+        "xhttp" | "splithttp" | "split_http" | "split-http" => Ok(Transport::Xhttp {
+            path: path.unwrap_or("/").to_string(),
+            host: nonempty_str(host),
+            mode: XhttpMode::parse(mode).unwrap_or_default(),
+        }),
         other => Err(format!("unsupported sing-box transport: {other}")),
     }
 }
@@ -727,6 +748,7 @@ fn parse_transport(q: &HashMap<String, String>) -> Result<Transport, String> {
                     lookup(q, &["path"]).as_deref(),
                     lookup(q, &["host"]).as_deref(),
                     None,
+                    None,
                 );
             }
             other => return Err(format!("unsupported Xray TCP header type: {other}")),
@@ -737,6 +759,7 @@ fn parse_transport(q: &HashMap<String, String>) -> Result<Transport, String> {
         lookup(q, &["path"]).as_deref(),
         lookup(q, &["host"]).as_deref(),
         lookup(q, &["serviceName", "service_name", "service-name"]).as_deref(),
+        lookup(q, &["mode"]).as_deref(),
     )
 }
 
@@ -979,7 +1002,7 @@ mod tests {
     }
     #[test]
     fn rejects_unknown_transport() {
-        assert!(transport_from_parts("quic", None, None, None).is_err());
+        assert!(transport_from_parts("quic", None, None, None, None).is_err());
     }
 
     #[test]
@@ -995,17 +1018,72 @@ mod tests {
     }
 
     #[test]
-    fn xhttp_transport_is_reported_as_unavailable() {
-        let direct = transport_from_parts("xhttp", Some("/"), None, None)
-            .expect_err("stock sing-box has no xhttp");
-        assert!(direct.contains("no xhttp transport"));
-
-        let via_uri = parse_uri_with_warnings(
-            "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=tls&type=xhttp",
+    fn xhttp_transport_is_preserved_as_a_typed_canonical_transport() {
+        let parsed = parse_uri_with_warnings(
+            "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=reality&pbk=PublicKey&type=xhttp&path=%2Fassets%2Fv1%2Fsync&host=cdn.example.com&mode=packet-up",
             source(),
         )
-        .expect_err("xhttp must not be silently mapped to HTTP");
-        assert!(via_uri.contains("no xhttp transport"));
+        .expect("parse xhttp");
+        let ServerSpec::Vless(spec) = &parsed.draft.spec else {
+            panic!("expected VLESS");
+        };
+        assert_eq!(
+            spec.transport,
+            Transport::Xhttp {
+                path: "/assets/v1/sync".into(),
+                host: Some("cdn.example.com".into()),
+                mode: XhttpMode::PacketUp,
+            }
+        );
+        // XHTTP cannot run on stock sing-box, so the node must be routed to the Xray sidecar.
+        assert_eq!(
+            parsed.draft.spec.required_backend(),
+            neko_domain::RequiredBackend::Xray
+        );
+    }
+
+    #[test]
+    fn xhttp_defaults_to_the_documented_auto_mode_and_root_path() {
+        let parsed = parse_uri_with_warnings(
+            "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=reality&pbk=PublicKey&type=splithttp",
+            source(),
+        )
+        .expect("parse splithttp alias");
+        let ServerSpec::Vless(spec) = &parsed.draft.spec else {
+            panic!("expected VLESS");
+        };
+        assert_eq!(
+            spec.transport,
+            Transport::Xhttp {
+                path: "/".into(),
+                host: None,
+                mode: XhttpMode::Auto,
+            }
+        );
+    }
+
+    #[test]
+    fn xhttp_mode_parses_the_wire_spellings() {
+        assert_eq!(XhttpMode::parse(Some("auto")), Some(XhttpMode::Auto));
+        assert_eq!(
+            XhttpMode::parse(Some("packet-up")),
+            Some(XhttpMode::PacketUp)
+        );
+        assert_eq!(
+            XhttpMode::parse(Some("stream_up")),
+            Some(XhttpMode::StreamUp)
+        );
+        assert_eq!(
+            XhttpMode::parse(Some(" STREAM-ONE ")),
+            Some(XhttpMode::StreamOne)
+        );
+        assert_eq!(XhttpMode::parse(Some("")), None);
+        assert_eq!(XhttpMode::parse(None), None);
+        assert_eq!(XhttpMode::parse(Some("bogus")), None);
+        assert_eq!(XhttpMode::Auto.as_str(), "auto");
+        assert_eq!(XhttpMode::PacketUp.as_str(), "packet-up");
+        assert_eq!(XhttpMode::StreamUp.as_str(), "stream-up");
+        assert_eq!(XhttpMode::StreamOne.as_str(), "stream-one");
     }
 
     #[test]
@@ -1143,6 +1221,48 @@ mod tests {
                 .iter()
                 .any(|warning| warning.code == "repair_scheme_mislabel")
         );
+    }
+
+    #[test]
+    fn vmess_fragment_is_not_part_of_the_base64_payload() {
+        // v2rayN writes `vmess://<base64>#<name>`; decoding the fragment as payload used to fail
+        // with "VMess payload is not valid base64".
+        let object = serde_json::json!({
+            "v": "2",
+            "ps": "from-payload",
+            "add": "example.com",
+            "port": "443",
+            "id": "00000000-0000-0000-0000-000000000001",
+            "aid": "0",
+            "net": "tcp"
+        });
+        let payload =
+            general_purpose::STANDARD.encode(serde_json::to_vec(&object).expect("encode"));
+        let parsed = parse_uri_with_warnings(&format!("vmess://{payload}#from-fragment"), source())
+            .expect("parse vmess with fragment");
+        assert_eq!(parsed.draft.name, "from-payload");
+        let ServerSpec::Vmess(spec) = &parsed.draft.spec else {
+            panic!("expected VMess");
+        };
+        assert_eq!(spec.endpoint.host, "example.com");
+        assert_eq!(spec.endpoint.port, 443);
+    }
+
+    #[test]
+    fn vmess_fragment_supplies_the_name_when_the_payload_has_none() {
+        let object = serde_json::json!({
+            "v": "2",
+            "add": "example.com",
+            "port": "443",
+            "id": "00000000-0000-0000-0000-000000000001",
+            "aid": "0",
+            "net": "tcp"
+        });
+        let payload =
+            general_purpose::STANDARD.encode(serde_json::to_vec(&object).expect("encode"));
+        let parsed = parse_uri_with_warnings(&format!("vmess://{payload}#OnlyFragment"), source())
+            .expect("parse vmess with fragment-only name");
+        assert_eq!(parsed.draft.name, "OnlyFragment");
     }
 
     #[test]

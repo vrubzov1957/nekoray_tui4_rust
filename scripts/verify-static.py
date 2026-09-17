@@ -212,6 +212,7 @@ def check_architecture_constants() -> None:
     tun_adr = read("docs/adr/ADR-0014-tun-session-authorization.md")
     xray_adr = read("docs/adr/ADR-0015-xray-indirect-fallback.md")
     dev_adr = read("docs/adr/ADR-0017-dev-recipe-is-direct-run.md")
+    xhttp_adr = read("docs/adr/ADR-0023-typed-xhttp-transport.md")
     handbook = read("docs/architecture/implementation-foundation-handbook-v1.md")
     domain_server = read("crates/neko-domain/src/server.rs")
     xray_runtime = read("crates/neko-runtime/src/xray/mod.rs")
@@ -625,6 +626,21 @@ def check_architecture_constants() -> None:
             and "fetch_xray" in xtask
             and "release_digest" in xtask
             and "let xray = fetch_xray(Some(target)).await?" in xtask,
+        ),
+        (
+            "XHTTP is a typed canonical transport rendered only by the auxiliary Xray backend",
+            "Supersedes: ADR-0022 decision 7" in xhttp_adr
+            and "typed canonical transport" in xhttp_adr
+            and "Transport::Xhttp" in domain_server
+            and "pub enum XhttpMode" in domain_server
+            and "transport_requires_xray" in domain_server
+            and "Xhttp" in read("crates/neko-import/src/canonical.rs")
+            and "Xhttp" in normalize
+            and "splithttp" in importer
+            and "xhttpSettings" in read("crates/neko-import/src/structured.rs")
+            and '"type", "xhttp".into()' in read("crates/neko-import/src/export.rs")
+            and "xhttpSettings" in xray_runtime
+            and "xhttp transport cannot be rendered by sing-box" in compiler,
         ),
         (
             "footer uses severity colors, dual core versions and terminal test counts",

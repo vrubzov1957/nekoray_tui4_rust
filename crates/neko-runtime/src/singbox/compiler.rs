@@ -450,7 +450,7 @@ fn outbound(spec: &ServerSpec) -> Result<Value, String> {
     let mut value = match spec {
         ServerSpec::Vless(v) => {
             let mut x = json!({"type":"vless","server":v.endpoint.host,"server_port":v.endpoint.port,"uuid":sing_box_uuid("vless uuid", v.uuid.expose())?});
-            add_transport_tls(&mut x, &v.transport, &v.tls);
+            add_transport_tls(&mut x, &v.transport, &v.tls)?;
             if let Some(flow) = &v.flow {
                 x["flow"] = json!(flow);
             }
@@ -461,7 +461,7 @@ fn outbound(spec: &ServerSpec) -> Result<Value, String> {
         }
         ServerSpec::Vmess(v) => {
             let mut x = json!({"type":"vmess","server":v.endpoint.host,"server_port":v.endpoint.port,"uuid":sing_box_uuid("vmess uuid", v.uuid.expose())?,"security":v.security.clone().unwrap_or_else(||"auto".into()),"alter_id":v.alter_id});
-            add_transport_tls(&mut x, &v.transport, &v.tls);
+            add_transport_tls(&mut x, &v.transport, &v.tls)?;
             x
         }
         ServerSpec::Shadowsocks(v) => {
@@ -496,7 +496,7 @@ fn outbound(spec: &ServerSpec) -> Result<Value, String> {
         }
         ServerSpec::Trojan(v) => {
             let mut x = json!({"type":"trojan","server":v.endpoint.host,"server_port":v.endpoint.port,"password":v.password.expose()});
-            add_transport_tls(&mut x, &v.transport, &v.tls);
+            add_transport_tls(&mut x, &v.transport, &v.tls)?;
             x
         }
         ServerSpec::Hysteria2(v) => {
@@ -553,7 +553,11 @@ fn sing_box_uuid(label: &str, raw: &str) -> Result<String, String> {
         .map_err(|_| format!("{label} is invalid"))
 }
 
-fn add_transport_tls(x: &mut Value, transport: &Transport, tls: &neko_domain::TlsOptions) {
+fn add_transport_tls(
+    x: &mut Value,
+    transport: &Transport,
+    tls: &neko_domain::TlsOptions,
+) -> Result<(), String> {
     match transport {
         Transport::Tcp => {}
         Transport::WebSocket { path, host } => {
@@ -580,8 +584,19 @@ fn add_transport_tls(x: &mut Value, transport: &Transport, tls: &neko_domain::Tl
             }
             x["transport"] = json!({"type":"httpupgrade","path":path,"headers":headers});
         }
+        // XHTTP is a Project X transport with no stock sing-box equivalent. Reaching this arm means
+        // the plan asked sing-box to render an XHTTP node; falling through would silently emit a
+        // raw TCP outbound that cannot connect. Fail closed instead — the semantic classifier
+        // routes these servers to the Xray sidecar.
+        Transport::Xhttp { .. } => {
+            return Err(
+                "xhttp transport cannot be rendered by sing-box; it requires the Xray backend"
+                    .into(),
+            );
+        }
     }
     add_tls(x, tls);
+    Ok(())
 }
 
 fn add_tls(x: &mut Value, tls: &neko_domain::TlsOptions) {

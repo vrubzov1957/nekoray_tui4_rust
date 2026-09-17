@@ -142,6 +142,53 @@ pub enum Transport {
         path: String,
         host: Option<String>,
     },
+    /// Project X's XHTTP transport (formerly `splithttp`). Stock sing-box has no equivalent, so a
+    /// server carrying this transport is classified onto the auxiliary Xray backend.
+    Xhttp {
+        path: String,
+        host: Option<String>,
+        mode: XhttpMode,
+    },
+}
+
+/// XHTTP transfer mode. Serialized with the exact kebab-case spelling Xray uses on the wire so the
+/// canonical model and the rendered config cannot drift apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum XhttpMode {
+    #[default]
+    Auto,
+    PacketUp,
+    StreamUp,
+    StreamOne,
+}
+
+impl XhttpMode {
+    /// The wire spelling accepted by Xray's `xhttpSettings.mode`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::PacketUp => "packet-up",
+            Self::StreamUp => "stream-up",
+            Self::StreamOne => "stream-one",
+        }
+    }
+
+    /// Parse a share-link / config spelling. `splithttp` sources predate the rename and never
+    /// carried a mode, so an empty or unknown value falls back to the documented default.
+    #[must_use]
+    pub fn parse(value: Option<&str>) -> Option<Self> {
+        let value = value?.trim().to_ascii_lowercase();
+        match value.as_str() {
+            "" => None,
+            "auto" => Some(Self::Auto),
+            "packet-up" | "packet_up" | "packetup" => Some(Self::PacketUp),
+            "stream-up" | "stream_up" | "streamup" => Some(Self::StreamUp),
+            "stream-one" | "stream_one" | "streamone" => Some(Self::StreamOne),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -456,19 +503,26 @@ impl ServerSpec {
             fp == "unsafe" || fp == "randomizednoalpn" || fp.starts_with("hello")
         }
 
+        // XHTTP is a Project X transport with no stock sing-box equivalent, so any protocol that
+        // carries it must run through the auxiliary Xray sidecar (ADR-0015 decision 10).
+        fn transport_requires_xray(transport: &Transport) -> bool {
+            matches!(transport, Transport::Xhttp { .. })
+        }
+
         match self {
             Self::Vless(v) => {
                 v.flow
                     .as_deref()
                     .is_some_and(|flow| flow.trim().eq_ignore_ascii_case("xtls-rprx-vision-udp443"))
                     || tls_requires_xray(&v.tls)
+                    || transport_requires_xray(&v.transport)
             }
-            Self::Vmess(v) => tls_requires_xray(&v.tls),
+            Self::Vmess(v) => tls_requires_xray(&v.tls) || transport_requires_xray(&v.transport),
             Self::Shadowsocks(v) => matches!(
                 v.method.trim().to_ascii_lowercase().as_str(),
                 "chacha20-poly1305" | "xchacha20-poly1305"
             ),
-            Self::Trojan(v) => tls_requires_xray(&v.tls),
+            Self::Trojan(v) => tls_requires_xray(&v.tls) || transport_requires_xray(&v.transport),
             // Keep ordinary Hysteria2 on sing-box, matching the Go reference. Xray becomes
             // necessary for HY2 only when backend-specific canonical semantics (notably a valid
             // FinalMask) are preserved by the domain model. Routing every HY2 node through Xray
@@ -522,7 +576,7 @@ mod test_status_tests {
     use super::{
         Endpoint, Hysteria2Spec, ImportFormat, RequiredBackend, SecretString, ServerSpec,
         ShadowsocksSpec, SourceKind, SourceMeta, TestStatus, TlsMode, TlsOptions, Transport,
-        VlessSpec,
+        VlessSpec, VmessSpec, XhttpMode,
     };
 
     #[test]
@@ -566,6 +620,41 @@ mod test_status_tests {
         };
         vless.flow = Some("xtls-rprx-vision-udp443".into());
         assert_eq!(xray.required_backend(), RequiredBackend::Xray);
+
+        // XHTTP has no stock sing-box equivalent, so it must classify onto the Xray sidecar even
+        // with an otherwise ordinary TLS/flow configuration.
+        let mut xhttp = ordinary.clone();
+        let ServerSpec::Vless(vless) = &mut xhttp else {
+            unreachable!()
+        };
+        vless.transport = Transport::Xhttp {
+            path: "/assets/v1/sync".into(),
+            host: None,
+            mode: XhttpMode::Auto,
+        };
+        assert_eq!(xhttp.required_backend(), RequiredBackend::Xray);
+        // The classifier keys off the transport, not off the protocol, so a VMess or Trojan node
+        // carrying XHTTP is routed the same way.
+        let vmess_xhttp = ServerSpec::Vmess(VmessSpec {
+            endpoint: Endpoint {
+                host: "example.com".into(),
+                port: 443,
+            },
+            uuid: SecretString::new("00000000-0000-0000-0000-000000000002"),
+            alter_id: 0,
+            security: None,
+            transport: Transport::Xhttp {
+                path: "/".into(),
+                host: Some("cdn.example.com".into()),
+                mode: XhttpMode::StreamOne,
+            },
+            tls: TlsOptions {
+                mode: TlsMode::Tls,
+                ..TlsOptions::default()
+            },
+            source: source(),
+        });
+        assert_eq!(vmess_xhttp.required_backend(), RequiredBackend::Xray);
 
         let xray_ss = ServerSpec::Shadowsocks(ShadowsocksSpec {
             endpoint: Endpoint {

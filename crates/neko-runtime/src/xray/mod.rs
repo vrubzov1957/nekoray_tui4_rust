@@ -485,6 +485,20 @@ fn stream_settings(
                 }
                 ("httpupgrade", "httpupgradeSettings", settings)
             }
+            // XHTTP (formerly `splithttp`) is a native Project X transport. The canonical model only
+            // preserves host/path/mode, which are exactly the four fields a share link carries, so
+            // nothing here is guessed.
+            Transport::Xhttp { path, host, mode } => {
+                let mut settings = json!({});
+                if !path.is_empty() {
+                    settings["path"] = json!(path);
+                }
+                if let Some(host) = host.as_deref().filter(|v| !v.is_empty()) {
+                    settings["host"] = json!(host);
+                }
+                settings["mode"] = json!(mode.as_str());
+                ("xhttp", "xhttpSettings", settings)
+            }
             Transport::Http { .. } => {
                 return Err(unsupported(
                     "legacy HTTP/H2 transport cannot be losslessly mapped to current Xray",

@@ -76,6 +76,7 @@ pub fn parse_legacy_neko_server(item: &Value, source: &SourceMeta) -> Result<Par
         path.as_deref(),
         transport_host.as_deref(),
         service.as_deref(),
+        str_field(item, &["mode"]).as_deref(),
     )?;
     let alpn = item
         .get("alpn")
@@ -759,6 +760,7 @@ fn transport_from_singbox(v: &Value) -> Result<neko_domain::Transport, String> {
         str_field(t, &["path"]).as_deref(),
         host.as_deref(),
         str_field(t, &["service_name"]).as_deref(),
+        str_field(t, &["mode"]).as_deref(),
     )
 }
 
@@ -824,13 +826,14 @@ fn clash_tls(v: &Value) -> TlsOptions {
 
 fn clash_transport(v: &Value) -> Result<neko_domain::Transport, String> {
     let kind = str_field(v, &["network"]).unwrap_or_else(|| "tcp".into());
-    let (path, host, service) = match kind.to_ascii_lowercase().as_str() {
+    let (path, host, service, mode) = match kind.to_ascii_lowercase().as_str() {
         "ws" | "websocket" => {
             let opts = v.get("ws-opts").or_else(|| v.get("ws_opts"));
             (
                 opts.and_then(|o| str_field(o, &["path"])),
                 opts.and_then(|o| o.get("headers"))
                     .and_then(|h| str_field(h, &["Host", "host"])),
+                None,
                 None,
             )
         }
@@ -842,6 +845,7 @@ fn clash_transport(v: &Value) -> Result<neko_domain::Transport, String> {
                 opts.and_then(|o| {
                     str_field(o, &["grpc-service-name", "service_name", "service-name"])
                 }),
+                None,
             )
         }
         "h2" | "http" | "http2" => {
@@ -851,15 +855,36 @@ fn clash_transport(v: &Value) -> Result<neko_domain::Transport, String> {
                 opts.and_then(|o| o.get("host"))
                     .and_then(|x| string_list(Some(x)).first().cloned()),
                 None,
+                None,
+            )
+        }
+        "xhttp" | "splithttp" => {
+            let opts = v
+                .get("xhttp-opts")
+                .or_else(|| v.get("xhttp_opts"))
+                .or_else(|| v.get("splithttp-opts"));
+            (
+                opts.and_then(|o| str_field(o, &["path"])),
+                opts.and_then(|o| o.get("host"))
+                    .and_then(|x| string_list(Some(x)).first().cloned()),
+                None,
+                opts.and_then(|o| str_field(o, &["mode"])),
             )
         }
         _ => (
             str_field(v, &["path"]),
             str_field(v, &["host"]),
             str_field(v, &["serviceName"]),
+            str_field(v, &["mode"]),
         ),
     };
-    transport_from_parts(&kind, path.as_deref(), host.as_deref(), service.as_deref())
+    transport_from_parts(
+        &kind,
+        path.as_deref(),
+        host.as_deref(),
+        service.as_deref(),
+        mode.as_deref(),
+    )
 }
 
 fn xray_tls(stream: Option<&Value>) -> TlsOptions {
@@ -929,7 +954,7 @@ fn xray_transport(stream: Option<&Value>) -> Result<(neko_domain::Transport, boo
                     .and_then(|value| value.get("headers"))
                     .and_then(|headers| headers.get("Host").or_else(|| headers.get("host")))
                     .and_then(|value| string_list(Some(value)).first().cloned());
-                return transport_from_parts("http", path.as_deref(), host.as_deref(), None)
+                return transport_from_parts("http", path.as_deref(), host.as_deref(), None, None)
                     .map(|transport| (transport, true));
             }
             other => return Err(format!("unsupported Xray TCP header type: {other}")),
@@ -941,6 +966,8 @@ fn xray_transport(stream: Option<&Value>) -> Result<(neko_domain::Transport, boo
         "grpc" => "grpcSettings",
         "h2" | "http" | "http2" => "httpSettings",
         "httpupgrade" | "http-upgrade" => "httpupgradeSettings",
+        "xhttp" => "xhttpSettings",
+        "splithttp" | "split-http" | "split_http" => "splithttpSettings",
         _ => "",
     };
     let opts = if key.is_empty() {
@@ -957,11 +984,13 @@ fn xray_transport(stream: Option<&Value>) -> Result<(neko_domain::Transport, boo
                 .and_then(|v| string_list(Some(v)).first().cloned())
         });
     let service = opts.and_then(|o| str_field(o, &["serviceName", "service_name"]));
+    let mode = opts.and_then(|o| str_field(o, &["mode"]));
     transport_from_parts(
         &network,
         path.as_deref(),
         host.as_deref(),
         service.as_deref(),
+        mode.as_deref(),
     )
     .map(|transport| (transport, false))
 }
