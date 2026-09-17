@@ -26,7 +26,9 @@ pub fn parse_uri_with_warnings(input: &str, source: SourceMeta) -> Result<Parsed
     }
 
     let (control_safe, stripped_controls) = strip_uri_controls(raw);
-    let (percent_safe, repaired_percent) = repair_malformed_percent_escapes(&control_safe);
+    let (entity_safe, decoded_entities) = decode_html_entities(&control_safe);
+    let (scheme_safe, repaired_scheme) = repair_mislabeled_scheme(&entity_safe);
+    let (percent_safe, repaired_percent) = repair_malformed_percent_escapes(&scheme_safe);
     let (prepared, opaque_vless) = prepare_opaque_base64_vless(&percent_safe)?;
     let (prepared, repaired_credentials) = prepare_hierarchical_credentials(&prepared)?;
     let lower = prepared.to_ascii_lowercase();
@@ -64,50 +66,136 @@ pub fn parse_uri_with_warnings(input: &str, source: SourceMeta) -> Result<Parsed
     };
 
     if stripped_controls {
-        parsed.warnings.push(ImportWarning {
-            code: "repair_uri_controls".into(),
-            message: "removed control characters from proxy URI before parsing".into(),
-        });
+        parsed.warnings.push(repair_warning(
+            "repair_uri_controls",
+            "removed control characters from proxy URI before parsing",
+        ));
+    }
+    if decoded_entities {
+        parsed.warnings.push(repair_warning(
+            "repair_html_entities",
+            "unescaped HTML entities in proxy URI before parsing",
+        ));
+    }
+    if repaired_scheme {
+        parsed.warnings.push(repair_warning(
+            "repair_scheme_mislabel",
+            "share link used a Shadowsocks or VMess scheme but carries VLESS fields; reparsed as VLESS",
+        ));
     }
     if repaired_percent {
-        parsed.warnings.push(ImportWarning {
-            code: "repair_uri_percent".into(),
-            message: "escaped malformed percent sequence in proxy URI".into(),
-        });
+        parsed.warnings.push(repair_warning(
+            "repair_uri_percent",
+            "escaped malformed percent sequence in proxy URI",
+        ));
     }
     if opaque_vless {
-        parsed.warnings.push(ImportWarning {
-            code: "repair_vless_opaque_base64".into(),
-            message: "decoded non-standard opaque Base64 VLESS payload".into(),
-        });
+        parsed.warnings.push(repair_warning(
+            "repair_vless_opaque_base64",
+            "decoded non-standard opaque Base64 VLESS payload",
+        ));
     }
     if repaired_credentials {
-        parsed.warnings.push(ImportWarning {
-            code: "repair_uri_credentials".into(),
-            message: "escaped non-standard URI credentials before parsing".into(),
-        });
+        parsed.warnings.push(repair_warning(
+            "repair_uri_credentials",
+            "escaped non-standard URI credentials before parsing",
+        ));
     }
     if repaired_xray_tcp_http {
-        parsed.warnings.push(ImportWarning {
-            code: "repair_xray_tcp_http".into(),
-            message: "mapped Xray TCP HTTP-header transport to sing-box HTTP transport".into(),
-        });
+        parsed.warnings.push(repair_warning(
+            "repair_xray_tcp_http",
+            "mapped Xray TCP HTTP-header transport to sing-box HTTP transport",
+        ));
     }
     if repaired_xtls {
-        parsed.warnings.push(ImportWarning {
-            code: "repair_security_xtls".into(),
-            message: "mapped security=xtls to sing-box TLS".into(),
-        });
+        parsed.warnings.push(repair_warning(
+            "repair_security_xtls",
+            "mapped security=xtls to sing-box TLS",
+        ));
     }
     if ignored_final_mask {
-        parsed.warnings.push(ImportWarning {
-            code: "warn_finalmask_unsupported".into(),
-            message:
-                "share link FinalMask/fm extension has no stock sing-box equivalent and is ignored"
-                    .into(),
-        });
+        parsed.warnings.push(repair_warning(
+            "warn_finalmask_unsupported",
+            "share link FinalMask/fm extension has no stock sing-box equivalent and is ignored",
+        ));
     }
     Ok(parsed)
+}
+
+fn repair_warning(code: &str, message: &str) -> ImportWarning {
+    ImportWarning {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+/// Subscription aggregators routinely round-trip share links through HTML, which turns the query
+/// separator into `&amp;`. Left alone, every parameter after the first would be keyed `amp;<name>`
+/// and silently dropped — which is how a link that does carry `pbk=` still reports a missing
+/// Reality public key.
+fn decode_html_entities(value: &str) -> (String, bool) {
+    if !value.contains('&') {
+        return (value.to_owned(), false);
+    }
+    // `to_ascii_lowercase` only rewrites ASCII letters, so byte offsets stay valid in both strings.
+    let lower = value.to_ascii_lowercase();
+    let mut out = String::with_capacity(value.len());
+    let mut changed = false;
+    let mut index = 0usize;
+    while index < value.len() {
+        let entity_len = ["&amp;", "&#38;", "&#x26;"]
+            .into_iter()
+            .find(|entity| lower[index..].starts_with(entity))
+            .map(str::len);
+        if let Some(len) = entity_len {
+            out.push('&');
+            changed = true;
+            index += len;
+            continue;
+        }
+        let Some(ch) = value[index..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    (out, changed)
+}
+
+/// Some aggregators relabel a VLESS share link as `ss://` or `vmess://`. The credential slot and
+/// the query are still unmistakably VLESS, so recover the link instead of failing on a base64
+/// decode of a UUID. The check is deliberately narrow: a UUID credential *and* an Xray-style query
+/// must both be present, which no genuine Shadowsocks or `VMess` link can satisfy.
+fn repair_mislabeled_scheme(value: &str) -> (String, bool) {
+    let Some(scheme_end) = value.find("://") else {
+        return (value.to_owned(), false);
+    };
+    let scheme = value[..scheme_end].trim().to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "ss" | "vmess") {
+        return (value.to_owned(), false);
+    }
+    let body = &value[scheme_end + 3..];
+    let without_fragment = body.split_once('#').map_or(body, |(head, _)| head);
+    let Some((authority, query_text)) = without_fragment.split_once('?') else {
+        return (value.to_owned(), false);
+    };
+    let Some((userinfo, _)) = authority.rsplit_once('@') else {
+        return (value.to_owned(), false);
+    };
+    if uuid::Uuid::parse_str(percent_decode(userinfo).trim()).is_err() {
+        return (value.to_owned(), false);
+    }
+    let mut has_transport = false;
+    let mut has_security = false;
+    for (key, _) in url::form_urlencoded::parse(query_text.as_bytes()) {
+        let key = key.to_ascii_lowercase();
+        has_transport |= key == "type";
+        has_security |= key == "security" || key == "encryption";
+    }
+    if !has_transport || !has_security {
+        return (value.to_owned(), false);
+    }
+    (format!("vless://{body}"), true)
 }
 
 fn strip_uri_controls(value: &str) -> (String, bool) {
@@ -582,13 +670,24 @@ fn fragment_name(url: &Url) -> String {
     normalize_name(&percent_decode(url.fragment().unwrap_or("noname")))
 }
 
+/// A transport kind is a bare token, but providers routinely glue their channel tag onto the value
+/// (`type=tcp#1@channel`, `type=tcp@channel`, `type=tcp,`, `type=tcp¬e=...`). Everything from the
+/// first character outside `[A-Za-z0-9_-]` is provider noise, so drop it and keep the real token.
+fn transport_kind_token(kind: &str) -> String {
+    let trimmed = kind.trim();
+    let end = trimmed
+        .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'))
+        .unwrap_or(trimmed.len());
+    trimmed[..end].to_ascii_lowercase()
+}
+
 pub fn transport_from_parts(
     kind: &str,
     path: Option<&str>,
     host: Option<&str>,
     service: Option<&str>,
 ) -> Result<Transport, String> {
-    match kind.trim().to_ascii_lowercase().as_str() {
+    match transport_kind_token(kind).as_str() {
         "" | "tcp" | "raw" | "none" => Ok(Transport::Tcp),
         "ws" | "websocket" => Ok(Transport::WebSocket {
             path: path.unwrap_or("/").to_string(),
@@ -605,20 +704,21 @@ pub fn transport_from_parts(
             path: path.unwrap_or("/").to_string(),
             host: nonempty_str(host),
         }),
+        // XHTTP is a Project X transport that stock sing-box does not implement; only third-party
+        // forks ship it. Mapping it onto plain HTTP would produce a server that cannot connect, so
+        // the entry is reported instead of being silently mistranslated.
+        "xhttp" | "splithttp" => {
+            Err("sing-box has no xhttp transport (it exists only in third-party forks)".into())
+        }
         other => Err(format!("unsupported sing-box transport: {other}")),
     }
 }
 
 fn parse_transport(q: &HashMap<String, String>) -> Result<Transport, String> {
-    let kind = lookup(q, &["type", "network", "net"]).unwrap_or_else(|| "tcp".into());
-    if matches!(
-        kind.trim().to_ascii_lowercase().as_str(),
-        "" | "tcp" | "raw" | "none"
-    ) {
-        let header_type = lookup(q, &["headerType", "header_type"])
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
+    let kind = transport_kind_token(&lookup(q, &["type", "network", "net"]).unwrap_or_default());
+    if matches!(kind.as_str(), "" | "tcp" | "raw" | "none") {
+        let header_type =
+            transport_kind_token(&lookup(q, &["headerType", "header_type"]).unwrap_or_default());
         match header_type.as_str() {
             "" | "none" => {}
             "http" => {
@@ -641,13 +741,10 @@ fn parse_transport(q: &HashMap<String, String>) -> Result<Transport, String> {
 }
 
 fn xray_tcp_http_header(q: &HashMap<String, String>) -> bool {
-    let kind = lookup(q, &["type", "network", "net"])
-        .unwrap_or_else(|| "tcp".into())
-        .trim()
-        .to_ascii_lowercase();
+    let kind = transport_kind_token(&lookup(q, &["type", "network", "net"]).unwrap_or_default());
     matches!(kind.as_str(), "" | "tcp" | "raw" | "none")
         && lookup(q, &["headerType", "header_type"])
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("http"))
+            .is_some_and(|value| transport_kind_token(&value) == "http")
 }
 
 pub fn parse_tls_fields(
@@ -741,10 +838,14 @@ fn parse_host_port(value: &str, default_port: Option<u16>) -> Result<Endpoint, S
         }
     }
     if let Some((host, port)) = value.rsplit_once(':') {
-        if !host.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+        // A port is a maximal digit run. When a wrapped share link loses its query delimiter the
+        // separator lands on the port (`82.38.31.7:80808?`), so take the digits and ignore the tail
+        // rather than falling through to "port is missing".
+        let digits: String = port.chars().take_while(char::is_ascii_digit).collect();
+        if !host.is_empty() && !digits.is_empty() {
             return Ok(Endpoint {
                 host: host.to_string(),
-                port: port.parse().map_err(|_| "invalid port")?,
+                port: digits.parse().map_err(|_| "invalid port")?,
             });
         }
     }
@@ -762,10 +863,13 @@ fn percent_decode(value: &str) -> String {
         .into_owned()
 }
 fn decode_b64_or_plain(value: &str) -> Result<String, String> {
-    if value.contains(':') {
-        return Ok(percent_decode(value));
+    // Percent-encoded padding (`...dWQ%3D`) is common in the wild and is not base64 alphabet, so
+    // decode the escapes first and only then decide whether this is plain or wrapped credentials.
+    let decoded = percent_decode(value);
+    if decoded.contains(':') {
+        return Ok(decoded);
     }
-    let bytes = decode_base64(value).map_err(|_| "invalid base64 credentials")?;
+    let bytes = decode_base64(&decoded).map_err(|_| "invalid base64 credentials")?;
     String::from_utf8(bytes).map_err(|_| "credentials are not UTF-8".into())
 }
 fn decode_base64(value: &str) -> Result<Vec<u8>, base64::DecodeError> {
@@ -876,6 +980,179 @@ mod tests {
     #[test]
     fn rejects_unknown_transport() {
         assert!(transport_from_parts("quic", None, None, None).is_err());
+    }
+
+    #[test]
+    fn transport_kind_token_drops_provider_noise() {
+        assert_eq!(transport_kind_token("tcp#1\u{26d1}\u{fe0f}@channel"), "tcp");
+        assert_eq!(transport_kind_token("tcp@channel"), "tcp");
+        assert_eq!(transport_kind_token("tcp,"), "tcp");
+        assert_eq!(transport_kind_token("tcp\u{ac}e=volt____network"), "tcp");
+        assert_eq!(transport_kind_token("ws#\u{1f4ea}66@channel"), "ws");
+        assert_eq!(transport_kind_token("  WebSocket  "), "websocket");
+        assert_eq!(transport_kind_token("http_upgrade"), "http_upgrade");
+        assert_eq!(transport_kind_token("#only-a-tag"), "");
+    }
+
+    #[test]
+    fn xhttp_transport_is_reported_as_unavailable() {
+        let direct = transport_from_parts("xhttp", Some("/"), None, None)
+            .expect_err("stock sing-box has no xhttp");
+        assert!(direct.contains("no xhttp transport"));
+
+        let via_uri = parse_uri_with_warnings(
+            "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=tls&type=xhttp",
+            source(),
+        )
+        .expect_err("xhttp must not be silently mapped to HTTP");
+        assert!(via_uri.contains("no xhttp transport"));
+    }
+
+    #[test]
+    fn html_entities_are_decoded_before_query_parsing() {
+        let parsed = parse_uri_with_warnings(
+            "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=reality&amp;pbk=PublicKeyValue&amp;sid=0e&amp;type=tcp&amp;sni=example.com",
+            source(),
+        )
+        .expect("parse html-escaped query");
+        let ServerSpec::Vless(spec) = &parsed.draft.spec else {
+            panic!("expected VLESS");
+        };
+        assert_eq!(spec.tls.mode, TlsMode::Reality);
+        assert_eq!(
+            spec.tls.reality.as_ref().map(|r| r.public_key.as_str()),
+            Some("PublicKeyValue")
+        );
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "repair_html_entities")
+        );
+    }
+
+    #[test]
+    fn a_plain_ampersand_does_not_trigger_the_entity_repair() {
+        let parsed = parse_uri_with_warnings(
+            "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=tls&sni=example.com&type=ws&path=%2Fws",
+            source(),
+        )
+        .expect("parse plain query");
+        assert!(
+            !parsed
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "repair_html_entities")
+        );
+    }
+
+    #[test]
+    fn shadowsocks_credentials_tolerate_percent_encoded_padding() {
+        let parsed = parse_uri_with_warnings(
+            "ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpTeW50aGV0aWNQYXNzMQ%3D%3D@192.0.2.20:8388#NL",
+            source(),
+        )
+        .expect("parse percent-padded ss credentials");
+        let ServerSpec::Shadowsocks(spec) = &parsed.draft.spec else {
+            panic!("expected Shadowsocks");
+        };
+        assert_eq!(spec.method, "chacha20-ietf-poly1305");
+        assert_eq!(spec.password.expose(), "SyntheticPass1");
+    }
+
+    #[test]
+    fn wrapped_shadowsocks_uri_tolerates_a_trailing_query_separator() {
+        // The whole authority is base64 and the payload ends `:8080?` — the provider lost the
+        // delimiter between the endpoint and the query.
+        let parsed = parse_uri_with_warnings(
+            "ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpTeW50aGV0aWNQYXNzMlhAMTkyLjAuMi4zMDo4MDgwPw==#NL",
+            source(),
+        )
+        .expect("parse wrapped ss credentials");
+        let ServerSpec::Shadowsocks(spec) = &parsed.draft.spec else {
+            panic!("expected Shadowsocks");
+        };
+        assert_eq!(spec.endpoint.host, "192.0.2.30");
+        assert_eq!(spec.endpoint.port, 8080);
+    }
+
+    #[test]
+    fn shadowsocks_scheme_carrying_vless_fields_is_reparsed() {
+        let parsed = parse_uri_with_warnings(
+            "ss://33333333-3333-4333-8333-333333333333@192.0.2.12:80?path=%2Fvless&security=none&encryption=none&host=cdn.example.com&type=ws#SE-1893",
+            source(),
+        )
+        .expect("parse relabeled link");
+        let ServerSpec::Vless(spec) = &parsed.draft.spec else {
+            panic!("expected VLESS after relabel repair");
+        };
+        assert_eq!(spec.uuid.expose(), "33333333-3333-4333-8333-333333333333");
+        assert_eq!(
+            spec.transport,
+            Transport::WebSocket {
+                path: "/vless".into(),
+                host: Some("cdn.example.com".into()),
+            }
+        );
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "repair_scheme_mislabel")
+        );
+    }
+
+    #[test]
+    fn vmess_scheme_carrying_vless_fields_is_reparsed() {
+        let parsed = parse_uri_with_warnings(
+            "vmess://44444444-4444-4444-8444-444444444444@192.0.2.13:4433?encryption=auto&security=none&type=tcp%23tag@channel#RU",
+            source(),
+        )
+        .expect("parse relabeled vmess link");
+        let ServerSpec::Vless(spec) = &parsed.draft.spec else {
+            panic!("expected VLESS after relabel repair");
+        };
+        assert_eq!(spec.transport, Transport::Tcp);
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "repair_scheme_mislabel")
+        );
+    }
+
+    #[test]
+    fn genuine_shadowsocks_and_vmess_links_are_left_alone() {
+        let ss = parse_uri_with_warnings(
+            "ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpTeW50aGV0aWNQYXNzMQ%3D%3D@192.0.2.20:8388#NL",
+            source(),
+        )
+        .expect("parse genuine ss");
+        assert!(matches!(ss.draft.spec, ServerSpec::Shadowsocks(_)));
+
+        // A real VMess link is base64 JSON, so it can never look like a hierarchical VLESS URI.
+        let vmess = parse_uri_with_warnings(
+            "vmess://eyJ2IjoiMiIsInBzIjoibm9kZSIsImFkZCI6ImV4YW1wbGUuY29tIiwicG9ydCI6NDQzLCJpZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMSIsImFpZCI6MCwibmV0IjoidGNwIiwidHlwZSI6Im5vbmUiLCJ0bHMiOiIifQ==",
+            source(),
+        )
+        .expect("parse genuine vmess");
+        assert!(matches!(vmess.draft.spec, ServerSpec::Vmess(_)));
+        assert!(
+            !vmess
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "repair_scheme_mislabel")
+        );
+    }
+
+    #[test]
+    fn a_channel_handle_in_the_credential_slot_explains_what_was_expected() {
+        let error = parse_uri_with_warnings(
+            "vless://t.me.SomeChannel@192.0.2.18:443?security=tls&type=ws",
+            source(),
+        )
+        .expect_err("a channel handle is not a VLESS credential");
+        assert!(error.contains("must be a UUID"));
     }
 
     #[test]

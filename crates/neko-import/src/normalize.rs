@@ -550,7 +550,12 @@ fn validate_endpoint(host: &str, port: u16) -> Result<(), String> {
 fn validate_uuid(label: &str, value: &str) -> Result<(), String> {
     uuid::Uuid::parse_str(value.trim())
         .map(|_| ())
-        .map_err(|_| format!("{label} is invalid"))
+        .map_err(|_| {
+            // Subscriptions frequently place a channel handle where the credential belongs
+            // (`vless://t.me.SomeChannel@host`). There is no recoverable identity in that case, so say
+            // what was expected instead of only reporting that the value is wrong.
+            format!("{label} is invalid (VLESS, VMess and TUIC credentials must be a UUID)")
+        })
 }
 
 fn warn_compact_uuid(label: &str, value: &str, warnings: &mut Vec<ImportWarning>) {

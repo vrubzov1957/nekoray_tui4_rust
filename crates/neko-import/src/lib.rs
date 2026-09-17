@@ -636,12 +636,113 @@ mod tests {
             ("nested-base64", 1, 0),
             ("vless-opaque-base64", 1, 0),
             ("malformed-partial", 2, 1),
+            ("aggregator-artifacts", 10, 3),
         ];
         for (name, valid, invalid) in cases {
             let preview = preview_text(&fixture(name), source(), SourceLimits::default())
                 .unwrap_or_else(|error| panic!("{name}: {}", error.message));
             assert_eq!(preview.servers.len(), valid, "valid count for {name}");
             assert_eq!(preview.invalid.len(), invalid, "invalid count for {name}");
+        }
+    }
+
+    /// Subscription aggregators mangle share links in a handful of repeatable ways. Every shape in
+    /// this fixture was observed in a real multi-megabyte subscription dump, and each one must be
+    /// repaired rather than rejected — except the three whose intent is genuinely unrecoverable.
+    #[test]
+    fn aggregator_artifacts_are_repaired_instead_of_rejected() {
+        let preview = preview_text(
+            &fixture("aggregator-artifacts"),
+            source(),
+            SourceLimits::default(),
+        )
+        .expect("aggregator preview");
+        assert_eq!(preview.found, 13);
+        assert_eq!(preview.servers.len(), 10);
+        assert_eq!(preview.invalid.len(), 3);
+
+        for code in ["repair_html_entities", "repair_scheme_mislabel"] {
+            assert!(
+                preview.warnings.iter().any(|warning| warning.code == code),
+                "missing warning {code}"
+            );
+        }
+
+        // A channel tag glued onto the transport value must not change the transport.
+        assert_eq!(
+            transport_of(&preview, "CA-29052"),
+            Some(neko_domain::Transport::Tcp)
+        );
+        assert_eq!(
+            transport_of(&preview, "AM-17"),
+            Some(neko_domain::Transport::Tcp)
+        );
+        assert_eq!(
+            transport_of(&preview, "CO-116"),
+            Some(neko_domain::Transport::Tcp)
+        );
+        assert!(matches!(
+            transport_of(&preview, "EE-589"),
+            Some(neko_domain::Transport::WebSocket { .. })
+        ));
+
+        // `&amp;` hides `pbk=`, which used to be reported as a missing Reality public key.
+        let reality = preview
+            .servers
+            .iter()
+            .find(|server| server.name.ends_with("LV-1332"))
+            .expect("reality node");
+        let neko_domain::ServerSpec::Vless(spec) = &reality.spec else {
+            panic!("expected VLESS");
+        };
+        assert_eq!(spec.tls.mode, neko_domain::TlsMode::Reality);
+        assert!(
+            spec.tls
+                .reality
+                .as_ref()
+                .is_some_and(|reality| !reality.public_key.is_empty())
+        );
+
+        // A VLESS link mislabeled `ss://` must come back as VLESS, not as a Shadowsocks node.
+        let relabeled = preview
+            .servers
+            .iter()
+            .find(|server| server.name.ends_with("SE-1893"))
+            .expect("relabeled node");
+        assert!(matches!(relabeled.spec, neko_domain::ServerSpec::Vless(_)));
+
+        let reasons: Vec<&str> = preview
+            .invalid
+            .iter()
+            .map(|entry| entry.message.as_str())
+            .collect();
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason.contains("no xhttp transport"))
+        );
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason.contains("must be a UUID"))
+        );
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason.contains("Reality public key is missing"))
+        );
+    }
+
+    fn transport_of(preview: &ImportPreview, name_suffix: &str) -> Option<neko_domain::Transport> {
+        let server = preview
+            .servers
+            .iter()
+            .find(|server| server.name.ends_with(name_suffix))?;
+        match &server.spec {
+            neko_domain::ServerSpec::Vless(spec) => Some(spec.transport.clone()),
+            neko_domain::ServerSpec::Vmess(spec) => Some(spec.transport.clone()),
+            neko_domain::ServerSpec::Trojan(spec) => Some(spec.transport.clone()),
+            _ => None,
         }
     }
 

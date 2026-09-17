@@ -31,7 +31,24 @@ pub fn validate_source(input: &str, limits: SourceLimits) -> Result<(), PublicEr
             "import source exceeds 64 MiB limit",
         ));
     }
-    if input.lines().any(|line| line.len() > limits.max_line_bytes) {
+    // The per-line bound protects the URI parser from one absurd *entry*. A document whose
+    // every line exceeds the bound is not a list of entries at all: it is one wrapped payload
+    // (a base64 subscription blob, or a minified JSON/YAML document) that the pipeline decodes
+    // as a whole document. Rejecting that shape made legitimate single-line subscriptions
+    // impossible to import. A mixed document, where an overlong line sits next to ordinary
+    // entry lines, is still treated as a malformed list and rejected.
+    let mut entries = 0usize;
+    let mut overlong = 0usize;
+    for line in input.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        entries = entries.saturating_add(1);
+        if line.len() > limits.max_line_bytes {
+            overlong = overlong.saturating_add(1);
+        }
+    }
+    if overlong > 0 && overlong != entries {
         return Err(PublicError::new(
             ErrorCode::InvalidArgument,
             "import source contains an overlong line",
@@ -224,9 +241,15 @@ fn sanitize_or_reject_controls(text: String) -> Result<(String, usize), PublicEr
     }
     let chars = text.chars().count().max(1);
     let line_breaks = text.bytes().filter(|&byte| byte == b'\n').count();
+    // The relative bound is the real guard: at most one damaged character per 200. The absolute
+    // allowance must scale with the document, otherwise a multi-megabyte subscription with a
+    // handful of damaged bytes is misread as a binary payload. A dense binary blob fails the
+    // relative bound long before the allowance matters, so this stays fail-closed for real
+    // binaries while a large proxy list with sparse damage imports normally.
+    let allowance = chars.saturating_div(4096).max(32);
     let sparse_large_text = chars >= 1024
         && line_breaks > 0
-        && forbidden <= 32
+        && forbidden <= allowance
         && forbidden.saturating_mul(200) <= chars;
     if !sparse_large_text {
         return Err(binary_source_error());

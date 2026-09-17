@@ -10,3 +10,8 @@
 *.swp
 *.swo
 *~
+
+# Local subscription dumps and configuration exports (contain live credentials)
+/nekotui-export-*.json
+
+/.workbuddy-ai
