@@ -1,7 +1,7 @@
 use crate::{
     backup::{
         BACKUP_APP, BACKUP_FORMAT, BACKUP_SCHEMA, BACKUP_VERSION, BackupGroup, BackupProfile,
-        BackupServer, BackupSubscription, ConfigBackupV1, parse_restore,
+        BackupServer, BackupSubscription, ConfigBackupV1, RestoreDocument, parse_restore,
     },
     catalog::CatalogHandle,
     event_hub::EventHub,
@@ -2639,7 +2639,12 @@ impl AppService {
             ));
         }
 
-        let (settings, plan) = parse_restore(text)?;
+        let document = parse_restore(text)?;
+        let RestoreDocument {
+            settings,
+            plan,
+            notes,
+        } = document;
         let current_group_id = plan.current_group_id;
         let restart_required = settings != self.inner.cfg.app_config;
         let previous_settings = self.inner.cfg.app_config.clone();
@@ -2685,6 +2690,12 @@ impl AppService {
                 ),
             )
             .await;
+        // A legacy portable export is converted rather than restored verbatim. Report what the
+        // adapter had to synthesize, skip or drop so a "successful" restore is never silently
+        // different from the file the operator selected.
+        for note in notes {
+            self.inner.events.log("info", note).await;
+        }
 
         Ok(ConfigImportResult {
             groups: restored.groups,

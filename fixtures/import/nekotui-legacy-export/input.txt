@@ -1,0 +1,143 @@
+{
+  "app": "nekotui",
+  "schema": "nekotui.config",
+  "version": 1,
+  "schema_version": 1,
+  "exported_at": "2026-09-05T05:50:54Z",
+  "settings": {
+    "socks_port": 1081,
+    "clash_api_port": 9098
+  },
+  "groups": [
+    {
+      "name": "Default"
+    },
+    {
+      "name": "sub-http.txt",
+      "subscription_url": "https://example.com/sub-http.txt",
+      "subscription_type": "http",
+      "servers": [
+        {
+          "name": "[NL] reality",
+          "type": "vless",
+          "address": "netraidly.ru",
+          "port": 40443,
+          "uuid": "4480161e-2c59-4d37-8736-675c9af32bf1",
+          "security": "reality",
+          "sni": "deepl.com",
+          "fingerprint": "qq",
+          "public_key": "fWzCKXwvMXaacsl1DdFb1vKQ9l9cTK1G7udqmaYHL0Y",
+          "short_id": "01d1bf2d4755d40c",
+          "flow": "xtls-rprx-vision"
+        },
+        {
+          "name": "[NL] reality",
+          "type": "vless",
+          "address": "netraidly.ru",
+          "port": 40443,
+          "uuid": "4480161e-2c59-4d37-8736-675c9af32bf1",
+          "security": "reality",
+          "sni": "deepl.com",
+          "fingerprint": "qq",
+          "public_key": "fWzCKXwvMXaacsl1DdFb1vKQ9l9cTK1G7udqmaYHL0Y",
+          "short_id": "01d1bf2d4755d40c",
+          "flow": "xtls-rprx-vision"
+        },
+        {
+          "name": "[US] ws",
+          "type": "vmess",
+          "address": "vmess.example.com",
+          "port": 443,
+          "uuid": "48ff2b70-e180-582f-8866-d9a2edeed5f5",
+          "security": "tls",
+          "sni": "vmess.example.com",
+          "network": "ws",
+          "path": "/ws",
+          "host": "cdn.example.com"
+        },
+        {
+          "name": "unsupported wg",
+          "type": "wireguard",
+          "address": "wg.example.com",
+          "port": 51820
+        }
+      ]
+    },
+    {
+      "name": "local-manual",
+      "subscription_url": "file:///tmp/local_manual.txt",
+      "subscription_type": "file",
+      "servers": [
+        {
+          "name": "ss-1",
+          "type": "ss",
+          "address": "ss.example.com",
+          "port": 8388,
+          "method": "aes-128-gcm",
+          "password": "ss-secret"
+        },
+        {
+          "name": "trojan-1",
+          "type": "trojan",
+          "address": "trojan.example.com",
+          "port": 443,
+          "password": "trojan-secret",
+          "sni": "trojan.example.com"
+        },
+        {
+          "name": "hy2-1",
+          "type": "hysteria2",
+          "address": "hy2.example.com",
+          "port": 443,
+          "password": "hy2-secret",
+          "sni": "hy2.example.com",
+          "obfs": "salamander",
+          "obfs_password": "obfs-secret"
+        },
+        {
+          "name": "unsupported xhttp",
+          "type": "vless",
+          "address": "xhttp.example.com",
+          "port": 443,
+          "uuid": "11111111-1111-1111-1111-111111111111",
+          "security": "tls",
+          "network": "xhttp"
+        }
+      ]
+    }
+  ],
+  "subscriptions": [
+    {
+      "name": "sub-http.txt",
+      "url": "https://example.com/sub-http.txt",
+      "type": "http"
+    },
+    {
+      "name": "local-manual",
+      "url": "file:///tmp/local_manual.txt",
+      "type": "file"
+    }
+  ],
+  "profiles": [
+    {
+      "name": "AllProxy",
+      "mode": "rule_based",
+      "final_outbound": "proxy",
+      "active": true,
+      "selected_group_name": "sub-http.txt",
+      "selected_server_key": "srv_2bg9vjtw17r39",
+      "rules": [
+        { "action": "direct", "kind": "domain", "value": "google.com", "enabled": true },
+        { "action": "direct", "kind": "process_name", "value": "mimo", "enabled": true },
+        { "action": "block", "kind": "package_name", "value": "ads.example", "enabled": false },
+        { "action": "direct", "kind": "regex", "value": "   ", "enabled": true }
+      ]
+    },
+    {
+      "name": "Default",
+      "mode": "global_proxy",
+      "final_outbound": "proxy",
+      "selected_group_name": "Default"
+    }
+  ]
+}

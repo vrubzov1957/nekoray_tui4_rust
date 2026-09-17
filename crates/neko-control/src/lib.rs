@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod diagnostics;
 pub mod event_hub;
 pub mod import_registry;
+mod legacy_backup;
 pub mod operation_registry;
 pub mod subscription_service;
 

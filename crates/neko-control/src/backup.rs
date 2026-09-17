@@ -141,15 +141,44 @@ impl ConfigBackupV1 {
     }
 }
 
-pub(crate) fn parse_restore(text: &str) -> Result<(AppConfig, ConfigRestorePlan), PublicError> {
-    let backup = serde_json::from_str::<ConfigBackupV1>(text).map_err(|error| {
+/// A validated full-restore document plus the conversion notes the caller should surface.
+///
+/// `notes` is empty for a native `ConfigBackupV1` document. It carries the compatibility adapter's
+/// observations for a legacy portable export so the operator learns what the conversion changed
+/// instead of silently receiving a partially different catalog.
+#[derive(Debug)]
+pub(crate) struct RestoreDocument {
+    pub settings: AppConfig,
+    pub plan: ConfigRestorePlan,
+    pub notes: Vec<String>,
+}
+
+pub(crate) fn parse_restore(text: &str) -> Result<RestoreDocument, PublicError> {
+    // Parse to `Value` first so a syntax error, an unsupported schema and a legacy document are
+    // reported as three distinct failures instead of one generic "not valid NekoTUI JSON v1".
+    let value = serde_json::from_str::<serde_json::Value>(text).map_err(|error| {
+        PublicError::new(
+            ErrorCode::ParseFailed,
+            "configuration backup is not valid JSON",
+        )
+        .detail(error.to_string())
+    })?;
+    if crate::legacy_backup::is_legacy_portable(&value) {
+        return crate::legacy_backup::parse_legacy_portable(&value);
+    }
+    let backup = serde_json::from_value::<ConfigBackupV1>(value).map_err(|error| {
         PublicError::new(
             ErrorCode::ParseFailed,
             "configuration backup is not valid NekoTUI JSON v1",
         )
         .detail(error.to_string())
     })?;
-    backup.into_restore()
+    let (settings, plan) = backup.into_restore()?;
+    Ok(RestoreDocument {
+        settings,
+        plan,
+        notes: Vec::new(),
+    })
 }
 
 #[cfg(test)]
@@ -161,5 +190,38 @@ mod tests {
         let error = parse_restore(r#"{"schema":1,"format":"nekotui-rs-json-v1"}"#)
             .expect_err("legacy export is not lossless enough for full restore");
         assert_eq!(error.code, ErrorCode::ParseFailed);
+    }
+
+    #[test]
+    fn syntax_error_is_reported_separately_from_an_unsupported_schema() {
+        let error = parse_restore("{ not json").expect_err("broken syntax");
+        assert_eq!(error.message, "configuration backup is not valid JSON");
+
+        let error = parse_restore(r#"{"app":"nekotui-rs","schema":"nekotui.config"}"#)
+            .expect_err("unsupported schema");
+        assert_eq!(
+            error.message,
+            "configuration backup is not valid NekoTUI JSON v1"
+        );
+    }
+
+    #[test]
+    fn legacy_portable_export_reaches_the_compatibility_adapter() {
+        let text = r#"{
+          "app": "nekotui",
+          "version": 1,
+          "settings": {"socks_port": 2081, "clash_api_port": 9098},
+          "groups": [{"name": "g", "servers": [{"name": "n", "type": "vless",
+            "address": "example.com", "port": 443, "uuid": "00000000-0000-0000-0000-000000000001"}]}],
+          "profiles": [{"name": "p", "mode": "global_proxy", "final_outbound": "proxy",
+            "active": true, "selected_group_name": "g"}]
+        }"#;
+        let document = parse_restore(text).expect("legacy portable export is restorable");
+        assert_eq!(document.settings.socks_port, 2081);
+        assert_eq!(document.settings.controller_port, 9098);
+        assert_eq!(document.plan.groups.len(), 1);
+        assert_eq!(document.plan.groups[0].servers.len(), 1);
+        assert_eq!(document.plan.profiles.len(), 1);
+        assert!(!document.notes.is_empty());
     }
 }
