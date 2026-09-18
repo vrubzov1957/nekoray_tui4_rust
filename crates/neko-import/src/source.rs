@@ -62,6 +62,8 @@ pub struct DecodedText {
     pub text: String,
     pub encoding: &'static str,
     pub sanitized_controls: usize,
+    /// Number of latin-1 mojibake runs restored to their original characters.
+    pub repaired_mojibake: usize,
 }
 
 /// Decode subscription/import bytes without treating common legacy text encodings or a sparse
@@ -106,6 +108,14 @@ pub fn decode_text_bytes(bytes: &[u8], limits: SourceLimits) -> Result<DecodedTe
         decode_legacy_text(bytes)?
     };
 
+    // A provider that serves UTF-8 through a single-byte decoder bakes the damage into the file:
+    // every byte of a multi-byte sequence survives as a `U+00xx` character. Restore those runs
+    // before the control census, otherwise the C1 characters they contain are read as binary
+    // damage and the whole source is refused.
+    let (text, repaired_mojibake) = match repair_latin1_mojibake(&text) {
+        Some(repaired) => repaired,
+        None => (text, 0),
+    };
     let (text, sanitized_controls) = sanitize_or_reject_controls(text)?;
     validate_source(&text, limits)?;
     tracing::debug!(
@@ -115,13 +125,96 @@ pub fn decode_text_bytes(bytes: &[u8], limits: SourceLimits) -> Result<DecodedTe
         decoded_bytes = text.len(),
         encoding,
         sanitized_controls,
+        repaired_mojibake,
         "import source decoded"
     );
     Ok(DecodedText {
         text,
         encoding,
         sanitized_controls,
+        repaired_mojibake,
     })
+}
+
+/// Reverse a latin-1 (ISO-8859-1) mis-decode of multi-byte UTF-8 text.
+///
+/// A provider that pipes UTF-8 bytes through a single-byte decoder turns each byte of a multi-byte
+/// sequence into the character with the same code point. A four-byte emoji such as `U+1F1F7`
+/// therefore arrives as the four characters `U+00F0`, `U+009F`, `U+0087`, `U+00B7`. The damage is
+/// exactly invertible: mapping the run back to bytes and re-running the UTF-8 decoder reproduces
+/// the original text.
+///
+/// The repair is deliberately narrow, in the spirit of ADR-0022 decision 5. It fires only on a
+/// maximal run of `U+0080..=U+00FF` characters that *contains at least one C1 control*
+/// (`U+0080..=U+009F`), because a C1 control cannot occur in legitimate text — its presence is
+/// proof that a single-byte decoder ran over UTF-8. A run that does not re-validate as UTF-8 is
+/// left untouched, so unrecoverable damage still falls through to the sanitizer rather than being
+/// guessed at. Runs that decode to a control character are rejected too, so the repair can never
+/// re-introduce the very bytes the sanitizer exists to remove.
+///
+/// Returns `None` when nothing was repaired, so the common clean path allocates nothing.
+fn repair_latin1_mojibake(text: &str) -> Option<(String, usize)> {
+    let mut out = String::with_capacity(text.len());
+    let mut run = String::new();
+    let mut repaired_runs = 0usize;
+    for ch in text.chars() {
+        if matches!(ch, '\u{80}'..='\u{FF}') {
+            run.push(ch);
+            continue;
+        }
+        if flush_mojibake_run(&mut run, &mut out) {
+            repaired_runs = repaired_runs.saturating_add(1);
+        }
+        out.push(ch);
+    }
+    if flush_mojibake_run(&mut run, &mut out) {
+        repaired_runs = repaired_runs.saturating_add(1);
+    }
+    if repaired_runs == 0 {
+        return None;
+    }
+    Some((out, repaired_runs))
+}
+
+/// Append one maximal `U+0080..=U+00FF` run to `out`, restored when the run is provably mojibake.
+/// Returns `true` when the run was restored instead of copied.
+fn flush_mojibake_run(run: &mut String, out: &mut String) -> bool {
+    if run.is_empty() {
+        return false;
+    }
+    let restored = restore_latin1_run(run);
+    if let Some(restored) = &restored {
+        out.push_str(restored);
+    } else {
+        out.push_str(run);
+    }
+    run.clear();
+    restored.is_some()
+}
+
+/// Decode one latin-1 mojibake run back to text, or `None` when the run is not provably mojibake.
+fn restore_latin1_run(run: &str) -> Option<String> {
+    if !run.chars().any(is_c1_control) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(run.len());
+    for ch in run.chars() {
+        bytes.push(u8::try_from(u32::from(ch)).ok()?);
+    }
+    let restored = std::str::from_utf8(&bytes).ok()?;
+    // The restored text must itself be free of forbidden controls. Without this the repair could
+    // hand the sanitizer a fresh control byte that the run's own C1 character was standing in for.
+    if restored
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+    {
+        return None;
+    }
+    Some(restored.to_owned())
+}
+
+const fn is_c1_control(ch: char) -> bool {
+    matches!(ch, '\u{80}'..='\u{9F}')
 }
 
 fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String, PublicError> {
@@ -241,17 +334,16 @@ fn sanitize_or_reject_controls(text: String) -> Result<(String, usize), PublicEr
     }
     let chars = text.chars().count().max(1);
     let line_breaks = text.bytes().filter(|&byte| byte == b'\n').count();
-    // The relative bound is the real guard: at most one damaged character per 200. The absolute
-    // allowance must scale with the document, otherwise a multi-megabyte subscription with a
-    // handful of damaged bytes is misread as a binary payload. A dense binary blob fails the
-    // relative bound long before the allowance matters, so this stays fail-closed for real
-    // binaries while a large proxy list with sparse damage imports normally.
-    let allowance = chars.saturating_div(4096).max(32);
-    let sparse_large_text = chars >= 1024
-        && line_breaks > 0
-        && forbidden <= allowance
-        && forbidden.saturating_mul(200) <= chars;
-    if !sparse_large_text {
+    // The relative bound is the only sound guard: damaged characters must stay a negligible
+    // fraction of the document, at most one per 200. An absolute cap cannot express that. A
+    // provider that bakes a single-byte decode of UTF-8 into its output produces thousands of
+    // damaged characters in a large list while still leaving the text 99.8% intact — a real
+    // 1.32 M character subscription carried 2,366 of them, and the old `chars / 4096` cap
+    // (322 here) rejected the whole file even though the relative bound passes it with a factor
+    // of 2.8 to spare. Dense binary fails the relative bound long before any cap could matter:
+    // a payload of repeated `0x01` is 100% controls, not 0.5%.
+    let sparse_text = chars >= 1024 && line_breaks > 0 && forbidden.saturating_mul(200) <= chars;
+    if !sparse_text {
         return Err(binary_source_error());
     }
     let sanitized = text
@@ -354,5 +446,75 @@ mod decode_tests {
     fn rejects_dense_binary_controls() {
         let raw = vec![0x01; 2048];
         assert!(decode_text_bytes(&raw, SourceLimits::default()).is_err());
+    }
+
+    /// The four bytes of `U+1F1F7` seen through a latin-1 decoder.
+    const MOJIBAKE_RU: &str = "\u{F0}\u{9F}\u{87}\u{B7}\u{F0}\u{9F}\u{87}\u{BA}";
+
+    #[test]
+    fn restores_latin1_mojibake_of_multi_byte_utf8() {
+        let raw = format!(
+            "vless://00000000-0000-0000-0000-000000000001@example.com:443#{MOJIBAKE_RU} node\n"
+        );
+        let decoded = decode_text_bytes(raw.as_bytes(), SourceLimits::default()).unwrap();
+        assert_eq!(decoded.repaired_mojibake, 1);
+        assert_eq!(decoded.sanitized_controls, 0);
+        assert!(decoded.text.contains("\u{1F1F7}\u{1F1FA} node"));
+    }
+
+    #[test]
+    fn a_latin1_run_without_a_c1_control_is_left_alone() {
+        // `é©` is a legal pair of latin-1 characters and its bytes happen to spell `U+0269`.
+        // Without a C1 control in the run there is no proof of mojibake, so nothing is restored.
+        let raw = "vless://00000000-0000-0000-0000-000000000001@example.com:443#Caf\u{E9}\u{A9}\n";
+        let decoded = decode_text_bytes(raw.as_bytes(), SourceLimits::default()).unwrap();
+        assert_eq!(decoded.repaired_mojibake, 0);
+        assert!(decoded.text.contains("Caf\u{E9}\u{A9}"));
+    }
+
+    #[test]
+    fn an_unrecoverable_c1_run_is_sanitized_not_guessed() {
+        // A lone C1 control has no bytes that re-validate as UTF-8, so the repair must decline and
+        // the sanitizer must still see it.
+        let mut raw = String::from(
+            "vless://00000000-0000-0000-0000-000000000001@example.com:443#name\u{9F}\n",
+        );
+        raw.push_str(&"a".repeat(2048));
+        raw.push('\n');
+        let decoded = decode_text_bytes(raw.as_bytes(), SourceLimits::default()).unwrap();
+        assert_eq!(decoded.repaired_mojibake, 0);
+        assert_eq!(decoded.sanitized_controls, 1);
+        assert!(decoded.text.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn proportional_c1_damage_in_a_large_document_is_not_binary() {
+        // The regression this guards: 2,366 C1 characters in 1.32 M characters (one per 558) were
+        // refused because the old absolute cap allowed only `chars / 4096`. The relative bound is
+        // the real test and it passes with room to spare.
+        let mut raw = String::new();
+        for index in 0..200 {
+            if index % 5 == 0 {
+                raw.push_str(
+                    "vless://00000000-0000-0000-0000-000000000001@example.com:443#tag\u{9F}\n",
+                );
+            } else {
+                raw.push_str(
+                    "vless://00000000-0000-0000-0000-000000000002@example.net:8443#plain-name-here\n",
+                );
+            }
+        }
+        assert!(raw.chars().count() > 12_000);
+        let decoded = decode_text_bytes(raw.as_bytes(), SourceLimits::default()).unwrap();
+        assert_eq!(decoded.sanitized_controls, 40);
+    }
+
+    #[test]
+    fn dense_c1_controls_are_still_rejected_after_the_repair() {
+        let mut raw = String::new();
+        for _ in 0..2048 {
+            raw.push('\u{9F}');
+        }
+        assert!(decode_text_bytes(raw.as_bytes(), SourceLimits::default()).is_err());
     }
 }

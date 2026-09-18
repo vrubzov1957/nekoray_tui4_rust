@@ -1,6 +1,6 @@
 use futures_util::StreamExt;
 use neko_domain::{ErrorCode, PublicError};
-use neko_import::source::{SourceLimits, decode_text_bytes};
+use neko_import::source::{DecodedText, SourceLimits, decode_text_bytes};
 use reqwest::redirect::Policy;
 use tokio_util::sync::CancellationToken;
 
@@ -143,7 +143,24 @@ pub async fn fetch_cancellable(
     }
 
     let decoded = decode_text_bytes(&body, SourceLimits::default())?;
+    log_decode_stage(&decoded);
     Ok((decoded.text, new_etag, new_lm))
+}
+
+/// Record the decode stage only when it changed the text, so an ordinary refresh logs nothing. The
+/// body is otherwise reduced to a `String` here and its decode metadata is dropped.
+fn log_decode_stage(decoded: &DecodedText) {
+    if decoded.repaired_mojibake == 0 && decoded.sanitized_controls == 0 {
+        return;
+    }
+    tracing::debug!(
+        target: "neko_import::pipeline",
+        stage = "subscription_decode",
+        encoding = decoded.encoding,
+        sanitized_controls = decoded.sanitized_controls,
+        repaired_mojibake = decoded.repaired_mojibake,
+        "subscription body decoded"
+    );
 }
 
 fn cancelled() -> PublicError {

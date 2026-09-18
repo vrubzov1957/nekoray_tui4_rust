@@ -13,5 +13,6 @@
 
 # Local subscription dumps and configuration exports (contain live credentials)
 /nekotui-export-*.json
+/tmp
 
 /.workbuddy-ai

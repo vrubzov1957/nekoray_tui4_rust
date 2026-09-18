@@ -881,22 +881,7 @@ impl AppService {
                 ));
             }
             let decoded = neko_import::source::decode_text_bytes(&bytes, SourceLimits::default())?;
-            let mut decode_warnings = Vec::new();
-            if decoded.encoding != "utf-8" {
-                decode_warnings.push(ImportWarning {
-                    code: "source_encoding_normalized".into(),
-                    message: format!("decoded import file as {}", decoded.encoding),
-                });
-            }
-            if decoded.sanitized_controls > 0 {
-                decode_warnings.push(ImportWarning {
-                    code: "source_controls_sanitized".into(),
-                    message: format!(
-                        "replaced {} sparse control byte(s) in otherwise textual input",
-                        decoded.sanitized_controls
-                    ),
-                });
-            }
+            let decode_warnings = source_decode_warnings(&decoded);
             let body = decoded.text;
             let label = requested_name.or_else(|| {
                 path.file_name()
@@ -3941,6 +3926,38 @@ fn process_path_basename(value: &str) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
+}
+
+/// Warnings for the source-decode stage of a file import. Kept out of the import entrypoint so the
+/// decode metadata is reported from one place instead of three inline branches.
+fn source_decode_warnings(decoded: &neko_import::source::DecodedText) -> Vec<ImportWarning> {
+    let mut warnings = Vec::new();
+    if decoded.encoding != "utf-8" {
+        warnings.push(ImportWarning {
+            code: "source_encoding_normalized".into(),
+            message: format!("decoded import file as {}", decoded.encoding),
+        });
+    }
+    if decoded.repaired_mojibake > 0 {
+        warnings.push(ImportWarning {
+            code: "repair_latin1_mojibake".into(),
+            message: format!(
+                "restored {} run(s) of text that a provider had passed through a single-byte \
+                 decoder",
+                decoded.repaired_mojibake
+            ),
+        });
+    }
+    if decoded.sanitized_controls > 0 {
+        warnings.push(ImportWarning {
+            code: "source_controls_sanitized".into(),
+            message: format!(
+                "replaced {} sparse control byte(s) in otherwise textual input",
+                decoded.sanitized_controls
+            ),
+        });
+    }
+    warnings
 }
 
 fn inbound_tag(value: &str) -> Option<String> {

@@ -637,6 +637,7 @@ mod tests {
             ("vless-opaque-base64", 1, 0),
             ("malformed-partial", 2, 1),
             ("aggregator-artifacts", 11, 2),
+            ("latin1-mojibake", 40, 0),
         ];
         for (name, valid, invalid) in cases {
             let preview = preview_text(&fixture(name), source(), SourceLimits::default())
@@ -749,6 +750,53 @@ mod tests {
                 .iter()
                 .any(|reason| reason.contains("Reality public key is missing"))
         );
+    }
+
+    /// A provider that pipes UTF-8 through a single-byte decoder bakes the damage into the file:
+    /// every byte of a multi-byte sequence survives as a `U+00xx` character. A real 1.32 M character
+    /// subscription arrived this way with 2,366 C1 controls inside its display names and was refused
+    /// as binary. The fixture reproduces the shape end to end: the decode stage must restore the
+    /// runs, the sanitizer must still catch the one run that cannot be restored, and every entry
+    /// must survive.
+    #[test]
+    fn latin1_mojibake_is_restored_before_the_control_census() {
+        let raw = fixture("latin1-mojibake");
+        let decoded = crate::source::decode_text_bytes(raw.as_bytes(), SourceLimits::default())
+            .expect("the mojibake fixture must decode instead of being refused as binary");
+        assert_eq!(decoded.encoding, "utf-8");
+        assert!(decoded.repaired_mojibake > 0);
+        assert_eq!(decoded.sanitized_controls, 1);
+
+        let preview = preview_text(&decoded.text, source(), SourceLimits::default())
+            .expect("the restored fixture must preview");
+        assert_eq!(preview.found, 40);
+        assert_eq!(preview.servers.len(), 40);
+        assert!(preview.invalid.is_empty());
+
+        // The flag emoji that a single-byte decoder had turned into eight latin-1 characters is
+        // restored to the two regional-indicator code points it was written as. `normalize_name`
+        // collapses such a pair into `[RU]`, which is only reachable if the repair ran first —
+        // the mojibake characters are not regional indicators and would have passed through as
+        // literal `ð`/C1 noise instead.
+        let restored = preview
+            .servers
+            .iter()
+            .find(|server| server.name.contains("synthetic-00"))
+            .expect("first fixture node");
+        assert!(
+            restored.name.starts_with("[RU]"),
+            "unexpected restored name: {:?}",
+            restored.name
+        );
+
+        // The one run that does not re-validate as UTF-8 is left to the sanitizer rather than
+        // guessed at, and the node is still importable.
+        let damaged = preview
+            .servers
+            .iter()
+            .find(|server| server.name.contains("synthetic-38"))
+            .expect("damaged fixture node");
+        assert!(damaged.name.contains('\u{FFFD}'));
     }
 
     fn transport_of(preview: &ImportPreview, name_suffix: &str) -> Option<neko_domain::Transport> {

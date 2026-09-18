@@ -213,6 +213,7 @@ def check_architecture_constants() -> None:
     xray_adr = read("docs/adr/ADR-0015-xray-indirect-fallback.md")
     dev_adr = read("docs/adr/ADR-0017-dev-recipe-is-direct-run.md")
     xhttp_adr = read("docs/adr/ADR-0023-typed-xhttp-transport.md")
+    mojibake_adr = read("docs/adr/ADR-0024-mojibake-restore-and-relative-control-gate.md")
     handbook = read("docs/architecture/implementation-foundation-handbook-v1.md")
     domain_server = read("crates/neko-domain/src/server.rs")
     xray_runtime = read("crates/neko-runtime/src/xray/mod.rs")
@@ -641,6 +642,19 @@ def check_architecture_constants() -> None:
             and '"type", "xhttp".into()' in read("crates/neko-import/src/export.rs")
             and "xhttpSettings" in xray_runtime
             and "xhttp transport cannot be rendered by sing-box" in compiler,
+        ),
+        (
+            "single-byte-decode mojibake is restored only on proof and the control gate stays relative",
+            "repair_latin1_mojibake" in source
+            and "restore_latin1_run" in source
+            and "is_c1_control" in source
+            and "let allowance = chars.saturating_div(4096).max(32);" not in source
+            and "forbidden.saturating_mul(200) <= chars" in source
+            and "repaired_mojibake" in source
+            and "repair_latin1_mojibake" in app
+            and "is_email_protection_placeholder" in importer
+            and "EMAIL_PROTECTION_PLACEHOLDER_MESSAGE" in importer
+            and "provider profile" in mojibake_adr,
         ),
         (
             "footer uses severity colors, dual core versions and terminal test counts",

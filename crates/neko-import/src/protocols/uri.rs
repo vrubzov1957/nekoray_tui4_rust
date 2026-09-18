@@ -19,6 +19,40 @@ pub fn parse_uri(input: &str, source: SourceMeta) -> Result<ServerDraft, String>
     parse_uri_with_warnings(input, source).map(|v| v.draft)
 }
 
+const EMAIL_PROTECTION_PLACEHOLDER_MESSAGE: &str = "invalid URI: the credential and address were replaced by Cloudflare's email-protection \
+     placeholder, so the link no longer names a server";
+
+/// Cloudflare's email-protection feature rewrites anything that looks like an email address into
+/// the literal placeholder `[email protected]`, with a non-breaking space between the two words.
+/// Applied to a share link it replaces the whole `credential@address` pair, so the credential and
+/// the address are both gone: the entry is a third-party *redaction*, not a provider mangling, and
+/// nothing on the line can restore either half.
+///
+/// This is worth detecting because the failure is otherwise reported as `invalid IPv6 address`
+/// from the URL parser, which describes the stray `[` and not the reason it is there. Measured on a
+/// real 4,784-entry subscription: 67 entries carried the placeholder, and a signature match against
+/// the healthy entries is not a sound recovery — 87 healthy lines shared the exact port/transport/
+/// path/host/sni tuple of a single placeholder line while naming 87 different servers, so the
+/// signature identifies a provider profile, not a node.
+fn is_email_protection_placeholder(input: &str) -> bool {
+    let mut compact = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if ch == ' ' || ch == '\u{a0}' {
+            continue;
+        }
+        compact.extend(ch.to_lowercase());
+    }
+    compact.contains("[emailprotected]")
+}
+
+fn invalid_uri_message(input: &str, error: url::ParseError) -> String {
+    if is_email_protection_placeholder(input) {
+        EMAIL_PROTECTION_PLACEHOLDER_MESSAGE.to_owned()
+    } else {
+        format!("invalid URI: {error}")
+    }
+}
+
 pub fn parse_uri_with_warnings(input: &str, source: SourceMeta) -> Result<ParsedDraft, String> {
     let raw = input.trim();
     if raw.is_empty() {
@@ -41,7 +75,7 @@ pub fn parse_uri_with_warnings(input: &str, source: SourceMeta) -> Result<Parsed
     } else if lower.starts_with("ss://") {
         parse_ss(&prepared, source)?
     } else {
-        let url = Url::parse(&prepared).map_err(|e| format!("invalid URI: {e}"))?;
+        let url = Url::parse(&prepared).map_err(|e| invalid_uri_message(&prepared, e))?;
         let scheme = url.scheme().to_ascii_lowercase();
         let query = query(&url);
         repaired_xray_tcp_http = xray_tcp_http_header(&query);
@@ -1003,6 +1037,39 @@ mod tests {
     #[test]
     fn rejects_unknown_transport() {
         assert!(transport_from_parts("quic", None, None, None, None).is_err());
+    }
+
+    /// Cloudflare's email protection replaces `credential@address` with a literal placeholder. The
+    /// URL parser then reports the stray `[` as an invalid IPv6 address, which names the symptom
+    /// rather than the cause.
+    #[test]
+    fn email_protection_placeholder_is_reported_with_its_actual_cause() {
+        for placeholder in [
+            "[email\u{a0}protected]",
+            "[email protected]",
+            "[emailprotected]",
+        ] {
+            let uri = format!("vless://{placeholder}:443?security=reality#node");
+            let error = parse_uri_with_warnings(&uri, source()).expect_err("must be rejected");
+            assert_eq!(
+                error, EMAIL_PROTECTION_PLACEHOLDER_MESSAGE,
+                "for {placeholder}"
+            );
+            assert!(!error.contains("IPv6"));
+        }
+    }
+
+    /// The placeholder check must stay narrow: an unclosed IPv6 bracket is the same parser failure
+    /// shape it intercepts, and it must still carry the parser's own message.
+    #[test]
+    fn an_ordinary_invalid_authority_keeps_the_parser_message() {
+        let error = parse_uri_with_warnings("vless://[2001:db8::1:443?security=tls#x", source())
+            .expect_err("must be rejected");
+        assert!(
+            error.starts_with("invalid URI:") && error.contains("IPv6"),
+            "unexpected message: {error}"
+        );
+        assert!(!error.contains("email-protection"));
     }
 
     #[test]
