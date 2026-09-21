@@ -55,3 +55,23 @@ jobs:
 
       - name: Check all targets
         run: cargo check --workspace --all-targets --locked
+
+      # The POSIX installer and packaging smokes are POSIX-only by design (`install.sh` rejects
+      # Windows and the just recipes run through `sh`). This keeps the PowerShell half of the
+      # packaging surface covered on the platform that actually executes it.
+      - name: Parse-check the PowerShell packaging scripts
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $failed = $false
+          foreach ($file in @('scripts/install.ps1', 'scripts/package.ps1', 'scripts/run-package.ps1')) {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file), [ref]$null, [ref]$errors) | Out-Null
+            if (@($errors).Count -gt 0) {
+              $errors | ForEach-Object { Write-Host "::error file=$file::$($_.Message)" }
+              $failed = $true
+            } else {
+              Write-Host "$file parses"
+            }
+          }
+          if ($failed) { exit 1 }

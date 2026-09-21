@@ -103,6 +103,25 @@ fn host_target() -> Result<&'static str> {
     }
 }
 
+/// Every Rust target the release pipeline can stage, paired with the stable platform directory it
+/// is published under (`dist/<platform>/`). This table is the single source of truth for the
+/// staging layout; `scripts/archive-release.py` carries the same pairs and the static verifier
+/// fails when the two tables disagree.
+const PLATFORM_TARGETS: &[(&str, &str)] = &[
+    ("x86_64-unknown-linux-gnu", "linux-amd64"),
+    ("aarch64-unknown-linux-gnu", "linux-arm64"),
+    ("x86_64-apple-darwin", "darwin-amd64"),
+    ("aarch64-apple-darwin", "darwin-arm64"),
+    ("x86_64-pc-windows-msvc", "windows-amd64"),
+];
+
+fn platform_for_target(target: &str) -> Result<&'static str> {
+    PLATFORM_TARGETS
+        .iter()
+        .find_map(|(candidate, platform)| (*candidate == target).then_some(*platform))
+        .ok_or_else(|| anyhow::anyhow!("no release platform mapping for target {target}"))
+}
+
 fn select_asset_target(tool: &str, target: &str, explicit_target: bool) -> String {
     let macos_major = host_macos_major();
     let selected = select_asset_target_for_macos_major(tool, target, explicit_target, macos_major);
@@ -369,12 +388,14 @@ fn generate_perf(count: usize) -> Result<()> {
 
 async fn package(target: Option<&str>) -> Result<()> {
     let target = target.unwrap_or(host_target()?);
+    let platform = platform_for_target(target)?;
     let sing_box = fetch_sing_box(Some(target)).await?;
     let xray = fetch_xray(Some(target)).await?;
-    let root = PathBuf::from(format!(
-        "dist/nekotui-{}-{target}",
-        env!("CARGO_PKG_VERSION")
-    ));
+    // The staging directory is named after the published platform, not the Rust triple or the
+    // workspace version: `scripts/archive-release.py`, the installers and the run-package recipe
+    // all address a bundle as `dist/<platform>/`, and the version travels separately in
+    // `dist/version.txt`.
+    let root = PathBuf::from("dist").join(platform);
     let native_host = target == host_target()?;
     if root.exists() {
         std::fs::remove_dir_all(&root)?;
@@ -438,7 +459,10 @@ async fn package(target: Option<&str>) -> Result<()> {
             std::fs::copy(name, root.join(name))?;
         }
     }
-    println!("package staged at {}", root.display());
+    println!(
+        "package staged at {} for target {target} (platform {platform})",
+        root.display()
+    );
     Ok(())
 }
 
@@ -471,7 +495,34 @@ async fn upstream_check() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Manifest, select_asset_target_for_macos_major};
+    use super::{
+        Manifest, PLATFORM_TARGETS, host_target, platform_for_target,
+        select_asset_target_for_macos_major,
+    };
+
+    #[test]
+    fn every_release_target_has_a_stable_platform_directory() {
+        assert_eq!(PLATFORM_TARGETS.len(), 5);
+        for (target, platform) in PLATFORM_TARGETS {
+            assert_eq!(platform_for_target(target).unwrap(), *platform);
+            assert!(
+                platform.split_once('-').is_some_and(|(os, arch)| {
+                    !os.is_empty() && matches!(arch, "amd64" | "arm64")
+                }),
+                "{platform} must be an <os>-<arch> directory name"
+            );
+        }
+    }
+
+    #[test]
+    fn the_host_target_always_has_a_platform_directory() {
+        assert!(platform_for_target(host_target().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn unsupported_targets_are_rejected_instead_of_staged_somewhere_unexpected() {
+        assert!(platform_for_target("riscv64gc-unknown-linux-gnu").is_err());
+    }
 
     #[test]
     fn upstream_manifests_deserialize_with_flat_target_keys() {

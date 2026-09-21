@@ -1,4 +1,10 @@
 #!/bin/sh
+# Network-free smoke for the generated Unix installer (`scripts/install.sh`).
+#
+# The mirror is built for the *host* platform, because `install.sh` derives the asset name from
+# `uname` and would otherwise request an archive this mirror never served. The service-definition
+# simulation is platform-aware for the same reason: `install.sh` checks a systemd unit on Linux and
+# a LaunchAgent plist on macOS.
 set -eu
 
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
@@ -6,7 +12,24 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/nekotui-install-test.XXXXXX")"
 cleanup() { rm -rf "$tmp"; }
 trap cleanup EXIT HUP INT TERM
 
-platform="linux-amd64"
+case "$(uname -s)" in
+    Darwin) os="darwin" ;;
+    Linux) os="linux" ;;
+    *) echo "install.sh smoke supports macOS and Linux only (got $(uname -s))" >&2; exit 1 ;;
+esac
+case "$(uname -m)" in
+    x86_64|amd64) arch="amd64" ;;
+    arm64|aarch64) arch="arm64" ;;
+    *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+platform="$os-$arch"
+
+# Must match `service_definition_exists` in scripts/install.sh.
+case "$os" in
+    darwin) unit="$tmp/home/Library/LaunchAgents/app.nekotui.nekotuid.plist" ;;
+    *) unit="$tmp/home/.config/systemd/user/nekotuid.service" ;;
+esac
+
 release_dir="$tmp/releases/latest/download"
 bundle="$tmp/nekotui-$platform"
 mkdir -p "$release_dir" "$bundle/bin" "$tmp/home" "$tmp/bin"
@@ -21,11 +44,15 @@ cat > "$bundle/nekotuid" <<'EOF_DAEMON'
 if [ -n "${NEKOTUI_TEST_LOG:-}" ]; then
     printf '%s\n' "$*" >> "$NEKOTUI_TEST_LOG"
 fi
+case "$(uname -s)" in
+    Darwin) unit="$HOME/Library/LaunchAgents/app.nekotui.nekotuid.plist" ;;
+    *) unit="$HOME/.config/systemd/user/nekotuid.service" ;;
+esac
 if [ "${1:-}" = "service" ] && [ "${2:-}" = "install" ]; then
-    mkdir -p "$HOME/.config/systemd/user"
-    printf 'fake unit\n' > "$HOME/.config/systemd/user/nekotuid.service"
+    mkdir -p "$(dirname "$unit")"
+    printf 'fake unit\n' > "$unit"
 elif [ "${1:-}" = "service" ] && [ "${2:-}" = "uninstall" ]; then
-    rm -f "$HOME/.config/systemd/user/nekotuid.service"
+    rm -f "$unit"
 fi
 printf 'nekotuid fake v0.1.2 daemon=%s\n' "${NEKOTUI_DAEMON_EXE:-}"
 EOF_DAEMON
@@ -69,8 +96,8 @@ printf '%s\n' "$output" | grep -Fq "sing=$tmp/app/versions/v0.1.2/bin/sing-box"
 
 # Simulate an older installed service definition. Reinstall must refresh it through the stable
 # launcher, so future version switches do not pin the service to an obsolete version directory.
-mkdir -p "$tmp/home/.config/systemd/user"
-printf 'old unit\n' > "$tmp/home/.config/systemd/user/nekotuid.service"
+mkdir -p "$(dirname "$unit")"
+printf 'old unit\n' > "$unit"
 : > "$tmp/service-calls.log"
 HOME="$tmp/home" \
 NEKOTUI_INSTALL_ROOT="$tmp/app" \
@@ -89,7 +116,7 @@ NEKOTUI_TEST_LOG="$tmp/service-calls.log" \
 sh "$tmp/install" --uninstall >/dev/null
 [ ! -e "$tmp/app" ]
 [ ! -e "$tmp/bin/nekotui" ]
-[ ! -e "$tmp/home/.config/systemd/user/nekotuid.service" ]
+[ ! -e "$unit" ]
 [ -f "$tmp/home/.config/nekotui/user-data" ]
 grep -Fxq 'service uninstall' "$tmp/service-calls.log"
 

@@ -4,6 +4,9 @@
 /target
 **/target/
 
+# Staged and archived release bundles (dist/<platform>/, dist/nekotui-<platform>.tar.gz)
+/dist
+
 # Editor / IDE
 .vscode/
 .idea/

@@ -21,6 +21,17 @@ ROOT = Path(__file__).resolve().parents[1]
 FAILURES: list[str] = []
 PASSES: list[str] = []
 
+# The five published platform directories. `tools/xtask/src/main.rs` owns this table and
+# `scripts/archive-release.py` mirrors it, because one is Rust and the other is Python; the release
+# bundle check below fails the moment the two disagree instead of shipping the wrong directory name.
+PLATFORM_TARGET_PAIRS = (
+    ("x86_64-unknown-linux-gnu", "linux-amd64"),
+    ("aarch64-unknown-linux-gnu", "linux-arm64"),
+    ("x86_64-apple-darwin", "darwin-amd64"),
+    ("aarch64-apple-darwin", "darwin-arm64"),
+    ("x86_64-pc-windows-msvc", "windows-amd64"),
+)
+
 
 def ok(name: str) -> None:
     PASSES.append(name)
@@ -232,6 +243,16 @@ def check_architecture_constants() -> None:
     release_workflow = release_path.read_text(encoding="utf-8") if release_path.exists() else ""
     install_sh = read("scripts/install.sh")
     install_ps1 = read("scripts/install.ps1")
+    install_smoke = read("scripts/test-install-sh.sh")
+    packaging_smoke = read("scripts/test-release-packaging.sh")
+    platform_sh = read("scripts/platform.sh")
+    package_sh = read("scripts/package.sh")
+    run_package = read("scripts/run-package.sh")
+    archive_release = read("scripts/archive-release.py")
+    package_ps1 = read("scripts/package.ps1")
+    run_package_ps1 = read("scripts/run-package.ps1")
+    native_path = ROOT / ".github/workflows/native.yml"
+    native_workflow = native_path.read_text(encoding="utf-8") if native_path.exists() else ""
 
     checks = [
         ("DB queue capacity 128", "DB_QUEUE_CAPACITY: usize = 128" in actor),
@@ -651,7 +672,7 @@ def check_architecture_constants() -> None:
             and "let allowance = chars.saturating_div(4096).max(32);" not in source
             and "forbidden.saturating_mul(200) <= chars" in source
             and "repaired_mojibake" in source
-            and "repair_latin1_mojibake" in app
+            and "repair_latin1_mojibake" in control
             and "is_email_protection_placeholder" in importer
             and "EMAIL_PROTECTION_PLACEHOLDER_MESSAGE" in importer
             and "provider profile" in mojibake_adr,
@@ -715,6 +736,74 @@ def check_architecture_constants() -> None:
             and "cargo deny check" in release_workflow
             and "bin/xray" in install_sh
             and "bin\\xray.exe" in install_ps1,
+        ),
+        (
+            "release bundles are addressed by platform and the two tables agree",
+            all(
+                f'("{target}", "{platform}")' in xtask
+                and f'"{target}": "{platform}"' in archive_release
+                for target, platform in PLATFORM_TARGET_PAIRS
+            )
+            and 'PathBuf::from("dist").join(platform)' in xtask
+            and "dist / platform" in archive_release
+            and "platform_for_target" in xtask
+            and "no release platform mapping for target" in xtask,
+        ),
+        (
+            "packaging refuses incomplete bundles and the smoke cannot destroy a real dist",
+            'REQUIRED_MEMBERS = ("nekotui", "nekotuid", "bin/sing-box", "bin/xray")'
+            in archive_release
+            and "verify_staging" in archive_release
+            and "nekotui-win-helper.exe" in archive_release
+            and 'work="$tmp/dist"' in packaging_smoke
+            and "verify-release-bundle.py" in packaging_smoke
+            and 'nekotui-$version-$target' not in packaging_smoke
+            and "nekotui-$platform" in packaging_smoke,
+        ),
+        (
+            "package recipes are platform addressed and run-package reuses the in-app switch",
+            "package:\n    sh scripts/package.sh" in justfile
+            and "package-macos:\n    sh scripts/package.sh macos" in justfile
+            and "package-linux:\n    sh scripts/package.sh linux" in justfile
+            and "package-windows:\n    sh scripts/package.sh windows" in justfile
+            and "package-target T:" in justfile
+            and "run-package:\n    sh scripts/run-package.sh" in justfile
+            and 'platform="$os-$arch"' in platform_sh
+            and 'MINGW*|MSYS*|CYGWIN*) os="windows"' in platform_sh
+            and "host-platform" in package_sh
+            and "dist/$platform" in run_package
+            and "platform.sh host-platform" in run_package
+            and "NEKOTUI_HOME" in run_package
+            and "NEKOTUI_DAEMON_EXE" in run_package
+            and "nekotui-package" in run_package
+            and "exec \"$ui\" \"$@\"" in run_package
+            and "--embedded" not in run_package
+            and "--remote" not in run_package,
+        ),
+        (
+            "release workflow records provenance and verifies the assembled bundle",
+            "NEKOTUI_GIT_COMMIT: ${{ github.sha }}" in release_workflow
+            and "NEKOTUI_DISTRIBUTION: release" in release_workflow
+            and "NEKOTUI_BUILD_DATE_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)" in release_workflow
+            and "python3 scripts/verify-release-bundle.py dist" in release_workflow
+            and "cargo run -p xtask --locked -- package --target" in release_workflow,
+        ),
+        (
+            "Windows packaging keeps a native entry point and a parse gate",
+            "nekotui-win-helper.exe" in package_ps1
+            and "target\\package-home" in run_package_ps1
+            and "Remove-Item Env:NEKOTUI_DAEMON_EXE" in run_package_ps1
+            and "bin\\sing-box.exe" in run_package_ps1
+            and "scripts/package.ps1" in native_workflow
+            and "scripts/run-package.ps1" in native_workflow
+            and "runner.os == 'Windows'" in native_workflow,
+        ),
+        (
+            "installer smoke runs on the host platform instead of assuming Linux",
+            'platform="linux-amd64"' not in install_smoke
+            and 'platform="$os-$arch"' in install_smoke
+            and "LaunchAgents/app.nekotui.nekotuid.plist" in install_smoke
+            and "systemd/user/nekotuid.service" in install_smoke,
         ),
         (
             "original-order projection avoids per-row UUID string allocation",

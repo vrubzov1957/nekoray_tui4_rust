@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
-"""Turn an xtask staged bundle into the stable GitHub release archive name."""
+"""Turn an xtask staged bundle into the stable GitHub release archive name.
+
+`xtask package --target <triple>` stages a complete bundle into `dist/<platform>/`.
+This script archives that directory as `dist/nekotui-<platform>.tar.gz` (or `.zip` for
+Windows) with `nekotui-<platform>` as the single top-level directory, which is exactly the
+layout the generated installers unpack. The platform table below mirrors `PLATFORM_TARGETS` in
+`tools/xtask/src/main.rs`; `scripts/verify-static.py` fails when the two tables drift apart.
+"""
 from __future__ import annotations
 
 import hashlib
-import shutil
 import re
 import sys
 import tarfile
@@ -18,6 +24,9 @@ PLATFORMS = {
     "aarch64-apple-darwin": "darwin-arm64",
     "x86_64-pc-windows-msvc": "windows-amd64",
 }
+# Members every bundle must carry. `scripts/install.sh` refuses a release missing any of the first
+# four, so an incomplete staging directory is rejected here instead of by end users.
+REQUIRED_MEMBERS = ("nekotui", "nekotuid", "bin/sing-box", "bin/xray")
 
 
 def workspace_version() -> str:
@@ -39,17 +48,43 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def verify_staging(source: Path, platform: str) -> None:
+    """Fail closed on an incomplete bundle before it becomes a published archive."""
+    suffix = ".exe" if platform.startswith("windows-") else ""
+    missing = [
+        f"{member}{suffix}"
+        for member in REQUIRED_MEMBERS
+        if not (source / f"{member}{suffix}").is_file()
+    ]
+    if platform.startswith("windows-") and not (source / "nekotui-win-helper.exe").is_file():
+        missing.append("nekotui-win-helper.exe")
+    if missing:
+        raise RuntimeError(f"{source} is incomplete; missing: {', '.join(missing)}")
+
+
 def main() -> int:
-    if len(sys.argv) != 2 or sys.argv[1] not in PLATFORMS:
+    if len(sys.argv) not in (2, 3) or sys.argv[1] not in PLATFORMS:
         choices = ", ".join(sorted(PLATFORMS))
-        print(f"usage: {Path(sys.argv[0]).name} <rust-target>\nsupported: {choices}", file=sys.stderr)
+        print(
+            f"usage: {Path(sys.argv[0]).name} <rust-target> [dist-dir]\n"
+            f"supported: {choices}\n"
+            f"dist-dir defaults to the repository 'dist' directory",
+            file=sys.stderr,
+        )
         return 2
     target = sys.argv[1]
     platform = PLATFORMS[target]
-    dist = ROOT / "dist"
-    source = dist / f"nekotui-{workspace_version()}-{target}"
+    dist = Path(sys.argv[2]) if len(sys.argv) == 3 else ROOT / "dist"
+    if not dist.is_absolute():
+        dist = ROOT / dist
+    source = dist / platform
     if not source.is_dir():
         print(f"staged package is missing: {source}", file=sys.stderr)
+        return 1
+    try:
+        verify_staging(source, platform)
+    except RuntimeError as error:
+        print(str(error), file=sys.stderr)
         return 1
 
     bundle_name = f"nekotui-{platform}"
@@ -69,8 +104,19 @@ def main() -> int:
         with tarfile.open(archive, "w:gz") as output:
             output.add(source, arcname=bundle_name, recursive=True)
 
-    print(f"created {archive.relative_to(ROOT)} sha256={sha256(archive)}")
+    print(
+        f"created {display(archive)} sha256={sha256(archive)} "
+        f"(version {workspace_version()})"
+    )
     return 0
+
+
+def display(path: Path) -> str:
+    """Prefer a repository-relative path, but stay usable for an out-of-tree dist directory."""
+    try:
+        return str(path.relative_to(ROOT))
+    except ValueError:
+        return str(path)
 
 
 if __name__ == "__main__":

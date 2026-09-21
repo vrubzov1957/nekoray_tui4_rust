@@ -28,7 +28,8 @@ just upstream-check
 just xray-check
 ```
 
-`just setup` runs `just upstreams`. `xtask package` always stages both `bin/sing-box` and `bin/xray`.
+`just setup` runs `just upstreams`. `xtask package` always stages both `bin/sing-box` and `bin/xray`
+into `dist/<platform>/`, and refuses to archive a bundle that is missing either of them.
 The current codebase consumes Xray as a deterministic auxiliary sidecar for the canonical Xray-only
 semantics that Rust currently preserves. sing-box remains the default and still owns the public
 SOCKS/TUN/routing/accounting plane. ADR-0015 records the deliberately incomplete boundary:
@@ -41,17 +42,50 @@ On a machine with Rust 1.98.1 and `just`:
 
 ```sh
 just verify
-just build-release
 just package
+just run-package
 ```
 
-For an explicit native target:
+`just package` builds the workspace in release mode and stages a complete bundle into
+`dist/<platform>/` for the host (`linux-amd64`, `linux-arm64`, `darwin-amd64`, `darwin-arm64`,
+`windows-amd64`). The staged directory is the runnable unit and contains exactly what the published
+archive expands to:
+
+```
+dist/darwin-arm64/
+├── nekotui
+├── nekotuid
+├── bin/sing-box
+├── bin/xray
+├── README.md
+└── THIRD_PARTY_NOTICES
+```
+
+Windows additionally carries `nekotui-win-helper.exe`. The workspace version is not part of the
+directory name; it lives in `dist/version.txt` once release metadata is generated.
+
+`just run-package` starts that staged bundle with its own `target/package-home`, mirroring `just dev`
+except that the binaries come from `dist/` instead of `target/debug/`. It selects no backend: the
+application prefers a compatible running daemon and otherwise owns the runtime in embedded mode, and
+the in-engine switch moves between the two. `just run-package doctor` runs the packaged
+non-interactive self-check.
+
+`package-macos`, `package-linux` and `package-windows` are host-OS-guarded aliases of `package`. For
+an explicit target:
 
 ```sh
 just package-target x86_64-apple-darwin
 ```
 
-The package stage verifies the exact external runtime artifact before copying it into `dist/`.
+The package stage verifies the exact external runtime artifact before copying it into `dist/`, and
+`scripts/archive-release.py` refuses to archive a bundle that is missing the application binaries or
+either runtime. Windows hosts without Git Bash (and therefore without the `sh` that the recipes run
+under) can use the native entry points directly:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
+powershell -NoProfile -File scripts\run-package.ps1
+```
 
 ## Manual GitHub Actions gates
 
@@ -61,11 +95,13 @@ The repository contains four manual-only workflows:
   parser/store/API-control/TUI test lanes, Clippy, rustdoc, pinned `cargo-deny 0.20.2`, installer
   smoke and release-packaging smoke;
 - **Native platform matrix (manual)**: native build/test/check on Linux amd64/arm64, macOS
-  Intel/Apple Silicon and Windows amd64;
+  Intel/Apple Silicon and Windows amd64, plus a PowerShell parse check of the installer and
+  packaging scripts on the Windows runner;
 - **Extended verification (manual)**: upstream runtime-manifest verification, dependency policy,
   the 100k-row TUI performance fixture and installer/package smokes;
 - **Release build (manual)**: full preflight, five native release packages, verified sing-box +
-  Xray staging, stable archives, checksums/installers and one aggregate release bundle.
+  Xray staging into `dist/<platform>/`, stable archives, checksums/installers, assembled-bundle
+  verification and one aggregate release bundle.
 
 All external GitHub Actions used by these workflows are pinned to full commit SHAs. Normal jobs
 have `contents: read`; only the explicitly requested draft-publication job receives
@@ -84,11 +120,18 @@ The default (`publish_draft=false`) only produces workflow artifacts. It perform
 2. static verifier + full Rust preflight + pinned `cargo-deny` + release-packaging smoke;
 3. native builds for Linux amd64/arm64, macOS amd64/arm64 and Windows amd64;
 4. Linux release builds inside Ubuntu 20.04 containers to retain the handbook glibc 2.31 baseline;
-5. verified sing-box + Xray staging through `xtask package`;
-6. stable archive naming (`nekotui-linux-amd64.tar.gz`, etc.);
+5. verified sing-box + Xray staging through `xtask package` into `dist/<platform>/`;
+6. stable archive naming (`nekotui-linux-amd64.tar.gz`, etc.) from the staged platform directory;
 7. assembly of `version.txt`, `checksums.txt`, Unix `install`/`install.sh` and Windows
    `install.ps1`;
-8. upload of a single `release-bundle-vX.Y.Z` workflow artifact.
+8. validation of the assembled bundle with `scripts/verify-release-bundle.py` — one top-level
+   `nekotui-<platform>` directory per archive, the required members inside it, and a `checksums.txt`
+   that covers exactly the published assets with matching digests;
+9. upload of a single `release-bundle-vX.Y.Z` workflow artifact.
+
+Release binaries are compiled with `NEKOTUI_GIT_COMMIT`, `NEKOTUI_DISTRIBUTION` and a per-job
+`NEKOTUI_BUILD_DATE_UTC`, which `crates/neko-domain/src/build_meta.rs` bakes in at compile time, so a
+downloaded artifact can report its real provenance instead of `unknown`/`dev`.
 
 Setting the manual input `publish_draft=true` adds one final, explicitly privileged job that creates
 or updates a **draft** GitHub Release and uploads the complete bundle. There is still no automatic
@@ -147,10 +190,20 @@ sh scripts/test-install-sh.sh
 sh scripts/test-release-packaging.sh
 ```
 
-The installer smoke builds a fake local release mirror, verifies checksums, exercises the documented `curl | bash`
-pipeline (the POSIX `curl | sh` form uses the same script), installs a versioned bundle containing both application binaries and both runtime executables, verifies the
-stable daemon launcher contract, refreshes a simulated pre-existing service definition, uninstalls, and confirms user
-config is preserved. The release-packaging smoke stages all five fake target bundles, asserts each archive contains
-`nekotuid`, archives them with the same script used by Actions, generates installer/checksum metadata, validates the
-baked repository installer sentinel, and cleans its artifacts. PowerShell syntax/install smoke must run on a Windows
-native runner before stable publication.
+The installer smoke builds a fake local release mirror **for the host platform**, because
+`install.sh` derives the asset name from `uname`; it verifies checksums, exercises the documented
+`curl | bash` pipeline (the POSIX `curl | sh` form uses the same script), installs a versioned bundle
+containing both application binaries and both runtime executables, verifies the stable daemon
+launcher contract, refreshes a simulated pre-existing service definition (systemd on Linux,
+LaunchAgent on macOS), uninstalls, and confirms user config is preserved.
+
+The release-packaging smoke stages all five platform bundles into a temporary directory — never into
+the repository `dist/` — archives them with the same script used by Actions, generates
+installer/checksum metadata, validates the baked repository installer sentinel, runs the shared
+`scripts/verify-release-bundle.py` content contract, and then installs the generated bundle through
+the generated installer from a local `file://` mirror. That last step is the only check that ties the
+archive name, the archive's inner directory and the installer's asset resolution together.
+
+PowerShell syntax is parse-checked on a Windows runner by the native platform matrix.
+PowerShell install-execution smoke must still run on a Windows native runner before stable
+publication.

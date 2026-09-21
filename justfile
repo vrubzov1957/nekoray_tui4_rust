@@ -1,5 +1,11 @@
 set shell := ["sh", "-cu"]
 
+# On Windows the recipes below run through `sh` too (Git Bash / MSYS), which `just dev` already
+# requires because the run path is `scripts/run-dev.sh`. Hosts without `sh` can use the native
+# PowerShell entry points for the two packaging operations instead:
+#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
+#   powershell -NoProfile -File scripts\run-package.ps1
+
 _default:
     @just --list
 
@@ -107,19 +113,36 @@ generate-perf:
 doctor-dev: upstreams
     NEKOTUI_HOME=target/dev-home NEKOTUI_SING_BOX=target/nekotui-tools/bin/sing-box NEKOTUI_XRAY=target/nekotui-tools/bin/xray cargo run -p nekotui --locked -- doctor
 
+# Stage a complete release bundle for this host into dist/<platform>/
 package:
-    cargo build --workspace --release --locked
-    cargo run -p xtask --locked -- package
+    sh scripts/package.sh
 
+# Stage a bundle for an explicit Rust target triple (cross-compile aware)
 package-target T:
     cargo build --workspace --release --locked --target {{T}}
     cargo run -p xtask --locked -- package --target {{T}}
 
+# Same as `package`, but refuse to run unless the host is macOS
+package-macos:
+    sh scripts/package.sh macos
+
+# Same as `package`, but refuse to run unless the host is Linux
+package-linux:
+    sh scripts/package.sh linux
+
+# Same as `package`, but refuse to run unless the host is Windows
+package-windows:
+    sh scripts/package.sh windows
+
+# Run the staged bundle for this host (packaged counterpart of `dev`)
+run-package:
+    sh scripts/run-package.sh
+
+# Full local release preflight: verify the workspace, then stage a bundle
 release-check:
     just verify
-    just build-release
     just package
 
 clean:
     cargo clean
-    rm -rf dist target/nekotui-tools
+    rm -rf dist target/nekotui-tools target/nekotui-package target/package-home

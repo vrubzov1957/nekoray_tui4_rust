@@ -16,9 +16,20 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: manual-release-${{ github.ref }}
+  cancel-in-progress: false
+
+# `crates/neko-domain/src/build_meta.rs` reads these through `option_env!`, so they are baked in at
+# compile time and cargo tracks them as build dependencies. Without them a release binary reports
+# `git_commit: unknown` and `distribution: dev`, which is exactly the wrong provenance for an
+# artifact users download. `NEKOTUI_BUILD_DATE_UTC` is added per build job because it is a
+# timestamp and cannot live in a static env block.
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  NEKOTUI_GIT_COMMIT: ${{ github.sha }}
+  NEKOTUI_DISTRIBUTION: release
 
 jobs:
   preflight:
@@ -102,6 +113,9 @@ jobs:
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.98.1
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Record build metadata
+        shell: bash
+        run: echo "NEKOTUI_BUILD_DATE_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
       - name: Build native release binaries
         shell: bash
         run: |
@@ -155,6 +169,9 @@ jobs:
         run: |
           rustup toolchain install 1.98.1 --profile minimal
           rustup default 1.98.1
+      - name: Record build metadata
+        shell: bash
+        run: echo "NEKOTUI_BUILD_DATE_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
       - name: Build native release binaries
         run: cargo build --workspace --release --locked --target "${{ matrix.target }}"
       - name: Stage verified runtimes and archive bundle
@@ -188,6 +205,9 @@ jobs:
       - name: Prepare checksums and installers
         shell: bash
         run: sh scripts/prepare-release-metadata.sh "$GITHUB_REPOSITORY" "${{ inputs.version }}" dist
+      - name: Verify the assembled bundle
+        shell: bash
+        run: python3 scripts/verify-release-bundle.py dist
       - name: Upload complete release bundle
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

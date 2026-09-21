@@ -1,0 +1,38 @@
+#!/bin/sh
+# Build the release binaries and stage a complete bundle into `dist/<platform>/`.
+#
+#   sh scripts/package.sh            # host platform
+#   sh scripts/package.sh macos      # explicit OS family; the CPU comes from the host
+#   sh scripts/package.sh linux
+#   sh scripts/package.sh windows
+#
+# The staged directory carries everything the application needs at runtime: `nekotui`,
+# `nekotuid`, the Windows TUN helper on Windows, and the digest-verified sing-box + Xray pair in
+# `bin/`. Cross-compiling to another OS needs a real toolchain, so that stays on
+# `just package-target <rust-triple>`.
+set -eu
+
+root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+cd "$root"
+
+requested="${1:-host}"
+host_os="$(sh scripts/platform.sh host-os)"
+if [ "$requested" != "host" ] && [ "$requested" != "$host_os" ]; then
+    echo "package: $requested requested but this host is $host_os" >&2
+    echo "cross-OS packaging needs a real toolchain; use: just package-target <rust-triple>" >&2
+    exit 2
+fi
+
+platform="$(sh scripts/platform.sh host-platform)"
+
+# Native build on purpose: no `--target` keeps cargo's shared target directory and the
+# incremental cache, and `xtask package` resolves the same host triple itself.
+cargo build --workspace --release --locked
+cargo run -p xtask --locked -- package
+
+if [ ! -x "dist/$platform/nekotui" ] && [ ! -f "dist/$platform/nekotui.exe" ]; then
+    echo "packaging did not produce a runnable dist/$platform bundle" >&2
+    exit 1
+fi
+
+echo "release bundle staged in dist/$platform (run it with: just run-package)"
