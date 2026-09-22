@@ -166,13 +166,16 @@ fn absolute_without_io(path: PathBuf) -> Result<PathBuf, PublicError> {
         .map_err(io_error)
 }
 
+/// Restrict a NekoTUI-owned directory to the current user where the platform supports it. Shared by
+/// every writer that may have to re-create a directory outside startup, so permissions never depend
+/// on which module happened to create it.
 #[cfg(unix)]
-fn set_private_dir(path: &Path) -> Result<(), PublicError> {
+pub(crate) fn set_private_dir(path: &Path) -> Result<(), PublicError> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(io_error)
 }
 #[cfg(not(unix))]
-fn set_private_dir(_path: &Path) -> Result<(), PublicError> {
+pub(crate) fn set_private_dir(_path: &Path) -> Result<(), PublicError> {
     Ok(())
 }
 fn io_error(err: std::io::Error) -> PublicError {

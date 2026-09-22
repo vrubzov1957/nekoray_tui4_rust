@@ -1,9 +1,10 @@
 #!/bin/sh
 # Launch the staged release bundle for the current platform.
 #
-# This is the packaged counterpart of `just dev`: the same application, but the binaries come from
-# `dist/<platform>/` (the release build) instead of `target/debug/`. The script deliberately does
-# not select a backend. `nekotui` started without flags prefers a compatible running daemon and
+# This runs the release build from `dist/<platform>/` instead of the development build in
+# `target/debug/`, and it deliberately behaves exactly like an installed release: the platform's own
+# application directories hold the state, and the daemon/embedded choice is made in-app. The script
+# selects no backend. `nekotui` started without flags prefers a compatible running daemon and
 # otherwise owns the runtime in embedded mode, and the in-app Engine switch moves between the two
 # while the TUI is running, so an external daemon flag here would only fight that logic.
 set -eu
@@ -37,40 +38,24 @@ for required in "$ui" "$daemon" "$sing_box" "$xray"; do
     fi
 done
 
-# A packaged run gets its own home so it never mixes state with `just dev` or with an installed
-# release. NEKOTUI_HOME is the only value the application truly needs: the bundled sing-box and
-# Xray are discovered next to the binaries, and the daemon/embedded choice is made in-app.
-package_home="$root/target/package-home"
-
-export NEKOTUI_HOME="$package_home"
+# A packaged run stores its catalog, configuration and logs in the platform's own application
+# directories, exactly like an installed release: `~/Library/Application Support/NekoTUI` and
+# `~/Library/Logs/NekoTUI` on macOS, the `$XDG_CONFIG_HOME`/`$XDG_DATA_HOME`/`$XDG_STATE_HOME`
+# triple on Linux, `%APPDATA%\NekoTUI` and `%LOCALAPPDATA%\NekoTUI` on Windows. Nothing is written
+# into the build tree, so the state survives `rm -rf target` and `just clean`. (`just dev` keeps its
+# deliberately disposable `target/dev-home` sandbox instead.) An inherited `NEKOTUI_HOME` from a dev
+# shell would silently reintroduce the build-tree home, so it is cleared rather than merely unset
+# for the child.
+unset NEKOTUI_HOME || true
 export NEKOTUI_SING_BOX="$sing_box"
 export NEKOTUI_XRAY="$xray"
 
-# ADR-0018: a service installed from this bundle must register a stable entrypoint instead of a
-# path inside `dist/`, which the next `just package` replaces. The launcher therefore lives under
-# `target/` and pins both the packaged daemon and the packaged home.
-#
-# Windows takes the other branch: `nekotuid.exe` is already a sibling of `nekotui.exe`, so daemon
-# discovery succeeds on its own and an inherited `NEKOTUI_DAEMON_EXE` from an earlier dev shell
-# would only point at a path this bundle does not own.
-case "$(uname -s)" in
-    Darwin|Linux)
-        launcher="$root/target/nekotui-package/bin/nekotuid"
-        mkdir -p "$(dirname -- "$launcher")"
-        home_escaped="$(printf '%s' "$package_home" | sed "s/'/'\\''/g")"
-        daemon_escaped="$(printf '%s' "$daemon" | sed "s/'/'\\''/g")"
-        cat > "$launcher" <<LAUNCHER
-#!/bin/sh
-set -eu
-export NEKOTUI_HOME='$home_escaped'
-exec '$daemon_escaped' "\$@"
-LAUNCHER
-        chmod 0755 "$launcher"
-        export NEKOTUI_DAEMON_EXE="$launcher"
-        ;;
-    *)
-        unset NEKOTUI_DAEMON_EXE || true
-        ;;
-esac
+# The packaged daemon needs no launcher wrapper: it is a sibling of `nekotui`, it discovers the
+# bundled sing-box/Xray in the bundle's own `bin/` directory, and it resolves the same platform
+# application directories on its own. Registering the bundle's `nekotuid` directly also keeps a
+# service installed from a packaged run working after the build tree is removed, which a launcher
+# generated under `target/` could not. An inherited `NEKOTUI_DAEMON_EXE` from an earlier dev shell
+# would only point at a path this bundle does not own, so it is cleared.
+unset NEKOTUI_DAEMON_EXE || true
 
 exec "$ui" "$@"

@@ -773,12 +773,21 @@ def check_architecture_constants() -> None:
             and "host-platform" in package_sh
             and "dist/$platform" in run_package
             and "platform.sh host-platform" in run_package
-            and "NEKOTUI_HOME" in run_package
             and "NEKOTUI_DAEMON_EXE" in run_package
-            and "nekotui-package" in run_package
+            and "nekotui-package" not in run_package
             and "exec \"$ui\" \"$@\"" in run_package
             and "--embedded" not in run_package
             and "--remote" not in run_package,
+        ),
+        (
+            "packaged runs keep state in the platform application directories, not the build tree",
+            "target/package-home" not in run_package
+            and "target/package-home" not in run_package_ps1
+            and "unset NEKOTUI_HOME" in run_package
+            and "Remove-Item Env:NEKOTUI_HOME" in run_package_ps1
+            and "unset NEKOTUI_DAEMON_EXE" in run_package
+            and "Remove-Item Env:NEKOTUI_DAEMON_EXE" in run_package_ps1
+            and "target/dev-home" in run_dev,
         ),
         (
             "release workflow records provenance and verifies the assembled bundle",
@@ -791,7 +800,7 @@ def check_architecture_constants() -> None:
         (
             "Windows packaging keeps a native entry point and a parse gate",
             "nekotui-win-helper.exe" in package_ps1
-            and "target\\package-home" in run_package_ps1
+            and "Remove-Item Env:NEKOTUI_HOME" in run_package_ps1
             and "Remove-Item Env:NEKOTUI_DAEMON_EXE" in run_package_ps1
             and "bin\\sing-box.exe" in run_package_ps1
             and "scripts/package.ps1" in native_workflow

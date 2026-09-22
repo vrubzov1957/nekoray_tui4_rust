@@ -145,4 +145,4 @@ release-check:
 
 clean:
     cargo clean
-    rm -rf dist target/nekotui-tools target/nekotui-package target/package-home
+    rm -rf dist target/nekotui-tools target/nekotui-package target/package-home target/dev-home

@@ -89,6 +89,14 @@ impl AppConfig {
 
     pub fn store(&self, paths: &AppPaths) -> Result<(), PublicError> {
         let path = paths.config_file();
+        // `store` is also reached long after startup — an explicit JSON export re-reads the settings
+        // to embed them in the backup — so the configuration directory is re-created here instead of
+        // failing with `ENOENT` once it is gone (for example after the state directory was removed
+        // underneath a running process).
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(io_error)?;
+            crate::paths::set_private_dir(parent)?;
+        }
         let tmp = path.with_extension("json.tmp");
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| {
             PublicError::new(ErrorCode::Internal, "config serialization failed")
@@ -120,4 +128,56 @@ fn unix_ms() -> i64 {
 fn io_error(err: std::io::Error) -> PublicError {
     PublicError::new(ErrorCode::IoError, "config filesystem operation failed")
         .detail(err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_paths(label: &str) -> (AppPaths, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("nekotui-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            state_dir: root.join("state"),
+            runtime_dir: root.join("runtime"),
+            log_dir: root.join("logs"),
+        };
+        (paths, root)
+    }
+
+    /// A long-running process re-reads the settings during an explicit JSON export, which is the
+    /// only reason `store` can be reached after the configuration directory disappeared. It must
+    /// re-create the directory instead of failing with `ENOENT`.
+    #[test]
+    fn store_recreates_a_missing_configuration_directory() {
+        let (paths, root) = scratch_paths("config-store-missing-dir");
+        assert!(!paths.config_dir.exists());
+
+        AppConfig::default()
+            .store(&paths)
+            .expect("store must create its own configuration directory");
+
+        assert!(paths.config_file().exists());
+        let restored =
+            AppConfig::load_or_create(&paths).expect("the freshly stored config must load again");
+        assert_eq!(restored, AppConfig::default());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The same path is hit when a running process loses its whole state directory: `load_or_create`
+    /// quarantines nothing here, it simply writes a fresh default configuration.
+    #[test]
+    fn load_or_create_rebuilds_a_default_configuration_after_the_directory_is_removed() {
+        let (paths, root) = scratch_paths("config-load-recreate");
+        AppConfig::default().store(&paths).expect("seed config");
+        std::fs::remove_dir_all(&paths.config_dir).expect("remove config dir");
+
+        let config = AppConfig::load_or_create(&paths).expect("default config must be recreated");
+
+        assert_eq!(config, AppConfig::default());
+        assert!(paths.config_file().exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -44,10 +44,11 @@ There was also no way to run a packaged bundle locally: `just dev` always rebuil
    selects no backend: `nekotui` started without flags prefers a compatible running daemon
    discovered through `NEKOTUI_HOME/daemon.json` and otherwise owns the runtime in embedded mode,
    and the in-app Engine switch performs the transition. There is deliberately no external
-   daemon/embedded flag, because that switch already lives in the application. The packaged run uses
-   its own `target/package-home`, and ADR-0018's stable launcher is recreated under
-   `target/nekotui-package/bin/` so a service installed from a staged bundle never points into
-   `dist/`, which the next `just package` replaces.
+   daemon/embedded flag, because that switch already lives in the application. The packaged run
+   originally used its own `target/package-home`, with ADR-0018's stable launcher recreated under
+   `target/nekotui-package/bin/`; **ADR-0026 supersedes that half of this decision**, because state
+   under `target/` did not survive a build-tree removal. The packaged run now clears `NEKOTUI_HOME`
+   and `NEKOTUI_DAEMON_EXE` and uses the platform application directories.
 5. Windows: the `just` recipes run through `sh` exactly as `just dev` already requires (Git Bash /
    MSYS). `scripts/package.ps1` and `scripts/run-package.ps1` are native entry points for hosts
    without `sh`, and the native platform matrix parse-checks every PowerShell script on a Windows

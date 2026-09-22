@@ -8,7 +8,7 @@ use neko_domain::{OperationKind, OperationState};
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph},
 };
@@ -143,35 +143,155 @@ fn render_server_panel(frame: &mut Frame, state: &mut UiState, area: Rect) {
     state.rows_formatted_this_frame = formatted;
 }
 
+/// Runtime ownership of the title row. One branch paints one surface plus one accent, and the
+/// right-side virtual controls borrow that accent so the header reads as a single mode instead of
+/// mixing a mode surface with fixed per-button colours.
+#[derive(Clone, Copy)]
+struct HeaderMode {
+    marker: &'static str,
+    label: &'static str,
+    accent: Color,
+    surface: Color,
+    /// True while no plane owns the runtime, so the surface is the neutral gray one. There is no
+    /// mode colour to borrow then and the controls fall back to their own defaults.
+    neutral: bool,
+}
+
+/// What a right-side control says about the runtime, which decides how an inactive one is painted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControlKind {
+    /// A plain on/off toggle (`System SOCKS`, `TUN`). An off toggle is an ordinary option rather
+    /// than a missing feature, so it keeps white text and only takes a colour once it is on.
+    Toggle,
+    /// An installed-state readout (`Service`, `Engine`). Its text follows the header mode colour,
+    /// because it describes how the mode is being served rather than which mode is selected.
+    Status,
+}
+
+impl HeaderMode {
+    /// `(key glyph, label)` colours for one runtime control. An active control always borrows the
+    /// mode accent; inactive controls differ by kind, because an off toggle is still a usable option
+    /// while an uninstalled service is not.
+    fn control_style(self, kind: ControlKind, active: bool) -> (Color, Color) {
+        match (kind, active) {
+            (_, true) => {
+                let accent = self.active_accent(kind);
+                (accent, accent)
+            }
+            (ControlKind::Toggle, false) => (theme::HEADER_MUTED, theme::HEADER_TEXT),
+            (ControlKind::Status, false) => (theme::MUTED, theme::MUTED),
+        }
+    }
+
+    /// Colour of an active control. `Service`/`Engine` read as "running" in green on the neutral
+    /// gray header, where the header itself has no mode colour; a toggle can only be active while
+    /// its own mode owns the header, but keeps a white fallback rather than a gray accent.
+    fn active_accent(self, kind: ControlKind) -> Color {
+        match (self.neutral, kind) {
+            (true, ControlKind::Status) => theme::GREEN,
+            (true, ControlKind::Toggle) => theme::HEADER_TEXT,
+            (false, _) => self.accent,
+        }
+    }
+}
+
+// Effective header state follows the Go reference and handbook §15.7. Persisted/applied intent
+// alone never paints the UI as connected: a plane must also be observed ready.
+fn header_mode(state: &UiState) -> HeaderMode {
+    if state.tun_active() {
+        HeaderMode {
+            marker: "●",
+            label: "TUN",
+            accent: theme::RED,
+            surface: theme::HEADER_TUN_SURFACE,
+            neutral: false,
+        }
+    } else if state.system_proxy_active() {
+        HeaderMode {
+            marker: "●",
+            label: "SYSTEM",
+            accent: theme::BLUE,
+            surface: theme::HEADER_SYSTEM_SURFACE,
+            neutral: false,
+        }
+    } else if state.primary_active() {
+        HeaderMode {
+            marker: "●",
+            label: "SOCKS",
+            accent: theme::GREEN,
+            surface: theme::HEADER_SOCKS_SURFACE,
+            neutral: false,
+        }
+    } else if state.selected_id.is_some() {
+        HeaderMode {
+            marker: "◆",
+            label: "SERVER SELECTED",
+            accent: theme::BLUE,
+            surface: theme::HEADER_IDLE_SURFACE,
+            neutral: true,
+        }
+    } else {
+        HeaderMode {
+            marker: "○",
+            label: "RUNTIME OFF",
+            accent: theme::HEADER_MUTED,
+            surface: theme::HEADER_IDLE_SURFACE,
+            neutral: true,
+        }
+    }
+}
+
+/// Right-side runtime controls. Every label keeps the same bracketed `Thing: [state]` shape so the
+/// row scans uniformly, and the colour is decided by `HeaderMode` rather than per button. The
+/// arguments are the owning `UiState` predicates rather than the state itself, which keeps the
+/// label/active contract unit-testable without a full bootstrap fixture.
+fn runtime_buttons(
+    system_proxy_active: bool,
+    tun_active: bool,
+    service_installed: bool,
+    backend: neko_domain::BackendMode,
+) -> Vec<(&'static str, String, bool, ControlKind)> {
+    let mut buttons = vec![
+        (
+            "o",
+            "System SOCKS".to_owned(),
+            system_proxy_active,
+            ControlKind::Toggle,
+        ),
+        ("t", "TUN".to_owned(), tun_active, ControlKind::Toggle),
+        (
+            "d",
+            if service_installed {
+                "Service: [installed]".to_owned()
+            } else {
+                "Service: [not installed]".to_owned()
+            },
+            service_installed,
+            ControlKind::Status,
+        ),
+    ];
+    if service_installed {
+        buttons.push((
+            "b",
+            match backend {
+                neko_domain::BackendMode::Embedded => "Engine: [temporary]".to_owned(),
+                neko_domain::BackendMode::Daemon => "Engine: [background]".to_owned(),
+            },
+            true,
+            ControlKind::Status,
+        ));
+    }
+    buttons
+}
+
 fn header_line(
     width: u16,
     visible_start: usize,
     total: usize,
     state: &UiState,
-) -> (Line<'static>, ratatui::style::Color) {
-    // Effective header state follows the Go reference and handbook §15.7. Persisted/applied
-    // intent alone never paints the UI as connected: a plane must also be observed ready.
-    let (state_marker, state_label, accent, background) = if state.tun_active() {
-        ("●", "TUN", theme::RED, theme::HEADER_TUN_SURFACE)
-    } else if state.system_proxy_active() {
-        ("●", "SYSTEM", theme::BLUE, theme::HEADER_SYSTEM_SURFACE)
-    } else if state.primary_active() {
-        ("●", "SOCKS", theme::GREEN, theme::HEADER_SOCKS_SURFACE)
-    } else if state.selected_id.is_some() {
-        (
-            "◆",
-            "SERVER SELECTED",
-            theme::BLUE,
-            theme::HEADER_IDLE_SURFACE,
-        )
-    } else {
-        (
-            "○",
-            "RUNTIME OFF",
-            theme::HEADER_MUTED,
-            theme::HEADER_IDLE_SURFACE,
-        )
-    };
+) -> (Line<'static>, Color) {
+    let mode = header_mode(state);
+    let background = mode.surface;
     let primary = state
         .primary_connection()
         .map(|connection| connection.socks_addr.to_string())
@@ -194,46 +314,22 @@ fn header_line(
         String::new()
     };
     let mut left = format!(
-        " 🐱 NekoTUI — Proxy Servers  {state_marker} {state_label}{detail} | {visible_start}/{total} srv  [{:?}]",
+        " 🐱 NekoTUI — Proxy Servers  {} {}{detail} | {visible_start}/{total} srv  [{:?}]",
+        mode.marker, mode.label, state.mode,
+    );
+    let runtime_buttons = runtime_buttons(
+        state.system_proxy_active(),
+        state.tun_active(),
+        state.service.installed,
         state.mode,
     );
-    let mut runtime_buttons = vec![
-        (
-            "o",
-            "System SOCKS".to_owned(),
-            state.system_proxy_active(),
-            theme::BLUE,
-        ),
-        ("t", "TUN".to_owned(), state.tun_active(), theme::RED),
-        (
-            "d",
-            if state.service.installed {
-                "Service: [installed]".to_owned()
-            } else {
-                "Service: [not installed]".to_owned()
-            },
-            state.service.installed,
-            theme::GREEN,
-        ),
-    ];
-    if state.service.installed {
-        runtime_buttons.push((
-            "b",
-            match state.mode {
-                neko_domain::BackendMode::Embedded => "Engine: Temporary".to_owned(),
-                neko_domain::BackendMode::Daemon => "Engine: Background".to_owned(),
-            },
-            true,
-            if state.mode == neko_domain::BackendMode::Daemon {
-                theme::GREEN
-            } else {
-                theme::BLUE
-            },
-        ));
-    }
     let mut right = String::new();
     for (key, label, _, _) in &runtime_buttons {
-        right.push_str(&format!("┤{key}├ {label} "));
+        right.push('┤');
+        right.push_str(key);
+        right.push_str("├ ");
+        right.push_str(label);
+        right.push(' ');
     }
     let budget = usize::from(width);
     let right_width = unicode_width::UnicodeWidthStr::width(right.as_str());
@@ -257,7 +353,7 @@ fn header_line(
         left,
         Style::default()
             .bg(background)
-            .fg(accent)
+            .fg(mode.accent)
             .add_modifier(Modifier::BOLD),
     )];
     spans.push(Span::styled(
@@ -265,20 +361,16 @@ fn header_line(
         Style::default().bg(background).fg(theme::HEADER_TEXT),
     ));
     if show_right {
-        for (key, label, active, active_color) in runtime_buttons {
+        // An active control borrows the current mode accent (red on TUN, blue on system proxy, green
+        // on SOCKS); `Service`/`Engine` read as running in green on the neutral gray header, while an
+        // off `System SOCKS`/`TUN` stays white so the row never turns uniformly gray.
+        for (key, label, active, kind) in runtime_buttons {
+            let (key_fg, label_fg) = mode.control_style(kind, active);
             let key_style = Style::default()
                 .bg(background)
-                .fg(if active {
-                    active_color
-                } else {
-                    theme::HEADER_MUTED
-                })
+                .fg(key_fg)
                 .add_modifier(Modifier::BOLD);
-            let label_style = Style::default().bg(background).fg(if active {
-                active_color
-            } else {
-                theme::HEADER_TEXT
-            });
+            let label_style = Style::default().bg(background).fg(label_fg);
             spans.push(Span::styled(format!("┤{key}├"), key_style));
             spans.push(Span::styled(format!(" {label} "), label_style));
         }
@@ -753,5 +845,126 @@ fn truncate(value: &str, max: usize) -> String {
             .take(max.saturating_sub(1))
             .collect::<String>()
             + "…"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neko_domain::BackendMode;
+
+    fn labels(buttons: &[(&'static str, String, bool, ControlKind)]) -> Vec<String> {
+        buttons
+            .iter()
+            .map(|(_, label, _, _)| label.clone())
+            .collect()
+    }
+
+    fn mode(accent: Color, neutral: bool) -> HeaderMode {
+        HeaderMode {
+            marker: "●",
+            label: "TEST",
+            accent,
+            surface: theme::HEADER_IDLE_SURFACE,
+            neutral,
+        }
+    }
+
+    /// The right-side controls must read as one bracketed `Thing: [state]` family; the two service
+    /// labels are also asserted by `scripts/verify-static.py`, which greps this file.
+    #[test]
+    fn runtime_controls_share_one_bracketed_label_shape() {
+        let installed = runtime_buttons(false, false, true, BackendMode::Daemon);
+        assert_eq!(
+            labels(&installed),
+            [
+                "System SOCKS",
+                "TUN",
+                "Service: [installed]",
+                "Engine: [background]"
+            ]
+        );
+
+        let temporary = runtime_buttons(true, true, true, BackendMode::Embedded);
+        assert_eq!(
+            labels(&temporary),
+            [
+                "System SOCKS",
+                "TUN",
+                "Service: [installed]",
+                "Engine: [temporary]"
+            ]
+        );
+        assert!(temporary[0].2, "the system-proxy flag is passed through");
+        assert!(temporary[1].2, "the TUN flag is passed through");
+    }
+
+    /// `Engine` is a property of an installed service: without one there is no engine to name.
+    #[test]
+    fn engine_control_only_exists_while_the_service_is_installed() {
+        let absent = runtime_buttons(false, false, false, BackendMode::Embedded);
+        assert_eq!(
+            labels(&absent),
+            ["System SOCKS", "TUN", "Service: [not installed]"]
+        );
+        assert!(absent.iter().all(|(key, _, _, _)| *key != "b"));
+    }
+
+    /// An active control borrows the mode accent, so the whole header reads as one mode.
+    #[test]
+    fn active_controls_borrow_the_mode_accent() {
+        for accent in [theme::RED, theme::BLUE, theme::GREEN] {
+            let header = mode(accent, false);
+            assert_eq!(
+                header.control_style(ControlKind::Toggle, true),
+                (accent, accent)
+            );
+            assert_eq!(
+                header.control_style(ControlKind::Status, true),
+                (accent, accent)
+            );
+        }
+    }
+
+    /// An off `System SOCKS`/`TUN` is an ordinary option, not a missing feature: it keeps the white
+    /// label it has always had so the title row never turns uniformly gray.
+    #[test]
+    fn inactive_toggles_stay_white() {
+        for accent in [theme::RED, theme::BLUE, theme::GREEN, theme::HEADER_MUTED] {
+            for neutral in [false, true] {
+                let header = mode(accent, neutral);
+                assert_eq!(
+                    header.control_style(ControlKind::Toggle, false),
+                    (theme::HEADER_MUTED, theme::HEADER_TEXT)
+                );
+            }
+        }
+    }
+
+    /// `Service`/`Engine` are readouts: an uninstalled service is gray, and an active one is green on
+    /// the neutral gray header, which has no mode colour to borrow.
+    #[test]
+    fn service_and_engine_follow_the_header_colour() {
+        assert_eq!(
+            mode(theme::RED, false).control_style(ControlKind::Status, false),
+            (theme::MUTED, theme::MUTED)
+        );
+        assert_eq!(
+            mode(theme::RED, false).control_style(ControlKind::Status, true),
+            (theme::RED, theme::RED)
+        );
+        assert_eq!(
+            mode(theme::BLUE, false).control_style(ControlKind::Status, true),
+            (theme::BLUE, theme::BLUE)
+        );
+        assert_eq!(
+            mode(theme::GREEN, false).control_style(ControlKind::Status, true),
+            (theme::GREEN, theme::GREEN)
+        );
+        assert_eq!(
+            mode(theme::HEADER_MUTED, true).control_style(ControlKind::Status, true),
+            (theme::GREEN, theme::GREEN),
+            "a running service/engine is green while the header itself is neutral gray"
+        );
     }
 }

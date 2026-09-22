@@ -23,7 +23,7 @@ pub fn save_private_json_export(contents: &str) -> Result<PathBuf, PublicError> 
     let base = downloads.unwrap_or_else(|| paths.data_dir.join("exports"));
     std::fs::create_dir_all(&base).map_err(io_error)?;
     if fallback {
-        set_private_dir(&base)?;
+        crate::paths::set_private_dir(&base)?;
     }
 
     let stamp = unix_ms();
@@ -138,17 +138,6 @@ fn create_private_file(path: &Path) -> Result<std::fs::File, std::io::Error> {
 #[cfg(not(unix))]
 fn create_private_file(path: &Path) -> Result<std::fs::File, std::io::Error> {
     OpenOptions::new().write(true).create_new(true).open(path)
-}
-
-#[cfg(unix)]
-fn set_private_dir(path: &Path) -> Result<(), PublicError> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(io_error)
-}
-
-#[cfg(not(unix))]
-fn set_private_dir(_path: &Path) -> Result<(), PublicError> {
-    Ok(())
 }
 
 fn too_large_error() -> PublicError {

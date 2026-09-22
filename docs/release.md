@@ -64,11 +64,15 @@ dist/darwin-arm64/
 Windows additionally carries `nekotui-win-helper.exe`. The workspace version is not part of the
 directory name; it lives in `dist/version.txt` once release metadata is generated.
 
-`just run-package` starts that staged bundle with its own `target/package-home`, mirroring `just dev`
-except that the binaries come from `dist/` instead of `target/debug/`. It selects no backend: the
-application prefers a compatible running daemon and otherwise owns the runtime in embedded mode, and
-the in-engine switch moves between the two. `just run-package doctor` runs the packaged
-non-interactive self-check.
+`just run-package` starts that staged bundle exactly as an installed release would run: the binaries
+come from `dist/` instead of `target/debug/`, and the catalog, configuration and logs live in the
+platform's own application directories (`~/Library/Application Support/NekoTUI` and
+`~/Library/Logs/NekoTUI` on macOS, the `$XDG_*` triple on Linux, `%APPDATA%\NekoTUI` and
+`%LOCALAPPDATA%\NekoTUI` on Windows). Nothing is written into the build tree, so the state survives
+`rm -rf target`; `just dev` keeps its disposable `target/dev-home` sandbox instead. It selects no
+backend: the application prefers a compatible running daemon and otherwise owns the runtime in
+embedded mode, and the in-engine switch moves between the two. `just run-package doctor` runs the
+packaged non-interactive self-check.
 
 `package-macos`, `package-linux` and `package-windows` are host-OS-guarded aliases of `package`. For
 an explicit target:
