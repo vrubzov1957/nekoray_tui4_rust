@@ -11,8 +11,19 @@ reach the network (handbook §19).
 | [`Flowseal/zapret-discord-youtube`](https://github.com/Flowseal/zapret-discord-youtube) | tag `1.10.3` | MIT (see `LICENSES/`) |
 | [`naladwepo/zapret-for-mac`](https://github.com/naladwepo/zapret-for-mac) | tag `v0.2.0` | MIT (see `LICENSES/`) |
 
-Both pins are the ones fixed by handbook §1 п.10. `zapret-for-mac` data is not used yet: its
-`strategies/*.toml` files become the second golden source in Bootstrap Z2/Z3.
+Both pins are the ones fixed by handbook §1 п.10. `bat/` and `assets/` come from the first pin and are
+the input to `neko-import::zapret::batconv`; `toml/` comes from the second and is the expected output of
+`neko-runtime::zapret::compiler::to_toml`.
+
+## Which fixture pairs with which
+
+The two corpora are not the same 22 strategies, and the difference is load-bearing:
+
+| | Count | Meaning |
+|---|---|---|
+| names in both `bat/` and `toml/` | 21 | the compiler is golden-compared against the published file |
+| `bat/` only — `general-alt13` | 1 | no published TOML exists, so the criterion is only "reasonable TOML": it must compile and pass the schema-key guard |
+| `toml/` only — `cloud-gaming` | 1 | hand-authored upstream, with no `.bat` to convert from, so it is outside the compiler's scope |
 
 ## `bat/` — normalized Flowseal `.bat` files
 
@@ -50,6 +61,43 @@ reuse.
 | `general-simple-fake.bat` | `File:      general (SIMPLE FAKE).bat` | `50f3bd60e494bf8a452f9290bac75ac056d8ed5a2f0f4e44e1aaebe1dc3c9c8c` |
 | `general.bat` | `File:      general.bat` | `701df352a33bebfc523f334fb0e1810f43275035e03b41fb0c85bad70b85f972` |
 
+## `toml/` — published `zapret-for-mac` strategy files
+
+All 22 `strategies/*.toml` files from the pinned tag, with a `#` provenance header prepended. The
+upstream body is byte-for-byte untouched: this is exactly what `zapretd` loads, and
+`neko-runtime::zapret::compiler::to_toml` is compared against it structurally (the parsed TOML trees,
+never the raw strings, per handbook §4 «Bootstrap Z2»), so formatting and key order are free but a
+value difference is a failure.
+
+The header matters for a second reason: `zapretd`'s loader **hard-errors on any key its Go structs do
+not declare** (`MetaData.Undecoded()` in `internal/strategy/load.go`), so these files also pin the
+exact key vocabulary the compiler is allowed to emit. See `docs/architecture/zapret-bootstrap-z2.md`.
+
+| File | Bytes (upstream body) | sha256 (committed file) |
+|---|---|---|
+| `cloud-gaming.toml` | 4188 | `93245475b6dbe3a9f3c3ad9dbcd369119265ac976d5f28ab8aa95d8fb1147730` |
+| `general.toml` | 3365 | `5985a4eb91d85ad230d4866d1c59a63952c34cc99f25f266a01e782c6d97f8bb` |
+| `general-alt.toml` | 4456 | `af4344248fcb35699f9db4d715f86b312b132c9b3b923ca3acb21f49f7e0f1a3` |
+| `general-alt2.toml` | 3412 | `8f7330f5b96e40f23ab3476907232b01f14c1808b40dd614f966c054f24272c0` |
+| `general-alt3.toml` | 3981 | `3e0a4678fdbc5b78e12a8bfa0af7d53d9fe695e6f3e1e14859bceb9170b43d48` |
+| `general-alt4.toml` | 4370 | `709ebccc56b10e3378a34a655c91d9fb83314570ebe715e4eb325b8024a7b5de` |
+| `general-alt5.toml` | 2371 | `228c2246d9d04e1ae3e596455c0cb3d10a6dec226048f551679f0a6d9935db12` |
+| `general-alt6.toml` | 3412 | `79d89aa79e7867b2a43d4037e110c1888515549f78fccdf457c524286dc80105` |
+| `general-alt7.toml` | 3284 | `48c9de813efa48efbf52b5c0b168507f5de1dc76d3ca037a61063871e57ca260` |
+| `general-alt8.toml` | 3510 | `59defe0405c875d0430d0944e87686459b973df7a744be3ca2a66f8c2ebb9171` |
+| `general-alt9.toml` | 3381 | `4a57c91bb0e1933a26e1bcaeb55d0a89d90fc5085967cbefdb126390789ca8dd` |
+| `general-alt10.toml` | 3993 | `af78d3f3c83da82ec67f1e8f36df02dd76e23a4d96bb6e25724941f48202764d` |
+| `general-alt11.toml` | 4535 | `b500ed1e445a23c2357503046bcaf9335d8b005dd3aca0a30e19787bf5323623` |
+| `general-alt12.toml` | 4410 | `98a60edcfafc11d7180a190dd0fd812b18a6d3740f09061acebf9cfca78c4f8e` |
+| `general-exp.toml` | 4269 | `1fb1dd393cd20c00c23a2583ea72b0cad48ae89e4741e79e5b11c50585843232` |
+| `general-fake-tls-auto.toml` | 4533 | `f32bc227c6ae93e5b976b3cd317ba08b0dfea101b8bb01679996cd3fa061d12f` |
+| `general-fake-tls-auto-alt.toml` | 4214 | `d6e181ac8aebd5a51d79df7d56f62d93d7db3d457ea62080548930fb89e901af` |
+| `general-fake-tls-auto-alt2.toml` | 4318 | `8d858c7593e33811d9f5c3d105b88bceb082fce14c45e35d3f56d3fd2574118c` |
+| `general-fake-tls-auto-alt3.toml` | 4158 | `3b0ec657fbc098fdf39b6d4f9a578e2c7787d0031a6b5d30517b5b4199c0d204` |
+| `general-simple-fake.toml` | 4063 | `96d8ad0cf9ab27fd215999bfdb35c5dc2fecfcc1aeebc24b494325b28ae117c5` |
+| `general-simple-fake-alt.toml` | 4204 | `aab4652adf95b7f2642df80a77ddaac68c1c9e72170e674c7eab0f732725d673` |
+| `general-simple-fake-alt2.toml` | 4011 | `cfb02fa54fd3ea4b81923aaa419e321973b91f9955d6d4c9fbb8efc9182ebba0` |
+
 ## `assets/` — real payload blobs and list files
 
 The `bin/*.bin` payload templates and `lists/*.txt` domain/address lists the 22 strategies name,
@@ -84,6 +132,6 @@ the reference. `neko-import::zapret::test_support` supplies them as empty blobs,
 
 ## Refreshing
 
-`just zapret-golden-refresh` (manual, rare — handbook §18) re-copies `bat/` and `assets/` from a
-local checkout of the upstream repository and rewrites the digest tables above. Nothing in the test
+`just zapret-golden-refresh` (manual, rare — handbook §18) re-copies `bat/`, `assets/` and `toml/` from
+local checkouts of the upstream repositories and rewrites the digest tables above. Nothing in the test
 suite downloads anything.

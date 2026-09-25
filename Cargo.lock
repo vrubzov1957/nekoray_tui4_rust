@@ -1622,6 +1622,7 @@ dependencies = [
  "futures-util",
  "hex",
  "neko-domain",
+ "neko-import",
  "neko-platform",
  "reqwest",
  "serde",
@@ -1629,6 +1630,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-util",
+ "toml",
  "tracing",
  "uuid",
 ]

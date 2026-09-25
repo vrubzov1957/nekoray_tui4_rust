@@ -10,6 +10,7 @@ pub mod supervisor;
 pub mod tester;
 pub mod traffic;
 mod xray;
+pub mod zapret;
 
 pub use coordinator::{RuntimeHandle, RuntimeManager};
 pub use runtime_log::{RuntimeLogLine, RuntimeLogStream};

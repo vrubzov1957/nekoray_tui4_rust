@@ -44,6 +44,10 @@ pub enum ErrorCode {
     ZapretAssetMissing,
     /// A raw-tier engine was requested while a TUN profile owns the runtime on Windows/Linux.
     ZapretMutualExclusionTun,
+    /// The target zapret engine cannot express a technique or knob the IR carries, so the compiler
+    /// refused rather than emitting an artifact that silently means something else (handbook §11.2,
+    /// which names this failure mode `IncompatibleField`).
+    ZapretIncompatibleField,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

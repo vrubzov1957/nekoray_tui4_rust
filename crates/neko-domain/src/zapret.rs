@@ -598,6 +598,25 @@ pub enum Fooling {
     HopByHop,
 }
 
+impl Fooling {
+    /// The wire spelling, which is both what the IR serialises and what the engines parse.
+    ///
+    /// The backends need the token as a `&str` to write it into an argv or a TOML document, and
+    /// going through `serde_json` for that would make an infallible conversion look fallible. The
+    /// `as_str_matches_the_serde_spelling` test is what keeps this table honest.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Timestamp => "ts",
+            Self::Md5Sig => "md5sig",
+            Self::BadSeq => "badseq",
+            Self::BadSum => "badsum",
+            Self::DataNoAck => "datanoack",
+            Self::HopByHop => "hopbyhop",
+        }
+    }
+}
+
 /// IP identification field mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1226,6 +1245,27 @@ mod tests {
         assert_eq!(encoded, "\"datanoack\"");
         let decoded: Fooling = serde_json::from_str("\"md5sig\"").expect("deserialize fooling");
         assert_eq!(decoded, Fooling::Md5Sig);
+    }
+
+    #[test]
+    fn fooling_as_str_matches_the_serde_spelling() {
+        // The backends write `Fooling::as_str()` into argv and TOML, so a rename attribute that this
+        // table did not follow would put a token the engines do not know on the wire.
+        for fooling in [
+            Fooling::Timestamp,
+            Fooling::Md5Sig,
+            Fooling::BadSeq,
+            Fooling::BadSum,
+            Fooling::DataNoAck,
+            Fooling::HopByHop,
+        ] {
+            let encoded = serde_json::to_string(&fooling).expect("serialize fooling");
+            assert_eq!(
+                encoded,
+                format!("{:?}", fooling.as_str()),
+                "for {fooling:?}"
+            );
+        }
     }
 
     #[test]

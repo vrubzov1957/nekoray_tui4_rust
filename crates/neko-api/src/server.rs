@@ -647,7 +647,8 @@ impl IntoResponse for ApiErr {
             ErrorCode::UnsupportedProtocol
             | ErrorCode::UnsupportedEnvironment
             | ErrorCode::SingBoxIncompatible
-            | ErrorCode::SingBoxCheckFailed => StatusCode::UNPROCESSABLE_ENTITY,
+            | ErrorCode::SingBoxCheckFailed
+            | ErrorCode::ZapretIncompatibleField => StatusCode::UNPROCESSABLE_ENTITY,
             ErrorCode::Timeout => StatusCode::REQUEST_TIMEOUT,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };

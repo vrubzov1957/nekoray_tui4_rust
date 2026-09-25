@@ -18,6 +18,14 @@ hex.workspace = true
 uuid.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+toml.workspace = true
 tracing.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
+
+[dev-dependencies]
+# Only the golden test needs the input half: it converts the committed `.bat` fixtures to IR and
+# then compiles that IR, which is the only way to check the `IR -> TOML` step against the published
+# `zapret-for-mac` files. `neko-import` depends on `neko-domain` alone, so this adds no cycle and
+# nothing to the production graph.
+neko-import = { path = "../neko-import" }
