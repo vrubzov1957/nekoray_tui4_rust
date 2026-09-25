@@ -253,6 +253,11 @@ pub enum ImportFormat {
     Happ,
     Amnezia,
     NekoJson,
+    /// A zapret-style DPI-bypass strategy (`zapret://` link or a winws `.bat` file) rather than a
+    /// proxy node. The strategy pipeline is a separate track from the server importer (handbook
+    /// §14.1), so this variant exists to let the shared detector classify the input and let the
+    /// control layer route it — it never produces a `ServerDraft`.
+    Zapret,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

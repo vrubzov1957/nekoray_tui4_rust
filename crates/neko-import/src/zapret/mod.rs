@@ -1,0 +1,108 @@
+//! Zapret strategy import: `.bat` conversion, `zapret://` links, content-addressed assets.
+//!
+//! This module is the input half of the zapret track (handbook §14). It produces
+//! [`neko_domain::ZapretStrategySpec`] values and nothing else — it knows nothing about
+//! `neko-runtime`, the engines, or the store. The control layer routes a detected
+//! `ImportFormat::Zapret` input here instead of through the server importer.
+//!
+//! ```text
+//! clipboard / .bat file
+//!   -> detector: zapret:// prefix, or a .bat extension
+//!   -> codec::decode | batconv::convert
+//!   -> ZapretStrategySpec, every Technique typed or explicitly Unknown, every AssetRef resolved
+//! ```
+//!
+//! | Module | Responsibility |
+//! |---|---|
+//! | [`assets`] | content-addressed store: `materialize`/`resolve`/`verify`, and the [`assets::AssetResolver`] the converter resolves names through |
+//! | [`batconv`] | own `.bat` → IR converter, strict about anything it cannot represent |
+//! | [`codec`] | `zapret://v1/<b64url(deflate(json))>#name` encode/decode |
+
+pub mod assets;
+pub mod batconv;
+pub mod codec;
+
+#[cfg(test)]
+pub(crate) mod test_support;
+
+use std::path::Path;
+
+/// Which kind of zapret input a buffer or a file is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZapretSource {
+    /// A `zapret://` link, decoded by [`codec::decode`].
+    Uri,
+    /// A `winws` `.bat` strategy file, converted by [`batconv::convert`].
+    Bat,
+}
+
+/// Classify `input` as a zapret strategy, given the path it was read from when there is one.
+///
+/// The handbook's pipeline (handbook §14.1) names two signals: a `zapret://` prefix, and a `.bat`
+/// file extension when the path is known. The extension alone is not enough for the main UX though
+/// — §15.2 routes the existing paste key through this detector, and a pasted `.bat` has no path —
+/// so a buffer is also accepted as a `.bat` when it carries both `winws.exe` and a `--dpi-desync`
+/// flag. Those two markers together are specific enough that no proxy subscription can produce them
+/// by accident.
+#[must_use]
+pub fn detect_source(input: &str, path: Option<&Path>) -> Option<ZapretSource> {
+    if path
+        .and_then(Path::extension)
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("bat"))
+    {
+        return Some(ZapretSource::Bat);
+    }
+    if codec::is_zapret_uri(input) {
+        return Some(ZapretSource::Uri);
+    }
+    if crate::detector::contains_ascii_case_insensitive(input, "winws.exe")
+        && crate::detector::contains_ascii_case_insensitive(input, "--dpi-desync")
+    {
+        return Some(ZapretSource::Bat);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_bat_extension_is_enough_even_without_reading_the_file() {
+        assert_eq!(
+            detect_source("", Some(&PathBuf::from("general (ALT11).BAT"))),
+            Some(ZapretSource::Bat)
+        );
+    }
+
+    #[test]
+    fn a_pasted_bat_body_is_recognised_by_its_markers() {
+        let body = "@echo off\nstart /min \"%BIN%winws.exe\" --wf-tcp=443 --dpi-desync=fake\n";
+        assert_eq!(detect_source(body, None), Some(ZapretSource::Bat));
+    }
+
+    #[test]
+    fn a_zapret_link_is_recognised_without_a_path() {
+        assert_eq!(
+            detect_source("zapret://v1/AAAA#x", None),
+            Some(ZapretSource::Uri)
+        );
+    }
+
+    #[test]
+    fn proxy_inputs_and_unrelated_text_are_not_zapret() {
+        for input in [
+            "vless://00000000-0000-0000-0000-000000000001@example.com:443",
+            "proxies:\n  - name: a\n",
+            "just some text with a --dpi-desync flag but no engine",
+            "winws.exe mentioned without any strategy flags",
+        ] {
+            assert_eq!(detect_source(input, None), None, "for {input:?}");
+        }
+        assert_eq!(
+            detect_source("vless://x", Some(&PathBuf::from("sub.txt"))),
+            None
+        );
+    }
+}

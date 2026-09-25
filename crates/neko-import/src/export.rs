@@ -253,3 +253,35 @@ fn transport_fields(t: &Transport) -> (&'static str, String, String) {
         }
     }
 }
+
+/// One `zapret://` link for a strategy — the single-strategy transfer channel (handbook §14.5).
+///
+/// A thin, deliberately named wrapper over [`crate::zapret::codec::encode`], so that the export
+/// surface reads the same way as [`canonical_uri`] does for servers: the caller's question is "what
+/// do I put on the clipboard", and the answer must not depend on knowing the codec's module path.
+///
+/// # Errors
+///
+/// Returns [`neko_domain::ErrorCode::Internal`] when the spec cannot be serialized, and
+/// [`neko_domain::ErrorCode::InvalidArgument`] when it is too large for a link. The handbook writes
+/// this signature as returning `String`; it is fallible here because a strategy that cannot be
+/// encoded must be reported, not silently truncated.
+pub fn zapret_share_uri(
+    spec: &neko_domain::ZapretStrategySpec,
+) -> Result<String, neko_domain::PublicError> {
+    crate::zapret::codec::encode(spec)
+}
+
+#[cfg(test)]
+mod zapret_tests {
+    use super::*;
+    use crate::zapret::codec;
+
+    #[test]
+    fn the_share_link_is_the_codec_link_and_round_trips() {
+        let spec = crate::zapret::test_support::spec_fixture();
+        let uri = zapret_share_uri(&spec).expect("share uri");
+        assert!(uri.starts_with(codec::ZAPRET_URI_PREFIX));
+        assert_eq!(codec::decode(&uri).expect("decode"), spec);
+    }
+}

@@ -6,8 +6,8 @@
   "repositoryRoot": "~/Dev/nekoray_tui4_rust",
   "vcs": {
     "branch": "main",
-    "headCommit": "7678e94",
-    "workingTree": "dirty — iteration 12 changes are uncommitted"
+    "headCommit": "83e5649",
+    "workingTree": "dirty — iteration 12 Z1 changes are uncommitted (Z0 was committed as 83e5649; the Z0/Z1 records, the terrain map and fixtures/zapret/ are still untracked)"
   },
 
   "stack": {
@@ -49,15 +49,16 @@
 
   "activeSlice": {
     "track": "neko-zapret",
-    "step": "Z0",
-    "title": "Domain and storage for the zapret strategy catalog",
+    "step": "Z1",
+    "title": "IR foundation compiler: .bat converter, zapret:// codec, content-addressed assets, detection",
     "status": "complete",
-    "handbookSection": "docs/architecture/zaprs-implementation-foundation-handbook-v1.md §4 \"Bootstrap Z0\"",
-    "exitCriterion": "A GroupKind::Zapret group can be created, a ZapretStrategySpec inserted, the ZapretStrategySummary list read and the strategy deleted — entirely through neko-store, with no runtime/import/UI.",
-    "exitCriterionEvidence": "crates/neko-store/src/actor.rs::tests::zapret_catalog_round_trips_through_the_store",
-    "record": "docs/architecture/zapret-bootstrap-z0.md",
-    "touchedCrates": ["neko-domain", "neko-store"],
-    "untouchedCrates": ["neko-import", "neko-runtime", "neko-platform", "neko-control", "neko-api", "neko-tui", "bins/*", "tools/xtask"]
+    "handbookSection": "docs/architecture/zaprs-implementation-foundation-handbook-v1.md §4 \"Bootstrap Z1\", §14.1/§14.2/§14.3",
+    "exitCriterion": "A Flowseal .bat file converts to IR, the IR serialises to a zapret:// string, the string is detected and decodes back to the same IR.",
+    "exitCriterionEvidence": "crates/neko-import/src/zapret/batconv.rs::tests::a_converted_strategy_survives_the_zapret_link_round_trip",
+    "record": "docs/architecture/zapret-bootstrap-z1.md",
+    "touchedCrates": ["neko-domain", "neko-import"],
+    "untouchedCrates": ["neko-store", "neko-runtime", "neko-platform", "neko-control", "neko-api", "neko-tui", "bins/*", "tools/xtask"],
+    "note": "neko-store is untouched by Z1 but its actor test fixture was updated for the additive FakePayload widening."
   },
 
   "sliceSource": {
@@ -80,20 +81,25 @@
       },
       {
         "path": "docs/research/zaprs-foundation-research-v5.md",
-        "role": "Background rationale. §2.3 holds the zapretd capability matrix (authority: zapret-for-mac/docs/limits.md)."
+        "role": "Background rationale. §2.3 holds the zapretd capability matrix (authority: zapret-for-mac/docs/limits.md), which Z2 must parse to fill CapabilityMask/EngineCompat."
       }
     ],
     "goldenCorpus": [
       {
         "source": "Flowseal/zapret-discord-youtube",
         "pin": "release 1.10.3",
-        "usedFor": "22 general*.bat strategies, 33 distinct --flags; source of the IR deviation evidence in Z0 and of the Z1 batconv golden fixtures"
+        "usedFor": "22 general*.bat strategies, 195 --new-separated profiles, 33 distinct --flags, 18 referenced asset names. Z0 used it as the IR deviation evidence; Z1 committed it as the test corpus (fixtures/zapret/) and converts all 22."
       },
       {
         "source": "naladwepo/zapret-for-mac",
         "pin": "tag v0.2.0",
-        "usedFor": "22 strategies/*.toml reference files; Z2 golden TOML parity"
+        "usedFor": "22 strategies/*.toml reference files. Not yet read: it is the Z2 golden TOML-parity source."
       }
+    ],
+    "referenceCheckouts": [
+      "/Users/user/Dev/zapret — upstream zapret (nfq/desync.c is the authority for the knob -> op attachment table)",
+      "/Users/user/Dev/zapret-discord-youtube — the Flowseal .bat corpus source",
+      "/Users/user/Dev/zapret-for-mac — naladwepo port; cmd/batconv/convert.go (1309 lines) is the upstream converter Z1 deliberately diverges from on --skip, and docs/limits.md holds the capability matrix"
     ],
     "nextRequiredArtifacts": [
       "docs/adr/ADR-0027-zapret-raw-tier-planes.md — required before Bootstrap Z3",
@@ -106,9 +112,12 @@
     "fmt": "cargo fmt --all -- --check",
     "check": "cargo check --workspace --all-targets --all-features",
     "clippy": "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings",
+    "clippyNewCode": "cargo clippy -p neko-import --all-targets --all-features --no-deps -- -D warnings",
     "test": "cargo test --workspace --locked",
     "testDomain": "cargo test -p neko-domain --locked",
+    "testImport": "cargo test -p neko-import --locked",
     "testStore": "cargo test -p neko-store --locked",
+    "testZapret": "cargo test -p neko-import --lib zapret",
     "staticCheck": "/Users/user/.workbuddy-ai/binaries/python/versions/3.13.12/bin/python3 scripts/verify-static.py",
     "verifyFast": "just verify-fast",
     "verify": "just verify",
@@ -117,12 +126,16 @@
   },
 
   "knownLimitations": [
-    "PRE-EXISTING, not caused by iteration 12: `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` fails on the workspace as a whole. `crates/neko-domain/src/server.rs` trips `obfuscated_if_else` and `match_same_arms`, and ~596 warnings exist workspace-wide under the local clippy 0.1.98 (the CI pin is older). Iteration-12 code was verified by checking that it contributes zero new warnings: `neko-domain/src/zapret.rs`, `neko-store/src/zapret.rs` and `neko-store/src/migrations.rs` are warning-free, and every remaining `neko-store/src/actor.rs` warning maps to a pre-existing function or an unchanged signature.",
+    "PRE-EXISTING, not caused by iteration 12: `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` fails on the workspace as a whole, and the failure ordering matters — `neko-domain` fails first on eight findings in `dto.rs`, `event.rs`, `runtime.rs` and `server.rs` (`struct_excessive_bools`, `derivable_impls`, `doc_markdown`, `missing_errors_doc`, `match_same_arms`, `obfuscated_if_else`), so `neko-import` is never linted by that command at all. Verify new code with `cargo clippy -p neko-import --all-targets --all-features --no-deps -- -D warnings` and grep the findings for the changed paths. Both Z0 and Z1 code is warning-free under that check.",
     "PRE-EXISTING: `cargo test -p neko-tui` fails 2 tests in `crates/neko-tui/src/traffic.rs` (`labels_use_visible_peak_not_latest_sample`, `visible_peak_stays_until_the_peak_leaves_the_visible_window`). Reproduced with iteration-12 changes absent.",
     "PRE-EXISTING: `scripts/verify-static.py` always fails its last check, \"repository has no generated build caches\", because `target/`, `dist/` and `.git` exist in a working copy. The other 79 checks pass, including the SQLite migration, summary-index and 100k-row checks.",
-    "`cargo check` reports 2 pre-existing `unused Result` warnings in `neko-runtime` lib-test; unrelated to this iteration.",
-    "SCOPE: iteration 12 implements Bootstrap Z0 only. There is no `.bat` converter, no `zapret://` codec, no IR -> TOML/argv compiler, no engine supervisor, no tester, no neko-control/neko-api/neko-tui surface and no `upstream/zapret-*.toml` pin yet.",
+    "PRE-EXISTING: `cargo check` reports 2 `unused Result` warnings in `neko-runtime` lib-test; unrelated to this iteration.",
+    "PRE-EXISTING: three functions are over clippy's `too_many_lines` threshold and were already over it before iteration 12 — `lib.rs::preview_text` (137), `lib.rs::parse_container` (136 at 83e5649, 149 after Z1's routing branch) and `lib.rs::sanitize_message` (362).",
+    "SCOPE: iteration 12 implements Bootstrap Z0 and Z1 only. There is no `IR -> TOML` or `IR -> argv` compiler, no engine supervisor, no tester, no `neko-control`/`neko-api`/`neko-tui` surface and no `upstream/zapret-*.toml` pin yet, so a strategy can be imported and stored but not run.",
+    "SCOPE: no `just`/`xtask` recipes were added for zapret. The §18 engine init/download/build recipes and the strategy acquisition/conversion pipeline are Z3+ work; the Z1 tests read only from the committed fixtures so they need no network. `fixtures/zapret/README.md` names a refresh recipe but does not implement it.",
     "SCOPE: `restore_config` deliberately fails closed with \"configuration backups do not carry zapret groups yet\" rather than dropping zapret groups from a backup. Full-backup support for zapret groups is deferred.",
+    "DELIBERATE DIVERGENCE from the upstream `batconv`: `--skip` drops the profile upstream and is refused here as `Unrepresentable`, because the IR cannot represent \"this profile was skipped\" and dropping it would be silent loss (handbook §19). Recorded in docs/architecture/zapret-bootstrap-z1.md §3.5.",
+    "DELIBERATE ADDITION to handbook §14.1: `detect_source` also accepts a buffer carrying both `winws.exe` and `--dpi-desync`, because §15.2 routes the existing paste key through the detector and a pasted `.bat` has no path.",
     "`scripts/verify-static.py::check_sqlite_100k` applies every migration with `PRAGMA foreign_keys=ON` but on an EMPTY database, so it cannot observe the `DROP TABLE groups` cascade. The Rust regressions in `crates/neko-store/src/migrations.rs` are the only coverage for that migration path.",
     "The zapret handbook does not specify where `zapret_engine_state` should be read/written; `zapret_engine_state()`/`zapret_save_engine_state()` were added to `DbHandle` because handbook §3.1 forbids the runtime from touching SQLite directly."
   ],
@@ -137,13 +150,25 @@
       "id": "ir-6.3-incomplete",
       "summary": "§6.3 has no home for the global `--wf-tcp`/`--wf-udp` window, `--filter-l3`, `--hostlist-exclude-domains` or `--dpi-desync-fake-unknown`, and its Option-shaped fake-payload fields would drop the second `--dpi-desync-fake-tls` value that `general (ALT11).bat` passes. All extensions are additive; the evidence table is in the neko-domain::zapret module doc.",
       "recordedIn": "crates/neko-domain/src/zapret.rs module doc, docs/architecture/zapret-bootstrap-z0.md §2"
+    },
+    {
+      "id": "fake-payload-spellings",
+      "summary": "Z0's `FakePayloads` held bare `AssetRef`s, so 2 of the 22 golden strategies were unrepresentable: `general (FAKE TLS AUTO).bat` writes `--dpi-desync-fake-tls=^!` (winws' built-in template) and `=0x00000000` (literal bytes), and `general (ALT).bat` writes `--dpi-desync-fakedsplit-pattern=0x00`. The seven `FakePayloads` fields are now `Vec<FakePayload>` with `BuiltIn`/`Literal`/`Asset`, an additive deviation of the same kind as `ir-6.3-incomplete`.",
+      "recordedIn": "crates/neko-domain/src/zapret.rs module doc, docs/architecture/zapret-bootstrap-z1.md §3.4"
+    },
+    {
+      "id": "zapret-detection-signal",
+      "summary": "§14.1 names only a `zapret://` prefix and a `.bat` extension as zapret signals, but §15.2 routes the existing paste key through the same detector and a pasted `.bat` has no path, so a paste would never be classified. `detect_source` therefore also accepts a buffer carrying both `winws.exe` and `--dpi-desync`; the two markers together are specific enough that no proxy subscription produces them by accident.",
+      "recordedIn": "crates/neko-import/src/zapret/mod.rs doc comment, docs/architecture/zapret-bootstrap-z1.md §6"
     }
   ],
 
   "nextIteration": {
-    "step": "Z1",
-    "summary": "neko-import::zapret::batconv (.bat -> IR) on the Flowseal 1.10.3 fixtures, plus the zapret:// codec, the content-addressed asset store and the detector/export branches.",
-    "exitCriterion": "A Flowseal .bat file converts to IR, the IR serialises to a zapret:// string, the string is detected and decodes back to the same IR (round-trip test).",
-    "handbookSection": "§4 \"Bootstrap Z1\", §14.2/§14.3"
+    "step": "Z2",
+    "title": "IR -> TOML compiler (macOS target, no live macOS host)",
+    "summary": "neko-runtime::zapret::compiler::to_toml, with a golden test against the published zapret-for-mac `strategies/general-altN.toml` files pinned at tag v0.2.0 (fixtures committed, never fetched during a test), and CapabilityMask/EngineCompat filled from the capability matrix in research v5 §2.3.",
+    "exitCriterion": "For every strategy converted in Z1 (ALT2..ALT12, SIMPLE FAKE, FAKE TLS AUTO, EXP — all 15+ variants), the compiler emits TOML that is byte-equivalent after TOML formatting normalisation (not string comparison) to the published zapret-for-mac file for the same strategy wherever such a file exists, and reasonable TOML where it does not.",
+    "handbookSection": "§4 \"Bootstrap Z2\"",
+    "prerequisite": "ADR-0027-zapret-raw-tier-planes.md is required before Z3, not before Z2."
   }
 }

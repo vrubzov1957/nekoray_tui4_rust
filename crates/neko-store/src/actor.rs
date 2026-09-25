@@ -4149,10 +4149,12 @@ mod tests {
                     tls_mod: None,
                     badseq_increment: None,
                     fake: neko_domain::FakePayloads {
-                        quic: vec![AssetRef {
-                            sha256: [0xAB; 32],
-                            name: "quic_initial.bin".into(),
-                            size: 1200,
+                        quic: vec![neko_domain::FakePayload::Asset {
+                            asset: AssetRef {
+                                sha256: [0xAB; 32],
+                                name: "quic_initial.bin".into(),
+                                size: 1200,
+                            },
                         }],
                         ..neko_domain::FakePayloads::default()
                     },

@@ -22,6 +22,7 @@
 //! | [`FilterSet::hostlist_exclude_domains`] | `--hostlist-exclude-domains` in `general (EXP).bat` |
 //! | [`FakePayloads::unknown`] | `--dpi-desync-fake-unknown` in 15 of 22 `.bat` files (the reference TOML schema has no key for it and drops it) |
 //! | [`FakePayloads`] scalar kinds widened to `Vec` | `general (ALT11).bat` passes `--dpi-desync-fake-tls` twice in one profile; the reference `batconv` collapses that to one value and says so in a generated comment, so a `Option`-shaped IR would silently lose data that the Windows argv backend must still emit |
+//! | [`FakePayload`] | 2 of 22 `.bat` files spell a fake as literal bytes (`--dpi-desync-fake-tls=0x00000000`) or as winws' built-in template (`=^!`); a bare [`AssetRef`] covers only the `@file` spelling |
 //! | [`Technique::Fake`] `fooling`/`tls_mod`/`badseq_increment` | `--dpi-desync-fooling`, `--dpi-desync-fake-tls-mod`, `--dpi-desync-badseq-increment` all attach to `op = "fake"` in the reference TOML |
 //! | [`Technique::FakedSplit`] `pattern`/`split_pos`/`fooling`/`badseq_increment`/`any_protocol` | `--dpi-desync-fakedsplit-pattern=0x00` and friends in `general (ALT).bat`; the reference TOML puts all five on `op = "fakedsplit"` |
 //! | [`Technique::SynData`] `any_protocol` | `op = "syndata"` in the reference TOML always carries it |
@@ -523,6 +524,33 @@ impl Technique {
     }
 }
 
+/// One fake-payload template, in whichever spelling the source used.
+///
+/// `winws` accepts four spellings for a `--dpi-desync-fake-*` value, and the pinned Flowseal corpus
+/// uses three of them:
+///
+/// | Spelling | Meaning | In the pinned corpus |
+/// |---|---|---|
+/// | `!` | the engine's own built-in template | `general (FAKE TLS AUTO).bat` |
+/// | `0x…` | literal bytes | `general (ALT).bat`, `general (FAKE TLS AUTO).bat` |
+/// | `@file` / `file` | bytes read from a file | 22 of 22 files |
+/// | `+offset@file` | bytes read from a file at an offset | never |
+///
+/// Z0 modelled this as a bare [`AssetRef`], which covers only the third row — so 2 of the 22 golden
+/// strategies could not be represented at all. The variant list below is the fix; `+offset@file` is
+/// still not representable and is reported as such by the converter rather than dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum FakePayload {
+    /// The engine's own template, spelled `!`; `winws` synthesises the bytes.
+    BuiltIn,
+    /// Literal bytes, spelled `0x…`. Kept verbatim rather than decoded, because the argv backend
+    /// has to re-emit exactly what the source wrote.
+    Literal { bytes: String },
+    /// Bytes read from the content-addressed asset store.
+    Asset { asset: AssetRef },
+}
+
 /// Fake payload templates, keyed by the traffic class they imitate.
 ///
 /// Every kind is a list because winws accepts each `--dpi-desync-fake-*` flag repeatedly and uses
@@ -532,21 +560,21 @@ impl Technique {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FakePayloads {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tls: Vec<AssetRef>,
+    pub tls: Vec<FakePayload>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub http: Vec<AssetRef>,
+    pub http: Vec<FakePayload>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub quic: Vec<AssetRef>,
+    pub quic: Vec<FakePayload>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub discord: Vec<AssetRef>,
+    pub discord: Vec<FakePayload>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub stun: Vec<AssetRef>,
+    pub stun: Vec<FakePayload>,
     /// `--dpi-desync-fake-unknown`: unknown-protocol payloads.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unknown: Vec<AssetRef>,
+    pub unknown: Vec<FakePayload>,
     /// `--dpi-desync-fake-unknown-udp`: unknown UDP payloads.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unknown_udp: Vec<AssetRef>,
+    pub unknown_udp: Vec<FakePayload>,
 }
 
 /// Header fields a fake packet can spoof.
@@ -868,7 +896,9 @@ mod tests {
                 tls_mod: None,
                 badseq_increment: None,
                 fake: FakePayloads {
-                    quic: vec![asset("quic_initial_www_google_com.bin", 4)],
+                    quic: vec![FakePayload::Asset {
+                        asset: asset("quic_initial_www_google_com.bin", 4),
+                    }],
                     ..FakePayloads::default()
                 },
             }],
@@ -900,11 +930,19 @@ mod tests {
                     badseq_increment: Some(1000),
                     fake: FakePayloads {
                         tls: vec![
-                            asset("stun2.bin", 6),
-                            asset("tls_clienthello_max_ru.bin", 7),
+                            FakePayload::Asset {
+                                asset: asset("stun2.bin", 6),
+                            },
+                            FakePayload::Asset {
+                                asset: asset("tls_clienthello_max_ru.bin", 7),
+                            },
                         ],
-                        http: vec![asset("tls_clienthello_max_ru.bin", 7)],
-                        unknown: vec![asset("stun2.bin", 6)],
+                        http: vec![FakePayload::Asset {
+                            asset: asset("tls_clienthello_max_ru.bin", 7),
+                        }],
+                        unknown: vec![FakePayload::Asset {
+                            asset: asset("stun2.bin", 6),
+                        }],
                         ..FakePayloads::default()
                     },
                 },
@@ -990,7 +1028,12 @@ mod tests {
             panic!("expected a fake technique");
         };
         assert_eq!(fake.tls.len(), 2);
-        assert_eq!(fake.tls[1].name, "tls_clienthello_max_ru.bin");
+        assert_eq!(
+            fake.tls[1],
+            FakePayload::Asset {
+                asset: asset("tls_clienthello_max_ru.bin", 7)
+            }
+        );
     }
 
     #[test]
@@ -1010,6 +1053,32 @@ mod tests {
         assert!(!encoded.contains("\"tls_mod\""), "{encoded}");
         let decoded: Technique = serde_json::from_str(&encoded).expect("deserialize technique");
         assert_eq!(technique, decoded);
+    }
+
+    #[test]
+    fn fake_payloads_cover_every_spelling_the_corpus_uses() {
+        // Grounded in the pinned corpus: `!` appears in `general (FAKE TLS AUTO).bat`, `0x…` in
+        // `general (ALT).bat` and `general (FAKE TLS AUTO).bat`, and `@file` in all 22 files. All
+        // three must survive a serde round trip, in order, without collapsing into one another.
+        let payloads = FakePayloads {
+            tls: vec![
+                FakePayload::BuiltIn,
+                FakePayload::Literal {
+                    bytes: "0x00000000".into(),
+                },
+                FakePayload::Asset {
+                    asset: asset("stun2.bin", 9),
+                },
+            ],
+            ..FakePayloads::default()
+        };
+        let encoded = serde_json::to_string(&payloads).expect("serialize payloads");
+        assert!(encoded.contains("\"source\":\"built_in\""), "{encoded}");
+        assert!(encoded.contains("\"source\":\"literal\""), "{encoded}");
+        assert!(encoded.contains("\"source\":\"asset\""), "{encoded}");
+        let decoded: FakePayloads = serde_json::from_str(&encoded).expect("deserialize payloads");
+        assert_eq!(decoded, payloads);
+        assert_eq!(decoded.tls.len(), 3, "order and count are significant");
     }
 
     #[test]

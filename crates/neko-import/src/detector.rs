@@ -28,6 +28,12 @@ pub fn detect_format(input: &str) -> ImportFormat {
     if starts_with_ascii_case_insensitive(trimmed, "happ://") {
         return ImportFormat::Happ;
     }
+    // A zapret strategy is not a proxy node and takes a different pipeline entirely (handbook
+    // §14.1). Classifying it here is what lets the control layer route the input instead of the
+    // server importer reporting "no supported proxy entries found".
+    if starts_with_ascii_case_insensitive(trimmed, crate::zapret::codec::ZAPRET_SCHEME) {
+        return ImportFormat::Zapret;
+    }
     if starts_with_ascii_case_insensitive(trimmed, "vpn://")
         || starts_with_ascii_case_insensitive(trimmed, "amnezia://")
     {
@@ -111,6 +117,25 @@ mod tests {
             ImportFormat::Uri
         );
         assert_eq!(detect_format("HAPP://crypto/abc"), ImportFormat::Happ);
+    }
+
+    /// A `zapret://` link is a DPI-bypass strategy, not a proxy node, so the detector names it as
+    /// its own format and the control layer can route it to the strategy pipeline (handbook §14.1).
+    /// A `winws` command line is *not* classified here: a `.bat` needs its path or a marker probe,
+    /// which is `zapret::detect_source`'s job.
+    #[test]
+    fn a_zapret_link_is_classified_as_a_strategy() {
+        assert_eq!(detect_format("zapret://v1/AAAA"), ImportFormat::Zapret);
+        assert_eq!(
+            detect_format("  ZAPRET://v1/AAAA#general-alt11  "),
+            ImportFormat::Zapret
+        );
+        // Not the scheme, and never a proxy link.
+        assert_ne!(detect_format("zapret:/v1/AAAA"), ImportFormat::Zapret);
+        assert_ne!(
+            detect_format("vless://id@example.com:443"),
+            ImportFormat::Zapret
+        );
     }
 
     #[test]

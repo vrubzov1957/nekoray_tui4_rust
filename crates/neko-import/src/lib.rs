@@ -8,6 +8,7 @@ pub mod normalize;
 pub mod protocols;
 pub mod source;
 pub mod structured;
+pub mod zapret;
 
 use crate::{
     container::{decode_base64_text, decode_wrapped_scheme},
@@ -196,6 +197,19 @@ fn parse_container(
                 return Ok(());
             }
         }
+    }
+
+    if matches!(state.detected, ImportFormat::Zapret)
+        || crate::zapret::codec::is_zapret_uri(trimmed)
+    {
+        // Deliberately not an error: a `zapret://` link reaching the *server* importer means the
+        // caller routed it wrong, and saying so plainly is more useful than a parse failure about
+        // a missing proxy scheme. The strategy pipeline is `AppService`'s `ZapretCommand::*`.
+        state.warnings.push(ImportWarning {
+            code: "zapret_strategy_not_a_server".into(),
+            message: "this input is a zapret DPI-bypass strategy, not a proxy node; import it into a zapret group".into(),
+        });
+        return Ok(());
     }
 
     if starts_with_ascii_case_insensitive(trimmed, "happ://") {
@@ -526,6 +540,28 @@ mod tests {
     fn mixed_text_extracts_embedded_uri() {
         let p=preview_text("prefix vless://00000000-0000-0000-0000-000000000001@example.com:443?security=tls#x suffix",source(),SourceLimits::default()).expect("preview");
         assert_eq!(p.servers.len(), 1);
+    }
+
+    /// A `zapret://` link handed to the *server* importer is routed out with a warning rather than
+    /// a parse error: the caller picked the wrong pipeline, and saying so plainly is more useful
+    /// than a complaint about a missing proxy scheme (handbook §14.1).
+    #[test]
+    fn a_zapret_link_is_reported_as_a_strategy_rather_than_a_broken_proxy() {
+        let link = crate::zapret::codec::encode(&crate::zapret::test_support::spec_fixture())
+            .expect("encode");
+        let preview = preview_text(&link, source(), SourceLimits::default()).expect("preview");
+        assert!(preview.servers.is_empty());
+        assert_eq!(preview.detected_format, ImportFormat::Zapret);
+        assert!(
+            preview
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "zapret_strategy_not_a_server")
+        );
+        assert!(
+            preview.invalid.is_empty(),
+            "a strategy is not an invalid proxy entry"
+        );
     }
 
     #[test]
