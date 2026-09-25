@@ -10,6 +10,7 @@ pub mod operation;
 pub mod profile;
 pub mod runtime;
 pub mod server;
+pub mod zapret;
 
 pub use build_meta::*;
 pub use dto::*;
@@ -21,3 +22,4 @@ pub use operation::*;
 pub use profile::*;
 pub use runtime::*;
 pub use server::*;
+pub use zapret::*;

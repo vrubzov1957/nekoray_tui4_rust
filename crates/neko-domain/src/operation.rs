@@ -10,6 +10,10 @@ pub enum OperationKind {
     SpeedTest,
     RuntimeApply,
     Update,
+    /// Activating or deactivating a zapret strategy, which starts or stops a raw-tier engine.
+    ZapretApply,
+    /// Connectivity probe of a zapret strategy (handbook §9.4).
+    ZapretTest,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 pub enum GroupKind {
     Manual,
     Subscription,
+    /// A catalog of zapret strategies. Never carries `servers` rows, and no other kind carries
+    /// `zapret_strategies` rows — the invariant is enforced inside `neko-store`'s transactions.
+    Zapret,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -15,6 +18,9 @@ pub struct GroupSummary {
     pub kind: GroupKind,
     pub revision: u64,
     pub server_count: u32,
+    /// Number of strategies in a [`GroupKind::Zapret`] group; always `0` for the other kinds.
+    #[serde(default)]
+    pub zapret_strategy_count: u32,
     pub traffic_up_total: u64,
     pub traffic_down_total: u64,
     pub last_update_at_ms: Option<i64>,

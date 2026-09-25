@@ -61,3 +61,4 @@ id_type!(ProfileId);
 id_type!(RuleId);
 id_type!(OperationId);
 id_type!(InstanceId);
+id_type!(ZapretStrategyId);

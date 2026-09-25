@@ -10,11 +10,18 @@ use crate::{
     runtime_journal::{
         RuntimePersistedState, RuntimeSlotPersistedState, SystemProxyPersistedState,
     },
+    zapret::{
+        ZAPRET_SUMMARY_COLUMNS, asset_kind_to_db, asset_source_to_db, engine_status_to_db,
+        engine_to_db, row_engine_state, row_zapret_summary, search_key as zapret_search_key,
+        test_outcome_to_db, tier_to_db,
+    },
 };
 use neko_domain::{
-    DesiredRuntime, ErrorCode, GroupId, GroupKind, GroupSummary, Profile, ProfileId, ProfileMode,
-    PublicError, RequiredBackend, RuleAction, RuleId, RuntimeCompatibility, ServerId, ServerSpec,
-    ServerSummary, SplitRule, Subscription, SubscriptionId, TestStatus,
+    AssetKind, AssetRef, AssetSource, DesiredRuntime, ErrorCode, GroupId, GroupKind, GroupSummary,
+    Profile, ProfileId, ProfileMode, PublicError, RequiredBackend, RuleAction, RuleId,
+    RuntimeCompatibility, ServerId, ServerSpec, ServerSummary, SplitRule, StrategyProvenance,
+    Subscription, SubscriptionId, TestOutcome, TestStatus, ZapretEngineSnapshot, ZapretStrategyId,
+    ZapretStrategySpec, ZapretStrategySummary,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, types::Type};
 use std::{
@@ -240,6 +247,48 @@ enum DbMsg {
     ExplainSummaryQuery {
         group_id: GroupId,
         reply: Reply<Vec<String>>,
+    },
+    ZapretListSummaries {
+        group_id: GroupId,
+        reply: Reply<Vec<ZapretStrategySummary>>,
+    },
+    ZapretGetSpec {
+        id: ZapretStrategyId,
+        reply: Reply<ZapretStrategySpec>,
+    },
+    ZapretInsert {
+        group_id: GroupId,
+        spec: Box<ZapretStrategySpec>,
+        provenance: StrategyProvenance,
+        reply: Reply<ZapretStrategyId>,
+    },
+    ZapretDelete {
+        id: ZapretStrategyId,
+        reply: Reply<()>,
+    },
+    ZapretSetActive {
+        id: Option<ZapretStrategyId>,
+        reply: Reply<()>,
+    },
+    ZapretRecordTest {
+        id: ZapretStrategyId,
+        outcome: TestOutcome,
+        reply: Reply<u64>,
+    },
+    ZapretAssetKnown {
+        sha256: [u8; 32],
+        reply: Reply<bool>,
+    },
+    ZapretAssetRegister {
+        asset: Box<AssetRef>,
+        kind: AssetKind,
+        source: AssetSource,
+        reply: Reply<()>,
+    },
+    ZapretLoadEngineState(Reply<ZapretEngineSnapshot>),
+    ZapretSaveEngineState {
+        snapshot: Box<ZapretEngineSnapshot>,
+        reply: Reply<()>,
     },
     Shutdown,
 }
@@ -877,6 +926,179 @@ impl DbHandle {
         .await?;
         recv(rx).await
     }
+
+    /// Compact summaries of the strategies of a zapret group, ordered for display.
+    ///
+    /// The full IR is never loaded here; use [`DbHandle::zapret_get_spec`] for that.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NotFound` when the group does not exist, `DatabaseError` on a failed read.
+    pub async fn zapret_list_summaries(
+        &self,
+        group_id: GroupId,
+    ) -> Result<Vec<ZapretStrategySummary>, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ZapretListSummaries {
+            group_id,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    /// The persisted IR of one strategy.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NotFound` when the strategy does not exist, `DatabaseError` on a failed read or a
+    /// stored IR that no longer deserialises.
+    pub async fn zapret_get_spec(
+        &self,
+        id: ZapretStrategyId,
+    ) -> Result<ZapretStrategySpec, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ZapretGetSpec { id, reply: tx }).await?;
+        recv(rx).await
+    }
+
+    /// Insert a strategy into a [`GroupKind::Zapret`] group and bump the group revision.
+    ///
+    /// `provenance` is persisted in its own column; callers normally pass `spec.provenance` so the
+    /// two copies agree.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NotFound` for an unknown group, `InvalidArgument` when the target group is not a
+    /// zapret group, `DatabaseError` on a failed write.
+    pub async fn zapret_insert(
+        &self,
+        group_id: GroupId,
+        spec: ZapretStrategySpec,
+        provenance: StrategyProvenance,
+    ) -> Result<ZapretStrategyId, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ZapretInsert {
+            group_id,
+            spec: Box::new(spec),
+            provenance,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    /// Delete a strategy, deactivating it first when it is the active one.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NotFound` when the strategy does not exist, `DatabaseError` on a failed write.
+    pub async fn zapret_delete(&self, id: ZapretStrategyId) -> Result<(), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ZapretDelete { id, reply: tx }).await?;
+        recv(rx).await
+    }
+
+    /// Set the machine-wide active strategy, or clear it with `None`.
+    ///
+    /// This is a state change, not a structural one, so `groups.revision` is left alone; the UI
+    /// learns about it from the engine snapshot event.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NotFound` when the requested strategy does not exist, `DatabaseError` on a failed
+    /// write.
+    pub async fn zapret_set_active(&self, id: Option<ZapretStrategyId>) -> Result<(), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ZapretSetActive { id, reply: tx }).await?;
+        recv(rx).await
+    }
+
+    /// Record a connectivity probe result and return the new `update_rev`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NotFound` when the strategy does not exist, `DatabaseError` on a failed write.
+    pub async fn zapret_record_test(
+        &self,
+        id: ZapretStrategyId,
+        outcome: TestOutcome,
+    ) -> Result<u64, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ZapretRecordTest {
+            id,
+            outcome,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    /// Whether an asset is already registered, so materialisation can be skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DatabaseError` on a failed read.
+    pub async fn zapret_asset_known(&self, sha256: &[u8; 32]) -> Result<bool, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ZapretAssetKnown {
+            sha256: *sha256,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    /// Register an asset's metadata; idempotent for a digest already present.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DatabaseError` on a failed write.
+    pub async fn zapret_asset_register(
+        &self,
+        asset: AssetRef,
+        kind: AssetKind,
+        source: AssetSource,
+    ) -> Result<(), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ZapretAssetRegister {
+            asset: Box::new(asset),
+            kind,
+            source,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    /// The persisted raw-tier engine slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DatabaseError` on a failed read.
+    pub async fn zapret_engine_state(&self) -> Result<ZapretEngineSnapshot, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ZapretLoadEngineState(tx)).await?;
+        recv(rx).await
+    }
+
+    /// Persist the raw-tier engine slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DatabaseError` on a failed write.
+    pub async fn zapret_save_engine_state(
+        &self,
+        snapshot: ZapretEngineSnapshot,
+    ) -> Result<(), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ZapretSaveEngineState {
+            snapshot: Box::new(snapshot),
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
 }
 
 impl Drop for DbHandle {
@@ -1119,6 +1341,34 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
         DbMsg::ExplainSummaryQuery { group_id, reply } => {
             send_reply(reply, explain_summary_query(conn, group_id))
         }
+        DbMsg::ZapretListSummaries { group_id, reply } => {
+            send_reply(reply, zapret_list_summaries(conn, group_id));
+        }
+        DbMsg::ZapretGetSpec { id, reply } => send_reply(reply, zapret_get_spec(conn, id)),
+        DbMsg::ZapretInsert {
+            group_id,
+            spec,
+            provenance,
+            reply,
+        } => send_reply(reply, zapret_insert(conn, group_id, &spec, &provenance)),
+        DbMsg::ZapretDelete { id, reply } => send_reply(reply, zapret_delete(conn, id)),
+        DbMsg::ZapretSetActive { id, reply } => send_reply(reply, zapret_set_active(conn, id)),
+        DbMsg::ZapretRecordTest { id, outcome, reply } => {
+            send_reply(reply, zapret_record_test(conn, id, outcome));
+        }
+        DbMsg::ZapretAssetKnown { sha256, reply } => {
+            send_reply(reply, zapret_asset_known(conn, &sha256));
+        }
+        DbMsg::ZapretAssetRegister {
+            asset,
+            kind,
+            source,
+            reply,
+        } => send_reply(reply, zapret_asset_register(conn, &asset, kind, source)),
+        DbMsg::ZapretLoadEngineState(reply) => send_reply(reply, zapret_load_engine_state(conn)),
+        DbMsg::ZapretSaveEngineState { snapshot, reply } => {
+            send_reply(reply, zapret_save_engine_state(conn, &snapshot));
+        }
         DbMsg::Shutdown => {}
     }
 }
@@ -1135,7 +1385,7 @@ fn io_error(err: std::io::Error) -> PublicError {
     PublicError::new(ErrorCode::IoError, "filesystem operation failed").detail(err.to_string())
 }
 
-fn invalid_db(message: impl Into<String>) -> rusqlite::Error {
+pub(crate) fn invalid_db(message: impl Into<String>) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(
         0,
         Type::Text,
@@ -1146,7 +1396,7 @@ fn invalid_db(message: impl Into<String>) -> rusqlite::Error {
     )
 }
 
-fn parse_id<T: FromStr>(s: String) -> rusqlite::Result<T>
+pub(crate) fn parse_id<T: FromStr>(s: String) -> rusqlite::Result<T>
 where
     T::Err: std::error::Error + Send + Sync + 'static,
 {
@@ -1254,14 +1504,18 @@ fn row_group(row: &Row<'_>) -> rusqlite::Result<GroupSummary> {
         kind,
         revision: u64::try_from(row.get::<_, i64>(3)?).unwrap_or_default(),
         server_count: u32::try_from(row.get::<_, i64>(4)?).unwrap_or(u32::MAX),
-        traffic_up_total: u64::try_from(row.get::<_, i64>(5)?).unwrap_or_default(),
-        traffic_down_total: u64::try_from(row.get::<_, i64>(6)?).unwrap_or_default(),
-        last_update_at_ms: row.get(7)?,
-        last_error: row.get(8)?,
+        zapret_strategy_count: u32::try_from(row.get::<_, i64>(5)?).unwrap_or(u32::MAX),
+        traffic_up_total: u64::try_from(row.get::<_, i64>(6)?).unwrap_or_default(),
+        traffic_down_total: u64::try_from(row.get::<_, i64>(7)?).unwrap_or_default(),
+        last_update_at_ms: row.get(8)?,
+        last_error: row.get(9)?,
     })
 }
 
-const GROUP_SELECT: &str = "SELECT g.id,g.name,g.kind,g.revision,COUNT(s.id),g.traffic_up_total,g.traffic_down_total,sub.last_update_at,sub.last_error FROM groups g LEFT JOIN servers s ON s.group_id=g.id LEFT JOIN subscriptions sub ON sub.group_id=g.id GROUP BY g.id,g.name,g.kind,g.revision,g.traffic_up_total,g.traffic_down_total,sub.last_update_at,sub.last_error,g.sort_order,g.created_at";
+// `zapret_strategy_count` is a correlated subquery rather than another join: joining both `servers`
+// and `zapret_strategies` would multiply the counts of whichever side had more rows, and the two
+// sides are mutually exclusive by the group-kind invariant anyway.
+const GROUP_SELECT: &str = "SELECT g.id,g.name,g.kind,g.revision,COUNT(s.id),(SELECT COUNT(1) FROM zapret_strategies zs WHERE zs.group_id=g.id),g.traffic_up_total,g.traffic_down_total,sub.last_update_at,sub.last_error FROM groups g LEFT JOIN servers s ON s.group_id=g.id LEFT JOIN subscriptions sub ON sub.group_id=g.id GROUP BY g.id,g.name,g.kind,g.revision,g.traffic_up_total,g.traffic_down_total,sub.last_update_at,sub.last_error,g.sort_order,g.created_at";
 
 fn list_groups(conn: &Connection) -> Result<Vec<GroupSummary>, PublicError> {
     let mut stmt = conn
@@ -1282,6 +1536,31 @@ fn get_group(conn: &Connection, id: GroupId) -> Result<GroupSummary, PublicError
     .optional()
     .map_err(db_error)?
     .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "group not found"))
+}
+
+/// The stored kind of a group, or `NotFound`.
+fn stored_group_kind(conn: &Connection, group_id: GroupId) -> Result<GroupKind, PublicError> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT kind FROM groups WHERE id=?1",
+            [group_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let value = value.ok_or_else(|| PublicError::new(ErrorCode::NotFound, "group not found"))?;
+    group_kind_from_db(&value)
+        .ok_or_else(|| PublicError::new(ErrorCode::Internal, "stored group kind is invalid"))
+}
+
+/// Row count of `table` restricted to one group. `table` is always a literal from this module.
+fn group_row_count(conn: &Connection, table: &str, group_id: GroupId) -> Result<i64, PublicError> {
+    conn.query_row(
+        &format!("SELECT COUNT(1) FROM {table} WHERE group_id=?1"),
+        [group_id.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(db_error)
 }
 
 fn create_group(
@@ -1305,6 +1584,19 @@ fn create_group(
         return Err(PublicError::new(
             ErrorCode::InvalidArgument,
             "subscription group requires URL",
+        ));
+    }
+    // The inverse is an error too, not something to ignore: a `manual`/`zapret` group carrying a
+    // URL would silently grow a `subscriptions` row, and the group would then be refreshed from the
+    // network while claiming to be hand-managed.
+    if kind != GroupKind::Subscription
+        && subscription_url
+            .as_deref()
+            .is_some_and(|url| !url.trim().is_empty())
+    {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "only a subscription group can carry a subscription URL",
         ));
     }
     let tx = conn.transaction().map_err(db_error)?;
@@ -1387,6 +1679,29 @@ fn update_group(
         ));
     }
 
+    // A group holds either servers or strategies, never both (handbook §1 п.4). Changing a kind is
+    // only allowed while the losing side is empty, so the invariant cannot be broken by a rename
+    // form that silently reinterprets existing rows.
+    let current_kind = stored_group_kind(conn, id)?;
+    if current_kind == GroupKind::Zapret
+        && kind != GroupKind::Zapret
+        && group_row_count(conn, "zapret_strategies", id)? > 0
+    {
+        return Err(PublicError::new(
+            ErrorCode::Conflict,
+            "a zapret group with strategies cannot change kind",
+        ));
+    }
+    if current_kind != GroupKind::Zapret
+        && kind == GroupKind::Zapret
+        && group_row_count(conn, "servers", id)? > 0
+    {
+        return Err(PublicError::new(
+            ErrorCode::Conflict,
+            "a group with servers cannot become a zapret group",
+        ));
+    }
+
     let tx = conn.transaction().map_err(db_error)?;
     let changed = tx
         .execute(
@@ -1408,7 +1723,8 @@ fn update_group(
     }
 
     match kind {
-        GroupKind::Manual => {
+        // Neither a manual nor a zapret group can carry subscription settings.
+        GroupKind::Manual | GroupKind::Zapret => {
             tx.execute(
                 "DELETE FROM subscriptions WHERE group_id=?1",
                 [id.to_string()],
@@ -1717,6 +2033,12 @@ fn apply_import(
     servers: Vec<StoredServer>,
 ) -> Result<(usize, usize, u64), PublicError> {
     check_revision(conn, group_id, expected_revision)?;
+    if stored_group_kind(conn, group_id)? == GroupKind::Zapret {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "servers cannot be imported into a zapret group",
+        ));
+    }
     let tx = conn.transaction().map_err(db_error)?;
     let mut inserted = 0usize;
     let mut duplicates = 0usize;
@@ -1767,6 +2089,15 @@ fn restore_config(
             ));
         }
         match (group.kind, group.subscription.as_ref()) {
+            (GroupKind::Zapret, _) => {
+                // Fail closed rather than silently dropping a zapret group from a backup: the
+                // catalog and its assets are not part of `ConfigBackupV1` yet, so restoring one
+                // would lose data without saying so.
+                return Err(PublicError::new(
+                    ErrorCode::InvalidArgument,
+                    "configuration backups do not carry zapret groups yet",
+                ));
+            }
             (GroupKind::Subscription, Some(subscription)) => {
                 let source_type = subscription.source_type.trim();
                 if subscription.url.trim().is_empty()
@@ -3082,6 +3413,294 @@ fn explain_summary_query(conn: &Connection, group_id: GroupId) -> Result<Vec<Str
     rows.collect::<Result<Vec<_>, _>>().map_err(db_error)
 }
 
+fn zapret_list_summaries(
+    conn: &Connection,
+    group_id: GroupId,
+) -> Result<Vec<ZapretStrategySummary>, PublicError> {
+    // Reading a missing group must not look like an empty catalog.
+    group_revision(conn, group_id)?;
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {ZAPRET_SUMMARY_COLUMNS} FROM zapret_strategies WHERE group_id=?1 ORDER BY sort_order,id"
+        ))
+        .map_err(db_error)?;
+    let rows = stmt
+        .query_map([group_id.to_string()], row_zapret_summary)
+        .map_err(db_error)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(db_error)
+}
+
+fn zapret_get_spec(
+    conn: &Connection,
+    id: ZapretStrategyId,
+) -> Result<ZapretStrategySpec, PublicError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT ir_json FROM zapret_strategies WHERE id=?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let raw =
+        raw.ok_or_else(|| PublicError::new(ErrorCode::NotFound, "zapret strategy not found"))?;
+    serde_json::from_str(&raw).map_err(|err| {
+        PublicError::new(
+            ErrorCode::DatabaseError,
+            "stored zapret strategy IR is not readable",
+        )
+        .detail(err.to_string())
+    })
+}
+
+fn zapret_insert(
+    conn: &mut Connection,
+    group_id: GroupId,
+    spec: &ZapretStrategySpec,
+    provenance: &StrategyProvenance,
+) -> Result<ZapretStrategyId, PublicError> {
+    if stored_group_kind(conn, group_id)? != GroupKind::Zapret {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "strategies can only be stored in a zapret group",
+        ));
+    }
+    let name = spec.name.trim();
+    if name.is_empty() {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "strategy name cannot be empty",
+        ));
+    }
+    let ir_json = serde_json::to_string(spec).map_err(|err| {
+        PublicError::new(
+            ErrorCode::Internal,
+            "could not serialize the zapret strategy IR",
+        )
+        .detail(err.to_string())
+    })?;
+    let provenance_json = serde_json::to_string(provenance).map_err(|err| {
+        PublicError::new(ErrorCode::Internal, "could not serialize zapret provenance")
+            .detail(err.to_string())
+    })?;
+
+    let tx = conn.transaction().map_err(db_error)?;
+    let next_sort: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(sort_order), -10) + 10 FROM zapret_strategies WHERE group_id=?1",
+            [group_id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    let now = now_ms();
+    tx.execute(
+        "INSERT INTO zapret_strategies(id,group_id,name,tier,platform_mask,active,test_outcome,last_test_at,sort_order,search_key,update_rev,ir_schema_version,ir_json,provenance_json,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,0,'unknown',NULL,?6,?7,1,?8,?9,?10,?11,?11)",
+        params![
+            spec.id.to_string(),
+            group_id.to_string(),
+            name,
+            tier_to_db(spec.capability_tier()),
+            i64::from(spec.derived_platforms().bits()),
+            next_sort,
+            zapret_search_key(name),
+            i64::from(spec.ir_schema_version),
+            ir_json,
+            provenance_json,
+            now
+        ],
+    )
+    .map_err(db_error)?;
+    tx.execute(
+        "UPDATE groups SET revision=revision+1,updated_at=?1 WHERE id=?2",
+        params![now, group_id.to_string()],
+    )
+    .map_err(db_error)?;
+    tx.commit().map_err(db_error)?;
+    Ok(spec.id)
+}
+
+fn zapret_delete(conn: &mut Connection, id: ZapretStrategyId) -> Result<(), PublicError> {
+    let tx = conn.transaction().map_err(db_error)?;
+    let group_id: Option<String> = tx
+        .query_row(
+            "SELECT group_id FROM zapret_strategies WHERE id=?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let Some(group_id) = group_id else {
+        return Err(PublicError::new(
+            ErrorCode::NotFound,
+            "zapret strategy not found",
+        ));
+    };
+    // Deleting the active strategy implies a disable first (handbook §9.7): the engine slot must
+    // never keep pointing at a row that no longer exists, and it must not stay `running` either.
+    let now = now_ms();
+    tx.execute(
+        "UPDATE zapret_engine_state SET active_strategy_id=NULL,engine=NULL,pid=NULL,status='idle',last_error=NULL,updated_at=?1 WHERE id=1 AND active_strategy_id=?2",
+        params![now, id.to_string()],
+    )
+    .map_err(db_error)?;
+    tx.execute(
+        "DELETE FROM zapret_strategies WHERE id=?1",
+        [id.to_string()],
+    )
+    .map_err(db_error)?;
+    tx.execute(
+        "UPDATE groups SET revision=revision+1,updated_at=?1 WHERE id=?2",
+        params![now, group_id],
+    )
+    .map_err(db_error)?;
+    tx.commit().map_err(db_error)?;
+    Ok(())
+}
+
+fn zapret_set_active(
+    conn: &mut Connection,
+    id: Option<ZapretStrategyId>,
+) -> Result<(), PublicError> {
+    let tx = conn.transaction().map_err(db_error)?;
+    if let Some(id) = id {
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM zapret_strategies WHERE id=?1)",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        if !exists {
+            return Err(PublicError::new(
+                ErrorCode::NotFound,
+                "zapret strategy not found",
+            ));
+        }
+        // Clear first: `idx_zapret_strategies_one_active` admits exactly one active row.
+        tx.execute(
+            "UPDATE zapret_strategies SET active=0,updated_at=?1 WHERE active=1",
+            [now_ms()],
+        )
+        .map_err(db_error)?;
+        tx.execute(
+            "UPDATE zapret_strategies SET active=1,updated_at=?1 WHERE id=?2",
+            params![now_ms(), id.to_string()],
+        )
+        .map_err(db_error)?;
+    } else {
+        tx.execute(
+            "UPDATE zapret_strategies SET active=0,updated_at=?1 WHERE active=1",
+            [now_ms()],
+        )
+        .map_err(db_error)?;
+    }
+    tx.commit().map_err(db_error)?;
+    Ok(())
+}
+
+fn zapret_record_test(
+    conn: &mut Connection,
+    id: ZapretStrategyId,
+    outcome: TestOutcome,
+) -> Result<u64, PublicError> {
+    let tx = conn.transaction().map_err(db_error)?;
+    let current: Option<i64> = tx
+        .query_row(
+            "SELECT update_rev FROM zapret_strategies WHERE id=?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let Some(current) = current else {
+        return Err(PublicError::new(
+            ErrorCode::NotFound,
+            "zapret strategy not found",
+        ));
+    };
+    let next = u64::try_from(current).unwrap_or_default().saturating_add(1);
+    let now = now_ms();
+    tx.execute(
+        "UPDATE zapret_strategies SET test_outcome=?1,last_test_at=?2,update_rev=?3,updated_at=?2 WHERE id=?4",
+        params![
+            test_outcome_to_db(outcome),
+            now,
+            i64::try_from(next).unwrap_or(i64::MAX),
+            id.to_string()
+        ],
+    )
+    .map_err(db_error)?;
+    tx.commit().map_err(db_error)?;
+    Ok(next)
+}
+
+fn zapret_asset_known(conn: &Connection, sha256: &[u8; 32]) -> Result<bool, PublicError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM zapret_assets WHERE sha256=?1)",
+        [sha256.as_slice()],
+        |row| row.get(0),
+    )
+    .map_err(db_error)
+}
+
+fn zapret_asset_register(
+    conn: &Connection,
+    asset: &AssetRef,
+    kind: AssetKind,
+    source: AssetSource,
+) -> Result<(), PublicError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO zapret_assets(sha256,name,size,kind,source,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![
+            asset.sha256.as_slice(),
+            asset.name.as_str(),
+            i64::try_from(asset.size).unwrap_or(i64::MAX),
+            asset_kind_to_db(kind),
+            asset_source_to_db(source),
+            now_ms()
+        ],
+    )
+    .map_err(db_error)?;
+    Ok(())
+}
+
+fn zapret_load_engine_state(conn: &Connection) -> Result<ZapretEngineSnapshot, PublicError> {
+    conn.query_row(
+        "SELECT active_strategy_id,engine,generation,pid,status,last_error,updated_at FROM zapret_engine_state WHERE id=1",
+        [],
+        row_engine_state,
+    )
+    .optional()
+    .map_err(db_error)?
+    .ok_or_else(|| {
+        PublicError::new(
+            ErrorCode::DatabaseError,
+            "zapret engine state row is missing",
+        )
+    })
+}
+
+fn zapret_save_engine_state(
+    conn: &Connection,
+    snapshot: &ZapretEngineSnapshot,
+) -> Result<(), PublicError> {
+    conn.execute(
+        "INSERT INTO zapret_engine_state(id,active_strategy_id,engine,generation,pid,status,last_error,updated_at) VALUES(1,?1,?2,?3,?4,?5,?6,?7)
+         ON CONFLICT(id) DO UPDATE SET active_strategy_id=excluded.active_strategy_id,engine=excluded.engine,generation=excluded.generation,pid=excluded.pid,status=excluded.status,last_error=excluded.last_error,updated_at=excluded.updated_at",
+        params![
+            snapshot.active_strategy_id.map(|value| value.to_string()),
+            snapshot.engine.map(engine_to_db),
+            i64::try_from(snapshot.generation).unwrap_or(i64::MAX),
+            snapshot.pid.map(i64::from),
+            engine_status_to_db(snapshot.status),
+            snapshot.last_error.as_deref(),
+            snapshot.updated_at_ms
+        ],
+    )
+    .map_err(db_error)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3491,6 +4110,474 @@ mod tests {
         let group = db.list_groups().await.expect("groups").remove(0);
         let plan = db.explain_summary_query(group.id).await.expect("plan");
         assert!(!plan.is_empty());
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Z0 — zapret strategy catalog (domain + storage only, no runtime/import/UI)
+    // -----------------------------------------------------------------------------------------
+
+    fn test_zapret_spec(name: &str) -> ZapretStrategySpec {
+        ZapretStrategySpec {
+            id: ZapretStrategyId::new(),
+            name: name.into(),
+            description: Some("Z0 acceptance fixture".into()),
+            window: neko_domain::WindowSpec {
+                tcp: vec![neko_domain::PortSpec::new("443").expect("port")],
+                udp: vec![neko_domain::PortSpec::new("443-65535").expect("port")],
+            },
+            profiles: vec![neko_domain::ZapretProfile {
+                name: "udp-discord".into(),
+                filter: neko_domain::FilterSet {
+                    proto: neko_domain::Proto::Udp,
+                    ports: vec![neko_domain::PortSpec::new("443-65535").expect("port")],
+                    l3: None,
+                    l7: vec!["discord".into()],
+                    hostlist: Vec::new(),
+                    hostlist_exclude: Vec::new(),
+                    hostlist_domains: Vec::new(),
+                    hostlist_exclude_domains: Vec::new(),
+                    ipset: Vec::new(),
+                    ipset_exclude: Vec::new(),
+                },
+                // `Fake` injects packets, so the whole spec is `RawRequired`.
+                ops: vec![neko_domain::Technique::Fake {
+                    repeats: Some(2),
+                    fooling: vec![neko_domain::Fooling::BadSeq],
+                    any_protocol: false,
+                    tls_mod: None,
+                    badseq_increment: None,
+                    fake: neko_domain::FakePayloads {
+                        quic: vec![AssetRef {
+                            sha256: [0xAB; 32],
+                            name: "quic_initial.bin".into(),
+                            size: 1200,
+                        }],
+                        ..neko_domain::FakePayloads::default()
+                    },
+                }],
+                cutoff: Some("d1".into()),
+            }],
+            hostlists: Vec::new(),
+            payloads: Vec::new(),
+            provenance: StrategyProvenance::BatConvert {
+                source_file: "general (ALT11).bat".into(),
+                upstream_tag: "1.10.3".into(),
+            },
+            engine_compat: Vec::new(),
+            ir_schema_version: neko_domain::IR_SCHEMA_VERSION,
+        }
+    }
+
+    /// The Z0 exit criterion, verbatim: create a `GroupKind::Zapret` group, insert a
+    /// `ZapretStrategySpec`, read the `ZapretStrategySummary` list, delete — all through
+    /// `neko-store`, with no runtime, importer or UI in the loop.
+    #[tokio::test]
+    async fn zapret_catalog_round_trips_through_the_store() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-zapret-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+
+        let group = db
+            .create_group("Zapret Strategies".into(), GroupKind::Zapret, None)
+            .await
+            .expect("create zapret group");
+        assert_eq!(group.kind, GroupKind::Zapret);
+        assert_eq!(group.zapret_strategy_count, 0);
+        let revision_after_create = group.revision;
+
+        let spec = test_zapret_spec("general (ALT11)");
+        let spec_id = spec.id;
+        let inserted = db
+            .zapret_insert(group.id, spec.clone(), spec.provenance.clone())
+            .await
+            .expect("insert strategy");
+        assert_eq!(inserted, spec_id);
+
+        let summaries = db
+            .zapret_list_summaries(group.id)
+            .await
+            .expect("list summaries");
+        assert_eq!(summaries.len(), 1);
+        let summary = &summaries[0];
+        assert_eq!(summary.id, spec_id);
+        assert_eq!(summary.group_id, group.id);
+        assert_eq!(summary.name, "general (ALT11)");
+        assert_eq!(summary.tier, neko_domain::CapabilityTier::RawRequired);
+        assert_eq!(
+            summary.platforms,
+            neko_domain::PlatformMask::WINDOWS
+                .union(neko_domain::PlatformMask::LINUX)
+                .union(neko_domain::PlatformMask::MACOS_DIVERT)
+        );
+        assert!(!summary.active);
+        // No probe has run yet, so there is no observation to report.
+        assert_eq!(summary.last_test, None);
+        assert_eq!(summary.update_rev, 1);
+
+        // The full IR only ever comes back through the explicit get, byte-for-byte.
+        let fetched = db.zapret_get_spec(spec_id).await.expect("get spec");
+        assert_eq!(fetched, spec);
+
+        let groups = db.list_groups().await.expect("groups");
+        let stored = groups
+            .iter()
+            .find(|candidate| candidate.id == group.id)
+            .expect("zapret group");
+        assert_eq!(stored.zapret_strategy_count, 1);
+        assert!(stored.revision > revision_after_create);
+        // The default group must not have picked up the zapret count.
+        assert_eq!(
+            groups
+                .iter()
+                .find(|candidate| candidate.kind == GroupKind::Zapret)
+                .map(|candidate| candidate.zapret_strategy_count),
+            Some(1)
+        );
+
+        db.zapret_delete(spec_id).await.expect("delete strategy");
+        assert!(
+            db.zapret_list_summaries(group.id)
+                .await
+                .expect("summaries after delete")
+                .is_empty()
+        );
+        assert_eq!(
+            db.zapret_get_spec(spec_id)
+                .await
+                .expect_err("deleted strategy is gone")
+                .code,
+            ErrorCode::NotFound
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn zapret_summary_ordering_follows_insertion_order() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-zapret-order-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let group = db
+            .create_group("Ordered".into(), GroupKind::Zapret, None)
+            .await
+            .expect("create zapret group");
+
+        let mut ids = Vec::new();
+        for name in ["first", "second", "third"] {
+            let spec = test_zapret_spec(name);
+            ids.push(spec.id);
+            db.zapret_insert(group.id, spec.clone(), spec.provenance.clone())
+                .await
+                .expect("insert");
+        }
+        let summaries = db
+            .zapret_list_summaries(group.id)
+            .await
+            .expect("list summaries");
+        let names: Vec<&str> = summaries.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, ["first", "second", "third"]);
+        let listed: Vec<ZapretStrategyId> = summaries.iter().map(|row| row.id).collect();
+        assert_eq!(listed, ids);
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn zapret_exactly_one_strategy_is_active_at_a_time() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-zapret-active-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let group = db
+            .create_group("Active".into(), GroupKind::Zapret, None)
+            .await
+            .expect("create zapret group");
+
+        let first = test_zapret_spec("first");
+        let second = test_zapret_spec("second");
+        db.zapret_insert(group.id, first.clone(), first.provenance.clone())
+            .await
+            .expect("insert first");
+        db.zapret_insert(group.id, second.clone(), second.provenance.clone())
+            .await
+            .expect("insert second");
+
+        db.zapret_set_active(Some(first.id))
+            .await
+            .expect("activate first");
+        let active_ids = |rows: &[ZapretStrategySummary]| -> Vec<ZapretStrategyId> {
+            rows.iter()
+                .filter(|row| row.active)
+                .map(|row| row.id)
+                .collect()
+        };
+        let rows = db
+            .zapret_list_summaries(group.id)
+            .await
+            .expect("list summaries");
+        assert_eq!(active_ids(&rows), vec![first.id]);
+
+        // Activating the second must implicitly deactivate the first, never trip the partial
+        // unique index.
+        db.zapret_set_active(Some(second.id))
+            .await
+            .expect("activate second");
+        let rows = db
+            .zapret_list_summaries(group.id)
+            .await
+            .expect("list summaries");
+        assert_eq!(active_ids(&rows), vec![second.id]);
+
+        // `None` clears the machine-wide slot.
+        db.zapret_set_active(None).await.expect("clear active");
+        let rows = db
+            .zapret_list_summaries(group.id)
+            .await
+            .expect("list summaries");
+        assert!(active_ids(&rows).is_empty());
+
+        // Activating a strategy that does not exist is a `NotFound`, not a silent no-op.
+        assert_eq!(
+            db.zapret_set_active(Some(ZapretStrategyId::new()))
+                .await
+                .expect_err("unknown id")
+                .code,
+            ErrorCode::NotFound
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn zapret_delete_deactivates_the_active_strategy() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-zapret-delete-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let group = db
+            .create_group("Delete".into(), GroupKind::Zapret, None)
+            .await
+            .expect("create zapret group");
+        let spec = test_zapret_spec("only");
+        let id = spec.id;
+        db.zapret_insert(group.id, spec.clone(), spec.provenance.clone())
+            .await
+            .expect("insert");
+        db.zapret_set_active(Some(id)).await.expect("activate");
+        db.zapret_save_engine_state(ZapretEngineSnapshot {
+            active_strategy_id: Some(id),
+            engine: Some(neko_domain::RawEngineKind::Winws),
+            generation: 4,
+            pid: Some(4242),
+            status: neko_domain::ZapretEngineStatus::Running,
+            last_error: None,
+            updated_at_ms: 1_700_000_000_000,
+        })
+        .await
+        .expect("save engine state");
+
+        db.zapret_delete(id).await.expect("delete active strategy");
+
+        // Deleting the active strategy implies a disable first (handbook §9.7): the engine slot
+        // must not keep pointing at a row that no longer exists.
+        let snapshot = db.zapret_engine_state().await.expect("engine state");
+        assert_eq!(snapshot.active_strategy_id, None);
+        assert_eq!(snapshot.engine, None);
+        assert_eq!(snapshot.pid, None);
+        assert_eq!(snapshot.status, neko_domain::ZapretEngineStatus::Idle);
+
+        assert_eq!(
+            db.zapret_delete(id).await.expect_err("second delete").code,
+            ErrorCode::NotFound
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn zapret_record_test_bumps_only_the_update_revision() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-zapret-test-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let group = db
+            .create_group("Probe".into(), GroupKind::Zapret, None)
+            .await
+            .expect("create zapret group");
+        let spec = test_zapret_spec("probe");
+        let id = spec.id;
+        db.zapret_insert(group.id, spec.clone(), spec.provenance.clone())
+            .await
+            .expect("insert");
+        let revision_before = db
+            .list_groups()
+            .await
+            .expect("groups")
+            .into_iter()
+            .find(|candidate| candidate.id == group.id)
+            .expect("group")
+            .revision;
+
+        let next = db
+            .zapret_record_test(id, TestOutcome::Reachable)
+            .await
+            .expect("record test");
+        assert_eq!(next, 2);
+
+        let summary = db
+            .zapret_list_summaries(group.id)
+            .await
+            .expect("summaries")
+            .into_iter()
+            .find(|row| row.id == id)
+            .expect("summary");
+        assert_eq!(summary.last_test, Some(TestOutcome::Reachable));
+        assert_eq!(summary.update_rev, 2);
+
+        // A probe observation is not a structural edit, so the group revision must not move.
+        let revision_after = db
+            .list_groups()
+            .await
+            .expect("groups")
+            .into_iter()
+            .find(|candidate| candidate.id == group.id)
+            .expect("group")
+            .revision;
+        assert_eq!(revision_after, revision_before);
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn zapret_insert_refuses_groups_that_are_not_zapret() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-zapret-kind-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let manual = db.list_groups().await.expect("groups").remove(0);
+        assert_eq!(manual.kind, GroupKind::Manual);
+
+        let spec = test_zapret_spec("misfiled");
+        assert_eq!(
+            db.zapret_insert(manual.id, spec.clone(), spec.provenance.clone())
+                .await
+                .expect_err("manual group must reject strategies")
+                .code,
+            ErrorCode::InvalidArgument
+        );
+
+        // And the reverse: servers cannot be imported into a zapret group.
+        let zapret = db
+            .create_group("Zapret".into(), GroupKind::Zapret, None)
+            .await
+            .expect("create zapret group");
+        assert_eq!(
+            db.apply_import(
+                zapret.id,
+                zapret.revision,
+                vec![test_stored_server(zapret.id, 1080)],
+            )
+            .await
+            .expect_err("zapret group must reject servers")
+            .code,
+            ErrorCode::InvalidArgument
+        );
+
+        // A zapret group cannot carry subscription settings.
+        assert_eq!(
+            db.create_group(
+                "Bad Zapret".into(),
+                GroupKind::Zapret,
+                Some("https://example.com/sub.txt".into()),
+            )
+            .await
+            .expect_err("zapret group must reject a subscription url")
+            .code,
+            ErrorCode::InvalidArgument
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn zapret_assets_and_engine_state_round_trip() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-zapret-assets-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+
+        let asset = AssetRef {
+            sha256: [0x5A; 32],
+            name: "hostlist.txt".into(),
+            size: 4096,
+        };
+        assert!(!db.zapret_asset_known(&asset.sha256).await.expect("known"));
+        db.zapret_asset_register(asset.clone(), AssetKind::Hostlist, AssetSource::CatalogPack)
+            .await
+            .expect("register");
+        assert!(db.zapret_asset_known(&asset.sha256).await.expect("known"));
+        // Re-registering the same digest is idempotent, not an error.
+        db.zapret_asset_register(asset.clone(), AssetKind::Hostlist, AssetSource::CatalogPack)
+            .await
+            .expect("re-register");
+        assert!(db.zapret_asset_known(&asset.sha256).await.expect("known"));
+
+        // A freshly migrated database comes up with an idle engine slot, not a missing row. The
+        // seeded row carries a real `updated_at_ms`, so only the logical fields are compared.
+        let initial = db.zapret_engine_state().await.expect("engine state");
+        assert_eq!(initial.active_strategy_id, None);
+        assert_eq!(initial.engine, None);
+        assert_eq!(initial.generation, 0);
+        assert_eq!(initial.pid, None);
+        assert_eq!(initial.status, neko_domain::ZapretEngineStatus::Idle);
+        assert_eq!(initial.last_error, None);
+
+        // `zapret_engine_state.active_strategy_id` is a real foreign key, so the slot can only
+        // point at a strategy that exists.
+        let group = db
+            .create_group("Engine".into(), GroupKind::Zapret, None)
+            .await
+            .expect("create zapret group");
+        let spec = test_zapret_spec("engine-target");
+        let strategy_id = spec.id;
+        db.zapret_insert(group.id, spec.clone(), spec.provenance.clone())
+            .await
+            .expect("insert strategy");
+
+        let snapshot = ZapretEngineSnapshot {
+            active_strategy_id: Some(strategy_id),
+            engine: Some(neko_domain::RawEngineKind::Zapretd),
+            generation: 7,
+            pid: Some(999),
+            status: neko_domain::ZapretEngineStatus::Running,
+            last_error: None,
+            updated_at_ms: 1_700_000_000_123,
+        };
+        db.zapret_save_engine_state(snapshot.clone())
+            .await
+            .expect("save engine state");
+        assert_eq!(
+            db.zapret_engine_state().await.expect("engine state"),
+            snapshot
+        );
+
         drop(db);
         let _ = std::fs::remove_file(path);
     }

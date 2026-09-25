@@ -1,6 +1,6 @@
 use crate::{
     GroupId, InstanceId, OperationSnapshot, RuntimeSnapshot, ServerId, SystemProxySnapshot,
-    TestStatus,
+    TestOutcome, TestStatus, ZapretEngineSnapshot, ZapretStrategyId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -106,6 +106,17 @@ pub enum Event {
     TrafficSample {
         scope: TrafficScope,
         sample: TrafficPoint,
+    },
+    /// Point patch of one strategy row (test outcome / revision), never a whole-catalog
+    /// invalidation.
+    ZapretStrategyChanged {
+        id: ZapretStrategyId,
+        update_rev: u64,
+        outcome: Option<TestOutcome>,
+    },
+    /// Full snapshot of the single raw-tier engine slot, which is small and machine-wide.
+    ZapretEngineChanged {
+        snapshot: ZapretEngineSnapshot,
     },
     ResyncRequired {
         reason: String,

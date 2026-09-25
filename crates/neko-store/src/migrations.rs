@@ -8,7 +8,8 @@ use std::{
 const MIGRATION_1: &str = include_str!("../migrations/0001_initial.sql");
 const MIGRATION_2: &str = include_str!("../migrations/0002_group_sort_order.sql");
 const MIGRATION_3: &str = include_str!("../migrations/0003_runtime_backend.sql");
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 3;
+const MIGRATION_4: &str = include_str!("../migrations/0004_zapret.sql");
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
@@ -128,7 +129,44 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         )?;
         tx.commit()?;
     }
+    if current < 4 {
+        // `0004` rebuilds the `groups` table to widen its `kind` CHECK constraint, and that
+        // rebuild has to `DROP TABLE groups`. With foreign keys enabled that drop runs an implicit
+        // `DELETE FROM groups`, and the `ON DELETE CASCADE` clauses on `servers` and
+        // `subscriptions` would take the whole catalog with it. `PRAGMA foreign_keys` is silently
+        // ignored inside a transaction, so it is toggled around the transaction, not within it.
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        let outcome = apply_zapret_migration(conn);
+        // Restore enforcement unconditionally: leaving it off would make every later statement on
+        // this connection skip referential checks without reporting anything.
+        let restored = conn.execute_batch("PRAGMA foreign_keys = ON;");
+        outcome?;
+        restored?;
+    }
     ensure_seed_data(conn)?;
+    Ok(())
+}
+
+fn apply_zapret_migration(conn: &Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(MIGRATION_4)?;
+    tx.execute(
+        "INSERT INTO schema_migrations(version, applied_at) VALUES(4, ?1)",
+        [now_ms()],
+    )?;
+    tx.commit()?;
+    // With enforcement off, the rebuild could not have reported a broken reference. Fail loudly
+    // rather than leave a catalog whose rows point at groups that no longer exist.
+    let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
+    let mut rows = stmt.query([])?;
+    if let Some(row) = rows.next()? {
+        let table: String = row.get(0)?;
+        return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+            std::io::Error::other(format!(
+                "migration 0004 left dangling foreign key references in `{table}`"
+            )),
+        )));
+    }
     Ok(())
 }
 
@@ -216,5 +254,199 @@ fn ensure_seed_data(conn: &Connection) -> rusqlite::Result<()> {
             [now],
         )?;
     }
+    let zapret_engine_count: i64 = conn.query_row(
+        "SELECT COUNT(1) FROM zapret_engine_state WHERE id=1",
+        [],
+        |row| row.get(0),
+    )?;
+    if zapret_engine_count == 0 {
+        conn.execute(
+            "INSERT INTO zapret_engine_state(id,active_strategy_id,engine,generation,pid,status,last_error,updated_at) VALUES(1,NULL,NULL,0,NULL,'idle',NULL,?1)",
+            [now],
+        )?;
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neko_domain::{ServerId, SubscriptionId};
+
+    /// Build a database that is exactly at schema version 3 — the shape a released build left
+    /// behind — so the v3 -> v4 upgrade can be exercised against real rows.
+    fn open_v3(path: &Path) -> Connection {
+        let conn = Connection::open(path).expect("open v3 database");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("enable foreign keys");
+        conn.execute_batch(MIGRATION_1).expect("migration 1");
+        conn.execute_batch(MIGRATION_2).expect("migration 2");
+        conn.execute_batch(MIGRATION_3).expect("migration 3");
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(1, ?1), (2, ?1), (3, ?1)",
+            [now_ms()],
+        )
+        .expect("record applied versions");
+        conn
+    }
+
+    /// Seed a v3 database with one subscription group holding two servers, plus the profile and
+    /// `app_state` rows that also point at it.
+    fn seed_v3_catalog(conn: &Connection) -> GroupId {
+        let now = now_ms();
+        let group = GroupId::new();
+        conn.execute(
+            "INSERT INTO groups(id,name,kind,revision,traffic_up_total,traffic_down_total,created_at,updated_at,sort_order) VALUES(?1,'My Subscription','subscription',3,111,222,?2,?2,10)",
+            params![group.to_string(), now],
+        )
+        .expect("seed group");
+        conn.execute(
+            "INSERT INTO subscriptions(id,group_id,url,source_type,enabled,source_rev,created_at,updated_at) VALUES(?1,?2,'https://example.com/sub.txt','http',1,1,?3,?3)",
+            params![SubscriptionId::new().to_string(), group.to_string(), now],
+        )
+        .expect("seed subscription");
+        for port in [1080u16, 1081] {
+            conn.execute(
+                "INSERT INTO servers(id,group_id,protocol,address,port,name,dedupe_key,sort_order,search_key,spec_schema_version,spec_json,created_at,updated_at) VALUES(?1,?2,'socks','127.0.0.1',?3,?4,?5,0,?4,1,'{}',?6,?6)",
+                params![
+                    ServerId::new().to_string(),
+                    group.to_string(),
+                    i64::from(port),
+                    format!("node-{port}"),
+                    format!("socks:127.0.0.1:{port}"),
+                    now
+                ],
+            )
+            .expect("seed server");
+        }
+        // Four tables reference `groups`; a rebuild that got the rename wrong would strand these.
+        let profile = ProfileId::new();
+        conn.execute(
+            "INSERT INTO profiles(id,name,mode,selected_group_id,selected_server_id,final_outbound,active,created_at,updated_at) VALUES(?1,'Default','global_proxy',?2,NULL,'proxy',1,?3,?3)",
+            params![profile.to_string(), group.to_string(), now],
+        )
+        .expect("seed profile");
+        conn.execute(
+            "INSERT INTO app_state(id,current_group_id,current_profile_id,updated_at) VALUES(1,?1,?2,?3)",
+            params![group.to_string(), profile.to_string(), now],
+        )
+        .expect("seed app state");
+        group
+    }
+
+    fn count(conn: &Connection, sql: &str) -> i64 {
+        conn.query_row(sql, [], |row| row.get(0)).expect("count")
+    }
+
+    /// Migration 0004 rebuilds `groups` to widen its `kind` CHECK. The rebuild has to `DROP TABLE
+    /// groups`, which with foreign keys enabled would cascade through `servers` and
+    /// `subscriptions`; this is the regression test for that.
+    #[test]
+    fn upgrading_a_populated_v3_catalog_to_v4_preserves_every_row() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-migrate-v3-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let conn = open_v3(&path);
+        let group = seed_v3_catalog(&conn);
+        assert_eq!(count(&conn, "SELECT COUNT(1) FROM servers"), 2);
+
+        migrate(&conn).expect("upgrade to v4");
+
+        assert_eq!(
+            count(&conn, "SELECT MAX(version) FROM schema_migrations"),
+            4
+        );
+        // The whole point: the cascade that `DROP TABLE groups` would have triggered did not run.
+        assert_eq!(count(&conn, "SELECT COUNT(1) FROM servers"), 2);
+        assert_eq!(count(&conn, "SELECT COUNT(1) FROM subscriptions"), 1);
+        let (name, kind, revision, up): (String, String, i64, i64) = conn
+            .query_row(
+                "SELECT name,kind,revision,traffic_up_total FROM groups WHERE id=?1",
+                [group.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("group survived");
+        assert_eq!(
+            (name.as_str(), kind.as_str(), revision, up),
+            ("My Subscription", "subscription", 3, 111)
+        );
+        // Every table that referenced the old `groups` must still resolve after the rename.
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(1) FROM profiles p JOIN groups g ON g.id=p.selected_group_id"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(1) FROM app_state a JOIN groups g ON g.id=a.current_group_id"
+            ),
+            1
+        );
+
+        drop(conn);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn the_v4_upgrade_restores_enforcement_and_widens_the_kind_check() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-migrate-v3-fk-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let conn = open_v3(&path);
+        seed_v3_catalog(&conn);
+        migrate(&conn).expect("upgrade to v4");
+
+        // The index dropped along with the old table must be back.
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(1) FROM sqlite_master WHERE type='index' AND name='idx_groups_sort_order'"
+            ),
+            1
+        );
+        // `PRAGMA foreign_keys` is a no-op inside a transaction, so the migration toggles it around
+        // the transaction; forgetting to restore it would silently disable every later check.
+        assert_eq!(
+            conn.query_row("PRAGMA foreign_keys", [], |row| row.get::<_, i64>(0))
+                .expect("fk pragma"),
+            1
+        );
+        assert!(
+            conn.prepare("PRAGMA foreign_key_check")
+                .expect("prepare")
+                .query([])
+                .expect("query")
+                .next()
+                .expect("no error")
+                .is_none(),
+            "the rebuilt catalog must not have dangling references"
+        );
+
+        // The widened CHECK now admits `zapret` while still rejecting anything else.
+        conn.execute(
+            "INSERT INTO groups(id,name,kind,revision,traffic_up_total,traffic_down_total,created_at,updated_at,sort_order) VALUES(?1,'Strategies','zapret',1,0,0,?2,?2,20)",
+            params![GroupId::new().to_string(), now_ms()],
+        )
+        .expect("zapret group is accepted after the rebuild");
+        assert!(
+            conn.execute(
+                "INSERT INTO groups(id,name,kind,revision,traffic_up_total,traffic_down_total,created_at,updated_at,sort_order) VALUES(?1,'Bogus','wireguard',1,0,0,?2,?2,30)",
+                params![GroupId::new().to_string(), now_ms()],
+            )
+            .is_err(),
+            "an unknown group kind must still be rejected"
+        );
+
+        // Running the migration again must be a no-op, not a second rebuild.
+        migrate(&conn).expect("second migrate is idempotent");
+        assert_eq!(count(&conn, "SELECT COUNT(1) FROM servers"), 2);
+
+        drop(conn);
+        let _ = std::fs::remove_file(path);
+    }
 }

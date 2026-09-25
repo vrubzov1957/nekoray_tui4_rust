@@ -36,6 +36,14 @@ pub enum ErrorCode {
     Internal,
     ClipboardBackendUnavailable,
     TunAuthorizationRequired,
+    /// A required technique is unavailable on the current platform/tier, so `Enable` was refused.
+    ZapretCapabilityUnsupported,
+    /// No zapret engine is installed or buildable for this platform/architecture.
+    ZapretEngineUnavailable,
+    /// An asset referenced by SHA-256 is not materialised locally and is not in the catalog pack.
+    ZapretAssetMissing,
+    /// A raw-tier engine was requested while a TUN profile owns the runtime on Windows/Linux.
+    ZapretMutualExclusionTun,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

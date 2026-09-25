@@ -7,6 +7,7 @@ mod groups;
 mod migrations;
 mod profiles;
 mod runtime_journal;
+mod zapret;
 
 pub use actor::{DbHandle, StoreMetrics};
 pub use backup::{

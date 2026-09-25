@@ -1,0 +1,1208 @@
+//! Neutral, engine-agnostic IR for zapret-style DPI-bypass strategies.
+//!
+//! This module is the single source of truth for a strategy: `neko-import` produces it from a
+//! `.bat` file or a `zapret://` link, `neko-store` persists it, and `neko-runtime` compiles it into
+//! `winws`/`nfqws` argv or `zapretd` TOML. No other crate may define an alternative strategy model.
+//!
+//! # Relationship to the handbook
+//!
+//! The field set is the one fixed by `zaprs-implementation-foundation-handbook-v1.md` §6.3. While
+//! grounding that contract against the two golden sources required by §1 п.10 — the Flowseal
+//! `general*.bat` corpus pinned at release `1.10.3` (22 strategies, 33 distinct `--flags`) and the
+//! published `zapret-for-mac` `strategies/*.toml` files at tag `v0.2.0` (22 files) — the §6.3 field
+//! list turned out to be **incomplete**: knobs that the pinned corpus actually uses had nowhere to
+//! go, which would have made the §26 golden-parity requirement unreachable. Every extension below
+//! is additive; no field from §6.3 was silently dropped, and the two places where a §6.3 type was
+//! widened are marked.
+//!
+//! | Extension | Evidence in the pinned corpus |
+//! |---|---|
+//! | [`ZapretStrategySpec::window`] | every one of the 22 `.bat` files opens `winws.exe` with `--wf-tcp=`/`--wf-udp=`, and every reference TOML carries a `[window]` table; §6.3 has no home for it |
+//! | [`FilterSet::l3`] | `--filter-l3=ipv4` in `general (ALT5).bat` |
+//! | [`FilterSet::hostlist_exclude_domains`] | `--hostlist-exclude-domains` in `general (EXP).bat` |
+//! | [`FakePayloads::unknown`] | `--dpi-desync-fake-unknown` in 15 of 22 `.bat` files (the reference TOML schema has no key for it and drops it) |
+//! | [`FakePayloads`] scalar kinds widened to `Vec` | `general (ALT11).bat` passes `--dpi-desync-fake-tls` twice in one profile; the reference `batconv` collapses that to one value and says so in a generated comment, so a `Option`-shaped IR would silently lose data that the Windows argv backend must still emit |
+//! | [`Technique::Fake`] `fooling`/`tls_mod`/`badseq_increment` | `--dpi-desync-fooling`, `--dpi-desync-fake-tls-mod`, `--dpi-desync-badseq-increment` all attach to `op = "fake"` in the reference TOML |
+//! | [`Technique::FakedSplit`] `pattern`/`split_pos`/`fooling`/`badseq_increment`/`any_protocol` | `--dpi-desync-fakedsplit-pattern=0x00` and friends in `general (ALT).bat`; the reference TOML puts all five on `op = "fakedsplit"` |
+//! | [`Technique::SynData`] `any_protocol` | `op = "syndata"` in the reference TOML always carries it |
+//! | [`Technique::Multisplit`] `split_pos` as tokens | `--dpi-desync-split-pos` takes `1`, `2`, `midsld`, `sniext+1` — not a `u32` |
+//! | [`Proto::Any`] | `proto = "any"` in one reference profile |
+//!
+//! `cutoff` stays an opaque string and `host_mod` stays a raw knob value, exactly as §6.3 requires:
+//! the IR does not invent semantics it cannot confirm by line-by-line reading of the source.
+
+use crate::{GroupId, ServerSummary, ZapretStrategyId};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// IR schema version carried by every [`ZapretStrategySpec`].
+///
+/// A change that breaks deserialization of a previously persisted spec must increment this and add
+/// an IR migration (handbook §6.5); additive optional fields do not.
+pub const IR_SCHEMA_VERSION: u32 = 1;
+
+// ---------------------------------------------------------------------------------------------
+// Capability model
+// ---------------------------------------------------------------------------------------------
+
+/// How much of the raw-tier machinery a strategy needs (handbook §6.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityTier {
+    /// Executable by the deferred Mode A proxy engine; no shipped strategy has this tier.
+    ProxyOnly,
+    /// Can degrade to the proxy class of operations without losing its key technique.
+    RawSupported,
+    /// Contains fake/seqovl/hostfakesplit/UDP-fake and therefore requires a raw-tier engine.
+    RawRequired,
+}
+
+/// Bit set of the platforms a strategy can run on (handbook §6.4).
+///
+/// Implemented as a plain `u8` newtype rather than through the `bitflags` crate: `bitflags` is not a
+/// workspace dependency, the handbook explicitly leaves the choice to the implementer (§11.4), and
+/// adding a dependency for four constants is not justified. The public surface mirrors the
+/// `bitflags` API (`contains`, `intersects`, `|`, `|=`) so call sites read the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PlatformMask(u8);
+
+impl PlatformMask {
+    /// No platform.
+    pub const NONE: Self = Self(0);
+    /// Windows through the vendored `winws.exe`.
+    pub const WINDOWS: Self = Self(0b0001);
+    /// Linux through the vendored `nfqws`.
+    pub const LINUX: Self = Self(0b0010);
+    /// macOS through `zapretd`'s `divert` transport — full parity.
+    pub const MACOS_DIVERT: Self = Self(0b0100);
+    /// macOS through `zapretd`'s degraded `proxy` transport — TCP byte tricks only.
+    pub const MACOS_PROXY: Self = Self(0b1000);
+    /// Every bit this version knows about.
+    pub const ALL: Self = Self(0b1111);
+
+    /// Raw bits.
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Keep only the bits this version knows about.
+    #[must_use]
+    pub const fn from_bits_truncate(bits: u8) -> Self {
+        Self(bits & Self::ALL.0)
+    }
+
+    /// `true` when `other` is fully contained in `self`.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// `true` when `self` and `other` share at least one bit.
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    /// `true` when no bit is set.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Union of two masks.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl std::ops::BitOr for PlatformMask {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
+    }
+}
+
+impl std::ops::BitOrAssign for PlatformMask {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// Raw-tier engine that can execute a strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RawEngineKind {
+    /// Windows: vendored `winws.exe` plus the `WinDivert` driver.
+    Winws,
+    /// Linux: vendored `nfqws` plus an nftables rule.
+    Nfqws,
+    /// macOS: vendored `zapretd` launchd daemon plus a pf anchor.
+    Zapretd,
+}
+
+/// Engine/version pair a strategy claims compatibility with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineCompat {
+    pub engine: RawEngineKind,
+    /// Semver-like requirement as a string (`"1"`, `">=72"`); not parsed by the IR.
+    pub version_req: String,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Assets
+// ---------------------------------------------------------------------------------------------
+
+/// Content-addressed reference to a hostlist, ipset or fake-payload blob.
+///
+/// The bytes never live in the IR: `sha256` points at
+/// `<catalog_dir>/assets/<hex(sha256)>`, and [`AssetRef::name`] is display metadata only — it is
+/// never used to build a filesystem path (handbook §23, path-traversal rule).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetRef {
+    /// Raw SHA-256 digest, serialized as 64 lowercase hex characters.
+    #[serde(with = "sha256_hex")]
+    pub sha256: [u8; 32],
+    /// Original file name, for display and for the argv/TOML backends.
+    pub name: String,
+    /// Size in bytes.
+    pub size: u64,
+}
+
+/// What an asset is used for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetKind {
+    /// Domain list.
+    Hostlist,
+    /// Address list.
+    Ipset,
+    /// Fake payload template.
+    Payload,
+}
+
+/// Where an asset came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetSource {
+    /// Shipped with the versioned catalog pack.
+    CatalogPack,
+    /// Created inline by the user (for example a short domain list).
+    CustomInline,
+    /// Brought in by an import.
+    Imported,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Filters
+// ---------------------------------------------------------------------------------------------
+
+/// Transport protocol a profile matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Proto {
+    Tcp,
+    Udp,
+    /// `--dpi-desync-any-protocol` style match: the profile is not restricted to one transport.
+    /// Always raw-tier: the degraded macOS `proxy` transport never sees UDP.
+    Any,
+}
+
+/// A single port or an inclusive range, kept as the literal token from the source
+/// (`"443"`, `"50000-50100"`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct PortSpec(String);
+
+impl PortSpec {
+    /// Validate and keep `value`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortSpecError`] when the token is not `<port>` or `<from>-<to>` with both bounds
+    /// in `1..=65535` and `from <= to`.
+    pub fn new(value: impl Into<String>) -> Result<Self, PortSpecError> {
+        let value = value.into();
+        if is_valid_port_spec(&value) {
+            Ok(Self(value))
+        } else {
+            Err(PortSpecError(value))
+        }
+    }
+
+    /// The literal token.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for PortSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl TryFrom<String> for PortSpec {
+    type Error = PortSpecError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<PortSpec> for String {
+    fn from(value: PortSpec) -> Self {
+        value.0
+    }
+}
+
+/// Rejected [`PortSpec`] token.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("invalid port specification {0:?}: expected <port> or <from>-<to> within 1..=65535")]
+pub struct PortSpecError(String);
+
+fn parse_port(value: &str) -> Option<u16> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u16>().ok().filter(|port| *port != 0)
+}
+
+fn is_valid_port_spec(value: &str) -> bool {
+    match value.split_once('-') {
+        None => parse_port(value).is_some(),
+        Some((from, to)) => match (parse_port(from), parse_port(to)) {
+            (Some(from), Some(to)) => from <= to,
+            _ => false,
+        },
+    }
+}
+
+/// Everything a profile matches on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilterSet {
+    pub proto: Proto,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<PortSpec>,
+    /// `--filter-l3` value (`"ipv4"`, `"ipv6"`); kept raw.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l3: Option<String>,
+    /// `--filter-l7` values (`"discord"`, `"stun"`); strings, not a closed enum, for forward
+    /// compatibility.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub l7: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hostlist: Vec<AssetRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hostlist_exclude: Vec<AssetRef>,
+    /// Inline domains from `--hostlist-domains` (short list, not a file).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hostlist_domains: Vec<String>,
+    /// Inline exclusion domains from `--hostlist-exclude-domains`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hostlist_exclude_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ipset: Vec<AssetRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ipset_exclude: Vec<AssetRef>,
+}
+
+/// The global `--wf-tcp`/`--wf-udp` window every strategy declares once.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowSpec {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tcp: Vec<PortSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub udp: Vec<PortSpec>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Techniques
+// ---------------------------------------------------------------------------------------------
+
+/// TCP/IP-level trick applied to a matched connection (handbook §6.3).
+///
+/// Variant order inside [`ZapretProfile::ops`] is significant and repeats are allowed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Technique {
+    /// Send a fabricated payload before the real one.
+    Fake {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeats: Option<u8>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fooling: Vec<Fooling>,
+        #[serde(default)]
+        any_protocol: bool,
+        /// Raw `--dpi-desync-fake-tls-mod` knob value; not interpreted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tls_mod: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        badseq_increment: Option<u32>,
+        #[serde(default)]
+        fake: FakePayloads,
+    },
+    /// Send a payload taken from the operating system's own known-good templates.
+    FakeKnown {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeats: Option<u8>,
+    },
+    /// Answer with RST.
+    Rst { ack: bool },
+    /// Send a SYN with data.
+    SynData {
+        #[serde(default)]
+        any_protocol: bool,
+    },
+    /// Drop the connection.
+    Block,
+    /// Split with fake segments.
+    FakedSplit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeats: Option<u8>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fooling: Vec<Fooling>,
+        #[serde(default)]
+        any_protocol: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        badseq_increment: Option<u32>,
+        /// Raw `--dpi-desync-fakedsplit-pattern` byte pattern (for example `"0x00"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pattern: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        split_pos: Vec<String>,
+    },
+    /// Split with fake segments sent out of order.
+    FakedDisorder {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeats: Option<u8>,
+    },
+    /// Split the host name into a fake and a real part.
+    HostFakeSplit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeats: Option<u8>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fooling: Vec<Fooling>,
+        #[serde(default)]
+        any_protocol: bool,
+        /// Raw `--dpi-desync-hostfakesplit-mod` knob value; the TOML backend splits it into the
+        /// reference `mod` table, the IR does not.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_mod: Option<String>,
+    },
+    /// Split into several segments.
+    Multisplit {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        split_pos: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seqovl: Option<u32>,
+        /// `--dpi-desync-split-seqovl-pattern` payload template.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seqovl_pattern: Option<AssetRef>,
+        #[serde(default)]
+        any_protocol: bool,
+    },
+    /// Split into several segments sent out of order.
+    Multidisorder {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        split_pos: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seqovl: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seqovl_pattern: Option<AssetRef>,
+        #[serde(default)]
+        any_protocol: bool,
+    },
+    /// Byte-level tampering.
+    Tamper,
+    /// `--tlsrec` record splitting.
+    TlsRec,
+    /// UDP length padding.
+    Udplen,
+    /// First IP fragmentation scheme.
+    IpFrag1,
+    /// Second IP fragmentation scheme.
+    IpFrag2,
+    /// Hop-by-hop IPv6 header.
+    HopByHop,
+    /// Destination-options IPv6 header.
+    DestOpt,
+    /// Window-size hint.
+    WsSize {
+        size: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shift: Option<u32>,
+    },
+    /// IP identification field control.
+    IpId { mode: IpIdMode },
+    /// Forward-compatibility escape hatch: an unrecognised option is preserved verbatim and the
+    /// compiler must either pass it through or report it as incompatible — never drop it silently
+    /// (handbook §6.3).
+    Unknown { key: String, value: String },
+}
+
+impl Technique {
+    /// `true` when the technique claims the whole protocol rather than one transport.
+    #[must_use]
+    pub const fn any_protocol(&self) -> bool {
+        match self {
+            Self::Fake { any_protocol, .. }
+            | Self::SynData { any_protocol }
+            | Self::FakedSplit { any_protocol, .. }
+            | Self::HostFakeSplit { any_protocol, .. }
+            | Self::Multisplit { any_protocol, .. }
+            | Self::Multidisorder { any_protocol, .. } => *any_protocol,
+            Self::FakeKnown { .. }
+            | Self::Rst { .. }
+            | Self::Block
+            | Self::FakedDisorder { .. }
+            | Self::Tamper
+            | Self::TlsRec
+            | Self::Udplen
+            | Self::IpFrag1
+            | Self::IpFrag2
+            | Self::HopByHop
+            | Self::DestOpt
+            | Self::WsSize { .. }
+            | Self::IpId { .. }
+            | Self::Unknown { .. } => false,
+        }
+    }
+
+    /// `true` when the technique needs packet injection or TCP sequence manipulation, which the
+    /// degraded macOS `proxy` transport cannot provide (handbook §6.4 plus the parity table in
+    /// `zapret-for-mac/docs/limits.md`).
+    ///
+    /// [`Technique::Unknown`] is treated as raw-required on purpose: an option the IR does not
+    /// understand cannot be proven proxy-safe.
+    #[must_use]
+    pub fn needs_raw_tier(&self) -> bool {
+        match self {
+            Self::Fake { .. }
+            | Self::FakeKnown { .. }
+            | Self::Rst { .. }
+            | Self::SynData { .. }
+            | Self::FakedSplit { .. }
+            | Self::FakedDisorder { .. }
+            | Self::HostFakeSplit { .. }
+            | Self::Unknown { .. } => true,
+            Self::Multisplit { seqovl, .. } | Self::Multidisorder { seqovl, .. } => {
+                seqovl.is_some()
+            }
+            Self::Block
+            | Self::Tamper
+            | Self::TlsRec
+            | Self::Udplen
+            | Self::IpFrag1
+            | Self::IpFrag2
+            | Self::HopByHop
+            | Self::DestOpt
+            | Self::WsSize { .. }
+            | Self::IpId { .. } => false,
+        }
+    }
+
+    /// `true` when the technique is available in the macOS `divert` transport but not in its
+    /// degraded `proxy` transport.
+    #[must_use]
+    pub const fn divert_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Udplen
+                | Self::IpFrag1
+                | Self::IpFrag2
+                | Self::HopByHop
+                | Self::DestOpt
+                | Self::WsSize { .. }
+                | Self::IpId { .. }
+        )
+    }
+}
+
+/// Fake payload templates, keyed by the traffic class they imitate.
+///
+/// Every kind is a list because winws accepts each `--dpi-desync-fake-*` flag repeatedly and uses
+/// the values cyclically. The reference `zapretd` TOML schema is narrower (it keeps one value for
+/// `tls`/`http`/`quic` and has no `unknown` key at all), so the TOML backend projects this struct
+/// down and reports what it projected away; the IR itself stays lossless.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FakePayloads {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tls: Vec<AssetRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub http: Vec<AssetRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quic: Vec<AssetRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discord: Vec<AssetRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stun: Vec<AssetRef>,
+    /// `--dpi-desync-fake-unknown`: unknown-protocol payloads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown: Vec<AssetRef>,
+    /// `--dpi-desync-fake-unknown-udp`: unknown UDP payloads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown_udp: Vec<AssetRef>,
+}
+
+/// Header fields a fake packet can spoof.
+///
+/// The serde spellings are the winws/TOML wire spellings (`badseq`, not `bad_seq`), because the
+/// TOML backend must emit them verbatim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fooling {
+    #[serde(rename = "ts")]
+    Timestamp,
+    #[serde(rename = "md5sig")]
+    Md5Sig,
+    #[serde(rename = "badseq")]
+    BadSeq,
+    #[serde(rename = "badsum")]
+    BadSum,
+    #[serde(rename = "datanoack")]
+    DataNoAck,
+    #[serde(rename = "hopbyhop")]
+    HopByHop,
+}
+
+/// IP identification field mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpIdMode {
+    Zero,
+    Seq,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Profiles and strategies
+// ---------------------------------------------------------------------------------------------
+
+/// One `--new`-separated block of a winws command line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZapretProfile {
+    /// Diff-friendly generated name (`"p1-udp-443"`).
+    pub name: String,
+    pub filter: FilterSet,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ops: Vec<Technique>,
+    /// `--dpi-desync-cutoff` (`"n3"`, `"n4"`); an opaque token, never parsed into a number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutoff: Option<String>,
+}
+
+/// Where a stored strategy came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StrategyProvenance {
+    /// Converted from a winws `.bat` file.
+    BatConvert {
+        source_file: String,
+        /// Pinned upstream tag, so a future pin bump cannot silently change what the fixture means.
+        upstream_tag: String,
+    },
+    /// Hand-authored in the product.
+    Manual,
+    /// Brought in as a `zapret://` link or a folder import.
+    Imported,
+}
+
+/// The neutral strategy IR (handbook §6.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZapretStrategySpec {
+    pub id: ZapretStrategyId,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Global capture window from `--wf-tcp`/`--wf-udp`.
+    pub window: WindowSpec,
+    /// Ordered profiles; the order is the order of the source `--new` chain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<ZapretProfile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hostlists: Vec<AssetRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub payloads: Vec<AssetRef>,
+    pub provenance: StrategyProvenance,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub engine_compat: Vec<EngineCompat>,
+    pub ir_schema_version: u32,
+}
+
+impl ZapretStrategySpec {
+    /// Capability tier implied by the technique set (handbook §6.4).
+    #[must_use]
+    pub fn capability_tier(&self) -> CapabilityTier {
+        if self.needs_raw_tier() {
+            CapabilityTier::RawRequired
+        } else {
+            CapabilityTier::RawSupported
+        }
+    }
+
+    /// Platform mask implied by the technique set (handbook §6.4 plus the `zapretd` parity table in
+    /// `zapret-for-mac/docs/limits.md`).
+    ///
+    /// `WINDOWS`, `LINUX` and `MACOS_DIVERT` are set for every strategy: between them, `winws`,
+    /// `nfqws` and `zapretd`'s `divert` transport cover the whole technique surface this IR can
+    /// express. `MACOS_PROXY` is added only when no profile needs injection, sequence
+    /// manipulation, an unknown technique or whole-protocol matching.
+    #[must_use]
+    pub fn derived_platforms(&self) -> PlatformMask {
+        let base = PlatformMask::WINDOWS
+            .union(PlatformMask::LINUX)
+            .union(PlatformMask::MACOS_DIVERT);
+        if self.proxy_transport_capable() {
+            base.union(PlatformMask::MACOS_PROXY)
+        } else {
+            base
+        }
+    }
+
+    /// `true` when at least one profile needs a raw-tier engine.
+    #[must_use]
+    pub fn needs_raw_tier(&self) -> bool {
+        self.profiles
+            .iter()
+            .any(|profile| profile.ops.iter().any(Technique::needs_raw_tier))
+    }
+
+    /// `true` when every profile is executable by the degraded macOS `proxy` transport.
+    #[must_use]
+    pub fn proxy_transport_capable(&self) -> bool {
+        self.profiles.iter().all(|profile| {
+            profile.filter.proto != Proto::Any
+                && profile
+                    .ops
+                    .iter()
+                    .all(|op| !op.needs_raw_tier() && !op.divert_only() && !op.any_protocol())
+        })
+    }
+}
+
+/// Compact row used by list rendering; never carries the IR (handbook §6.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZapretStrategySummary {
+    pub id: ZapretStrategyId,
+    pub group_id: GroupId,
+    pub name: String,
+    pub tier: CapabilityTier,
+    pub platforms: PlatformMask,
+    /// Whether this strategy is the one currently active on this machine.
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_test: Option<TestOutcome>,
+    /// Incremented by test observations, not by structural edits.
+    pub update_rev: u64,
+}
+
+/// Result of the last connectivity probe of a strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestOutcome {
+    Unknown,
+    Testing,
+    Reachable,
+    Unreachable,
+    Error,
+}
+
+/// Lifecycle of the single raw-tier engine slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZapretEngineStatus {
+    Idle,
+    Starting,
+    Running,
+    Stopping,
+    Failed,
+}
+
+/// Snapshot of the raw-tier engine slot, carried by [`crate::Event::ZapretEngineChanged`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZapretEngineSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_strategy_id: Option<ZapretStrategyId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<RawEngineKind>,
+    pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    pub status: ZapretEngineStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+impl Default for ZapretEngineSnapshot {
+    fn default() -> Self {
+        Self {
+            active_strategy_id: None,
+            engine: None,
+            generation: 0,
+            pid: None,
+            status: ZapretEngineStatus::Idle,
+            last_error: None,
+            updated_at_ms: 0,
+        }
+    }
+}
+
+/// A single row of the active catalog (handbook §6.2).
+///
+/// A `Manual`/`Subscription` group produces only [`CatalogItemKind::Server`] rows and a
+/// [`crate::GroupKind::Zapret`] group only [`CatalogItemKind::Zapret`] rows; mixing them is a
+/// programming error, not a user scenario.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CatalogItemKind {
+    Server(ServerSummary),
+    Zapret(ZapretStrategySummary),
+}
+
+// ---------------------------------------------------------------------------------------------
+// sha256 hex serialization
+// ---------------------------------------------------------------------------------------------
+
+mod sha256_hex {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use super::{hex_decode, hex_encode};
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &[u8; 32],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&hex_encode(value))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<[u8; 32], D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        hex_decode(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+fn hex_encode(bytes: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in bytes {
+        out.push(char::from_digit(u32::from(byte >> 4), 16).unwrap_or('0'));
+        out.push(char::from_digit(u32::from(byte & 0x0f), 16).unwrap_or('0'));
+    }
+    out
+}
+
+fn hex_decode(raw: &str) -> Result<[u8; 32], String> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 64 {
+        return Err(format!(
+            "expected 64 hex characters for a sha256 digest, got {}",
+            bytes.len()
+        ));
+    }
+    let mut out = [0u8; 32];
+    let (pairs, remainder) = bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(format!(
+            "expected an even number of hex characters, got {}",
+            bytes.len()
+        ));
+    }
+    for (slot, pair) in out.iter_mut().zip(pairs) {
+        let high = hex_nibble(pair[0])?;
+        let low = hex_nibble(pair[1])?;
+        *slot = (high << 4) | low;
+    }
+    Ok(out)
+}
+
+fn hex_nibble(byte: u8) -> Result<u8, String> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        other => Err(format!("invalid hex character {}", char::from(other))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asset(name: &str, seed: u8) -> AssetRef {
+        AssetRef {
+            sha256: [seed; 32],
+            name: name.to_owned(),
+            size: 1024,
+        }
+    }
+
+    fn port(value: &str) -> PortSpec {
+        PortSpec::new(value).expect("valid port spec")
+    }
+
+    fn udp_profile() -> ZapretProfile {
+        ZapretProfile {
+            name: "p1-udp-443".into(),
+            filter: FilterSet {
+                proto: Proto::Udp,
+                ports: vec![port("443")],
+                l3: None,
+                l7: Vec::new(),
+                hostlist: vec![asset("list-general.txt", 1)],
+                hostlist_exclude: vec![asset("list-exclude.txt", 2)],
+                hostlist_domains: Vec::new(),
+                hostlist_exclude_domains: Vec::new(),
+                ipset: Vec::new(),
+                ipset_exclude: vec![asset("ipset-exclude.txt", 3)],
+            },
+            ops: vec![Technique::Fake {
+                repeats: Some(11),
+                fooling: Vec::new(),
+                any_protocol: false,
+                tls_mod: None,
+                badseq_increment: None,
+                fake: FakePayloads {
+                    quic: vec![asset("quic_initial_www_google_com.bin", 4)],
+                    ..FakePayloads::default()
+                },
+            }],
+            cutoff: None,
+        }
+    }
+
+    fn tcp_profile() -> ZapretProfile {
+        ZapretProfile {
+            name: "p2-tcp-443".into(),
+            filter: FilterSet {
+                proto: Proto::Tcp,
+                ports: vec![port("443")],
+                l3: Some("ipv4".into()),
+                l7: vec!["discord".into(), "stun".into()],
+                hostlist: Vec::new(),
+                hostlist_exclude: Vec::new(),
+                hostlist_domains: vec!["discord.media".into()],
+                hostlist_exclude_domains: vec!["fonts.googleapis.com".into()],
+                ipset: vec![asset("ipset-all.txt", 5)],
+                ipset_exclude: Vec::new(),
+            },
+            ops: vec![
+                Technique::Fake {
+                    repeats: Some(8),
+                    fooling: vec![Fooling::Timestamp, Fooling::BadSeq],
+                    any_protocol: true,
+                    tls_mod: Some("rnd,dupsid,sni=www.google.com".into()),
+                    badseq_increment: Some(1000),
+                    fake: FakePayloads {
+                        tls: vec![
+                            asset("stun2.bin", 6),
+                            asset("tls_clienthello_max_ru.bin", 7),
+                        ],
+                        http: vec![asset("tls_clienthello_max_ru.bin", 7)],
+                        unknown: vec![asset("stun2.bin", 6)],
+                        ..FakePayloads::default()
+                    },
+                },
+                Technique::Multisplit {
+                    split_pos: vec!["1".into(), "midsld".into()],
+                    seqovl: Some(681),
+                    seqovl_pattern: Some(asset("tls_clienthello_www_google_com.bin", 8)),
+                    any_protocol: true,
+                },
+                Technique::FakedSplit {
+                    repeats: Some(2),
+                    fooling: vec![Fooling::BadSum],
+                    any_protocol: false,
+                    badseq_increment: Some(64),
+                    pattern: Some("0x00".into()),
+                    split_pos: vec!["sniext+1".into()],
+                },
+                Technique::HostFakeSplit {
+                    repeats: None,
+                    fooling: vec![Fooling::Timestamp],
+                    any_protocol: false,
+                    host_mod: Some("altorder=1,host=www.google.com".into()),
+                },
+                Technique::IpId {
+                    mode: IpIdMode::Zero,
+                },
+                Technique::SynData { any_protocol: true },
+                Technique::Unknown {
+                    key: "--dpi-desync-something-new".into(),
+                    value: "42".into(),
+                },
+            ],
+            cutoff: Some("n4".into()),
+        }
+    }
+
+    fn full_spec() -> ZapretStrategySpec {
+        ZapretStrategySpec {
+            id: ZapretStrategyId::new(),
+            name: "general-alt11".into(),
+            description: Some("converted from general (ALT11).bat".into()),
+            window: WindowSpec {
+                tcp: vec![port("80"), port("443"), port("8443")],
+                udp: vec![port("443"), port("50000-50100")],
+            },
+            profiles: vec![udp_profile(), tcp_profile()],
+            hostlists: vec![asset("list-general.txt", 1)],
+            payloads: vec![asset("stun2.bin", 6)],
+            provenance: StrategyProvenance::BatConvert {
+                source_file: "general (ALT11).bat".into(),
+                upstream_tag: "1.10.3".into(),
+            },
+            engine_compat: vec![
+                EngineCompat {
+                    engine: RawEngineKind::Winws,
+                    version_req: ">=72".into(),
+                },
+                EngineCompat {
+                    engine: RawEngineKind::Zapretd,
+                    version_req: ">=0.2.0".into(),
+                },
+            ],
+            ir_schema_version: IR_SCHEMA_VERSION,
+        }
+    }
+
+    #[test]
+    fn spec_json_round_trip_is_lossless() {
+        let spec = full_spec();
+        let encoded = serde_json::to_string(&spec).expect("serialize spec");
+        let decoded: ZapretStrategySpec = serde_json::from_str(&encoded).expect("deserialize spec");
+        assert_eq!(spec, decoded);
+    }
+
+    #[test]
+    fn repeated_fake_tls_values_survive_the_round_trip() {
+        // ALT11 passes --dpi-desync-fake-tls twice in one profile; the reference TOML schema keeps
+        // only one value, so the IR must not be the place where the second one disappears.
+        let spec = full_spec();
+        let encoded = serde_json::to_string(&spec).expect("serialize spec");
+        let decoded: ZapretStrategySpec = serde_json::from_str(&encoded).expect("deserialize spec");
+        let Technique::Fake { fake, .. } = &decoded.profiles[1].ops[0] else {
+            panic!("expected a fake technique");
+        };
+        assert_eq!(fake.tls.len(), 2);
+        assert_eq!(fake.tls[1].name, "tls_clienthello_max_ru.bin");
+    }
+
+    #[test]
+    fn optional_knobs_are_omitted_so_absent_and_default_stay_distinguishable() {
+        // An absent winws knob is not the same as an explicit value, so `None` must survive as an
+        // omitted key rather than being flattened into a sentinel like `0` or `""`.
+        let technique = Technique::Fake {
+            repeats: None,
+            fooling: Vec::new(),
+            any_protocol: false,
+            tls_mod: None,
+            badseq_increment: None,
+            fake: FakePayloads::default(),
+        };
+        let encoded = serde_json::to_string(&technique).expect("serialize technique");
+        assert!(!encoded.contains("\"repeats\""), "{encoded}");
+        assert!(!encoded.contains("\"tls_mod\""), "{encoded}");
+        let decoded: Technique = serde_json::from_str(&encoded).expect("deserialize technique");
+        assert_eq!(technique, decoded);
+    }
+
+    #[test]
+    fn port_spec_accepts_single_and_range_and_rejects_garbage() {
+        assert_eq!(port("443").as_str(), "443");
+        assert_eq!(port("50000-50100").as_str(), "50000-50100");
+        for bad in ["", "0", "65536", "1-", "-1", "a", "5-3", "443 ", "1-2-3"] {
+            assert!(
+                PortSpec::new(bad).is_err(),
+                "{bad:?} should have been rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn port_spec_deserialization_is_validated() {
+        let parsed: Result<PortSpec, _> = serde_json::from_str("\"8443\"");
+        assert_eq!(parsed.expect("valid").as_str(), "8443");
+        let rejected: Result<PortSpec, _> = serde_json::from_str("\"0-1\"");
+        assert!(rejected.is_err());
+    }
+
+    #[test]
+    fn asset_ref_serializes_sha256_as_hex() {
+        let reference = asset("x.bin", 0xab);
+        let encoded = serde_json::to_string(&reference).expect("serialize asset");
+        assert!(encoded.contains(&"ab".repeat(32)));
+        let decoded: AssetRef = serde_json::from_str(&encoded).expect("deserialize asset");
+        assert_eq!(reference, decoded);
+    }
+
+    #[test]
+    fn asset_ref_rejects_short_or_non_hex_digests() {
+        for bad in [
+            "\"abc\"",
+            "\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\"",
+        ] {
+            let raw = format!("{{\"sha256\":{bad},\"name\":\"x\",\"size\":1}}");
+            let decoded: Result<AssetRef, _> = serde_json::from_str(&raw);
+            assert!(decoded.is_err(), "{bad} should have been rejected");
+        }
+    }
+
+    #[test]
+    fn platform_mask_ops_behave_like_bitflags() {
+        let mask = PlatformMask::WINDOWS | PlatformMask::LINUX;
+        assert!(mask.contains(PlatformMask::WINDOWS));
+        assert!(!mask.contains(PlatformMask::MACOS_DIVERT));
+        assert!(mask.intersects(PlatformMask::LINUX | PlatformMask::MACOS_DIVERT));
+        assert!(!mask.is_empty());
+        assert!(PlatformMask::NONE.is_empty());
+        assert_eq!(PlatformMask::from_bits_truncate(0xff), PlatformMask::ALL);
+        let mut assigned = PlatformMask::NONE;
+        assigned |= PlatformMask::MACOS_PROXY;
+        assert_eq!(assigned.bits(), PlatformMask::MACOS_PROXY.bits());
+    }
+
+    #[test]
+    fn seqovl_and_fake_make_a_strategy_raw_required() {
+        let spec = full_spec();
+        assert_eq!(spec.capability_tier(), CapabilityTier::RawRequired);
+        assert!(spec.needs_raw_tier());
+        // A fake payload is injected, so the degraded proxy transport cannot carry it.
+        assert!(!spec.derived_platforms().contains(PlatformMask::MACOS_PROXY));
+        assert!(
+            spec.derived_platforms()
+                .contains(PlatformMask::MACOS_DIVERT)
+        );
+    }
+
+    #[test]
+    fn a_pure_multisplit_strategy_stays_raw_supported_and_proxy_capable() {
+        let mut spec = full_spec();
+        spec.profiles.truncate(1);
+        spec.profiles[0].filter.proto = Proto::Tcp;
+        spec.profiles[0].ops = vec![Technique::Multisplit {
+            split_pos: vec!["1".into()],
+            seqovl: None,
+            seqovl_pattern: None,
+            any_protocol: false,
+        }];
+        assert_eq!(spec.capability_tier(), CapabilityTier::RawSupported);
+        assert!(!spec.needs_raw_tier());
+        assert!(spec.proxy_transport_capable());
+        assert!(spec.derived_platforms().contains(PlatformMask::MACOS_PROXY));
+    }
+
+    #[test]
+    fn seqovl_flips_a_multisplit_to_raw_required() {
+        let mut spec = full_spec();
+        spec.profiles.truncate(1);
+        spec.profiles[0].filter.proto = Proto::Tcp;
+        spec.profiles[0].ops = vec![Technique::Multisplit {
+            split_pos: vec!["1".into()],
+            seqovl: Some(664),
+            seqovl_pattern: None,
+            any_protocol: false,
+        }];
+        assert!(spec.needs_raw_tier());
+        assert!(!spec.proxy_transport_capable());
+    }
+
+    #[test]
+    fn whole_protocol_matching_is_never_proxy_capable() {
+        let mut spec = full_spec();
+        spec.profiles.truncate(1);
+        spec.profiles[0].filter.proto = Proto::Any;
+        spec.profiles[0].ops = vec![Technique::Tamper];
+        assert_eq!(spec.capability_tier(), CapabilityTier::RawSupported);
+        assert!(!spec.proxy_transport_capable());
+    }
+
+    #[test]
+    fn unknown_technique_is_conservatively_raw_required() {
+        let mut spec = full_spec();
+        spec.profiles.truncate(1);
+        spec.profiles[0].filter.proto = Proto::Tcp;
+        spec.profiles[0].ops = vec![Technique::Unknown {
+            key: "--dpi-desync-brand-new".into(),
+            value: "1".into(),
+        }];
+        assert_eq!(spec.capability_tier(), CapabilityTier::RawRequired);
+        assert!(!spec.proxy_transport_capable());
+    }
+
+    #[test]
+    fn divert_only_techniques_stay_off_the_proxy_transport() {
+        let mut spec = full_spec();
+        spec.profiles.truncate(1);
+        spec.profiles[0].filter.proto = Proto::Udp;
+        spec.profiles[0].ops = vec![Technique::Udplen];
+        assert_eq!(spec.capability_tier(), CapabilityTier::RawSupported);
+        assert!(!spec.proxy_transport_capable());
+        assert!(
+            spec.derived_platforms()
+                .contains(PlatformMask::MACOS_DIVERT)
+        );
+    }
+
+    #[test]
+    fn fooling_uses_the_wire_spellings() {
+        let encoded = serde_json::to_string(&Fooling::BadSeq).expect("serialize fooling");
+        assert_eq!(encoded, "\"badseq\"");
+        let encoded = serde_json::to_string(&Fooling::DataNoAck).expect("serialize fooling");
+        assert_eq!(encoded, "\"datanoack\"");
+        let decoded: Fooling = serde_json::from_str("\"md5sig\"").expect("deserialize fooling");
+        assert_eq!(decoded, Fooling::Md5Sig);
+    }
+
+    #[test]
+    fn catalog_item_kind_is_tagged_by_row_kind() {
+        let summary = ZapretStrategySummary {
+            id: ZapretStrategyId::new(),
+            group_id: GroupId::new(),
+            name: "general".into(),
+            tier: CapabilityTier::RawRequired,
+            platforms: PlatformMask::ALL,
+            active: false,
+            last_test: None,
+            update_rev: 1,
+        };
+        let encoded = serde_json::to_string(&CatalogItemKind::Zapret(summary))
+            .expect("serialize catalog item");
+        assert!(encoded.contains("\"kind\":\"zapret\""));
+        let decoded: CatalogItemKind =
+            serde_json::from_str(&encoded).expect("deserialize catalog item");
+        assert!(matches!(decoded, CatalogItemKind::Zapret(_)));
+    }
+
+    #[test]
+    fn engine_snapshot_defaults_to_idle() {
+        let snapshot = ZapretEngineSnapshot::default();
+        assert_eq!(snapshot.status, ZapretEngineStatus::Idle);
+        let encoded = serde_json::to_string(&snapshot).expect("serialize snapshot");
+        let decoded: ZapretEngineSnapshot =
+            serde_json::from_str(&encoded).expect("deserialize snapshot");
+        assert_eq!(snapshot, decoded);
+    }
+
+    #[test]
+    fn provenance_round_trips_every_shape() {
+        for provenance in [
+            StrategyProvenance::Manual,
+            StrategyProvenance::Imported,
+            StrategyProvenance::BatConvert {
+                source_file: "general.bat".into(),
+                upstream_tag: "1.10.3".into(),
+            },
+        ] {
+            let encoded = serde_json::to_string(&provenance).expect("serialize provenance");
+            let decoded: StrategyProvenance =
+                serde_json::from_str(&encoded).expect("deserialize provenance");
+            assert_eq!(provenance, decoded);
+        }
+    }
+}

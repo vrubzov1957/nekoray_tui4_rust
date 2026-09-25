@@ -1,0 +1,149 @@
+{
+  "projectId": "nekotui-rs",
+  "displayName": "NekoTUI (Rust) — TUI analog of NekoRay",
+  "iteration": 12,
+  "previousIteration": 11,
+  "repositoryRoot": "~/Dev/nekoray_tui4_rust",
+  "vcs": {
+    "branch": "main",
+    "headCommit": "7678e94",
+    "workingTree": "dirty — iteration 12 changes are uncommitted"
+  },
+
+  "stack": {
+    "language": "Rust",
+    "edition": "2024",
+    "rustVersion": "1.98.0",
+    "toolchainPinned": "rust-toolchain.toml (1.98.1)",
+    "workspaceVersion": "0.1.2",
+    "workspaceMembers": 12,
+    "members": [
+      "crates/neko-domain",
+      "crates/neko-store",
+      "crates/neko-import",
+      "crates/neko-runtime",
+      "crates/neko-platform",
+      "crates/neko-control",
+      "crates/neko-api",
+      "crates/neko-tui",
+      "bins/nekotui",
+      "bins/nekotuid",
+      "bins/nekotui-win-helper",
+      "tools/xtask"
+    ],
+    "ui": "ratatui",
+    "storage": "SQLite via rusqlite (WAL), single DbActor thread with a typed enum DbMsg",
+    "asyncRuntime": "tokio",
+    "dependencyDirection": "neko-domain <- neko-store <- neko-control <- neko-api; neko-import, neko-runtime <- neko-platform; neko-tui only through neko-control/neko-api",
+    "workspaceLints": {
+      "unsafe_code": "forbid",
+      "missing_debug_implementations": "warn",
+      "unreachable_pub": "warn",
+      "clippy": ["all", "pedantic"]
+    },
+    "environmentNotes": [
+      "cargo/rustc are not on the default PATH; run `export PATH=\"/opt/homebrew/bin:$PATH\"` first.",
+      "Python 3.13 with tomllib lives at /Users/user/.workbuddy-ai/binaries/python/versions/3.13.12/bin/python3."
+    ]
+  },
+
+  "activeSlice": {
+    "track": "neko-zapret",
+    "step": "Z0",
+    "title": "Domain and storage for the zapret strategy catalog",
+    "status": "complete",
+    "handbookSection": "docs/architecture/zaprs-implementation-foundation-handbook-v1.md §4 \"Bootstrap Z0\"",
+    "exitCriterion": "A GroupKind::Zapret group can be created, a ZapretStrategySpec inserted, the ZapretStrategySummary list read and the strategy deleted — entirely through neko-store, with no runtime/import/UI.",
+    "exitCriterionEvidence": "crates/neko-store/src/actor.rs::tests::zapret_catalog_round_trips_through_the_store",
+    "record": "docs/architecture/zapret-bootstrap-z0.md",
+    "touchedCrates": ["neko-domain", "neko-store"],
+    "untouchedCrates": ["neko-import", "neko-runtime", "neko-platform", "neko-control", "neko-api", "neko-tui", "bins/*", "tools/xtask"]
+  },
+
+  "sliceSource": {
+    "normative": [
+      {
+        "path": "docs/architecture/implementation-foundation-handbook-v1.md",
+        "role": "Base Handbook — the architecture constitution for the whole codebase (already implemented).",
+        "authority": "superseded only by a newer ADR"
+      },
+      {
+        "path": "docs/architecture/zaprs-implementation-foundation-handbook-v1.md",
+        "role": "Zapret Handbook v1 — normative extension that governs the neko-zapret module. Wins over the research documents.",
+        "authority": "highest for this track"
+      }
+    ],
+    "supporting": [
+      {
+        "path": "docs/architecture/zaprs-terrain-map-v1.md",
+        "role": "Terrain map: repo landmarks, the three local reference checkouts, verification commands and the handbook-vs-code divergence list. Contains no architectural decisions."
+      },
+      {
+        "path": "docs/research/zaprs-foundation-research-v5.md",
+        "role": "Background rationale. §2.3 holds the zapretd capability matrix (authority: zapret-for-mac/docs/limits.md)."
+      }
+    ],
+    "goldenCorpus": [
+      {
+        "source": "Flowseal/zapret-discord-youtube",
+        "pin": "release 1.10.3",
+        "usedFor": "22 general*.bat strategies, 33 distinct --flags; source of the IR deviation evidence in Z0 and of the Z1 batconv golden fixtures"
+      },
+      {
+        "source": "naladwepo/zapret-for-mac",
+        "pin": "tag v0.2.0",
+        "usedFor": "22 strategies/*.toml reference files; Z2 golden TOML parity"
+      }
+    ],
+    "nextRequiredArtifacts": [
+      "docs/adr/ADR-0027-zapret-raw-tier-planes.md — required before Bootstrap Z3",
+      "docs/adr/ADR-0028-zapret-macos-vendored-daemon.md — required before Bootstrap Z4"
+    ]
+  },
+
+  "commands": {
+    "note": "All cargo commands require `export PATH=\"/opt/homebrew/bin:$PATH\"` first.",
+    "fmt": "cargo fmt --all -- --check",
+    "check": "cargo check --workspace --all-targets --all-features",
+    "clippy": "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings",
+    "test": "cargo test --workspace --locked",
+    "testDomain": "cargo test -p neko-domain --locked",
+    "testStore": "cargo test -p neko-store --locked",
+    "staticCheck": "/Users/user/.workbuddy-ai/binaries/python/versions/3.13.12/bin/python3 scripts/verify-static.py",
+    "verifyFast": "just verify-fast",
+    "verify": "just verify",
+    "run": "just dev",
+    "package": "just package"
+  },
+
+  "knownLimitations": [
+    "PRE-EXISTING, not caused by iteration 12: `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` fails on the workspace as a whole. `crates/neko-domain/src/server.rs` trips `obfuscated_if_else` and `match_same_arms`, and ~596 warnings exist workspace-wide under the local clippy 0.1.98 (the CI pin is older). Iteration-12 code was verified by checking that it contributes zero new warnings: `neko-domain/src/zapret.rs`, `neko-store/src/zapret.rs` and `neko-store/src/migrations.rs` are warning-free, and every remaining `neko-store/src/actor.rs` warning maps to a pre-existing function or an unchanged signature.",
+    "PRE-EXISTING: `cargo test -p neko-tui` fails 2 tests in `crates/neko-tui/src/traffic.rs` (`labels_use_visible_peak_not_latest_sample`, `visible_peak_stays_until_the_peak_leaves_the_visible_window`). Reproduced with iteration-12 changes absent.",
+    "PRE-EXISTING: `scripts/verify-static.py` always fails its last check, \"repository has no generated build caches\", because `target/`, `dist/` and `.git` exist in a working copy. The other 79 checks pass, including the SQLite migration, summary-index and 100k-row checks.",
+    "`cargo check` reports 2 pre-existing `unused Result` warnings in `neko-runtime` lib-test; unrelated to this iteration.",
+    "SCOPE: iteration 12 implements Bootstrap Z0 only. There is no `.bat` converter, no `zapret://` codec, no IR -> TOML/argv compiler, no engine supervisor, no tester, no neko-control/neko-api/neko-tui surface and no `upstream/zapret-*.toml` pin yet.",
+    "SCOPE: `restore_config` deliberately fails closed with \"configuration backups do not carry zapret groups yet\" rather than dropping zapret groups from a backup. Full-backup support for zapret groups is deferred.",
+    "`scripts/verify-static.py::check_sqlite_100k` applies every migration with `PRAGMA foreign_keys=ON` but on an EMPTY database, so it cannot observe the `DROP TABLE groups` cascade. The Rust regressions in `crates/neko-store/src/migrations.rs` are the only coverage for that migration path.",
+    "The zapret handbook does not specify where `zapret_engine_state` should be read/written; `zapret_engine_state()`/`zapret_save_engine_state()` were added to `DbHandle` because handbook §3.1 forbids the runtime from touching SQLite directly."
+  ],
+
+  "handbookGapsFound": [
+    {
+      "id": "groups-kind-check",
+      "summary": "§6.2 requires GroupKind::Zapret but §7.1 never widens the `groups.kind` CHECK constraint from `('manual','subscription')`, so the Z0 exit criterion is unsatisfiable as literally specified. Migration 0004 rebuilds the table; `migrate()` disables foreign keys around it because `DROP TABLE groups` would otherwise cascade-delete every server and subscription.",
+      "recordedIn": "docs/architecture/zapret-bootstrap-z0.md §3, docs/architecture/zaprs-terrain-map-v1.md §7 item 11"
+    },
+    {
+      "id": "ir-6.3-incomplete",
+      "summary": "§6.3 has no home for the global `--wf-tcp`/`--wf-udp` window, `--filter-l3`, `--hostlist-exclude-domains` or `--dpi-desync-fake-unknown`, and its Option-shaped fake-payload fields would drop the second `--dpi-desync-fake-tls` value that `general (ALT11).bat` passes. All extensions are additive; the evidence table is in the neko-domain::zapret module doc.",
+      "recordedIn": "crates/neko-domain/src/zapret.rs module doc, docs/architecture/zapret-bootstrap-z0.md §2"
+    }
+  ],
+
+  "nextIteration": {
+    "step": "Z1",
+    "summary": "neko-import::zapret::batconv (.bat -> IR) on the Flowseal 1.10.3 fixtures, plus the zapret:// codec, the content-addressed asset store and the detector/export branches.",
+    "exitCriterion": "A Flowseal .bat file converts to IR, the IR serialises to a zapret:// string, the string is detected and decodes back to the same IR (round-trip test).",
+    "handbookSection": "§4 \"Bootstrap Z1\", §14.2/§14.3"
+  }
+}
