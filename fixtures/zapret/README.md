@@ -1,6 +1,6 @@
 # zapret golden fixtures
 
-Test data for the zapret strategy track (`neko-import::zapret`, and later
+Test data for the zapret strategy track (`neko-import::zapret` and
 `neko-runtime::zapret::compiler`). Committed to the repository on purpose: `cargo test` must never
 reach the network (handbook §19).
 
@@ -9,32 +9,41 @@ reach the network (handbook §19).
 | Source | Pin | Licence |
 |---|---|---|
 | [`Flowseal/zapret-discord-youtube`](https://github.com/Flowseal/zapret-discord-youtube) | tag `1.10.3` | MIT (see `LICENSES/`) |
+| [`Flowseal/zapret-discord-youtube`](https://github.com/Flowseal/zapret-discord-youtube) | commit `3b6023c` | MIT (see `LICENSES/`) |
 | [`naladwepo/zapret-for-mac`](https://github.com/naladwepo/zapret-for-mac) | tag `v0.2.0` | MIT (see `LICENSES/`) |
 
-Both pins are the ones fixed by handbook §1 п.10. `bat/` and `assets/` come from the first pin and are
-the input to `neko-import::zapret::batconv`; `toml/` comes from the second and is the expected output of
-`neko-runtime::zapret::compiler::to_toml`.
+The first and third pins are the ones fixed by handbook §1 п.10. `bat/` and `assets/` come from the
+first pin and are the input to `neko-import::zapret::batconv`; `toml/` comes from the third and is the
+expected output of `neko-runtime::zapret::compiler::to_toml`.
+
+**The second pin is not in the handbook, and it is the one that makes the golden test possible.**
+`zapret-for-mac` `v0.2.0` does not record which Flowseal revision it converted, and tag `1.10.3` is not
+it: upstream's own `cmd/batconv` cannot even parse the `1.10.3` corpus, because `a588c78` introduced
+`--dpi-desync-fake-unknown` and the reference converter has no `case` for it. Running that same
+unmodified converter over the tree at `3b6023c` — the parent of `a588c78` — reproduces all 21 published
+documents exactly. `bat-parity/` is that revision, and it is the corpus the parity test compares
+exhaustively. See `docs/architecture/zapret-bootstrap-z2.md` §4.
 
 ## Which fixture pairs with which
 
-The two corpora are not the same 22 strategies, and the difference is load-bearing:
+The corpora are not the same strategy set, and every difference is load-bearing:
 
 | | Count | Meaning |
 |---|---|---|
-| names in both `bat/` and `toml/` | 21 | the compiler is golden-compared against the published file |
-| `bat/` only — `general-alt13` | 1 | no published TOML exists, so the criterion is only "reasonable TOML": it must compile and pass the schema-key guard |
+| `bat-parity/` ↔ `toml/` | 20 of 21 | the exhaustive golden comparison; the one exception is the deliberate `!` deviation in §5 of the Z2 record |
+| `bat/` ↔ `toml/` | 18 of 22 | the corpus the product ships; three strategies are Flowseal input drift after `3b6023c`, and the drifted leaves are pinned by path in the test |
+| `bat/` only — `general-alt13` | 1 | added after `3b6023c`, so no published TOML exists; the criterion is only "reasonable TOML": it must compile and pass the schema-key guard |
 | `toml/` only — `cloud-gaming` | 1 | hand-authored upstream, with no `.bat` to convert from, so it is outside the compiler's scope |
 
-## `bat/` — normalized Flowseal `.bat` files
+## `bat/` — normalized Flowseal `.bat` files at tag `1.10.3`
 
 All 22 `general*.bat` files from the pinned tag. The only normalisation applied was rewriting CRLF
 line endings as LF; no flag was reordered, renamed or dropped, so the converter is exercised against
 the upstream command line exactly as published. Each file carries its own provenance header comment
-(`::` lines, which the batch parser ignores), and `fixtures/zapret/README.md` records the digest.
+(`::` lines, which the batch parser ignores), and the digest table below records it.
 
 Coverage of the corpus matters: it is what proved that IR v1's payload model was incomplete (see
-`docs/architecture/zapret-bootstrap-z1.md`), and it is the input the Z2 TOML golden test will
-reuse.
+`docs/architecture/zapret-bootstrap-z1.md`), and it is the corpus the product actually converts.
 
 | File | Upstream name | sha256 |
 |---|---|---|
@@ -61,6 +70,41 @@ reuse.
 | `general-simple-fake.bat` | `File:      general (SIMPLE FAKE).bat` | `50f3bd60e494bf8a452f9290bac75ac056d8ed5a2f0f4e44e1aaebe1dc3c9c8c` |
 | `general.bat` | `File:      general.bat` | `701df352a33bebfc523f334fb0e1810f43275035e03b41fb0c85bad70b85f972` |
 
+## `bat-parity/` — the Flowseal revision the published TOMLs came from
+
+The same 21 `general*.bat` files at commit `3b6023c`, normalised the same way (CRLF→LF only, plus a `::`
+provenance header naming the commit instead of the tag). This is the matched pair for `toml/`, so it is
+the corpus `the_parity_corpus_reproduces_the_published_documents` iterates exhaustively.
+
+It is committed in addition to `bat/` rather than instead of it, because the two corpora answer
+different questions: `bat-parity/` answers "does our compiler agree with the reference converter", and
+`bat/` answers "does the product compile what it actually ships". Collapsing them would make one of
+those questions unanswerable.
+
+| File | sha256 |
+|---|---|
+| `general-alt.bat` | `8a07b0fcf51b3d358cc74c557cb5d437c0b35257e9daaa4e13333f7741152cfd` |
+| `general-alt10.bat` | `b24a251781987795049f851b7a9d4d7d28ccd3599f4b2a6f3b03ac49ea652df7` |
+| `general-alt11.bat` | `e97c2b1a85c6b7d411498a17530d70671b4ce3748fbac3cef90a51874735576b` |
+| `general-alt12.bat` | `f9bd9c417437e300a5387b45c1799ea94c75c45d84ed4689ae0c35b8bcdc9abc` |
+| `general-alt2.bat` | `3c1aedc41fc77b85211f886551c514ca682cba3337cd00d2071d702e3dd3d031` |
+| `general-alt3.bat` | `4cb4a8968dc92f477b0959dc1715fae9f5944d6e403da629216261d9c21889e8` |
+| `general-alt4.bat` | `f6d64e6038d1743e86162d8f01658df1f69d2c53fa4d10d1e6369f8436a4219b` |
+| `general-alt5.bat` | `243cf8a6a821ebe8313800b8e4a5f3cb362527a916ab16a5c21c1a5b487f7dc5` |
+| `general-alt6.bat` | `add7d58ef2cf95feeb7585ee4d102811c6c91f97cc36e39c66e0684c4834dfab` |
+| `general-alt7.bat` | `9be3710476e66ec0d4d41e7b451b02363ea81dff14d5bc25bce9e4014351dd1c` |
+| `general-alt8.bat` | `304a38605427ced4500e4b2f55405adf6b21033f37ac16869ce9baa026152b91` |
+| `general-alt9.bat` | `30376a5e775b09bfe763079b1e6b232de4182d3faaf129b2052bb1176abd1937` |
+| `general-exp.bat` | `c31f644beec19590259f35a988d9814f8bf555e08e650c7e6fa638a17b8cdbd4` |
+| `general-fake-tls-auto-alt.bat` | `290f22d36ea8c5b09784835f418acb02096d57b106efba87a671c378c623ac89` |
+| `general-fake-tls-auto-alt2.bat` | `0eae6bb86bd6168402f6f5f19cc5be86aad0231c3a280dc6892d442690a3150f` |
+| `general-fake-tls-auto-alt3.bat` | `3a422c32df9b4f62d86bce6211c0bea349a02f87c945f52cb2fb646876650ec8` |
+| `general-fake-tls-auto.bat` | `47e760149754e5791518f10c42af395977c310dd650f2359db86d687851d03b2` |
+| `general-simple-fake-alt.bat` | `fa12026a853dbee97a029b4dc470bb7e5a2a1ae2aa429223fcf921572f7967a1` |
+| `general-simple-fake-alt2.bat` | `4496a0075141873f49a96a7a79dd6f3edb364a80dd80072dd35979f01f14baf0` |
+| `general-simple-fake.bat` | `4bf03561ee26cfbef0eafc2c683c4e60a097d62b34ef2b10d578e5dbab2e32d6` |
+| `general.bat` | `04e4e6f71b7f3662bfd278c6888c0979346ccca7bca4faf3c3d0ab35fa5565bc` |
+
 ## `toml/` — published `zapret-for-mac` strategy files
 
 All 22 `strategies/*.toml` files from the pinned tag, with a `#` provenance header prepended. The
@@ -68,6 +112,10 @@ upstream body is byte-for-byte untouched: this is exactly what `zapretd` loads, 
 `neko-runtime::zapret::compiler::to_toml` is compared against it structurally (the parsed TOML trees,
 never the raw strings, per handbook §4 «Bootstrap Z2»), so formatting and key order are free but a
 value difference is a failure.
+
+The comparison runs against **both** `.bat` corpora: exhaustively against `bat-parity/` — the revision
+these files were generated from, where the only permitted difference is the deliberate `!` one — and
+against `bat/` with a table of Flowseal's post-`3b6023c` edits pinned by path. See the Z2 record §4.
 
 The header matters for a second reason: `zapretd`'s loader **hard-errors on any key its Go structs do
 not declare** (`MetaData.Undecoded()` in `internal/strategy/load.go`), so these files also pin the
@@ -100,10 +148,16 @@ exact key vocabulary the compiler is allowed to emit. See `docs/architecture/zap
 
 ## `assets/` — real payload blobs and list files
 
-The `bin/*.bin` payload templates and `lists/*.txt` domain/address lists the 22 strategies name,
-copied verbatim from the same tag. They are small (60 KiB in total), which is why they are committed
-rather than synthesised: the converter's `AssetRef` carries a real SHA-256, and the golden tests
-assert digests computed over the real published bytes.
+The `bin/*.bin` payload templates and `lists/*.txt` domain/address lists the strategies name, copied
+verbatim from the upstream trees. They are small — 16 files, 11 632 bytes in total — which is why they
+are committed rather than synthesised: the converter's `AssetRef` carries a real SHA-256, and the golden
+tests assert digests computed over the real published bytes.
+
+Fifteen names come from tag `1.10.3`. The sixteenth, `quic_initial_4pda.to.bin`, exists only because
+the parity corpus needs it: `e5fde17` renamed it to `quic_initial_4pda_to.bin` (underscore) after
+`3b6023c`, and only `general-exp.bat` references it — in the old spelling at `3b6023c` and the new one
+at `1.10.3`. Both spellings are the same 1250 bytes, so the rename was name-only, and the
+`general-exp` deviation in the Z2 test records exactly that.
 
 Three names are deliberately **absent**: `list-general-user.txt`, `list-exclude-user.txt` and
 `ipset-exclude-user.txt`. Upstream does not ship them — `service.bat load_user_lists` creates them as
@@ -121,6 +175,7 @@ the reference. `neko-import::zapret::test_support` supplies them as empty blobs,
 | `list-exclude.txt` | `c5eaabb284d9e5c11340454c0d11776f8b62f519e4d71e41254f757de7bbc0d0` | 1716 |
 | `list-general.txt` | `9ff3ae9e4bf0edbcf8fecb1bba7aac951aace2036cdb732ec3ef65dfc6db443b` | 1067 |
 | `list-google.txt` | `4104b8f5119f76a3642e3176987bbcf817d98daa4899a7ecf9ee2c254958e33b` | 453 |
+| `quic_initial_4pda.to.bin` | `e065870cb0d13152e6132807bbf42218a9e7cd8d96f5602b61674cc540f3a56e` | 1250 |
 | `quic_initial_4pda_to.bin` | `e065870cb0d13152e6132807bbf42218a9e7cd8d96f5602b61674cc540f3a56e` | 1250 |
 | `quic_initial_www_google_com.bin` | `f4589c57749f956bb30538197a521d7005f8b0a8723b4707e72405e51ddac50a` | 1200 |
 | `stun.bin` | `9cd5469309780ca56c0bd97266524a48c7ee529d02c3179cfecb20b260a59641` | 100 |
@@ -132,6 +187,21 @@ the reference. `neko-import::zapret::test_support` supplies them as empty blobs,
 
 ## Refreshing
 
-`just zapret-golden-refresh` (manual, rare — handbook §18) re-copies `bat/`, `assets/` and `toml/` from
-local checkouts of the upstream repositories and rewrites the digest tables above. Nothing in the test
-suite downloads anything.
+**There is no recipe for this yet.** A `just`/`xtask` refresh target is Z3+ work (handbook §18), so the
+procedure is manual and deliberately rare. Nothing in the test suite downloads anything, so a stale
+corpus fails loudly rather than silently.
+
+To refresh by hand:
+
+1. Check out the candidate Flowseal revision and run upstream's own `cmd/batconv` over its `general*.bat`
+   files. Compare the result against the `toml/` you intend to ship. If it does not reproduce them, you
+   have the wrong revision — go to step 1 with another one, do not relax the parity test.
+2. Re-copy `bat-parity/` from that revision: CRLF→LF only, and rewrite the `:: Commit:` line of the
+   provenance header. Do not reorder, rename or drop a flag.
+3. Re-copy `bat/` from the tag the handbook pins, rewriting the `:: File:`/tag header the same way.
+4. Re-copy `toml/` from the `zapret-for-mac` tag, prepending the `#` provenance header. The upstream body
+   must stay byte-for-byte untouched.
+5. Re-copy `assets/` and rewrite every digest table in this file and the two count assertions in
+   `crates/neko-runtime/tests/zapret_toml_golden.rs`.
+6. Run `cargo test -p neko-runtime` and `cargo test -p neko-import`. A difference against a published
+   document is a failure unless it is listed by path in the deviation tables, with its reason.
