@@ -80,6 +80,12 @@ pub struct NfqwsEngine {
 struct Running {
     child: Child,
     pid: u32,
+    /// Whether this process must be signalled through the privilege boundary. Recorded because the
+    /// runtime journal needs it to reap an engine orphaned by a crash: the capability path runs the
+    /// copy as the ordinary user (`false`), the `pkexec`/`sudo` fallback does not (`true`), and a
+    /// journal that guessed wrong would either fail to stop the engine or ask for authorization it
+    /// does not need.
+    privileged: bool,
     /// Bounded tail of the engine's stdout/stderr, for a useful failure message.
     output: Arc<Mutex<Vec<String>>>,
     drains: Vec<JoinHandle<()>>,
@@ -100,12 +106,6 @@ impl NfqwsEngine {
             queue,
             running: None,
         }
-    }
-
-    /// The PID of the running engine, for the journal.
-    #[must_use]
-    pub fn pid(&self) -> Option<u32> {
-        self.running.as_ref().map(|running| running.pid)
     }
 
     /// The NFQUEUE number this engine binds, which the capture rule must match.
@@ -158,6 +158,7 @@ impl NfqwsEngine {
             &argv,
             &self.runtime_dir,
         )?;
+        let privileged = elevated.process_privileged;
 
         let mut command = Command::new(&elevated.program);
         command.args(&elevated.args);
@@ -195,6 +196,7 @@ impl NfqwsEngine {
         let mut running = Running {
             child,
             pid,
+            privileged,
             output,
             drains,
         };
@@ -282,6 +284,19 @@ impl ZapretEngineSupervisor for NfqwsEngine {
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     async fn health(&mut self) -> ZapretEngineHealth {
         self.health_inner()
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.running.as_ref().map(|running| running.pid)
+    }
+
+    fn privileged(&self) -> bool {
+        // No process means nothing to signal through the privilege boundary, and `false` is the
+        // safe answer: recovery would use a plain `kill`, which is exactly right when there is no
+        // elevated process to kill.
+        self.running
+            .as_ref()
+            .is_some_and(|running| running.privileged)
     }
 }
 

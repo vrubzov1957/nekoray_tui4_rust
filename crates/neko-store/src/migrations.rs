@@ -9,7 +9,8 @@ const MIGRATION_1: &str = include_str!("../migrations/0001_initial.sql");
 const MIGRATION_2: &str = include_str!("../migrations/0002_group_sort_order.sql");
 const MIGRATION_3: &str = include_str!("../migrations/0003_runtime_backend.sql");
 const MIGRATION_4: &str = include_str!("../migrations/0004_zapret.sql");
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 4;
+const MIGRATION_5: &str = include_str!("../migrations/0005_runtime_journal_zapret_slot.sql");
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 5;
 
 pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
@@ -142,6 +143,20 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         let restored = conn.execute_batch("PRAGMA foreign_keys = ON;");
         outcome?;
         restored?;
+    }
+    if current < 5 {
+        // `0005` rebuilds `runtime_journal`, which no table references and which references no
+        // table. That is the whole difference from `0004`: the implicit `DELETE` that `DROP TABLE`
+        // performs has nothing to cascade into, so enforcement can stay on and the batch needs no
+        // `foreign_key_check` afterwards. It still runs in a transaction so a failure leaves the
+        // journal at version 4 rather than half-rebuilt.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_5)?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(5, ?1)",
+            [now_ms()],
+        )?;
+        tx.commit()?;
     }
     ensure_seed_data(conn)?;
     Ok(())
@@ -290,6 +305,27 @@ mod tests {
         conn
     }
 
+    /// Build a database that is exactly at schema version 4 — the shape Z0..Z2 left behind — so the
+    /// v4 -> v5 journal rebuild can be exercised against real rows.
+    ///
+    /// `0004` rebuilds `groups`, so it is applied with enforcement relaxed exactly as `migrate` does;
+    /// applying it with foreign keys on would cascade the seeded catalog away and the test would be
+    /// measuring the wrong thing.
+    fn open_v4(path: &Path) -> Connection {
+        let conn = open_v3(path);
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")
+            .expect("relax foreign keys");
+        conn.execute_batch(MIGRATION_4).expect("migration 4");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("restore foreign keys");
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(4, ?1)",
+            [now_ms()],
+        )
+        .expect("record applied version 4");
+        conn
+    }
+
     /// Seed a v3 database with one subscription group holding two servers, plus the profile and
     /// `app_state` rows that also point at it.
     fn seed_v3_catalog(conn: &Connection) -> GroupId {
@@ -342,7 +378,7 @@ mod tests {
     /// groups`, which with foreign keys enabled would cascade through `servers` and
     /// `subscriptions`; this is the regression test for that.
     #[test]
-    fn upgrading_a_populated_v3_catalog_to_v4_preserves_every_row() {
+    fn upgrading_a_populated_v3_catalog_to_the_current_schema_preserves_every_row() {
         let path = std::env::temp_dir().join(format!(
             "nekotui-migrate-v3-{}.sqlite3",
             uuid::Uuid::now_v7()
@@ -351,11 +387,11 @@ mod tests {
         let group = seed_v3_catalog(&conn);
         assert_eq!(count(&conn, "SELECT COUNT(1) FROM servers"), 2);
 
-        migrate(&conn).expect("upgrade to v4");
+        migrate(&conn).expect("upgrade to the current schema");
 
         assert_eq!(
             count(&conn, "SELECT MAX(version) FROM schema_migrations"),
-            4
+            CURRENT_SCHEMA_VERSION
         );
         // The whole point: the cascade that `DROP TABLE groups` would have triggered did not run.
         assert_eq!(count(&conn, "SELECT COUNT(1) FROM servers"), 2);
@@ -399,7 +435,7 @@ mod tests {
         ));
         let conn = open_v3(&path);
         seed_v3_catalog(&conn);
-        migrate(&conn).expect("upgrade to v4");
+        migrate(&conn).expect("upgrade to the current schema");
 
         // The index dropped along with the old table must be back.
         assert_eq!(
@@ -445,6 +481,79 @@ mod tests {
         // Running the migration again must be a no-op, not a second rebuild.
         migrate(&conn).expect("second migrate is idempotent");
         assert_eq!(count(&conn, "SELECT COUNT(1) FROM servers"), 2);
+
+        drop(conn);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Migration `0005` rebuilds `runtime_journal` to widen its `slot` CHECK. Two failures here are
+    /// silent, which is why both are asserted: the copy step can lose rows (crash recovery for every
+    /// live slot would then quietly do nothing), and the widened CHECK can be widened too far (a typo
+    /// in `runtime_slot_to_db` would land in the table instead of failing).
+    #[test]
+    fn upgrading_a_populated_v4_journal_to_v5_keeps_every_row_and_admits_zapret() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-migrate-v4-journal-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let conn = open_v4(&path);
+        let now = now_ms();
+        for (slot, pid) in [("primary", 100i64), ("tun", 200), ("aux", 300)] {
+            conn.execute(
+                "INSERT INTO runtime_journal(slot,generation,plan_hash,owner_instance_id,pid,process_start_id,config_path,privileged,status,updated_at) VALUES(?1,7,'hash','owner',?2,'start','/tmp/config.json',0,'running',?3)",
+                params![slot, pid, now],
+            )
+            .expect("seed journal row");
+        }
+
+        migrate(&conn).expect("upgrade to v5");
+
+        assert_eq!(
+            count(&conn, "SELECT MAX(version) FROM schema_migrations"),
+            CURRENT_SCHEMA_VERSION
+        );
+        assert_eq!(count(&conn, "SELECT COUNT(1) FROM runtime_journal"), 3);
+        assert_eq!(
+            conn.query_row(
+                "SELECT pid FROM runtime_journal WHERE slot='tun'",
+                [],
+                |row| { row.get::<_, i64>(0) }
+            )
+            .expect("the tun row survived the rebuild"),
+            200
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT config_path FROM runtime_journal WHERE slot='primary'",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .expect("every column was copied, not just the key"),
+            "/tmp/config.json"
+        );
+
+        // The fifth plane is now admissible...
+        conn.execute(
+            "INSERT INTO runtime_journal(slot,generation,plan_hash,owner_instance_id,pid,process_start_id,config_path,privileged,status,updated_at) VALUES('zapret',1,'hash','owner',400,'start',NULL,0,'running',?1)",
+            [now],
+        )
+        .expect("the zapret slot is accepted after the rebuild");
+        // ...and nothing else became admissible along with it.
+        assert!(
+            conn.execute(
+                "INSERT INTO runtime_journal(slot,generation,plan_hash,owner_instance_id,pid,process_start_id,config_path,privileged,status,updated_at) VALUES('aux2',1,'hash','owner',500,'start',NULL,0,'running',?1)",
+                [now],
+            )
+            .is_err(),
+            "an unknown slot must still be rejected"
+        );
+
+        migrate(&conn).expect("second migrate is idempotent");
+        assert_eq!(
+            count(&conn, "SELECT COUNT(1) FROM runtime_journal"),
+            4,
+            "a second migrate must not rebuild (and therefore must not truncate) the journal"
+        );
 
         drop(conn);
         let _ = std::fs::remove_file(path);

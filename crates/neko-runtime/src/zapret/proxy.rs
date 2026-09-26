@@ -40,6 +40,16 @@ impl ZapretEngineSupervisor for ProxyEngineSupervisor {
     async fn health(&mut self) -> ZapretEngineHealth {
         ZapretEngineHealth::Stopped
     }
+
+    /// No process exists, so there is no PID to journal.
+    fn pid(&self) -> Option<u32> {
+        None
+    }
+
+    /// Nothing was ever started through a privilege boundary.
+    fn privileged(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

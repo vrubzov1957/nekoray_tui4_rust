@@ -15,7 +15,8 @@
 //! |---|---|---|
 //! | [`compiler`] | `zapretd` TOML, `nfqws` argv, `winws` argv | implemented |
 //! | [`capabilities`] | engine discovery for all three kinds | implemented |
-//! | [`supervisor`] | the one start/stop/observe contract | implemented |
+//! | [`host`] | which of those engines *this* build runs | Linux implemented, macOS/Windows refuse |
+//! | [`supervisor`] | the one start/stop/observe contract, and the slot that owns it | implemented |
 //! | [`engines::nfqws`] | Linux process supervision | implemented |
 //! | [`proxy`] | proxy-tier placeholder | compiles, never selected |
 //!
@@ -27,6 +28,7 @@
 pub mod capabilities;
 pub mod compiler;
 pub mod engines;
+pub mod host;
 pub mod proxy;
 pub mod supervisor;
 
@@ -35,5 +37,6 @@ pub use compiler::{
     CompileError, CompileTarget, CompiledArgv, CompiledToml, CompiledZapretConfig,
     IncompatibleField, compile,
 };
+pub use host::HostEngine;
 pub use proxy::ProxyEngineSupervisor;
-pub use supervisor::{ZapretEngineHealth, ZapretEngineSupervisor};
+pub use supervisor::{ZapretEngineHealth, ZapretEngineSlot, ZapretEngineSupervisor};

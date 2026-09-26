@@ -7,7 +7,7 @@ use neko_platform::{
     AppConfig, AppPaths, LogComponent, OwnerLock, ProcessIdentity, init_logging,
     owner_lock::OwnerKind,
 };
-use neko_runtime::{RuntimeManager, SingBoxResolver, XrayResolver};
+use neko_runtime::{RuntimeManager, SingBoxResolver, XrayResolver, ZapretEngineResolver};
 use neko_store::DbHandle;
 use serde::Deserialize;
 use std::{
@@ -265,6 +265,11 @@ async fn embedded(
         paths.clone(),
         sing.clone(),
         xray.clone(),
+        // See `nekotuid`: the raw-tier engine is searched for lazily, on the first `ZapretApply`.
+        ZapretEngineResolver {
+            install_root: install_root(),
+            release_mode: false,
+        },
         RuntimeOwner::EmbeddedTui,
         instance,
         cfg.socks_port,

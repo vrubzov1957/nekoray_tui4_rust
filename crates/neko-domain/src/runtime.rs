@@ -77,6 +77,9 @@ pub struct SlotStates {
     pub primary: RuntimeStatus,
     pub tun: RuntimeStatus,
     pub aux: RuntimeStatus,
+    /// The zapret raw-tier plane (§11.1). It is `Stopped` whenever no strategy is active, which is
+    /// the normal state of an installation that never used the zapret track.
+    pub zapret: RuntimeStatus,
 }
 
 impl Default for RuntimeStatus {
@@ -134,12 +137,20 @@ impl Default for ObservedRuntime {
     }
 }
 
+/// One independently supervised runtime plane.
+///
+/// Base Handbook §25 rule 13 fixes three planes (Primary, TUN, AUX). The Zapret Handbook §11.1 adds a
+/// fifth: the raw-tier packet engine, which owns no socket and no port because `WinDivert`, `NFQUEUE`
+/// and `pf` operate below the layer at which "a proxy port" exists. Its only interaction with the
+/// other planes is mutual exclusion against TUN (§1 п.11), and that is deliberately *not* expressed
+/// here — this type names the slot, not the conflict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeSlot {
     Primary,
     Tun,
     Aux,
+    Zapret,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

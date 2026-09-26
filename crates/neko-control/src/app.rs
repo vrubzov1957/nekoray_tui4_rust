@@ -3087,6 +3087,10 @@ impl AppService {
                             RuntimeSlot::Primary => "",
                             RuntimeSlot::Tun => "[TUN] ",
                             RuntimeSlot::Aux => "[AUX] ",
+                            // The fifth plane needs a badge for the same reason the other two do: the
+                            // badge is what tells the reader which plane a line came from, and
+                            // `nfqws` output is the least likely to be recognisable on its own.
+                            RuntimeSlot::Zapret => "[ZAPRET] ",
                         };
                         events
                             .log(
@@ -4227,6 +4231,10 @@ fn runtime_slot_is_ready(snapshot: &RuntimeSnapshot, slot: RuntimeSlot) -> bool 
         RuntimeSlot::Primary => snapshot.applied.slots.primary,
         RuntimeSlot::Tun => snapshot.applied.slots.tun,
         RuntimeSlot::Aux => snapshot.applied.slots.aux,
+        // The zapret plane is observed exactly like the others: a slot is only "ready" when the
+        // applied status says Running *and* the supervisor's own observation agrees. Reporting it as
+        // ready from the applied status alone is what would let a crashed packet engine look healthy.
+        RuntimeSlot::Zapret => snapshot.applied.slots.zapret,
     };
     applied == RuntimeStatus::Running
         && snapshot

@@ -7,7 +7,7 @@ use neko_platform::{
     AppConfig, AppPaths, LogComponent, OwnerLock, ProcessIdentity, init_logging,
     owner_lock::OwnerKind,
 };
-use neko_runtime::{RuntimeManager, SingBoxResolver, XrayResolver};
+use neko_runtime::{RuntimeManager, SingBoxResolver, XrayResolver, ZapretEngineResolver};
 use neko_store::DbHandle;
 use serde::Serialize;
 use std::{
@@ -113,6 +113,13 @@ async fn run(addr: SocketAddr) -> Result<()> {
         paths.clone(),
         sing.clone(),
         xray.clone(),
+        // The raw-tier engine is resolved lazily by the coordinator, on the first `ZapretApply`, so
+        // an installation without zapret pays nothing at startup and gains no new startup failure
+        // mode. Only the *search* is deferred: it is the one step that must not repeat per apply.
+        ZapretEngineResolver {
+            install_root: install_root(),
+            release_mode: false,
+        },
         RuntimeOwner::Daemon,
         instance,
         cfg.socks_port,

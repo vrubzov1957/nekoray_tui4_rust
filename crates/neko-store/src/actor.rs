@@ -3314,6 +3314,7 @@ fn runtime_slot_from_db(value: &str) -> Result<neko_domain::RuntimeSlot, PublicE
         "primary" => Ok(neko_domain::RuntimeSlot::Primary),
         "tun" => Ok(neko_domain::RuntimeSlot::Tun),
         "aux" => Ok(neko_domain::RuntimeSlot::Aux),
+        "zapret" => Ok(neko_domain::RuntimeSlot::Zapret),
         _ => Err(PublicError::new(
             ErrorCode::DatabaseError,
             format!("invalid runtime journal slot: {value}"),
@@ -3326,12 +3327,18 @@ fn runtime_slot_to_db(value: neko_domain::RuntimeSlot) -> &'static str {
         neko_domain::RuntimeSlot::Primary => "primary",
         neko_domain::RuntimeSlot::Tun => "tun",
         neko_domain::RuntimeSlot::Aux => "aux",
+        neko_domain::RuntimeSlot::Zapret => "zapret",
     }
 }
 
 fn load_runtime_journal(conn: &Connection) -> Result<Vec<RuntimeSlotPersistedState>, PublicError> {
+    // The slot order is spelled out for every variant rather than left to an `ELSE`, so adding a
+    // sixth plane cannot silently land it in whatever bucket the fallback happened to name. The
+    // trailing `ELSE 99` is unreachable for rows this build wrote (the CHECK constraint in
+    // `0005_runtime_journal_zapret_slot.sql` bounds the column) and exists only so a row written by
+    // a *newer* build sorts last instead of being dropped; `runtime_slot_from_db` still refuses it.
     let mut stmt = conn.prepare(
-        "SELECT slot,generation,plan_hash,owner_instance_id,pid,process_start_id,config_path,privileged,status FROM runtime_journal ORDER BY CASE slot WHEN 'primary' THEN 0 WHEN 'tun' THEN 1 ELSE 2 END"
+        "SELECT slot,generation,plan_hash,owner_instance_id,pid,process_start_id,config_path,privileged,status FROM runtime_journal ORDER BY CASE slot WHEN 'primary' THEN 0 WHEN 'tun' THEN 1 WHEN 'aux' THEN 2 WHEN 'zapret' THEN 3 ELSE 99 END"
     ).map_err(db_error)?;
     let mut rows = stmt.query([]).map_err(db_error)?;
     let mut out = Vec::new();

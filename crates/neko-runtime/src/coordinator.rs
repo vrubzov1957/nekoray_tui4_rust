@@ -6,16 +6,22 @@ use crate::{
     supervisor::{RunningSlot, prevalidate_slot},
     tester::{ServerTestMode, ServerTestResult, ServerTester},
     xray::{RunningXray, XrayInfo, synthetic_socks_spec},
+    zapret::{
+        CompiledZapretConfig, HostEngine, ZapretEngineHealth, ZapretEngineResolver,
+        ZapretEngineSlot,
+    },
 };
 use neko_domain::{
     AppliedConnection, AppliedRuntime, DesiredRuntime, ErrorCode, InstanceId, ObservedRuntime,
-    ObservedSlot, Profile, PublicError, RequiredBackend, RuntimeOwner, RuntimeSnapshot,
-    RuntimeStatus, ServerId, ServerSpec, SlotStates, SplitRule,
+    ObservedSlot, Profile, PublicError, RequiredBackend, RuntimeOwner, RuntimeSlot,
+    RuntimeSnapshot, RuntimeStatus, ServerId, ServerSpec, SlotStates, SplitRule,
+    ZapretEngineSnapshot, ZapretEngineStatus, ZapretStrategyId,
 };
 use neko_platform::AppPaths;
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -28,6 +34,12 @@ pub struct RuntimeHandle {
     tx: mpsc::Sender<Command>,
     rx: watch::Receiver<RuntimeSnapshot>,
     journal_rx: watch::Receiver<Vec<RuntimeJournalRecord>>,
+    /// The raw-tier engine's own state (handbook §10.4). It is a separate channel from `rx` because
+    /// the engine is a separate plane: §11.1 gives it no socket, no port and no slot in
+    /// `AppliedRuntime.connections`, and its only interaction with the other planes is the §1 п.11
+    /// exclusion. Folding it into `RuntimeSnapshot` would make `applied.status` — which describes the
+    /// proxy path — depend on a packet filter that is not part of that path.
+    zapret_rx: watch::Receiver<ZapretEngineSnapshot>,
     log_tx: broadcast::Sender<RuntimeLogLine>,
     tester: ServerTester,
 }
@@ -44,16 +56,38 @@ enum Command {
     Stop {
         reply: oneshot::Sender<Result<RuntimeSnapshot, PublicError>>,
     },
+    /// Activate one compiled zapret strategy (handbook §10.2, §9.3 steps 5-6).
+    ///
+    /// The spec is already loaded and compiled by the time this arrives, because both are
+    /// `neko-control`'s (§9.1: the command boundary is `AppService`, and the runtime never reads the
+    /// store). `strategy_id` is carried so the resulting snapshot can name the active strategy;
+    /// §10.2's sketch omits it, which would leave `ZapretEngineSnapshot::active_strategy_id`
+    /// unfillable — recorded as a handbook gap in `project.json`.
+    ZapretApply {
+        strategy_id: ZapretStrategyId,
+        config: CompiledZapretConfig,
+        reply: oneshot::Sender<Result<ZapretEngineSnapshot, PublicError>>,
+    },
+    ZapretStop {
+        reply: oneshot::Sender<Result<ZapretEngineSnapshot, PublicError>>,
+    },
 }
 
 #[derive(Debug)]
 pub struct RuntimeManager;
 
 impl RuntimeManager {
+    /// Spawn the runtime actor.
+    ///
+    /// `zapret_engines` is the raw-tier engine resolver, passed in rather than discovered here for
+    /// the same reason `sing_box` and `xray` are: the actor owns the *process*, not the search for
+    /// the binary, and the search is the one part that must not be repeated per apply.
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         paths: AppPaths,
         sing_box: SingBoxInfo,
         xray: Option<XrayInfo>,
+        zapret_engines: ZapretEngineResolver,
         owner: RuntimeOwner,
         instance_id: InstanceId,
         socks_port: u16,
@@ -71,6 +105,7 @@ impl RuntimeManager {
         };
         let (wtx, wrx) = watch::channel(initial.clone());
         let (journal_tx, journal_rx) = watch::channel(Vec::<RuntimeJournalRecord>::new());
+        let (zapret_wtx, zapret_rx) = watch::channel(ZapretEngineSnapshot::default());
         let (log_tx, _) = broadcast::channel(RUNTIME_LOG_QUEUE);
         let runtime_log_tx = log_tx.clone();
         tokio::spawn(async move {
@@ -78,6 +113,8 @@ impl RuntimeManager {
             let mut primary_xray: Option<RunningXray> = None;
             let mut tun: Option<RunningSlot> = None;
             let mut aux: Option<RunningSlot> = None;
+            let mut zapret: Option<ZapretEngineSlot<HostEngine>> = None;
+            let mut plane = ZapretPlane::idle();
             let mut current = initial;
             let mut health = tokio::time::interval(std::time::Duration::from_millis(500));
             health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -109,6 +146,7 @@ impl RuntimeManager {
                                     socks_port,
                                     controller_port,
                                     linux_auto_redirect,
+                                    &plane,
                                     &runtime_log_tx,
                                 )
                                 .await;
@@ -123,7 +161,7 @@ impl RuntimeManager {
                                     }
                                 };
                                 let _ = wtx.send(current.clone());
-                                let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux));
+                                let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux, zapret.as_ref()));
                                 let _ = reply.send(reply_result);
                             }
                             Command::Stop { reply } => {
@@ -134,19 +172,99 @@ impl RuntimeManager {
                                         &mut primary_xray,
                                         &mut tun,
                                         &mut aux,
+                                        &mut zapret,
                                         &current,
                                     )
                                     .await;
                                 if let Ok(snapshot) = &result {
                                     current = snapshot.clone();
                                 }
+                                plane = plane_after(zapret.as_ref(), ZapretEngineHealth::Stopped);
+                                let _ = zapret_wtx.send(plane.snapshot.clone());
                                 let _ = wtx.send(current.clone());
-                                let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux));
+                                let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux, zapret.as_ref()));
                                 let _ = reply.send(result);
+                            }
+                            Command::ZapretApply { strategy_id, config, reply } => {
+                                let result = zapret_apply(
+                                    &zapret_engines,
+                                    &paths,
+                                    &mut zapret,
+                                    &tun,
+                                    strategy_id,
+                                    config,
+                                )
+                                .await;
+                                let reply_result = match result {
+                                    Ok(health) => {
+                                        plane = plane_after(zapret.as_ref(), health);
+                                        Ok(plane.snapshot.clone())
+                                    }
+                                    Err(failure) => {
+                                        plane = ZapretPlane {
+                                            snapshot: failure.snapshot,
+                                            health: failure.health,
+                                        };
+                                        Err(failure.error)
+                                    }
+                                };
+                                refresh_zapret(&mut current, &primary, &tun, &aux, &plane);
+                                let _ = zapret_wtx.send(plane.snapshot.clone());
+                                let _ = wtx.send(current.clone());
+                                let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux, zapret.as_ref()));
+                                let _ = reply.send(reply_result);
+                            }
+                            Command::ZapretStop { reply } => {
+                                let outcome = match zapret.as_mut() {
+                                    Some(slot) => slot.stop().await,
+                                    // Stopping an engine that was never started is a success: a
+                                    // `Disable` after a crash must not become an error.
+                                    None => Ok(()),
+                                };
+                                plane = plane_after(zapret.as_ref(), ZapretEngineHealth::Stopped);
+                                if let Err(error) = &outcome {
+                                    // A stop that failed may have left the engine running, so saying
+                                    // `Stopped` would hide exactly the thing the caller has to act on.
+                                    plane = plane_after(
+                                        zapret.as_ref(),
+                                        ZapretEngineHealth::Failed { error: error.clone() },
+                                    );
+                                }
+                                refresh_zapret(&mut current, &primary, &tun, &aux, &plane);
+                                let _ = zapret_wtx.send(plane.snapshot.clone());
+                                let _ = wtx.send(current.clone());
+                                let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux, zapret.as_ref()));
+                                let _ = reply.send(outcome.map(|()| plane.snapshot.clone()));
                             }
                         }
                     }
                     _ = health.tick() => {
+                        // §10.3: the existing 500 ms tick is *extended*, not duplicated. For `nfqws`
+                        // (and later `winws`) health is exit-status polling; `zapretd` will answer an
+                        // active `status` request over its ctl socket instead. The interval and the
+                        // placement in this loop are the same either way, and no second timer exists.
+                        let observed = match zapret.as_mut() {
+                            Some(slot) => Some(slot.health().await),
+                            None => None,
+                        };
+                        let changed = match &observed {
+                            Some(observed) => observed != &plane.health,
+                            // No engine slot exists, so nothing runs and no request can be in
+                            // flight: whatever failure the plane remembers has been settled by the
+                            // absence of a process. Without this, a refused `ZapretApply` would leave
+                            // the slot marked failed for the rest of the session.
+                            None => plane.health != ZapretEngineHealth::Stopped,
+                        };
+                        if changed {
+                            plane = match observed {
+                                Some(observed) => plane_after(zapret.as_ref(), observed),
+                                None => ZapretPlane::idle(),
+                            };
+                            refresh_zapret(&mut current, &primary, &tun, &aux, &plane);
+                            let _ = zapret_wtx.send(plane.snapshot.clone());
+                            let _ = wtx.send(current.clone());
+                            let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux, zapret.as_ref()));
+                        }
                         match detect_runtime_exit(
                             owner,
                             &mut primary,
@@ -154,11 +272,12 @@ impl RuntimeManager {
                             &mut tun,
                             &mut aux,
                             &current,
+                            &plane,
                         ).await {
                             Ok(Some(snapshot)) => {
                                 current = snapshot;
                                 let _ = wtx.send(current.clone());
-                                let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux));
+                                let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux, zapret.as_ref()));
                             }
                             Ok(None) => {}
                             Err(error) => {
@@ -174,6 +293,7 @@ impl RuntimeManager {
                 &mut primary_xray,
                 &mut tun,
                 &mut aux,
+                &mut zapret,
                 &current,
             )
             .await;
@@ -183,6 +303,7 @@ impl RuntimeManager {
             tx,
             rx: wrx,
             journal_rx,
+            zapret_rx,
             log_tx,
             tester,
         }
@@ -204,6 +325,55 @@ impl RuntimeHandle {
     }
     pub fn subscribe_logs(&self) -> broadcast::Receiver<RuntimeLogLine> {
         self.log_tx.subscribe()
+    }
+    /// Watch the raw-tier engine's state (handbook §10.4).
+    pub fn subscribe_zapret(&self) -> watch::Receiver<ZapretEngineSnapshot> {
+        self.zapret_rx.clone()
+    }
+    /// The raw-tier engine's state as of the last change. Readable even when nothing was ever
+    /// applied, in which case it is the `Idle` default.
+    pub fn zapret_snapshot(&self) -> ZapretEngineSnapshot {
+        self.zapret_rx.borrow().clone()
+    }
+    /// Activate one compiled strategy (handbook §10.2, §9.3 steps 5-6).
+    ///
+    /// # Errors
+    ///
+    /// Whatever the engine or the §1 п.11 exclusion reports. The engine's own state is always
+    /// readable through [`Self::zapret_snapshot`], including after a failure, because the reply
+    /// channel carries only the error.
+    pub async fn zapret_apply(
+        &self,
+        strategy_id: ZapretStrategyId,
+        config: CompiledZapretConfig,
+    ) -> Result<ZapretEngineSnapshot, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Command::ZapretApply {
+                strategy_id,
+                config,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| PublicError::new(ErrorCode::RuntimeBusy, "runtime coordinator stopped"))?;
+        rx.await.map_err(|_| {
+            PublicError::new(ErrorCode::RuntimeBusy, "runtime coordinator dropped reply")
+        })?
+    }
+    /// Deactivate the raw-tier engine. Succeeds when nothing was running.
+    ///
+    /// # Errors
+    ///
+    /// Only when a running engine cannot be reaped.
+    pub async fn zapret_stop(&self) -> Result<ZapretEngineSnapshot, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Command::ZapretStop { reply: tx })
+            .await
+            .map_err(|_| PublicError::new(ErrorCode::RuntimeBusy, "runtime coordinator stopped"))?;
+        rx.await.map_err(|_| {
+            PublicError::new(ErrorCode::RuntimeBusy, "runtime coordinator dropped reply")
+        })?
     }
     pub async fn test_server(
         &self,
@@ -253,6 +423,276 @@ struct ApplyFailure {
     snapshot: RuntimeSnapshot,
 }
 
+// =============================================================================================
+// The fifth plane (handbook §11.1, §10.1, §1 п.11)
+// =============================================================================================
+
+/// The raw-tier plane as the coordinator currently sees it.
+///
+/// A snapshot and the health that produced it, kept together because they are only ever meaningful
+/// as a pair: the snapshot is derived from the health, and the health is what the §1 п.11 exclusion
+/// reads. Bundling them also keeps `observed`, `apply` and `detect_runtime_exit` from growing by two
+/// parameters each.
+#[derive(Debug, Clone)]
+struct ZapretPlane {
+    snapshot: ZapretEngineSnapshot,
+    health: ZapretEngineHealth,
+}
+
+impl ZapretPlane {
+    /// The state of an installation that never used the zapret track.
+    fn idle() -> Self {
+        Self {
+            snapshot: ZapretEngineSnapshot::default(),
+            health: ZapretEngineHealth::Stopped,
+        }
+    }
+}
+
+/// Rebuild the plane from the slot's current bookkeeping and the health just observed.
+///
+/// A slot that does not exist cannot report a strategy identity or a generation, so the plane falls
+/// back to a snapshot derived from the health alone. That is the only case in which the failure
+/// reason has to be copied by hand: [`ZapretEngineSlot::snapshot`] already does it when there is a
+/// slot to ask.
+fn plane_after(
+    slot: Option<&ZapretEngineSlot<HostEngine>>,
+    health: ZapretEngineHealth,
+) -> ZapretPlane {
+    let snapshot = slot.map_or_else(
+        || ZapretEngineSnapshot {
+            status: engine_status_for_health(&health),
+            last_error: match &health {
+                ZapretEngineHealth::Degraded { reason } => Some(reason.clone()),
+                ZapretEngineHealth::Failed { error } => Some(error.message.clone()),
+                _ => None,
+            },
+            updated_at_ms: now_ms(),
+            ..ZapretEngineSnapshot::default()
+        },
+        |slot| slot.snapshot(&health, now_ms()),
+    );
+    ZapretPlane { snapshot, health }
+}
+
+/// Fold a raw-tier snapshot back into the runtime snapshot.
+///
+/// The two planes keep separate channels because they are separate (§11.1), but the runtime snapshot
+/// still has to report the slot: that is what the readiness helper every consumer already uses reads.
+/// `applied.status` is deliberately left alone — it describes the proxy path, and a packet filter
+/// that failed to start did not break that path.
+fn refresh_zapret(
+    current: &mut RuntimeSnapshot,
+    primary: &Option<RunningSlot>,
+    tun: &Option<RunningSlot>,
+    aux: &Option<RunningSlot>,
+    plane: &ZapretPlane,
+) {
+    // Derived from the *health*, not from the snapshot's status. The snapshot's status answers "what
+    // should the user be told", which for a refused request is `Failed`; `slots` answers "what is the
+    // plane doing", and a refused request does not change that. The two differ only in that case.
+    current.applied.slots.zapret = runtime_status_for(engine_status_for_health(&plane.health));
+    current.observed = observed(
+        current.observed.owner,
+        primary,
+        tun,
+        aux,
+        plane,
+        &current.applied.connections,
+    );
+}
+
+/// The engine status a health implies when there is no slot to ask.
+///
+/// A slot answers the same question with more detail — the strategy identity, the generation, the
+/// PID — which is why [`ZapretEngineSlot::snapshot`] exists rather than this being the only path.
+const fn engine_status_for_health(health: &ZapretEngineHealth) -> ZapretEngineStatus {
+    match health {
+        ZapretEngineHealth::Running | ZapretEngineHealth::Degraded { .. } => {
+            ZapretEngineStatus::Running
+        }
+        ZapretEngineHealth::Stopped => ZapretEngineStatus::Idle,
+        ZapretEngineHealth::Failed { .. } => ZapretEngineStatus::Failed,
+    }
+}
+
+/// The runtime status an engine status implies.
+///
+/// `Starting` and `Stopping` are never produced by the coordinator's own round-trips — an apply and a
+/// stop are single request/response pairs, so the plane is only ever observed before or after them —
+/// but the mapping is total so that a future engine that does report a transition cannot silently
+/// fall through to `Stopped`.
+const fn runtime_status_for(engine: ZapretEngineStatus) -> RuntimeStatus {
+    match engine {
+        ZapretEngineStatus::Idle | ZapretEngineStatus::Stopping => RuntimeStatus::Stopped,
+        ZapretEngineStatus::Starting => RuntimeStatus::Starting,
+        ZapretEngineStatus::Running => RuntimeStatus::Running,
+        ZapretEngineStatus::Failed => RuntimeStatus::Failed,
+    }
+}
+
+/// Whether this host refuses to run the raw-tier engine and the TUN plane at the same time
+/// (handbook §1 п.11).
+///
+/// `false` on macOS is not a relaxation: there the daemon is handed the list of interfaces to exclude
+/// (`--exclude-if`) and both planes coexist. Everywhere else the two capture mechanisms would fight
+/// over the same packets, so the combination is refused outright rather than resolved with filters.
+const fn tun_and_raw_tier_are_mutually_exclusive() -> bool {
+    cfg!(any(target_os = "linux", windows))
+}
+
+/// The §1 п.11 exclusion, as one predicate over the two planes' liveness.
+///
+/// `exclusive` is the platform policy, passed in rather than read inside so both platforms'
+/// behaviour is testable from a single host. `tun_live`/`raw_live` are the two planes as they are
+/// right now; a caller refuses *its own* activation by passing `true` for the plane it is about to
+/// start.
+fn mutual_exclusion_error(exclusive: bool, tun_live: bool, raw_live: bool) -> Option<PublicError> {
+    // There is a conflict in exactly one case: the platform refuses the combination *and* both planes
+    // are up. Written as one negation so the single conflicting case reads as a single expression.
+    if !(exclusive && tun_live && raw_live) {
+        return None;
+    }
+    // §1 п.11 names `RuntimeConflict` while §9.6 defines `ZapretMutualExclusionTun` for this exact
+    // situation. The specific code wins: §9.6 is the error *contract*, its description matches this
+    // case verbatim, and leaving a dedicated variant unused would make it dead weight. The
+    // discrepancy is recorded in `docs/architecture/zapret-bootstrap-z3.md`.
+    Some(
+        PublicError::new(
+            ErrorCode::ZapretMutualExclusionTun,
+            "the zapret raw-tier engine and the TUN plane cannot be active at the same time on this platform",
+        )
+        .detail(
+            "handbook §1 п.11: Windows and Linux refuse the combination because both planes capture packets; stop the TUN profile first, or run the strategy without TUN",
+        ),
+    )
+}
+
+/// Activate one compiled strategy on the raw-tier slot (handbook §9.3 steps 5-6).
+///
+/// Steps 1-4 belong to the caller: it loaded the spec, resolved the platform tier and decided whether
+/// a missing bit is fatal. Step 7 — the database write — is `neko-control`'s, and it must happen only
+/// if this returns `Ok`, which is why success is reported through the plane rather than through a
+/// return value.
+///
+/// # Errors
+///
+/// The §1 п.11 exclusion, an engine that cannot be resolved or built, or whatever the engine reports
+/// when it refuses to start. The engine's own state is left readable either way: a replacement that
+/// failed but was rolled back leaves a *running* engine, and the caller must not be told otherwise.
+async fn zapret_apply(
+    engines: &ZapretEngineResolver,
+    paths: &AppPaths,
+    slot: &mut Option<ZapretEngineSlot<HostEngine>>,
+    tun: &Option<RunningSlot>,
+    strategy_id: ZapretStrategyId,
+    config: CompiledZapretConfig,
+) -> Result<ZapretEngineHealth, ZapretFailure> {
+    // §1 п.11: this activation is the "raw tier" side of the exclusion, so the raw tier is live by
+    // definition and only the TUN side is a question.
+    if let Some(error) = mutual_exclusion_error(
+        tun_and_raw_tier_are_mutually_exclusive(),
+        tun.is_some(),
+        true,
+    ) {
+        return Err(ZapretFailure::from(error));
+    }
+
+    // The slot is built once and then kept, because the engine's `Child` handle *is* the only way to
+    // stop the process again: rebuilding it per apply would orphan a running engine. The binary is
+    // therefore resolved once per backend lifetime, which is exactly how `SingBoxInfo`/`XrayInfo`
+    // already work — they are resolved at startup and passed to `spawn`.
+    if slot.is_none() {
+        let kind = config.target().engine();
+        let info = match engines.resolve(kind).await {
+            Ok(info) => info,
+            Err(error) => return Err(ZapretFailure::from(error)),
+        };
+        // `nfqws` resolves the asset names in its argv against its working directory, so the run
+        // directory has to exist before the engine starts. Materialising the *assets* into it is a
+        // separate slice; creating it here is process-level setup, which §12.2 gives the supervisor.
+        let run_dir = paths.runtime_dir.join("zapret");
+        if let Err(error) = std::fs::create_dir_all(&run_dir) {
+            return Err(ZapretFailure::from(
+                PublicError::new(
+                    ErrorCode::IoError,
+                    "cannot create the zapret engine run directory",
+                )
+                .detail(error.to_string()),
+            ));
+        }
+        match HostEngine::new(&info, &paths.runtime_dir, run_dir) {
+            Ok(engine) => *slot = Some(ZapretEngineSlot::new(engine, info.kind)),
+            Err(error) => return Err(ZapretFailure::from(error)),
+        }
+    }
+
+    // `slot` was filled above unless the function already returned, so this cannot be `None`; the
+    // `else` arm exists because the alternative — `expect` — would turn an unreachable state into a
+    // panic in the actor that owns every runtime plane.
+    let Some(engine) = slot.as_mut() else {
+        return Err(ZapretFailure::from(PublicError::new(
+            ErrorCode::Internal,
+            "the zapret engine slot is missing immediately after it was built",
+        )));
+    };
+    // A failed apply does not advance the generation, matching `AppliedRuntime::generation`: the
+    // counter identifies applies that took effect, not attempts.
+    let generation = engine.generation().saturating_add(1);
+    match engine.start(strategy_id, generation, config).await {
+        Ok(()) => Ok(engine.health().await),
+        Err(error) => {
+            // Report what the engine is actually doing rather than the failure. The error already
+            // travels in the reply, and the watch channel's job is to say what the engine is up to;
+            // composing the `failed` snapshot a user sees is §9.3 step 8, which belongs to
+            // `neko-control` — the same layer that owns the step 7 database write.
+            let health = engine.health().await;
+            Err(ZapretFailure {
+                snapshot: engine.snapshot(&health, now_ms()),
+                health,
+                error,
+            })
+        }
+    }
+}
+
+/// A `ZapretApply` that failed, plus the engine state the coordinator should report anyway.
+#[derive(Debug)]
+struct ZapretFailure {
+    error: PublicError,
+    snapshot: ZapretEngineSnapshot,
+    health: ZapretEngineHealth,
+}
+
+impl ZapretFailure {
+    /// The report for a failure that happened before an engine could be asked anything.
+    ///
+    /// Unlike a start failure, there is no engine to consult, so the failure *is* the state.
+    fn from(error: PublicError) -> Self {
+        let plane = plane_after(
+            None,
+            ZapretEngineHealth::Failed {
+                error: error.clone(),
+            },
+        );
+        Self {
+            snapshot: plane.snapshot,
+            health: plane.health,
+            error,
+        }
+    }
+}
+
+/// Milliseconds since the Unix epoch, saturating rather than wrapping.
+fn now_ms() -> i64 {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    i64::try_from(millis).unwrap_or(i64::MAX)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn apply_failure(
     current: &RuntimeSnapshot,
     desired: DesiredRuntime,
@@ -260,6 +700,7 @@ fn apply_failure(
     primary: &Option<RunningSlot>,
     tun: &Option<RunningSlot>,
     aux: &Option<RunningSlot>,
+    plane: &ZapretPlane,
 ) -> ApplyFailure {
     let mut snapshot = current.clone();
     snapshot.desired = Some(desired);
@@ -274,6 +715,7 @@ fn apply_failure(
         primary,
         tun,
         aux,
+        plane,
         &snapshot.applied.connections,
     );
     ApplyFailure { error, snapshot }
@@ -296,6 +738,7 @@ async fn apply(
     socks_port: u16,
     controller_port: u16,
     linux_auto_redirect: bool,
+    plane: &ZapretPlane,
     log_tx: &broadcast::Sender<RuntimeLogLine>,
 ) -> Result<RuntimeSnapshot, ApplyFailure> {
     let requested = desired.clone();
@@ -310,6 +753,7 @@ async fn apply(
             primary,
             tun,
             aux,
+            plane,
         ));
     }
     let mut desired = match desired.normalize() {
@@ -322,15 +766,33 @@ async fn apply(
                 primary,
                 tun,
                 aux,
+                plane,
             ));
         }
     };
+    // §1 п.11, the other direction: this activation is the *TUN* side of the exclusion, so the TUN
+    // plane is live by definition and the raw-tier engine is the question. Placed after `normalize`
+    // so that a request which does not actually enable TUN (`socks_enabled == false` clears it) is
+    // not refused for a conflict it never had.
+    if let Some(error) = mutual_exclusion_error(
+        tun_and_raw_tier_are_mutually_exclusive(),
+        desired.tun_enabled,
+        plane.health.is_alive(),
+    ) {
+        return Err(apply_failure(
+            current, desired, error, primary, tun, aux, plane,
+        ));
+    }
     preserve_role_ports(&mut desired, current);
     if let Err(error) = assign_missing_ports(&mut desired, current, socks_port) {
-        return Err(apply_failure(current, desired, error, primary, tun, aux));
+        return Err(apply_failure(
+            current, desired, error, primary, tun, aux, plane,
+        ));
     }
     if let Err(error) = validate_requested_ports(&desired, current) {
-        return Err(apply_failure(current, desired, error, primary, tun, aux));
+        return Err(apply_failure(
+            current, desired, error, primary, tun, aux, plane,
+        ));
     }
 
     // Xray is an auxiliary egress backend only. sing-box keeps ownership of user-facing SOCKS,
@@ -351,6 +813,7 @@ async fn apply(
                 primary,
                 tun,
                 aux,
+                plane,
             ));
         }
     }
@@ -382,6 +845,7 @@ async fn apply(
                     primary,
                     tun,
                     aux,
+                    plane,
                 ));
             };
             match RunningXray::start(
@@ -398,7 +862,9 @@ async fn apply(
                     port
                 }
                 Err(error) => {
-                    return Err(apply_failure(current, desired, error, primary, tun, aux));
+                    return Err(apply_failure(
+                        current, desired, error, primary, tun, aux, plane,
+                    ));
                 }
             }
         };
@@ -436,6 +902,7 @@ async fn apply(
                 primary,
                 tun,
                 aux,
+                plane,
             ));
         }
     };
@@ -470,7 +937,9 @@ async fn apply(
             if let Some(running) = candidate_xray.take() {
                 let _ = running.stop().await;
             }
-            return Err(apply_failure(current, desired, error, primary, tun, aux));
+            return Err(apply_failure(
+                current, desired, error, primary, tun, aux, plane,
+            ));
         }
     }
 
@@ -488,7 +957,9 @@ async fn apply(
         if let Some(running) = candidate_xray.take() {
             let _ = running.stop().await;
         }
-        return Err(apply_failure(current, desired, error, primary, tun, aux));
+        return Err(apply_failure(
+            current, desired, error, primary, tun, aux, plane,
+        ));
     }
 
     // The sing-box Primary is now bound to either the new/reused Xray loopback sidecar or directly
@@ -517,7 +988,9 @@ async fn apply(
     )
     .await
     {
-        return Err(apply_failure(current, desired, error, primary, tun, aux));
+        return Err(apply_failure(
+            current, desired, error, primary, tun, aux, plane,
+        ));
     }
     let tun_error = apply_slot(
         tun,
@@ -579,6 +1052,11 @@ async fn apply(
             } else {
                 RuntimeStatus::Stopped
             },
+            // A `sing-box` apply never starts or stops the raw-tier engine: the two planes are
+            // independent (§11.1) and the only link between them is the §1 п.11 refusal above, which
+            // happens *before* any slot is touched. So this carries the plane's current status
+            // forward rather than resetting it.
+            zapret: runtime_status_for(engine_status_for_health(&plane.health)),
         },
         last_error: tun_error.clone(),
     };
@@ -587,6 +1065,7 @@ async fn apply(
         primary,
         tun,
         aux,
+        plane,
         &applied.connections,
     );
     let snapshot = RuntimeSnapshot {
@@ -605,12 +1084,17 @@ fn runtime_journal(
     primary: &Option<RunningSlot>,
     tun: &Option<RunningSlot>,
     aux: &Option<RunningSlot>,
+    zapret: Option<&ZapretEngineSlot<HostEngine>>,
 ) -> Vec<RuntimeJournalRecord> {
-    [primary.as_ref(), tun.as_ref(), aux.as_ref()]
+    let mut records: Vec<RuntimeJournalRecord> = [primary.as_ref(), tun.as_ref(), aux.as_ref()]
         .into_iter()
         .flatten()
         .map(|slot| slot.journal_record(instance_id))
-        .collect()
+        .collect();
+    // The raw-tier engine is not a `RunningSlot` — it owns no port and its configuration is an argv
+    // rather than a file — so its record is built by its own slot rather than by the loop above.
+    records.extend(zapret.and_then(|slot| slot.journal_record(instance_id)));
+    records
 }
 
 fn observed(
@@ -618,9 +1102,10 @@ fn observed(
     primary: &Option<RunningSlot>,
     tun: &Option<RunningSlot>,
     aux: &Option<RunningSlot>,
+    plane: &ZapretPlane,
     connections: &[AppliedConnection],
 ) -> ObservedRuntime {
-    let slots = [primary.as_ref(), tun.as_ref(), aux.as_ref()]
+    let mut slots: Vec<ObservedSlot> = [primary.as_ref(), tun.as_ref(), aux.as_ref()]
         .into_iter()
         .flatten()
         .map(|slot| ObservedSlot {
@@ -629,6 +1114,18 @@ fn observed(
             ready: true,
         })
         .collect();
+    // The raw-tier engine has no port to probe, so its readiness comes from the supervisor's own
+    // observation rather than from a connection test. `is_ready()` is false for `Degraded`, which is
+    // the point: an engine that is alive but not capturing must not make the slot look ready, so
+    // `runtime_slot_is_ready` reports the plane as up-but-not-ready — the same shape the TUN plane
+    // uses when its process is alive but its listener never appeared.
+    if plane.health.is_ready() {
+        slots.push(ObservedSlot {
+            slot: RuntimeSlot::Zapret,
+            pid: plane.snapshot.pid,
+            ready: true,
+        });
+    }
     let ports = connections.iter().map(|c| c.socks_addr).collect();
     ObservedRuntime {
         owner,
@@ -820,6 +1317,7 @@ async fn apply_slot(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn detect_runtime_exit(
     owner: RuntimeOwner,
     primary: &mut Option<RunningSlot>,
@@ -827,6 +1325,7 @@ async fn detect_runtime_exit(
     tun: &mut Option<RunningSlot>,
     aux: &mut Option<RunningSlot>,
     current: &RuntimeSnapshot,
+    plane: &ZapretPlane,
 ) -> Result<Option<RuntimeSnapshot>, PublicError> {
     let xray_exit = if let Some(running) = primary_xray.as_mut() {
         let status = running.poll_exit()?;
@@ -856,12 +1355,25 @@ async fn detect_runtime_exit(
         let mut snapshot = current.clone();
         snapshot.applied.connections.clear();
         snapshot.applied.status = RuntimeStatus::Failed;
-        snapshot.applied.slots = SlotStates::default();
+        // The three `sing-box` planes go down together, but the raw-tier plane does not: §11.1 gives
+        // it no socket and no port, so an Xray sidecar dying says nothing about the packet engine.
+        // Stopping it here would silently disable filtering for a failure it had no part in.
+        snapshot.applied.slots = SlotStates {
+            zapret: runtime_status_for(engine_status_for_health(&plane.health)),
+            ..SlotStates::default()
+        };
         snapshot.applied.last_error = Some(PublicError::new(
             ErrorCode::ExternalProcessFailed,
             format!("Xray sidecar exited unexpectedly: {status}"),
         ));
-        snapshot.observed = observed(owner, primary, tun, aux, &snapshot.applied.connections);
+        snapshot.observed = observed(
+            owner,
+            primary,
+            tun,
+            aux,
+            plane,
+            &snapshot.applied.connections,
+        );
         return Ok(Some(snapshot));
     }
 
@@ -922,7 +1434,14 @@ async fn detect_runtime_exit(
             failures.join("; "),
         ));
     }
-    snapshot.observed = observed(owner, primary, tun, aux, &snapshot.applied.connections);
+    snapshot.observed = observed(
+        owner,
+        primary,
+        tun,
+        aux,
+        plane,
+        &snapshot.applied.connections,
+    );
     Ok(Some(snapshot))
 }
 
@@ -937,14 +1456,22 @@ fn poll_exit(slot: &mut Option<RunningSlot>) -> Result<Option<String>, PublicErr
     Ok(status)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stop_all(
     owner: RuntimeOwner,
     primary: &mut Option<RunningSlot>,
     primary_xray: &mut Option<RunningXray>,
     tun: &mut Option<RunningSlot>,
     aux: &mut Option<RunningSlot>,
+    zapret: &mut Option<ZapretEngineSlot<HostEngine>>,
     current: &RuntimeSnapshot,
 ) -> Result<RuntimeSnapshot, PublicError> {
+    // The raw-tier engine is stopped first: it is the only plane that keeps capturing packets after
+    // everything else is down, so leaving it for last would keep the packet path diverted for as long
+    // as the `sing-box` teardown takes.
+    if let Some(slot) = zapret.as_mut() {
+        slot.stop().await?;
+    }
     if let Some(slot) = tun.take() {
         slot.stop().await?;
     }
@@ -974,4 +1501,222 @@ fn plan_hash(plan: &RuntimePlan) -> String {
         .map(|p| p.semantic_hash.as_str())
         .collect::<Vec<_>>()
         .join(":")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plane(health: ZapretEngineHealth) -> ZapretPlane {
+        ZapretPlane {
+            snapshot: ZapretEngineSnapshot::default(),
+            health,
+        }
+    }
+
+    /// §1 п.11 makes the exclusion a *platform policy*: Windows and Linux forbid the combination
+    /// outright, macOS lets both planes run because `zapretd` is told which interfaces to skip. A
+    /// regression that made this unconditionally true would silently remove macOS support for
+    /// running a strategy alongside TUN, which is the one platform where the two are designed to
+    /// coexist.
+    #[test]
+    fn the_coexistence_policy_follows_the_handbook() {
+        assert_eq!(
+            tun_and_raw_tier_are_mutually_exclusive(),
+            cfg!(any(target_os = "linux", windows))
+        );
+        #[cfg(target_os = "macos")]
+        assert!(
+            !tun_and_raw_tier_are_mutually_exclusive(),
+            "macOS is interface-aware (§1 п.11), not exclusive"
+        );
+    }
+
+    #[test]
+    fn the_exclusion_needs_both_planes_live_and_a_policy_that_forbids_it() {
+        // Both live on a host that forbids it: the one case that is a conflict.
+        assert!(mutual_exclusion_error(true, true, true).is_some());
+        // Either plane alone is fine.
+        assert!(mutual_exclusion_error(true, false, true).is_none());
+        assert!(mutual_exclusion_error(true, true, false).is_none());
+        // Both live on a host that allows it is fine too.
+        assert!(mutual_exclusion_error(false, true, true).is_none());
+    }
+
+    #[test]
+    fn the_exclusion_reports_the_specific_zapret_code() {
+        // §1 п.11 names `RuntimeConflict` and §9.6 defines `ZapretMutualExclusionTun` for this exact
+        // case. The specific code is used, and the message has to name the way out, because the user
+        // has to choose which of the two planes to keep.
+        let error = mutual_exclusion_error(true, true, true).expect("a conflict");
+        assert_eq!(error.code, ErrorCode::ZapretMutualExclusionTun);
+        assert!(error.message.contains("TUN"), "{error:?}");
+        assert!(
+            error.detail.as_deref().is_some_and(|d| d.contains("TUN")),
+            "the detail must say which action resolves it: {error:?}"
+        );
+    }
+
+    #[test]
+    fn a_degraded_engine_still_counts_as_alive_for_the_exclusion() {
+        // A degraded engine is alive and still holds its NFQUEUE, so the packet path is occupied even
+        // though nothing is being filtered. Treating it as absent would let TUN start on top of it.
+        let degraded = ZapretEngineHealth::Degraded {
+            reason: "no capture rule".to_owned(),
+        };
+        assert!(degraded.is_alive());
+        assert!(
+            !degraded.is_ready(),
+            "alive is not the same as doing its job"
+        );
+        assert!(mutual_exclusion_error(true, true, degraded.is_alive()).is_some());
+    }
+
+    #[test]
+    fn the_status_mapping_is_total() {
+        let cases = [
+            (ZapretEngineHealth::Running, ZapretEngineStatus::Running),
+            (
+                ZapretEngineHealth::Degraded {
+                    reason: "x".to_owned(),
+                },
+                ZapretEngineStatus::Running,
+            ),
+            (ZapretEngineHealth::Stopped, ZapretEngineStatus::Idle),
+            (
+                ZapretEngineHealth::Failed {
+                    error: PublicError::new(ErrorCode::ExternalProcessFailed, "gone"),
+                },
+                ZapretEngineStatus::Failed,
+            ),
+        ];
+        for (health, expected) in cases {
+            assert_eq!(engine_status_for_health(&health), expected, "{health:?}");
+        }
+        // Every engine status maps to a runtime status, and `Failed` is never flattened into
+        // `Stopped`: a plane that died must not look like one that was never started.
+        assert_eq!(
+            runtime_status_for(ZapretEngineStatus::Failed),
+            RuntimeStatus::Failed
+        );
+        assert_eq!(
+            runtime_status_for(ZapretEngineStatus::Idle),
+            RuntimeStatus::Stopped
+        );
+        assert_eq!(
+            runtime_status_for(ZapretEngineStatus::Running),
+            RuntimeStatus::Running
+        );
+    }
+
+    #[test]
+    fn only_a_ready_engine_appears_in_the_observed_slots() {
+        // The readiness helper every consumer uses requires an observed slot *and* a running applied
+        // status, so an engine that is alive but not capturing must not produce one. Otherwise the
+        // badge would go green for an engine that is filtering nothing.
+        let idle = observed(
+            RuntimeOwner::None,
+            &None,
+            &None,
+            &None,
+            &plane(ZapretEngineHealth::Stopped),
+            &[],
+        );
+        assert!(idle.slots.is_empty(), "nothing running, nothing observed");
+
+        let degraded = observed(
+            RuntimeOwner::None,
+            &None,
+            &None,
+            &None,
+            &plane(ZapretEngineHealth::Degraded {
+                reason: "no capture rule".to_owned(),
+            }),
+            &[],
+        );
+        assert!(
+            degraded.slots.is_empty(),
+            "a degraded engine must not be reported ready"
+        );
+
+        let mut ready_plane = plane(ZapretEngineHealth::Running);
+        ready_plane.snapshot.pid = Some(1234);
+        let ready = observed(RuntimeOwner::None, &None, &None, &None, &ready_plane, &[]);
+        assert_eq!(ready.slots.len(), 1);
+        assert_eq!(ready.slots[0].slot, RuntimeSlot::Zapret);
+        assert_eq!(ready.slots[0].pid, Some(1234));
+        assert!(ready.slots[0].ready);
+        // §11.1: the plane owns no socket, so it contributes no port to the observed runtime. A
+        // regression that invented one would make the runtime look like it had a listening proxy.
+        assert!(ready.ports.is_empty());
+    }
+
+    #[test]
+    fn a_refused_request_does_not_mark_the_plane_as_running() {
+        let mut current = RuntimeSnapshot::default();
+        let conflict = mutual_exclusion_error(true, true, true).expect("a conflict");
+        let refused = ZapretFailure::from(conflict);
+        let plane = ZapretPlane {
+            snapshot: refused.snapshot,
+            health: refused.health,
+        };
+
+        refresh_zapret(&mut current, &None, &None, &None, &plane);
+
+        assert_eq!(current.applied.slots.zapret, RuntimeStatus::Failed);
+        assert!(
+            current.observed.slots.is_empty(),
+            "a refused request starts no engine, so nothing can be observed"
+        );
+        // The reason survives into the snapshot even though no slot exists to carry it.
+        assert!(
+            plane
+                .snapshot
+                .last_error
+                .as_deref()
+                .is_some_and(|m| m.contains("TUN")),
+            "{:?}",
+            plane.snapshot
+        );
+    }
+
+    #[test]
+    fn a_stopped_engine_leaves_the_zapret_slot_stopped() {
+        let mut current = RuntimeSnapshot::default();
+        refresh_zapret(
+            &mut current,
+            &None,
+            &None,
+            &None,
+            &plane(ZapretEngineHealth::Stopped),
+        );
+        assert_eq!(current.applied.slots.zapret, RuntimeStatus::Stopped);
+    }
+
+    #[test]
+    fn a_sing_box_plane_changing_does_not_reset_the_zapret_slot() {
+        // The two are independent (§11.1): a TUN apply must not make the raw-tier plane look stopped.
+        let mut current = RuntimeSnapshot::default();
+        current.applied.slots.tun = RuntimeStatus::Running;
+        refresh_zapret(
+            &mut current,
+            &None,
+            &None,
+            &None,
+            &plane(ZapretEngineHealth::Running),
+        );
+        assert_eq!(current.applied.slots.zapret, RuntimeStatus::Running);
+        assert_eq!(
+            current.applied.slots.tun,
+            RuntimeStatus::Running,
+            "refreshing one plane must not disturb another"
+        );
+    }
+
+    #[test]
+    fn the_timestamp_is_a_plausible_epoch_millisecond() {
+        // The snapshot is persisted, so a zero or a negative value would look like a never-updated
+        // row. 2020-01-01 in milliseconds is a floor that any real clock clears.
+        assert!(now_ms() > 1_577_836_800_000);
+    }
 }

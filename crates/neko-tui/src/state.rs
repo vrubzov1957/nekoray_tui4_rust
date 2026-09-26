@@ -619,6 +619,10 @@ pub(crate) fn runtime_slot_ready(runtime: &RuntimeSnapshot, slot: RuntimeSlot) -
         RuntimeSlot::Primary => runtime.applied.slots.primary,
         RuntimeSlot::Tun => runtime.applied.slots.tun,
         RuntimeSlot::Aux => runtime.applied.slots.aux,
+        // The raw-tier plane never reports `Running` without a live observation, for the same reason
+        // the others do not: `nfqws` can exit between two health polls and the applied status alone
+        // would keep the badge green.
+        RuntimeSlot::Zapret => runtime.applied.slots.zapret,
     };
     applied == RuntimeStatus::Running
         && runtime
