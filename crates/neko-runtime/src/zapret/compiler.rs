@@ -249,6 +249,44 @@ impl CompiledZapretConfig {
         }
     }
 
+    /// The strategy's capture window, for the targets that cannot spell it into their output.
+    ///
+    /// `Some` for every argv target — including `WinwsArgv`, where the same data is also in the
+    /// `--wf-tcp`/`--wf-udp` flags — because a caller must not have to branch on the target to find
+    /// out whether the window is reachable. `None` for [`CompileTarget::ZapretdToml`], where the
+    /// window is already a `[window]` table in the document and there is nothing to hand over.
+    #[must_use]
+    pub const fn window(&self) -> Option<&DomainWindow> {
+        match self {
+            Self::Argv(compiled) => Some(&compiled.window),
+            Self::Toml(_) => None,
+        }
+    }
+
+    /// The files the engine has to find in its working directory before this can run.
+    ///
+    /// `Some` for every argv target, `None` for [`CompileTarget::ZapretdToml`] — the same split as
+    /// [`Self::window`], and for the same reason: a `zapretd` document is a file the daemon reads,
+    /// so its asset paths are resolved by the daemon against a directory the *installer* chose, and
+    /// there is no handover for the caller to perform. An argv engine has no such directory of its
+    /// own; it opens `AssetRef::name` relative to its working directory, which is why the caller
+    /// must stage these.
+    ///
+    /// The list is [`referenced_assets`](crate::zapret::referenced_assets) of the spec the argv was
+    /// compiled from. It is deliberately *not* filtered by [`Self::dropped`]: a dropped knob's asset
+    /// is still staged, which costs an unused file in the run directory and can, in the narrow case
+    /// of a dropped op whose asset is missing from the catalog, refuse an activation that would have
+    /// worked. Filtering would mean the compiler tracked which flag each asset was emitted for —
+    /// state it does not have and would have to grow in every branch of the emitter — to avoid a
+    /// case that the pinned corpus does not contain.
+    #[must_use]
+    pub fn assets(&self) -> Option<&[neko_domain::AssetRef]> {
+        match self {
+            Self::Argv(compiled) => Some(&compiled.assets),
+            Self::Toml(_) => None,
+        }
+    }
+
     /// `true` when the engine will run exactly what the IR says.
     #[must_use]
     pub fn is_lossless(&self) -> bool {
@@ -270,27 +308,41 @@ impl CompiledZapretConfig {
 
 /// A compiled command line, plus the record of what the target could not carry.
 ///
-/// # The window is not in here on Linux, and that is not a drop
+/// # The window is carried, not dropped
 ///
 /// `--wf-tcp`/`--wf-udp`/`--wf-l3`/`--wf-raw` are Windows-only in `nfq/nfqws.c` (`#ifdef
 /// __CYGWIN__`). On Linux the capture window is a firewall rule of the form
-/// `... queue num $QNUM bypass`, and `--qnum` — not a `--wf-*` flag — selects the queue. A caller
-/// running this argv must therefore build the window rule from the same
-/// [`ZapretStrategySpec::window`] the compiler read. The compiler cannot express that rule as argv,
-/// so it does not pretend to, and the window never becomes a `dropped` entry either: nothing was
-/// lost, it changed hands.
+/// `... queue num $QNUM bypass`, and `--qnum` — not a `--wf-*` flag — selects the queue, so the rule
+/// cannot be expressed as argv at all. [`Self::window`] is therefore how the window reaches the
+/// caller: it is neither emitted (impossible) nor a `dropped` entry (nothing was lost) — it changed
+/// hands, and that field *is* the handover. Without it the promise would be unkeepable, because no
+/// caller of this function sees the [`ZapretStrategySpec`] the window came from.
+///
+/// The field is present for every argv target, including [`CompileTarget::WinwsArgv`] where the same
+/// data is *also* spelled into `--wf-tcp`/`--wf-udp`. Carrying it uniformly means a caller does not
+/// have to branch on the target to find out whether the window is reachable, and
+/// `the_window_field_agrees_with_the_windows_argv` is what stops the two spellings from drifting.
 ///
 /// # Asset names resolve against the engine's working directory
 ///
 /// Fake payloads, hostlists and ipsets travel as plain file names (see the module docs). The caller
 /// must run the engine from — or point its executable directory at — the directory where those names
-/// were materialised, or the engine will fail to find them.
+/// were materialised, or the engine will fail to find them. [`Self::assets`] is the list of names
+/// that directory has to contain, so the caller does not have to re-derive it from `argv`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledArgv {
     /// Which argv target produced this, so the caller knows which engine to run.
     pub target: CompileTarget,
     /// The strategy's own flags, in a stable order. No program name, no process-level flags.
     pub argv: Vec<OsString>,
+    /// The strategy's global capture window (handbook §6.3), which no argv flag can carry on Linux.
+    ///
+    /// A caller running this argv against `nfqws` must build the `queue num` rule from it, because the
+    /// engine binds a queue but never creates one. An empty window means the strategy declared none.
+    pub window: DomainWindow,
+    /// The files this argv refers to by name, for the caller to stage. See
+    /// [`CompiledZapretConfig::assets`].
+    pub assets: Vec<neko_domain::AssetRef>,
     /// One entry per knob the target could not express. Empty when the projection was lossless.
     pub dropped: Vec<IncompatibleField>,
 }
@@ -354,6 +406,14 @@ pub fn compile(
             CompiledZapretConfig::Argv(CompiledArgv {
                 target,
                 argv,
+                window: spec.window.clone(),
+                // The same scan the importer uses to decide what a strategy needs, taken here so that
+                // the handover travels with the configuration instead of being re-derived by every
+                // caller. See `CompiledZapretConfig::assets` for why it is not filtered by `dropped`.
+                assets: crate::zapret::referenced_assets(spec)
+                    .into_iter()
+                    .cloned()
+                    .collect(),
                 dropped: report.dropped,
             })
         }
@@ -2670,6 +2730,125 @@ mod tests {
         // And the window is not reported as a drop either: nothing was lost.
         let compiled = compile(&spec, CompileTarget::NfqwsArgv).expect("compile");
         assert!(compiled.is_lossless(), "{:?}", compiled.dropped());
+        // It changed hands instead — which is only true if the caller can actually reach it. Without
+        // this field the handover would be a promise no caller could keep: `compile` is the last
+        // place that sees the spec the window came from.
+        assert_eq!(compiled.window(), Some(&spec.window));
+    }
+
+    #[test]
+    fn the_window_field_agrees_with_the_windows_argv() {
+        // `WinwsArgv` carries the window twice — once as `--wf-tcp`/`--wf-udp` and once in the
+        // handover field. Two spellings of one fact are only safe while something checks they agree,
+        // and this is that check: if the field were ever populated from a different source than
+        // `emit_window` reads, the two would drift and a caller could build a rule for a window the
+        // engine was not told to capture.
+        let mut spec = spec_of(vec![Technique::Tamper]);
+        spec.window = DomainWindow {
+            tcp: ports(&["443", "8443"]),
+            udp: ports(&["443", "53"]),
+        };
+
+        let winws = argv_of(&spec, CompileTarget::WinwsArgv);
+        let compiled = compile(&spec, CompileTarget::WinwsArgv).expect("compile");
+        let window = compiled
+            .window()
+            .expect("an argv target hands the window over");
+        assert_eq!(window, &spec.window);
+        // The flags are derived from the same struct, so the CSV in the argv and the field must
+        // describe the same ports.
+        let tcp_flag = winws
+            .iter()
+            .find(|flag| flag.starts_with("--wf-tcp="))
+            .expect("the tcp window is emitted for winws");
+        let expected = format!(
+            "--wf-tcp={}",
+            window
+                .tcp
+                .iter()
+                .map(PortSpec::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert_eq!(tcp_flag, &expected);
+        // The TOML target has no handover: its window is a `[window]` table in the document, so there
+        // is nothing for a caller to receive. `rst` is used because a bare `tamper` is one of the
+        // techniques the TOML backend refuses outright.
+        let mut document_spec = spec_of(vec![Technique::Rst { ack: false }]);
+        document_spec.window = spec.window.clone();
+        let toml = compile(&document_spec, CompileTarget::ZapretdToml).expect("compile");
+        assert_eq!(toml.window(), None);
+        assert!(
+            matches!(toml, CompiledZapretConfig::Toml(_)),
+            "the TOML target must produce a document"
+        );
+    }
+
+    #[test]
+    fn every_file_the_argv_opens_is_in_the_handed_over_list() {
+        // The second handover, and the one whose failure mode is quietest: the engine opens
+        // `AssetRef::name` relative to its working directory, so an asset that reaches the argv but
+        // not the list is a file nothing stages — the engine starts, then fails to open a hostlist it
+        // was handed, which only ever shows up on a live host.
+        let mut filter = empty_filter();
+        filter.hostlist.push(asset("list-general.txt"));
+        filter.hostlist_exclude.push(asset("list-exclude.txt"));
+        filter.ipset.push(asset("ipset.txt"));
+        let mut spec = spec_with(vec![profile(
+            "p1",
+            filter,
+            vec![Technique::Rst { ack: false }],
+        )]);
+        spec.payloads.push(asset("stun2.bin"));
+
+        let compiled = compile(&spec, CompileTarget::NfqwsArgv).expect("compile");
+        let argv = argv_of(&spec, CompileTarget::NfqwsArgv);
+        let assets = compiled
+            .assets()
+            .expect("an argv target hands its assets over");
+        let mut names: Vec<&str> = assets.iter().map(|asset| asset.name.as_str()).collect();
+        names.sort_unstable();
+
+        // Every name a `--hostlist=`/`--ipset=` flag opens is staged.
+        let opened: Vec<&str> = argv
+            .iter()
+            .filter_map(|arg| arg.split_once('='))
+            .filter(|(flag, _)| flag.starts_with("--hostlist") || flag.starts_with("--ipset"))
+            .map(|(_, value)| value)
+            .collect();
+        for name in &opened {
+            assert!(
+                names.contains(name),
+                "{name} is opened by the argv but never handed over: {names:?}"
+            );
+        }
+
+        // The list may carry *more* than the argv opens, and this pins how much more: a strategy's
+        // top-level `hostlists`/`payloads` are its own declaration of what it needs, so they are
+        // staged whether or not this particular compile emitted an op that uses them. The cost is one
+        // unused file in the run directory, and — for a hand-authored spec that declares an asset the
+        // catalog does not have — an activation refused for a file no op would have opened. The
+        // alternative is the compiler tracking which flag each asset was emitted for, which is state
+        // it does not have and would have to grow in every branch of the emitter. Pinned here rather
+        // than only described, so the trade-off cannot change silently.
+        assert_eq!(
+            names,
+            vec![
+                "ipset.txt",
+                "list-exclude.txt",
+                "list-general.txt",
+                "stun2.bin"
+            ]
+        );
+        assert!(
+            !argv.iter().any(|arg| arg.contains("stun2.bin")),
+            "a declared payload no op refers to is not emitted: {argv:?}"
+        );
+
+        // The TOML target has no handover for the same reason it has no window handover: the daemon
+        // resolves the document's own paths against a directory the installer chose.
+        let toml = compile(&spec, CompileTarget::ZapretdToml).expect("compile");
+        assert!(toml.assets().is_none());
     }
 
     #[test]

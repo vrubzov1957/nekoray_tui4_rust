@@ -61,6 +61,8 @@ mod tests {
         CompiledZapretConfig::Argv(CompiledArgv {
             target: CompileTarget::NfqwsArgv,
             argv: Vec::new(),
+            window: neko_domain::WindowSpec::default(),
+            assets: Vec::new(),
             dropped: Vec::new(),
         })
     }

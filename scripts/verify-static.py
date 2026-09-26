@@ -608,18 +608,26 @@ def check_architecture_constants() -> None:
             and "std::process::id()" not in paths
             and "prepare_linux_capability_binary" in elevation
             and 'cap_net_admin,cap_net_raw=ep' in elevation
-            # One role per privileged binary, each in its own private directory. The TUN sidecar and
-            # the zapret raw-tier engine must never share a copy, or a file-capability granted for
-            # one could be executed as the other. Handbook §12.2 generalises ADR-0014 by binary
-            # instead of hard-coding the sing-box path, so the check names both roles rather than one
-            # binary name.
+            # One role per privileged binary, each in its own private directory and each granted
+            # only what it needs. The TUN sidecar, the zapret raw-tier engine and the nftables tool
+            # that installs the engine's capture rule must never share a copy, or a file-capability
+            # granted for one could be executed as another. Handbook §12.2 generalises ADR-0014 by
+            # binary instead of hard-coding the sing-box path, so the check names every role rather
+            # than one binary name — and the capture role's narrower grant is pinned too, because a
+            # firewall tool has no use for `cap_net_raw` and widening it would be a silent
+            # privilege escalation.
             and '".tun-capability"' in elevation
             and '".zapret-capability"' in elevation
+            and '".zapret-capture-capability"' in elevation
             and "enum CapabilityRole" in elevation
             and '"sing-box-tun"' in elevation
             and '"nfqws"' in elevation
-            and "the_two_capability_roles_never_share_a_copy" in elevation
+            and '"nft"' in elevation
+            and '"cap_net_admin=ep"' in elevation
+            and "the_three_capability_roles_never_share_a_copy" in elevation
+            and "the_capture_role_is_granted_less_than_the_packet_engine" in elevation
             and "zapret_engine_run_command" in elevation
+            and "zapret_capture_command" in elevation
             and "Primary/AUX" in tun_adr
             and "start_macos_sudo_keepalive_once" in elevation,
         ),

@@ -1,4 +1,4 @@
-use neko_domain::{ErrorCode, PublicError};
+use neko_domain::{AssetRef, ErrorCode, PublicError};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -163,6 +163,30 @@ impl AppPaths {
     pub fn zapret_assets_dir(&self) -> PathBuf {
         self.zapret_catalog_dir().join("assets")
     }
+
+    /// Filesystem location of `asset`'s bytes inside the catalog.
+    ///
+    /// The digest spelling comes from [`AssetRef::store_file_name`], so this path and
+    /// `neko_import::zapret::assets::asset_path` cannot disagree about the file name. `neko-runtime`
+    /// needs it to find an asset's bytes, and `neko-import` must not be its only caller: the runtime
+    /// is deliberately not allowed to depend on the importer (handbook §3.1), and duplicating the
+    /// `<hex(sha256)>` rule in two crates is how the two would eventually drift.
+    #[must_use]
+    pub fn zapret_asset_path(&self, asset: &AssetRef) -> PathBuf {
+        self.zapret_assets_dir().join(asset.store_file_name())
+    }
+
+    /// The raw-tier engine's working directory: where a strategy's assets are materialised under the
+    /// names its compiled configuration refers to (handbook §12.2).
+    ///
+    /// Under [`Self::runtime_dir`] rather than `data_dir`, because it holds *derived* state: the
+    /// bytes are copies of content-addressed catalog files and are rebuilt from the strategy on every
+    /// activation, so losing the directory costs nothing and keeping it out of `data_dir` keeps a
+    /// backup of the catalog from carrying two copies of every asset.
+    #[must_use]
+    pub fn zapret_run_dir(&self) -> PathBuf {
+        self.runtime_dir.join("zapret")
+    }
 }
 
 #[cfg(unix)]
@@ -210,5 +234,26 @@ mod tests {
         let root = absolute_without_io(PathBuf::from("relative-nekotui-home")).unwrap();
         assert!(root.is_absolute());
         assert!(AppPaths::under(root).runtime_dir.is_absolute());
+    }
+
+    #[test]
+    fn the_asset_store_path_is_addressed_by_digest_and_the_run_dir_is_derived_state() {
+        let paths = AppPaths::under(PathBuf::from("/tmp/nekotui"));
+        let asset = AssetRef {
+            sha256: [0xab; 32],
+            name: "../../escape.txt".to_owned(),
+            size: 3,
+        };
+        let resolved = paths.zapret_asset_path(&asset);
+        assert_eq!(resolved, paths.zapret_assets_dir().join("ab".repeat(32)));
+        // The untrusted display name must not reach the store path at all.
+        assert!(!resolved.to_string_lossy().contains("escape"));
+        // The run directory is derived state under `runtime_dir`, not part of the catalog.
+        assert_eq!(paths.zapret_run_dir(), paths.runtime_dir.join("zapret"));
+        assert!(
+            !paths
+                .zapret_run_dir()
+                .starts_with(paths.zapret_catalog_dir())
+        );
     }
 }

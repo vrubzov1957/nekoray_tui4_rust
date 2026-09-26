@@ -602,26 +602,21 @@ async fn zapret_apply(
     // stop the process again: rebuilding it per apply would orphan a running engine. The binary is
     // therefore resolved once per backend lifetime, which is exactly how `SingBoxInfo`/`XrayInfo`
     // already work — they are resolved at startup and passed to `spawn`.
+    //
+    // The two directories are not created here. The engine stages the strategy's files into the run
+    // directory as part of every start, and that staging step is what creates it; a directory made
+    // at this point would be one the engine could be launched into while it still held the previous
+    // strategy's files. The assets directory is read-only input and may legitimately not exist yet —
+    // the first activation reports that as a missing asset, which is the honest answer.
     if slot.is_none() {
         let kind = config.target().engine();
         let info = match engines.resolve(kind).await {
             Ok(info) => info,
             Err(error) => return Err(ZapretFailure::from(error)),
         };
-        // `nfqws` resolves the asset names in its argv against its working directory, so the run
-        // directory has to exist before the engine starts. Materialising the *assets* into it is a
-        // separate slice; creating it here is process-level setup, which §12.2 gives the supervisor.
-        let run_dir = paths.runtime_dir.join("zapret");
-        if let Err(error) = std::fs::create_dir_all(&run_dir) {
-            return Err(ZapretFailure::from(
-                PublicError::new(
-                    ErrorCode::IoError,
-                    "cannot create the zapret engine run directory",
-                )
-                .detail(error.to_string()),
-            ));
-        }
-        match HostEngine::new(&info, &paths.runtime_dir, run_dir) {
+        let run_dir = paths.zapret_run_dir();
+        let assets_dir = paths.zapret_assets_dir();
+        match HostEngine::new(&info, &paths.runtime_dir, run_dir, assets_dir) {
             Ok(engine) => *slot = Some(ZapretEngineSlot::new(engine, info.kind)),
             Err(error) => return Err(ZapretFailure::from(error)),
         }

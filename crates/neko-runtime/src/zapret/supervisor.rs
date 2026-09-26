@@ -496,6 +496,8 @@ mod tests {
         CompiledZapretConfig::Argv(crate::zapret::CompiledArgv {
             target: CompileTarget::NfqwsArgv,
             argv: argv.iter().map(std::ffi::OsString::from).collect(),
+            window: neko_domain::WindowSpec::default(),
+            assets: Vec::new(),
             dropped: Vec::new(),
         })
     }
@@ -753,6 +755,8 @@ mod tests {
             config_hash(&CompiledZapretConfig::Argv(crate::zapret::CompiledArgv {
                 target: CompileTarget::WinwsArgv,
                 argv: vec![std::ffi::OsString::from("--filter-tcp=443")],
+                window: neko_domain::WindowSpec::default(),
+                assets: Vec::new(),
                 dropped: Vec::new(),
             }))
         );
@@ -778,7 +782,8 @@ mod tests {
         let error = crate::zapret::host::HostEngine::new(
             &info,
             &PathBuf::from("/tmp"),
-            PathBuf::from("/tmp"),
+            PathBuf::from("/tmp/run"),
+            PathBuf::from("/tmp/assets"),
         )
         .expect_err("this platform has no engine yet");
         assert_eq!(error.code, ErrorCode::ZapretEngineUnavailable);

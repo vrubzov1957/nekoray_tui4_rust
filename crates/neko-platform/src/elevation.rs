@@ -18,10 +18,10 @@ pub struct ElevatedCommand {
 
 /// Which privileged role a capability-granted private copy exists for (handbook §12.2).
 ///
-/// The mechanism is ADR-0014's: copy the engine below the instance runtime directory, grant it the
-/// two network capabilities, and reuse the copy while the source stamp (path/size/mtime) is
-/// unchanged. Two roles share it rather than one function each, because the only differences are
-/// where the copy lives and what the diagnostics call it.
+/// The mechanism is ADR-0014's: copy the binary below the instance runtime directory, grant it the
+/// network capabilities it needs, and reuse the copy while the source stamp (path/size/mtime) is
+/// unchanged. Three roles share it rather than one function each, because the only differences are
+/// where the copy lives, what it is called in diagnostics, and which capabilities it gets.
 ///
 /// Linux-only, because file capabilities are a Linux concept: on the other platforms the raw-tier
 /// engine is either a system daemon (macOS) or an elevated sidecar process (Windows).
@@ -30,9 +30,18 @@ pub struct ElevatedCommand {
 pub enum CapabilityRole {
     /// The sing-box TUN sidecar.
     Tun,
-    /// The zapret raw-tier engine (`nfqws`). It needs the same pair: `cap_net_admin` to bind the
-    /// NFQUEUE socket and `cap_net_raw` to touch packets.
+    /// The zapret raw-tier engine (`nfqws`). It needs `cap_net_admin` to bind the NFQUEUE socket
+    /// and `cap_net_raw` to touch packets.
     ZapretEngine,
+    /// The nftables tool (`nft`) that installs the raw-tier engine's capture rule. It needs
+    /// `cap_net_admin` only — the rule is written over `NETLINK_NETFILTER`, which is checked against
+    /// `CAP_NET_ADMIN`, and nothing here sends or rewrites a packet.
+    ///
+    /// It is a separate role from [`Self::ZapretEngine`] rather than the same copy under a second
+    /// name because the capabilities genuinely differ: granting `cap_net_raw` to a firewall tool
+    /// would hand it packet-crafting authority it has no use for (Base Handbook §25's privilege
+    /// separation).
+    ZapretCapture,
 }
 
 #[cfg(target_os = "linux")]
@@ -42,6 +51,7 @@ impl CapabilityRole {
         match self {
             Self::Tun => ".tun-capability",
             Self::ZapretEngine => ".zapret-capability",
+            Self::ZapretCapture => ".zapret-capture-capability",
         }
     }
 
@@ -51,6 +61,7 @@ impl CapabilityRole {
         match self {
             Self::Tun => "sing-box-tun",
             Self::ZapretEngine => "nfqws",
+            Self::ZapretCapture => "nft",
         }
     }
 
@@ -59,13 +70,28 @@ impl CapabilityRole {
         match self {
             Self::Tun => "TUN",
             Self::ZapretEngine => "zapret engine",
+            Self::ZapretCapture => "nftables",
         }
     }
 
-    /// What the copy is granted. Both roles need exactly these two.
+    /// What the copy is granted.
     const fn capabilities(self) -> &'static str {
         match self {
             Self::Tun | Self::ZapretEngine => "cap_net_admin,cap_net_raw=ep",
+            Self::ZapretCapture => "cap_net_admin=ep",
+        }
+    }
+
+    /// The capability names [`Self::capabilities`] grants, for checking an existing copy.
+    ///
+    /// A separate list rather than a parse of the flag text, because the check has to be *at least*
+    /// as strong as the grant: `linux_capabilities_ready` reuses a copy only when it already carries
+    /// everything the role needs, and a copy that carried the wrong set must not be mistaken for a
+    /// usable one.
+    const fn required_capabilities(self) -> &'static [&'static str] {
+        match self {
+            Self::Tun | Self::ZapretEngine => &["cap_net_admin", "cap_net_raw"],
+            Self::ZapretCapture => &["cap_net_admin"],
         }
     }
 }
@@ -99,7 +125,7 @@ pub fn tun_command(
         // The copy is stable across TUN config restarts, so authorization is requested only when
         // the copy is missing or the resolved sing-box executable changes.
         let tun_binary = prepare_linux_capability_binary(binary, runtime_dir, CapabilityRole::Tun)?;
-        if linux_capabilities_ready(&tun_binary)
+        if linux_capabilities_ready(&tun_binary, CapabilityRole::Tun)
             || grant_linux_capabilities(&tun_binary, CapabilityRole::Tun)?
         {
             return Ok(ElevatedCommand {
@@ -305,14 +331,69 @@ fn linux_zapret_run_command(
             "nfqws is the only Linux raw-tier engine",
         ));
     }
-    // Preferred path: grant the two capabilities to a private copy of the resolved `nfqws`. The
-    // copy is stable across restarts, so authorization is requested only when the copy is missing
-    // or the resolved engine changes.
-    let cap_binary =
-        prepare_linux_capability_binary(binary, runtime_dir, CapabilityRole::ZapretEngine)?;
-    if linux_capabilities_ready(&cap_binary)
-        || grant_linux_capabilities(&cap_binary, CapabilityRole::ZapretEngine)?
-    {
+    linux_capability_command(CapabilityRole::ZapretEngine, binary, text, runtime_dir)
+}
+
+/// Builds the command that installs the raw-tier engine's nftables capture rule (handbook §12.2).
+///
+/// The rule itself is composed by `neko-runtime::zapret::capture`; this function decides only *how*
+/// the nftables tool is reached, and hands back a command whose stdin the caller writes the batch
+/// to. `-f -` is fixed here rather than taken from the caller so that the batch can never become a
+/// path and no temporary file has to exist for the rule to be installed.
+///
+/// The tool is resolved from the system search path, not from `PATH`: `nft` decides the host's
+/// firewall, so letting an environment variable choose which binary gets `cap_net_admin` would move
+/// the privilege boundary into the caller's environment.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::NotFound`] when the host has no `nft` — a real answer rather than a
+/// fallback, because the raw-tier engine's capture mechanism *is* the firewall rule and an engine
+/// started without one binds a queue nothing feeds. Returns [`ErrorCode::InvalidArgument`] when
+/// `runtime_dir` is relative, and [`ErrorCode::PermissionDenied`] when the private copy cannot be
+/// granted `cap_net_admin` and neither `pkexec` nor an authorized `sudo` is available.
+#[cfg(target_os = "linux")]
+pub fn zapret_capture_command(runtime_dir: &Path) -> Result<ElevatedCommand, PublicError> {
+    if !runtime_dir.is_absolute() {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "the zapret runtime directory path must be absolute",
+        ));
+    }
+    let nft = linux_tool("nft").ok_or_else(|| {
+        PublicError::new(
+            ErrorCode::NotFound,
+            "the raw-tier engine needs the nftables tool to install its capture rule",
+        )
+        .detail("no executable nft was found in /usr/sbin, /usr/bin, /sbin or /bin")
+    })?;
+    linux_capability_command(
+        CapabilityRole::ZapretCapture,
+        &nft,
+        vec!["-f".to_owned(), "-".to_owned()],
+        runtime_dir,
+    )
+}
+
+/// The shared Linux shape of every privileged, capability-carrying helper command.
+///
+/// Preferred path: grant the role's capabilities to a private copy of the resolved binary and run
+/// that copy directly, so authorization is requested once per source change instead of once per
+/// launch. Fallback: `pkexec` or an already-authorized `sudo`, which prompt per launch but work on
+/// filesystems where file capabilities cannot be persisted.
+///
+/// Extracted from `linux_zapret_run_command` when the capture role arrived, so that "how a
+/// capability-granted helper is reached" has one implementation instead of one per helper. The two
+/// callers differ only in the role and the argv.
+#[cfg(target_os = "linux")]
+fn linux_capability_command(
+    role: CapabilityRole,
+    binary: &Path,
+    text: Vec<String>,
+    runtime_dir: &Path,
+) -> Result<ElevatedCommand, PublicError> {
+    let cap_binary = prepare_linux_capability_binary(binary, runtime_dir, role)?;
+    if linux_capabilities_ready(&cap_binary, role) || grant_linux_capabilities(&cap_binary, role)? {
         return Ok(ElevatedCommand {
             program: cap_binary,
             args: text,
@@ -322,7 +403,6 @@ fn linux_zapret_run_command(
         });
     }
 
-    // Compatibility fallback for filesystems where file capabilities cannot be persisted.
     let pkexec = PathBuf::from("/usr/bin/pkexec");
     if pkexec.is_file() {
         let mut elevated = vec![binary.display().to_string()];
@@ -358,12 +438,16 @@ fn linux_zapret_run_command(
         }
         return Err(PublicError::new(
             ErrorCode::PermissionDenied,
-            "the zapret engine needs one authorization to grant cap_net_admin/cap_net_raw to its private nfqws copy; install pkexec/libcap or run `sudo -v` for the compatibility path",
+            format!(
+                "{} needs one authorization to grant {} to its private copy; install pkexec/libcap or run `sudo -v` for the compatibility path",
+                role.noun(),
+                role.capabilities()
+            ),
         ));
     }
     Err(PublicError::new(
         ErrorCode::PermissionDenied,
-        "the zapret engine requires libcap+pkexec (preferred) or sudo",
+        format!("{} requires libcap+pkexec (preferred) or sudo", role.noun()),
     ))
 }
 
@@ -476,8 +560,14 @@ fn prepare_linux_capability_binary(
     Ok(target)
 }
 
+/// `true` when `binary` already carries every capability `role` needs, in the effective and
+/// permitted sets.
+///
+/// `role`-aware rather than a fixed pair, because the roles' grants genuinely differ: the capture
+/// role is granted `cap_net_admin` alone, so a check that also demanded `cap_net_raw` would reject
+/// the copy it just made and fall back to per-launch authorization forever.
 #[cfg(target_os = "linux")]
-fn linux_capabilities_ready(binary: &Path) -> bool {
+fn linux_capabilities_ready(binary: &Path, role: CapabilityRole) -> bool {
     let Some(getcap) = linux_tool("getcap") else {
         return false;
     };
@@ -489,15 +579,16 @@ fn linux_capabilities_ready(binary: &Path) -> bool {
     }
     let text = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
     let flags = text.rsplit(['=', '+']).next().unwrap_or_default();
-    text.contains("cap_net_admin")
-        && text.contains("cap_net_raw")
+    role.required_capabilities()
+        .iter()
+        .all(|capability| text.contains(capability))
         && flags.contains('e')
         && flags.contains('p')
 }
 
 #[cfg(target_os = "linux")]
 fn grant_linux_capabilities(binary: &Path, role: CapabilityRole) -> Result<bool, PublicError> {
-    if linux_capabilities_ready(binary) {
+    if linux_capabilities_ready(binary, role) {
         return Ok(true);
     }
     let (Some(setcap), Some(pkexec), Some(_getcap)) = (
@@ -523,7 +614,7 @@ fn grant_linux_capabilities(binary: &Path, role: CapabilityRole) -> Result<bool,
             .detail(error.to_string())
         })?;
     if status.success() {
-        if linux_capabilities_ready(binary) {
+        if linux_capabilities_ready(binary, role) {
             return Ok(true);
         }
         return Ok(false);
@@ -647,7 +738,7 @@ mod linux_tests {
     }
 
     #[test]
-    fn the_two_capability_roles_never_share_a_copy() {
+    fn the_three_capability_roles_never_share_a_copy() {
         // A TUN copy executed as the packet engine (or the reverse) would grant the wrong binary
         // the wrong role's authority, so the private copies must be disjoint by construction.
         let root = std::env::temp_dir().join(format!("nekotui-cap-roles-{}", std::process::id()));
@@ -655,34 +746,105 @@ mod linux_tests {
         std::fs::create_dir_all(&root).unwrap();
         let runtime = root.join("runtime");
         std::fs::create_dir_all(&runtime).unwrap();
-        let sing_box = root.join("sing-box");
-        std::fs::write(&sing_box, b"fake-sing-box").unwrap();
-        std::fs::set_permissions(&sing_box, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let nfqws = root.join("nfqws");
-        std::fs::write(&nfqws, b"fake-nfqws").unwrap();
-        std::fs::set_permissions(&nfqws, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut sources = Vec::new();
+        for (role, source_name, contents) in [
+            (CapabilityRole::Tun, "sing-box", b"fake-sing-box".as_slice()),
+            (
+                CapabilityRole::ZapretEngine,
+                "nfqws",
+                b"fake-nfqws".as_slice(),
+            ),
+            (CapabilityRole::ZapretCapture, "nft", b"fake-nft".as_slice()),
+        ] {
+            let source = root.join(source_name);
+            std::fs::write(&source, contents).unwrap();
+            std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o700)).unwrap();
+            sources.push((role, source, contents));
+        }
 
-        let tun =
-            prepare_linux_capability_binary(&sing_box, &runtime, CapabilityRole::Tun).unwrap();
-        let engine =
-            prepare_linux_capability_binary(&nfqws, &runtime, CapabilityRole::ZapretEngine)
-                .unwrap();
+        let prepared: Vec<_> = sources
+            .iter()
+            .map(|(role, source, contents)| {
+                let copy = prepare_linux_capability_binary(source, &runtime, *role).unwrap();
+                (*role, copy, *contents)
+            })
+            .collect();
 
-        assert_ne!(tun, engine);
-        assert_ne!(
-            tun.parent().unwrap(),
-            engine.parent().unwrap(),
-            "each role owns its own directory"
-        );
-        assert_eq!(tun.file_name().unwrap(), "sing-box-tun");
-        assert_eq!(engine.file_name().unwrap(), "nfqws");
-        // The contents prove neither copy was taken from the other's source.
-        assert_eq!(std::fs::read(&tun).unwrap(), b"fake-sing-box");
-        assert_eq!(std::fs::read(&engine).unwrap(), b"fake-nfqws");
-        // Two independent stamps, so re-preparing one role cannot invalidate the other's copy.
-        assert!(tun.parent().unwrap().join("source.stamp").is_file());
-        assert!(engine.parent().unwrap().join("source.stamp").is_file());
+        for (index, (role, copy, contents)) in prepared.iter().enumerate() {
+            assert_eq!(copy.file_name().unwrap(), role.binary());
+            // The contents prove the copy was taken from this role's source and no other's.
+            assert_eq!(std::fs::read(copy).unwrap(), *contents);
+            // One stamp per role, so re-preparing one role cannot invalidate another's copy.
+            assert!(copy.parent().unwrap().join("source.stamp").is_file());
+            for (other_role, other_copy, _) in prepared.iter().skip(index + 1) {
+                assert_ne!(copy, other_copy, "{role:?} and {other_role:?} share a path");
+                assert_ne!(
+                    copy.parent().unwrap(),
+                    other_copy.parent().unwrap(),
+                    "{role:?} and {other_role:?} share a directory"
+                );
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_capture_role_is_granted_less_than_the_packet_engine() {
+        // `nft` writes a netfilter rule over netlink and never touches a packet, so it has no use
+        // for `cap_net_raw`. Granting it anyway would be privilege the role does not need, and the
+        // readiness check has to match the grant or the copy would be rejected on every launch.
+        let engine = CapabilityRole::ZapretEngine.capabilities();
+        let capture = CapabilityRole::ZapretCapture.capabilities();
+        assert!(engine.contains("cap_net_admin") && engine.contains("cap_net_raw"));
+        assert!(capture.contains("cap_net_admin"));
+        assert!(!capture.contains("cap_net_raw"), "{capture}");
+
+        assert_eq!(
+            CapabilityRole::ZapretCapture.required_capabilities(),
+            &["cap_net_admin"]
+        );
+        assert_eq!(
+            CapabilityRole::ZapretEngine.required_capabilities(),
+            &["cap_net_admin", "cap_net_raw"]
+        );
+        // Every role's readiness list must be a subset of what its grant actually sets, or
+        // `linux_capabilities_ready` would never accept the copy it just made.
+        for role in [
+            CapabilityRole::Tun,
+            CapabilityRole::ZapretEngine,
+            CapabilityRole::ZapretCapture,
+        ] {
+            for capability in role.required_capabilities() {
+                assert!(
+                    role.capabilities().contains(capability),
+                    "{role:?} checks for {capability} but does not grant it"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_capture_tool_is_reached_with_a_fixed_batch_argv_or_reported_absent() {
+        // `-f -` is not the caller's to choose: the batch travels over stdin, so it can never become
+        // a file path and no temporary ruleset file has to exist for the rule to be installed.
+        //
+        // A host without `nft` is a legitimate outcome on a test runner, and it has to be the
+        // *reported* outcome rather than a silent success — the engine's capture rule is the firewall
+        // rule, so an installation without nftables cannot run a strategy at all.
+        let root = std::env::temp_dir().join(format!("nekotui-cap-cmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        match zapret_capture_command(&root) {
+            Ok(command) => assert_eq!(command.args, vec!["-f".to_owned(), "-".to_owned()]),
+            Err(error) => assert_eq!(error.code, ErrorCode::NotFound, "{error:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_relative_runtime_directory_is_refused_before_anything_is_copied() {
+        let error = zapret_capture_command(Path::new("relative")).expect_err("must refuse");
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
     }
 }

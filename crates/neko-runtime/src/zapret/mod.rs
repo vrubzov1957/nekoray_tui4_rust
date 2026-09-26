@@ -18,21 +18,45 @@
 //! | [`host`] | which of those engines *this* build runs | Linux implemented, macOS/Windows refuse |
 //! | [`supervisor`] | the one start/stop/observe contract, and the slot that owns it | implemented |
 //! | [`engines::nfqws`] | Linux process supervision | implemented |
+//! | [`assets`] | staging a strategy's files where the engine can open them | implemented |
+//! | [`capture`] | the Linux rule that feeds the queue the engine binds | implemented (Linux) |
 //! | [`proxy`] | proxy-tier placeholder | compiles, never selected |
 //!
 //! The compiler is a pure function: it renders a configuration and reports what a target cannot
 //! express. [`capabilities`] answers the other half of the preflight — which engines this
-//! installation actually has — and [`supervisor`] owns the process. Materialising the assets a
-//! strategy names, and installing the Linux capture rule, are separate, later slices.
+//! installation actually has — and [`supervisor`] owns the process.
+//!
+//! # The two things an argv engine cannot be told
+//!
+//! A compiled `nfqws` command line is complete *as a description of what to do to a packet*, and
+//! incomplete as a description of *which packets*. The two halves of that gap are exactly the two
+//! modules above, and both are handed over by the compiler rather than rediscovered:
+//!
+//! ```text
+//! ZapretStrategySpec
+//!   -> compiler -> CompiledArgv { argv, window, assets, dropped }
+//!                                    |       |
+//!                                    |       +-> assets::materialise  -> files in the run directory
+//!                                    +----------> capture::ruleset    -> the nft rule that feeds the queue
+//! ```
+//!
+//! [`engines::nfqws`] performs both steps as part of starting the process, so a strategy that
+//! activates successfully is one whose files are in place and whose packets are being steered.
 
+pub mod assets;
 pub mod capabilities;
+pub mod capture;
 pub mod compiler;
 pub mod engines;
 pub mod host;
 pub mod proxy;
 pub mod supervisor;
 
+pub use assets::{MaterialisedAsset, MaterialisedAssets, materialise, referenced_assets};
 pub use capabilities::{ZapretEngineInfo, ZapretEngineResolver};
+pub use capture::{
+    TABLE as CAPTURE_TABLE, ruleset as capture_ruleset, teardown as capture_teardown,
+};
 pub use compiler::{
     CompileError, CompileTarget, CompiledArgv, CompiledToml, CompiledZapretConfig,
     IncompatibleField, compile,

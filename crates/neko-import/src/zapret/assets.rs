@@ -38,25 +38,12 @@ const ASSETS_DIR: &str = "assets";
 
 /// `true` when `name` is a plain file name that cannot escape a directory when joined onto one.
 ///
-/// Rejects anything with a path separator, a parent-directory component, a Windows drive or UNC
-/// prefix, a leading dot, or a NUL byte.
-#[must_use]
-pub fn is_safe_name(name: &str) -> bool {
-    if name.is_empty() || name.len() > 255 || name.contains('\0') {
-        return false;
-    }
-    if name.starts_with('.') {
-        return false;
-    }
-    if name.contains('/') || name.contains('\\') || name.contains(':') {
-        return false;
-    }
-    // `Path::file_name` returning something other than the input means the input carried a path
-    // component that `join` would have honoured.
-    Path::new(name)
-        .file_name()
-        .is_some_and(|file_name| file_name == name)
-}
+/// The rule itself lives in `neko_domain::zapret` beside [`AssetRef`], because two crates apply it —
+/// this one when staging an asset into the catalog, `neko-runtime` when materialising one for the
+/// engine to open — and a second copy would be free to drift from the first. It is re-exported here
+/// so that every resolver in this module keeps funnelling through one name, and so that callers of
+/// this module do not have to know where it moved.
+pub use neko_domain::zapret::is_safe_asset_name as is_safe_name;
 
 /// SHA-256 of `bytes`.
 #[must_use]
@@ -68,10 +55,12 @@ pub fn digest(bytes: &[u8]) -> [u8; 32] {
 
 /// Filesystem location of `asset` inside `catalog_dir`.
 ///
-/// Derived from the digest alone, so it is a pure function of trusted data.
+/// Derived from the digest alone, so it is a pure function of trusted data. The digest spelling
+/// comes from [`AssetRef::store_file_name`] rather than being formatted here, so this path and
+/// `neko-platform`'s `AppPaths::zapret_asset_path` cannot disagree about the file name.
 #[must_use]
 pub fn asset_path(catalog_dir: &Path, asset: &AssetRef) -> PathBuf {
-    catalog_dir.join(ASSETS_DIR).join(hex::encode(asset.sha256))
+    catalog_dir.join(ASSETS_DIR).join(asset.store_file_name())
 }
 
 /// Build the [`AssetRef`] for `bytes`, without touching the filesystem.

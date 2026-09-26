@@ -173,6 +173,58 @@ pub struct AssetRef {
     pub size: u64,
 }
 
+impl AssetRef {
+    /// `true` when [`Self::name`] is a plain file name that cannot escape a directory.
+    ///
+    /// The name arrives from an untrusted `.bat` file or `zapret://` link, and **two** crates
+    /// eventually join it onto a directory: the importer when it stages a referenced file, and the
+    /// runtime when it materialises the asset under that name so the engine can open it. A name such
+    /// as `../../etc/passwd` must not be able to escape either one (handbook §23).
+    #[must_use]
+    pub fn has_safe_name(&self) -> bool {
+        is_safe_asset_name(&self.name)
+    }
+
+    /// The file name these bytes are stored under in the content-addressed store: `<hex(sha256)>`.
+    ///
+    /// Derived from the digest alone, so it is a pure function of *trusted* data — unlike
+    /// [`Self::name`], which is untrusted display metadata and is never used to build a store path.
+    /// Every store layout in the workspace composes this with its own directory rather than
+    /// formatting the digest a second time.
+    #[must_use]
+    pub fn store_file_name(&self) -> String {
+        hex_encode(&self.sha256)
+    }
+}
+
+/// `true` when `name` is a plain file name that cannot escape a directory when joined onto one.
+///
+/// Rejects anything with a path separator, a parent-directory component, a Windows drive or UNC
+/// prefix, a leading dot, or a NUL byte.
+///
+/// This lives beside [`AssetRef`] rather than in the importer that first needed it, because the rule
+/// is a property of the type that carries the name. Two crates apply it — `neko-import` when staging
+/// an asset into the catalog, `neko-runtime` when materialising one for the engine — and a second
+/// copy would be free to drift from this one, which is exactly the failure mode the rule exists to
+/// prevent.
+#[must_use]
+pub fn is_safe_asset_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 255 || name.contains('\0') {
+        return false;
+    }
+    if name.starts_with('.') {
+        return false;
+    }
+    if name.contains('/') || name.contains('\\') || name.contains(':') {
+        return false;
+    }
+    // `Path::file_name` returning something other than the input means the input carried a path
+    // component that `join` would have honoured.
+    std::path::Path::new(name)
+        .file_name()
+        .is_some_and(|file_name| file_name == name)
+}
+
 /// What an asset is used for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -319,6 +371,21 @@ pub struct WindowSpec {
     pub tcp: Vec<PortSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub udp: Vec<PortSpec>,
+}
+
+impl WindowSpec {
+    /// `true` when the strategy declared no capture window at all.
+    ///
+    /// Not the same as "the window is the whole port space": a window is a *set of ports to capture*
+    /// and there is no spelling for "all of them" in the `.bat` corpus. An empty window therefore
+    /// means the author declared none, and on the targets where the window becomes a firewall rule
+    /// (Linux) or a driver filter (Windows) the engine would end up capturing nothing. Every one of
+    /// the 22 pinned Flowseal strategies declares both halves, so this predicate exists to name a
+    /// degenerate case rather than to describe the common one.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tcp.is_empty() && self.udp.is_empty()
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1139,6 +1206,52 @@ mod tests {
             let decoded: Result<AssetRef, _> = serde_json::from_str(&raw);
             assert!(decoded.is_err(), "{bad} should have been rejected");
         }
+    }
+
+    #[test]
+    fn store_file_name_is_the_hex_digest_and_never_the_asset_name() {
+        let reference = asset("../../etc/passwd", 0x00);
+        // The store name is a pure function of the digest, so an untrusted `name` cannot influence
+        // where the bytes live even when it is itself unsafe.
+        assert_eq!(reference.store_file_name(), "00".repeat(32));
+        assert!(!reference.store_file_name().contains("passwd"));
+    }
+
+    #[test]
+    fn only_plain_file_names_are_accepted_as_asset_names() {
+        let accepted = [
+            "list-general.txt",
+            "quic_initial_4pda.to.bin",
+            "a",
+            "with space.txt",
+        ];
+        for name in accepted {
+            assert!(is_safe_asset_name(name), "{name:?} must be accepted");
+            assert!(asset(name, 1).has_safe_name(), "{name:?} must be accepted");
+        }
+        let rejected = [
+            "",
+            ".",
+            "..",
+            "../x",
+            "../../etc/passwd",
+            "a/b",
+            "a\\b",
+            "C:\\x",
+            ":",
+            "/abs",
+            "\\abs",
+            ".hidden",
+            "trailing/",
+            "nul\0byte",
+        ];
+        for name in rejected {
+            assert!(!is_safe_asset_name(name), "{name:?} must be rejected");
+            assert!(!asset(name, 1).has_safe_name(), "{name:?} must be rejected");
+        }
+        // The length bound is on the name, not on the digest.
+        assert!(!is_safe_asset_name(&"a".repeat(256)));
+        assert!(is_safe_asset_name(&"a".repeat(255)));
     }
 
     #[test]

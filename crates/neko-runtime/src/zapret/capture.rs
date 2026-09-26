@@ -1,0 +1,458 @@
+//! The packet-steering rule that feeds the queue `nfqws` binds (handbook §1 п.11, §12.2).
+//!
+//! On Windows the capture window travels inside the engine's own command line (`--wf-tcp`/`--wf-udp`,
+//! which `nfq/nfqws.c` declares under `#ifdef __CYGWIN__`). On Linux those flags do not exist: the
+//! engine's only window-related flag is `--qnum=<n>`, and the single thing it does with it is
+//! `nfq_create_queue` — bind a socket to a queue. Nothing in `nfqws` creates the queue's *feed*.
+//!
+//! That feed is a firewall rule of the form `... queue num $QNUM bypass`, and this module is its
+//! owner. It exists because the compiler's handover would otherwise be a promise nobody keeps:
+//! [`crate::zapret::CompiledArgv::window`] carries the window out of the compiler, and this module
+//! turns it into a rule the kernel will honour.
+//!
+//! # The rule is a table we own, so removal is one statement
+//!
+//! The whole capture lives in the table [`TABLE`], created and destroyed as a unit. Two reasons,
+//! and the first is not style:
+//!
+//! * The table name is **not** `zapret`. zapret's own installer owns a table of that name, and an
+//!   activation that started with `delete table inet zapret` would silently dismantle a working
+//!   zapret installation that happens to share the host.
+//! * Removal is `delete table`, not a replay of the creation script in reverse. §12.2 records that
+//!   MVP does not keep a per-rule nft manifest and relies on removing what it owns wholesale; a
+//!   table is the only granularity at which that is provably complete, because a rule shape added in
+//!   a later version cannot be left behind by a teardown that never names rules.
+//!
+//! # Every rule bypasses
+//!
+//! `bypass` is load-bearing and is why [`ruleset`]'s output is asserted word by word. Without it, a
+//! packet that arrives while no process holds the queue is **dropped** by the kernel. The queue is
+//! held by a child process that is started, restarted and killed by this crate, so the window in
+//! which nobody holds it is not hypothetical — it is every activation and every stop. With `bypass`,
+//! that window is "the strategy is not filtering yet", which is what the user asked for; without it,
+//! it is "the network is down", which is not.
+//!
+//! # Only outbound packets are steered
+//!
+//! The rule hooks `postrouting` and matches `dport`, so it steers the packets *this host sends*.
+//! zapret's own Linux scripts do the same by default (`NFQWS_TCP_PKT_IN`/`NFQWS_UDP_PKT_IN` default
+//! to `0` in `config.default`): the desync techniques act on the client's handshake, and steering
+//! inbound traffic would push every server→client packet through a userspace process for no benefit.
+//! `WindowSpec` has no direction field — the Windows flags it mirrors do not distinguish one either
+//! — so an inbound window is not merely unimplemented here, it is **unrepresentable in the IR**.
+//! That is recorded as a gap in `docs/architecture/zapret-bootstrap-z3.md` rather than papered over
+//! with a rule nobody can author.
+
+use neko_domain::{ErrorCode, PublicError, WindowSpec};
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
+
+/// The nftables table every rule in this module lives in.
+///
+/// Deliberately not `zapret`: see the module docs.
+pub const TABLE: &str = "nekotui-zapret";
+
+/// The chain the outbound rule is attached to. Named `output` rather than after the netfilter hook
+/// (`postrouting`) so that a reader of `nft list table inet nekotui-zapret` sees what it steers.
+const OUTPUT_CHAIN: &str = "output";
+
+/// The hook priority, copied from zapret's `postrouting_hook` (`common/nft.sh`).
+///
+/// `99` runs the rule after the default `filter` priority (`0`), which is where zapret puts its own
+/// nfqws rule in the non-postnat mode. Matching it means a host that also runs zapret's scripts
+/// steers the same packets in the same order.
+const HOOK_PRIORITY: i32 = 99;
+
+/// The rule comment, so that `nft list ruleset` on a host where something is misbehaving names us.
+const COMMENT: &str = "nekotui zapret capture";
+
+/// The nftables batch that feeds `queue` from `window`, or `None` when there is nothing to steer.
+///
+/// `None` for an empty window is not a shortcut: a batch with a table and a chain but no rule would
+/// make the engine look configured while nothing reached it, and returning `Some("")` would invite a
+/// caller to install that empty table anyway. The caller is expected to treat `None` as the
+/// degenerate case it is — see [`crate::zapret::assets`] for the other half of "the strategy cannot
+/// do anything" and `NfqwsEngine`'s degraded health for how it is reported.
+///
+/// The output is a complete `nft -f -` batch: it creates the table and the chain as well as the
+/// rules, so it is valid against a host where no earlier activation ever ran.
+///
+/// # Why the port tokens need no escaping
+///
+/// They are interpolated into an nft *set literal* (`{ 443, 1000-2000 }`), which is a context where
+/// `;`, `"` or a newline would change the meaning of the batch. They cannot contain any of those:
+/// [`neko_domain::PortSpec`] is a newtype whose only constructor and whose `Deserialize` both run
+/// `is_valid_port_spec`, so a token is `[0-9]{1,5}` or `[0-9]{1,5}-[0-9]{1,5}` by construction.
+/// This function therefore does not escape, and instead depends on that invariant — which is why
+/// the invariant is enforced at the type rather than at the parse site.
+#[must_use]
+pub fn ruleset(queue: u16, window: &WindowSpec) -> Option<String> {
+    if window.is_empty() {
+        return None;
+    }
+    // Assembled as lines and joined rather than appended one at a time: a batch is a list of
+    // statements, and building it as a list keeps the statement order visible in one place.
+    let mut lines = vec![
+        format!("add table inet {TABLE}"),
+        format!(
+            "add chain inet {TABLE} {OUTPUT_CHAIN} {{ type filter hook postrouting priority {HOOK_PRIORITY}; }}"
+        ),
+    ];
+    if !window.tcp.is_empty() {
+        lines.push(rule(queue, "tcp", &port_set(&window.tcp)));
+    }
+    if !window.udp.is_empty() {
+        lines.push(rule(queue, "udp", &port_set(&window.udp)));
+    }
+    // `nft -f -` accepts a batch with or without a trailing newline; it is added because a missing
+    // final newline is the kind of thing that makes a diff of the batch look truncated.
+    Some(format!("{}\n", lines.join("\n")))
+}
+
+/// The batch that removes everything this module added.
+///
+/// A whole-table delete, for the reason in the module docs. It fails when the table is absent, which
+/// is why the applier treats it as best-effort before an install: "there was nothing to clean" and
+/// "the cleanup worked" are the same state.
+#[must_use]
+pub fn teardown() -> String {
+    format!("delete table inet {TABLE}\n")
+}
+
+/// One steering rule: match the transport's destination ports, hand the packet to `queue`, and let it
+/// through untouched when nobody is listening. One line, no trailing newline — the caller joins.
+fn rule(queue: u16, transport: &str, ports: &str) -> String {
+    format!(
+        "add rule inet {TABLE} {OUTPUT_CHAIN} {transport} dport {{ {ports} }} queue num {queue} bypass comment \"{COMMENT}\""
+    )
+}
+
+/// The window's ports as an nft anonymous-set body.
+///
+/// A single port renders as `443` and a range as `1000-2000` — both are nft set elements, so the two
+/// spellings `PortSpec` accepts need no translation.
+fn port_set(ports: &[neko_domain::PortSpec]) -> String {
+    ports
+        .iter()
+        .map(neko_domain::PortSpec::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A capture rule that is currently installed.
+///
+/// Holding one is the proof that [`TABLE`] exists and steers `queue`, which is what makes removal a
+/// matter of dropping this value rather than of reconstructing what was added. There is at most one
+/// per process: the table is a single global object, so a second `CaptureRule` would be a second
+/// writer of the same table.
+///
+/// # One type on every platform, like `HostEngine`
+///
+/// The rule is an nftables rule and nftables is a Linux firewall, so the type is only ever *built*
+/// on Linux. It is nevertheless declared everywhere, for the reason `HostEngine` is: the engine that
+/// holds it then has one code path instead of a `#[cfg]` through its start/stop state machine, and
+/// that state machine — the ordering of staging, steering and spawning, and the cleanup on every
+/// failure path — stays compilable and therefore testable on the host the developer is sitting at.
+/// On the other platforms [`Self::install`] refuses and names the bootstrap step that will bring a
+/// capture mechanism of its own, so no value can exist and nothing downstream consults a flag to
+/// find out whether the rule is really there.
+#[derive(Debug)]
+pub struct CaptureRule {
+    queue: u16,
+    /// Where the privileged `nft` copy is kept, for [`Self::remove`] to find it again.
+    #[cfg(target_os = "linux")]
+    runtime_dir: PathBuf,
+}
+
+impl CaptureRule {
+    /// Install the rule that feeds `queue` from `window`.
+    ///
+    /// `Ok(None)` means the strategy declared no window, so there is nothing to steer. That is not
+    /// an error here — the engine can still be started, and reporting the consequence is the
+    /// engine's job, not this module's.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::PermissionDenied`] when the private `nft` copy cannot be granted
+    /// `cap_net_admin` and no fallback elevation is available, [`ErrorCode::NotFound`] when the host
+    /// has no `nft` at all, and [`ErrorCode::ExternalProcessFailed`] when `nft` rejects the batch —
+    /// with `nft`'s own diagnostics in the detail, because a rejected batch is a bug in the renderer
+    /// and its message is the only thing that says which line. On a platform whose raw-tier backend
+    /// is a later bootstrap step, returns [`ErrorCode::ZapretEngineUnavailable`].
+    ///
+    /// `unused_async` fires on the platforms where the body below is the refusal, which awaits
+    /// nothing. The signature is not this module's to change: installing a rule runs a privileged
+    /// process on Linux, and one shape on every platform is the point of declaring the type
+    /// everywhere.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
+    pub async fn install(
+        queue: u16,
+        window: &WindowSpec,
+        runtime_dir: &Path,
+    ) -> Result<Option<Self>, PublicError> {
+        // Each platform's arm is the function's tail expression rather than a `return`, so that the
+        // two are visibly the same shape and neither needs a `needless_return` allowance.
+        #[cfg(target_os = "linux")]
+        {
+            let Some(batch) = ruleset(queue, window) else {
+                return Ok(None);
+            };
+            // Best-effort first: a table left behind by a crashed backend is still ours, and the
+            // batch below would fail on `add table` if it were still there. An error here is the
+            // normal "there was nothing to remove" case, so it is not reported.
+            let _ = run(&teardown(), runtime_dir).await;
+            run(&batch, runtime_dir).await?;
+            Ok(Some(Self {
+                queue,
+                runtime_dir: runtime_dir.to_path_buf(),
+            }))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (queue, window, runtime_dir);
+            Err(PublicError::new(
+                ErrorCode::ZapretEngineUnavailable,
+                "the packet-steering rule is an nftables rule, so this platform's capture mechanism arrives with its own engine",
+            )
+            .detail(if cfg!(target_os = "macos") {
+                "the macOS raw-tier engine (`zapretd`) steers packets with its own pf anchor; see bootstrap step Z4"
+            } else if cfg!(windows) {
+                "the Windows raw-tier engine (`winws.exe`) steers packets with WinDivert; see bootstrap step Z5"
+            } else {
+                "no raw-tier engine is planned for this platform"
+            }))
+        }
+    }
+
+    /// The NFQUEUE number this rule steers into.
+    #[must_use]
+    pub const fn queue(&self) -> u16 {
+        self.queue
+    }
+
+    /// Remove the table, and with it every rule in it.
+    ///
+    /// # Errors
+    ///
+    /// The same three as [`Self::install`]. Unlike the pre-install teardown, a failure here *is*
+    /// reported: the caller asked for the machine to be put back the way it was found, and a
+    /// silently surviving rule is exactly the "degraded silently" outcome the handbook forbids.
+    /// Succeeds trivially on a platform where [`Self::install`] cannot produce a value at all.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
+    pub async fn remove(&self) -> Result<(), PublicError> {
+        #[cfg(target_os = "linux")]
+        {
+            run(&teardown(), &self.runtime_dir).await
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(())
+        }
+    }
+}
+
+/// Run one nftables batch through the privileged `nft`, feeding it on stdin.
+///
+/// The batch goes over stdin rather than through `-f <path>` so that no user-controlled text is ever
+/// a file name and no temporary file is left in the runtime directory. It also keeps the privilege
+/// story to one shape: [`neko_platform::elevation::zapret_capture_command`] decides *how* `nft` is
+/// reached, this function only decides *what* it is told.
+#[cfg(target_os = "linux")]
+async fn run(batch: &str, runtime_dir: &Path) -> Result<(), PublicError> {
+    use neko_platform::elevation;
+    use std::process::Stdio;
+    use tokio::{io::AsyncWriteExt, process::Command};
+
+    let elevated = elevation::zapret_capture_command(runtime_dir)?;
+    let mut command = Command::new(&elevated.program);
+    command.args(&elevated.args);
+    for (key, value) in &elevated.env {
+        command.env(key, value);
+    }
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| {
+        PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            "failed to run the nftables tool",
+        )
+        .detail(format!("{}: {error}", elevated.program.display()))
+    })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // Closing stdin is what tells `nft` the batch ended. A failure to write means `nft` died
+        // before reading it, and its exit status is then the better error, but a partial batch would
+        // otherwise look like a success, so the write is reported rather than ignored.
+        stdin.write_all(batch.as_bytes()).await.map_err(|error| {
+            PublicError::new(
+                ErrorCode::ExternalProcessFailed,
+                "failed to send the capture ruleset to nft",
+            )
+            .detail(error.to_string())
+        })?;
+        stdin.shutdown().await.map_err(|error| {
+            PublicError::new(
+                ErrorCode::ExternalProcessFailed,
+                "failed to close the capture ruleset",
+            )
+            .detail(error.to_string())
+        })?;
+    }
+    let output = child.wait_with_output().await.map_err(|error| {
+        PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            "failed to wait for the nftables tool",
+        )
+        .detail(error.to_string())
+    })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(PublicError::new(
+        ErrorCode::ExternalProcessFailed,
+        "nft rejected the capture ruleset",
+    )
+    .detail(format!(
+        "{}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neko_domain::PortSpec;
+
+    fn ports(tokens: &[&str]) -> Vec<PortSpec> {
+        tokens
+            .iter()
+            .map(|token| PortSpec::new(*token).expect("valid port spec"))
+            .collect()
+    }
+
+    fn window(tcp: &[&str], udp: &[&str]) -> WindowSpec {
+        WindowSpec {
+            tcp: ports(tcp),
+            udp: ports(udp),
+        }
+    }
+
+    #[test]
+    fn the_ruleset_creates_our_own_table_and_one_rule_per_transport() {
+        let batch = ruleset(200, &window(&["443"], &["50000-50100"])).expect("a window");
+        assert_eq!(
+            batch,
+            "add table inet nekotui-zapret\n\
+             add chain inet nekotui-zapret output { type filter hook postrouting priority 99; }\n\
+             add rule inet nekotui-zapret output tcp dport { 443 } queue num 200 bypass comment \"nekotui zapret capture\"\n\
+             add rule inet nekotui-zapret output udp dport { 50000-50100 } queue num 200 bypass comment \"nekotui zapret capture\"\n"
+        );
+    }
+
+    #[test]
+    fn the_table_is_not_the_one_zaprets_own_installer_owns() {
+        // An activation that began with `delete table inet zapret` would dismantle a working zapret
+        // installation on the same host. The name is therefore a correctness property.
+        assert_eq!(TABLE, "nekotui-zapret");
+        assert!(
+            ruleset(200, &window(&["443"], &[]))
+                .expect("a window")
+                .contains("inet nekotui-zapret")
+        );
+        assert!(
+            !ruleset(200, &window(&["443"], &[]))
+                .expect("a window")
+                .contains("inet zapret ")
+        );
+        assert!(!teardown().contains("inet zapret "));
+    }
+
+    #[test]
+    fn every_rule_bypasses_the_queue() {
+        // Without `bypass`, a packet arriving while no process holds the queue is dropped by the
+        // kernel — i.e. the network goes down in every window between two activations.
+        let batch = ruleset(200, &window(&["80", "443"], &["443"])).expect("a window");
+        let rules: Vec<&str> = batch
+            .lines()
+            .filter(|line| line.starts_with("add rule"))
+            .collect();
+        assert_eq!(rules.len(), 2);
+        for rule in rules {
+            assert!(rule.contains(" queue num 200 bypass "), "{rule}");
+        }
+    }
+
+    #[test]
+    fn the_queue_number_is_the_one_the_engine_binds() {
+        let batch = ruleset(4321, &window(&["443"], &[])).expect("a window");
+        assert!(batch.contains("queue num 4321 bypass"), "{batch}");
+        assert!(!batch.contains("queue num 200"), "{batch}");
+    }
+
+    #[test]
+    fn an_empty_window_has_nothing_to_steer() {
+        // The engine would bind a queue nothing feeds: alive, and doing nothing. Refusing to render
+        // a batch is what keeps the caller from installing an empty table and calling it configured.
+        assert!(ruleset(200, &WindowSpec::default()).is_none());
+        assert!(WindowSpec::default().is_empty());
+        assert!(ruleset(200, &window(&[], &[])).is_none());
+    }
+
+    #[test]
+    fn a_window_with_only_one_transport_steers_that_one() {
+        // `--wf-tcp` and `--wf-udp` are independent in the corpus, so a strategy may declare one.
+        let tcp_only = ruleset(200, &window(&["443"], &[])).expect("a window");
+        assert!(tcp_only.contains("tcp dport { 443 }"), "{tcp_only}");
+        assert!(!tcp_only.contains("udp dport"), "{tcp_only}");
+
+        let udp_only = ruleset(200, &window(&[], &["443"])).expect("a window");
+        assert!(udp_only.contains("udp dport { 443 }"), "{udp_only}");
+        assert!(!udp_only.contains("tcp dport"), "{udp_only}");
+    }
+
+    #[test]
+    fn a_full_corpus_window_renders_as_one_set_per_transport() {
+        // The exact window all 22 pinned Flowseal strategies declare, with the two `%VAR%`
+        // placeholders resolved away as the importer leaves them out.
+        let batch = ruleset(
+            200,
+            &window(
+                &["80", "443", "2053", "2083", "2087", "2096", "8443"],
+                &["443", "19294-19344", "50000-50100"],
+            ),
+        )
+        .expect("a window");
+        assert!(
+            batch.contains("tcp dport { 80, 443, 2053, 2083, 2087, 2096, 8443 }"),
+            "{batch}"
+        );
+        assert!(
+            batch.contains("udp dport { 443, 19294-19344, 50000-50100 }"),
+            "{batch}"
+        );
+        // Three rules' worth of text, but two rules: the chain and the table are not rules.
+        assert_eq!(batch.matches("add rule").count(), 2);
+    }
+
+    #[test]
+    fn the_teardown_deletes_the_whole_table_and_names_no_rule() {
+        // Removal must not depend on knowing the rule shape: a teardown that replayed rules would
+        // leave behind anything a later version added.
+        assert_eq!(teardown(), "delete table inet nekotui-zapret\n");
+        assert!(!teardown().contains("add "));
+        assert!(!teardown().contains("rule"));
+    }
+
+    #[test]
+    fn the_rule_steers_outbound_traffic_only() {
+        // zapret's own Linux default is outbound-only; `WindowSpec` has no direction field, so an
+        // inbound window is unrepresentable rather than unimplemented.
+        let batch = ruleset(200, &window(&["443"], &["443"])).expect("a window");
+        assert!(batch.contains("hook postrouting"), "{batch}");
+        assert!(!batch.contains("hook prerouting"), "{batch}");
+        assert!(!batch.contains("hook input"), "{batch}");
+    }
+}

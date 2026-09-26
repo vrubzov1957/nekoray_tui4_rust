@@ -1,13 +1,14 @@
 //! The Linux raw-tier engine: a supervised `nfqws` process (handbook §11.4, §12.2).
 //!
-//! Linux-only, because `nfqws` is the Linux build of zapret's packet engine. A build selects its
-//! engine at compile time (ADR-0027 decision 2), so there is no reason to carry a Windows or macOS
-//! variant of this file.
+//! It *runs* on Linux only, because `nfqws` is the Linux build of zapret's packet engine — but it is
+//! *compiled* everywhere, so that the state machine below is exercised by the test suite on whatever
+//! host a developer is using. [`crate::zapret::engines`] records why that is not a loosening of
+//! ADR-0027 decision 2.
 //!
 //! # What the supervisor owns that the compiler does not
 //!
 //! The compiler emits only what the *strategy* says, and deliberately omits process-level flags.
-//! Two consequences shape this module:
+//! Three consequences shape this module:
 //!
 //! * **`--qnum` is mandatory.** `nfqws` initialises `params.qnum = -1` on Linux, so an argv without
 //!   it cannot bind a queue. The supervisor adds it.
@@ -15,7 +16,25 @@
 //!   paths verbatim (`hostlist.c` calls `fopen(filename)`, fake payloads go through
 //!   `load_file_or_exit`) and never reads `EXEDIR` — `set_env_exedir` exists for zapret's shell
 //!   scripts, not for the binary. The compiler emits `AssetRef::name`, so the engine is launched
-//!   with the run directory as its working directory.
+//!   with the run directory as its working directory *and* has to fill that directory first.
+//! * **The queue has to be fed.** `nfqws` binds a queue and does nothing else about it; the
+//!   `queue num ... bypass` rule is [`crate::zapret::capture`]'s. Nothing about the process's argv
+//!   can express it.
+//!
+//! # Why staging and steering live *here* and not in the caller
+//!
+//! Both are derived from the configuration, both are required for the process to do anything, and
+//! both must be redone every time the process is started — including the rollback inside
+//! `ZapretEngineSlot::restore`, which re-starts the *previous* configuration without the caller
+//! being consulted. A caller that staged assets before calling `start` would get the rollback case
+//! wrong, and the failure would be an engine running the new strategy's hostlists under the old
+//! strategy's name. Owning both here makes them a function of the configuration the process is
+//! actually launched with.
+//!
+//! The order is: stage, then steer, then spawn. Steering before spawning is safe because every rule
+//! bypasses the queue (see [`crate::zapret::capture`]), so the window between the rule existing and
+//! the process binding the queue is "the strategy is not filtering yet" rather than "packets are
+//! dropped". A failure after the rule is installed removes it again.
 //!
 //! # What this module does *not* decide
 //!
@@ -25,7 +44,8 @@
 //! strategies unrunnable rather than merely reported.
 
 use crate::zapret::{
-    CompileTarget, CompiledZapretConfig, ZapretEngineHealth, ZapretEngineSupervisor,
+    CompileTarget, CompiledZapretConfig, ZapretEngineHealth, ZapretEngineSupervisor, assets,
+    capture::CaptureRule,
 };
 use neko_domain::{ErrorCode, PublicError, RawEngineKind};
 use neko_platform::elevation;
@@ -44,7 +64,8 @@ use tokio::{
 
 /// The NFQUEUE number `nfqws` binds when the caller does not choose one.
 ///
-/// Matches zapret's own examples. It must stay in sync with whatever installs the capture rule.
+/// Matches zapret's own examples. It is passed to `--qnum` *and* to the capture rule from one field
+/// of [`NfqwsEngine`], so the queue the engine binds and the queue the kernel feeds cannot drift.
 pub const DEFAULT_QUEUE: u16 = 200;
 
 /// How long the engine gets to prove it survived startup.
@@ -67,13 +88,24 @@ const KILL_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct NfqwsEngine {
     /// The resolved engine binary, as handed to `neko-platform` for privilege handling.
     binary: PathBuf,
-    /// Where the capability-granted private copy is kept.
+    /// Where the capability-granted private copies are kept.
     runtime_dir: PathBuf,
     /// The engine's working directory: the directory holding the strategy's materialised assets
     /// under the names the compiled argv refers to.
     run_dir: PathBuf,
+    /// The content-addressed store the assets are read from, `AppPaths::zapret_assets_dir()`.
+    assets_dir: PathBuf,
     queue: u16,
     running: Option<Running>,
+    /// The capture rule this engine installed, if any. Holding it is what makes removal possible
+    /// after the process is gone.
+    capture: Option<CaptureRule>,
+    /// Why the engine is up but not doing its job, if it is.
+    ///
+    /// Only one cause exists today — a strategy that declares no capture window — and it is
+    /// deliberately not an error: the engine *can* run, it just has nothing to filter, and §11.4's
+    /// `Degraded` is the variant reserved for saying exactly that.
+    degraded: Option<String>,
 }
 
 #[derive(Debug)]
@@ -97,14 +129,18 @@ impl NfqwsEngine {
         binary: impl Into<PathBuf>,
         runtime_dir: impl Into<PathBuf>,
         run_dir: impl Into<PathBuf>,
+        assets_dir: impl Into<PathBuf>,
         queue: u16,
     ) -> Self {
         Self {
             binary: binary.into(),
             runtime_dir: runtime_dir.into(),
             run_dir: run_dir.into(),
+            assets_dir: assets_dir.into(),
             queue,
             running: None,
+            capture: None,
+            degraded: None,
         }
     }
 
@@ -142,20 +178,72 @@ impl NfqwsEngine {
                 "the nfqws engine is already running",
             ));
         }
-        // The asset names in the argv are relative, so a missing run directory is not a warning: the
-        // engine would start and then fail to open every hostlist it was given.
-        if !self.run_dir.is_dir() {
-            return Err(PublicError::new(
-                ErrorCode::InvalidArgument,
-                "the nfqws run directory does not exist; materialise the strategy assets first",
-            )
-            .detail(self.run_dir.display().to_string()));
-        }
+        // Refuses a configuration built for another engine, before anything is staged: an argv from
+        // the Windows engine names assets that this host has no reason to write.
         let argv = Self::command_line(&config, self.queue)?;
+        self.degraded = None;
+
+        // 1. Put the files the argv refers to where the engine will open them. The names are
+        //    relative, so this also creates the working directory the process is launched in.
+        let assets = config.assets().unwrap_or_default();
+        assets::materialise(assets, &self.assets_dir, &self.run_dir)?;
+
+        // 2. Feed the queue the engine is about to bind. A strategy that declared no window gets no
+        //    rule — and the engine, if it starts, is degraded rather than healthy.
+        let window = config.window().cloned().unwrap_or_default();
+        match CaptureRule::install(self.queue, &window, &self.runtime_dir).await {
+            Ok(rule) => self.capture = rule,
+            Err(error) => return Err(error),
+        }
+        if self.capture.is_none() {
+            self.degraded = Some(no_capture_window());
+        }
+
+        // 3. Start the process. From here on every failure path has to undo step 2.
+        let mut running = match self.spawn_process(&argv) {
+            Ok(running) => running,
+            Err(error) => {
+                self.unstage_quietly().await;
+                self.degraded = None;
+                return Err(error);
+            }
+        };
+
+        match settle(&mut running, READINESS_GRACE).await {
+            Ok(None) => {}
+            Ok(Some(status)) => {
+                let reason = summarise(&tail(&running.output));
+                running.abort_drains();
+                self.unstage_quietly().await;
+                self.degraded = None;
+                return Err(PublicError::new(
+                    ErrorCode::ExternalProcessFailed,
+                    format!("the nfqws engine exited during startup: {status}"),
+                )
+                .detail(reason));
+            }
+            Err(error) => {
+                running.abort_drains();
+                self.unstage_quietly().await;
+                self.degraded = None;
+                return Err(error);
+            }
+        }
+
+        self.running = Some(running);
+        Ok(())
+    }
+
+    /// Launch the engine process with the run directory as its working directory.
+    ///
+    /// Split out so that the failure paths in [`Self::start_inner`] have exactly one place to undo
+    /// the capture rule from, instead of one per `?`. Deliberately *not* `async`: spawning and
+    /// taking the PID are synchronous, and the only thing that waits is [`settle`].
+    fn spawn_process(&self, argv: &[OsString]) -> Result<Running, PublicError> {
         let elevated = elevation::zapret_engine_run_command(
             RawEngineKind::Nfqws,
             &self.binary,
-            &argv,
+            argv,
             &self.runtime_dir,
         )?;
         let privileged = elevated.process_privileged;
@@ -193,49 +281,62 @@ impl NfqwsEngine {
         if let Some(stderr) = child.stderr.take() {
             drains.push(spawn_drain(stderr, Arc::clone(&output), "stderr"));
         }
-        let mut running = Running {
+        Ok(Running {
             child,
             pid,
             privileged,
             output,
             drains,
-        };
-
-        if let Some(status) = settle(&mut running, READINESS_GRACE).await? {
-            let reason = summarise(&tail(&running.output));
-            running.abort_drains();
-            return Err(PublicError::new(
-                ErrorCode::ExternalProcessFailed,
-                format!("the nfqws engine exited during startup: {status}"),
-            )
-            .detail(reason));
-        }
-
-        self.running = Some(running);
-        Ok(())
+        })
     }
 
     async fn stop_inner(&mut self) -> Result<(), PublicError> {
-        let Some(mut running) = self.running.take() else {
-            // Not running is a success: a `Disable` after a crash must not become an error.
-            return Ok(());
-        };
-        // `Child::start_kill` is the portable hard fallback. TERM first, without a shell, so the
-        // engine can release the queue cleanly — the same order `RunningSlot::stop` uses.
-        let mut term = Command::new("/bin/kill");
-        term.args(["-TERM", &running.pid.to_string()]);
-        let _ = term.status().await;
-        if tokio::time::timeout(TERM_TIMEOUT, running.child.wait())
-            .await
-            .is_ok()
-        {
+        self.degraded = None;
+        if let Some(mut running) = self.running.take() {
+            // `Child::start_kill` is the portable hard fallback. TERM first, without a shell, so the
+            // engine can release the queue cleanly — the same order `RunningSlot::stop` uses.
+            let mut term = Command::new("/bin/kill");
+            term.args(["-TERM", &running.pid.to_string()]);
+            let _ = term.status().await;
+            if tokio::time::timeout(TERM_TIMEOUT, running.child.wait())
+                .await
+                .is_err()
+            {
+                let _ = running.child.start_kill();
+                let _ = tokio::time::timeout(KILL_TIMEOUT, running.child.wait()).await;
+            }
             running.abort_drains();
-            return Ok(());
         }
-        let _ = running.child.start_kill();
-        let _ = tokio::time::timeout(KILL_TIMEOUT, running.child.wait()).await;
-        running.abort_drains();
-        Ok(())
+        // The rule outlives the process unless it is removed here, and `health` can reap a dead
+        // child without going through this function at all — so the rule is dropped on every stop,
+        // not only on the stops that had a live process to kill.
+        self.unstage().await
+    }
+
+    /// Remove the capture rule this engine installed, if it installed one.
+    ///
+    /// Succeeds when there is nothing to remove, which is what makes `Disable` after a crash — or
+    /// after a strategy that declared no window — a success rather than an error.
+    async fn unstage(&mut self) -> Result<(), PublicError> {
+        match self.capture.take() {
+            Some(rule) => rule.remove().await,
+            None => Ok(()),
+        }
+    }
+
+    /// Remove the capture rule while already returning a failure.
+    ///
+    /// The caller has to be told why the strategy did not start, not why the cleanup of a rule that
+    /// never carried a packet also failed; that second failure is logged instead of replacing the
+    /// first. `unstage` is still the one place that knows how to remove the rule.
+    async fn unstage_quietly(&mut self) {
+        if let Err(error) = self.unstage().await {
+            tracing::warn!(
+                target: "zapret_engine",
+                message = %error.message,
+                "could not remove the capture rule after a failed start"
+            );
+        }
     }
 
     /// Observe the child without blocking. Deliberately not `async`: `try_wait` never awaits, and
@@ -245,7 +346,12 @@ impl NfqwsEngine {
             return ZapretEngineHealth::Stopped;
         };
         match running.child.try_wait() {
-            Ok(None) => ZapretEngineHealth::Running,
+            Ok(None) => match self.degraded.as_ref() {
+                Some(reason) => ZapretEngineHealth::Degraded {
+                    reason: reason.clone(),
+                },
+                None => ZapretEngineHealth::Running,
+            },
             Ok(Some(status)) => {
                 let error = PublicError::new(
                     ErrorCode::ExternalProcessFailed,
@@ -253,7 +359,8 @@ impl NfqwsEngine {
                 )
                 .detail(summarise(&tail(&running.output)));
                 // Reaping a process that has already died is not "stopping" it, and without this a
-                // crashed engine could never be started again.
+                // crashed engine could never be started again. The capture rule is *not* removed
+                // here: this function cannot await, and the rule is removed by the next `stop`.
                 if let Some(mut dead) = self.running.take() {
                     dead.abort_drains();
                 }
@@ -268,6 +375,15 @@ impl NfqwsEngine {
             },
         }
     }
+}
+
+/// Why an engine holding a queue nothing feeds is not healthy.
+///
+/// Phrased as a consequence rather than as a validation failure, because the engine really did
+/// start: what is missing is the strategy's own declaration, and the fix is to author one.
+fn no_capture_window() -> String {
+    "the strategy declares no capture window, so the engine holds a queue that nothing feeds"
+        .to_owned()
 }
 
 impl ZapretEngineSupervisor for NfqwsEngine {
@@ -395,11 +511,32 @@ mod tests {
     use crate::zapret::{CompiledArgv, IncompatibleField};
 
     fn argv_config(target: CompileTarget, argv: &[&str]) -> CompiledZapretConfig {
+        argv_config_with(target, argv, neko_domain::WindowSpec::default(), Vec::new())
+    }
+
+    fn argv_config_with(
+        target: CompileTarget,
+        argv: &[&str],
+        window: neko_domain::WindowSpec,
+        assets: Vec<neko_domain::AssetRef>,
+    ) -> CompiledZapretConfig {
         CompiledZapretConfig::Argv(CompiledArgv {
             target,
             argv: argv.iter().map(OsString::from).collect(),
+            window,
+            assets,
             dropped: Vec::new(),
         })
+    }
+
+    /// An `AssetRef` for `bytes` under `name`, as the importer would produce it.
+    fn asset(name: &str, bytes: &[u8]) -> neko_domain::AssetRef {
+        use sha2::{Digest, Sha256};
+        neko_domain::AssetRef {
+            sha256: Sha256::digest(bytes).into(),
+            name: name.to_owned(),
+            size: u64::try_from(bytes.len()).expect("fits"),
+        }
     }
 
     fn temp_dir(label: &str) -> PathBuf {
@@ -408,6 +545,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir
+    }
+
+    /// An engine whose binary is not the engine, so any test that reaches the spawn step fails
+    /// loudly instead of starting something. Tests that must not reach it stop earlier by design.
+    fn engine(dir: &std::path::Path) -> NfqwsEngine {
+        NfqwsEngine::new(
+            "/usr/bin/false",
+            dir,
+            dir.join("run"),
+            dir.join("assets"),
+            DEFAULT_QUEUE,
+        )
     }
 
     #[test]
@@ -459,6 +608,8 @@ mod tests {
         let config = CompiledZapretConfig::Argv(CompiledArgv {
             target: CompileTarget::NfqwsArgv,
             argv: vec![OsString::from("--filter-tcp=443")],
+            window: neko_domain::WindowSpec::default(),
+            assets: Vec::new(),
             dropped: vec![IncompatibleField {
                 profile: "probe / profile 0 (p1)".to_owned(),
                 op: "0 (tamper)".to_owned(),
@@ -472,36 +623,94 @@ mod tests {
     #[test]
     fn the_engine_reports_its_queue_and_has_no_pid_before_it_starts() {
         let dir = temp_dir("accessors");
-        let engine = NfqwsEngine::new("/usr/bin/false", &dir, &dir, DEFAULT_QUEUE);
+        let engine = engine(&dir);
         assert_eq!(engine.queue(), DEFAULT_QUEUE);
         assert_eq!(engine.pid(), None);
         assert!(engine.output_tail().is_empty());
+        assert!(engine.capture.is_none(), "nothing was installed");
+        assert!(engine.degraded.is_none(), "nothing was reported");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
-    async fn stopping_an_engine_that_never_started_succeeds() {
-        let dir = temp_dir("stop-idle");
-        let mut engine = NfqwsEngine::new("/usr/bin/false", &dir, &dir, DEFAULT_QUEUE);
-        engine.stop().await.expect("nothing to release");
+    async fn a_missing_asset_is_refused_before_any_privileged_step() {
+        // Staging runs before the capture rule is installed and before the process is launched, so a
+        // strategy whose files are not in the catalog fails as an asset problem. The distinction
+        // matters to the user: "this strategy's hostlist is missing from the catalog" is actionable,
+        // "the engine could not be elevated" is not.
+        let dir = temp_dir("staging-first");
+        let mut engine = engine(&dir);
+        let config = argv_config_with(
+            CompileTarget::NfqwsArgv,
+            &["--hostlist=list-general.txt"],
+            neko_domain::WindowSpec::default(),
+            vec![asset("list-general.txt", b"1.2.3.4\n")],
+        );
+        let error = engine.start(config).await.expect_err("must refuse");
+        assert_eq!(error.code, ErrorCode::ZapretAssetMissing);
+        assert!(error.message.contains("list-general.txt"), "{error:?}");
+        assert_eq!(engine.pid(), None, "nothing was spawned");
+        assert!(engine.capture.is_none(), "no rule was installed");
         assert_eq!(engine.health().await, ZapretEngineHealth::Stopped);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
-    async fn a_missing_run_directory_is_refused_before_the_engine_is_spawned() {
-        // The asset names in the argv are relative, so starting without the run directory would
-        // produce an engine that cannot open any hostlist it was handed.
-        let dir = temp_dir("no-run-dir");
-        let missing = dir.join("absent");
-        let mut engine = NfqwsEngine::new("/usr/bin/false", &dir, &missing, DEFAULT_QUEUE);
-        let error = engine
-            .start(argv_config(CompileTarget::NfqwsArgv, &[]))
-            .await
-            .expect_err("a missing run directory is refused");
+    async fn the_engine_kind_is_checked_before_anything_is_staged() {
+        // A configuration built for the Windows engine names assets this host has no reason to
+        // write, so the refusal has to come first — otherwise a wiring bug would leave files in the
+        // run directory and only then report itself.
+        let dir = temp_dir("kind-first");
+        let mut engine = engine(&dir);
+        let config = argv_config_with(
+            CompileTarget::WinwsArgv,
+            &["--wf-tcp=443"],
+            neko_domain::WindowSpec::default(),
+            vec![asset("list-general.txt", b"1.2.3.4\n")],
+        );
+        let error = engine.start(config).await.expect_err("must refuse");
         assert_eq!(error.code, ErrorCode::InvalidArgument);
-        assert!(error.message.contains("run directory"), "{error:?}");
-        assert_eq!(engine.pid(), None, "nothing was spawned");
+        assert!(error.message.contains("nfqws argv"), "{error:?}");
+        assert!(!dir.join("run").exists(), "nothing was staged");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_degraded_reason_says_what_is_missing_and_what_it_costs() {
+        // The engine really does start in this case, so the reason has to read as a consequence
+        // rather than as a validation failure: the fix is to author a window, not to fix a bug.
+        let reason = no_capture_window();
+        assert!(reason.contains("capture window"), "{reason}");
+        assert!(reason.contains("nothing feeds"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn stopping_an_engine_that_never_started_succeeds() {
+        // The rule is removed on every stop, including the stops that had nothing to kill, because
+        // `health` can reap a dead child without going through this function. That makes "nothing to
+        // remove" the normal case here, and it must stay a success: a `Disable` after a crash is not
+        // an error.
+        let dir = temp_dir("stop-idle");
+        let mut engine = engine(&dir);
+        engine.stop().await.expect("nothing to release");
+        assert_eq!(engine.health().await, ZapretEngineHealth::Stopped);
+        assert!(engine.capture.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn staging_creates_the_run_directory_the_engine_is_launched_in() {
+        // `nfqws` resolves the asset names in its argv against its working directory and never reads
+        // `EXEDIR`, so the run directory has to exist before the process does. It is created by the
+        // staging step, which is why a strategy with no assets still gets one.
+        let dir = temp_dir("run-dir");
+        let run = dir.join("run");
+        assert!(!run.exists());
+        crate::zapret::assets::materialise(&[], &dir.join("assets"), &run).expect("stage nothing");
+        assert!(
+            run.is_dir(),
+            "the engine has a working directory to be launched in"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

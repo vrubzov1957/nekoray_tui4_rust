@@ -48,10 +48,12 @@ mod linux {
     impl HostEngine {
         /// Build the engine around the binary `info` resolved.
         ///
-        /// The engine's run directory is *not* created here. `nfqws` resolves the asset names in its
-        /// argv against its working directory, and materialising those assets is a separate slice;
-        /// creating an empty directory would let the engine start and then fail to open every
-        /// hostlist it was handed, which is a worse failure than refusing up front.
+        /// The run directory is *not* created here, and deliberately not: it is created by the
+        /// staging step inside `start`, which fills it at the same time. A directory created at
+        /// construction would be one the engine could be launched into while it still held the
+        /// *previous* strategy's files — or none at all — and `nfqws` would then fail to open every
+        /// hostlist it was handed. Staging and the directory therefore have one owner and one
+        /// moment.
         ///
         /// # Errors
         ///
@@ -64,6 +66,7 @@ mod linux {
             info: &ZapretEngineInfo,
             runtime_dir: &Path,
             run_dir: PathBuf,
+            assets_dir: PathBuf,
         ) -> Result<Self, PublicError> {
             if let Some(error) = info.unavailable_error() {
                 return Err(error);
@@ -78,7 +81,13 @@ mod linux {
                 ));
             }
             Ok(Self {
-                inner: NfqwsEngine::new(&info.path, runtime_dir, run_dir, DEFAULT_QUEUE),
+                inner: NfqwsEngine::new(
+                    &info.path,
+                    runtime_dir,
+                    run_dir,
+                    assets_dir,
+                    DEFAULT_QUEUE,
+                ),
             })
         }
     }
@@ -141,6 +150,7 @@ mod pending {
             info: &ZapretEngineInfo,
             _runtime_dir: &Path,
             _run_dir: PathBuf,
+            _assets_dir: PathBuf,
         ) -> Result<Self, PublicError> {
             let step = if cfg!(target_os = "macos") {
                 "the macOS raw-tier engine (`zapretd`) arrives in bootstrap step Z4"
