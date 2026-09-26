@@ -1,99 +1,456 @@
-//! `zapretd` TOML backend: [`ZapretStrategySpec`] in, a loadable strategy file out.
+//! The strategy compiler: a [`ZapretStrategySpec`] in, an engine-shaped configuration out.
 //!
-//! `zapretd` (`naladwepo/zapret-for-mac`) reads its strategies from TOML files, and the shape of
-//! those files is a hard contract rather than a convention: its loader is
-//! `github.com/BurntSushi/toml` and `internal/strategy/load.go` inspects `MetaData.Undecoded()`,
-//! so **any key the Go structs do not declare makes the file fail to load**. This module therefore
-//! writes exactly the declared schema and nothing else, and a unit test in this file guards that
-//! property by asserting the emitted key set against a transcription of the consumer's schema.
+//! This is the output half of the zapret track (handbook §11.2). It is a **pure function**: it
+//! never touches the filesystem, never starts a process and never consults the environment. Writing
+//! the TOML document, materialising the assets and spawning the engine are the supervisor's job
+//! (handbook §11.4), and keeping that boundary sharp is what makes every rule below testable
+//! without a root shell or a real DPI middlebox.
 //!
-//! # The projection is lossy, and that is recorded rather than hidden
+//! # Three targets, two shapes
 //!
-//! The TOML schema is narrower than the IR in two places, both of them the consumer's own design
-//! decisions rather than mistakes on our side:
+//! | [`CompileTarget`] | Platform | Shape | Engine |
+//! |---|---|---|---|
+//! | [`CompileTarget::WinwsArgv`] | Windows | argv | `winws` (Windivert) |
+//! | [`CompileTarget::NfqwsArgv`] | Linux | argv | `nfqws` (nfqueue) |
+//! | [`CompileTarget::ZapretdToml`] | macOS | TOML | `zapretd` |
 //!
-//! | IR | Schema | What happens |
-//! |---|---|---|
-//! | [`FakePayloads::tls`]/[`http`](FakePayloads::http)/[`quic`](FakePayloads::quic) hold every value the source passed | [`FakeSpec`] keeps one `String` per kind | the last value wins, matching the reference `batconv`; the count and the dropped values go into [`CompiledToml::losses`] |
-//! | [`FakePayloads::unknown`] | no key at all | dropped, and recorded in [`CompiledToml::losses`] |
+//! `winws` and `nfqws` are the same upstream source built against different capture layers
+//! (`bol-van/zapret`, `nfq/nfqws.c`), so they share one argv backend that differs in exactly one
+//! place: the capture window. On Windows it is `--wf-tcp`/`--wf-udp`; on Linux those flags do not
+//! exist at all (`#ifdef __CYGWIN__`) and the window is an nftables rule the supervisor installs,
+//! with `--qnum` selecting the queue. The window is therefore emitted for
+//! [`CompileTarget::WinwsArgv`] only — and it is **not** silently dropped for
+//! [`CompileTarget::NfqwsArgv`], which is why [`CompiledArgv`] documents the handover explicitly.
 //!
-//! Everything else round-trips. A strategy whose projection dropped nothing reports
-//! `losses.is_empty()`, so a caller can tell "the engine can do exactly this" from "the engine can
-//! do something close to this" without diffing TOML.
+//! # Every incompatibility at once, never just the first
+//!
+//! [`compile`] returns *all* the fields a target cannot express, because the caller — not the
+//! compiler — decides whether that is fatal (handbook §11.2). A caller cannot make that decision
+//! from a truncated list, so the compiler never stops at the first problem. [`CompileError`] is the
+//! fatal channel and carries no configuration; the non-fatal channel is `dropped`, which lives on
+//! the payload and exists because some targets are *routinely* narrower than the IR (see below).
+//!
+//! # Why `dropped` exists at all
+//!
+//! Handbook §11.2 models `Result<CompiledZapretConfig, CompileError>` with no room for "compiled,
+//! but not exactly what you asked for". The `zapretd` TOML schema needs that room: it is narrower
+//! than the IR in two places, and the narrowing is *routine* rather than exotic — 10 of the 21
+//! strategies in the golden corpus hit it. Treating those as fatal would refuse most of the shipped
+//! catalog, so they are reported on the success path instead. That is also what handbook §9.3
+//! ("`Enable` never degrades silently") requires: a strategy that will run *almost* as written is
+//! still something the user has to be told about. See `docs/architecture/zapret-bootstrap-z3.md`.
+//!
+//! # The TOML schema is a hard contract, not a convention
+//!
+//! `zapretd` (`naladwepo/zapret-for-mac`) loads strategies with `github.com/BurntSushi/toml`, and
+//! `internal/strategy/load.go` inspects `MetaData.Undecoded()`: **any key its Go structs do not
+//! declare makes the file fail to load**. The mirrors at the bottom of this file therefore write
+//! exactly the declared schema and nothing else, and a unit test asserts the emitted key set
+//! against a second, independent transcription of the consumer's schema.
 //!
 //! # Refusing beats emitting something that means something else
 //!
-//! Three things in the IR have no representation at all, and the compiler returns
-//! [`ErrorCode::ZapretIncompatibleField`] rather than writing a file that silently does less than
-//! the user asked for (handbook §11.2):
+//! Where a target genuinely cannot express a technique the compiler reports an
+//! [`IncompatibleField`] rather than emitting a configuration that quietly does less. The set of
+//! such techniques is **target-specific**, which is the point of [`CompileTarget`]:
 //!
-//! - [`Technique::Unknown`] — the forward-compatibility escape hatch. `zapretd` resolves `op` names
-//!   through a registry (`internal/desync/registry.go`), so an unrecognised name is a load failure.
-//! - [`Technique::Tamper`] — bare. `zapretd`'s `checkOpNeeds` rejects a `tamper` op with no knob in
-//!   its `mod` map, and IR v1 has no home for those knobs.
-//! - A [`Technique::WsSize`] whose size or scale is outside the range the loader parses, a
-//!   `badseq_increment` that does not fit the schema's `int32`, and a `host_mod` key that
-//!   `hostfakesplit` does not read.
-//!
-//! # What the IR cannot reach, and why that is not a gap here
-//!
-//! `neko-import` already refuses the `winws` flags whose knobs IR v1 does not model
-//! (`--dpi-desync-fakedsplit-mod`, `--dpi-desync-udplen-increment`, `--dpi-desync-ipfrag-pos-*`,
-//! `--wssize-cutoff`, …). Those knobs therefore cannot arrive here, which is why this module has no
-//! refusal for them: adding one would be dead code pretending to be a safety net.
+//! | IR | `zapretd` TOML | `winws`/`nfqws` argv |
+//! |---|---|---|
+//! | [`Technique::Tamper`] | refused — `checkOpNeeds` rejects a `tamper` op with no mod key | `--dpi-desync=tamper`, a real mode |
+//! | [`Technique::Unknown`] | refused — `zapretd` resolves `op` through a registry | passed through, and a `dpi-desync` escape hatch becomes a real mode |
+//! | [`Technique::Block`] | `block`, a registered op | refused — blocking is an nftables rule, not a desync mode |
+//! | [`Technique::TlsRec`] | `tlsrec`, a registered op | refused — `tlsrec` is a `tpws` feature, absent from `desync.c` |
+//! | multi-valued fake payloads | collapsed to one per kind, reported in `dropped` | all of them, as repeated flags |
 //!
 //! # Asset names are file names on purpose
 //!
-//! [`AssetRef::name`] is written into the TOML verbatim, because that is the only spelling the
-//! loader accepts: it resolves a fake value against its `FakesDir` and hard-errors when the file is
-//! missing. Nothing here touches the filesystem — materialising the assets under their names is the
-//! engine supervisor's job, not the compiler's. The path-traversal rule of handbook §23 still holds:
-//! `neko-import` only ever puts a validated plain file name into [`AssetRef::name`], and
-//! [`crate::zapret::compiler`] never joins it with a directory.
+//! [`AssetRef::name`] goes into the configuration verbatim, because that is the only spelling the
+//! engines accept: `zapretd` resolves a fake value against its `FakesDir` and hard-errors when the
+//! file is missing, and `nfqws` resolves a relative path against its executable directory. Nothing
+//! here touches the filesystem — materialising the assets under their names, and running the engine
+//! where those names resolve, is the supervisor's job. The path-traversal rule of handbook §23 still
+//! holds: `neko-import` only ever puts a validated plain file name into [`AssetRef::name`], and this
+//! module never joins it with a directory.
 
 use neko_domain::{
     AssetRef, ErrorCode, FakePayload, FakePayloads, FilterSet, Fooling, IpIdMode, PortSpec, Proto,
-    PublicError, StrategyProvenance, Technique, ZapretProfile, ZapretStrategySpec,
+    PublicError, RawEngineKind, StrategyProvenance, Technique, WindowSpec as DomainWindow,
+    ZapretProfile, ZapretStrategySpec,
 };
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fmt;
 
-/// A compiled `zapretd` strategy file, plus the record of what the schema could not carry.
+// =============================================================================================
+// The compiler's contract (handbook §11.2)
+// =============================================================================================
+
+/// Which engine a spec is being compiled for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CompileTarget {
+    /// Windows: `winws`, argv-shaped. The Windivert capture window travels in `--wf-tcp`/`--wf-udp`.
+    WinwsArgv,
+    /// Linux: `nfqws`, argv-shaped. The capture window is an nftables rule the supervisor installs,
+    /// so it is deliberately absent from the argv — see [`CompiledArgv`].
+    NfqwsArgv,
+    /// macOS: a `zapretd` strategy TOML document.
+    ZapretdToml,
+}
+
+impl CompileTarget {
+    /// The engine this target feeds.
+    ///
+    /// The correspondence is 1:1 by decision, not by coincidence (ADR-0027): a target that did not
+    /// name a distinct engine would make "which backend runs this?" a second, drifting mapping.
+    #[must_use]
+    pub const fn engine(self) -> RawEngineKind {
+        match self {
+            Self::WinwsArgv => RawEngineKind::Winws,
+            Self::NfqwsArgv => RawEngineKind::Nfqws,
+            Self::ZapretdToml => RawEngineKind::Zapretd,
+        }
+    }
+
+    /// `true` when the target is fed a command line rather than a document.
+    #[must_use]
+    pub const fn is_argv(self) -> bool {
+        matches!(self, Self::WinwsArgv | Self::NfqwsArgv)
+    }
+}
+
+/// A field a [`CompileTarget`] cannot express.
+///
+/// `profile` locates the field as `<strategy> / profile <n> (<name>)`, because a report is also
+/// shown outside the strategy it came from (a catalog-wide "which strategies can run here?" view),
+/// where a bare profile name would be ambiguous. `op` is `<index> (<label>)` and is **empty** for a
+/// profile-level field such as a port filter. `reason` says what the target cannot do and, where one
+/// exists, what it accepts instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncompatibleField {
+    /// `<strategy> / profile <n> (<name>)`.
+    pub profile: String,
+    /// `<index> (<label>)`, or empty for a profile-level field.
+    pub op: String,
+    /// What the target cannot express, in the terms of the knob at fault.
+    pub reason: String,
+}
+
+impl fmt::Display for IncompatibleField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.op.is_empty() {
+            write!(f, "{}: {}", self.profile, self.reason)
+        } else {
+            write!(f, "{}, op {}: {}", self.profile, self.op, self.reason)
+        }
+    }
+}
+
+/// Why a spec could not be compiled at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompileError {
+    /// **Every** field this target cannot express, not just the first one found.
+    pub incompatible: Vec<IncompatibleField>,
+    /// Set when the failure is a defect in this module rather than anything about the input — the
+    /// only case being a TOML document that will not serialise, which would mean a mirror below has
+    /// become unserialisable. Kept separate so the caller can answer `500` rather than `422`.
+    pub internal: Option<String>,
+}
+
+impl CompileError {
+    /// A refusal caused by the input.
+    #[must_use]
+    fn refused(incompatible: Vec<IncompatibleField>) -> Self {
+        Self {
+            incompatible,
+            internal: None,
+        }
+    }
+
+    /// A defect in this module.
+    fn internal(detail: impl Into<String>) -> Self {
+        Self {
+            incompatible: Vec::new(),
+            internal: Some(detail.into()),
+        }
+    }
+
+    /// The fields the target could not express. Empty for a defect.
+    #[must_use]
+    pub fn fields(&self) -> &[IncompatibleField] {
+        &self.incompatible
+    }
+}
+
+impl fmt::Display for CompileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(internal) = &self.internal {
+            return write!(f, "the strategy compiler is defective: {internal}");
+        }
+        write!(
+            f,
+            "{} field(s) this engine cannot express",
+            self.incompatible.len()
+        )?;
+        for field in &self.incompatible {
+            write!(f, "; {field}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for CompileError {}
+
+impl From<CompileError> for PublicError {
+    fn from(error: CompileError) -> Self {
+        if let Some(internal) = error.internal {
+            return Self::new(
+                ErrorCode::Internal,
+                "the strategy compiler could not render this strategy",
+            )
+            .detail(internal);
+        }
+        let detail = error
+            .incompatible
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ");
+        Self::new(
+            ErrorCode::ZapretIncompatibleField,
+            format!(
+                "this strategy cannot be expressed for the selected engine: {} field(s)",
+                error.incompatible.len()
+            ),
+        )
+        .detail(detail)
+    }
+}
+
+/// What a target produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompiledZapretConfig {
+    /// A command line, **without** the engine's own path: the supervisor prepends that, together
+    /// with the process-level flags a strategy has no opinion about (`--qnum`, `--daemon`,
+    /// `--pidfile`, `--user`).
+    Argv(CompiledArgv),
+    /// A ready `zapretd` strategy document. The compiler does not write it to disk — that is the
+    /// supervisor's job (handbook §11.4).
+    Toml(CompiledToml),
+}
+
+impl CompiledZapretConfig {
+    /// The target this configuration was produced for.
+    #[must_use]
+    pub const fn target(&self) -> CompileTarget {
+        match self {
+            Self::Argv(compiled) => compiled.target,
+            Self::Toml(_) => CompileTarget::ZapretdToml,
+        }
+    }
+
+    /// `true` when the engine will run exactly what the IR says.
+    #[must_use]
+    pub fn is_lossless(&self) -> bool {
+        match self {
+            Self::Argv(compiled) => compiled.is_lossless(),
+            Self::Toml(compiled) => compiled.is_lossless(),
+        }
+    }
+
+    /// The fields this target could not express even though it produced a usable configuration.
+    #[must_use]
+    pub fn dropped(&self) -> &[IncompatibleField] {
+        match self {
+            Self::Argv(compiled) => &compiled.dropped,
+            Self::Toml(compiled) => &compiled.dropped,
+        }
+    }
+}
+
+/// A compiled command line, plus the record of what the target could not carry.
+///
+/// # The window is not in here on Linux, and that is not a drop
+///
+/// `--wf-tcp`/`--wf-udp`/`--wf-l3`/`--wf-raw` are Windows-only in `nfq/nfqws.c` (`#ifdef
+/// __CYGWIN__`). On Linux the capture window is a firewall rule of the form
+/// `... queue num $QNUM bypass`, and `--qnum` — not a `--wf-*` flag — selects the queue. A caller
+/// running this argv must therefore build the window rule from the same
+/// [`ZapretStrategySpec::window`] the compiler read. The compiler cannot express that rule as argv,
+/// so it does not pretend to, and the window never becomes a `dropped` entry either: nothing was
+/// lost, it changed hands.
+///
+/// # Asset names resolve against the engine's working directory
+///
+/// Fake payloads, hostlists and ipsets travel as plain file names (see the module docs). The caller
+/// must run the engine from — or point its executable directory at — the directory where those names
+/// were materialised, or the engine will fail to find them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledArgv {
+    /// Which argv target produced this, so the caller knows which engine to run.
+    pub target: CompileTarget,
+    /// The strategy's own flags, in a stable order. No program name, no process-level flags.
+    pub argv: Vec<OsString>,
+    /// One entry per knob the target could not express. Empty when the projection was lossless.
+    pub dropped: Vec<IncompatibleField>,
+}
+
+impl CompiledArgv {
+    /// `true` when the projection dropped nothing.
+    #[must_use]
+    pub fn is_lossless(&self) -> bool {
+        self.dropped.is_empty()
+    }
+}
+
+/// A compiled `zapretd` strategy document, plus the record of what the schema could not carry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledToml {
     /// The TOML document, ready to be written next to the other strategy files.
     pub toml: String,
-    /// One line per knob the schema could not express, naming the strategy, the profile and the op.
-    /// Empty when the projection was lossless.
-    pub losses: Vec<String>,
+    /// One entry per knob the schema could not express. Empty when the projection was lossless.
+    pub dropped: Vec<IncompatibleField>,
 }
 
 impl CompiledToml {
     /// `true` when the projection dropped nothing, so the engine will run exactly what the IR says.
     #[must_use]
     pub fn is_lossless(&self) -> bool {
-        self.losses.is_empty()
+        self.dropped.is_empty()
     }
 }
 
-/// Compile `spec` into a `zapretd` strategy file.
+/// Compile `spec` for `target`.
 ///
 /// # Errors
 ///
-/// Returns [`ErrorCode::ZapretIncompatibleField`] when the spec carries a technique or a knob the
-/// `zapretd` schema cannot express; the message names the strategy, the profile and the op, and the
-/// detail says which knob is at fault and what the schema accepts instead. Returns
-/// [`ErrorCode::Internal`] if the compiled document cannot be serialised, which would be a bug in
-/// this module rather than anything about the input.
-pub fn to_toml(spec: &ZapretStrategySpec) -> Result<CompiledToml, PublicError> {
-    let mut losses = Vec::new();
-    let mut profiles = Vec::with_capacity(spec.profiles.len());
-    for (index, profile) in spec.profiles.iter().enumerate() {
-        profiles.push(compile_profile(spec, index, profile, &mut losses)?);
+/// Returns [`CompileError`] when the target cannot express something in `spec`. The error carries
+/// **all** such fields, not the first one, so a caller can decide refuse-versus-warn on the complete
+/// picture. A successful result may still carry [`CompiledZapretConfig::dropped`] when the target
+/// can run the strategy but not exactly as written.
+pub fn compile(
+    spec: &ZapretStrategySpec,
+    target: CompileTarget,
+) -> Result<CompiledZapretConfig, CompileError> {
+    let mut report = Report::default();
+    let payload = match target {
+        CompileTarget::ZapretdToml => {
+            let file = compile_toml(spec, &mut report);
+            if !report.fatal.is_empty() {
+                return Err(CompileError::refused(report.fatal));
+            }
+            let toml = toml::to_string(&file)
+                .map_err(|error| CompileError::internal(error.to_string()))?;
+            CompiledZapretConfig::Toml(CompiledToml {
+                toml,
+                dropped: report.dropped,
+            })
+        }
+        CompileTarget::WinwsArgv | CompileTarget::NfqwsArgv => {
+            let argv = compile_argv(spec, target, &mut report);
+            if !report.fatal.is_empty() {
+                return Err(CompileError::refused(report.fatal));
+            }
+            CompiledZapretConfig::Argv(CompiledArgv {
+                target,
+                argv,
+                dropped: report.dropped,
+            })
+        }
+    };
+    Ok(payload)
+}
+
+// =============================================================================================
+// Shared reporting
+// =============================================================================================
+
+/// What the compiler found on its way through a spec.
+///
+/// `fatal` makes [`compile`] fail; `dropped` rides along with a usable configuration. Keeping them
+/// apart is what lets a target be "narrower than the IR" without being "unable to run it".
+#[derive(Debug, Default)]
+struct Report {
+    fatal: Vec<IncompatibleField>,
+    dropped: Vec<IncompatibleField>,
+}
+
+impl Report {
+    fn fatal(&mut self, field: IncompatibleField) {
+        self.fatal.push(field);
     }
 
-    let file = File {
+    fn drop_field(&mut self, field: IncompatibleField) {
+        self.dropped.push(field);
+    }
+}
+
+/// Returned by a knob reader *after* it has already recorded the refusal in the [`Report`].
+///
+/// It carries no payload on purpose: the reason is in the report, and a second copy here would be a
+/// second thing to keep in sync. Its only job is to let callers propagate with `?`, which keeps a
+/// reader that can refuse from having to hand back `Option<Option<T>>` — three states (absent, set,
+/// refused) squeezed into a type that names only two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Refused;
+
+/// Where a field sits, so a report can point at it instead of at the whole strategy.
+#[derive(Debug, Clone, Copy)]
+struct ProfileAt<'a> {
+    strategy: &'a str,
+    index: usize,
+    name: &'a str,
+}
+
+impl ProfileAt<'_> {
+    /// A field-level report. `op` is empty for a profile-level field.
+    fn field(&self, op: &str, reason: impl Into<String>) -> IncompatibleField {
+        IncompatibleField {
+            profile: format!("{} / profile {} ({})", self.strategy, self.index, self.name),
+            op: op.to_owned(),
+            reason: reason.into(),
+        }
+    }
+
+    fn fatal(&self, report: &mut Report, op: &str, reason: impl Into<String>) {
+        report.fatal(self.field(op, reason));
+    }
+
+    fn drop_field(&self, report: &mut Report, op: &str, reason: impl Into<String>) {
+        report.drop_field(self.field(op, reason));
+    }
+}
+
+/// How an op is named in a report.
+fn op_label(technique: &Technique) -> &'static str {
+    match technique {
+        Technique::Tamper => "tamper",
+        Technique::Unknown { .. } => "unknown",
+        other => op_name(other).unwrap_or("unknown"),
+    }
+}
+
+/// `<index> (<label>)` for a report, or an empty string at profile level.
+fn op_at(index: usize, technique: &Technique) -> String {
+    format!("{index} ({})", op_label(technique))
+}
+
+// =============================================================================================
+// The `zapretd` TOML backend
+// =============================================================================================
+
+fn compile_toml(spec: &ZapretStrategySpec, report: &mut Report) -> File {
+    let mut profiles = Vec::with_capacity(spec.profiles.len());
+    for (index, profile) in spec.profiles.iter().enumerate() {
+        let at = ProfileAt {
+            strategy: &spec.name,
+            index,
+            name: &profile.name,
+        };
+        profiles.push(compile_profile(profile, at, report));
+    }
+
+    File {
         name: spec.name.clone(),
         description: spec.description.clone().unwrap_or_default(),
         source: source_of(spec),
@@ -102,29 +459,10 @@ pub fn to_toml(spec: &ZapretStrategySpec) -> Result<CompiledToml, PublicError> {
             udp: port_tokens(&spec.window.udp),
         },
         profile: profiles,
-    };
-
-    let toml = toml::to_string(&file).map_err(|error| {
-        PublicError::new(
-            ErrorCode::Internal,
-            format!("could not render strategy {:?} as TOML", spec.name),
-        )
-        .detail(error.to_string())
-    })?;
-
-    Ok(CompiledToml { toml, losses })
+    }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Profiles
-// ---------------------------------------------------------------------------------------------
-
-fn compile_profile(
-    spec: &ZapretStrategySpec,
-    index: usize,
-    profile: &ZapretProfile,
-    losses: &mut Vec<String>,
-) -> Result<ProfileSpec, PublicError> {
+fn compile_profile(profile: &ZapretProfile, at: ProfileAt<'_>, report: &mut Report) -> ProfileSpec {
     // `winws` gates `--dpi-desync-any-protocol` on the whole profile while the schema carries it per
     // op. `neko-import` refuses a profile whose flag no op can carry, and copies the flag onto every
     // op that has the field — so "some op carries it" is exactly the profile's value, and spreading
@@ -133,25 +471,20 @@ fn compile_profile(
     let any_protocol = profile.ops.iter().any(Technique::any_protocol);
 
     let mut ops = Vec::with_capacity(profile.ops.len());
-    for (op_index, technique) in profile.ops.iter().enumerate() {
-        ops.push(compile_op(
-            spec,
-            index,
-            op_index,
-            technique,
-            any_protocol,
-            losses,
-        )?);
+    for (index, technique) in profile.ops.iter().enumerate() {
+        if let Ok(op) = compile_op(technique, any_protocol, at, index, report) {
+            ops.push(op);
+        }
     }
 
-    Ok(ProfileSpec {
+    ProfileSpec {
         name: profile.name.clone(),
         cutoff: profile.cutoff.clone(),
         start: None,
         on_unsupported: None,
         filter: compile_filter(&profile.filter),
         ops,
-    })
+    }
 }
 
 fn compile_filter(filter: &FilterSet) -> FilterSpec {
@@ -175,72 +508,34 @@ fn compile_filter(filter: &FilterSet) -> FilterSpec {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Ops
-// ---------------------------------------------------------------------------------------------
-
-/// Where an op sits, so a refusal can point at it instead of at the whole strategy.
-#[derive(Debug, Clone, Copy)]
-struct OpAt<'a> {
-    strategy: &'a str,
-    profile: usize,
-    op: usize,
-    name: &'a str,
-}
-
-impl OpAt<'_> {
-    /// A refusal: the IR says something this engine's schema cannot say.
-    fn refuse(self, detail: impl fmt::Display) -> PublicError {
-        PublicError::new(
-            ErrorCode::ZapretIncompatibleField,
-            format!(
-                "strategy {:?}, profile {}, op {} ({}): zapretd cannot express this strategy",
-                self.strategy, self.profile, self.op, self.name
-            ),
-        )
-        .detail(detail.to_string())
-    }
-}
-
-impl fmt::Display for OpAt<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}: profile {}, op {} ({})",
-            self.strategy, self.profile, self.op, self.name
-        )
-    }
-}
-
 fn compile_op(
-    spec: &ZapretStrategySpec,
-    profile_index: usize,
-    op_index: usize,
     technique: &Technique,
     any_protocol: bool,
-    losses: &mut Vec<String>,
-) -> Result<OpSpec, PublicError> {
-    let at = OpAt {
-        strategy: &spec.name,
-        profile: profile_index,
-        op: op_index,
-        name: op_label(technique),
+    at: ProfileAt<'_>,
+    index: usize,
+    report: &mut Report,
+) -> Result<OpSpec, Refused> {
+    let op = op_at(index, technique);
+    let Some(name) = op_name(technique) else {
+        at.fatal(
+            report,
+            &op,
+            match technique {
+                Technique::Unknown { key, value } => format!(
+                    "{key}={value} has no op in zapretd's registry, and its loader rejects an op \
+                     name it does not know; this strategy needs an engine the IR cannot target yet"
+                ),
+                _ => "a bare tamper op would forward the request unchanged, and IR v1 has no home \
+                      for the mod keys that would make it do something"
+                    .to_owned(),
+            },
+        );
+        return Err(Refused);
     };
-    let name = op_name(technique).ok_or_else(|| {
-        at.refuse(match technique {
-            Technique::Unknown { key, value } => format!(
-                "{key}={value} has no op in zapretd's registry, and its loader rejects an op name it \
-                 does not know; this strategy needs an engine the IR cannot target yet"
-            ),
-            _ => "a bare tamper op would forward the request unchanged, and IR v1 has no home for \
-                  the mod keys that would make it do something"
-                .to_owned(),
-        })
-    })?;
 
-    let mut op = OpSpec::new(name, any_protocol);
-    apply_knobs(&mut op, technique, at, losses)?;
-    Ok(op)
+    let mut spec = OpSpec::new(name, any_protocol);
+    apply_knobs(&mut spec, technique, at, &op, report)?;
+    Ok(spec)
 }
 
 /// The `zapretd` op spelling for a technique, or `None` when the registry has no such op.
@@ -271,21 +566,14 @@ fn op_name(technique: &Technique) -> Option<&'static str> {
     })
 }
 
-/// How an op is named in a refusal or a loss line.
-fn op_label(technique: &Technique) -> &'static str {
-    match technique {
-        Technique::Tamper => "tamper",
-        Technique::Unknown { .. } => "unknown",
-        other => op_name(other).unwrap_or("unknown"),
-    }
-}
-
+/// Fill the schema op from the IR technique. `Err` means a fatal field was recorded.
 fn apply_knobs(
     op: &mut OpSpec,
     technique: &Technique,
-    at: OpAt<'_>,
-    losses: &mut Vec<String>,
-) -> Result<(), PublicError> {
+    at: ProfileAt<'_>,
+    label: &str,
+    report: &mut Report,
+) -> Result<(), Refused> {
     match technique {
         // The `fake` family: the blob table, plus the knobs that only mean something beside it.
         Technique::Fake {
@@ -299,8 +587,8 @@ fn apply_knobs(
             op.repeats = *repeats;
             op.fooling = fooling_tokens(fooling);
             op.tls_mod.clone_from(tls_mod);
-            op.badseq_increment = badseq_token(*badseq_increment, at)?;
-            op.fake = fake_spec(fake, at, losses)?;
+            op.badseq_increment = badseq_token(*badseq_increment, at, label, report)?;
+            op.fake = fake_spec(fake, at, label, report)?;
         }
         // Neither of these carries a knob: the op name is the whole meaning, so only the repeat count
         // survives.
@@ -319,7 +607,7 @@ fn apply_knobs(
         } => {
             op.repeats = *repeats;
             op.fooling = fooling_tokens(fooling);
-            op.badseq_increment = badseq_token(*badseq_increment, at)?;
+            op.badseq_increment = badseq_token(*badseq_increment, at, label, report)?;
             op.pattern.clone_from(pattern);
             op.pos.clone_from(split_pos);
         }
@@ -331,7 +619,7 @@ fn apply_knobs(
         } => {
             op.repeats = *repeats;
             op.fooling = fooling_tokens(fooling);
-            op.r#mod = host_mod_table(host_mod.as_deref(), at)?;
+            op.r#mod = host_mod_table(host_mod.as_deref(), at, label, report)?;
         }
         Technique::Multisplit {
             split_pos,
@@ -359,17 +647,24 @@ fn apply_knobs(
         | Technique::IpFrag2
         | Technique::HopByHop
         | Technique::DestOpt => {}
-        Technique::WsSize { size, shift } => op.wssize = Some(wssize_token(*size, *shift, at)?),
+        Technique::WsSize { size, shift } => {
+            op.wssize = Some(wssize_token(
+                *size,
+                *shift,
+                WsSizeBound::Zapretd,
+                at,
+                label,
+                report,
+            )?);
+        }
         Technique::IpId { mode } => op.mode = Some(ip_id_token(*mode).to_owned()),
         // Refused before this point, because the op name itself is unusable.
-        Technique::Tamper | Technique::Unknown { .. } => {
-            return Err(at.refuse("this op has no zapretd spelling"));
-        }
+        Technique::Tamper | Technique::Unknown { .. } => return Err(Refused),
     }
     Ok(())
 }
 
-/// `zero` or `seq`; the IR has no variant for the schema's other three modes.
+/// `zero` or `seq`; the IR has no variant for the engine's other two modes.
 fn ip_id_token(mode: IpIdMode) -> &'static str {
     match mode {
         IpIdMode::Zero => "zero",
@@ -377,40 +672,86 @@ fn ip_id_token(mode: IpIdMode) -> &'static str {
     }
 }
 
-/// `"<size>[:<scale>]"`, bounded the way the loader bounds it.
+/// How tightly a `wssize` value is bounded.
 ///
-/// `parseWSSize` accepts a size up to 65535 and a scale up to 255, and `checkOpNeeds` rejects a zero
-/// size because the op would then leave the window alone. All three are refusals here so the failure
-/// names the strategy rather than a TOML file the user never wrote.
-fn wssize_token(size: u32, shift: Option<u32>, at: OpAt<'_>) -> Result<String, PublicError> {
-    if size == 0 || size > u32::from(u16::MAX) {
-        return Err(at.refuse(format!(
-            "wssize size {size} is outside 1..=65535, which is what zapretd parses"
-        )));
+/// The two consumers disagree, and the disagreement is real rather than an oversight: `zapretd`'s
+/// `checkOpNeeds` rejects a zero size because the op would leave the window alone, while `nfqws`'s
+/// `parse_ws_scale_factor` accepts `0` (`v < 0` is its only lower bound). Encoding that as a
+/// parameter keeps each backend honest instead of picking one bound for both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WsSizeBound {
+    /// `zapretd`: size in `1..=65535`, scale in `0..=255`.
+    Zapretd,
+    /// `nfqws`: size in `0..=65535`, scale in `0..=255`.
+    Nfqws,
+}
+
+/// `"<size>[:<scale>]"`, bounded the way the named consumer bounds it.
+fn wssize_token(
+    size: u32,
+    shift: Option<u32>,
+    bound: WsSizeBound,
+    at: ProfileAt<'_>,
+    label: &str,
+    report: &mut Report,
+) -> Result<String, Refused> {
+    // Both consumers read the size as two bytes, so the conversion *is* the upper-bound check; only
+    // the lower bound differs, and `zapretd` is the one that rejects a zero size.
+    let size_ok = match bound {
+        WsSizeBound::Zapretd => size != 0 && u16::try_from(size).is_ok(),
+        WsSizeBound::Nfqws => u16::try_from(size).is_ok(),
+    };
+    if !size_ok {
+        let range = match bound {
+            WsSizeBound::Zapretd => "1..=65535",
+            WsSizeBound::Nfqws => "0..=65535",
+        };
+        at.fatal(
+            report,
+            label,
+            format!("wssize size {size} is outside {range}, which is what the engine parses"),
+        );
+        return Err(Refused);
     }
-    match shift {
-        None => Ok(size.to_string()),
-        // The loader reads the scale as one byte, so the conversion *is* the range check.
-        Some(scale) => match u8::try_from(scale) {
-            Ok(scale) => Ok(format!("{size}:{scale}")),
-            Err(_) => Err(at.refuse(format!(
-                "wssize scale {scale} is outside 0..=255, which is what zapretd parses"
-            ))),
-        },
-    }
+    let Some(scale) = shift else {
+        return Ok(size.to_string());
+    };
+    // Same trick for the scale: the conversion *is* the range check.
+    let Ok(scale) = u8::try_from(scale) else {
+        at.fatal(
+            report,
+            label,
+            format!("wssize scale {scale} is outside 0..=255, which is what the engine parses"),
+        );
+        return Err(Refused);
+    };
+    Ok(format!("{size}:{scale}"))
 }
 
 /// The schema's `badseq_increment` is an `int32`; the IR's counter is unsigned.
-fn badseq_token(value: Option<u32>, at: OpAt<'_>) -> Result<Option<i32>, PublicError> {
-    match value {
-        None => Ok(None),
-        Some(value) => i32::try_from(value).map(Some).map_err(|_| {
-            at.refuse(format!(
-                "badseq_increment {value} does not fit the schema's int32, so the engine would read a \
-                 different number"
-            ))
-        }),
-    }
+///
+/// `nfqws` reads the same knob through `parse_net32_signed`, so one bound serves both backends.
+fn badseq_token(
+    value: Option<u32>,
+    at: ProfileAt<'_>,
+    label: &str,
+    report: &mut Report,
+) -> Result<Option<i32>, Refused> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let Ok(value) = i32::try_from(value) else {
+        at.fatal(
+            report,
+            label,
+            format!(
+                "badseq_increment {value} does not fit the engine's signed 32-bit field, so it would \
+                 read a different number"
+            ),
+        );
+        return Err(Refused);
+    };
+    Ok(Some(value))
 }
 
 /// Split `--dpi-desync-hostfakesplit-mod`'s raw value into the schema's `mod` table.
@@ -420,10 +761,15 @@ fn badseq_token(value: Option<u32>, at: OpAt<'_>) -> Result<Option<i32>, PublicE
 /// `altorder` and `midhost` — a key it does not read is a load error, so it is refused here.
 /// `altorder` is additionally checked against the range the loader enforces for this op (0 or 1);
 /// the two remaining values are opaque strings.
+///
+/// The argv backend does **not** need this: it re-emits the flag verbatim. The validation exists
+/// because the TOML schema is a table with a closed key set, not because the value is suspicious.
 fn host_mod_table(
     raw: Option<&str>,
-    at: OpAt<'_>,
-) -> Result<Option<BTreeMap<String, String>>, PublicError> {
+    at: ProfileAt<'_>,
+    label: &str,
+    report: &mut Report,
+) -> Result<Option<BTreeMap<String, String>>, Refused> {
     let Some(raw) = raw else {
         return Ok(None);
     };
@@ -431,18 +777,26 @@ fn host_mod_table(
     let mut table = BTreeMap::new();
     for entry in raw.split(',').filter(|entry| !entry.is_empty()) {
         let Some((key, value)) = entry.split_once('=') else {
-            return Err(at.refuse(format!(
-                "hostfakesplit mod entry {entry:?} is not <key>=<value>"
-            )));
+            at.fatal(
+                report,
+                label,
+                format!("hostfakesplit mod entry {entry:?} is not <key>=<value>"),
+            );
+            return Err(Refused);
         };
         match key {
             "host" | "midhost" => {}
-            "altorder" => check_alt_order(value, at)?,
+            "altorder" => check_alt_order(value, at, label, report)?,
             other => {
-                return Err(at.refuse(format!(
-                    "hostfakesplit does not read the mod key {other:?}; it reads host, altorder and \
-                     midhost"
-                )));
+                at.fatal(
+                    report,
+                    label,
+                    format!(
+                        "hostfakesplit does not read the mod key {other:?}; it reads host, altorder \
+                         and midhost"
+                    ),
+                );
+                return Err(Refused);
             }
         }
         table.insert(key.to_owned(), value.to_owned());
@@ -451,84 +805,113 @@ fn host_mod_table(
     Ok(if table.is_empty() { None } else { Some(table) })
 }
 
-fn check_alt_order(value: &str, at: OpAt<'_>) -> Result<(), PublicError> {
+fn check_alt_order(
+    value: &str,
+    at: ProfileAt<'_>,
+    label: &str,
+    report: &mut Report,
+) -> Result<(), Refused> {
     // `checkAltOrder`: hostfakesplit only has orderings 0 and 1.
-    let order = value.parse::<i64>().map_err(|_| {
-        at.refuse(format!(
-            "hostfakesplit altorder {value:?} is not a number; use 0 or 1"
-        ))
-    })?;
+    let Ok(order) = value.parse::<i64>() else {
+        at.fatal(
+            report,
+            label,
+            format!("hostfakesplit altorder {value:?} is not a number; use 0 or 1"),
+        );
+        return Err(Refused);
+    };
     if (0..=1).contains(&order) {
         Ok(())
     } else {
-        Err(at.refuse(format!("hostfakesplit altorder {order} is outside 0..=1")))
+        at.fatal(
+            report,
+            label,
+            format!("hostfakesplit altorder {order} is outside 0..=1"),
+        );
+        Err(Refused)
     }
 }
 
-// ---------------------------------------------------------------------------------------------
+// =============================================================================================
 // Fake payloads
-// ---------------------------------------------------------------------------------------------
+// =============================================================================================
 
 /// Project [`FakePayloads`] onto the schema's narrower `FakeSpec`, recording what it dropped.
 ///
-/// `tls`, `http` and `quic` are a single `String` in the schema while `winws` cycles every value the
-/// source passed. The reference converter keeps the last one and writes a generated comment about
-/// the rest; this does the same, into [`CompiledToml::losses`]. `unknown` has no key at all.
+/// `tls`, `http` and `quic` are a single `String` in the schema while the engine cycles every value
+/// the source passed. The reference converter keeps the last one and writes a generated comment
+/// about the rest; this does the same, into `dropped`. `unknown` has no key at all. The argv backend
+/// has no such limit and emits every value.
 fn fake_spec(
     payloads: &FakePayloads,
-    at: OpAt<'_>,
-    losses: &mut Vec<String>,
-) -> Result<FakeSpec, PublicError> {
+    at: ProfileAt<'_>,
+    label: &str,
+    report: &mut Report,
+) -> Result<FakeSpec, Refused> {
     if !payloads.unknown.is_empty() {
-        losses.push(format!(
-            "{at}: --dpi-desync-fake-unknown was given {} value(s) ({}); the zapretd schema has no \
-             key for unknown-protocol payloads, so they were dropped",
-            payloads.unknown.len(),
-            describe_payloads(&payloads.unknown)
-        ));
+        at.drop_field(
+            report,
+            label,
+            format!(
+                "--dpi-desync-fake-unknown was given {} value(s) ({}); the zapretd schema has no key \
+                 for unknown-protocol payloads, so they were dropped",
+                payloads.unknown.len(),
+                describe_payloads(&payloads.unknown)
+            ),
+        );
     }
 
     Ok(FakeSpec {
-        tls: single_payload("tls", &payloads.tls, at, losses)?,
-        http: single_payload("http", &payloads.http, at, losses)?,
-        quic: single_payload("quic", &payloads.quic, at, losses)?,
-        discord: all_payloads(&payloads.discord, at)?,
-        stun: all_payloads(&payloads.stun, at)?,
-        unknown_udp: all_payloads(&payloads.unknown_udp, at)?,
+        tls: single_payload("tls", &payloads.tls, at, label, report)?,
+        http: single_payload("http", &payloads.http, at, label, report)?,
+        quic: single_payload("quic", &payloads.quic, at, label, report)?,
+        discord: all_payloads(&payloads.discord, at, label, report)?,
+        stun: all_payloads(&payloads.stun, at, label, report)?,
+        unknown_udp: all_payloads(&payloads.unknown_udp, at, label, report)?,
         // `syndata` is a `FakeSpec` key the reference sets from `--dpi-desync-fake-syndata`, which
         // IR v1 has no home for and `neko-import` therefore refuses. Nothing to project.
         syndata: None,
     })
 }
 
-/// A schema `String` field: the last value wins, and the rest is recorded as a loss.
+/// A schema `String` field: the last value wins, and the rest is recorded as a drop.
 fn single_payload(
     kind: &str,
     values: &[FakePayload],
-    at: OpAt<'_>,
-    losses: &mut Vec<String>,
-) -> Result<Option<String>, PublicError> {
+    at: ProfileAt<'_>,
+    label: &str,
+    report: &mut Report,
+) -> Result<Option<String>, Refused> {
     let Some((last, rest)) = values.split_last() else {
         return Ok(None);
     };
     if !rest.is_empty() {
-        losses.push(format!(
-            "{at}: --dpi-desync-fake-{kind} was given {} values ({}); the zapretd schema keeps one \
-             per op, so {} was written and {} dropped",
-            values.len(),
-            describe_payloads(values),
-            describe_payload(last),
-            describe_payloads(rest)
-        ));
+        at.drop_field(
+            report,
+            label,
+            format!(
+                "--dpi-desync-fake-{kind} was given {} values ({}); the zapretd schema keeps one per \
+                 op, so {} was written and {} dropped",
+                values.len(),
+                describe_payloads(values),
+                describe_payload(last),
+                describe_payloads(rest)
+            ),
+        );
     }
-    Ok(Some(fake_value(last, at)?))
+    Ok(Some(fake_value(last, at, label, report)?))
 }
 
 /// A schema `[]string` field: every value survives, in order.
-fn all_payloads(values: &[FakePayload], at: OpAt<'_>) -> Result<Vec<String>, PublicError> {
+fn all_payloads(
+    values: &[FakePayload],
+    at: ProfileAt<'_>,
+    label: &str,
+    report: &mut Report,
+) -> Result<Vec<String>, Refused> {
     values
         .iter()
-        .map(|payload| fake_value(payload, at))
+        .map(|payload| fake_value(payload, at, label, report))
         .collect()
 }
 
@@ -540,8 +923,16 @@ fn describe_payloads(values: &[FakePayload]) -> String {
         .join(", ")
 }
 
-/// One fake payload in the spelling the loader understands.
-fn fake_value(payload: &FakePayload, at: OpAt<'_>) -> Result<String, PublicError> {
+/// One fake payload in the spelling the loaders understand.
+///
+/// Both consumers share this vocabulary: `!` is the built-in `ClientHello`, `0x…` is literal bytes
+/// and anything else is a file name resolved against the fakes directory.
+fn fake_value(
+    payload: &FakePayload,
+    at: ProfileAt<'_>,
+    label: &str,
+    report: &mut Report,
+) -> Result<String, Refused> {
     Ok(match payload {
         // `!` is the loader's spelling for its own built-in ClientHello; `^!` is how a shell escapes
         // it, and `neko-import` already unescaped it.
@@ -550,10 +941,15 @@ fn fake_value(payload: &FakePayload, at: OpAt<'_>) -> Result<String, PublicError
         // Anything that is not `0x…` would be read as a file name to look up in the fakes
         // directory, which is not what a literal means.
         FakePayload::Literal { bytes } => {
-            return Err(at.refuse(format!(
-                "fake payload literal {bytes:?} is not spelled 0x…; zapretd would read it as a file \
-                 name and look for a blob that does not exist"
-            )));
+            at.fatal(
+                report,
+                label,
+                format!(
+                    "fake payload literal {bytes:?} is not spelled 0x…; the engine would read it as \
+                     a file name and look for a blob that does not exist"
+                ),
+            );
+            return Err(Refused);
         }
         FakePayload::Asset { asset } => asset.name.clone(),
     })
@@ -575,12 +971,757 @@ fn fooling_tokens(fooling: &[Fooling]) -> Vec<String> {
         .collect()
 }
 
-// ---------------------------------------------------------------------------------------------
+// =============================================================================================
+// The argv backend (`winws` on Windows, `nfqws` on Linux)
+// =============================================================================================
+
+/// The only way the two argv targets differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureWindow {
+    /// Windows: `--wf-tcp`/`--wf-udp` carry the window, inside `#ifdef __CYGWIN__`.
+    Windivert,
+    /// Linux: the window is an nftables rule and there is no flag for it.
+    Nfqueue,
+}
+
+/// `--filter-tcp=*` / `--filter-udp=*`: `pf_parse("*")` sets `from=1, to=0xFFFF`, i.e. every port.
+///
+/// An **empty** value is not a wildcard: `pf_parse("")` fails, so `--filter-tcp=` makes `nfqws`
+/// print `Invalid port filter` and exit. The wildcard is the only correct spelling for "this
+/// transport, any port", which is what a `PortSpec`-less filter means.
+const ALL_PORTS: &str = "*";
+
+/// The `--dpi-desync` mode names the argv engines accept, canonical spellings only.
+///
+/// Transcribed from `desync_mode_from_string` (`nfq/desync.c`, `bol-van/zapret` `v72.13`). The
+/// parser also accepts four legacy aliases — `disorder` for `fakeddisorder`, `split` for
+/// `fakedsplit`, `split2` for `multisplit` and `disorder2` for `multidisorder` — which are absent
+/// here on purpose: this list is what the compiler is allowed to *emit*, and emitting the canonical
+/// name is what keeps an argv diffable against the IR.
+const DESYNC_MODES: &[&str] = &[
+    "fake",
+    "fakeknown",
+    "rst",
+    "rstack",
+    "synack",
+    "syndata",
+    "fakedsplit",
+    "fakeddisorder",
+    "multisplit",
+    "multidisorder",
+    "hostfakesplit",
+    "ipfrag1",
+    "ipfrag2",
+    "hopbyhop",
+    "destopt",
+    "udplen",
+    "tamper",
+];
+
+/// The single-valued flags this backend can emit, in the order they go out.
+///
+/// The order is explicit so an argv is stable and diffable regardless of the order the ops happened
+/// to arrive in. It is also load-bearing: a flag a knob sets but that is missing here would be
+/// silently omitted, so a unit test drives every knob through the emitter and asserts each one
+/// reaches the argv.
+const ONCE_FLAG_ORDER: &[&str] = &[
+    "--dpi-desync-repeats",
+    "--dpi-desync-fooling",
+    "--dpi-desync-split-pos",
+    "--dpi-desync-split-seqovl",
+    "--dpi-desync-split-seqovl-pattern",
+    "--dpi-desync-fakedsplit-pattern",
+    "--dpi-desync-hostfakesplit-mod",
+    "--dpi-desync-fake-tls-mod",
+    "--dpi-desync-badseq-increment",
+    "--wssize",
+    "--ip-id",
+];
+
+fn compile_argv(
+    spec: &ZapretStrategySpec,
+    target: CompileTarget,
+    report: &mut Report,
+) -> Vec<OsString> {
+    let window = match target {
+        CompileTarget::WinwsArgv => CaptureWindow::Windivert,
+        CompileTarget::NfqwsArgv | CompileTarget::ZapretdToml => CaptureWindow::Nfqueue,
+    };
+
+    let mut argv = Vec::new();
+    if window == CaptureWindow::Windivert {
+        emit_window(&mut argv, &spec.window);
+    }
+
+    for (index, profile) in spec.profiles.iter().enumerate() {
+        let at = ProfileAt {
+            strategy: &spec.name,
+            index,
+            name: &profile.name,
+        };
+        emit_profile(&mut argv, index, profile, at, report);
+    }
+    argv
+}
+
+/// `--wf-tcp`/`--wf-udp`, once, before the first profile. Windows only.
+fn emit_window(argv: &mut Vec<OsString>, window: &DomainWindow) {
+    if !window.tcp.is_empty() {
+        push_value(argv, "--wf-tcp", &port_csv(&window.tcp));
+    }
+    if !window.udp.is_empty() {
+        push_value(argv, "--wf-udp", &port_csv(&window.udp));
+    }
+}
+
+fn emit_profile(
+    argv: &mut Vec<OsString>,
+    index: usize,
+    profile: &ZapretProfile,
+    at: ProfileAt<'_>,
+    report: &mut Report,
+) {
+    // `--new` separates profiles; `neko-import` treats it as a boundary (`parse_flags` pushes the
+    // current profile and starts a fresh one), so the first profile must not be preceded by one —
+    // that would open an empty leading profile on both sides.
+    if index > 0 {
+        push_bare(argv, "--new");
+    }
+
+    let mut flags = ProfileArgv::default();
+    emit_filter(argv, &profile.filter, at, report, &mut flags);
+    if let Some(cutoff) = &profile.cutoff {
+        push_value(argv, "--dpi-desync-cutoff", cutoff);
+        flags.note("--dpi-desync-cutoff");
+    }
+    for (op_index, technique) in profile.ops.iter().enumerate() {
+        collect_op(&mut flags, technique, at, op_index, report);
+    }
+    emit_flags(argv, &flags, at, report);
+}
+
+/// The capture filter of one profile.
+///
+/// `--filter-tcp` and `--filter-udp` are mutually exclusive in the engine: setting one calls
+/// `port_filters_deny_if_empty` on the other, which installs a deny-all filter for that transport.
+/// The IR models exactly that with its single [`Proto`], so the two map onto each other without a
+/// translation table — and `Proto::Any` emits neither flag, which leaves both filter lists empty and
+/// makes `port_filters_in_range` return `true` for every port.
+fn emit_filter(
+    argv: &mut Vec<OsString>,
+    filter: &FilterSet,
+    at: ProfileAt<'_>,
+    report: &mut Report,
+    flags: &mut ProfileArgv,
+) {
+    match (filter.proto, filter.ports.is_empty()) {
+        (Proto::Tcp, empty) => {
+            let value = if empty {
+                ALL_PORTS.to_owned()
+            } else {
+                port_csv(&filter.ports)
+            };
+            push_value(argv, "--filter-tcp", &value);
+            flags.note("--filter-tcp");
+        }
+        (Proto::Udp, empty) => {
+            let value = if empty {
+                ALL_PORTS.to_owned()
+            } else {
+                port_csv(&filter.ports)
+            };
+            push_value(argv, "--filter-udp", &value);
+            flags.note("--filter-udp");
+        }
+        // Both filter lists stay empty: every port of both transports matches.
+        (Proto::Any, true) => {}
+        // The engine has one flag per transport and each one denies the other, so "these ports, both
+        // transports" has no spelling at all. Emitting one of them would silently halve the match.
+        (Proto::Any, false) => at.fatal(
+            report,
+            "",
+            format!(
+                "proto is any but the profile lists ports ({}); --filter-tcp and --filter-udp each \
+                 deny the other transport, so no single profile can match a port list across both",
+                port_csv(&filter.ports)
+            ),
+        ),
+    }
+
+    if let Some(l3) = &filter.l3 {
+        push_value(argv, "--filter-l3", l3);
+        flags.note("--filter-l3");
+    }
+    if !filter.l7.is_empty() {
+        push_value(argv, "--filter-l7", &filter.l7.join(","));
+        flags.note("--filter-l7");
+    }
+    emit_assets(argv, "--hostlist", &filter.hostlist, flags);
+    if !filter.hostlist_domains.is_empty() {
+        push_value(
+            argv,
+            "--hostlist-domains",
+            &filter.hostlist_domains.join(","),
+        );
+        flags.note("--hostlist-domains");
+    }
+    emit_assets(argv, "--hostlist-exclude", &filter.hostlist_exclude, flags);
+    if !filter.hostlist_exclude_domains.is_empty() {
+        push_value(
+            argv,
+            "--hostlist-exclude-domains",
+            &filter.hostlist_exclude_domains.join(","),
+        );
+        flags.note("--hostlist-exclude-domains");
+    }
+    emit_assets(argv, "--ipset", &filter.ipset, flags);
+    emit_assets(argv, "--ipset-exclude", &filter.ipset_exclude, flags);
+}
+
+/// A repeatable file-list flag: the engine takes one `--hostlist=`/`--ipset=` per file.
+fn emit_assets(
+    argv: &mut Vec<OsString>,
+    flag: &'static str,
+    assets: &[AssetRef],
+    flags: &mut ProfileArgv,
+) {
+    for asset in assets {
+        push_value(argv, flag, &asset.name);
+        flags.note(flag);
+    }
+}
+
+/// Everything one profile contributes, before it is flattened into flags.
+#[derive(Debug, Default)]
+struct ProfileArgv {
+    /// The `--dpi-desync` mode tokens, in op order. Order is semantic: the first token may be a
+    /// zero-stage mode (`synack`, `syndata`, `rst`, …) and the last a second-stage one.
+    desync_modes: Vec<String>,
+    /// Single-valued flags, keyed by flag name.
+    ///
+    /// Keying by name buys both properties the engine needs: a second op wanting a *different* value
+    /// is a conflict it cannot express, and a pass-through `Unknown` key that collides with an
+    /// emitted flag is the same conflict rather than a silent second occurrence the engine would
+    /// resolve last-wins.
+    once: BTreeMap<&'static str, String>,
+    /// Every flag name this profile emits, including the repeatable ones, so the collision check for
+    /// a pass-through `Unknown` sees the complete set.
+    emitted: BTreeSet<String>,
+    /// `--dpi-desync-any-protocol` is a profile-level flag, so one `true` anywhere wins.
+    any_protocol: bool,
+    /// Repeatable fake-payload flags, one value per occurrence, in kind order.
+    fakes: FakeArgv,
+    /// Unrecognised IR options, passed through in the order they appeared.
+    passthrough: Vec<(String, Option<String>)>,
+}
+
+impl ProfileArgv {
+    fn note(&mut self, flag: &str) {
+        self.emitted.insert(flag.to_owned());
+    }
+
+    /// Set a single-valued flag, or report the conflict if an earlier op wanted something else.
+    fn set(
+        &mut self,
+        flag: &'static str,
+        value: String,
+        at: ProfileAt<'_>,
+        op: &str,
+        report: &mut Report,
+    ) {
+        self.note(flag);
+        match self.once.get(flag) {
+            None => {
+                self.once.insert(flag, value);
+            }
+            Some(existing) if *existing == value => {}
+            Some(existing) => at.fatal(
+                report,
+                op,
+                format!(
+                    "{flag} is {existing:?} here and {value:?} in another op of the same profile; \
+                     the engine reads it once per profile, so it cannot be both"
+                ),
+            ),
+        }
+    }
+
+    /// Set a single-valued flag whose IR value is a list, joined the way the flag spells lists.
+    fn set_csv(
+        &mut self,
+        flag: &'static str,
+        values: &[String],
+        at: ProfileAt<'_>,
+        op: &str,
+        report: &mut Report,
+    ) {
+        if !values.is_empty() {
+            self.set(flag, values.join(","), at, op, report);
+        }
+    }
+}
+
+/// Repeatable `--dpi-desync-fake-*` values, one flag occurrence per value.
+#[derive(Debug, Default)]
+struct FakeArgv {
+    tls: Vec<String>,
+    http: Vec<String>,
+    quic: Vec<String>,
+    discord: Vec<String>,
+    stun: Vec<String>,
+    unknown: Vec<String>,
+    unknown_udp: Vec<String>,
+}
+
+impl FakeArgv {
+    /// Every value survives, in order — the engine cycles them. Unlike the TOML schema there is
+    /// nothing to project away here.
+    fn fill(
+        &mut self,
+        payloads: &FakePayloads,
+        at: ProfileAt<'_>,
+        op: &str,
+        report: &mut Report,
+    ) -> Result<(), Refused> {
+        push_kind(&mut self.tls, &payloads.tls, at, op, report)?;
+        push_kind(&mut self.http, &payloads.http, at, op, report)?;
+        push_kind(&mut self.quic, &payloads.quic, at, op, report)?;
+        push_kind(&mut self.discord, &payloads.discord, at, op, report)?;
+        push_kind(&mut self.stun, &payloads.stun, at, op, report)?;
+        push_kind(&mut self.unknown, &payloads.unknown, at, op, report)?;
+        push_kind(&mut self.unknown_udp, &payloads.unknown_udp, at, op, report)?;
+        Ok(())
+    }
+
+    /// The flag of every kind, paired with its values. The one place the flag names live.
+    fn kinds(&self) -> [(&'static str, &[String]); 7] {
+        [
+            ("--dpi-desync-fake-tls", &self.tls),
+            ("--dpi-desync-fake-http", &self.http),
+            ("--dpi-desync-fake-quic", &self.quic),
+            ("--dpi-desync-fake-discord", &self.discord),
+            ("--dpi-desync-fake-stun", &self.stun),
+            ("--dpi-desync-fake-unknown", &self.unknown),
+            ("--dpi-desync-fake-unknown-udp", &self.unknown_udp),
+        ]
+    }
+
+    /// The flags of the kinds that actually carry a value, so the profile can record them.
+    fn flag_names(&self) -> Vec<&'static str> {
+        self.kinds()
+            .into_iter()
+            .filter(|(_, values)| !values.is_empty())
+            .map(|(flag, _)| flag)
+            .collect()
+    }
+
+    fn emit(&self, argv: &mut Vec<OsString>) {
+        for (flag, values) in self.kinds() {
+            for value in values {
+                push_value(argv, flag, value);
+            }
+        }
+    }
+}
+
+fn push_kind(
+    target: &mut Vec<String>,
+    source: &[FakePayload],
+    at: ProfileAt<'_>,
+    op: &str,
+    report: &mut Report,
+) -> Result<(), Refused> {
+    for payload in source {
+        target.push(fake_value(payload, at, op, report)?);
+    }
+    Ok(())
+}
+
+/// Turn one IR technique into this profile's argv contributions.
+///
+/// A refusal does not abort the walk: it is recorded and the next op is processed, so a spec with
+/// three incompatible ops reports three fields rather than one.
+fn collect_op(
+    flags: &mut ProfileArgv,
+    technique: &Technique,
+    at: ProfileAt<'_>,
+    index: usize,
+    report: &mut Report,
+) {
+    let op = op_at(index, technique);
+    match technique {
+        Technique::Fake { .. } => collect_fake(flags, technique, at, &op, report),
+        Technique::FakeKnown { repeats } => {
+            flags.desync_modes.push("fakeknown".to_owned());
+            set_repeats(flags, *repeats, at, &op, report);
+        }
+        Technique::Rst { ack } => flags
+            .desync_modes
+            .push(if *ack { "rstack" } else { "rst" }.to_owned()),
+        Technique::SynData { any_protocol } => {
+            flags.desync_modes.push("syndata".to_owned());
+            flags.any_protocol |= *any_protocol;
+        }
+        // `nfqws` has no block mode: blocking a connection is an nftables `drop`, not a desync
+        // technique, so there is no flag to emit and emitting nothing would silently *not* block.
+        Technique::Block => at.fatal(
+            report,
+            &op,
+            "the argv engines have no block mode; blocking is a firewall rule, not a desync \
+             technique, so this strategy needs the zapretd backend",
+        ),
+        // `tlsrec` lives in `tpws`, not in `nfq/desync.h`: there is no `--dpi-desync=tlsrec`.
+        Technique::TlsRec => at.fatal(
+            report,
+            &op,
+            "the argv engines have no tlsrec mode (it is a tpws feature, absent from desync.c), so \
+             this strategy needs the zapretd backend",
+        ),
+        Technique::FakedSplit { .. } => collect_faked_split(flags, technique, at, &op, report),
+        Technique::FakedDisorder { repeats } => {
+            flags.desync_modes.push("fakeddisorder".to_owned());
+            set_repeats(flags, *repeats, at, &op, report);
+        }
+        Technique::HostFakeSplit { .. } => {
+            collect_host_fake_split(flags, technique, at, &op, report);
+        }
+        Technique::Multisplit { .. } => {
+            flags.desync_modes.push("multisplit".to_owned());
+            collect_seqovl(flags, technique, at, &op, report);
+        }
+        Technique::Multidisorder { .. } => {
+            flags.desync_modes.push("multidisorder".to_owned());
+            collect_seqovl(flags, technique, at, &op, report);
+        }
+        // The mode name is the whole meaning.
+        Technique::Tamper
+        | Technique::Udplen
+        | Technique::IpFrag1
+        | Technique::IpFrag2
+        | Technique::HopByHop
+        | Technique::DestOpt => {
+            flags.desync_modes.push(op_label(technique).to_owned());
+        }
+        // Not desync modes: `nfqws` reads these as their own flags, which is why `neko-import`
+        // appends them after the modes.
+        Technique::WsSize { size, shift } => {
+            if let Ok(value) = wssize_token(*size, *shift, WsSizeBound::Nfqws, at, &op, report) {
+                flags.set("--wssize", value, at, &op, report);
+            }
+        }
+        Technique::IpId { mode } => {
+            flags.set("--ip-id", ip_id_token(*mode).to_owned(), at, &op, report);
+        }
+        Technique::Unknown { key, value } => collect_unknown(flags, key, value, at, &op, report),
+    }
+}
+
+/// `fake`: the mode plus every knob that only means something beside it.
+fn collect_fake(
+    flags: &mut ProfileArgv,
+    technique: &Technique,
+    at: ProfileAt<'_>,
+    op: &str,
+    report: &mut Report,
+) {
+    let Technique::Fake {
+        repeats,
+        fooling,
+        any_protocol,
+        tls_mod,
+        badseq_increment,
+        fake,
+    } = technique
+    else {
+        return;
+    };
+    flags.any_protocol |= *any_protocol;
+    set_repeats(flags, *repeats, at, op, report);
+    set_fooling(flags, fooling, at, op, report);
+    if let Some(value) = tls_mod {
+        flags.set("--dpi-desync-fake-tls-mod", value.clone(), at, op, report);
+    }
+    set_badseq(flags, *badseq_increment, at, op, report);
+    if flags.fakes.fill(fake, at, op, report).is_err() {
+        return;
+    }
+    for flag in flags.fakes.flag_names() {
+        flags.note(flag);
+    }
+}
+
+/// `fakedsplit`: the mode plus the pattern and position knobs.
+fn collect_faked_split(
+    flags: &mut ProfileArgv,
+    technique: &Technique,
+    at: ProfileAt<'_>,
+    op: &str,
+    report: &mut Report,
+) {
+    let Technique::FakedSplit {
+        repeats,
+        fooling,
+        any_protocol,
+        badseq_increment,
+        pattern,
+        split_pos,
+    } = technique
+    else {
+        return;
+    };
+    flags.any_protocol |= *any_protocol;
+    set_repeats(flags, *repeats, at, op, report);
+    set_fooling(flags, fooling, at, op, report);
+    set_badseq(flags, *badseq_increment, at, op, report);
+    if let Some(pattern) = pattern {
+        flags.set(
+            "--dpi-desync-fakedsplit-pattern",
+            pattern.clone(),
+            at,
+            op,
+            report,
+        );
+    }
+    flags.set_csv("--dpi-desync-split-pos", split_pos, at, op, report);
+}
+
+/// `hostfakesplit`: the mode plus the mod table, re-emitted verbatim.
+fn collect_host_fake_split(
+    flags: &mut ProfileArgv,
+    technique: &Technique,
+    at: ProfileAt<'_>,
+    op: &str,
+    report: &mut Report,
+) {
+    let Technique::HostFakeSplit {
+        repeats,
+        fooling,
+        any_protocol,
+        host_mod,
+    } = technique
+    else {
+        return;
+    };
+    flags.any_protocol |= *any_protocol;
+    set_repeats(flags, *repeats, at, op, report);
+    set_fooling(flags, fooling, at, op, report);
+    // Re-emitted verbatim: the flag's own value *is* the `key=value,key=value` spelling the engine
+    // parses, so unlike the TOML backend there is no table to split it into and no closed key set to
+    // validate against.
+    if let Some(raw) = host_mod {
+        flags.set(
+            "--dpi-desync-hostfakesplit-mod",
+            raw.clone(),
+            at,
+            op,
+            report,
+        );
+    }
+}
+
+/// The shared knobs of `multisplit` and `multidisorder`.
+fn collect_seqovl(
+    flags: &mut ProfileArgv,
+    technique: &Technique,
+    at: ProfileAt<'_>,
+    op: &str,
+    report: &mut Report,
+) {
+    let (Technique::Multisplit {
+        split_pos,
+        seqovl,
+        seqovl_pattern,
+        any_protocol,
+    }
+    | Technique::Multidisorder {
+        split_pos,
+        seqovl,
+        seqovl_pattern,
+        any_protocol,
+    }) = technique
+    else {
+        return;
+    };
+    flags.any_protocol |= *any_protocol;
+    flags.set_csv("--dpi-desync-split-pos", split_pos, at, op, report);
+    if let Some(seqovl) = seqovl {
+        flags.set(
+            "--dpi-desync-split-seqovl",
+            seqovl.to_string(),
+            at,
+            op,
+            report,
+        );
+    }
+    if let Some(pattern) = seqovl_pattern {
+        flags.set(
+            "--dpi-desync-split-seqovl-pattern",
+            pattern.name.clone(),
+            at,
+            op,
+            report,
+        );
+    }
+}
+
+/// `--dpi-desync-fooling`, which is a single comma list per profile.
+fn set_fooling(
+    flags: &mut ProfileArgv,
+    fooling: &[Fooling],
+    at: ProfileAt<'_>,
+    op: &str,
+    report: &mut Report,
+) {
+    flags.set_csv(
+        "--dpi-desync-fooling",
+        &fooling_tokens(fooling),
+        at,
+        op,
+        report,
+    );
+}
+
+fn set_repeats(
+    flags: &mut ProfileArgv,
+    repeats: Option<u8>,
+    at: ProfileAt<'_>,
+    op: &str,
+    report: &mut Report,
+) {
+    let Some(repeats) = repeats else {
+        return;
+    };
+    // `nfqws` bounds the count at `1..=1024` and rejects zero; the IR's `u8` already fits the upper
+    // bound, so only the lower one needs checking.
+    if repeats == 0 {
+        at.fatal(
+            report,
+            op,
+            "--dpi-desync-repeats must be at least 1; the engine rejects 0",
+        );
+        return;
+    }
+    flags.set("--dpi-desync-repeats", repeats.to_string(), at, op, report);
+}
+
+fn set_badseq(
+    flags: &mut ProfileArgv,
+    value: Option<u32>,
+    at: ProfileAt<'_>,
+    op: &str,
+    report: &mut Report,
+) {
+    // Absent, or already refused — either way there is nothing to emit.
+    if let Ok(Some(value)) = badseq_token(value, at, op, report) {
+        flags.set(
+            "--dpi-desync-badseq-increment",
+            value.to_string(),
+            at,
+            op,
+            report,
+        );
+    }
+}
+
+/// The forward-compatibility escape hatch, on the argv side.
+///
+/// The IR says an unknown option must be passed through or reported, never dropped silently. argv can
+/// honour the first option where TOML cannot: a `dpi-desync` escape hatch becomes a real desync mode
+/// (this is how `synack`, which IR v1 has no variant for, survives), and anything else is re-emitted
+/// as `--<key>[=<value>]`.
+fn collect_unknown(
+    flags: &mut ProfileArgv,
+    key: &str,
+    value: &str,
+    at: ProfileAt<'_>,
+    op: &str,
+    report: &mut Report,
+) {
+    let key = key.trim_start_matches('-');
+    if key == "dpi-desync" {
+        if DESYNC_MODES.contains(&value) {
+            flags.desync_modes.push(value.to_owned());
+        } else {
+            at.fatal(
+                report,
+                op,
+                format!(
+                    "--dpi-desync={value} is not a mode the argv engines parse; the modes are {}",
+                    DESYNC_MODES.join(", ")
+                ),
+            );
+        }
+        return;
+    }
+
+    flags.passthrough.push((
+        format!("--{key}"),
+        Some(value.to_owned()).filter(|value| !value.is_empty()),
+    ));
+}
+
+/// Flatten one profile's contributions into flags, in the fixed order.
+fn emit_flags(
+    argv: &mut Vec<OsString>,
+    flags: &ProfileArgv,
+    at: ProfileAt<'_>,
+    report: &mut Report,
+) {
+    if !flags.desync_modes.is_empty() {
+        push_value(argv, "--dpi-desync", &flags.desync_modes.join(","));
+    }
+    for flag in ONCE_FLAG_ORDER {
+        if let Some(value) = flags.once.get(flag) {
+            push_value(argv, flag, value);
+        }
+    }
+    if flags.any_protocol {
+        push_value(argv, "--dpi-desync-any-protocol", "1");
+    }
+    flags.fakes.emit(argv);
+
+    for (key, value) in &flags.passthrough {
+        if flags.emitted.contains(key) {
+            at.fatal(
+                report,
+                "",
+                format!(
+                    "{key} is passed through from an unrecognised option and is also written by this \
+                     profile; the engine keeps the last occurrence, so the compiled value would be \
+                     silently replaced"
+                ),
+            );
+            continue;
+        }
+        match value {
+            Some(value) => push_value(argv, key, value),
+            None => push_bare(argv, key),
+        }
+    }
+}
+
+fn push_value(argv: &mut Vec<OsString>, flag: &str, value: &str) {
+    argv.push(OsString::from(format!("{flag}={value}")));
+}
+
+fn push_bare(argv: &mut Vec<OsString>, flag: &str) {
+    argv.push(OsString::from(flag));
+}
+
+// =============================================================================================
 // Small conversions
-// ---------------------------------------------------------------------------------------------
+// =============================================================================================
 
 fn port_tokens(ports: &[PortSpec]) -> Vec<String> {
     ports.iter().map(|port| port.as_str().to_owned()).collect()
+}
+
+fn port_csv(ports: &[PortSpec]) -> String {
+    ports
+        .iter()
+        .map(PortSpec::as_str)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn asset_names(assets: &[AssetRef]) -> Vec<String> {
@@ -603,9 +1744,9 @@ const fn is_false(value: &bool) -> bool {
     !*value
 }
 
-// ---------------------------------------------------------------------------------------------
+// =============================================================================================
 // Transcription of the consumer's schema
-// ---------------------------------------------------------------------------------------------
+// =============================================================================================
 //
 // Every struct below mirrors one Go struct in `zapret-for-mac/internal/strategy/types.go`,
 // field for field and key for key. Fields the IR has no source for are declared anyway and left at
@@ -804,6 +1945,13 @@ mod tests {
         }
     }
 
+    fn ports(values: &[&str]) -> Vec<PortSpec> {
+        values
+            .iter()
+            .map(|value| PortSpec::new(*value).expect("a valid port token"))
+            .collect()
+    }
+
     fn empty_filter() -> FilterSet {
         FilterSet {
             proto: Proto::Tcp,
@@ -819,19 +1967,27 @@ mod tests {
         }
     }
 
+    fn profile(name: &str, filter: FilterSet, ops: Vec<Technique>) -> ZapretProfile {
+        ZapretProfile {
+            name: name.to_owned(),
+            filter,
+            ops,
+            cutoff: None,
+        }
+    }
+
     /// A one-profile, one-filter spec carrying `ops`, with everything else at its default.
     fn spec_of(ops: Vec<Technique>) -> ZapretStrategySpec {
+        spec_with(vec![profile("p1", empty_filter(), ops)])
+    }
+
+    fn spec_with(profiles: Vec<ZapretProfile>) -> ZapretStrategySpec {
         ZapretStrategySpec {
             id: ZapretStrategyId::new(),
             name: "probe".to_owned(),
             description: None,
             window: DomainWindow::default(),
-            profiles: vec![ZapretProfile {
-                name: "p1".to_owned(),
-                filter: empty_filter(),
-                ops,
-                cutoff: None,
-            }],
+            profiles,
             hostlists: Vec::new(),
             payloads: Vec::new(),
             provenance: StrategyProvenance::Manual,
@@ -851,19 +2007,58 @@ mod tests {
         }
     }
 
-    /// Compile a one-op spec and return the refusal, checking it is the documented kind.
-    fn refusal(ops: Vec<Technique>) -> PublicError {
-        let error = to_toml(&spec_of(ops)).expect_err("the compiler must refuse this spec");
-        assert_eq!(
-            error.code,
-            ErrorCode::ZapretIncompatibleField,
-            "a schema mismatch is an incompatible-field failure: {error:?}"
+    /// Compile for `target` and return the argv as plain strings.
+    fn argv_of(spec: &ZapretStrategySpec, target: CompileTarget) -> Vec<String> {
+        match compile(spec, target).expect("compile") {
+            CompiledZapretConfig::Argv(compiled) => compiled
+                .argv
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect(),
+            other @ CompiledZapretConfig::Toml(_) => panic!("expected an argv, got {other:?}"),
+        }
+    }
+
+    fn toml_of(spec: &ZapretStrategySpec) -> CompiledToml {
+        match compile(spec, CompileTarget::ZapretdToml).expect("compile") {
+            CompiledZapretConfig::Toml(compiled) => compiled,
+            other @ CompiledZapretConfig::Argv(_) => panic!("expected a document, got {other:?}"),
+        }
+    }
+
+    /// Compile for `target` and return the refusal.
+    fn refusal_of(spec: &ZapretStrategySpec, target: CompileTarget) -> CompileError {
+        compile(spec, target).expect_err("the compiler must refuse this spec")
+    }
+
+    fn refusal(ops: Vec<Technique>) -> CompileError {
+        refusal_of(&spec_of(ops), CompileTarget::ZapretdToml)
+    }
+
+    /// Every reported field, joined, so a test can assert on a substring without caring which field
+    /// carried it.
+    fn report_text(error: &CompileError) -> String {
+        assert!(
+            error.internal.is_none(),
+            "this spec is refused by the input, not by a defect: {error}"
         );
         assert!(
-            error.detail.is_some(),
-            "a refusal must name the knob at fault, not just the strategy: {error:?}"
+            !error.fields().is_empty(),
+            "a refusal must carry at least one field: {error}"
         );
         error
+            .fields()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+
+    /// The flag names in an argv, with any `=value` stripped.
+    fn flag_names(argv: &[String]) -> BTreeSet<&str> {
+        argv.iter()
+            .map(|arg| arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag))
+            .collect()
     }
 
     /// Descend to the table at `path`, taking the first element of every array of tables, so
@@ -893,6 +2088,39 @@ mod tests {
             Value::Array(_) => first(current),
             Value::Table(table) => table,
             other => panic!("{path}: {other:?} is not a table"),
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The target/engine correspondence
+    // -----------------------------------------------------------------------------------------
+
+    #[test]
+    fn each_target_names_exactly_one_engine() {
+        // ADR-0027 decision 2: the two enums are in 1:1 correspondence by decision, so a target
+        // that quietly stopped naming a distinct engine would be a second, drifting mapping.
+        assert_eq!(CompileTarget::WinwsArgv.engine(), RawEngineKind::Winws);
+        assert_eq!(CompileTarget::NfqwsArgv.engine(), RawEngineKind::Nfqws);
+        assert_eq!(CompileTarget::ZapretdToml.engine(), RawEngineKind::Zapretd);
+        assert!(CompileTarget::WinwsArgv.is_argv());
+        assert!(CompileTarget::NfqwsArgv.is_argv());
+        assert!(!CompileTarget::ZapretdToml.is_argv());
+    }
+
+    #[test]
+    fn the_reported_target_matches_the_one_asked_for() {
+        // `CompiledZapretConfig::target` is what a supervisor switches on to pick a binary, so an
+        // argv that reported the wrong engine would spawn the wrong program. The op has to be one
+        // all three targets accept, otherwise the loop would stop at the first refusal instead of
+        // comparing the three targets.
+        let spec = spec_of(vec![Technique::Rst { ack: false }]);
+        for target in [
+            CompileTarget::WinwsArgv,
+            CompileTarget::NfqwsArgv,
+            CompileTarget::ZapretdToml,
+        ] {
+            let compiled = compile(&spec, target).expect("compile");
+            assert_eq!(compiled.target(), target);
         }
     }
 
@@ -1069,11 +2297,11 @@ mod tests {
             }],
             ..FakePayloads::default()
         };
-        let compiled = to_toml(&spec_of(vec![fake_op(payloads)])).expect("compile");
+        let compiled = toml_of(&spec_of(vec![fake_op(payloads)]));
         assert!(
             compiled.is_lossless(),
             "nothing was projected away here: {:?}",
-            compiled.losses
+            compiled.dropped
         );
 
         let value: Value = toml::from_str(&compiled.toml).expect("parse");
@@ -1105,25 +2333,18 @@ mod tests {
             }],
             ..FakePayloads::default()
         })]);
-        assert!(
-            error
-                .detail
-                .as_ref()
-                .expect("checked by refusal")
-                .contains("0x"),
-            "{error:?}"
-        );
+        assert!(report_text(&error).contains("0x"), "{error}");
     }
 
     // -----------------------------------------------------------------------------------------
-    // Losses
+    // Dropped fields
     // -----------------------------------------------------------------------------------------
 
     #[test]
     fn a_multi_valued_fake_keeps_the_last_and_reports_the_rest() {
-        // winws cycles every value a `--dpi-desync-fake-*` flag was given; the schema keeps one
+        // The engine cycles every value a `--dpi-desync-fake-*` flag was given; the schema keeps one
         // `String` per kind. The last one wins, matching the reference converter, and the drop is
-        // recorded rather than silent.
+        // reported rather than silent.
         let payloads = FakePayloads {
             tls: vec![
                 FakePayload::Asset {
@@ -1138,7 +2359,7 @@ mod tests {
             }],
             ..FakePayloads::default()
         };
-        let compiled = to_toml(&spec_of(vec![fake_op(payloads)])).expect("compile");
+        let compiled = toml_of(&spec_of(vec![fake_op(payloads)]));
 
         let value: Value = toml::from_str(&compiled.toml).expect("parse");
         let fake = table_at(&value, "profile.ops.fake");
@@ -1153,59 +2374,65 @@ mod tests {
         );
 
         assert_eq!(
-            compiled.losses.len(),
+            compiled.dropped.len(),
             2,
-            "one line per dropped knob: {:?}",
-            compiled.losses
+            "one field per dropped knob: {:?}",
+            compiled.dropped
         );
         for dropped in ["first.bin", "mystery.bin"] {
             assert!(
-                compiled.losses.iter().any(|line| line.contains(dropped)),
+                compiled
+                    .dropped
+                    .iter()
+                    .any(|field| field.reason.contains(dropped)),
                 "{dropped} was dropped without being reported: {:?}",
-                compiled.losses
+                compiled.dropped
             );
         }
-        // Every line has to locate the drop, or a user cannot tell which profile to look at.
-        for line in &compiled.losses {
-            assert!(
-                line.starts_with("probe: profile 0, op 0 (fake)"),
-                "a loss line must name the strategy, the profile and the op: {line}"
-            );
+        // Every field has to locate the drop, or a user cannot tell which profile to look at.
+        for field in &compiled.dropped {
+            assert_eq!(field.profile, "probe / profile 0 (p1)");
+            assert_eq!(field.op, "0 (fake)");
         }
     }
 
     #[test]
-    fn a_lossless_projection_reports_no_losses() {
+    fn a_lossless_projection_reports_nothing_dropped() {
         // The other side of the same contract: `is_lossless` has to mean something, so a strategy
-        // with nothing to project away must not accumulate a spurious line.
-        let compiled = to_toml(&spec_of(vec![Technique::Block])).expect("compile");
+        // with nothing to project away must not accumulate a spurious entry.
+        let compiled = toml_of(&spec_of(vec![Technique::Block]));
         assert!(compiled.is_lossless());
-        assert!(compiled.losses.is_empty(), "{:?}", compiled.losses);
+        assert!(compiled.dropped.is_empty(), "{:?}", compiled.dropped);
     }
 
     // -----------------------------------------------------------------------------------------
-    // Refusals
+    // Refusals, per target
     // -----------------------------------------------------------------------------------------
 
     #[test]
-    fn an_unknown_technique_is_refused_rather_than_written_under_a_name_zapretd_lacks() {
-        // The forward-compatibility escape hatch. zapretd resolves `op` through a registry, so
-        // passing the name through would produce a file that fails to load.
+    fn an_unknown_technique_is_refused_by_zapretd() {
+        // zapretd resolves `op` through a registry, so passing the name through would produce a file
+        // that fails to load.
         let error = refusal(vec![Technique::Unknown {
             key: "--dpi-desync-frobnicate".to_owned(),
             value: "7".to_owned(),
         }]);
-        let detail = error.detail.as_ref().expect("checked by refusal");
-        assert!(detail.contains("--dpi-desync-frobnicate"), "{detail}");
-        assert!(error.message.contains("(unknown)"), "{error:?}");
+        let text = report_text(&error);
+        assert!(text.contains("--dpi-desync-frobnicate"), "{text}");
+        assert!(text.contains("(unknown)"), "{text}");
     }
 
     #[test]
-    fn a_bare_tamper_is_refused() {
-        // `checkOpNeeds` rejects a `tamper` op with no mod key, and IR v1 has nowhere to put one, so
-        // emitting the op would either fail the load or silently forward the request unchanged.
-        let error = refusal(vec![Technique::Tamper]);
-        assert!(error.message.contains("(tamper)"), "{error:?}");
+    fn a_bare_tamper_is_refused_by_zapretd_but_is_a_mode_on_argv() {
+        // The clearest target difference there is. `checkOpNeeds` rejects a `tamper` op with no mod
+        // key and IR v1 has nowhere to put one, so the TOML backend must refuse — while `tamper` is
+        // an ordinary entry in `desync_mode_from_string`, so argv runs it as written.
+        let spec = spec_of(vec![Technique::Tamper]);
+        let error = refusal_of(&spec, CompileTarget::ZapretdToml);
+        assert!(report_text(&error).contains("(tamper)"), "{error}");
+
+        let argv = argv_of(&spec, CompileTarget::NfqwsArgv);
+        assert!(argv.contains(&"--dpi-desync=tamper".to_owned()), "{argv:?}");
     }
 
     #[test]
@@ -1215,22 +2442,14 @@ mod tests {
         // wrote.
         for (size, shift) in [(0_u32, None), (65_536, None), (128, Some(256))] {
             let error = refusal(vec![Technique::WsSize { size, shift }]);
-            assert!(
-                error
-                    .detail
-                    .as_ref()
-                    .expect("checked by refusal")
-                    .contains("wssize"),
-                "{error:?}"
-            );
+            assert!(report_text(&error).contains("wssize"), "{error}");
         }
 
         // The values the loader does accept go out in its own `size[:scale]` spelling.
-        let compiled = to_toml(&spec_of(vec![Technique::WsSize {
+        let compiled = toml_of(&spec_of(vec![Technique::WsSize {
             size: 128,
             shift: Some(6),
-        }]))
-        .expect("compile");
+        }]));
         let value: Value = toml::from_str(&compiled.toml).expect("parse");
         assert_eq!(
             table_at(&value, "profile.ops")
@@ -1241,7 +2460,21 @@ mod tests {
     }
 
     #[test]
-    fn a_badseq_increment_that_does_not_fit_the_schemas_int32_is_refused() {
+    fn the_two_backends_disagree_on_a_zero_wssize_size() {
+        // `zapretd` rejects size 0 because the op would leave the window alone; `nfqws`'s
+        // `parse_ws_scale_factor` accepts it, because `v < 0` is its only lower bound. Encoding one
+        // bound for both would either refuse a valid Linux strategy or emit a file that cannot load.
+        let spec = spec_of(vec![Technique::WsSize {
+            size: 0,
+            shift: None,
+        }]);
+        assert!(compile(&spec, CompileTarget::ZapretdToml).is_err());
+        let argv = argv_of(&spec, CompileTarget::NfqwsArgv);
+        assert!(argv.contains(&"--wssize=0".to_owned()), "{argv:?}");
+    }
+
+    #[test]
+    fn a_badseq_increment_that_does_not_fit_a_signed_int32_is_refused() {
         let error = refusal(vec![Technique::Fake {
             repeats: None,
             fooling: vec![Fooling::BadSeq],
@@ -1250,14 +2483,7 @@ mod tests {
             badseq_increment: Some(u32::MAX),
             fake: FakePayloads::default(),
         }]);
-        assert!(
-            error
-                .detail
-                .as_ref()
-                .expect("checked by refusal")
-                .contains("int32"),
-            "{error:?}"
-        );
+        assert!(report_text(&error).contains("signed 32-bit"), "{error}");
     }
 
     #[test]
@@ -1274,28 +2500,14 @@ mod tests {
         };
 
         let error = refusal(host("hostcase=1"));
-        assert!(
-            error
-                .detail
-                .as_ref()
-                .expect("checked by refusal")
-                .contains("hostcase"),
-            "{error:?}"
-        );
+        assert!(report_text(&error).contains("hostcase"), "{error}");
 
         // `altorder` is read by this op, but `checkAltOrder` only allows 0 and 1 for it.
         let error = refusal(host("altorder=2"));
-        assert!(
-            error
-                .detail
-                .as_ref()
-                .expect("checked by refusal")
-                .contains("0..=1"),
-            "{error:?}"
-        );
+        assert!(report_text(&error).contains("0..=1"), "{error}");
 
         // And the keys the op does read become the schema's `mod` table.
-        let compiled = to_toml(&spec_of(host("host=1,altorder=1,midhost=0"))).expect("compile");
+        let compiled = toml_of(&spec_of(host("host=1,altorder=1,midhost=0")));
         let value: Value = toml::from_str(&compiled.toml).expect("parse");
         let table = table_at(&value, "profile.ops.mod");
         for (key, expected) in [("host", "1"), ("altorder", "1"), ("midhost", "0")] {
@@ -1307,15 +2519,11 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------------------------
-    // Op spellings and profile-level flags
-    // -----------------------------------------------------------------------------------------
-
     #[test]
     fn rst_with_ack_is_spelled_rstack() {
         // zapretd's registry has no `rst_ack`; the acknowledgement variant is registered as
         // `rstack`. A plausible-looking wrong spelling here would be a load failure.
-        let compiled = to_toml(&spec_of(vec![Technique::Rst { ack: true }])).expect("compile");
+        let compiled = toml_of(&spec_of(vec![Technique::Rst { ack: true }]));
         let value: Value = toml::from_str(&compiled.toml).expect("parse");
         assert_eq!(
             table_at(&value, "profile.ops")
@@ -1343,7 +2551,7 @@ mod tests {
                 fake: FakePayloads::default(),
             },
         ];
-        let compiled = to_toml(&spec_of(ops)).expect("compile");
+        let compiled = toml_of(&spec_of(ops));
         let value: Value = toml::from_str(&compiled.toml).expect("parse");
 
         let ops = value
@@ -1359,6 +2567,575 @@ mod tests {
                 op.get("any_protocol").and_then(Value::as_bool),
                 Some(true),
                 "every op carries the profile's flag: {op:?}"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The all-at-once contract
+    // -----------------------------------------------------------------------------------------
+
+    #[test]
+    fn every_incompatible_field_is_reported_not_just_the_first() {
+        // The caller decides refuse-versus-warn and cannot do that from a truncated list, so the
+        // compiler must keep walking after a refusal. Three independently broken ops must yield
+        // three fields.
+        let ops = vec![
+            Technique::Unknown {
+                key: "dpi-desync".to_owned(),
+                value: "frobnicate".to_owned(),
+            },
+            Technique::Tamper,
+            Technique::WsSize {
+                size: 0,
+                shift: None,
+            },
+        ];
+        let error = refusal(ops);
+        assert_eq!(error.fields().len(), 3, "one field per broken op: {error}");
+    }
+
+    #[test]
+    fn a_refusal_names_the_strategy_profile_and_op_it_came_from() {
+        // A report that cannot locate itself is unusable in a list, so the location is part of the
+        // contract rather than decoration.
+        let error = refusal(vec![Technique::Tamper]);
+        let field = error.fields().first().expect("one field");
+        assert_eq!(field.profile, "probe / profile 0 (p1)");
+        assert_eq!(field.op, "0 (tamper)");
+        assert_eq!(
+            field.to_string(),
+            format!("probe / profile 0 (p1), op 0 (tamper): {}", field.reason)
+        );
+    }
+
+    #[test]
+    fn a_refusal_becomes_a_public_error_carrying_every_field() {
+        // The API layer answers 422 from this conversion, so the code and the detail both matter.
+        // All three ops are refused by the *document* backend: `Tamper` has no op name there, an
+        // unknown technique is not a declared op, and a zero `wssize` size is what the loader
+        // rejects. `Block`/`TlsRec` would be the wrong choice here — argv refuses those, not TOML.
+        let error = refusal(vec![
+            Technique::Tamper,
+            Technique::Unknown {
+                key: "frobnicate".to_owned(),
+                value: "1".to_owned(),
+            },
+            Technique::WsSize {
+                size: 0,
+                shift: None,
+            },
+        ]);
+        let public: PublicError = error.into();
+        assert_eq!(public.code, ErrorCode::ZapretIncompatibleField);
+        let detail = public.detail.as_ref().expect("a refusal carries detail");
+        assert_eq!(
+            detail.matches(" | ").count(),
+            0,
+            "the joined detail is one string: {detail}"
+        );
+        assert_eq!(
+            detail.matches(": ").count(),
+            3,
+            "every field is in the detail: {detail}"
+        );
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // argv: the window and the profile boundaries
+    // -----------------------------------------------------------------------------------------
+
+    #[test]
+    fn the_window_reaches_winws_but_not_nfqws() {
+        // `--wf-tcp`/`--wf-udp` are inside `#ifdef __CYGWIN__` in nfqws.c. On Linux the window is an
+        // nftables rule the supervisor installs, so emitting the flag there would be a hard startup
+        // failure. The window is not *lost* for nfqws — it changes hands.
+        let mut spec = spec_of(vec![Technique::Tamper]);
+        spec.window = DomainWindow {
+            tcp: ports(&["443", "8443"]),
+            udp: ports(&["443"]),
+        };
+
+        let winws = argv_of(&spec, CompileTarget::WinwsArgv);
+        assert!(winws.contains(&"--wf-tcp=443,8443".to_owned()), "{winws:?}");
+        assert!(winws.contains(&"--wf-udp=443".to_owned()), "{winws:?}");
+
+        let nfqws = argv_of(&spec, CompileTarget::NfqwsArgv);
+        assert!(
+            !flag_names(&nfqws)
+                .iter()
+                .any(|flag| flag.starts_with("--wf-")),
+            "no --wf-* flag exists on Linux: {nfqws:?}"
+        );
+        // And the window is not reported as a drop either: nothing was lost.
+        let compiled = compile(&spec, CompileTarget::NfqwsArgv).expect("compile");
+        assert!(compiled.is_lossless(), "{:?}", compiled.dropped());
+    }
+
+    #[test]
+    fn profile_boundaries_are_one_new_between_profiles_and_none_before_the_first() {
+        // `neko-import` treats `--new` as a boundary that *pushes* the current profile, so a leading
+        // `--new` would open an empty profile on both sides of the round trip.
+        let spec = spec_with(vec![
+            profile("p1", empty_filter(), vec![Technique::Tamper]),
+            profile("p2", empty_filter(), vec![Technique::Udplen]),
+            profile("p3", empty_filter(), vec![Technique::IpFrag1]),
+        ]);
+        let argv = argv_of(&spec, CompileTarget::NfqwsArgv);
+        assert_eq!(
+            argv.iter().filter(|arg| arg.as_str() == "--new").count(),
+            2,
+            "three profiles are two boundaries: {argv:?}"
+        );
+        assert_ne!(
+            argv.first().map(String::as_str),
+            Some("--new"),
+            "the first profile is not preceded by a boundary: {argv:?}"
+        );
+    }
+
+    #[test]
+    fn a_profiles_desync_modes_go_out_as_one_comma_list_in_op_order() {
+        // Order is semantic: the first token may be a zero-stage mode and the last a second-stage
+        // one, so the list must not be sorted or deduplicated.
+        let spec = spec_of(vec![
+            Technique::FakeKnown { repeats: None },
+            Technique::Multisplit {
+                split_pos: vec!["1".to_owned()],
+                seqovl: None,
+                seqovl_pattern: None,
+                any_protocol: false,
+            },
+            Technique::Udplen,
+        ]);
+        let argv = argv_of(&spec, CompileTarget::NfqwsArgv);
+        assert!(
+            argv.contains(&"--dpi-desync=fakeknown,multisplit,udplen".to_owned()),
+            "{argv:?}"
+        );
+    }
+
+    #[test]
+    fn a_profile_with_no_mode_emits_no_desync_flag() {
+        // A profile can legitimately carry only pseudo-ops. `--dpi-desync=` with an empty value is
+        // not "no desync"; it is a parse error, so the flag must be omitted entirely.
+        let spec = spec_of(vec![Technique::IpId {
+            mode: IpIdMode::Seq,
+        }]);
+        let argv = argv_of(&spec, CompileTarget::NfqwsArgv);
+        assert!(
+            !flag_names(&argv).contains("--dpi-desync"),
+            "an empty mode list must not be emitted: {argv:?}"
+        );
+        assert!(argv.contains(&"--ip-id=seq".to_owned()), "{argv:?}");
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // argv: filters
+    // -----------------------------------------------------------------------------------------
+
+    #[test]
+    fn a_filter_without_ports_becomes_a_wildcard_and_any_protocol_emits_no_filter() {
+        // `pf_parse("")` fails, so `--filter-tcp=` is a hard exit; `pf_parse("*")` sets the whole
+        // range. And an empty filter list makes `port_filters_in_range` return true for everything,
+        // which is exactly what `Proto::Any` means.
+        let tcp = spec_of(vec![Technique::Tamper]);
+        let argv = argv_of(&tcp, CompileTarget::NfqwsArgv);
+        assert!(argv.contains(&"--filter-tcp=*".to_owned()), "{argv:?}");
+        assert!(
+            !flag_names(&argv).contains("--filter-udp"),
+            "--filter-tcp denies the other transport by itself: {argv:?}"
+        );
+
+        let mut any_filter = empty_filter();
+        any_filter.proto = Proto::Any;
+        let argv = argv_of(
+            &spec_with(vec![profile("p1", any_filter, vec![Technique::Tamper])]),
+            CompileTarget::NfqwsArgv,
+        );
+        assert!(
+            !flag_names(&argv).contains("--filter-tcp")
+                && !flag_names(&argv).contains("--filter-udp"),
+            "neither transport is restricted: {argv:?}"
+        );
+    }
+
+    #[test]
+    fn a_port_list_spanning_both_transports_is_refused() {
+        // `--filter-tcp` calls `port_filters_deny_if_empty` on the UDP filter and vice versa, so
+        // there is no spelling for "these ports, both transports". Emitting one of them would
+        // silently halve the match.
+        let mut filter = empty_filter();
+        filter.proto = Proto::Any;
+        filter.ports = ports(&["443"]);
+        let error = refusal_of(
+            &spec_with(vec![profile("p1", filter, vec![Technique::Tamper])]),
+            CompileTarget::NfqwsArgv,
+        );
+        assert!(report_text(&error).contains("443"), "{error}");
+    }
+
+    #[test]
+    fn the_filter_flags_reach_the_argv() {
+        let mut filter = empty_filter();
+        filter.proto = Proto::Udp;
+        filter.ports = ports(&["443", "50000-50100"]);
+        filter.l3 = Some("ipv6".to_owned());
+        filter.l7 = vec!["discord".to_owned(), "stun".to_owned()];
+        filter.hostlist = vec![asset("list-discord.txt")];
+        filter.hostlist_domains = vec!["example.com".to_owned()];
+        filter.hostlist_exclude = vec![asset("list-exclude.txt")];
+        filter.hostlist_exclude_domains = vec!["example.org".to_owned()];
+        filter.ipset = vec![asset("ipset-discord.txt")];
+        filter.ipset_exclude = vec![asset("ipset-exclude.txt")];
+
+        let argv = argv_of(
+            &spec_with(vec![profile("p1", filter, vec![Technique::Tamper])]),
+            CompileTarget::NfqwsArgv,
+        );
+        for expected in [
+            "--filter-udp=443,50000-50100",
+            "--filter-l3=ipv6",
+            "--filter-l7=discord,stun",
+            "--hostlist=list-discord.txt",
+            "--hostlist-domains=example.com",
+            "--hostlist-exclude=list-exclude.txt",
+            "--hostlist-exclude-domains=example.org",
+            "--ipset=ipset-discord.txt",
+            "--ipset-exclude=ipset-exclude.txt",
+        ] {
+            assert!(
+                argv.contains(&expected.to_owned()),
+                "{expected} missing: {argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_profile_cutoff_reaches_the_argv() {
+        let mut p = profile("p1", empty_filter(), vec![Technique::Tamper]);
+        p.cutoff = Some("n3".to_owned());
+        let argv = argv_of(&spec_with(vec![p]), CompileTarget::NfqwsArgv);
+        assert!(
+            argv.contains(&"--dpi-desync-cutoff=n3".to_owned()),
+            "{argv:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // argv: payloads and the escape hatch
+    // -----------------------------------------------------------------------------------------
+
+    #[test]
+    fn every_fake_payload_value_reaches_the_argv_where_the_schema_keeps_one() {
+        // The clearest argv advantage over the TOML schema: the flags are repeatable, so nothing has
+        // to be projected away and `dropped` stays empty.
+        let payloads = FakePayloads {
+            tls: vec![
+                FakePayload::Asset {
+                    asset: asset("first.bin"),
+                },
+                FakePayload::Asset {
+                    asset: asset("last.bin"),
+                },
+            ],
+            unknown: vec![FakePayload::Asset {
+                asset: asset("mystery.bin"),
+            }],
+            ..FakePayloads::default()
+        };
+        let spec = spec_of(vec![fake_op(payloads)]);
+        let argv = argv_of(&spec, CompileTarget::NfqwsArgv);
+        for expected in [
+            "--dpi-desync-fake-tls=first.bin",
+            "--dpi-desync-fake-tls=last.bin",
+            "--dpi-desync-fake-unknown=mystery.bin",
+        ] {
+            assert!(
+                argv.contains(&expected.to_owned()),
+                "{expected} missing: {argv:?}"
+            );
+        }
+
+        let compiled = compile(&spec, CompileTarget::NfqwsArgv).expect("compile");
+        assert!(
+            compiled.is_lossless(),
+            "argv has no narrower schema to project onto: {:?}",
+            compiled.dropped()
+        );
+    }
+
+    #[test]
+    fn synack_survives_as_a_mode_on_argv_where_zapretd_refuses_the_op() {
+        // `neko-import` preserves `synack` through the `Unknown` escape hatch because IR v1 has no
+        // variant for it. The TOML backend must refuse that op; argv can honour it, because `synack`
+        // is an ordinary entry in `desync_mode_from_string`. This is the escape hatch doing its job.
+        let spec = spec_of(vec![Technique::Unknown {
+            key: "dpi-desync".to_owned(),
+            value: "synack".to_owned(),
+        }]);
+        assert!(compile(&spec, CompileTarget::ZapretdToml).is_err());
+
+        let argv = argv_of(&spec, CompileTarget::NfqwsArgv);
+        assert!(argv.contains(&"--dpi-desync=synack".to_owned()), "{argv:?}");
+    }
+
+    #[test]
+    fn a_desync_escape_hatch_that_is_not_a_mode_is_refused() {
+        // Passing an unrecognised mode through would make the engine exit at startup with a message
+        // about a flag the user never wrote.
+        let error = refusal_of(
+            &spec_of(vec![Technique::Unknown {
+                key: "dpi-desync".to_owned(),
+                value: "frobnicate".to_owned(),
+            }]),
+            CompileTarget::NfqwsArgv,
+        );
+        let text = report_text(&error);
+        assert!(text.contains("frobnicate"), "{text}");
+        assert!(
+            text.contains("fakedsplit"),
+            "the refusal lists the modes: {text}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_flag_is_passed_through() {
+        // The IR says an unknown option must be passed through or reported, never dropped silently.
+        let argv = argv_of(
+            &spec_of(vec![Technique::Unknown {
+                key: "--dpi-desync-frobnicate".to_owned(),
+                value: "7".to_owned(),
+            }]),
+            CompileTarget::NfqwsArgv,
+        );
+        assert!(
+            argv.contains(&"--dpi-desync-frobnicate=7".to_owned()),
+            "{argv:?}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_flag_that_collides_with_an_emitted_one_is_refused() {
+        // The engine keeps the last occurrence of a single-valued flag, so a pass-through that
+        // collides with a compiled one would silently replace it.
+        let error = refusal_of(
+            &spec_of(vec![
+                Technique::WsSize {
+                    size: 128,
+                    shift: None,
+                },
+                Technique::Unknown {
+                    key: "--wssize".to_owned(),
+                    value: "64".to_owned(),
+                },
+            ]),
+            CompileTarget::NfqwsArgv,
+        );
+        assert!(report_text(&error).contains("--wssize"), "{error}");
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // argv: conflicts and completeness
+    // -----------------------------------------------------------------------------------------
+
+    #[test]
+    fn two_ops_disagreeing_on_a_single_valued_flag_are_refused() {
+        // `--dpi-desync-repeats` is one flag per profile, so two ops wanting different counts cannot
+        // both be honoured. In the corpus they always agree (one flag, spread by `neko-import`), so
+        // this only fires for a hand-authored spec — and then it must refuse rather than pick one.
+        let error = refusal_of(
+            &spec_of(vec![
+                Technique::Fake {
+                    repeats: Some(1),
+                    fooling: Vec::new(),
+                    any_protocol: false,
+                    tls_mod: None,
+                    badseq_increment: None,
+                    fake: FakePayloads::default(),
+                },
+                Technique::FakeKnown { repeats: Some(2) },
+            ]),
+            CompileTarget::NfqwsArgv,
+        );
+        assert!(
+            report_text(&error).contains("--dpi-desync-repeats"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn two_ops_agreeing_on_a_single_valued_flag_are_accepted_and_emitted_once() {
+        // The other side of that contract: agreement is the normal case and must not be reported.
+        let spec = spec_of(vec![
+            Technique::Fake {
+                repeats: Some(3),
+                fooling: Vec::new(),
+                any_protocol: false,
+                tls_mod: None,
+                badseq_increment: None,
+                fake: FakePayloads::default(),
+            },
+            Technique::FakeKnown { repeats: Some(3) },
+        ]);
+        let argv = argv_of(&spec, CompileTarget::NfqwsArgv);
+        assert_eq!(
+            argv.iter()
+                .filter(|arg| arg.as_str() == "--dpi-desync-repeats=3")
+                .count(),
+            1,
+            "one flag per profile: {argv:?}"
+        );
+    }
+
+    #[test]
+    fn a_zero_repeat_count_is_refused_because_the_engine_rejects_it() {
+        let error = refusal_of(
+            &spec_of(vec![Technique::FakeKnown { repeats: Some(0) }]),
+            CompileTarget::NfqwsArgv,
+        );
+        assert!(report_text(&error).contains("at least 1"), "{error}");
+    }
+
+    #[test]
+    fn block_and_tlsrec_have_no_argv_spelling() {
+        // `block` is a firewall drop, not a desync mode, and `tlsrec` is a tpws feature that
+        // `nfq/desync.h` does not know. Both are registered zapretd ops, so the two backends
+        // genuinely differ here.
+        for technique in [Technique::Block, Technique::TlsRec] {
+            assert!(
+                compile(
+                    &spec_of(vec![technique.clone()]),
+                    CompileTarget::ZapretdToml
+                )
+                .is_ok(),
+                "{technique:?} is a registered zapretd op"
+            );
+            let error = refusal_of(&spec_of(vec![technique.clone()]), CompileTarget::NfqwsArgv);
+            assert!(
+                report_text(&error).contains("zapretd backend"),
+                "{technique:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_single_valued_flag_the_emitter_can_set_reaches_the_argv() {
+        // `ONCE_FLAG_ORDER` is what `emit_flags` iterates, so a knob that set a flag missing from
+        // that list would be dropped from the argv with no warning. This drives every knob the
+        // emitter knows about and asserts each flag comes out — which is what makes the list
+        // trustworthy rather than decorative. It is driven by the IR's variants, not by the list, so
+        // adding a knob without extending the list fails here.
+        let ops = vec![
+            Technique::Fake {
+                repeats: Some(3),
+                fooling: vec![Fooling::BadSeq],
+                any_protocol: false,
+                tls_mod: Some("rnd".to_owned()),
+                badseq_increment: Some(1),
+                fake: FakePayloads::default(),
+            },
+            Technique::FakedSplit {
+                repeats: Some(3),
+                fooling: vec![Fooling::BadSeq],
+                any_protocol: false,
+                badseq_increment: Some(1),
+                pattern: Some("0x00".to_owned()),
+                split_pos: vec!["1".to_owned()],
+            },
+            Technique::HostFakeSplit {
+                repeats: Some(3),
+                fooling: vec![Fooling::BadSeq],
+                any_protocol: false,
+                host_mod: Some("host=1".to_owned()),
+            },
+            Technique::Multisplit {
+                split_pos: vec!["1".to_owned()],
+                seqovl: Some(4),
+                seqovl_pattern: Some(asset("pattern.bin")),
+                any_protocol: false,
+            },
+            Technique::WsSize {
+                size: 128,
+                shift: Some(6),
+            },
+            Technique::IpId {
+                mode: IpIdMode::Seq,
+            },
+        ];
+        let argv = argv_of(&spec_of(ops), CompileTarget::NfqwsArgv);
+        let names = flag_names(&argv);
+        for flag in ONCE_FLAG_ORDER {
+            assert!(
+                names.contains(flag),
+                "{flag} never reached the argv: {argv:?}"
+            );
+        }
+        assert!(
+            argv.contains(&"--wssize=128:6".to_owned()),
+            "the scale travels with the size: {argv:?}"
+        );
+    }
+
+    #[test]
+    fn the_any_protocol_flag_is_emitted_once_per_profile() {
+        let spec = spec_of(vec![
+            Technique::IpId {
+                mode: IpIdMode::Zero,
+            },
+            Technique::Fake {
+                repeats: None,
+                fooling: Vec::new(),
+                any_protocol: true,
+                tls_mod: None,
+                badseq_increment: None,
+                fake: FakePayloads::default(),
+            },
+        ]);
+        let argv = argv_of(&spec, CompileTarget::NfqwsArgv);
+        assert_eq!(
+            argv.iter()
+                .filter(|arg| arg.as_str() == "--dpi-desync-any-protocol=1")
+                .count(),
+            1,
+            "the engine reads it once per profile: {argv:?}"
+        );
+    }
+
+    #[test]
+    fn compiling_an_argv_is_deterministic() {
+        let spec = spec_of(vec![
+            Technique::Multisplit {
+                split_pos: vec!["1".to_owned()],
+                seqovl: Some(4),
+                seqovl_pattern: None,
+                any_protocol: true,
+            },
+            Technique::Unknown {
+                key: "--dpi-desync-frobnicate".to_owned(),
+                value: "7".to_owned(),
+            },
+        ]);
+        assert_eq!(
+            argv_of(&spec, CompileTarget::NfqwsArgv),
+            argv_of(&spec, CompileTarget::NfqwsArgv)
+        );
+    }
+
+    #[test]
+    fn the_argv_carries_no_program_name_and_no_process_flags() {
+        // The compiler renders the *strategy*; the supervisor prepends the binary and the
+        // process-level flags (`--qnum`, `--daemon`, `--user`) it owns. Mixing them here would make
+        // the compiler depend on where the engine was installed.
+        let argv = argv_of(&spec_of(vec![Technique::Tamper]), CompileTarget::NfqwsArgv);
+        assert!(
+            argv.iter().all(|arg| arg.starts_with("--")),
+            "every element is a strategy flag: {argv:?}"
+        );
+        for process_flag in ["--qnum", "--daemon", "--pidfile", "--user", "--uid"] {
+            assert!(
+                !flag_names(&argv).contains(process_flag),
+                "{process_flag} belongs to the supervisor: {argv:?}"
             );
         }
     }

@@ -39,10 +39,27 @@
 
 use neko_import::zapret::assets::InMemoryAssets;
 use neko_import::zapret::batconv::{ConvertOptions, ConvertedStrategy, FLOWSEAL_TAG, convert};
-use neko_runtime::zapret::to_toml;
+use neko_runtime::zapret::{CompileTarget, CompiledToml, CompiledZapretConfig, compile};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use toml::Value;
+
+/// Compile for the `zapretd` backend, which is the only target these fixtures pin.
+///
+/// `compile` returns the whole three-way contract (a payload, the fields the target dropped, and the
+/// fields it refused), and reaching into it with a `match` at every call site would bury the
+/// comparison under boilerplate. The error is flattened to a `String` rather than kept as a
+/// `CompileError` so each call site can prefix its own fixture label — which is what makes a
+/// failure say *which* of the 43 fixtures broke.
+fn to_toml(spec: &neko_domain::ZapretStrategySpec) -> Result<CompiledToml, String> {
+    match compile(spec, CompileTarget::ZapretdToml) {
+        Ok(CompiledZapretConfig::Toml(compiled)) => Ok(compiled),
+        Ok(other) => Err(format!(
+            "the zapretd target must produce a document, got {other:?}"
+        )),
+        Err(error) => Err(error.to_string()),
+    }
+}
 
 /// List files `service.bat` creates empty on a first run, so a strategy that names them still
 /// resolves. Mirrors `neko_import::zapret::test_support::USER_LIST_NAMES`.
@@ -444,5 +461,5 @@ fn compiling_a_strategy_is_deterministic() {
     let first = to_toml(&spec).expect("compile");
     let second = to_toml(&spec).expect("compile");
     assert_eq!(first.toml, second.toml);
-    assert_eq!(first.losses, second.losses);
+    assert_eq!(first.dropped, second.dropped);
 }
