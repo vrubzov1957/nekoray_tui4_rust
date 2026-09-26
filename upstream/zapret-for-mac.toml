@@ -1,0 +1,40 @@
+version = "0.2.0"
+source_repository = "https://github.com/naladwepo/zapret-for-mac"
+github_repository = "naladwepo/zapret-for-mac"
+license = "MIT"
+
+# The macOS raw-tier engine (handbook §12.3). `zapretd` is the privileged PFLOG/BPF daemon;
+# `zaprctl` is the control client that drives it over its Unix socket. Both are Go binaries built
+# with CGO_ENABLED=0 by the upstream Makefile, which stamps `main.version` through
+# `-ldflags -X main.version=...`.
+#
+# Why a fetch and not `go build`: upstream publishes the daemon prebuilt, so fetching removes Go
+# from the user's prerequisites entirely (decision record:
+# docs/adr/ADR-0028-zapret-engine-acquisition.md). Building from source stays possible by hand for
+# anyone who wants to audit the daemon, but nothing in the product depends on it.
+#
+# Only `aarch64-apple-darwin` exists, because that is the only asset upstream publishes. There is no
+# Intel-macOS entry and no Intel fallback, so on `x86_64-apple-darwin` the resolver reports the
+# engine as absent rather than broken — absence is not an error (handbook §9.3 step 4), and the same
+# shape already covers Windows on ARM64 (§12.4). An absent engine is what makes `Enable` refuse a
+# `RawRequired` strategy with `ZapretCapabilityUnsupported` and a `RawSupported` one merely warn.
+#
+# Both members are pinned by content. Upstream publishes no separate checksum list for this tag
+# (v0.1.0 shipped a `SHA256SUMS.txt` asset, v0.2.0 does not), so the member digests recorded here
+# were computed once from the verified archive and are the ones every later fetch is checked against.
+[target.aarch64-apple-darwin]
+url = "https://github.com/naladwepo/zapret-for-mac/releases/download/v0.2.0/zapret-for-mac_v0.2.0_darwin_arm64.tar.gz"
+sha256 = "af77f149aff2c8d6e1319af1cbe7fbf6b975474ea641f610ccbb3dc011811090"
+archive = "tar.gz"
+members = [
+  { from = "/zapretd", to = "zapretd", sha256 = "08309e71f4667b06ef117a30d27da95582fd542f2d43295635e78b60d2a8caed" },
+  { from = "/zaprctl", to = "zaprctl", sha256 = "90dac1a368d906c6388cebc2d4020b840c37b9429667a2b2a1c04cae0ae80e3d" },
+]
+
+# The upstream tarball also ships `batconv`, `strategies/*.toml`, `fakes/*.bin`,
+# `lists/`, `docs/` and `packaging/io.zapretmac.zapretd.plist`. None of them are fetched here:
+# `batconv` is the reference converter the golden corpus was generated with (Z2) and is not a
+# runtime dependency; the strategies and fakes are already committed as golden fixtures under
+# `fixtures/zapret/`; and the plist is replaced by our own launchd definition (§12.3), whose label
+# and anchor differ on purpose so that upstream's installation is detectable as a foreign install
+# (§9.5) instead of being silently adopted.

@@ -1,0 +1,65 @@
+version = "72.13"
+source_repository = "https://github.com/bol-van/zapret"
+github_repository = "bol-van/zapret"
+license = "MIT"
+
+# The raw-tier engine for Linux and Windows, taken from bol-van's own release (handbook §12.2,
+# §12.4). Decision record: docs/adr/ADR-0028-zapret-engine-acquisition.md.
+#
+# Why a fetch and not a build: the release tarball already carries the engine for every platform,
+# and the Linux builds are **statically linked** (verified with `file`: "ELF 64-bit LSB executable,
+# x86_64, version 1 (SYSV), statically linked"). A static binary needs no glibc/musl match and no
+# runtime package, so `just zapret-engine-linux` is turnkey — no C toolchain, no cmake, no
+# `libnetfilter_queue-dev`, nothing installed on the user's machine. Building from source would
+# require gcc, zlib, libnetfilter_queue, libnfnetlink and libmnl headers for no benefit.
+#
+# Licensing, recorded precisely because the upstream repository ships **no** LICENSE file and GitHub
+# detects none for it: the MIT grant relied on here is the one the redistribution notices assert,
+# naming bol-van's copyright ("MIT License / Copyright (c) 2016-2026 bol-van"). We never
+# redistribute these binaries — they are downloaded at build time from the copyright holder's own
+# release, so the licence stays between the user and upstream. See THIRD_PARTY_NOTICES.
+#
+# Two independent pins per file. `sha256` is the archive digest we verify after download;
+# `member_sha256`/`sha256` on each member is the digest of the extracted file itself, and every one
+# of them was cross-checked against the `sha256sum.txt` asset that upstream publishes *separately*
+# from the archive. A wrong-or-tampered archive therefore has to match both, and the specific file
+# that will later run with CAP_NET_ADMIN is pinned by content rather than by position.
+#
+# One tarball carries every platform, so `url`/`sha256` repeat across targets. Member paths are
+# matched as suffixes, which is what lets one table address both the `zapret-v72.13/` root and the
+# files beneath it.
+
+[target.x86_64-unknown-linux-gnu]
+url = "https://github.com/bol-van/zapret/releases/download/v72.13/zapret-v72.13.tar.gz"
+sha256 = "25c74e6c5f48963fa244c2955e76694a07c39447245a0457e2efdc74b3317e68"
+archive = "tar.gz"
+member = "/binaries/linux-x86_64/nfqws"
+member_sha256 = "f34615964d7321650197cd69d3f7cbfdaabe8118b5a0d57c6e41dccdff658999"
+
+[target.aarch64-unknown-linux-gnu]
+url = "https://github.com/bol-van/zapret/releases/download/v72.13/zapret-v72.13.tar.gz"
+sha256 = "25c74e6c5f48963fa244c2955e76694a07c39447245a0457e2efdc74b3317e68"
+archive = "tar.gz"
+member = "/binaries/linux-arm64/nfqws"
+member_sha256 = "75fc3d6352eb9ebf510dfa470797c5ea079c475755ae3c0a79b1e9aaaf0c37a6"
+
+# `winws.exe` is the Cygwin build of the same engine. WinDivert is a separate third-party project
+# (LGPL-3.0, with a kernel driver that requires Administrator for the process lifetime — §12.4),
+# and `cygwin1.dll` is GPL-3.0 with the Cygwin linking exception. All four files are needed and all
+# four are pinned by content; a mismatched driver and DLL pair would fail at load time rather than
+# at start time, which is exactly the failure this pin removes.
+[target.x86_64-pc-windows-msvc]
+url = "https://github.com/bol-van/zapret/releases/download/v72.13/zapret-v72.13.tar.gz"
+sha256 = "25c74e6c5f48963fa244c2955e76694a07c39447245a0457e2efdc74b3317e68"
+archive = "tar.gz"
+members = [
+  { from = "/binaries/windows-x86_64/winws.exe", to = "winws.exe", sha256 = "a14bff1df6234ea555d2e0c61b589f0707c0b12d6c9b7eeccda76012154996e8" },
+  { from = "/binaries/windows-x86_64/WinDivert.dll", to = "WinDivert.dll", sha256 = "c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2" },
+  { from = "/binaries/windows-x86_64/WinDivert64.sys", to = "WinDivert64.sys", sha256 = "8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2" },
+  { from = "/binaries/windows-x86_64/cygwin1.dll", to = "cygwin1.dll", sha256 = "103104a52e5293ce418944725df19e2bf81ad9269b9a120d71d39028e821499b" },
+]
+
+# No macOS entry, and its absence is deliberate rather than pending: bol-van's `binaries/mac64/`
+# ships `ip2net`, `mdig` and `tpws` but no packet engine, so there is no `nfqws`/`dvtws` to fetch for
+# Darwin. macOS therefore takes its engine from zapret-for-mac instead (`upstream/zapret-for-mac.toml`,
+# handbook §12.3), which is the PFLOG/BPF daemon rather than the NFQUEUE one.

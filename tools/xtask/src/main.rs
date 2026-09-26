@@ -26,6 +26,15 @@ enum Command {
         #[arg(long)]
         target: Option<String>,
     },
+    /// Fetch the raw-tier zapret engine for a target (handbook §18.1, §22.1).
+    ///
+    /// Nothing is compiled: every platform's engine is taken from a pinned upstream release. See
+    /// `docs/adr/ADR-0028-zapret-engine-acquisition.md` for why, and `upstream/zapret*.toml` for the
+    /// per-file digests.
+    ZapretEngine {
+        #[arg(long)]
+        target: Option<String>,
+    },
     GeneratePerf {
         #[arg(long, default_value_t = 100_000)]
         count: usize,
@@ -51,7 +60,27 @@ struct Target {
     url: String,
     sha256: Option<String>,
     archive: String,
-    member: String,
+    /// A single-file archive. Exactly one of `member`/`members` must be declared.
+    #[serde(default)]
+    member: Option<String>,
+    /// The SHA-256 of the extracted file, as opposed to the archive that carried it. Verified after
+    /// extraction, so the bytes that later get executed are pinned by content.
+    #[serde(default)]
+    member_sha256: Option<String>,
+    /// A multi-file archive. zapret's Windows engine is an exe plus a driver and two DLLs, and the
+    /// macOS one is a daemon plus its control client; neither is expressible as one `member`.
+    #[serde(default)]
+    members: Vec<Member>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Member {
+    /// Suffix-matched path inside the archive.
+    from: String,
+    /// File name written under `target/nekotui-tools/bin/`.
+    to: String,
+    #[serde(default)]
+    sha256: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,6 +108,11 @@ async fn main() -> Result<()> {
         Command::Xray { target } => {
             let path = fetch_xray(target.as_deref()).await?;
             println!("{}", path.display());
+        }
+        Command::ZapretEngine { target } => {
+            for path in fetch_zapret_engine(target.as_deref()).await? {
+                println!("{}", path.display());
+            }
         }
         Command::GeneratePerf { count } => generate_perf(count)?,
         Command::Package { target } => package(target.as_deref()).await?,
@@ -174,12 +208,104 @@ async fn fetch_xray(target: Option<&str>) -> Result<PathBuf> {
     fetch_upstream("xray", "upstream/xray.toml", "xray", target).await
 }
 
+/// Fetch the raw-tier zapret engine for `target`.
+///
+/// The platform decides which upstream is consulted, because the engine is not one project's
+/// artefact. Linux and Windows take bol-van's `nfqws`/`winws`; macOS cannot, because bol-van's
+/// Darwin build ships `tpws` and no packet engine, so it takes the PFLOG/BPF daemon from
+/// zapret-for-mac instead (handbook §12.3).
+async fn fetch_zapret_engine(target: Option<&str>) -> Result<Vec<PathBuf>> {
+    let target = target
+        .map(str::to_string)
+        .unwrap_or(host_target()?.to_string());
+    if target.contains("apple-darwin") {
+        return fetch_upstream_members(
+            "zapret-for-mac",
+            "upstream/zapret-for-mac.toml",
+            "zapretd",
+            Some(&target),
+        )
+        .await;
+    }
+    fetch_upstream_members("zapret", "upstream/zapret.toml", "nfqws", Some(&target)).await
+}
+
+/// One file to take out of an archive: where it lives, what to call it, and its content digest.
+#[derive(Debug)]
+struct Wanted {
+    member: String,
+    name: String,
+    sha256: Option<String>,
+}
+
+/// Resolve a target's member list.
+///
+/// A single-member target names its output after the caller's `binary_stem` (sing-box, Xray, the
+/// Linux `nfqws`). A multi-member target names each output explicitly, because there the engine is
+/// not one file: zapret's Windows engine is the exe plus a driver and two DLLs, and the macOS one is
+/// a daemon plus its control client.
+fn wanted_members(spec: &Target, binary_stem: &str, target: &str) -> Result<Vec<Wanted>> {
+    if !spec.members.is_empty() {
+        if spec.member.is_some() {
+            return Err(anyhow::anyhow!(
+                "a target must declare either `member` or `members`, not both"
+            ));
+        }
+        return Ok(spec
+            .members
+            .iter()
+            .map(|member| Wanted {
+                member: member.from.clone(),
+                name: member.to.clone(),
+                sha256: member.sha256.clone(),
+            })
+            .collect());
+    }
+    let member = spec
+        .member
+        .clone()
+        .context("a target must declare `member` or `members`")?;
+    let name = if target.contains("windows") {
+        format!("{binary_stem}.exe")
+    } else {
+        binary_stem.to_string()
+    };
+    Ok(vec![Wanted {
+        member,
+        name,
+        sha256: spec.member_sha256.clone(),
+    }])
+}
+
+/// How a tool is asked to print its version. zapret's engines use zapret's own option parser, which
+/// spells the flag `--version`; sing-box, Xray and the zapret-for-mac Go binaries take the bare word.
+fn version_flag(tool: &str) -> &'static str {
+    match tool {
+        "zapret" => "--version",
+        _ => "version",
+    }
+}
+
 async fn fetch_upstream(
     tool: &str,
     manifest_path: &str,
     binary_stem: &str,
     target: Option<&str>,
 ) -> Result<PathBuf> {
+    fetch_upstream_members(tool, manifest_path, binary_stem, target)
+        .await?
+        .into_iter()
+        .next()
+        .with_context(|| format!("{tool} manifest produced no file"))
+}
+
+/// Fetch every member a target declares, writing each under `target/nekotui-tools/bin/`.
+async fn fetch_upstream_members(
+    tool: &str,
+    manifest_path: &str,
+    binary_stem: &str,
+    target: Option<&str>,
+) -> Result<Vec<PathBuf>> {
     let explicit_target = target.is_some();
     let target = target
         .map(str::to_string)
@@ -190,26 +316,26 @@ async fn fetch_upstream(
         .target
         .get(&asset_target)
         .with_context(|| format!("no {tool} asset for {asset_target}"))?;
-    let binary_name = if target.contains("windows") {
-        format!("{binary_stem}.exe")
-    } else {
-        binary_stem.to_string()
-    };
-    let out = PathBuf::from("target/nekotui-tools/bin").join(&binary_name);
-    // The binary path is intentionally stable for local launchers, but its cache stamp includes
+    let wanted = wanted_members(spec, binary_stem, &target)?;
+    let out_dir = PathBuf::from("target/nekotui-tools/bin");
+    let outputs: Vec<PathBuf> = wanted
+        .iter()
+        .map(|member| out_dir.join(&member.name))
+        .collect();
+    // The output paths are intentionally stable for local launchers, but their cache stamp includes
     // both the requested target and the concrete upstream asset. Without both, an old-macOS
     // compatibility fetch or alternating cross-target package build could silently reuse the
     // wrong executable.
     let stamp = PathBuf::from("target/nekotui-tools").join(format!("{tool}.stamp"));
     let expected_stamp = format!("{}\n{target}\n{asset_target}", manifest.version);
-    if out.exists()
+    if outputs.iter().all(|out| out.exists())
         && std::fs::read_to_string(&stamp).is_ok_and(|cached| cached.trim_end() == expected_stamp)
     {
         println!(
             "using cached {tool} {} ({asset_target}; {}, {})",
             manifest.version, manifest.license, manifest.source_repository
         );
-        return Ok(out);
+        return Ok(outputs);
     }
 
     println!(
@@ -237,48 +363,87 @@ async fn fetch_upstream(
         ));
     }
 
-    if let Some(parent) = out.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    extract_member(&bytes, &spec.archive, &spec.member, &out)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755))?;
-    }
-    strip_quarantine(&out)?;
+    std::fs::create_dir_all(&out_dir)?;
+    extract_members(&bytes, spec, &wanted, &outputs)?;
 
-    if target == host_target()? {
-        let output = std::process::Command::new(&out)
-            .arg("version")
-            .output()
-            .with_context(|| format!("run downloaded {tool}"))?;
-        if !output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(anyhow::anyhow!(
-                "downloaded {tool} version check failed: status={} stdout={stdout:?} stderr={stderr:?}",
-                output.status
-            ));
-        }
-        let reported = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        if !reported.contains(&manifest.version) {
-            return Err(anyhow::anyhow!(
-                "downloaded {tool} did not report pinned version {}",
-                manifest.version
-            ));
-        }
+    // Prove the binary runs and reports the pinned version — but only where no per-file digest was
+    // pinned. A content digest already establishes identity far more strongly than parsing a banner
+    // can, and zapret's engines print one of two banner shapes depending on how upstream built them
+    // ("github version <n>" when built with the release stamps, otherwise "self-built version
+    // <date> <time>"), so probing there would test the build stamp rather than the download.
+    let pinned_by_content = wanted.iter().all(|member| {
+        member
+            .sha256
+            .as_deref()
+            .is_some_and(|value| value.len() == 64)
+    });
+    if target == host_target()? && !pinned_by_content {
+        verify_reported_version(tool, &manifest.version, &outputs[0])?;
     }
 
     if let Some(parent) = stamp.parent() {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(&stamp, format!("{expected_stamp}\n"))?;
-    Ok(out)
+    Ok(outputs)
+}
+
+/// Write every wanted member out of the verified archive, checking each file's own digest as it
+/// lands. The per-file pin is the stronger control: it names the exact bytes that will later be
+/// executed rather than only the container they arrived in.
+fn extract_members(
+    bytes: &[u8],
+    spec: &Target,
+    wanted: &[Wanted],
+    outputs: &[PathBuf],
+) -> Result<()> {
+    for (member, out) in wanted.iter().zip(outputs) {
+        extract_member(bytes, &spec.archive, &member.member, out)?;
+        if let Some(expected) = member.sha256.as_deref().filter(|value| value.len() == 64) {
+            let extracted = std::fs::read(out)?;
+            let actual = hex::encode(Sha256::digest(&extracted));
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err(anyhow::anyhow!(
+                    "member {} checksum mismatch: expected {expected}, got {actual}",
+                    member.name
+                ));
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o755))?;
+        }
+        strip_quarantine(out)?;
+    }
+    Ok(())
+}
+
+/// Run the freshly extracted binary and require it to report the pinned version.
+fn verify_reported_version(tool: &str, version: &str, out: &Path) -> Result<()> {
+    let output = std::process::Command::new(out)
+        .arg(version_flag(tool))
+        .output()
+        .with_context(|| format!("run downloaded {tool}"))?;
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(anyhow::anyhow!(
+            "downloaded {tool} version check failed: status={} stdout={stdout:?} stderr={stderr:?}",
+            output.status
+        ));
+    }
+    let reported = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if !reported.contains(version) {
+        return Err(anyhow::anyhow!(
+            "downloaded {tool} did not report pinned version {version}"
+        ));
+    }
+    Ok(())
 }
 
 async fn release_digest(repository: &str, version: &str, url: &str) -> Result<String> {
@@ -470,6 +635,8 @@ async fn upstream_check() -> Result<()> {
     for (name, path) in [
         ("sing-box", "upstream/sing-box.toml"),
         ("xray", "upstream/xray.toml"),
+        ("zapret", "upstream/zapret.toml"),
+        ("zapret-for-mac", "upstream/zapret-for-mac.toml"),
     ] {
         let manifest = read_manifest(path)?;
         let api = format!(
@@ -496,9 +663,20 @@ async fn upstream_check() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Manifest, PLATFORM_TARGETS, host_target, platform_for_target,
-        select_asset_target_for_macos_major,
+        Manifest, PLATFORM_TARGETS, Target, host_target, platform_for_target,
+        select_asset_target_for_macos_major, wanted_members,
     };
+
+    fn single(member: &str) -> Target {
+        Target {
+            url: "https://example.invalid/a.tar.gz".to_owned(),
+            sha256: None,
+            archive: "tar.gz".to_owned(),
+            member: Some(member.to_owned()),
+            member_sha256: None,
+            members: Vec::new(),
+        }
+    }
 
     #[test]
     fn every_release_target_has_a_stable_platform_directory() {
@@ -565,5 +743,176 @@ mod tests {
             select_asset_target_for_macos_major("sing-box", "x86_64-apple-darwin", true, Some(10),),
             "x86_64-apple-darwin"
         );
+    }
+
+    fn zapret_manifest() -> Manifest {
+        toml::from_str(include_str!("../../../upstream/zapret.toml"))
+            .expect("zapret manifest must deserialize")
+    }
+
+    #[test]
+    fn the_linux_engine_is_one_statically_linked_file() {
+        let manifest = zapret_manifest();
+        for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+            let spec = manifest.target.get(target).expect("linux target");
+            let wanted = wanted_members(spec, "nfqws", target).expect("members");
+            assert_eq!(wanted.len(), 1, "{target} has exactly one engine file");
+            assert_eq!(wanted[0].name, "nfqws");
+            assert!(
+                wanted[0].member.contains("binaries/linux-"),
+                "{target} must take the engine from the release's binaries tree"
+            );
+            assert_eq!(
+                wanted[0].sha256.as_deref().map(str::len),
+                Some(64),
+                "{target} must pin the engine by content"
+            );
+        }
+    }
+
+    #[test]
+    fn the_windows_engine_is_the_exe_plus_its_driver_and_dlls() {
+        let manifest = zapret_manifest();
+        let spec = manifest
+            .target
+            .get("x86_64-pc-windows-msvc")
+            .expect("windows target");
+        let names: Vec<String> = wanted_members(spec, "winws", "x86_64-pc-windows-msvc")
+            .expect("members")
+            .into_iter()
+            .map(|member| member.name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "winws.exe",
+                "WinDivert.dll",
+                "WinDivert64.sys",
+                "cygwin1.dll"
+            ],
+            "the Windows engine is four files and all four are needed to load"
+        );
+    }
+
+    #[test]
+    fn every_zapret_engine_file_is_pinned_by_content() {
+        // A pin that only covers the archive says nothing about which file inside it was taken, and
+        // these are the bytes that later run with CAP_NET_ADMIN or Administrator.
+        for (path, text) in [
+            (
+                "upstream/zapret.toml",
+                include_str!("../../../upstream/zapret.toml"),
+            ),
+            (
+                "upstream/zapret-for-mac.toml",
+                include_str!("../../../upstream/zapret-for-mac.toml"),
+            ),
+        ] {
+            let manifest: Manifest = toml::from_str(text).expect("manifest parses");
+            for (target, spec) in &manifest.target {
+                let wanted = wanted_members(spec, "engine", target).expect("members");
+                assert!(!wanted.is_empty(), "{path} {target} declares no file");
+                for member in wanted {
+                    let sha = member
+                        .sha256
+                        .as_deref()
+                        .unwrap_or_else(|| panic!("{path} {target} {} is unpinned", member.name));
+                    assert_eq!(
+                        sha.len(),
+                        64,
+                        "{path} {target} {} sha256 length",
+                        member.name
+                    );
+                    assert!(
+                        sha.chars().all(|ch| ch.is_ascii_hexdigit()),
+                        "{path} {target} {} sha256 is not hexadecimal",
+                        member.name
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_macos_engine_is_the_daemon_and_its_control_client() {
+        let manifest: Manifest =
+            toml::from_str(include_str!("../../../upstream/zapret-for-mac.toml"))
+                .expect("zapret-for-mac manifest must deserialize");
+        let spec = manifest
+            .target
+            .get("aarch64-apple-darwin")
+            .expect("arm64 macOS target");
+        let names: Vec<String> = wanted_members(spec, "zapretd", "aarch64-apple-darwin")
+            .expect("members")
+            .into_iter()
+            .map(|member| member.name)
+            .collect();
+        assert_eq!(names, ["zapretd", "zaprctl"]);
+        // No Intel entry: upstream publishes no Intel asset, and an absent engine has to stay
+        // distinguishable from a broken one (handbook §9.3 step 4).
+        assert!(!manifest.target.contains_key("x86_64-apple-darwin"));
+    }
+
+    #[test]
+    fn a_single_member_target_names_its_output_after_the_binary_stem() {
+        let wanted = wanted_members(&single("/sing-box"), "sing-box", "aarch64-apple-darwin")
+            .expect("members");
+        assert_eq!(wanted[0].name, "sing-box");
+        let wanted = wanted_members(
+            &single("/sing-box.exe"),
+            "sing-box",
+            "x86_64-pc-windows-msvc",
+        )
+        .expect("members");
+        assert_eq!(wanted[0].name, "sing-box.exe");
+    }
+
+    #[test]
+    fn a_multi_member_target_keeps_every_file_name_it_declares() {
+        let mut spec = single("/unused");
+        spec.member = None;
+        spec.members = vec![
+            super::Member {
+                from: "/a".to_owned(),
+                to: "a".to_owned(),
+                sha256: None,
+            },
+            super::Member {
+                from: "/b".to_owned(),
+                to: "b".to_owned(),
+                sha256: None,
+            },
+        ];
+        let wanted = wanted_members(&spec, "ignored", "x86_64-pc-windows-msvc").expect("members");
+        assert_eq!(
+            wanted
+                .iter()
+                .map(|member| member.name.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"],
+            "the binary stem must not rename explicitly named members"
+        );
+    }
+
+    #[test]
+    fn a_target_may_not_declare_both_member_shapes() {
+        let mut spec = single("/a");
+        spec.members = vec![super::Member {
+            from: "/b".to_owned(),
+            to: "b".to_owned(),
+            sha256: None,
+        }];
+        let error = wanted_members(&spec, "x", "x86_64-unknown-linux-gnu")
+            .expect_err("an ambiguous manifest is refused");
+        assert!(error.to_string().contains("not both"), "{error}");
+    }
+
+    #[test]
+    fn zaprets_engines_use_zaprets_own_version_flag() {
+        // zapret's option parser spells the flag `--version`; the other upstreams take the bare word.
+        assert_eq!(super::version_flag("zapret"), "--version");
+        assert_eq!(super::version_flag("sing-box"), "version");
+        assert_eq!(super::version_flag("xray"), "version");
+        assert_eq!(super::version_flag("zapret-for-mac"), "version");
     }
 }

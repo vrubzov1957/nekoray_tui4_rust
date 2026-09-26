@@ -6,8 +6,8 @@
   "repositoryRoot": "~/Dev/nekoray_tui4_rust",
   "vcs": {
     "branch": "main",
-    "headCommit": "9927b13",
-    "workingTree": "dirty — iteration 12 Z2 docs are uncommitted (Z0 = 83e5649, Z1 = 1dbc15f and Z2 code = debec79 are committed; the Z0/Z1/Z2 records and the terrain map are still untracked)"
+    "headCommit": "ab5d26d",
+    "workingTree": "dirty — iteration 12 Z3 is in progress. Committed: Z0 = 83e5649, Z1 = 1dbc15f, the macOS zapretd backend = debec79, Z2 = 499dacb, and the multi-target compiler + engine resolver + ADR-0027 = ab5d26d (HEAD is self-consistent and compiles on its own). Uncommitted: the Z3 supervisor/engine/elevation slice (neko-runtime/src/zapret/{engines,proxy.rs,supervisor.rs}, neko-platform/src/{elevation,paths}.rs), the engine-acquisition slice (upstream/zapret*.toml, xtask zapret-engine, the §18 recipes, ADR-0028), and the Z0/Z1/Z2 records plus the terrain map."
   },
 
   "stack": {
@@ -49,16 +49,29 @@
 
   "activeSlice": {
     "track": "neko-zapret",
-    "step": "Z2",
-    "title": "IR -> TOML compiler for zapretd (macOS target, no live macOS host)",
-    "status": "complete",
-    "handbookSection": "docs/architecture/zaprs-implementation-foundation-handbook-v1.md §4 \"Bootstrap Z2\"",
-    "exitCriterion": "For every strategy converted in Z1, the compiler emits TOML that is byte-equivalent after TOML formatting normalisation (not string comparison) to the published zapret-for-mac file for the same strategy wherever such a file exists, and reasonable TOML where it does not.",
-    "exitCriterionEvidence": "crates/neko-runtime/tests/zapret_toml_golden.rs::the_parity_corpus_reproduces_the_published_documents (exhaustive, 20 of 21 identical, the one exception pinned by path) plus ::the_pinned_corpus_matches_except_where_flowseal_moved_the_input (18 of 22 identical, three drift deviations pinned by path) plus ::the_strategy_upstream_never_published_still_compiles",
-    "record": "docs/architecture/zapret-bootstrap-z2.md",
-    "touchedCrates": ["neko-domain", "neko-runtime"],
-    "untouchedCrates": ["neko-store", "neko-import", "neko-platform", "neko-control", "neko-api", "neko-tui", "bins/*", "tools/xtask"],
-    "note": "neko-import is untouched by Z2 but is a dev-dependency of neko-runtime so the golden test can drive the whole .bat -> IR -> TOML pipeline instead of hand-building IR. neko-api changed by one line in Z2's error-code mapping only."
+    "step": "Z3",
+    "title": "Linux raw-tier (first live engine): argv compiler, supervised nfqws, pinned engine acquisition",
+    "status": "in-progress",
+    "handbookSection": "docs/architecture/zaprs-implementation-foundation-handbook-v1.md §4 \"Bootstrap Z3\"",
+    "exitCriterion": "On a Linux CI runner, activating an IR strategy actually brings nfqws up, the tester confirms connectivity to a local TLS endpoint, and deactivation stops the process and removes the nft rule.",
+    "done": [
+      "compiler: to_argv/compile for CompileTarget::{WinwsArgv, NfqwsArgv, ZapretdToml} behind the §11.2 pure-function contract, returning every incompatibility at once (Vec<IncompatibleField>) with a non-fatal dropped channel on success",
+      "capabilities: ZapretEngineResolver per §11.3 — bundled then dev env override then explicit failure (never a PATH search), a 2 s non-blocking probe per engine, and 'absence is not an error' semantics (Ok with available:false), which is what §9.3 step 4 needs in order to distinguish refuse from warn",
+      "supervisor: the §11.4 ZapretEngineSupervisor contract plus ZapretEngineHealth, and the §11.6 proxy-tier placeholder that returns ZapretEngineUnavailable",
+      "engines::nfqws (Linux): a supervised process that adds the mandatory --qnum (nfqws defaults params.qnum to -1 on Linux), runs with the strategy run directory as CWD because asset names resolve relative to it and EXEDIR is never read, drains both pipes into a bounded tail, and refuses a second start with RuntimeConflict and a missing run directory with InvalidArgument",
+      "neko-platform::elevation: the ADR-0014 capability copy parameterised by CapabilityRole{Tun, ZapretEngine} as §12.2 requires (never a hard-coded sing-box path), plus zapret_engine_run_command() with a Linux setcap/pkexec/sudo path and explicit UnsupportedEnvironment on macOS and Windows",
+      "ADR-0028 and the engine acquisition path: upstream/zapret.toml + upstream/zapret-for-mac.toml with per-file digests, xtask zapret-engine, and the §18 recipes zapret-engines, zapret-engine-{linux,windows,macos}, test-zapret and test-zapret-golden"
+    ],
+    "remaining": [
+      "the fifth runtime plane RuntimeSlot::Zapret in neko-domain::runtime and the coordinator slot that owns no port, with ZapretMutualExclusionTun enforced in both directions on Windows and Linux (§9.3 step 6)",
+      "the §19 flag-gated Linux integration test, which needs a Linux CI runner with CAP_NET_ADMIN",
+      "the §18 zapret-golden-refresh recipe (xtask ZapretRefreshFixtures), deferred to Z4: it is a pin-bump tool whose own acceptance test is that refreshing from the current pins is a byte-for-byte no-op"
+    ],
+    "exitCriterionEvidence": "not yet — the fifth plane and the Linux runner are the two missing pieces",
+    "record": "docs/architecture/zapret-bootstrap-z3.md (to be written when the slice completes); the Z2 record is docs/architecture/zapret-bootstrap-z2.md",
+    "touchedCrates": ["neko-runtime", "neko-platform", "tools/xtask", "upstream/*", "justfile", "docs/adr", "scripts/verify-static.py"],
+    "untouchedCrates": ["neko-domain", "neko-store", "neko-import", "neko-control", "neko-api", "neko-tui", "bins/*"],
+    "note": "scripts/verify-static.py was updated, not bypassed. Its check 'Linux authorization is isolated to a TUN-only binary' became '...to private capability copies' because §12.2 requires the mechanism to be parameterised by binary; the new assertion is strictly stronger, naming both roles and requiring the test that proves they never share a copy."
   },
 
   "sliceSource": {
@@ -122,8 +135,9 @@
     "testDomain": "cargo test -p neko-domain --locked",
     "testImport": "cargo test -p neko-import --locked",
     "testStore": "cargo test -p neko-store --locked",
-    "testZapret": "cargo test -p neko-import --lib zapret",
-    "testZapretToml": "cargo test -p neko-runtime --lib zapret::compiler && cargo test -p neko-runtime --test zapret_toml_golden",
+    "testZapret": "cargo test --workspace --locked zapret   (equivalently `just test-zapret`)",
+    "testZapretToml": "cargo test -p neko-runtime --lib zapret::compiler && cargo test -p neko-runtime --test zapret_toml_golden   (equivalently `just test-zapret-golden`)",
+    "zapretEngine": "just zapret-engines   (host engine; `just zapret-engine-linux` / `-windows` / `-macos` for an explicit target)",
     "staticCheck": "/Users/user/.workbuddy-ai/binaries/python/versions/3.13.12/bin/python3 scripts/verify-static.py",
     "verifyFast": "just verify-fast",
     "verify": "just verify",
@@ -137,17 +151,19 @@
     "PRE-EXISTING: `scripts/verify-static.py` always fails its last check, \"repository has no generated build caches\", because `target/`, `dist/` and `.git` exist in a working copy. The other 79 checks pass, including the SQLite migration, summary-index and 100k-row checks.",
     "PRE-EXISTING: `cargo check` reports 2 `unused Result` warnings in `neko-runtime` lib-test; unrelated to this iteration.",
     "PRE-EXISTING: three functions are over clippy's `too_many_lines` threshold and were already over it before iteration 12 — `lib.rs::preview_text` (137), `lib.rs::parse_container` (136 at 83e5649, 149 after Z1's routing branch) and `lib.rs::sanitize_message` (362).",
-    "SCOPE: iteration 12 implements Bootstrap Z0, Z1 and Z2. There is still no `IR -> argv` compiler, no engine supervisor, no tester, no `neko-control`/`neko-api`/`neko-tui` surface and no `upstream/zapret-*.toml` pin, so a strategy can be imported, stored and compiled to a loadable zapretd file but not yet started.",
-    "SCOPE: no `just`/`xtask` recipes were added for zapret. The §18 engine init/download/build recipes and the strategy acquisition/conversion pipeline are Z3+ work; every zapret test reads only from the committed fixtures so none needs network. `fixtures/zapret/README.md` now documents the manual refresh procedure and states that automating it is Z3+ work (it previously named a `just zapret-golden-refresh` recipe that does not exist in the justfile).",
+    "SCOPE: iteration 12 implements Bootstrap Z0, Z1, Z2 and most of Z3. The `IR -> argv` compiler, the engine resolver, the supervisor contract and the Linux `nfqws` engine exist, and the engine binaries are pinned and fetchable, so a strategy can be imported, stored, compiled to either a loadable zapretd document or an engine argv, and started on Linux by a caller that drives the supervisor directly. What is still missing is the fifth runtime plane in the coordinator — the piece that would make the product's own `Enable` reach the engine — plus the tester, the `neko-control`/`neko-api`/`neko-tui` surface, and the flag-gated Linux integration test. On macOS the engine is fetched but nothing supervises it yet; that is Z4.",
+    "SCOPE: the §18 engine recipes now exist — `just zapret-engines` for the host, `zapret-engine-linux` / `-windows` / `-macos` for an explicit target, all backed by `xtask zapret-engine` — together with `test-zapret` and `test-zapret-golden`. Still missing from §18 is `zapret-golden-refresh` (the `xtask ZapretRefreshFixtures` command), deferred to Z4 because it is a pin-bump tool whose own acceptance test is that refreshing from the current pins is a byte-for-byte no-op; `fixtures/zapret/README.md` records that deferral. No zapret test touches the network: every one reads only from the committed fixtures.",
     "SCOPE: `restore_config` deliberately fails closed with \"configuration backups do not carry zapret groups yet\" rather than dropping zapret groups from a backup. Full-backup support for zapret groups is deferred.",
     "DELIBERATE DIVERGENCE from the upstream `batconv`: `--skip` drops the profile upstream and is refused here as `Unrepresentable`, because the IR cannot represent \"this profile was skipped\" and dropping it would be silent loss (handbook §19). Recorded in docs/architecture/zapret-bootstrap-z1.md §3.5.",
     "DELIBERATE ADDITION to handbook §14.1: `detect_source` also accepts a buffer carrying both `winws.exe` and `--dpi-desync`, because §15.2 routes the existing paste key through the detector and a pasted `.bat` has no path.",
     "DELIBERATE DIVERGENCE from the upstream `batconv`: `winws`' `!` fake (the engine's built-in ClientHello) is written as `\"!\"`, which zapretd's `LoadFake` resolves, whereas `batconv` maps it to the empty string and drops the fake because its own `FakeSpec` cannot express it. This is the single difference from the published documents on the matched corpus; it is pinned by path in the Z2 golden test. Recorded in docs/architecture/zapret-bootstrap-z2.md §5.",
-    "DELIBERATE NON-FILLING of handbook §4 Z2 item 3: `EngineCompat` stays empty for converted strategies, because a Flowseal `.bat` makes no version claim (the files never name a build) and the engine version floors this product has are product-level pins that Z3/Z4 introduce alongside the engines that can enforce them. Inventing a `version_req` would put a number in the IR that nothing can check. `CapabilityTier`/`PlatformMask` are filled, by derivation, in neko-domain::zapret.",
+    "DELIBERATE NON-FILLING of handbook §4 Z2 item 3: `EngineCompat` stays empty for converted strategies, because a Flowseal `.bat` makes no version claim (the files never name a build) and the engine version floors this product has are the upstream pins that Z3 and Z4 fix (`bol-van/zapret` v72.13 for `nfqws`/`winws`, `naladwepo/zapret-for-mac` v0.2.0 for `zapretd`), which are enforced by `ZapretEngineResolver` probing the engine it actually resolved — not by `version_req`, which no compiler can evaluate because no compiler ever sees the local engine. Inventing a `version_req` would put a number in the IR that nothing can check. `CapabilityTier`/`PlatformMask` are filled, by derivation, in neko-domain::zapret.",
     "The Z2 TOML projection is lossy in two places that are the consumer's own schema decisions, not ours: the `FakePayloads::tls`/`http`/`quic` lists collapse to one value per op (the last wins, matching the reference converter) and `FakePayloads::unknown` has no key at all. Both drops are recorded in `CompiledToml::losses` with strategy, profile, op, count and values; 16 of the 22 shipped strategies are lossy for 45 loss lines. Callers must read `is_lossless()` if they need to distinguish \"the engine runs exactly this\" from \"the engine runs something close\".",
     "`fixtures/zapret/` now carries three corpora, and the relationship between them is asserted by `the_corpora_are_the_shape_they_claim`: `bat/` (Flowseal 1.10.3, 22 files) is the corpus the product ships, `bat-parity/` (Flowseal 3b6023c, 21 files) is the corpus zapret-for-mac v0.2.0 actually generated its documents from, and `toml/` (22 files) is the expected output. Refreshing `toml/` requires re-running upstream's own `cmd/batconv` over a candidate revision to confirm it still reproduces the published documents — relaxing the parity test instead would defeat its purpose.",
     "`scripts/verify-static.py::check_sqlite_100k` applies every migration with `PRAGMA foreign_keys=ON` but on an EMPTY database, so it cannot observe the `DROP TABLE groups` cascade. The Rust regressions in `crates/neko-store/src/migrations.rs` are the only coverage for that migration path.",
-    "The zapret handbook does not specify where `zapret_engine_state` should be read/written; `zapret_engine_state()`/`zapret_save_engine_state()` were added to `DbHandle` because handbook §3.1 forbids the runtime from touching SQLite directly."
+    "The zapret handbook does not specify where `zapret_engine_state` should be read/written; `zapret_engine_state()`/`zapret_save_engine_state()` were added to `DbHandle` because handbook §3.1 forbids the runtime from touching SQLite directly.",
+    "ENGINE ACQUISITION (ADR-0028): the zapret engine is fetched from pinned upstream releases on every platform and is never compiled locally, because bol-van's release already ships statically linked `nfqws` for both Linux targets and a prebuilt `zapretd` exists for arm64 macOS. The costs are real and accepted rather than hidden: the fetched Linux binaries are UPX-packed, so the code that will run as root is not inspectable and the packer stub is an extra layer to trust; and there is no engine at all for `x86_64-apple-darwin`, because upstream publishes only arm64, which makes Intel macOS an `available: false` engine rather than a broken one. Both are recorded in docs/adr/ADR-0028-zapret-engine-acquisition.md.",
+    "`neko-platform::elevation::tun_command` is 113 countable lines against clippy's 100-line `too_many_lines` threshold. It was ALREADY over the threshold before Z3 (111 at 499dacb), and §12.2's required parameterisation of the capability copy by `CapabilityRole` widened it by two lines at the `prepare_linux_capability_binary`/`grant_linux_capabilities` call sites. `neko-platform` carries 48 pre-existing clippy findings, so this is not what keeps `-D warnings` red for that crate; it is recorded so the number is not mistaken for new debt."
   ],
 
   "handbookGapsFound": [
@@ -180,16 +196,26 @@
       "id": "z2-item-3-engine-compat",
       "summary": "§4 Z2 item 3 requires `CapabilityMask`/`EngineCompat` to be filled from the research v5 §2.3 capability matrix, but does not say what a `version_req` should contain for a strategy converted from a `.bat` — and a Flowseal `.bat` names no engine build. `CapabilityTier`/`PlatformMask` are filled by derivation (done in Z0); `EngineCompat` is deliberately left empty rather than filled with an unverifiable number.",
       "recordedIn": "docs/architecture/zapret-bootstrap-z2.md §8"
+    },
+    {
+      "id": "22.1-linux-engine-vendoring",
+      "summary": "§22.1 prescribes three vendoring modes and assigns Linux to 'build from source in CI (`make -C nfq`)'. That was written as though no prebuilt Linux engine existed, and it is not turnkey: `nfq/Makefile` links `-lz -lnetfilter_queue -lnfnetlink -lmnl` and uses GCC-only `-flto=auto`, so a source build needs gcc, make, zlib and three sets of development headers on the user's machine, and upstream's own `install_prereq.sh` cannot be delegated to because it requires root, sources eight helpers from `common/` and runs an interactive firewall dialog. Measured against the actual release: bol-van v72.13 already ships statically linked `nfqws` for `linux-x86_64` and `linux-arm64` under `binaries/`, with per-file digests published in a separate `sha256sum.txt` asset. Z3 therefore fetches instead of building, pinning both the archive and each engine file; the deviation and its accepted cost (the fetched binaries are UPX-packed) are recorded in ADR-0028. §22.1's macOS mode was measured too and needs no change: `go build` is replaced by the published prebuilt `zapretd`, and `binaries/mac64/` contains `tpws` but no packet engine, which confirms §12.3's choice of zapret-for-mac for Darwin.",
+      "recordedIn": "docs/adr/ADR-0028-zapret-engine-acquisition.md, upstream/zapret.toml, upstream/zapret-for-mac.toml"
+    },
+    {
+      "id": "20.1-engine-binary-location",
+      "summary": "§20.1's install-root tree places every binary under `<install root>/bin/`, but the existing `fetch_upstream` mechanism (which Z0–Z2 already used for sing-box and Xray) stages fetched tools under `target/nekotui-tools/bin/` for local runs and only copies them into the bundle during `xtask package`. Z3 follows the established mechanism rather than the tree's literal path, so the engine is pinned and verified at fetch time and packaged like every other tool. §20.1 also places `zapret-catalog/` under the install root, whereas the implementation puts it under `data_dir` because importing a `.bat` has to be able to write assets and the install root is read-only.",
+      "recordedIn": "upstream/zapret.toml, docs/adr/ADR-0028-zapret-engine-acquisition.md, crates/neko-platform/src/paths.rs"
     }
   ],
 
   "nextIteration": {
-    "step": "Z3",
-    "title": "Linux raw-tier (first live engine)",
-    "summary": "neko-runtime::zapret::compiler::to_argv (Linux/nfqws branch), neko-runtime::zapret::engines::nfqws as a supervised process with a setcap copy per the ADR-0014 pattern, neko-platform::elevation::zapret_engine_run_command(), the fifth `zapret` runtime slot in neko-runtime::coordinator with explicit mutual exclusion against TUN, and xtask::Command::ZapretEngine{target: Linux} building nfqws from the pinned `zapret1` tag.",
-    "exitCriterion": "On a Linux CI runner, activating an IR strategy actually brings nfqws up, the tester (Z5) confirms connectivity to a local TLS endpoint, and deactivation stops the process and removes the nft rule.",
-    "handbookSection": "§4 \"Bootstrap Z3\"",
-    "prerequisite": "docs/adr/ADR-0027-zapret-raw-tier-planes.md is REQUIRED BEFORE Z3 begins (handbook §4 and §25.1). ADR-0028 is required before Z4.",
-    "openQuestion": "Z3 introduces the first `IR -> argv` backend, so the `CompiledToml::losses`/refusal pattern Z2 established for TOML now has to be either reused or deliberately diverged from for argv — argv can express several knobs the TOML schema cannot (the `--dpi-desync-udplen-*`, `--dpi-desync-ipfrag-pos-*` and `--dpi-desync-fake-syndata` flags neko-import currently refuses), so the IR may need a second, argv-only widening before Z3 can compile the full corpus."
+    "step": "Z4",
+    "title": "macOS zapretd: system LaunchDaemon, control socket and foreign-install detection",
+    "summary": "neko-platform::zapret_daemon with ZapretSystemPaths { data_dir, socket_path, plist_path, label, anchor } per §12.3; install/uninstall/status through a new elevation::zapret_engine_install_command() reusing the macOS askpass mechanism; neko-runtime::zapret::engines::zapretd as the §11.4 supervisor over the control socket; neko-runtime::zapret::ctl (ZapretCtlClient over tokio UnixStream, line-oriented JSON, one request per connection: version/status/use_strategy/stop/caps) per §11.5; and foreign-install detection at engines::zapretd::probe() per §9.5. Carried into Z4 as well: the §18 zapret-golden-refresh recipe (xtask ZapretRefreshFixtures), deferred out of Z3.",
+    "exitCriterion": "On a macOS host with the daemon installed, activating a strategy drives zapretd over its socket, health reflects the daemon's own reported status rather than process liveness, and a pre-existing upstream installation is reported as a foreign install instead of being adopted or blocked.",
+    "handbookSection": "§4 \"Bootstrap Z4\" plus §12.3, §11.5 and §9.5",
+    "prerequisite": "docs/adr/ADR-0027-zapret-raw-tier-planes.md is accepted. The ADR §4 requires before Z4 is now docs/adr/ADR-0029-*.md, because 0028 was taken by the engine-acquisition decision (docs/adr/ADR-0028-zapret-engine-acquisition.md).",
+    "openQuestion": "engines::zapretd supervises a system daemon rather than a child process, so §11.4's start/stop/health contract has to be satisfied over the control socket: `start` means load (or install-then-load), `stop` means unload, and `health` must come from the daemon's own status rather than from a PID. Whether the daemon is installed once during setup or on the first `Enable` is the decision the Z4 ADR has to make."
   }
 }

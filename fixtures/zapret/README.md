@@ -187,9 +187,13 @@ the reference. `neko-import::zapret::test_support` supplies them as empty blobs,
 
 ## Refreshing
 
-**There is no recipe for this yet.** A `just`/`xtask` refresh target is Z3+ work (handbook §18), so the
-procedure is manual and deliberately rare. Nothing in the test suite downloads anything, so a stale
-corpus fails loudly rather than silently.
+**No recipe exists yet, and the deferral is deliberate.** Handbook §18 names `just zapret-golden-refresh`
+(backed by an `xtask ZapretRefreshFixtures` command); it is not implemented, because a refresh is a
+pin-bump tool whose value only materialises when a pin moves, and its acceptance test would be that
+refreshing from the current pins is a byte-for-byte no-op. It is carried as Z4 work, together with the
+digest tables below and the two count assertions in `crates/neko-runtime/tests/zapret_toml_golden.rs`
+that a refresh would have to rewrite. Nothing in the test suite downloads anything, so a stale corpus
+fails loudly rather than silently.
 
 To refresh by hand:
 

@@ -144,6 +144,25 @@ impl AppPaths {
     pub fn runtime_instance_dir(&self, id: &str) -> PathBuf {
         self.runtime_dir.join(id)
     }
+
+    /// Where the zapret strategy catalog and its content-addressed assets live (handbook §14.3,
+    /// §20.1).
+    ///
+    /// §20.1's tree places this under the *install root* next to `bin/`. It is placed under
+    /// `data_dir` instead, because the install root is read-only for a packaged install while
+    /// importing a `.bat` must be able to write the assets it references. Every other
+    /// [`AppPaths`] field is a user-writable directory for the same reason.
+    #[must_use]
+    pub fn zapret_catalog_dir(&self) -> PathBuf {
+        self.data_dir.join("zapret-catalog")
+    }
+
+    /// Where [`Self::zapret_catalog_dir`] keeps asset bytes: `<hex(sha256)>`, never the asset's own
+    /// name, so a hostile `.bat` cannot choose where a write lands.
+    #[must_use]
+    pub fn zapret_assets_dir(&self) -> PathBuf {
+        self.zapret_catalog_dir().join("assets")
+    }
 }
 
 #[cfg(unix)]

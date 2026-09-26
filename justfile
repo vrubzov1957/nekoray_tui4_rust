@@ -29,6 +29,24 @@ xray:
 
 upstreams: sing-box xray
 
+# Fetch the raw-tier zapret engine for this host. Deliberately not part of `upstreams`: it is an
+# ~8 MB download that only the zapret track needs, and an install without it stays fully functional
+# because the capability probe reports the engine as absent rather than as an error.
+zapret-engines:
+    cargo run -p xtask --locked -- zapret-engine
+
+# The Linux engine: statically linked `nfqws`, fetched from the pinned bol-van release.
+zapret-engine-linux:
+    cargo run -p xtask --locked -- zapret-engine --target x86_64-unknown-linux-gnu
+
+# The Windows engine: `winws.exe` plus the WinDivert driver/DLL and `cygwin1.dll`.
+zapret-engine-windows:
+    cargo run -p xtask --locked -- zapret-engine --target x86_64-pc-windows-msvc
+
+# The macOS engine: the `zapretd` PFLOG/BPF daemon and its `zaprctl` control client.
+zapret-engine-macos:
+    cargo run -p xtask --locked -- zapret-engine --target aarch64-apple-darwin
+
 run: upstreams
     sh scripts/run-dev.sh
 
@@ -63,6 +81,16 @@ test-store:
 
 test-e2e:
     cargo test -p neko-api -p neko-control --locked
+
+# Every zapret test in the workspace: the `.bat` converter, the `zapret://` codec, the capability
+# probe, the IR -> TOML/argv compilers and the engine supervisor. Filtered by name rather than by
+# crate so a new crate that grows zapret tests is covered without editing this recipe.
+test-zapret:
+    cargo test --workspace --locked zapret
+
+# Only the golden comparison against the published `zapret-for-mac` documents.
+test-zapret-golden:
+    cargo test -p neko-runtime --locked --test zapret_toml_golden
 
 bench:
     cargo test --release -p neko-tui --locked virtual_rows -- --ignored --nocapture
@@ -106,6 +134,8 @@ upstream-check:
 sing-box-check: upstream-check
 
 xray-check: upstream-check
+
+zapret-check: upstream-check
 
 generate-perf:
     cargo run -p xtask --locked -- generate-perf --count 100000

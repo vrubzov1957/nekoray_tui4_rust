@@ -1,6 +1,7 @@
-use neko_domain::{ErrorCode, PublicError};
+use neko_domain::{ErrorCode, PublicError, RawEngineKind};
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     path::{Path, PathBuf},
 };
 
@@ -13,6 +14,60 @@ pub struct ElevatedCommand {
     /// True only when the launched process itself is owned by the elevated user and must be
     /// terminated through the same privilege boundary. Capability-granted Linux TUN stays false.
     pub process_privileged: bool,
+}
+
+/// Which privileged role a capability-granted private copy exists for (handbook §12.2).
+///
+/// The mechanism is ADR-0014's: copy the engine below the instance runtime directory, grant it the
+/// two network capabilities, and reuse the copy while the source stamp (path/size/mtime) is
+/// unchanged. Two roles share it rather than one function each, because the only differences are
+/// where the copy lives and what the diagnostics call it.
+///
+/// Linux-only, because file capabilities are a Linux concept: on the other platforms the raw-tier
+/// engine is either a system daemon (macOS) or an elevated sidecar process (Windows).
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapabilityRole {
+    /// The sing-box TUN sidecar.
+    Tun,
+    /// The zapret raw-tier engine (`nfqws`). It needs the same pair: `cap_net_admin` to bind the
+    /// NFQUEUE socket and `cap_net_raw` to touch packets.
+    ZapretEngine,
+}
+
+#[cfg(target_os = "linux")]
+impl CapabilityRole {
+    /// The private directory under `runtime_dir` that holds this role's copy.
+    const fn dir(self) -> &'static str {
+        match self {
+            Self::Tun => ".tun-capability",
+            Self::ZapretEngine => ".zapret-capability",
+        }
+    }
+
+    /// The name of the copy inside [`Self::dir`]. Distinct per role so a TUN copy can never be
+    /// executed as the packet engine or the other way round.
+    const fn binary(self) -> &'static str {
+        match self {
+            Self::Tun => "sing-box-tun",
+            Self::ZapretEngine => "nfqws",
+        }
+    }
+
+    /// How the diagnostics refer to the source binary.
+    const fn noun(self) -> &'static str {
+        match self {
+            Self::Tun => "TUN",
+            Self::ZapretEngine => "zapret engine",
+        }
+    }
+
+    /// What the copy is granted. Both roles need exactly these two.
+    const fn capabilities(self) -> &'static str {
+        match self {
+            Self::Tun | Self::ZapretEngine => "cap_net_admin,cap_net_raw=ep",
+        }
+    }
 }
 
 /// Builds the narrowly-scoped command used to start the privileged sing-box TUN sidecar.
@@ -43,8 +98,10 @@ pub fn tun_command(
         // no ambient file capabilities, preserving the handbook's privilege-plane separation.
         // The copy is stable across TUN config restarts, so authorization is requested only when
         // the copy is missing or the resolved sing-box executable changes.
-        let tun_binary = prepare_linux_tun_capability_binary(binary, runtime_dir)?;
-        if linux_tun_capabilities_ready(&tun_binary) || grant_linux_tun_capabilities(&tun_binary)? {
+        let tun_binary = prepare_linux_capability_binary(binary, runtime_dir, CapabilityRole::Tun)?;
+        if linux_capabilities_ready(&tun_binary)
+            || grant_linux_capabilities(&tun_binary, CapabilityRole::Tun)?
+        {
             return Ok(ElevatedCommand {
                 program: tun_binary,
                 args: vec!["run".into(), "-c".into(), config.display().to_string()],
@@ -148,37 +205,201 @@ pub fn tun_command(
     ))
 }
 
+/// Builds the command that starts a raw-tier engine with the privilege its capture mechanism needs
+/// (handbook §12.2, Linux branch).
+///
+/// Two differences from [`tun_command`] are deliberate:
+///
+/// * There is no config *file*. For the argv engines the configuration **is** the command line, so
+///   the already-compiled argv is passed through. §12.2 spells this parameter `argv_config: &Path`,
+///   which cannot carry an argv; the argv is taken directly instead.
+/// * Authorization failures report [`ErrorCode::PermissionDenied`], not
+///   [`ErrorCode::TunAuthorizationRequired`], because this is not the TUN sidecar. Both map to the
+///   same HTTP status, so nothing downstream changes.
+///
+/// The caller owns argv correctness. This function never composes a flag of its own and never
+/// interpolates through a shell, so no user-controlled string becomes shell text (Base Handbook
+/// §25 rule 17, zapret handbook §23).
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::InvalidArgument`] when a path is relative, when the argv is not valid
+/// UTF-8, or when `engine` is not the raw-tier engine of the host platform. Returns
+/// [`ErrorCode::PermissionDenied`] on Linux when the capability copy cannot be granted and neither
+/// `pkexec` nor an authorized `sudo` is available. Returns [`ErrorCode::UnsupportedEnvironment`]
+/// on macOS (the engine is a system daemon) and Windows (a per-session helper starts it).
+pub fn zapret_engine_run_command(
+    engine: RawEngineKind,
+    binary: &Path,
+    argv: &[OsString],
+    runtime_dir: &Path,
+) -> Result<ElevatedCommand, PublicError> {
+    if !binary.is_absolute() || !runtime_dir.is_absolute() {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "zapret engine binary and runtime directory paths must be absolute",
+        ));
+    }
+    let mut text = Vec::with_capacity(argv.len());
+    for arg in argv {
+        let rendered = arg.to_str().ok_or_else(|| {
+            PublicError::new(
+                ErrorCode::InvalidArgument,
+                "the zapret engine argv contains a non-UTF-8 argument",
+            )
+        })?;
+        text.push(rendered.to_owned());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        return linux_zapret_run_command(engine, binary, text, runtime_dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (engine, binary, runtime_dir, text);
+        // `zapretd` is a system LaunchDaemon installed once (§12.3), driven over its control socket
+        // (§11.5). There is no per-run privileged command to build, and pretending otherwise would
+        // hide the fact that the job must be installed first.
+        return Err(PublicError::new(
+            ErrorCode::UnsupportedEnvironment,
+            "the macOS raw-tier engine is a system LaunchDaemon: install it once, then drive it over its control socket",
+        ));
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = (binary, runtime_dir, text);
+        if engine != RawEngineKind::Winws {
+            return Err(PublicError::new(
+                ErrorCode::InvalidArgument,
+                "winws.exe is the only Windows raw-tier engine",
+            ));
+        }
+        return Err(PublicError::new(
+            ErrorCode::UnsupportedEnvironment,
+            "winws.exe must be started by nekotui-win-helper through the per-session UAC boundary",
+        ));
+    }
+
+    #[allow(unreachable_code)]
+    Err(PublicError::new(
+        ErrorCode::UnsupportedEnvironment,
+        "zapret engine elevation is unsupported on this platform",
+    ))
+}
+
+/// The Linux branch of [`zapret_engine_run_command`], split out only to keep both functions inside
+/// the workspace's `too_many_lines` budget.
 #[cfg(target_os = "linux")]
-fn prepare_linux_tun_capability_binary(
+fn linux_zapret_run_command(
+    engine: RawEngineKind,
+    binary: &Path,
+    text: Vec<String>,
+    runtime_dir: &Path,
+) -> Result<ElevatedCommand, PublicError> {
+    if engine != RawEngineKind::Nfqws {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "nfqws is the only Linux raw-tier engine",
+        ));
+    }
+    // Preferred path: grant the two capabilities to a private copy of the resolved `nfqws`. The
+    // copy is stable across restarts, so authorization is requested only when the copy is missing
+    // or the resolved engine changes.
+    let cap_binary =
+        prepare_linux_capability_binary(binary, runtime_dir, CapabilityRole::ZapretEngine)?;
+    if linux_capabilities_ready(&cap_binary)
+        || grant_linux_capabilities(&cap_binary, CapabilityRole::ZapretEngine)?
+    {
+        return Ok(ElevatedCommand {
+            program: cap_binary,
+            args: text,
+            env: BTreeMap::new(),
+            readiness_timeout_secs: 10,
+            process_privileged: false,
+        });
+    }
+
+    // Compatibility fallback for filesystems where file capabilities cannot be persisted.
+    let pkexec = PathBuf::from("/usr/bin/pkexec");
+    if pkexec.is_file() {
+        let mut elevated = vec![binary.display().to_string()];
+        elevated.extend(text);
+        return Ok(ElevatedCommand {
+            program: pkexec,
+            args: elevated,
+            env: BTreeMap::new(),
+            readiness_timeout_secs: 10,
+            process_privileged: true,
+        });
+    }
+    let sudo = PathBuf::from("/usr/bin/sudo");
+    if sudo.is_file() {
+        let authorized = std::process::Command::new(&sudo)
+            .args(["-n", "-v"])
+            .status()
+            .is_ok_and(|status| status.success());
+        if authorized {
+            let mut elevated = vec![
+                "-n".to_owned(),
+                "--".to_owned(),
+                binary.display().to_string(),
+            ];
+            elevated.extend(text);
+            return Ok(ElevatedCommand {
+                program: sudo,
+                args: elevated,
+                env: BTreeMap::new(),
+                readiness_timeout_secs: 10,
+                process_privileged: true,
+            });
+        }
+        return Err(PublicError::new(
+            ErrorCode::PermissionDenied,
+            "the zapret engine needs one authorization to grant cap_net_admin/cap_net_raw to its private nfqws copy; install pkexec/libcap or run `sudo -v` for the compatibility path",
+        ));
+    }
+    Err(PublicError::new(
+        ErrorCode::PermissionDenied,
+        "the zapret engine requires libcap+pkexec (preferred) or sudo",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_linux_capability_binary(
     source: &Path,
     runtime_dir: &Path,
+    role: CapabilityRole,
 ) -> Result<PathBuf, PublicError> {
     use std::os::unix::fs::PermissionsExt;
     use std::time::UNIX_EPOCH;
 
+    let noun = role.noun();
     let source = std::fs::canonicalize(source).map_err(|error| {
         PublicError::new(
             ErrorCode::NotFound,
-            "resolved sing-box binary cannot be canonicalized for TUN",
+            format!("resolved {noun} binary cannot be canonicalized"),
         )
         .detail(error.to_string())
     })?;
     let source_meta = source.metadata().map_err(|error| {
-        PublicError::new(ErrorCode::IoError, "cannot stat sing-box binary for TUN")
+        PublicError::new(ErrorCode::IoError, format!("cannot stat the {noun} binary"))
             .detail(error.to_string())
     })?;
     if !source_meta.is_file() {
         return Err(PublicError::new(
             ErrorCode::InvalidArgument,
-            "resolved sing-box TUN source is not a regular file",
+            format!("resolved {noun} source is not a regular file"),
         ));
     }
 
-    let cap_dir = runtime_dir.join(".tun-capability");
+    let cap_dir = runtime_dir.join(role.dir());
     std::fs::create_dir_all(&cap_dir).map_err(|error| {
         PublicError::new(
             ErrorCode::IoError,
-            "cannot create private TUN capability directory",
+            format!("cannot create the private {noun} capability directory"),
         )
         .detail(error.to_string())
     })?;
@@ -186,13 +407,13 @@ fn prepare_linux_tun_capability_binary(
         |error| {
             PublicError::new(
                 ErrorCode::IoError,
-                "cannot secure private TUN capability directory",
+                format!("cannot secure the private {noun} capability directory"),
             )
             .detail(error.to_string())
         },
     )?;
 
-    let target = cap_dir.join("sing-box-tun");
+    let target = cap_dir.join(role.binary());
     let stamp_path = cap_dir.join("source.stamp");
     let modified_ns = source_meta
         .modified()
@@ -212,25 +433,34 @@ fn prepare_linux_tun_capability_binary(
         return Ok(target);
     }
 
-    let temp = cap_dir.join(format!("sing-box-tun.{}.tmp", std::process::id()));
+    let temp = cap_dir.join(format!("{}.{}.tmp", role.binary(), std::process::id()));
     let _ = std::fs::remove_file(&temp);
     std::fs::copy(&source, &temp).map_err(|error| {
-        PublicError::new(ErrorCode::IoError, "cannot prepare TUN-only sing-box copy")
-            .detail(error.to_string())
+        PublicError::new(
+            ErrorCode::IoError,
+            format!("cannot prepare the {noun}-only binary copy"),
+        )
+        .detail(error.to_string())
     })?;
     std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o700)).map_err(|error| {
-        PublicError::new(ErrorCode::IoError, "cannot secure TUN-only sing-box copy")
-            .detail(error.to_string())
+        PublicError::new(
+            ErrorCode::IoError,
+            format!("cannot secure the {noun}-only binary copy"),
+        )
+        .detail(error.to_string())
     })?;
     std::fs::rename(&temp, &target).map_err(|error| {
         let _ = std::fs::remove_file(&temp);
-        PublicError::new(ErrorCode::IoError, "cannot install TUN-only sing-box copy")
-            .detail(error.to_string())
+        PublicError::new(
+            ErrorCode::IoError,
+            format!("cannot install the {noun}-only binary copy"),
+        )
+        .detail(error.to_string())
     })?;
     std::fs::write(&stamp_path, expected_stamp).map_err(|error| {
         PublicError::new(
             ErrorCode::IoError,
-            "cannot record TUN sing-box source stamp",
+            format!("cannot record the {noun} source stamp"),
         )
         .detail(error.to_string())
     })?;
@@ -238,7 +468,7 @@ fn prepare_linux_tun_capability_binary(
         |error| {
             PublicError::new(
                 ErrorCode::IoError,
-                "cannot secure TUN sing-box source stamp",
+                format!("cannot secure the {noun} source stamp"),
             )
             .detail(error.to_string())
         },
@@ -247,7 +477,7 @@ fn prepare_linux_tun_capability_binary(
 }
 
 #[cfg(target_os = "linux")]
-fn linux_tun_capabilities_ready(binary: &Path) -> bool {
+fn linux_capabilities_ready(binary: &Path) -> bool {
     let Some(getcap) = linux_tool("getcap") else {
         return false;
     };
@@ -258,10 +488,7 @@ fn linux_tun_capabilities_ready(binary: &Path) -> bool {
         return false;
     }
     let text = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
-    let flags = text
-        .rsplit(|ch| ch == '=' || ch == '+')
-        .next()
-        .unwrap_or_default();
+    let flags = text.rsplit(['=', '+']).next().unwrap_or_default();
     text.contains("cap_net_admin")
         && text.contains("cap_net_raw")
         && flags.contains('e')
@@ -269,8 +496,8 @@ fn linux_tun_capabilities_ready(binary: &Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn grant_linux_tun_capabilities(binary: &Path) -> Result<bool, PublicError> {
-    if linux_tun_capabilities_ready(binary) {
+fn grant_linux_capabilities(binary: &Path, role: CapabilityRole) -> Result<bool, PublicError> {
+    if linux_capabilities_ready(binary) {
         return Ok(true);
     }
     let (Some(setcap), Some(pkexec), Some(_getcap)) = (
@@ -282,30 +509,36 @@ fn grant_linux_tun_capabilities(binary: &Path) -> Result<bool, PublicError> {
     };
     let status = std::process::Command::new(pkexec)
         .arg(setcap)
-        .arg("cap_net_admin,cap_net_raw=ep")
+        .arg(role.capabilities())
         .arg(binary)
         .status()
         .map_err(|error| {
             PublicError::new(
                 ErrorCode::TunAuthorizationRequired,
-                "failed to launch one-time TUN capability authorization",
+                format!(
+                    "failed to launch one-time {} capability authorization",
+                    role.noun()
+                ),
             )
             .detail(error.to_string())
         })?;
     if status.success() {
-        if linux_tun_capabilities_ready(binary) {
+        if linux_capabilities_ready(binary) {
             return Ok(true);
         }
         return Ok(false);
     }
-    if matches!(status.code(), Some(126) | Some(127)) {
+    if matches!(status.code(), Some(126 | 127)) {
         return Err(PublicError::new(
             ErrorCode::TunAuthorizationRequired,
-            "TUN capability authorization was cancelled or could not be launched",
+            format!(
+                "{} capability authorization was cancelled or could not be launched",
+                role.noun()
+            ),
         ));
     }
     // Non-auth failures (for example an xattr-incompatible filesystem) deliberately fall back to
-    // legacy per-launch elevation instead of making TUN unusable.
+    // legacy per-launch elevation instead of making the role unusable.
     Ok(false)
 }
 
@@ -402,11 +635,53 @@ mod linux_tests {
         let runtime = root.join("runtime");
         std::fs::create_dir_all(&runtime).unwrap();
 
-        let first = prepare_linux_tun_capability_binary(&source, &runtime).unwrap();
-        let second = prepare_linux_tun_capability_binary(&source, &runtime).unwrap();
+        let first =
+            prepare_linux_capability_binary(&source, &runtime, CapabilityRole::Tun).unwrap();
+        let second =
+            prepare_linux_capability_binary(&source, &runtime, CapabilityRole::Tun).unwrap();
         assert_ne!(first, std::fs::canonicalize(&source).unwrap());
         assert_eq!(first, second);
         assert_eq!(std::fs::read(&first).unwrap(), b"fake-sing-box-v1");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_two_capability_roles_never_share_a_copy() {
+        // A TUN copy executed as the packet engine (or the reverse) would grant the wrong binary
+        // the wrong role's authority, so the private copies must be disjoint by construction.
+        let root = std::env::temp_dir().join(format!("nekotui-cap-roles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let runtime = root.join("runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let sing_box = root.join("sing-box");
+        std::fs::write(&sing_box, b"fake-sing-box").unwrap();
+        std::fs::set_permissions(&sing_box, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let nfqws = root.join("nfqws");
+        std::fs::write(&nfqws, b"fake-nfqws").unwrap();
+        std::fs::set_permissions(&nfqws, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let tun =
+            prepare_linux_capability_binary(&sing_box, &runtime, CapabilityRole::Tun).unwrap();
+        let engine =
+            prepare_linux_capability_binary(&nfqws, &runtime, CapabilityRole::ZapretEngine)
+                .unwrap();
+
+        assert_ne!(tun, engine);
+        assert_ne!(
+            tun.parent().unwrap(),
+            engine.parent().unwrap(),
+            "each role owns its own directory"
+        );
+        assert_eq!(tun.file_name().unwrap(), "sing-box-tun");
+        assert_eq!(engine.file_name().unwrap(), "nfqws");
+        // The contents prove neither copy was taken from the other's source.
+        assert_eq!(std::fs::read(&tun).unwrap(), b"fake-sing-box");
+        assert_eq!(std::fs::read(&engine).unwrap(), b"fake-nfqws");
+        // Two independent stamps, so re-preparing one role cannot invalidate the other's copy.
+        assert!(tun.parent().unwrap().join("source.stamp").is_file());
+        assert!(engine.parent().unwrap().join("source.stamp").is_file());
 
         let _ = std::fs::remove_dir_all(&root);
     }

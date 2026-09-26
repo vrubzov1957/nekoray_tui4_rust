@@ -601,14 +601,25 @@ def check_architecture_constants() -> None:
             and "decode_text_bytes" in read("crates/neko-control/src/subscription_service.rs"),
         ),
         (
-            "TUN paths are absolute and Linux authorization is isolated to a TUN-only binary",
+            "TUN paths are absolute and Linux authorization is isolated to private capability copies",
             "absolute_without_io" in paths
             and 'var_os("XDG_RUNTIME_DIR")' in paths
             and "current_uid()?" in paths
             and "std::process::id()" not in paths
-            and "prepare_linux_tun_capability_binary" in elevation
+            and "prepare_linux_capability_binary" in elevation
             and 'cap_net_admin,cap_net_raw=ep' in elevation
-            and 'join(".tun-capability")' in elevation
+            # One role per privileged binary, each in its own private directory. The TUN sidecar and
+            # the zapret raw-tier engine must never share a copy, or a file-capability granted for
+            # one could be executed as the other. Handbook §12.2 generalises ADR-0014 by binary
+            # instead of hard-coding the sing-box path, so the check names both roles rather than one
+            # binary name.
+            and '".tun-capability"' in elevation
+            and '".zapret-capability"' in elevation
+            and "enum CapabilityRole" in elevation
+            and '"sing-box-tun"' in elevation
+            and '"nfqws"' in elevation
+            and "the_two_capability_roles_never_share_a_copy" in elevation
+            and "zapret_engine_run_command" in elevation
             and "Primary/AUX" in tun_adr
             and "start_macos_sudo_keepalive_once" in elevation,
         ),
