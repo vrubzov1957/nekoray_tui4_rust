@@ -198,7 +198,7 @@ pub fn tun_command(
         }
         // Validation/prompt is done before spawning the sidecar. The helper is fixed text and is
         // stored below the private instance runtime directory; no user strings become shell text.
-        authorize_macos_sudo(runtime_dir)?;
+        authorize_macos_sudo(runtime_dir, "start TUN")?;
         return Ok(ElevatedCommand {
             program: sudo,
             args: vec![
@@ -313,6 +313,105 @@ pub fn zapret_engine_run_command(
     Err(PublicError::new(
         ErrorCode::UnsupportedEnvironment,
         "zapret engine elevation is unsupported on this platform",
+    ))
+}
+
+/// Turns a [`DaemonStep`] plan into privileged invocations (handbook §12.3, ADR-0029).
+///
+/// This is the counterpart of [`tun_command`] for the one operation that is genuinely one-shot
+/// rather than per-session: installing (or removing) the macOS raw-tier daemon's two launchd jobs.
+/// It differs from the handbook's `zapret_engine_install_command()` in **arity**, and the difference
+/// is the point: installing the daemon is six fixed steps (create the data directories, install two
+/// plists, bootstrap two jobs), and pretending it is one command would mean either a shell script or
+/// a helper binary that does not exist. Each step is its own `sudo -n` invocation, so a failure names
+/// the step that failed, and **one** authorization covers all of them — the same "ask once" property
+/// §12.3 requires of the install path.
+///
+/// Authorization is requested by [`authorize_macos_sudo`], so the password is asked for exactly the
+/// way the TUN path asks for it. `purpose` is the sentence the dialog shows; it is refused if it
+/// contains a quote or a backslash, because it becomes text inside the `osascript` argument of the
+/// askpass helper and a purpose containing `'` would escape it.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::InvalidArgument`] when a step's program is not absolute or `purpose` is not
+/// safe to embed. Returns [`ErrorCode::TunAuthorizationRequired`] when the user cancels the
+/// authorization prompt. Returns [`ErrorCode::UnsupportedEnvironment`] off macOS, where there is no
+/// system daemon to install.
+#[cfg(target_os = "macos")]
+pub fn zapret_daemon_commands(
+    steps: &[crate::zapret_daemon::DaemonStep],
+    runtime_dir: &Path,
+    purpose: &str,
+) -> Result<Vec<ElevatedCommand>, PublicError> {
+    if !runtime_dir.is_absolute() {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "the runtime directory path must be absolute",
+        ));
+    }
+    for step in steps {
+        if !step.program.is_absolute() {
+            return Err(PublicError::new(
+                ErrorCode::InvalidArgument,
+                format!("the {} step does not name an absolute program", step.what),
+            ));
+        }
+    }
+    let sudo = PathBuf::from("/usr/bin/sudo");
+    if !sudo.is_file() {
+        return Err(PublicError::new(
+            ErrorCode::TunAuthorizationRequired,
+            "installing the macOS raw-tier daemon requires /usr/bin/sudo",
+        ));
+    }
+    authorize_macos_sudo(runtime_dir, purpose)?;
+
+    Ok(steps
+        .iter()
+        .map(|step| wrap_daemon_step(&sudo, step))
+        .collect())
+}
+
+/// Wraps one daemon step in a non-interactive `sudo` invocation.
+///
+/// Split out from [`zapret_daemon_commands`] so the argv shape can be asserted without a password
+/// prompt: the function is pure, and the test that pins `-n --` order and argv[0] placement does not
+/// touch the authorization boundary.
+#[cfg(target_os = "macos")]
+fn wrap_daemon_step(sudo: &Path, step: &crate::zapret_daemon::DaemonStep) -> ElevatedCommand {
+    let mut args = vec![
+        "-n".to_owned(),
+        "--".to_owned(),
+        step.program.display().to_string(),
+    ];
+    args.extend(step.args.iter().cloned());
+    ElevatedCommand {
+        program: sudo.to_path_buf(),
+        args,
+        env: BTreeMap::new(),
+        // These are one-shot commands, not long-running processes: there is nothing to wait to
+        // become ready, so the field is carried but never consulted.
+        readiness_timeout_secs: 0,
+        process_privileged: true,
+    }
+}
+
+/// Off macOS there is no system daemon to install; the caller should not have got here.
+///
+/// # Errors
+///
+/// Always [`ErrorCode::UnsupportedEnvironment`].
+#[cfg(not(target_os = "macos"))]
+pub fn zapret_daemon_commands(
+    steps: &[crate::zapret_daemon::DaemonStep],
+    runtime_dir: &Path,
+    purpose: &str,
+) -> Result<Vec<ElevatedCommand>, PublicError> {
+    let _ = (steps, runtime_dir, purpose);
+    Err(PublicError::new(
+        ErrorCode::UnsupportedEnvironment,
+        "the system-daemon install path exists only on macOS",
     ))
 }
 
@@ -666,8 +765,17 @@ fn start_macos_sudo_keepalive_once() {
 }
 
 #[cfg(target_os = "macos")]
-fn authorize_macos_sudo(runtime_dir: &Path) -> Result<(), PublicError> {
+fn authorize_macos_sudo(runtime_dir: &Path, purpose: &str) -> Result<(), PublicError> {
     use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+    // `purpose` becomes text inside the single-quoted `osascript` argument below, so a quote or a
+    // backslash in it would end the argument early and turn a fixed helper into a composed script.
+    // Every caller passes a constant, and this check is what keeps that true if one ever does not.
+    if purpose.contains(['\'', '"', '\\', '\n']) {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "the authorization prompt text must not contain quotes, backslashes or newlines",
+        ));
+    }
     let sudo = "/usr/bin/sudo";
     if Command::new(sudo)
         .args(["-n", "-v"])
@@ -680,7 +788,9 @@ fn authorize_macos_sudo(runtime_dir: &Path) -> Result<(), PublicError> {
     fs::create_dir_all(runtime_dir).map_err(io_error)?;
     fs::set_permissions(runtime_dir, fs::Permissions::from_mode(0o700)).map_err(io_error)?;
     let askpass = runtime_dir.join("nekotui-askpass");
-    let script = "#!/bin/sh\nexec /usr/bin/osascript -e 'display dialog \"NekoTUI needs administrator authorization to start TUN\" default answer \"\" with hidden answer buttons {\"Cancel\",\"OK\"} default button \"OK\"' -e 'text returned of result'\n";
+    let script = format!(
+        "#!/bin/sh\nexec /usr/bin/osascript -e 'display dialog \"NekoTUI needs administrator authorization to {purpose}\" default answer \"\" with hidden answer buttons {{\"Cancel\",\"OK\"}} default button \"OK\"' -e 'text returned of result'\n"
+    );
     fs::write(&askpass, script).map_err(io_error)?;
     fs::set_permissions(&askpass, fs::Permissions::from_mode(0o700)).map_err(io_error)?;
     let status = Command::new(sudo)
@@ -846,5 +956,80 @@ mod linux_tests {
     fn a_relative_runtime_directory_is_refused_before_anything_is_copied() {
         let error = zapret_capture_command(Path::new("relative")).expect_err("must refuse");
         assert_eq!(error.code, ErrorCode::InvalidArgument);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::*;
+    use crate::zapret_daemon::DaemonStep;
+
+    fn step(what: &'static str, program: &str, args: &[&str]) -> DaemonStep {
+        DaemonStep {
+            what,
+            program: PathBuf::from(program),
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+            required: true,
+        }
+    }
+
+    #[test]
+    fn a_daemon_step_is_wrapped_non_interactively_with_argv_zero_preserved() {
+        // `-n` is what makes the second and later steps free: one authorization covers the whole
+        // plan, and a step that could prompt would turn a six-step install into six password dialogs.
+        let sudo = Path::new("/usr/bin/sudo");
+        let wrapped = wrap_daemon_step(
+            sudo,
+            &step(
+                "bootstrap the job",
+                "/bin/launchctl",
+                &["bootstrap", "system", "/x.plist"],
+            ),
+        );
+        assert_eq!(wrapped.program, sudo);
+        assert_eq!(
+            wrapped.args,
+            vec![
+                "-n".to_owned(),
+                "--".to_owned(),
+                "/bin/launchctl".to_owned(),
+                "bootstrap".to_owned(),
+                "system".to_owned(),
+                "/x.plist".to_owned(),
+            ]
+        );
+        assert!(wrapped.process_privileged);
+        assert!(wrapped.env.is_empty());
+    }
+
+    #[test]
+    fn a_step_with_a_relative_program_is_refused_before_the_password_prompt() {
+        let root = std::env::temp_dir().join(format!("nekotui-daemon-cmd-{}", std::process::id()));
+        let steps = vec![step("bootstrap", "launchctl", &["bootstrap"])];
+        let error =
+            zapret_daemon_commands(&steps, &root, "install the daemon").expect_err("must refuse");
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn a_relative_runtime_directory_is_refused_before_the_password_prompt() {
+        let steps = vec![step("bootstrap", "/bin/launchctl", &["bootstrap"])];
+        let error = zapret_daemon_commands(&steps, Path::new("relative"), "install the daemon")
+            .expect_err("must refuse");
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn a_prompt_text_that_could_escape_the_askpass_script_is_refused() {
+        // The purpose becomes text inside the single-quoted `osascript` argument of the askpass
+        // helper. A quote in it would end that argument early and turn a fixed helper into a
+        // composed script, which is the one thing the helper must never be.
+        let root =
+            std::env::temp_dir().join(format!("nekotui-daemon-prompt-{}", std::process::id()));
+        let steps = vec![step("bootstrap", "/bin/launchctl", &["bootstrap"])];
+        for purpose in ["install it'; rm -rf /; echo '", "a\"b", "a\\b", "a\nb"] {
+            let error = zapret_daemon_commands(&steps, &root, purpose).expect_err("must refuse");
+            assert_eq!(error.code, ErrorCode::InvalidArgument, "{purpose:?}");
+        }
     }
 }

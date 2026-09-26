@@ -47,6 +47,8 @@ pub mod assets;
 pub mod capabilities;
 pub mod capture;
 pub mod compiler;
+#[cfg(unix)]
+pub mod ctl;
 pub mod engines;
 pub mod host;
 pub mod proxy;
@@ -61,6 +63,8 @@ pub use compiler::{
     CompileError, CompileTarget, CompiledArgv, CompiledToml, CompiledZapretConfig,
     IncompatibleField, compile,
 };
+#[cfg(unix)]
+pub use ctl::{ZapretCtlClient, ZapretdCaps, ZapretdStatus, ZapretdUse, ZapretdVersion};
 pub use host::HostEngine;
 pub use proxy::ProxyEngineSupervisor;
 pub use supervisor::{ZapretEngineHealth, ZapretEngineSlot, ZapretEngineSupervisor};

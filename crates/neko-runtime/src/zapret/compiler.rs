@@ -77,10 +77,11 @@ use neko_domain::{
     PublicError, RawEngineKind, StrategyProvenance, Technique, WindowSpec as DomainWindow,
     ZapretProfile, ZapretStrategySpec,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
+use std::path::Path;
 
 // =============================================================================================
 // The compiler's contract (handbook §11.2)
@@ -263,27 +264,31 @@ impl CompiledZapretConfig {
         }
     }
 
-    /// The files the engine has to find in its working directory before this can run.
+    /// The files the engine has to find before this can run.
     ///
-    /// `Some` for every argv target, `None` for [`CompileTarget::ZapretdToml`] — the same split as
-    /// [`Self::window`], and for the same reason: a `zapretd` document is a file the daemon reads,
-    /// so its asset paths are resolved by the daemon against a directory the *installer* chose, and
-    /// there is no handover for the caller to perform. An argv engine has no such directory of its
-    /// own; it opens `AssetRef::name` relative to its working directory, which is why the caller
-    /// must stage these.
+    /// `Some` for every target, but the two targets need *different things done* with the list, and
+    /// the difference is worth stating because it is the reason the field exists at all:
     ///
-    /// The list is [`referenced_assets`](crate::zapret::referenced_assets) of the spec the argv was
-    /// compiled from. It is deliberately *not* filtered by [`Self::dropped`]: a dropped knob's asset
-    /// is still staged, which costs an unused file in the run directory and can, in the narrow case
-    /// of a dropped op whose asset is missing from the catalog, refuse an activation that would have
-    /// worked. Filtering would mean the compiler tracked which flag each asset was emitted for —
-    /// state it does not have and would have to grow in every branch of the emitter — to avoid a
-    /// case that the pinned corpus does not contain.
+    /// * An **argv** engine (`nfqws`, `winws`) has no directory of its own: it opens `AssetRef::name`
+    ///   relative to its working directory. The caller must therefore materialise these files **under
+    ///   those names** in the directory the engine is launched in.
+    /// * The **daemon** (`zapretd`) reads a document, and resolves a bare list or fake name against
+    ///   its own data directory — which is root-owned, so an unprivileged process cannot put anything
+    ///   there. The caller must therefore materialise these files anywhere it *can* write, and then
+    ///   rebase the document's references onto that directory with [`rebase_assets`]. See ADR-0029 §2.
+    ///
+    /// The list is [`referenced_assets`](crate::zapret::referenced_assets) of the spec the
+    /// configuration was compiled from. It is deliberately *not* filtered by [`Self::dropped`]: a
+    /// dropped knob's asset is still staged, which costs an unused file in the run directory and can,
+    /// in the narrow case of a dropped op whose asset is missing from the catalog, refuse an
+    /// activation that would have worked. Filtering would mean the compiler tracked which flag each
+    /// asset was emitted for — state it does not have and would have to grow in every branch of the
+    /// emitter — to avoid a case that the pinned corpus does not contain.
     #[must_use]
     pub fn assets(&self) -> Option<&[neko_domain::AssetRef]> {
         match self {
             Self::Argv(compiled) => Some(&compiled.assets),
-            Self::Toml(_) => None,
+            Self::Toml(compiled) => Some(&compiled.assets),
         }
     }
 
@@ -360,6 +365,9 @@ impl CompiledArgv {
 pub struct CompiledToml {
     /// The TOML document, ready to be written next to the other strategy files.
     pub toml: String,
+    /// The files the document refers to by name, for the caller to stage. See
+    /// [`CompiledZapretConfig::assets`].
+    pub assets: Vec<neko_domain::AssetRef>,
     /// One entry per knob the schema could not express. Empty when the projection was lossless.
     pub dropped: Vec<IncompatibleField>,
 }
@@ -395,6 +403,12 @@ pub fn compile(
                 .map_err(|error| CompileError::internal(error.to_string()))?;
             CompiledZapretConfig::Toml(CompiledToml {
                 toml,
+                // The same scan the argv branch performs, and for the same reason: the caller has to
+                // stage these files before the daemon can load the document. See `assets()`.
+                assets: crate::zapret::referenced_assets(spec)
+                    .into_iter()
+                    .cloned()
+                    .collect(),
                 dropped: report.dropped,
             })
         }
@@ -419,6 +433,130 @@ pub fn compile(
         }
     };
     Ok(payload)
+}
+
+// =============================================================================================
+// The daemon's asset handover
+// =============================================================================================
+
+/// Rewrite every list and fake reference in a compiled `zapretd` document to an absolute path under
+/// `asset_root` (ADR-0029 §2).
+///
+/// # Why this exists
+///
+/// [`compile`] writes bare names, because that is what the published corpus contains and the Z2
+/// golden-parity test is a contract. But a bare name is resolved by the daemon against *its* data
+/// directory, which the handbook puts at `/Library/Application Support/NekoTUI-Zapret` — created
+/// root-owned by the installer, and therefore not writable by the process that has to activate a
+/// strategy. The way out is that the daemon's loader accepts an **absolute** path for a list or a
+/// fake and uses it as given (`internal/strategy/load.go`'s `resolveList`,
+/// `internal/strategy/parse.go`'s `LoadFake`). So the caller stages the assets somewhere it can
+/// write, and this function points the document at them.
+///
+/// # What is rewritten, and what is not
+///
+/// Rewritten: the four list fields on every profile's filter, and the file-shaped fake references —
+/// an op's `pattern`/`seqovl_pattern`/`udplen_pattern` and the seven fields of its `fake` table.
+///
+/// Not rewritten, because they are not file names:
+///
+/// * `!`, the loader's own built-in `ClientHello`.
+/// * `0x…`, an inline literal.
+/// * anything already absolute, so calling this twice is a no-op rather than a double prefix.
+///
+/// The `+N@name`/`@name` spellings upstream's loader also accepts cannot appear here: the IR has no
+/// source for a fake offset (the importer refuses `--dpi-desync-fake-*-mod` and friends), so no
+/// compiled document contains one. If that ever changes, this function has to learn the spelling —
+/// which is why the refusal to guess is written down here rather than assumed.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::InvalidArgument`] when `asset_root` is not absolute, and
+/// [`ErrorCode::Internal`] when the document cannot be re-read — which means it did not come from
+/// [`compile`], because this function's own round trip is exercised by a test.
+pub fn rebase_assets(document: &str, asset_root: &Path) -> Result<String, PublicError> {
+    if !asset_root.is_absolute() {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "the asset root must be an absolute path",
+        ));
+    }
+    let mut file: File = toml::from_str(document).map_err(|error| {
+        PublicError::new(
+            ErrorCode::Internal,
+            "a compiled zapretd document could not be re-read for rebasing",
+        )
+        .detail(error.to_string())
+    })?;
+
+    for profile in &mut file.profile {
+        let filter = &mut profile.filter;
+        for list in [
+            &mut filter.hostlist,
+            &mut filter.hostlist_exclude,
+            &mut filter.ipset,
+            &mut filter.ipset_exclude,
+        ] {
+            for name in list.iter_mut() {
+                *name = absolute(asset_root, name);
+            }
+        }
+        if let Some(auto) = filter.hostlist_auto.as_mut() {
+            *auto = absolute(asset_root, auto);
+        }
+        for op in &mut profile.ops {
+            for field in [
+                &mut op.pattern,
+                &mut op.seqovl_pattern,
+                &mut op.udplen_pattern,
+            ] {
+                if let Some(value) = field.as_mut() {
+                    *value = rebase_fake(asset_root, value);
+                }
+            }
+            let fake = &mut op.fake;
+            for field in [
+                &mut fake.tls,
+                &mut fake.http,
+                &mut fake.quic,
+                &mut fake.syndata,
+            ] {
+                if let Some(value) = field.as_mut() {
+                    *value = rebase_fake(asset_root, value);
+                }
+            }
+            for list in [&mut fake.discord, &mut fake.stun, &mut fake.unknown_udp] {
+                for value in list.iter_mut() {
+                    *value = rebase_fake(asset_root, value);
+                }
+            }
+        }
+    }
+
+    toml::to_string(&file).map_err(|error| {
+        PublicError::new(
+            ErrorCode::Internal,
+            "a rebased zapretd document could not be serialised",
+        )
+        .detail(error.to_string())
+    })
+}
+
+/// One list file name, made absolute.
+fn absolute(root: &Path, name: &str) -> String {
+    if Path::new(name).is_absolute() {
+        return name.to_owned();
+    }
+    root.join(name).display().to_string()
+}
+
+/// One fake reference, made absolute unless it is a built-in or a literal.
+fn rebase_fake(root: &Path, value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed == "!" || trimmed.starts_with("0x") || trimmed.starts_with("0X") {
+        return value.to_owned();
+    }
+    absolute(root, value)
 }
 
 // =============================================================================================
@@ -1814,7 +1952,12 @@ const fn is_false(value: &bool) -> bool {
 // the tests meaningless. Scalars and arrays are declared before nested tables because TOML requires
 // a table's keys to be emitted before the table itself.
 
-#[derive(Debug, Serialize)]
+/// Deserialised only so a compiled document can be re-read and its asset references
+/// rebased onto absolute paths before the daemon is handed it (ADR-0029 §2). The serde
+/// attributes that shape the *written* document are unchanged, which is what keeps the
+/// Z2 golden-parity contract intact.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct File {
     name: String,
     description: String,
@@ -1824,7 +1967,12 @@ struct File {
     profile: Vec<ProfileSpec>,
 }
 
-#[derive(Debug, Serialize)]
+/// Deserialised only so a compiled document can be re-read and its asset references
+/// rebased onto absolute paths before the daemon is handed it (ADR-0029 §2). The serde
+/// attributes that shape the *written* document are unchanged, which is what keeps the
+/// Z2 golden-parity contract intact.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct WindowSpec {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tcp: Vec<String>,
@@ -1832,7 +1980,12 @@ struct WindowSpec {
     udp: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+/// Deserialised only so a compiled document can be re-read and its asset references
+/// rebased onto absolute paths before the daemon is handed it (ADR-0029 §2). The serde
+/// attributes that shape the *written* document are unchanged, which is what keeps the
+/// Z2 golden-parity contract intact.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct ProfileSpec {
     name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1847,7 +2000,12 @@ struct ProfileSpec {
     ops: Vec<OpSpec>,
 }
 
-#[derive(Debug, Serialize)]
+/// Deserialised only so a compiled document can be re-read and its asset references
+/// rebased onto absolute paths before the daemon is handed it (ADR-0029 §2). The serde
+/// attributes that shape the *written* document are unchanged, which is what keeps the
+/// Z2 golden-parity contract intact.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct FilterSpec {
     proto: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1873,7 +2031,12 @@ struct FilterSpec {
     ipset_exclude: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+/// Deserialised only so a compiled document can be re-read and its asset references
+/// rebased onto absolute paths before the daemon is handed it (ADR-0029 §2). The serde
+/// attributes that shape the *written* document are unchanged, which is what keeps the
+/// Z2 golden-parity contract intact.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct OpSpec {
     op: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1950,7 +2113,12 @@ impl OpSpec {
     }
 }
 
-#[derive(Debug, Default, Serialize)]
+/// Deserialised only so a compiled document can be re-read and its asset references
+/// rebased onto absolute paths before the daemon is handed it (ADR-0029 §2). The serde
+/// attributes that shape the *written* document are unchanged, which is what keeps the
+/// Z2 golden-parity contract intact.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct FakeSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     tls: Option<String>,
@@ -2845,10 +3013,190 @@ mod tests {
             "a declared payload no op refers to is not emitted: {argv:?}"
         );
 
-        // The TOML target has no handover for the same reason it has no window handover: the daemon
-        // resolves the document's own paths against a directory the installer chose.
+        // The TOML target hands the same list over, because the caller has to stage the files for it
+        // too — the daemon's own data directory is root-owned (ADR-0029 §1), so a bare name in the
+        // document could not be satisfied. What differs is what the caller then *does* with the list:
+        // the argv engine is launched in the staged directory, the daemon is handed absolute paths.
         let toml = compile(&spec, CompileTarget::ZapretdToml).expect("compile");
-        assert!(toml.assets().is_none());
+        let toml_assets = toml
+            .assets()
+            .expect("the TOML target hands its assets over");
+        let mut toml_names: Vec<&str> = toml_assets
+            .iter()
+            .map(|asset| asset.name.as_str())
+            .collect();
+        toml_names.sort_unstable();
+        assert_eq!(toml_names, names);
+    }
+
+    #[test]
+    fn rebasing_points_every_reference_at_the_staged_directory() {
+        let mut filter = empty_filter();
+        filter.hostlist.push(asset("list-general.txt"));
+        filter.hostlist_exclude.push(asset("list-exclude.txt"));
+        filter.ipset.push(asset("ipset.txt"));
+        filter.ipset_exclude.push(asset("ipset-exclude.txt"));
+        let spec = spec_with(vec![
+            profile("p1", filter, vec![Technique::Rst { ack: false }]),
+            profile(
+                "p2",
+                empty_filter(),
+                vec![fake_op(FakePayloads {
+                    // `tls` is a schema `String`: one value per op, so one asset is all it can carry.
+                    tls: vec![FakePayload::Asset {
+                        asset: asset("tls.bin"),
+                    }],
+                    // `discord` is a schema `[]string`, so the three spellings a payload can have —
+                    // built-in, file, literal — coexist in a single document. Rebasing has to touch
+                    // exactly one of them.
+                    discord: vec![
+                        FakePayload::BuiltIn,
+                        FakePayload::Asset {
+                            asset: asset("stun2.bin"),
+                        },
+                        FakePayload::Literal {
+                            bytes: "0x00ff".to_owned(),
+                        },
+                    ],
+                    ..FakePayloads::default()
+                })],
+            ),
+        ]);
+        let compiled = compile(&spec, CompileTarget::ZapretdToml).expect("compile");
+        let CompiledZapretConfig::Toml(toml) = &compiled else {
+            panic!("the TOML target produces a document");
+        };
+
+        // Before rebasing the document is portable: bare names, which is what the golden corpus has.
+        assert!(toml.toml.contains("list-general.txt"));
+        assert!(!toml.toml.contains("/run/list-general.txt"));
+
+        let rebased = rebase_assets(&toml.toml, Path::new("/run")).expect("rebase");
+        for name in [
+            "list-general.txt",
+            "list-exclude.txt",
+            "ipset.txt",
+            "ipset-exclude.txt",
+            "tls.bin",
+            "stun2.bin",
+        ] {
+            assert!(
+                rebased.contains(&format!("/run/{name}")),
+                "{name} was not rebased: {rebased}"
+            );
+            assert!(
+                !rebased.contains(&format!("\"{name}\"")),
+                "{name} is still a bare reference: {rebased}"
+            );
+        }
+        // The two spellings that are not file names must survive untouched, or the engine would look
+        // for a file called `!` and for a literal path called `0x00ff`. They sit in the *same* array
+        // as a rebased name, which is what makes this a test of the value-by-value rule rather than
+        // of the array field.
+        assert!(rebased.contains("\"!\""), "{rebased}");
+        assert!(rebased.contains("\"0x00ff\""), "{rebased}");
+    }
+
+    #[test]
+    fn rebasing_twice_changes_nothing() {
+        // An absolute reference is used as given, so a document that was already rebased — a retry, a
+        // restart of the same strategy — must not accumulate a second prefix.
+        let mut filter = empty_filter();
+        filter.hostlist.push(asset("list-general.txt"));
+        let spec = spec_with(vec![profile(
+            "p1",
+            filter,
+            vec![Technique::Rst { ack: false }],
+        )]);
+        let compiled = compile(&spec, CompileTarget::ZapretdToml).expect("compile");
+        let CompiledZapretConfig::Toml(toml) = &compiled else {
+            panic!("the TOML target produces a document");
+        };
+        let once = rebase_assets(&toml.toml, Path::new("/run")).expect("rebase");
+        let twice = rebase_assets(&once, Path::new("/run")).expect("rebase again");
+        assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn rebasing_refuses_a_relative_asset_root() {
+        let spec = spec_with(vec![profile(
+            "p1",
+            empty_filter(),
+            vec![Technique::Rst { ack: false }],
+        )]);
+        let compiled = compile(&spec, CompileTarget::ZapretdToml).expect("compile");
+        let CompiledZapretConfig::Toml(toml) = &compiled else {
+            panic!("the TOML target produces a document");
+        };
+        let error = rebase_assets(&toml.toml, Path::new("run")).expect_err("must refuse");
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn a_rebased_document_still_parses_as_toml_and_keeps_every_key() {
+        // Rebasing is a round trip through the same structs the golden test pins, so the failure it
+        // could introduce is a silently dropped key. Comparing the key sets is what rules that out.
+        let mut filter = empty_filter();
+        filter.hostlist.push(asset("list-general.txt"));
+        filter.ipset.push(asset("ipset.txt"));
+        let spec = spec_with(vec![profile(
+            "p1",
+            filter,
+            vec![
+                Technique::Multisplit {
+                    split_pos: vec!["1".to_owned()],
+                    seqovl: Some(652),
+                    seqovl_pattern: Some(asset("stun2.bin")),
+                    any_protocol: false,
+                },
+                fake_op(FakePayloads {
+                    tls: vec![FakePayload::Asset {
+                        asset: asset("tls.bin"),
+                    }],
+                    ..FakePayloads::default()
+                }),
+            ],
+        )]);
+        let compiled = compile(&spec, CompileTarget::ZapretdToml).expect("compile");
+        let CompiledZapretConfig::Toml(toml) = &compiled else {
+            panic!("the TOML target produces a document");
+        };
+        let rebased = rebase_assets(&toml.toml, Path::new("/run")).expect("rebase");
+        assert_eq!(
+            keys(&toml.toml),
+            keys(&rebased),
+            "rebasing lost or added a key"
+        );
+    }
+
+    /// Every key path in a TOML document, flattened, so two documents can be compared by shape
+    /// rather than by text.
+    fn keys(document: &str) -> BTreeSet<String> {
+        fn walk(prefix: &str, value: &toml::Value, out: &mut BTreeSet<String>) {
+            match value {
+                toml::Value::Table(table) => {
+                    for (key, child) in table {
+                        let path = if prefix.is_empty() {
+                            key.clone()
+                        } else {
+                            format!("{prefix}.{key}")
+                        };
+                        out.insert(path.clone());
+                        walk(&path, child, out);
+                    }
+                }
+                toml::Value::Array(items) => {
+                    for item in items {
+                        walk(&format!("{prefix}[]"), item, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let parsed: toml::Value = toml::from_str(document).expect("valid TOML");
+        let mut out = BTreeSet::new();
+        walk("", &parsed, &mut out);
+        out
     }
 
     #[test]

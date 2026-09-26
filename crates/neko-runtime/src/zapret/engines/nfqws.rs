@@ -592,6 +592,7 @@ mod tests {
             argv_config(CompileTarget::WinwsArgv, &["--wf-tcp=443"]),
             CompiledZapretConfig::Toml(crate::zapret::CompiledToml {
                 toml: String::new(),
+                assets: Vec::new(),
                 dropped: Vec::new(),
             }),
         ] {
