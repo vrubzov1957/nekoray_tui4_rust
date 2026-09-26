@@ -13,6 +13,18 @@ pub fn map_key(mut k: KeyEvent, modal_active: bool) -> Option<Action> {
             _ => {}
         }
     }
+    // Ctrl+Enter (the hint text's advertised submit key) is not something most terminals report
+    // as a distinct event at all: without the Kitty keyboard protocol enabled, the modifier is
+    // routinely dropped and only a plain Enter reaches the app, so a form modal's confirm key
+    // never fires and the same Enter is already spoken for by per-field editing (newline in a
+    // multi-line field, cycling to the next field). Ctrl+S, the other existing fallback above,
+    // has the opposite problem: many terminals treat it as the XOFF flow-control byte and freeze
+    // output before the keypress ever reaches this parser. F2 carries no modifier for the
+    // terminal to swallow or intercept and is reported consistently, so it is the one binding
+    // guaranteed to submit a form modal everywhere.
+    if modal_active && k.code == KeyCode::F(2) {
+        return Some(Action::Submit);
+    }
     if matches!(k.code, KeyCode::Enter)
         && (k.modifiers.contains(KeyModifiers::SHIFT) || k.modifiers.contains(KeyModifiers::ALT))
     {
@@ -156,5 +168,14 @@ mod tests {
         assert_eq!(map_key(key, false), Some(Action::ProfileManager));
         let key = KeyEvent::new(KeyCode::Char('и'), KeyModifiers::NONE);
         assert_eq!(map_key(key, false), Some(Action::Engine));
+    }
+
+    #[test]
+    fn f2_submits_a_modal_without_needing_a_modifier() {
+        // Ctrl+Enter is unreliable across terminals (the modifier is routinely dropped), so F2 is
+        // the guaranteed-to-work alternate submit binding. It must only fire inside a modal.
+        let key = KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE);
+        assert_eq!(map_key(key, true), Some(Action::Submit));
+        assert_ne!(map_key(key, false), Some(Action::Submit));
     }
 }

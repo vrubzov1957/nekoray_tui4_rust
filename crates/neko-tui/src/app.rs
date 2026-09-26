@@ -40,6 +40,18 @@ pub enum RunOutcome {
     },
 }
 
+/// An in-flight import/preview fetch running on the Tokio runtime instead of the render thread.
+///
+/// `preview_import` can reach out to an arbitrary URL (`SourceKind::Url`, or a single-line
+/// `http(s)://` pasted through `Manual`/`Clipboard`). A slow or non-responding custom host would
+/// otherwise stall this whole loop for up to the client's connect/read timeouts, freezing input
+/// handling and rendering along with it — GitHub's raw/CDN endpoints just happen to answer fast
+/// enough that the stall was never noticed there. The fetch now runs on a spawned task and this
+/// handle is polled from `run_blocking` each tick instead of being awaited inline.
+struct PendingImport {
+    handle: tokio::task::JoinHandle<Result<neko_domain::ImportPreview, neko_domain::PublicError>>,
+}
+
 pub async fn run(client: Client) -> Result<RunOutcome, neko_domain::PublicError> {
     let bootstrap = client.bootstrap().await?;
     let service =
@@ -85,6 +97,7 @@ fn run_blocking(
     let mut state = UiState::from_bootstrap(bootstrap);
     state.service = service;
     ensure_traffic_connection_meta(&mut state, &client, &rt);
+    let mut pending_import: Option<PendingImport> = None;
     let mut dirty = true;
     let mut traffic_dirty = false;
     let mut last_graph_draw = Instant::now();
@@ -98,6 +111,13 @@ fn run_blocking(
                 UiInvalidation::None => {}
                 UiInvalidation::Traffic => traffic_dirty = true,
                 UiInvalidation::Full => dirty = true,
+            }
+        }
+        if let Some(pending) = &pending_import {
+            if pending.handle.is_finished() {
+                let pending = pending_import.take().expect("checked Some above");
+                apply_pending_import(&mut state, rt.block_on(pending.handle));
+                dirty = true;
             }
         }
         if traffic_dirty && last_graph_draw.elapsed() >= GRAPH_FRAME_INTERVAL {
@@ -178,7 +198,7 @@ fn run_blocking(
                         break;
                     }
                     if state.modal.is_some() {
-                        if handle_modal_key(&client, &rt, &mut state, key)? {
+                        if handle_modal_key(&client, &rt, &mut state, &mut pending_import, key)? {
                             dirty = true;
                             if state.exit_requested {
                                 break;
@@ -192,7 +212,13 @@ fn run_blocking(
                         );
                         reduce_local(&mut state, action, viewport);
                         if is_backend_action(action) {
-                            if let Err(err) = perform_action(&client, &rt, &mut state, action) {
+                            if let Err(err) = perform_action(
+                                &client,
+                                &rt,
+                                &mut state,
+                                &mut pending_import,
+                                action,
+                            ) {
                                 show_error(&mut state, err);
                             }
                         }
@@ -250,6 +276,7 @@ fn perform_action(
     client: &Client,
     rt: &tokio::runtime::Handle,
     state: &mut UiState,
+    pending_import: &mut Option<PendingImport>,
     action: Action,
 ) -> Result<(), neko_domain::PublicError> {
     match action {
@@ -302,7 +329,15 @@ fn perform_action(
         }
         Action::Paste => {
             let text = neko_platform::clipboard::read_text()?;
-            preview_import(client, rt, state, text, SourceKind::Clipboard, None)?;
+            request_import(
+                client,
+                rt,
+                state,
+                pending_import,
+                text,
+                SourceKind::Clipboard,
+                None,
+            );
         }
         Action::Details => {
             if let Some(id) = state.cursor_id {
@@ -599,28 +634,72 @@ fn perform_action(
     Ok(())
 }
 
-fn preview_import(
+/// Kick off `preview_import` in the background instead of blocking the render thread on it.
+///
+/// A URL source (explicit `SourceKind::Url`, or a single-line `http(s)://` pasted through
+/// `Manual`/`Clipboard`) fetches over the network inside this call, on a host we don't control —
+/// see the `PendingImport` doc comment. Every other source (pasted config text, a local file) is
+/// spawned the same way for uniformity; it just finishes on the very next tick.
+///
+/// Any previous still-running preview is abandoned (its task is detached, not aborted, so an
+/// in-flight fetch is not cancelled mid-request) in favour of the newest one the user asked for.
+fn request_import(
     client: &Client,
     rt: &tokio::runtime::Handle,
     state: &mut UiState,
+    pending_import: &mut Option<PendingImport>,
     text: String,
     kind: SourceKind,
     name: Option<String>,
-) -> Result<(), neko_domain::PublicError> {
-    let preview = rt.block_on(client.preview_import(text, kind, name))?;
-    state.modal = Some(ModalState::ImportPreview {
-        token: preview.token,
-        format: format!("{:?}", preview.detected_format),
-        valid: preview.servers.len(),
-        invalid: preview.invalid.len(),
-        duplicates: preview.duplicates_in_input,
-        warnings: preview
-            .warnings
-            .into_iter()
-            .map(|w| format!("{}: {}", w.code, w.message))
-            .collect(),
+) {
+    let client = client.clone();
+    let handle = rt.spawn(async move { client.preview_import(text, kind, name).await });
+    *pending_import = Some(PendingImport { handle });
+    state.set_notice(match kind {
+        SourceKind::Url => "import requested · fetching subscription URL…".into(),
+        _ => "import requested · processing…".into(),
     });
-    Ok(())
+}
+
+/// Apply the result of a finished [`PendingImport`], polled from `run_blocking`.
+fn apply_pending_import(
+    state: &mut UiState,
+    joined: Result<
+        Result<neko_domain::ImportPreview, neko_domain::PublicError>,
+        tokio::task::JoinError,
+    >,
+) {
+    let outcome = match joined {
+        Ok(outcome) => outcome,
+        Err(join_error) => Err(neko_domain::PublicError::new(
+            ErrorCode::Internal,
+            "import task failed",
+        )
+        .detail(join_error.to_string())),
+    };
+    match outcome {
+        Ok(preview) => {
+            let valid = preview.servers.len();
+            let invalid = preview.invalid.len();
+            let duplicates = preview.duplicates_in_input;
+            state.modal = Some(ModalState::ImportPreview {
+                token: preview.token,
+                format: format!("{:?}", preview.detected_format),
+                valid,
+                invalid,
+                duplicates,
+                warnings: preview
+                    .warnings
+                    .into_iter()
+                    .map(|w| format!("{}: {}", w.code, w.message))
+                    .collect(),
+            });
+            state.set_flash(format!(
+                "imported successfully · {valid} valid · {duplicates} duplicates · {invalid} invalid"
+            ));
+        }
+        Err(err) => show_error(state, err),
+    }
 }
 
 fn active_test_operation(state: &UiState, action: Action) -> Option<neko_domain::OperationId> {
@@ -805,6 +884,7 @@ fn handle_modal_key(
     client: &Client,
     rt: &tokio::runtime::Handle,
     state: &mut UiState,
+    pending_import: &mut Option<PendingImport>,
     key: crossterm::event::KeyEvent,
 ) -> Result<bool, neko_domain::PublicError> {
     let mapped = map_key(key, true);
@@ -900,7 +980,8 @@ fn handle_modal_key(
                 }
             } else if submit {
                 let text = std::mem::take(input);
-                preview_import(client, rt, state, text, *source_kind, None)?;
+                let kind = *source_kind;
+                request_import(client, rt, state, pending_import, text, kind, None);
                 return Ok(true);
             } else {
                 edit_text(input, key, true);
@@ -1286,13 +1367,18 @@ fn handle_modal_key(
             }
 
             match key.code {
+                // Wrap at both ends instead of clamping: the list has no visible "top"/"bottom"
+                // wall once the modal scrolls (see modal::render), so stopping dead at index 0 or
+                // len-1 only ever felt right when every group happened to fit on screen already.
                 KeyCode::Up | KeyCode::Char('k') => {
-                    *index = (*index).saturating_sub(1);
+                    if !state.groups.is_empty() {
+                        *index = index.checked_sub(1).unwrap_or(state.groups.len() - 1);
+                    }
                     *error = None;
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
                     if !state.groups.is_empty() {
-                        *index = (*index + 1).min(state.groups.len() - 1);
+                        *index = (*index + 1) % state.groups.len();
                     }
                     *error = None;
                 }

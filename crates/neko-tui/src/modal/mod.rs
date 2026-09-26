@@ -41,7 +41,7 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             frame.render_widget(Paragraph::new(lines).block(block.title(" Help / hotkeys ")).wrap(Wrap { trim: false }), area);
         }
         ModalState::AddServers { input, title, .. } => frame.render_widget(
-            Paragraph::new(input.as_str()).block(block.title(format!(" {title} · Ctrl+Enter preview · Esc cancel "))).wrap(Wrap { trim: false }), area),
+            Paragraph::new(input.as_str()).block(block.title(format!(" {title} · Ctrl+Enter/F2 preview · Esc cancel "))).wrap(Wrap { trim: false }), area),
         ModalState::ServerDetails { title, body, .. } => frame.render_widget(
             Paragraph::new(body.as_str())
                 .block(block.title(format!(" {title} · Y copy URI · E edit · D delete · Esc close ")))
@@ -49,7 +49,7 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             area,
         ),
         ModalState::EditServer { input, .. } => frame.render_widget(
-            Paragraph::new(input.as_str()).block(block.title(" Edit server · one URI/config · Ctrl+Enter save · Esc cancel ")).wrap(Wrap { trim: false }), area),
+            Paragraph::new(input.as_str()).block(block.title(" Edit server · one URI/config · Ctrl+Enter/F2 save · Esc cancel ")).wrap(Wrap { trim: false }), area),
         ModalState::ConfirmDelete => frame.render_widget(Paragraph::new("Delete cursor server? Enter confirms, Esc cancels.").block(block.title(" Confirm delete ")), area),
         ModalState::NewGroup { name, subscription, url, field, error, manager_index, .. } => {
             let active = match *field { 0 => "name", 1 => "kind", _ => "url" };
@@ -57,7 +57,7 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             let back = if manager_index.is_some() { "back to groups" } else { "cancel" };
             frame.render_widget(
                 Paragraph::new(format!(
-                    "{} Name: {name}\n{} Kind: {}\n{} URL: {}{}\n\nField: {active} · Tab/Shift+Tab switches · ←/→/Space toggles kind · Ctrl+Enter saves · Esc {back}{error_line}",
+                    "{} Name: {name}\n{} Kind: {}\n{} URL: {}{}\n\nField: {active} · Tab/Shift+Tab switches · ←/→/Space toggles kind · Ctrl+Enter/F2 saves · Esc {back}{error_line}",
                     if *field == 0 { ">" } else { " " },
                     if *field == 1 { ">" } else { " " },
                     if *subscription { "subscription" } else { "manual" },
@@ -76,7 +76,7 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             let back = if manager_index.is_some() { "back to groups" } else { "cancel" };
             frame.render_widget(
                 Paragraph::new(format!(
-                    "{} Name: {name}\n{} Kind: {}\n{} URL: {}{}\n\nField: {active} · Tab/Shift+Tab switches · ←/→/Space toggles kind · Ctrl+Enter saves · Esc {back}{error_line}",
+                    "{} Name: {name}\n{} Kind: {}\n{} URL: {}{}\n\nField: {active} · Tab/Shift+Tab switches · ←/→/Space toggles kind · Ctrl+Enter/F2 saves · Esc {back}{error_line}",
                     if *field == 0 { ">" } else { " " },
                     if *field == 1 { ">" } else { " " },
                     if *subscription { "subscription" } else { "manual" },
@@ -102,6 +102,7 @@ pub fn render(frame: &mut Frame, state: &UiState) {
         }
         ModalState::GroupManager { index, error } => {
             let current_id = state.status.current_group_id;
+            let row_count = state.groups.len().max(1); // "(no groups)" still occupies one line
             let body = state.groups.iter().enumerate().map(|(i, g)| {
                 let selected = if i == *index { ">" } else { " " };
                 let current = if Some(g.id) == current_id { "*" } else { " " };
@@ -109,12 +110,25 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             }).collect::<Vec<_>>().join("\n");
             let body = if body.is_empty() { "(no groups)".into() } else { body };
             let error_line = error.as_deref().map_or(String::new(), |value| format!("\n\nError: {value}"));
+            let hint = format!("* current · ↑↓ select (wraps) · Shift+↑↓ / KJ reorder · Enter switch · N new · e edit · D delete · r reload · Esc close{error_line}");
+            // The row list can outgrow the popup once there are more groups than fit on screen, so
+            // the cursor line has to stay inside the viewport instead of scrolling out from under
+            // it. `hint` follows the same trailing lines it always has (a blank separator plus the
+            // hint/error text), counted here so scrolling still reveals it once the cursor nears
+            // the end of the list rather than stranding it below the visible area.
+            let trailing_lines = 1 + u16::try_from(hint.matches('\n').count() + 1).unwrap_or(1);
+            let total_lines = u16::try_from(row_count).unwrap_or(u16::MAX).saturating_add(trailing_lines);
+            let visible_lines = area.height.saturating_sub(2); // minus the block's top/bottom border
+            let cursor_line = u16::try_from(*index).unwrap_or(0);
+            let max_offset = total_lines.saturating_sub(visible_lines);
+            let offset = cursor_line
+                .saturating_sub(visible_lines.saturating_sub(1))
+                .min(max_offset);
             frame.render_widget(
-                Paragraph::new(format!(
-                    "{body}\n\n* current · ↑↓ select · Shift+↑↓ / KJ reorder · Enter switch · N new · e edit · D delete · r reload · Esc close{error_line}"
-                ))
-                .block(block.title(" Groups "))
-                .wrap(Wrap { trim: false }),
+                Paragraph::new(format!("{body}\n\n{hint}"))
+                    .block(block.title(" Groups "))
+                    .wrap(Wrap { trim: false })
+                    .scroll((offset, 0)),
                 area,
             );
         }
@@ -128,7 +142,7 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             let active = match *field { 0 => "name", 1 => "mode", _ => "final" };
             let title = if profile_id.is_some() { " Edit profile " } else { " New profile " };
             frame.render_widget(Paragraph::new(format!(
-                "Name: {name}\nMode: {mode:?}\nFinal outbound: {final_outbound:?}\n\nField: {active} · Tab switches · ←/→ changes enum · Ctrl+Enter saves"
+                "Name: {name}\nMode: {mode:?}\nFinal outbound: {final_outbound:?}\n\nField: {active} · Tab switches · ←/→ changes enum · Ctrl+Enter/F2 saves"
             )).block(block.title(title)), area);
         }
         ModalState::SplitRules { profile_name, rules, index, .. } => {
@@ -145,7 +159,7 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             let active = match *field { 0 => "action", 1 => "kind", 2 => "value", _ => "enabled" };
             let title = if rule_id.is_some() { " Edit split rule " } else { " New split rule " };
             frame.render_widget(Paragraph::new(format!(
-                "Action: {action:?}\nKind: {kind:?}\nValue: {value}\nEnabled: {}\n\nField: {active} · Tab switches · ←/→ changes enum · Space toggles enabled · Ctrl+Enter saves",
+                "Action: {action:?}\nKind: {kind:?}\nValue: {value}\nEnabled: {}\n\nField: {active} · Tab switches · ←/→ changes enum · Space toggles enabled · Ctrl+Enter/F2 saves",
                 if *enabled { "yes" } else { "no" }
             )).block(block.title(title)).wrap(Wrap { trim: false }), area);
         }
