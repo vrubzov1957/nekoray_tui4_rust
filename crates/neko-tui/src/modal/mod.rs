@@ -6,6 +6,7 @@ use crate::{
 };
 use ratatui::{
     Frame,
+    layout::{Constraint, Layout, Margin},
     style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
@@ -102,34 +103,48 @@ pub fn render(frame: &mut Frame, state: &UiState) {
         }
         ModalState::GroupManager { index, error } => {
             let current_id = state.status.current_group_id;
-            let row_count = state.groups.len().max(1); // "(no groups)" still occupies one line
-            let body = state.groups.iter().enumerate().map(|(i, g)| {
+            let rows = state.groups.iter().enumerate().map(|(i, g)| {
                 let selected = if i == *index { ">" } else { " " };
                 let current = if Some(g.id) == current_id { "*" } else { " " };
                 format!("{selected}{current} {:>2}. {} · {:?} · {} srv · rev {}", i + 1, g.name, g.kind, g.server_count, g.revision)
-            }).collect::<Vec<_>>().join("\n");
-            let body = if body.is_empty() { "(no groups)".into() } else { body };
+            }).collect::<Vec<_>>();
+            let body = if rows.is_empty() { "(no groups)".to_string() } else { rows.join("\n") };
             let error_line = error.as_deref().map_or(String::new(), |value| format!("\n\nError: {value}"));
             let hint = format!("* current · ↑↓ select (wraps) · Shift+↑↓ / KJ reorder · Enter switch · N new · e edit · D delete · r reload · Esc close{error_line}");
-            // The row list can outgrow the popup once there are more groups than fit on screen, so
-            // the cursor line has to stay inside the viewport instead of scrolling out from under
-            // it. `hint` follows the same trailing lines it always has (a blank separator plus the
-            // hint/error text), counted here so scrolling still reveals it once the cursor nears
-            // the end of the list rather than stranding it below the visible area.
-            let trailing_lines = 1 + u16::try_from(hint.matches('\n').count() + 1).unwrap_or(1);
-            let total_lines = u16::try_from(row_count).unwrap_or(u16::MAX).saturating_add(trailing_lines);
-            let visible_lines = area.height.saturating_sub(2); // minus the block's top/bottom border
-            let cursor_line = u16::try_from(*index).unwrap_or(0);
-            let max_offset = total_lines.saturating_sub(visible_lines);
-            let offset = cursor_line
-                .saturating_sub(visible_lines.saturating_sub(1))
-                .min(max_offset);
+            // The hotkey hint has to stay pinned to the bottom of the modal. Folding it into the
+            // same scrolling paragraph let it ride along with the row list and disappear off the
+            // bottom edge as soon as the cursor moved down a list taller than the viewport — the
+            // regression this restores. Splitting the modal into a scrolling row area plus a
+            // fixed footer keeps the hints visible wherever the (now wrapping) selection sits.
+            let inner = area.inner(Margin { horizontal: 1, vertical: 1 });
+            if inner.width == 0 || inner.height == 0 {
+                return;
+            }
+            let footer = format!("\n{hint}");
+            // Keep at least one row for the list so the footer never swallows the whole body.
+            let footer_height = wrapped_line_count(&footer, inner.width)
+                .min(inner.height.saturating_sub(1).max(1));
+            let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(footer_height)]).split(inner);
+            let list = chunks[0];
+            let line_counts: Vec<u16> = if rows.is_empty() {
+                vec![wrapped_line_count("(no groups)", list.width)]
+            } else {
+                rows.iter().map(|row| wrapped_line_count(row, list.width)).collect()
+            };
+            let cursor_start = line_counts.iter().take(*index).fold(0u16, |acc, &n| acc.saturating_add(n));
+            let cursor_height = line_counts.get(*index).copied().unwrap_or(1);
+            let total_lines = line_counts.iter().fold(0u16, |acc, &n| acc.saturating_add(n));
+            let max_offset = total_lines.saturating_sub(list.height);
+            let cursor_end = cursor_start.saturating_add(cursor_height);
+            let offset = cursor_end.saturating_sub(list.height).min(max_offset);
+            frame.render_widget(block.title(" Groups "), area);
             frame.render_widget(
-                Paragraph::new(format!("{body}\n\n{hint}"))
-                    .block(block.title(" Groups "))
-                    .wrap(Wrap { trim: false })
-                    .scroll((offset, 0)),
-                area,
+                Paragraph::new(body).wrap(Wrap { trim: false }).scroll((offset, 0)),
+                list,
+            );
+            frame.render_widget(
+                Paragraph::new(footer).wrap(Wrap { trim: false }),
+                chunks[1],
             );
         }
         ModalState::ProfileManager { index } => {
@@ -226,5 +241,43 @@ pub fn render(frame: &mut Frame, state: &UiState) {
         }
         ModalState::QuitRuntime => frame.render_widget(Paragraph::new("Embedded mode owns the running sing-box processes.\n\nEnter / Ctrl+S  stop runtime and quit safely\nEsc             cancel\n\nLeaving runtime behind is intentionally unavailable without a successful daemon handoff.").block(block.title(" Runtime is active ")).wrap(Wrap { trim: false }), area),
         ModalState::Error { message } => frame.render_widget(Paragraph::new(message.as_str()).block(block.title(" Error ")).wrap(Wrap { trim: false }), area),
+    }
+}
+
+/// Upper bound on the terminal rows `text` needs at `width`, counting explicit newlines.
+///
+/// The word wrapping [`Wrap`] performs never needs more rows than a hard character wrap, so
+/// `ceil(display_width / width)` per logical line is a safe (occasionally one row generous)
+/// estimate. We can't call `Paragraph::line_count` here because it is gated behind ratatui's
+/// `unstable-rendered-line-info` feature, which this crate does not enable.
+fn wrapped_line_count(text: &str, width: u16) -> u16 {
+    let width = usize::from(width).max(1);
+    text.split('\n')
+        .map(|line| {
+            let display = unicode_width::UnicodeWidthStr::width(line);
+            u16::try_from(display.div_ceil(width))
+                .unwrap_or(u16::MAX)
+                .max(1)
+        })
+        .fold(0, u16::saturating_add)
+        .max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wrapped_line_count;
+
+    #[test]
+    fn wrapped_line_count_tracks_newlines_and_wrapping() {
+        assert_eq!(wrapped_line_count("", 10), 1);
+        assert_eq!(wrapped_line_count("short", 10), 1);
+        // 20 display columns at width 10 needs two rows.
+        assert_eq!(wrapped_line_count("12345678901234567890", 10), 2);
+        // A blank separator plus a hint line is two rows.
+        assert_eq!(wrapped_line_count("\nhint", 10), 2);
+        // An error block contributes its own blank line and text line.
+        assert_eq!(wrapped_line_count("\nhint\n\nError: nope", 80), 4);
+        // Zero width must not panic; it degrades to one row per logical line.
+        assert_eq!(wrapped_line_count("a\nb", 0), 2);
     }
 }
