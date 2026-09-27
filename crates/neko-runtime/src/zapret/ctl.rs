@@ -9,8 +9,16 @@
 //! ```text
 //! -> {"cmd":"use","args":{"name":"nekotui-0123456789abcdef"}}
 //! <- {"ok":true,"data":{"strategy":"nekotui-0123456789abcdef","restarted":true}}
+//! -> {"cmd":"start"}
+//! <- {"ok":true,"data":{"running":true,"transport":"divert",…}}
 //! <- {"ok":false,"error":"cannot load strategy: …"}
 //! ```
+//!
+//! **`use` and `start` are not interchangeable**, and the difference is the whole reason both are
+//! here. Upstream keeps `enabled` ("the user wants the datapath") apart from `running` ("it is
+//! steering packets"); `start` sets the first and waits for the second, `stop` clears the first, and
+//! `use` touches neither. So a datapath taken down by any `stop` stays down through any number of
+//! `use` calls while the strategy reads as active. See [`ZapretCtlClient::start`].
 //!
 //! `use` takes the **name** of an installed strategy, not a path: upstream's `checkStrategyName`
 //! refuses anything containing a separator or `..`, and then re-checks that the resolved document is
@@ -23,15 +31,16 @@
 //! ADR-0028 fetches `zaprctl` alongside the daemon, and upstream ships it as the human-facing CLI.
 //! Using it as a runtime dependency would mean parsing another program's human output, losing every
 //! error's type, and being unable to test the client without that program present. The protocol is
-//! four commands long; speaking it directly costs less than wrapping it.
+//! six commands long; speaking it directly costs less than wrapping it.
 //!
 //! # What is deliberately not modelled
 //!
 //! Upstream's `ctl` package defines sixteen commands and a dozen payload types (`list`, `stats`,
-//! `doctor`, `selftest`, `hosts-apply`, `ipset`, `vpn`, `logtail`, …). Only the five §11.5 names are
-//! implemented, and each payload is a **subset** of the corresponding DTO with `#[serde(default)]`
-//! on every field, so a daemon that grows a field does not break us and a field we do not read is
-//! simply not declared. That is the whole reason the client is tolerant rather than strict.
+//! `doctor`, `selftest`, `hosts-apply`, `ipset`, `vpn`, `logtail`, …). Only the six this module
+//! names are implemented, and each payload is a **subset** of the corresponding DTO with
+//! `#[serde(default)]` on every field, so a daemon that grows a field does not break us and a field
+//! we do not read is simply not declared. That is the whole reason the client is tolerant rather
+//! than strict.
 
 use neko_domain::{ErrorCode, PublicError};
 use serde::{Deserialize, Serialize};
@@ -51,6 +60,7 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The command names. These are the only strings the two binaries have to agree on.
 const CMD_STATUS: &str = "status";
+const CMD_START: &str = "start";
 const CMD_STOP: &str = "stop";
 const CMD_USE: &str = "use";
 const CMD_CAPS: &str = "caps";
@@ -266,7 +276,53 @@ impl ZapretCtlClient {
         self.call(CMD_USE, Some(args)).await
     }
 
+    /// Bring the datapath up, and report the status the daemon answers with.
+    ///
+    /// **`use` is not `start`.** Upstream keeps two flags and only one of them is about traffic:
+    /// `enabled` means "the user wants the datapath", `running` means "it is steering packets".
+    /// `start` sets `enabled` and then waits for `running` — its own budget is 12 s, and a datapath
+    /// that has not come up in that long is failing rather than slow, so the failure names the
+    /// reason instead of timing out. `stop` clears `enabled`. `use` touches **neither**, and says so
+    /// in its own reply:
+    ///
+    /// ```text
+    /// -> {"cmd":"use","args":{"name":"nekotui-active"}}
+    /// <- {"ok":true,"data":{"strategy":"general-alt9","restarted":false,
+    ///      "warnings":["the datapath is not running, so this takes effect when it starts"]}}
+    /// ```
+    ///
+    /// So a datapath taken down by any `stop` — ours, the user's `zaprctl stop`, or a session that
+    /// ended badly — stays down through any number of `use` calls while the strategy reads as
+    /// active. That is the state this method exists to get out of, and it is why an activation sends
+    /// `use` **and** `start` rather than `use` alone.
+    ///
+    /// Idempotent: upstream returns immediately when the datapath is already enabled and running, so
+    /// this is sent on every activation rather than guarded by a preceding `status` — a guard would
+    /// be a second round trip that could only ever agree with the answer this call already returns.
+    ///
+    /// The reply is the **whole status**, not an acknowledgement, which is why this returns
+    /// [`ZapretdStatus`]: an activation learns the transport, the pid and the unsupported-op list
+    /// from this one reply, with no follow-up read.
+    ///
+    /// No transport is requested. Upstream accepts `auto`/`divert`/`proxy` here, but the daemon's
+    /// own capability probe is what chose `auto` in the first place, and asking for a specific
+    /// transport from this layer would mean second-guessing a probe this layer did not run. The
+    /// choice it makes is reported back in `status.transport`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::call`], plus [`ErrorCode::ExternalProcessFailed`] when the daemon answers
+    /// `ok:false` because the datapath did not come up — the daemon's own message, which names the
+    /// underlying reason, is carried as the detail rather than paraphrased.
+    pub async fn start(&self) -> Result<ZapretdStatus, PublicError> {
+        self.call(CMD_START, None).await
+    }
+
     /// Tell the daemon to stop the datapath.
+    ///
+    /// Clears `enabled` and flushes the steering anchor, so "stopped" means "no rule of ours is in
+    /// the way" even if the transport's own cleanup failed. See [`Self::start`] for why the flag it
+    /// clears is the one that makes a later `use` insufficient on its own.
     ///
     /// # Errors
     ///
@@ -497,6 +553,46 @@ mod tests {
         assert_eq!(status.strategy, "general");
         assert_eq!(status.unsupported, vec!["udplen".to_owned()]);
         assert_eq!(status.warnings, vec!["ipset is empty".to_owned()]);
+        server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn start_is_the_command_that_brings_the_datapath_up() {
+        // The assertion that matters is the command on the wire, not the reply: `use` and `start`
+        // answer with the same status shape, so a regression that swapped one for the other would
+        // still parse. `start` is the only one of the two that sets the daemon's `enabled` flag, so
+        // it is the only one that can revive a datapath a `stop` took down.
+        let path = socket_path("start");
+        let server = serve_once(
+            &path,
+            r#"{"ok":true,"data":{"pid":7,"running":true,"transport":"divert","strategy":"general"}}"#,
+        )
+        .await;
+        let client = ZapretCtlClient::new(&path);
+        let status = client.start().await.expect("start");
+        assert!(status.running);
+        assert_eq!(status.transport, "divert");
+        assert_eq!(server.await.expect("server"), "{\"cmd\":\"start\"}\n");
+    }
+
+    #[tokio::test]
+    async fn a_datapath_that_did_not_come_up_carries_the_daemons_own_reason() {
+        // Upstream waits 12s for the datapath and then reports why it never arrived. Paraphrasing
+        // that into "the daemon refused `start`" would throw away the only diagnosis a user gets,
+        // so the daemon's message has to survive as the detail.
+        let path = socket_path("start-failed");
+        let server = serve_once(
+            &path,
+            r#"{"ok":false,"error":"the datapath did not come up: pfctl: pf already enabled"}"#,
+        )
+        .await;
+        let client = ZapretCtlClient::new(&path);
+        let error = client.start().await.expect_err("must fail");
+        assert_eq!(error.code, ErrorCode::ExternalProcessFailed);
+        assert_eq!(
+            error.detail.as_deref(),
+            Some("the datapath did not come up: pfctl: pf already enabled")
+        );
         server.await.expect("server");
     }
 

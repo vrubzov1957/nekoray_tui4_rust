@@ -43,7 +43,13 @@
 //! assets   -> the caller's own run directory, referenced by ABSOLUTE path in the document
 //! document -> installed as root into <data>/strategies/nekotui-active.toml, then `use nekotui-active`
 //! jobs     -> installed and loaded only once a document exists to name
+//! datapath -> `start`, which is a separate command from `use` and the one that actually steers
 //! ```
+//!
+//! The last line is the one that is easy to miss, and missing it is silent: `use` succeeds against a
+//! daemon whose datapath is down, so an activation that stops there reports a running engine on a
+//! machine that is still blocked. Upstream's `start` is idempotent and waits for the datapath, so it
+//! is sent on every activation.
 //!
 //! The name is fixed ([`neko_platform::zapret_daemon::STRATEGY_NAME`]) rather than derived from the
 //! document's bytes, for two reasons that point the same way: the plist has to name a strategy, and
@@ -187,7 +193,11 @@ impl ZapretdEngine {
         self.active.as_ref().map(|active| active.name.as_str())
     }
 
-    /// Stage the strategy, install its document and tell the daemon to use it.
+    /// Stage the strategy, install its document, and get it actually steering traffic.
+    ///
+    /// The last step is `start`, not `use`. `use` only loads a strategy into the daemon; it does not
+    /// bring the datapath up, so an activation that stopped at `use` would report success on a
+    /// machine that is still blocked. See [`ZapretCtlClient::start`] for the measurement.
     async fn start_inner(&mut self, config: CompiledZapretConfig) -> Result<(), PublicError> {
         if self.active.is_some() {
             return Err(PublicError::new(
@@ -209,7 +219,19 @@ impl ZapretdEngine {
             summary = %summarise_use(&reply),
             "activated a strategy on the zapret daemon"
         );
-        let status = self.client.status().await?;
+        // `use` switched the strategy; it did **not** bring the datapath up and never can — see
+        // [`ZapretCtlClient::start`]. Without this call an activation that follows any `stop` leaves
+        // the machine unprotected while the slot reports a running engine, because `use` is happy to
+        // load a strategy into a daemon whose datapath is down. That is not a hypothetical: it is
+        // what a session that ended badly, a `zaprctl stop`, or our own `Disable` leaves behind.
+        //
+        // `start` is idempotent and answers with the whole status, so it is sent unconditionally and
+        // stands in for the `status` read that used to be here — one round trip, not two. It also
+        // closes the bring-up race the first activation used to lose: the daemon starts the datapath
+        // *after* `use` returns (measured: 323 ms later), so a `status` read at that moment reported
+        // "the datapath is not active" for a daemon that was about to be perfectly healthy. `start`
+        // waits for `running`, so what is recorded here is the datapath's real state.
+        let status = self.client.start().await?;
         let pid = daemon_pid(&status)?;
         let binary_matches = self.daemon_is_ours().await;
         self.active = Some(Active {
