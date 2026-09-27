@@ -187,6 +187,11 @@ the reference. `neko-import::zapret::test_support` supplies them as empty blobs,
 
 ## Refreshing
 
+This section is the detailed procedure for this corpus. `docs/upstream-pinning.md` is the runbook for
+every third-party input at once — it is where to look when the question is "what else has to change",
+and it records that `just upstream-check` does **not** cover this corpus, because the corpus is
+committed test data rather than something `xtask` fetches.
+
 **No recipe exists yet, and the deferral is deliberate.** Handbook §18 names `just zapret-golden-refresh`
 (backed by an `xtask ZapretRefreshFixtures` command); it is not implemented, because a refresh is a
 pin-bump tool whose value only materialises when a pin moves, and its acceptance test would be that

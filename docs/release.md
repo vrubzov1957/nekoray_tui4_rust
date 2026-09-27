@@ -8,7 +8,12 @@ burning runner time or publishing artifacts because somebody pushed a branch.
 
 ## Runtime dependency supply chain
 
-Two external runtime executables are staged by `xtask`:
+Four external inputs are staged or fetched by `xtask`, plus one corpus that is committed rather than
+fetched. **`docs/upstream-pinning.md` is the runbook**: it records where each pin lives, how to obtain
+a new version and its digests from GitHub, every file that must change on a bump, and what fails if it
+is done wrong.
+
+Shipped in the release bundle:
 
 - sing-box `1.13.21` from `SagerNet/sing-box`; every supported target has a literal SHA-256 in
   `upstream/sing-box.toml`;
@@ -18,6 +23,19 @@ Two external runtime executables are staged by `xtask`:
   stable-release blocker: copy reviewed literal hashes there before calling Xray a stable pinned
   dependency.
 
+Optional, and deliberately absent from every bundle:
+
+- zapret `72.13` from `bol-van/zapret` (Linux `nfqws`, Windows `winws` + WinDivert + Cygwin), pinned in
+  `upstream/zapret.toml`;
+- zapret-for-mac `0.2.0` from `naladwepo/zapret-for-mac` (macOS `zapretd` + `zaprctl`), pinned in
+  `upstream/zapret-for-mac.toml`.
+
+Neither is redistributed: the licence position (bol-van's repository ships no LICENSE file) is
+recorded in `THIRD_PARTY_NOTICES` and ADR-0031, and the user-facing fetch is
+`scripts/install-zapret.sh` / `install-zapret.ps1`, published as a release asset. `xtask package`
+stages neither engine, so a bundle cannot carry one by accident. The Flowseal strategy corpus is
+committed test data under `fixtures/zapret/` and is not part of any bundle either.
+
 Developer recipes:
 
 ```sh
@@ -25,10 +43,16 @@ just sing-box
 just xray
 just upstreams
 just upstream-check
-just xray-check
+
+just zapret-engines     # this host's engine only
+just zapret-setup       # fetch it and report what the product makes of it
+just zapret-status      # engine availability and version; macOS daemon state
+just zapret-dev         # run the TUI with the engine wired
+just zapret-teardown    # remove the fetched engines
 ```
 
-`just setup` runs `just upstreams`. `xtask package` always stages both `bin/sing-box` and `bin/xray`
+`just setup` runs `just upstreams` and deliberately does not fetch an engine; it prints the hint
+instead. `xtask package` always stages both `bin/sing-box` and `bin/xray`
 into `dist/<platform>/`, and refuses to archive a bundle that is missing either of them.
 The current codebase consumes Xray as a deterministic auxiliary sidecar for the canonical Xray-only
 semantics that Rust currently preserves. sing-box remains the default and still owns the public

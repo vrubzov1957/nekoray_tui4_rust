@@ -23,3 +23,47 @@ compatibility-driven; arbitrary sing-box failures must not cause an Xray fallbac
 During the pre-stable Xray integration, `xtask xray` verifies the downloaded release archive
 against the SHA-256 digest returned by GitHub's release API. Literal target hashes in
 `upstream/xray.toml` are still required before Xray is considered a stable pinned dependency.
+
+zapret raw tier
+---------------
+
+The zapret raw-tier engine is an optional, separately installed dependency of the zapret strategy
+track. **None of these binaries are redistributed by this project**: they are downloaded at install
+time from the copyright holder's own release by `scripts/install-zapret.sh` / `install-zapret.ps1`,
+and every file is verified against a pinned SHA-256 before it is used. See
+`docs/upstream-pinning.md` for the pins and the update procedure, and
+`docs/adr/ADR-0028-zapret-engine-acquisition.md` for why a fetch was chosen over a build.
+
+zapret (Linux `nfqws`, Windows `winws`)
+Upstream: https://github.com/bol-van/zapret
+Pinned bootstrap version: 72.13
+License: MIT, as asserted by upstream's own redistribution notices
+         ("MIT License / Copyright (c) 2016-2026 bol-van"). The upstream repository ships **no**
+         LICENSE file and GitHub detects none for it, which is why the exact bytes are never
+         redistributed here: the licence stays between the user and upstream.
+Runtime model: external executable; not linked into the Rust application.
+
+The Windows engine additionally needs these third-party components, all taken from the same upstream
+release and all pinned by content:
+  WinDivert (WinDivert.dll, WinDivert64.sys)
+  Upstream: https://github.com/basil00/WinDivert  License: LGPL-3.0
+  A kernel driver; loading it requires Administrator for the lifetime of the process.
+  Cygwin runtime (cygwin1.dll)
+  Upstream: https://cygwin.com  License: GPL-3.0 with the Cygwin linking exception
+
+zapret-for-mac (macOS `zapretd`, `zaprctl`)
+Upstream: https://github.com/naladwepo/zapret-for-mac
+Pinned bootstrap version: 0.2.0
+License: MIT (upstream ships a LICENSE file)
+Runtime model: a system launchd daemon reached over its own Unix socket, plus a control client. The
+daemon runs as root; it is installed lazily on the first strategy activation, under this project's
+own label, socket, pf anchor and data directory, so it shares nothing with an independent upstream
+installation (see `docs/adr/ADR-0029-zapret-macos-daemon.md`).
+
+zapret strategy corpus (test data only)
+Upstream: https://github.com/Flowseal/zapret-discord-youtube
+Pinned bootstrap version: tag 1.10.3, and commit 3b6023c for the parity corpus
+License: MIT (see LICENSES/)
+These `.bat` files, payload blobs and list files are committed under `fixtures/zapret/` as golden
+test data; they are not part of any release bundle. `fixtures/zapret/README.md` records the digests
+and the refresh procedure.

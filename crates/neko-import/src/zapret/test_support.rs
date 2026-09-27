@@ -14,12 +14,10 @@ use std::path::{Path, PathBuf};
 /// Names `service.bat`'s `load_user_lists` creates empty on first run.
 ///
 /// They are absent from the upstream release, which is what makes them useful: the golden tests use
-/// them to prove that a missing asset is reported rather than dropped.
-pub(crate) const USER_LIST_NAMES: [&str; 3] = [
-    "list-general-user.txt",
-    "list-exclude-user.txt",
-    "ipset-exclude-user.txt",
-];
+/// them to prove that a missing asset is reported rather than dropped. The names live in
+/// [`crate::zapret::USER_LIST_NAMES`] because the product needs them too — the control layer writes
+/// the same three files before converting a release that lacks them.
+pub(crate) use crate::zapret::USER_LIST_NAMES;
 
 /// Root of the committed fixture tree.
 pub(crate) fn fixture_root() -> PathBuf {

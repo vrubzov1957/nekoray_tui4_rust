@@ -55,7 +55,17 @@ enum Command {
         #[arg(long)]
         check: bool,
     },
+    /// Inspect and operate the zapret raw tier (handbook §9).
+    ///
+    /// Read-only actions work while another runtime owns the installation; the ones that change the
+    /// engine take ownership for their duration.
+    Zapret {
+        #[command(subcommand)]
+        action: zapret::ZapretAction,
+    },
 }
+
+mod zapret;
 
 #[derive(Debug, Deserialize)]
 struct DaemonRecord {
@@ -90,6 +100,9 @@ async fn main() -> Result<()> {
     match cli.command {
         Some(Command::Doctor { bundle }) => return doctor(&paths, bundle).await,
         Some(Command::Migrate { from, dry_run }) => return migrate(&paths, &from, dry_run).await,
+        Some(Command::Zapret { action }) => {
+            return zapret::run(&paths, cfg, install_root(), action).await;
+        }
         Some(Command::Update { check: _ }) => {
             println!(
                 "verified update transport is staged in the release tooling; no installation mutation was requested"

@@ -422,20 +422,17 @@ fn is_numeric_version(token: &str) -> bool {
         && token.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
 }
 
+/// The file name the engine is installed under, from the one definition on the kind itself.
+///
+/// Delegated rather than repeated: the CLI's status report names the same files this resolver looks
+/// for, and two `match`es over one enum is how those two answers drift.
 const fn binary_name(kind: RawEngineKind) -> &'static str {
-    match kind {
-        RawEngineKind::Winws => "winws.exe",
-        RawEngineKind::Nfqws => "nfqws",
-        RawEngineKind::Zapretd => "zapretd",
-    }
+    kind.binary_name()
 }
 
+/// The engine's name as diagnostics spell it. See [`binary_name`].
 const fn display_name(kind: RawEngineKind) -> &'static str {
-    match kind {
-        RawEngineKind::Winws => "winws",
-        RawEngineKind::Nfqws => "nfqws",
-        RawEngineKind::Zapretd => "zapretd",
-    }
+    kind.display_name()
 }
 
 const fn os_name(kind: RawEngineKind) -> &'static str {

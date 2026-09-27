@@ -540,21 +540,32 @@ const fn runtime_status_for(engine: ZapretEngineStatus) -> RuntimeStatus {
 }
 
 /// Whether this host refuses to run the raw-tier engine and the TUN plane at the same time
-/// (handbook §1 п.11).
+/// (handbook §1 п.11 as amended by ADR-0030).
 ///
-/// `false` on macOS is not a relaxation: there the daemon is handed the list of interfaces to exclude
-/// (`--exclude-if`) and both planes coexist. Everywhere else the two capture mechanisms would fight
-/// over the same packets, so the combination is refused outright rather than resolved with filters.
+/// **Every platform refuses it, macOS included.** §1 п.11 carved macOS out on the strength of a
+/// `--exclude-if` flag that would tell `zapretd` which interfaces to skip. Measured against the
+/// pinned upstream (`naladwepo/zapret-for-mac` v0.2.0): no such flag exists anywhere in the
+/// repository, and the daemon's real gate is different — `internal/transport/divert` refuses to
+/// start when a tunnel interface holds the IPv4 default route, unless `--allow-vpn` accepts the
+/// breakage. Our own TUN profile compiles `auto_route: true`, so it *is* that case.
+///
+/// The carve-out therefore permitted exactly the combination upstream refuses, and the outcome would
+/// not have been an error but the silent fallback to the degraded `proxy` transport, which cannot
+/// honour a strategy's `fake`/`rst`/`seqovl` ops — the "looks working, is not" state §9.3 forbids.
+///
+/// Kept as a function rather than inlined because the *policy* is still a platform question: a later
+/// slice may make macOS permissive again by passing `--allow-vpn`/`--iface` for a split-tunnel TUN,
+/// and that decision belongs here. See ADR-0030 for the measurement and the deferred refinement.
 const fn tun_and_raw_tier_are_mutually_exclusive() -> bool {
-    cfg!(any(target_os = "linux", windows))
+    true
 }
 
 /// The §1 п.11 exclusion, as one predicate over the two planes' liveness.
 ///
-/// `exclusive` is the platform policy, passed in rather than read inside so both platforms'
-/// behaviour is testable from a single host. `tun_live`/`raw_live` are the two planes as they are
-/// right now; a caller refuses *its own* activation by passing `true` for the plane it is about to
-/// start.
+/// `exclusive` is the platform policy, passed in rather than read inside so the permissive branch
+/// stays testable from a host that no longer takes it. `tun_live`/`raw_live` are the two planes as
+/// they are right now; a caller refuses *its own* activation by passing `true` for the plane it is
+/// about to start.
 fn mutual_exclusion_error(exclusive: bool, tun_live: bool, raw_live: bool) -> Option<PublicError> {
     // There is a conflict in exactly one case: the platform refuses the combination *and* both planes
     // are up. Written as one negation so the single conflicting case reads as a single expression.
@@ -568,10 +579,11 @@ fn mutual_exclusion_error(exclusive: bool, tun_live: bool, raw_live: bool) -> Op
     Some(
         PublicError::new(
             ErrorCode::ZapretMutualExclusionTun,
-            "the zapret raw-tier engine and the TUN plane cannot be active at the same time on this platform",
+            "the zapret raw-tier engine and the TUN plane cannot be active at the same time",
         )
         .detail(
-            "handbook §1 п.11: Windows and Linux refuse the combination because both planes capture packets; stop the TUN profile first, or run the strategy without TUN",
+            "handbook §1 п.11 (ADR-0030): both planes capture packets, and the combination is refused \
+             on every platform; stop the TUN profile first, or run the strategy without TUN",
         ),
     )
 }
@@ -1517,22 +1529,24 @@ mod tests {
         }
     }
 
-    /// §1 п.11 makes the exclusion a *platform policy*: Windows and Linux forbid the combination
-    /// outright, macOS lets both planes run because `zapretd` is told which interfaces to skip. A
-    /// regression that made this unconditionally true would silently remove macOS support for
-    /// running a strategy alongside TUN, which is the one platform where the two are designed to
-    /// coexist.
+    /// The exclusion is a *platform policy* slot, but no platform is currently permissive
+    /// (§1 п.11 as amended by ADR-0030).
+    ///
+    /// This test used to assert the opposite for macOS, on the strength of a `--exclude-if` flag.
+    /// That flag does not exist in the pinned upstream, and the daemon's real gate ("a tunnel holds
+    /// the IPv4 default route") is tripped by our own `auto_route: true` TUN profile — so the
+    /// carve-out allowed a combination that upstream refuses and would have degraded silently to the
+    /// `proxy` transport. A regression that made this permissive again would reintroduce that, so it
+    /// is asserted for every platform rather than only the two that used to forbid it.
     #[test]
-    fn the_coexistence_policy_follows_the_handbook() {
-        assert_eq!(
-            tun_and_raw_tier_are_mutually_exclusive(),
-            cfg!(any(target_os = "linux", windows))
-        );
-        #[cfg(target_os = "macos")]
+    fn the_coexistence_policy_refuses_the_combination_everywhere() {
         assert!(
-            !tun_and_raw_tier_are_mutually_exclusive(),
-            "macOS is interface-aware (§1 п.11), not exclusive"
+            tun_and_raw_tier_are_mutually_exclusive(),
+            "ADR-0030: every platform refuses TUN + raw tier"
         );
+        // The permissive branch still exists in the predicate and must still behave, because a later
+        // slice may take it again for a split-tunnel TUN (`--allow-vpn`/`--iface`).
+        assert!(mutual_exclusion_error(false, true, true).is_none());
     }
 
     #[test]

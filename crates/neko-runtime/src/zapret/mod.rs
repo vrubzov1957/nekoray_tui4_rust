@@ -20,6 +20,7 @@
 //! | [`engines::nfqws`] | Linux process supervision | implemented |
 //! | [`assets`] | staging a strategy's files where the engine can open them | implemented |
 //! | [`capture`] | the Linux rule that feeds the queue the engine binds | implemented (Linux) |
+//! | [`tester`] | connectivity probes, §9.4's rate-limit and jitter | implemented |
 //! | [`proxy`] | proxy-tier placeholder | compiles, never selected |
 //!
 //! The compiler is a pure function: it renders a configuration and reports what a target cannot
@@ -53,6 +54,7 @@ pub mod engines;
 pub mod host;
 pub mod proxy;
 pub mod supervisor;
+pub mod tester;
 
 pub use assets::{MaterialisedAsset, MaterialisedAssets, materialise, referenced_assets};
 pub use capabilities::{ZapretEngineInfo, ZapretEngineResolver};
@@ -68,3 +70,7 @@ pub use ctl::{ZapretCtlClient, ZapretdCaps, ZapretdStatus, ZapretdUse, ZapretdVe
 pub use host::HostEngine;
 pub use proxy::ProxyEngineSupervisor;
 pub use supervisor::{ZapretEngineHealth, ZapretEngineSlot, ZapretEngineSupervisor};
+pub use tester::{
+    HttpsProbe, MVP_TARGETS, ProbeOutcome, ProbeResponse, TargetProbe, TestTarget, ZapretProbe,
+    ZapretTestConfig, ZapretTestReport, ZapretTester,
+};

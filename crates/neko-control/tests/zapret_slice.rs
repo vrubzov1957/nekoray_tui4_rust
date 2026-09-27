@@ -1,0 +1,227 @@
+//! The raw tier's vertical slice, driven the way the CLI and a future UI drive it.
+//!
+//! `neko-control`'s unit tests cover the pieces; this covers the *chain*, because the failure this
+//! file exists to catch is the one no unit test can see: a converter that works, a store that works
+//! and a service that works, wired together in an order that does not. Importing the committed corpus
+//! and then reading it back through [`ZapretService`] is the shortest path that exercises the
+//! converter, the asset staging, the group creation, the store's rows and the catalog projection at
+//! once.
+//!
+//! # What this deliberately does not do
+//!
+//! It never enables a strategy. `enable` reaches the engine through the runtime, and the runtime is
+//! the one thing a hermetic test must not spawn: on Linux it would install an `nftables` rule and on
+//! macOS it would install a system `LaunchDaemon`. Everything up to that boundary is exercised here;
+//! the boundary itself is the runbook's job (`docs/zapret-dev-runbook.md`).
+//!
+//! It also reaches the network never, per handbook §19 — the corpus is committed and the only I/O is
+//! the filesystem under a temporary root.
+
+use neko_control::{ZapretImportDefaults, ZapretService};
+use neko_domain::GroupKind;
+use neko_platform::AppPaths;
+use neko_store::DbHandle;
+use std::path::{Path, PathBuf};
+
+/// The committed corpus, resolved from this crate's manifest so the test does not depend on the
+/// working directory `cargo test` happened to be invoked from.
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/zapret")
+}
+
+/// A private application root, so the test writes to a temporary directory and never to the
+/// developer's own `NEKOTUI_HOME`.
+///
+/// The fields are built directly rather than through [`AppPaths::resolve`], which reads the
+/// `NEKOTUI_HOME` environment variable: that variable is process-global, and a test that set it would
+/// race every other test in this binary.
+struct TempRoot {
+    root: PathBuf,
+    paths: AppPaths,
+}
+
+impl TempRoot {
+    fn new(label: &str) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "nekotui-zapret-slice-{label}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            state_dir: root.join("state"),
+            runtime_dir: root.join("runtime"),
+            log_dir: root.join("logs"),
+        };
+        paths
+            .ensure()
+            .expect("create the temporary application root");
+        Self { root, paths }
+    }
+
+    /// A service over this root's database, with no runtime — the read-only shape, which is the one
+    /// that can import, list and report without owning the raw tier.
+    fn service(&self) -> ZapretService {
+        let db = DbHandle::open(self.paths.db_file()).expect("open the catalog database");
+        ZapretService::read_only(self.paths.clone(), db).expect("build the zapret service")
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// The whole slice: import the shipped corpus into a zapret group, then read it back.
+#[tokio::test]
+async fn the_corpus_imports_into_a_zapret_group_and_reads_back() {
+    let temp = TempRoot::new("corpus");
+    let mut service = temp.service();
+
+    // The batch needs `--assets` because the corpus keeps scripts and payloads apart on purpose: one
+    // copy of each payload serves every strategy that names it. This is the same flag the CLI exposes
+    // and the same directory `just zapret-import` passes.
+    let defaults = ZapretImportDefaults {
+        group: None,
+        upstream_tag: Some("1.10.3".to_owned()),
+        extra_asset_dirs: vec![fixtures().join("assets")],
+    };
+    let batch = service
+        .import_directory(&fixtures().join("bat"), &defaults)
+        .await
+        .expect("import the committed corpus");
+
+    // Every file is read, whatever became of it: a batch that silently skipped one would make a
+    // missing strategy indistinguishable from a strategy that failed to convert.
+    assert_eq!(batch.total(), 22, "the corpus is 22 scripts");
+    // The whole corpus converts. This is the assertion that would have caught the wall the three
+    // missing `*-user.txt` lists made: before the service seeded them, all 22 failed for the same
+    // three names, and "0 of 22" looked like a corpus problem rather than a missing file.
+    assert!(
+        batch.failed.is_empty(),
+        "every script in the corpus must convert; failures: {:?}",
+        batch.failed
+    );
+    assert_eq!(batch.imported.len(), 22);
+    assert_eq!(batch.group_name, "zapret");
+    assert!(batch.group_created, "the group did not exist before this");
+
+    // The seeded user lists are announced, not written silently.
+    assert!(
+        batch
+            .imported
+            .iter()
+            .any(|outcome| outcome.warnings.iter().any(|w| w.contains("user list"))),
+        "the first import reports the files it created"
+    );
+
+    // The catalog is the same set, in one zapret group.
+    let catalog = service.catalog().await.expect("read the catalog");
+    assert_eq!(catalog.groups.len(), 1, "one group was created");
+    assert_eq!(catalog.groups[0].name, "zapret");
+    assert_eq!(catalog.groups[0].id, batch.group_id);
+    assert_eq!(
+        catalog.strategy_count(),
+        batch.imported.len(),
+        "the catalog holds exactly what the batch imported"
+    );
+
+    // The catalog only ever holds [`GroupKind::Zapret`] groups, so its shape cannot show the kind.
+    // The store is where the claim is checkable, and it is the claim that matters: a `manual` or
+    // `subscription` group that had been retyped would carry the user's servers into a strategy list.
+    let verify = DbHandle::open(temp.paths.db_file()).expect("reopen the catalog database");
+    let groups = verify.list_groups().await.expect("list the groups");
+    let created = groups
+        .iter()
+        .find(|group| group.id == batch.group_id)
+        .expect("the created group is in the store");
+    assert_eq!(created.kind, GroupKind::Zapret);
+    assert_eq!(created.zapret_strategy_count as usize, batch.imported.len());
+    assert_eq!(created.server_count, 0, "a zapret group carries no servers");
+
+    // Nothing is active yet, and capture is off with it — which is the state the first `enable`
+    // changes, and the reason `capture` is not a switch of its own.
+    assert!(
+        service
+            .active()
+            .await
+            .expect("read the active row")
+            .is_none(),
+        "importing a strategy does not activate it"
+    );
+    let capture = service.capture().await.expect("describe capture");
+    assert!(!capture.active);
+    assert!(!capture.separate_switch);
+
+    // Every imported strategy is reachable by both the id the batch reported and its own name, which
+    // is what `nekotui zapret enable <selector>` relies on.
+    for imported in &batch.imported {
+        let by_id = service
+            .resolve(&imported.id.to_string())
+            .await
+            .unwrap_or_else(|error| panic!("resolve {} by id: {error:?}", imported.name));
+        assert_eq!(by_id.id, imported.id);
+        let by_name = service
+            .resolve(&imported.name)
+            .await
+            .unwrap_or_else(|error| panic!("resolve {:?} by name: {error:?}", imported.name));
+        assert_eq!(by_name.id, imported.id, "a name resolves to its own row");
+    }
+}
+
+/// Importing the same corpus twice does not create a second group, and does not lose the first
+/// import's rows.
+#[tokio::test]
+async fn a_second_import_reuses_the_group() {
+    let temp = TempRoot::new("twice");
+    let mut service = temp.service();
+    let defaults = ZapretImportDefaults {
+        group: Some("strategies".to_owned()),
+        upstream_tag: None,
+        extra_asset_dirs: vec![fixtures().join("assets")],
+    };
+    let first = service
+        .import_directory(&fixtures().join("bat"), &defaults)
+        .await
+        .expect("first import");
+    assert!(first.group_created);
+    let second = service
+        .import_directory(&fixtures().join("bat"), &defaults)
+        .await
+        .expect("second import");
+    assert!(!second.group_created, "the group already existed");
+    assert_eq!(second.group_id, first.group_id);
+
+    let catalog = service.catalog().await.expect("read the catalog");
+    assert_eq!(catalog.groups.len(), 1, "still one group, not two");
+    assert_eq!(catalog.groups[0].name, "strategies");
+}
+
+/// A named group is refused when the name already belongs to another kind, rather than silently
+/// retyping the user's servers into a strategy catalog.
+#[tokio::test]
+async fn a_group_of_another_kind_is_refused() {
+    let temp = TempRoot::new("clash");
+    let db = DbHandle::open(temp.paths.db_file()).expect("open the catalog database");
+    db.create_group("servers".to_owned(), GroupKind::Manual, None)
+        .await
+        .expect("create a manual group");
+    let mut service = ZapretService::read_only(temp.paths.clone(), db).expect("build the service");
+
+    let defaults = ZapretImportDefaults {
+        group: Some("servers".to_owned()),
+        upstream_tag: None,
+        extra_asset_dirs: vec![fixtures().join("assets")],
+    };
+    let error = service
+        .import_directory(&fixtures().join("bat"), &defaults)
+        .await
+        .expect_err("a manual group is not a strategy catalog");
+    assert!(
+        error.message.contains("servers"),
+        "the refusal names the group: {}",
+        error.message
+    );
+}

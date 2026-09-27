@@ -1,0 +1,303 @@
+# Running the zapret raw tier on a development machine
+
+This is the procedure for driving the zapret subsystem end to end on a developer's own machine: fetch
+the engine, get strategies into a group, bring one up, prove it is up, probe it, and look at how the
+machine's traffic is being captured.
+
+It exists for two reasons. The first is that the TUI surface (handbook §15) is a later slice, and a
+developer who cannot drive the raw tier from a shell cannot test it at all — `nekotui zapret …` is the
+same [`neko_control::ZapretService`] calls a UI will make, printed as lines instead of drawn as a list.
+The second is that **Z3's and Z4's exit criteria have never been exercised against a real engine**: no
+one has yet run this product against a real `zapretd` or `nfqws`. This runbook is that procedure, and
+the notes below record what is proven at each step and what is still only claimed.
+
+Commands are `just` recipes, because they carry the environment a bare `cargo run` does not: the
+engine is looked up as a **dev override** (there is no `target/debug/bin/`), and the application root
+is a private `target/dev-home/` rather than the developer's real `NEKOTUI_HOME`.
+
+## What this machine needs
+
+| | |
+|---|---|
+| Host | macOS on Apple silicon. `zapretd` is published for `darwin-arm64` only — upstream ships no Intel-macOS asset, and the capability probe reports that absence rather than failing |
+| Toolchain | Rust 1.98.1 (`rust-toolchain.toml`), `just`, and `cargo` on `PATH` |
+| Network | Only for `just upstreams` and `just zapret-engines`, which fetch and SHA-256-verify pinned releases. Nothing else here reaches the network |
+| Privilege | One administrator authorization, at step 4 only. Steps 1–3 and 5–7 need none |
+
+Linux and Windows are the same flow with a different engine — `nfqws` and `winws.exe` — and one
+difference worth knowing before step 4: on those platforms the engine is a child of the process that
+started it, so `enable` stays in the foreground and takes the raw tier down when you interrupt it.
+`--no-wait` exists for macOS, where the engine outlives the command.
+
+## One-time setup
+
+```sh
+just upstreams        # pinned sing-box and Xray
+just zapret-engines   # this host's zapret engine, SHA-256 verified per file
+```
+
+`just zapret-engines` is deliberately **not** part of `just upstreams` or `just setup`: the engine is
+not ours to redistribute, and an installation without it stays fully functional because the capability
+probe reports it as absent rather than as an error (ADR-0031).
+
+Both halves are cached and cheap on a second run. `just zapret-setup` runs the fetch and then reports
+what the product makes of the result.
+
+## Step 1 — see that the engine is there
+
+```sh
+just zapret-status
+```
+
+What it prints on this machine, and what each line is evidence of:
+
+```
+zapret raw tier
+  engine directory: …/target/debug/bin
+  this build runs:  zapretd (target zapretd strategy document)
+  winws    unavailable  …/target/debug/bin/winws.exe
+           reason: winws is the raw-tier engine for windows, but this host is macos
+  nfqws    unavailable  …/target/debug/bin/nfqws
+           reason: nfqws is the raw-tier engine for linux, but this host is macos
+  zapretd  available    …/target/nekotui-tools/bin/zapretd (v0.2.0)
+  daemon   not installed (installed on the first enable)
+```
+
+The two `unavailable` lines are the answer, not a problem: this build has exactly one engine, the
+resolver says so before it consults the environment, and it reports the other two as *belonging to
+another platform* rather than as *missing*. `zapretd available` is the one that matters, and it proves
+the resolver found the bytes, canonicalised them, and read a version banner out of them.
+
+`daemon not installed` is the state before step 4. The launchd job is installed lazily, by the first
+enable, because upstream's daemon loads its strategy *before* it binds the control socket and would
+otherwise be a job that cannot come up until a strategy exists (ADR-0029, ADR-0031).
+
+## Step 2 — get strategies into a group
+
+```sh
+just zapret-import
+```
+
+This imports the committed corpus — all 22 Flowseal `1.10.3` strategies — into a group called
+`zapret`, creating the group. The underlying command is:
+
+```sh
+nekotui zapret import fixtures/zapret/bat --assets fixtures/zapret/assets --tag 1.10.3
+```
+
+Three things about it are worth understanding, because each one was a wall before it was handled:
+
+* **`--assets` is required for this corpus.** The fixture tree keeps scripts and payloads apart on
+  purpose — `fixtures/zapret/bat/` holds the scripts, `fixtures/zapret/assets/` holds the payload
+  blobs and list files they name — so that one copy of each payload serves every strategy that
+  references it. The importer searches the script's own directory and its `lists/` and `bin/`
+  subdirectories first, then whatever `--assets` names. A **real Flowseal checkout** needs no
+  `--assets` at all: it ships `lists/` and `bin/` beside the scripts, which is exactly the layout the
+  search path was built for. Point the command at the directory instead of the fixture tree and it
+  works the same way:
+
+  ```sh
+  nekotui zapret import /path/to/zapret-discord-youtube --tag 1.10.3
+  ```
+
+* **The three `*-user.txt` lists are created for you.** Every strategy in the corpus references
+  `list-general-user.txt`, `list-exclude-user.txt` and `ipset-exclude-user.txt`, and **the upstream
+  release does not ship them** — `service.bat`'s `load_user_lists` creates them on first run, because
+  they hold the lists the *user* is meant to edit. Before the import did this, all 22 strategies were
+  refused for the same three missing names. They are written empty, into
+  `target/dev-home/data/zapret-catalog/user-lists/`, never overwritten, and searched *after* the
+  script's own directory — so a user who has edited their own copy keeps it. The import says so when
+  it creates them.
+
+* **A directory is imported as a batch.** One file that cannot be converted is reported and the batch
+  continues; the command exits non-zero if any file failed, so a script can tell a complete import
+  from a partial one. `--name` is refused for a directory, where there is no single strategy to name.
+
+A single file works too, and is how you bring in your own:
+
+```sh
+nekotui zapret import "general (ALT).bat" --group my-strategies --tag 1.10.3
+nekotui zapret import - --name pasted < some-strategy.bat    # standard input
+```
+
+## Step 3 — see what you got
+
+```sh
+just zapret-list
+```
+
+One line per strategy: a `*` when it is the active one, its name, its capability tier, its last probe
+outcome, and its id. The names are slugs of the file names, so the corpus gives you `general`,
+`general-alt`, `general-alt2` … `general-alt13`, `general-exp`, `general-fake-tls-auto`,
+`general-fake-tls-auto-alt`, `general-fake-tls-auto-alt2`, `general-fake-tls-auto-alt3`,
+`general-simple-fake`, `general-simple-fake-alt`, `general-simple-fake-alt2`.
+
+Any of those is a valid argument to `--strategy` in the next steps: an exact id, a unique id prefix,
+or an exact name all resolve. A name that matches more than one strategy is **refused** with the
+candidates listed rather than resolved to whichever came first — picking one for you is how the wrong
+strategy ends up enabled.
+
+Nothing is active yet, and nothing is capturing. That is the state the next step changes.
+
+## Step 4 — bring one up, and see that it is up
+
+```sh
+just zapret-enable 'general-alt'
+```
+
+**This is the step that asks for privilege.** On macOS the first enable installs a system launchd job,
+so expect **one** administrator authorization dialog — not one per file. The step plan is deliberately
+built to prompt once: the two plists and the strategy document are staged into a directory the caller
+can write, and a single authorized batch copies them into place, sets root ownership and the modes
+launchd requires, and runs `launchctl bootstrap system`.
+
+What lands on the system:
+
+| | |
+|---|---|
+| `/Library/LaunchDaemons/dev.nekotui.zapretd.plist` | the daemon job |
+| `/Library/LaunchDaemons/dev.nekotui.zapretd.guard.plist` | the anchor guard, re-checked every 5 s |
+| `/Library/Application Support/NekoTUI-Zapret/` | the daemon's own state directory |
+| `/var/run/nekotui-zapretd.sock` | the control socket this product speaks the control protocol to |
+| `/var/log/nekotui-zapretd.log`, `.err.log` | launchd captures the daemon's output here, as root |
+
+The pf anchor is `nekotui-zapret`, and it is the daemon's to own — see step 6.
+
+Now look at the same two reports again:
+
+```sh
+just zapret-status
+just zapret-list
+```
+
+`status` should now show `daemon installed, answering on the control socket`, and an engine snapshot
+that reads `running` with the strategy id and a pid. `list` should show `*` against the strategy you
+enabled. **That is what "enabled and visible" means here**: the `*` is the persisted active row and the
+snapshot is the engine's own reported state, so the two agreeing is the claim, and either one alone is
+not.
+
+To take it down:
+
+```sh
+just zapret-stop
+```
+
+Stop is safe when nothing is running — a stop after a crash, or before anything was ever enabled, is
+not an error.
+
+## Step 5 — probe it, the way the upstream tester does
+
+```sh
+just zapret-test                  # the active strategy
+just zapret-test general-simple-fake
+just zapret-test --refresh        # ignore the rate-limit and probe again
+```
+
+The endpoint set mirrors Flowseal's own `utils/test zapret.ps1` / `utils/targets.txt`: Discord,
+YouTube (including `redirector.googlevideo.com` and `i.ytimg.com`), Google and Cloudflare. The
+difference is deliberate — the upstream script's lightest checks stop at connect, and the failure this
+subsystem exists to defeat happens *after* the handshake, so every probe here issues a real ranged GET
+and reports what came back.
+
+Each probe is classified as `answered`, `cut`, or `failed`, and the strategy's outcome is derived from
+the set: all answered is `reachable`, none answered with a cut among them is `unreachable`, and none
+answered with no cut at all is `error` (nothing reached the network, which is a different problem).
+The command **exits non-zero** for `unreachable` and `error`, which is what makes it usable in a loop
+over the catalog.
+
+Two properties are worth knowing before you read the output:
+
+* Probes go out with `no_proxy()`. A probe that travelled through the system proxy would report the
+  proxy's health and call it the strategy's.
+* A second probe of the same strategy within 60 s returns the **persisted** observation and performs
+  no network I/O (handbook §9.4). That window survives the process boundary, because the observation
+  time is a column — so `just zapret-test` twice in a row is one probe and one cache hit, and the
+  output says `(cached; …)`.
+
+## Step 6 — how the machine's traffic is being captured
+
+```sh
+just zapret-capture
+```
+
+There is **no separate capture switch, on any platform**, and the output says so out loud:
+
+```
+capture  pf anchor + divert socket — owned by the zapretd daemon; ON
+         the daemon loads its own pf anchor and reads from a divert socket; the control socket is /var/run/nekotui-zapretd.sock
+         there is no separate capture switch: enabling a strategy is enabling capture
+```
+
+That is not a missing feature. On macOS `zapretd` loads its own pf anchor and reads from a divert
+socket; on Linux the engine's supervisor installs the nftables rule as part of `start`; on Windows
+`winws.exe` opens the WinDivert driver. Modelling a second toggle would mean a switch that has to be
+kept in sync with the first, and the only honest thing to do with it is report which mechanism is
+active. `ON`/`off` here tracks the engine snapshot from step 4, so this line is the *same fact* as
+step 4's `running`, stated in terms of packet capture.
+
+One consequence is worth stating plainly: **while a strategy is enabled, this machine's traffic is
+being captured and rewritten.** If you want your machine back, `just zapret-stop`.
+
+## Step 7 — the whole thing, in order
+
+The unprivileged half is one recipe:
+
+```sh
+just zapret-e2e
+```
+
+which fetches the engine, imports the corpus, lists it, and reports capture. It stops short of
+`enable`, because that is the step that asks for privilege and a recipe should not spring a password
+dialog on someone who ran it for the listing. The privileged half is then, in order:
+
+```sh
+just zapret-enable 'general-alt'
+just zapret-test
+just zapret-capture
+just zapret-stop
+```
+
+## Undoing it
+
+| | |
+|---|---|
+| Stop the engine | `just zapret-stop` |
+| Remove the fetched engines | `just zapret-teardown` |
+| Remove the launchd job | Not scripted here on purpose. The uninstall plan lives in the product (`zapret_daemon::uninstall_steps`) and duplicating it in a recipe would be a second source of truth for a privileged operation. It boots both jobs out and removes both plists |
+| Start over completely | `rm -rf target/dev-home` — the catalog, the group and the seeded user lists all live under it, and nothing outside it is touched by steps 1–3 |
+
+The upstream `zapret-for-mac` installation, if the machine has one, is **never touched**: the probe
+notices it and `status` says so (§9.5). It is a different label, a different socket and a different
+plist, and this product does not manage it.
+
+## When something goes wrong
+
+| Symptom | What it means |
+|---|---|
+| `zapretd unavailable` in step 1 | `just zapret-engines` was never run, or `target/nekotui-tools/bin/zapretd` was removed. The `reason:` line says which |
+| Every strategy refused for three `*-user.txt` names | An import that predates the user-list seeding, run against a tree that does not have them. Re-run `just zapret-import`; the files are created on the way through |
+| `3 referenced asset(s) could not be resolved: …` naming a payload | The strategy names a blob that is not in the search path. For the fixture corpus that means `--assets fixtures/zapret/assets` was omitted; for a checkout it means the file is genuinely missing from `bin/` |
+| `another NekoTUI runtime owns this installation` | Something else holds the runtime owner lock — a running TUI, or another `nekotui zapret` command. Stop it, or run the command from that runtime's own UI. This message is now used **only** for that case; a lock that could not be taken for any other reason says so instead |
+| `could not take the runtime owner lock` | The lock itself failed — most often because the process probe could not run. The `Caused by:` line carries the underlying error |
+| `the runtime needs the sing-box binary even for a zapret-only command` | A mutating command spawns the runtime, which owns every plane. Run `just upstreams` |
+| `no strategy is active; pass one explicitly` | `just zapret-test` with nothing enabled. Enable one first, or name one |
+| The daemon is installed but not answering | `just zapret-status` says `installed, not answering`. Read `/var/log/nekotui-zapretd.err.log` — it is the daemon's own stderr, as root |
+
+## What is still not proven
+
+Honesty about the boundary is part of the procedure. As of this writing:
+
+* **Z3's exit criterion has never been demonstrated.** Every clause has an owner and the two things an
+  argv engine cannot be told — where its assets are, and what traffic reaches the queue — are
+  implemented, but no run has ever happened against a real `nfqws`, because this host is not Linux.
+* **Z4's exit criterion is the daemon actually capturing.** Steps 4–6 are the procedure that exercises
+  it; until someone runs them on a machine that can authorize a launchd install, `zapretd` has been
+  reached but never *observed working*.
+* **The TUI does not reach the raw tier yet.** This runbook is the CLI, which makes the same
+  `ZapretService` calls a UI will. `neko-api` has no zapret routes and the header control has no
+  zapret screen; both are named as remaining in `project.json`.
+
+The end-to-end test that *is* run on every `cargo test` is
+`crates/neko-control/tests/zapret_slice.rs`: it imports the whole committed corpus through the same
+service the CLI uses, checks the group, the catalog, the resolution and the capture report, and stops
+at the engine boundary on purpose — a test must not install a system daemon.

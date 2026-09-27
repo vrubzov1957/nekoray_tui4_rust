@@ -44,6 +44,7 @@ pub(crate) fn row_zapret_summary(row: &Row<'_>) -> rusqlite::Result<ZapretStrate
         // `test_outcome` is never NULL, but `last_test_at` is: an outcome only counts as an
         // observation once a probe actually ran.
         last_test: last_test_at.map(|_| outcome),
+        last_test_at_ms: last_test_at,
         update_rev: u64::try_from(row.get::<_, i64>(8)?).unwrap_or_default(),
     })
 }

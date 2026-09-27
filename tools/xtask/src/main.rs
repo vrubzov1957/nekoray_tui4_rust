@@ -853,6 +853,107 @@ mod tests {
         assert!(!manifest.target.contains_key("x86_64-apple-darwin"));
     }
 
+    /// Every 64-character hexadecimal run in `text`, which is the shape of a SHA-256 pin.
+    ///
+    /// Deliberately shape-based rather than syntax-based: the two installers are a POSIX shell
+    /// script and a PowerShell script, and parsing either would couple this guard to their syntax.
+    /// What it has to catch is a digest that was copied, edited or dropped.
+    fn hex_digests(text: &str) -> std::collections::BTreeSet<String> {
+        let mut found = std::collections::BTreeSet::new();
+        let bytes = text.as_bytes();
+        let mut start = 0;
+        while start < bytes.len() {
+            if !bytes[start].is_ascii_hexdigit() {
+                start += 1;
+                continue;
+            }
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+                end += 1;
+            }
+            if end - start == 64 {
+                found.insert(text[start..end].to_ascii_lowercase());
+            }
+            start = end;
+        }
+        found
+    }
+
+    /// Every digest a manifest pins for `targets`: the archive's, and each member's.
+    fn pinned_digests(manifest: &Manifest, targets: &[&str]) -> std::collections::BTreeSet<String> {
+        let mut digests = std::collections::BTreeSet::new();
+        for target in targets {
+            let spec = manifest
+                .target
+                .get(*target)
+                .unwrap_or_else(|| panic!("{target} must exist in the manifest"));
+            if let Some(archive) = spec.sha256.as_deref() {
+                digests.insert(archive.to_ascii_lowercase());
+            }
+            for member in wanted_members(spec, "engine", target).expect("members") {
+                if let Some(sha) = member.sha256 {
+                    digests.insert(sha.to_ascii_lowercase());
+                }
+            }
+        }
+        digests
+    }
+
+    /// The installers repeat the pins, so drift has to be impossible to land rather than merely
+    /// discouraged.
+    ///
+    /// A `curl -fsSL … | sh` script cannot run `xtask`, so the engine digests are written into it by
+    /// hand. That is only acceptable with a guard: this test asserts that the digests a script
+    /// carries are *exactly* the digests the manifest pins for the targets that script serves —
+    /// nothing missing (a fetch that would go unverified) and nothing extra (a pin left behind after
+    /// a version bump, which is how a stale digest survives).
+    ///
+    /// The split is by platform, not by convenience: the shell script serves Linux and macOS, the
+    /// PowerShell one serves Windows. A digest in the wrong script fails here.
+    #[test]
+    fn the_install_scripts_pin_exactly_what_the_manifests_pin() {
+        let zapret = zapret_manifest();
+        let mac: Manifest = toml::from_str(include_str!("../../../upstream/zapret-for-mac.toml"))
+            .expect("zapret-for-mac manifest must deserialize");
+
+        let sh = include_str!("../../../scripts/install-zapret.sh");
+        let ps1 = include_str!("../../../scripts/install-zapret.ps1");
+
+        let mut expected_sh = pinned_digests(
+            &zapret,
+            &["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"],
+        );
+        expected_sh.extend(pinned_digests(&mac, &["aarch64-apple-darwin"]));
+        assert_eq!(
+            hex_digests(sh),
+            expected_sh,
+            "scripts/install-zapret.sh must pin exactly the Linux and macOS engine digests"
+        );
+        assert_eq!(
+            hex_digests(ps1),
+            pinned_digests(&zapret, &["x86_64-pc-windows-msvc"]),
+            "scripts/install-zapret.ps1 must pin exactly the Windows engine digests"
+        );
+
+        // The digests cover the bytes; the version covers the URL that carries them. Without this a
+        // script could fetch the right content from a tag nobody is pinning any more.
+        for (path, text) in [
+            ("scripts/install-zapret.sh", sh),
+            ("scripts/install-zapret.ps1", ps1),
+        ] {
+            assert!(
+                text.contains(&zapret.version),
+                "{path} must name the pinned zapret version {}",
+                zapret.version
+            );
+        }
+        assert!(
+            sh.contains(&mac.version),
+            "scripts/install-zapret.sh must name the pinned zapret-for-mac version {}",
+            mac.version
+        );
+    }
+
     #[test]
     fn a_single_member_target_names_its_output_after_the_binary_stem() {
         let wanted = wanted_members(&single("/sing-box"), "sing-box", "aarch64-apple-darwin")

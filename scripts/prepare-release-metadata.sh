@@ -30,7 +30,7 @@ if ! printf '%s\n' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-
 fi
 
 mkdir -p "$out"
-for name in install install.sh install.ps1 version.txt checksums.txt; do
+for name in install install.sh install.ps1 install-zapret install-zapret.sh install-zapret.ps1 version.txt checksums.txt; do
     rm -f "$out/$name"
 done
 
@@ -38,6 +38,17 @@ sed "s|@REPOSITORY@|$repository|g" "$root/scripts/install.sh" > "$out/install.sh
 cp "$out/install.sh" "$out/install"
 sed "s|@REPOSITORY@|$repository|g" "$root/scripts/install.ps1" > "$out/install.ps1"
 chmod 0755 "$out/install" "$out/install.sh"
+
+# The zapret installer carries no `@REPOSITORY@`: it fetches the engine from the copyright holder's
+# release rather than from ours, so there is no repository to bake in. It is published as an asset
+# so the documented one-liner is `curl -fsSL <release>/install-zapret | sh`, and the extension-less
+# copy exists for the same reason `install` does. It is deliberately *not* referenced by install.sh:
+# the separation is what keeps a default install free of zapret (ADR-0031).
+cp "$root/scripts/install-zapret.sh" "$out/install-zapret.sh"
+cp "$out/install-zapret.sh" "$out/install-zapret"
+cp "$root/scripts/install-zapret.ps1" "$out/install-zapret.ps1"
+chmod 0755 "$out/install-zapret" "$out/install-zapret.sh"
+
 printf '%s\n' "$version" > "$out/version.txt"
 
 required_assets="
@@ -74,7 +85,9 @@ hash_file() {
 for asset in $required_assets; do
     hash_file "$out/$asset"
 done
-for path in "$out/install" "$out/install.sh" "$out/install.ps1" "$out/version.txt"; do
+for path in "$out/install" "$out/install.sh" "$out/install.ps1" \
+    "$out/install-zapret" "$out/install-zapret.sh" "$out/install-zapret.ps1" \
+    "$out/version.txt"; do
     hash_file "$path"
 done
 

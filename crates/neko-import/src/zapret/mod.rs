@@ -27,6 +27,24 @@ pub(crate) mod test_support;
 
 use std::path::Path;
 
+/// The three list files upstream's `service.bat` creates on first run.
+///
+/// The release does not ship them, and that is deliberate upstream: they are the lists the *user* is
+/// meant to edit, and `service.bat`'s `load_user_lists` materialises them the first time the service
+/// starts. Every strategy in the pinned Flowseal corpus references all three, so a conversion run
+/// against a freshly-unpacked release fails 22 times for the same three names — which is why the
+/// control layer writes them before it converts anything (see `neko_control::zapret`), and why this
+/// constant is public rather than test-only.
+///
+/// They are created **empty**. Upstream seeds them with placeholder text, but the content is the
+/// user's to choose and an empty list is the least presumptuous default; `test_support` uses empty
+/// blobs for the same reason, so the product and the golden tests agree on the bytes.
+pub const USER_LIST_NAMES: [&str; 3] = [
+    "list-general-user.txt",
+    "list-exclude-user.txt",
+    "ipset-exclude-user.txt",
+];
+
 /// Which kind of zapret input a buffer or a file is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZapretSource {

@@ -317,6 +317,22 @@ cargo deny check          # только после изменения зави�
     команда верхнего уровня, снимающая датапас **не** выгружая джобу (`internal/ctl/proto.go:64`,
     `internal/ctl/server.go:449`). Запись: `docs/architecture/zapret-bootstrap-z4.md` §5 и §7, gap
     `recovery-mechanism`.
+17. **§1 п.11 ссылается на флаг `zapretd`, которого не существует (найдено при планировании доставки).** Строка
+    §1 п.11 отдаёт macOS «интерфейс-aware» режим на основании того, что `zapretd` «получает явный список
+    исключаемых интерфейсов … через флаг `--exclude-if`». Измерено на пине `v0.2.0`: строки `exclude-if` нет
+    **во всём репозитории**, а полный набор флагов, который биндит `zapretd` (`cmd/zapretd/main.go:114-136`), —
+    это `--data`, `--strategy`, `--transport`, `--proxy-port`, `--utun-unit`, `--iface`, `--block-quic`,
+    `--no-exempt-root`, `--allow-vpn`, `--verbose`, `--foreground`, `--socket`, `--socket-group`, `--anchor`,
+    `--tun-local`, `--tun-peer`, `--log`, `--probe-addr`, `--pf-conf`, `--hosts`, `--dry-run`. Реальный гейт
+    демона — другой и про маршрут, а не про интерфейсы: `internal/transport/divert/divert.go:436-446` отказывается
+    стартовать, когда туннель держит IPv4 default route, если не передан `--allow-vpn`; а `transport=auto` при
+    этом молча уходит на **proxy**-датапас (`cmd/zapretd/daemon.go:1116-1124`), который не умеет `fake`/`rst`/
+    `seqovl`. Наш собственный TUN-профиль компилируется с `auto_route: true`
+    (`crates/neko-runtime/src/singbox/compiler.rs:253`), то есть является ровно этим случаем — значит
+    «разрешающая» ветка macOS лицензировала именно тот молчаливый деград, который §9.3 запрещает своими словами.
+    Решение: **исключение единое и явное на всех трёх платформах**, `ADR-0030`; строка §1 п.11 исправлена на
+    месте, `ADR-0027` решение 5 и `zapret-bootstrap-z3.md` §5 несут пометки об отмене. Отложено (не решено
+    здесь): split-tunnel TUN + `--allow-vpn` + `--iface`.
 
 ---
 

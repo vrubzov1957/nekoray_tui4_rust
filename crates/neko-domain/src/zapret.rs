@@ -145,6 +145,37 @@ pub enum RawEngineKind {
     Zapretd,
 }
 
+impl RawEngineKind {
+    /// The engine's name as diagnostics spell it, and as the strategy IR's `engine` field is
+    /// documented to read.
+    ///
+    /// The names live here rather than next to the resolver because they are properties of the kind:
+    /// the resolver, the CLI's status report and the compiler's diagnostics all name the same three
+    /// engines, and three `match`es over the same enum is how they drift apart.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Winws => "winws",
+            Self::Nfqws => "nfqws",
+            Self::Zapretd => "zapretd",
+        }
+    }
+
+    /// The file name the engine is installed under.
+    ///
+    /// Differs from [`Self::display_name`] for one kind only: `winws` is a Windows executable and is
+    /// installed as `winws.exe`. Kept separate rather than derived, because the `.exe` suffix is a
+    /// fact about the platform's loader and not a formatting rule.
+    #[must_use]
+    pub const fn binary_name(self) -> &'static str {
+        match self {
+            Self::Winws => "winws.exe",
+            Self::Nfqws => "nfqws",
+            Self::Zapretd => "zapretd",
+        }
+    }
+}
+
 /// Engine/version pair a strategy claims compatibility with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineCompat {
@@ -810,6 +841,19 @@ pub struct ZapretStrategySummary {
     pub active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_test: Option<TestOutcome>,
+    /// When [`Self::last_test`] was observed, in Unix milliseconds.
+    ///
+    /// Present exactly when `last_test` is: the column is NULL until a probe actually ran, which is
+    /// what distinguishes "never tested" from "tested and found unreachable" — both of which carry
+    /// `TestOutcome::Unknown`-adjacent values on the wire otherwise.
+    ///
+    /// It exists because §9.4's `min_interval_per_strategy` has to survive a process boundary. The
+    /// rate-limit is enforced in `neko-runtime::zapret::tester`, but a TUI, a CLI invocation and the
+    /// background daemon are three different processes, and an in-memory cache alone would let each
+    /// of them re-probe the same strategy inside the same minute. The row is the only durable place
+    /// the observation time exists, so the summary carries it back out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_test_at_ms: Option<i64>,
     /// Incremented by test observations, not by structural edits.
     pub update_rev: u64,
 }
@@ -1391,6 +1435,7 @@ mod tests {
             platforms: PlatformMask::ALL,
             active: false,
             last_test: None,
+            last_test_at_ms: None,
             update_rev: 1,
         };
         let encoded = serde_json::to_string(&CatalogItemKind::Zapret(summary))

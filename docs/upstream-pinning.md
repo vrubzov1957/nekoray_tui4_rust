@@ -1,0 +1,218 @@
+# Upstream pinning and update runbook
+
+Every third-party input this product depends on is pinned **twice**: by a version, and by the content
+digest of the exact bytes that are used. This document is the single place that records where each pin
+lives, how to obtain a new one from GitHub, every file that has to change when a pin moves, and what
+will fail if it is done wrong.
+
+It exists because the pins are necessarily spread across more than one file — a manifest, a shipped
+notice, a shell installer that cannot run `xtask` — and the *edit sites* are not all in the manifest
+you are bumping.
+
+## The rule
+
+1. **One machine-readable source per input**: `upstream/<name>.toml`. Nothing else decides which bytes
+   are correct.
+2. **Content, not just version.** A version tag can be re-pointed or an asset re-uploaded; a digest
+   cannot be edited into agreement. Every manifest pins a SHA-256, and every target that names an
+   individual file pins that file's SHA-256 separately from the archive's.
+3. **Never redistribute what we may not.** Whether a dependency is fetched at build/install time or
+   committed to this repository is a licensing decision recorded per input below, not a convenience.
+
+## Inventory
+
+| Input | Pin lives in | Licence | Shipped in our archive? |
+|---|---|---|---|
+| sing-box | `upstream/sing-box.toml` | GPL-3.0-or-later | yes — `bin/sing-box` |
+| Xray-core | `upstream/xray.toml` | MPL-2.0 | yes — `bin/xray` |
+| zapret (bol-van) | `upstream/zapret.toml` | MIT (asserted by upstream's notices; the repository has **no** LICENSE file) | **no** — fetched at install time |
+| zapret-for-mac | `upstream/zapret-for-mac.toml` | MIT | **no** — fetched at install time |
+| Flowseal strategy corpus | committed bytes + digest tables in `fixtures/zapret/README.md` | MIT (see `LICENSES/`) | **no** — test data only |
+
+The two engines are not shipped for the reason ADR-0031 records: bol-van's repository has no licence
+file at all, so the bytes are fetched from the copyright holder's own release and the licence stays
+between the user and upstream. `scripts/install-zapret.sh` / `.ps1` is that fetch, which is why those
+two scripts repeat the engine pins (see *The one deliberate duplication* below).
+
+## Finding out that something moved
+
+```sh
+just upstream-check
+```
+
+It asks the GitHub releases API for each of the four manifests' `releases/latest` and prints
+`pinned=` against `latest=`. It covers the four fetched inputs only — the Flowseal corpus is committed
+test data, so nothing fetches it and nothing reports on it.
+
+At the time of writing it reports:
+
+```
+sing-box: pinned=1.13.21 latest=v1.14.2      <- an update exists; out of scope for the zapret track
+xray: pinned=26.3.27 latest=v26.3.27
+zapret: pinned=72.13 latest=v72.13
+zapret-for-mac: pinned=0.2.0 latest=v0.2.0
+```
+
+## Where the digests come from
+
+Two mechanisms, both read from GitHub's API without downloading the asset.
+
+**The archive digest** — the release's asset list carries a per-asset `digest` field
+(`sha256:<hex>`). This is what `xtask`'s `release_digest()` reads, and it is what to copy into a
+manifest's `sha256`. To see it by hand:
+
+```sh
+curl -sSL -H "User-Agent: nekotui-audit" \
+  https://api.github.com/repos/<owner>/<repo>/releases/tags/<tag> |
+  python3 -c "import json,sys; [print(a['name'], a['digest']) for a in json.load(sys.stdin)['assets']]"
+```
+
+**The per-file digest inside an archive** — only bol-van publishes these separately, as a
+`sha256sum.txt` release asset. It is the authority for every `member_sha256` in `upstream/zapret.toml`
+and for the engine digests in the two install scripts. Verified against the current pin: all six of our
+Windows and Linux member digests appear there verbatim.
+
+```sh
+curl -sSL https://github.com/bol-van/zapret/releases/download/v<version>/sha256sum.txt |
+  grep -E 'binaries/(linux-x86_64|linux-arm64|windows-x86_64)/'
+```
+
+Its paths carry the archive's top-level directory (`zapret-v72.13/binaries/...`), which is why our
+manifests and scripts address members by **suffix** (`binaries/linux-x86_64/nfqws`). That is what makes
+one table survive a version bump without being rewritten.
+
+`zapret-for-mac` publishes no checksum list — v0.2.0 has exactly one asset and no `SHA256SUMS.txt`
+(v0.1.0 did). Its per-file pins were computed once from the verified archive and are the reference for
+every later fetch.
+
+## Update procedures
+
+### zapret (Linux `nfqws`, Windows `winws`)
+
+1. `just upstream-check` to see whether the tag moved.
+2. Get the archive digest from the release API and each member digest from `sha256sum.txt` (above).
+3. Edit `upstream/zapret.toml`: `version`, every target's `url`, every `sha256`, and every
+   `member_sha256` / `members[].sha256`.
+4. Edit `scripts/install-zapret.sh` and `scripts/install-zapret.ps1`: the version constant, the URL,
+   the archive digest, and each `suffix|name|digest` entry. **This step is not optional and is not
+   skipped by the guard** — the guard fails until it is done.
+5. If the release notes mention changes to the desync mode table, re-check
+   `crates/neko-runtime/src/zapret/compiler.rs` (the comment naming `v72.13` records the revision the
+   table was transcribed from).
+6. `just zapret-engines && just zapret-status` to re-fetch and confirm.
+
+There is deliberately **no macOS target**: bol-van's `binaries/mac64/` ships `ip2net`, `mdig` and
+`tpws` but no packet engine, so macOS takes its engine from `zapret-for-mac` instead.
+
+### zapret-for-mac (macOS `zapretd`)
+
+1. `just upstream-check`.
+2. Get the asset digest from the release API.
+3. Edit `upstream/zapret-for-mac.toml`: `version`, the `aarch64-apple-darwin` `url`, `sha256`, and both
+   members' `sha256`.
+4. Edit `scripts/install-zapret.sh`: the version constant, the URL, the archive digest, and both
+   member entries.
+5. **Check whether the strategy corpus moved with it.** `fixtures/zapret/toml/` is this tag's
+   `strategies/*.toml`, and the compiler is golden-tested against them. If the tag's strategy set
+   changed, follow `fixtures/zapret/README.md` § *Refreshing* — it is the detailed procedure, and it
+   also rewrites the digest tables and the count assertions.
+6. `just zapret-engines && just zapret-status`.
+
+Only `aarch64-apple-darwin` exists, because that is the only asset upstream publishes. There is no
+Intel-macOS entry and no fallback: on `x86_64-apple-darwin` the engine is reported absent, and
+`scripts/install-zapret.sh` says so and exits rather than pretending.
+
+### Flowseal strategy corpus (committed test data)
+
+This one is not fetched by `xtask` and is not covered by `just upstream-check`. Its pin is the
+committed bytes plus the digest tables in `fixtures/zapret/README.md`.
+
+* `fixtures/zapret/bat/` and `fixtures/zapret/assets/` are tag `1.10.3`.
+* `fixtures/zapret/bat-parity/` is commit `3b6023c` — a **different** pin, and the one that makes the
+  golden comparison possible, because upstream's own converter cannot parse the `1.10.3` corpus. The
+  fixtures README explains why; do not "simplify" the two corpora into one.
+
+To refresh, use the six-step procedure in `fixtures/zapret/README.md` § *Refreshing*. Two things it
+requires that are easy to miss: the parity corpus must still reproduce the published documents with
+upstream's unmodified `cmd/batconv`, and every digest table plus the count assertions in
+`crates/neko-runtime/tests/zapret_toml_golden.rs` must be rewritten.
+
+Note the tag convention: Flowseal's tags have **no `v` prefix** (`1.10.3`), unlike the other four
+upstreams. `xtask`'s `release_digest()` builds `releases/tags/v{version}`, so a manifest for Flowseal
+would 404. That is one reason the corpus is committed rather than fetched.
+
+### sing-box
+
+Out of scope for the zapret track, but recorded here so this document is the whole answer.
+
+1. `just upstream-check`.
+2. Get each target asset's digest from the release API. Note that
+   `x86_64-apple-darwin-legacy-macos-10.13` is a **separate asset** and must be bumped with the same
+   tag — it exists because the normal Darwin amd64 build needs macOS 12+.
+3. Edit `upstream/sing-box.toml`: `version`, and every target's `url` and `sha256` (the pins are
+   literal here, never API-derived).
+4. Edit `THIRD_PARTY_NOTICES`: the pinned version, and the licence link.
+5. Edit the literals that assert the legacy macOS asset — `scripts/verify-static.py` (the URL suffix
+   and the legacy digest) and the `tools/xtask` test that checks the same asset name. These are not
+   derived from the manifest, so a bump that forgets them fails `just static-check` and
+   `cargo test -p xtask`.
+6. `just sing-box`, then `just verify`.
+
+### Xray-core
+
+1. `just upstream-check`.
+2. Edit `upstream/xray.toml`: `version` and every target's `url`.
+3. Edit `THIRD_PARTY_NOTICES`: the pinned version, and the licence URL, which embeds the tag.
+4. Edit `scripts/verify-static.py`, which asserts the literal `version = "26.3.27"` in the manifest.
+5. `just xray`, then `just verify`.
+
+**The `sha256` fields in `upstream/xray.toml` are empty on purpose.** An empty pin means "verify
+against the digest the GitHub release API reports" rather than "unpinned", and it is recorded in
+`docs/release.md` and `THIRD_PARTY_NOTICES` as an explicit stable-release blocker: copy reviewed
+literal hashes in before calling Xray a stable pinned dependency. Bumping Xray is a good moment to
+close that, or to decide not to.
+
+## The one deliberate duplication, and the guard that makes it safe
+
+`scripts/install-zapret.sh` and `.ps1` repeat the engine version and every engine digest, because a
+`curl -fsSL <url> | sh` script runs on a machine with no checkout and no Rust toolchain — it cannot ask
+`xtask` what the pins are. Generating the scripts from the manifests at release time was considered and
+rejected: it would mean the published script differs from the committed one, which is worse for the one
+file a security-conscious user is most likely to read before piping it into a shell.
+
+The duplication is made safe rather than merely discouraged:
+
+```
+cargo test -p xtask the_install_scripts_pin_exactly_what_the_manifests_pin
+```
+
+It asserts that the digests each script carries are **exactly** the digests the manifests pin for the
+targets that script serves — nothing missing (a fetch that would go unverified) and nothing extra (a
+stale pin surviving a bump). It has been verified to fail on a single changed hex digit, naming the
+digest. A digest in the wrong script also fails, because the split is by platform.
+
+## What catches a mistake
+
+| Guard | Protects |
+|---|---|
+| `cargo test -p xtask` | manifest schema and pin shape; every member pinned; install scripts agree with the manifests |
+| `scripts/verify-static.py` | sing-box/Xray manifest schema and target coverage; the literal legacy-macOS and Xray pins |
+| `cargo test -p neko-runtime -p neko-import` | the corpus digests, the parity comparison, the fixture count assertions |
+| `just upstream-check` | pinned vs latest, for the four fetched inputs (needs network) |
+
+## Verification sequence after any bump
+
+```sh
+just upstream-check                                   # what moved
+just zapret-engines && just zapret-status             # re-fetch and ask the product
+cargo test -p xtask                                   # pins, schema, script agreement
+python3 scripts/verify-static.py                      # static gates
+just verify                                           # fmt, check, test, clippy
+```
+
+The engine cache stamp is `{manifest.version}\n{target}\n{asset_target}`, so bumping `version` is
+enough to force a re-fetch — a stale binary cannot survive a bump by being cached.
+
+`THIRD_PARTY_NOTICES` is copied into every release bundle (`dist/<platform>/THIRD_PARTY_NOTICES`), so a
+version bump that skips it ships a notice naming the wrong version. It currently records sing-box and
+Xray; the two zapret engines are recorded there too, which is what ADR-0028 refers to.

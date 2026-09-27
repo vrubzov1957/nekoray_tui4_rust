@@ -81,6 +81,12 @@ degrades silently) and §1 п.7 (never reuse upstream `zapret-for-mac` paths).
    silently stops the other plane. On macOS the two can coexist because `zapretd` accepts an explicit
    excluded-interface list, and the plane passes our TUN interface through it.
 
+   > **Corrected by ADR-0030.** The macOS half of this decision does not hold: the pinned upstream
+   > (`naladwepo/zapret-for-mac` v0.2.0) has no `--exclude-if` flag, and its actual gate is whether a
+   > tunnel holds the IPv4 default route — which our own `auto_route: true` TUN profile is. The
+   > exclusion is now uniform on all three platforms. The rest of this decision (symmetry, and the
+   > choice of `ZapretMutualExclusionTun` over `RuntimeConflict`) stands unchanged.
+
    The refusal uses `ErrorCode::ZapretMutualExclusionTun`. The handbook names two codes for this one
    situation — §1 п.11 and §9.3 step 6 say `RuntimeConflict`, §9.6 defines the dedicated
    `ZapretMutualExclusionTun` for it — and this ADR resolves that in favour of the specific code, because

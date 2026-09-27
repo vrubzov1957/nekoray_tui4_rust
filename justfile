@@ -14,6 +14,7 @@ setup:
     cargo --version
     just upstreams
     cargo check --workspace --all-targets --locked
+    @echo "hint: the zapret raw tier is optional and not fetched above; run 'just zapret-setup' when you need it"
 
 build:
     cargo build --workspace --locked
@@ -46,6 +47,87 @@ zapret-engine-windows:
 # The macOS engine: the `zapretd` PFLOG/BPF daemon and its `zaprctl` control client.
 zapret-engine-macos:
     cargo run -p xtask --locked -- zapret-engine --target aarch64-apple-darwin
+
+# Every engine variable this host could need, pointing at what `zapret-engines` fetched.
+#
+# All three are set on purpose and it is not a mistake: the resolver answers a kind that belongs to
+# another platform *before* it reads the environment (`capabilities::resolve` returns early for a
+# foreign kind), so exactly one of these is ever consulted and the other two are inert. That is what
+# lets one recipe be correct on all three platforms without branching on `uname`.
+zapret_env := "NEKOTUI_ZAPRET_NFQWS=target/nekotui-tools/bin/nfqws NEKOTUI_ZAPRET_WINWS=target/nekotui-tools/bin/winws.exe NEKOTUI_ZAPRET_ZAPRETD=target/nekotui-tools/bin/zapretd"
+
+# One command for the whole dev environment: fetch this host's engine, then report what the product
+# makes of it. Idempotent — both halves are cached and cheap on a second run.
+zapret-setup: zapret-engines
+    just zapret-status
+
+# What the product thinks of the raw tier, through the product's own resolver rather than a shell
+# re-derivation of where the engine "should" be: availability and version for each of the three
+# engines, and on macOS whether our launchd daemon is up. Read-only and unprivileged — it is the
+# "why can't I enable a strategy?" answer, and the same report a packaged install can produce.
+zapret-status:
+    NEKOTUI_HOME=target/dev-home {{zapret_env}} cargo run -p nekotui --locked -- zapret status
+
+# Import the committed strategy corpus into the `zapret` group.
+#
+# `--assets` is needed because the corpus keeps scripts and payloads apart on purpose: one copy of
+# each payload serves every strategy that names it. The three `*-user.txt` lists the corpus does not
+# hold are created by the import itself, exactly as upstream's `service.bat` does on first run — the
+# upstream release does not ship them either, and without them all 22 strategies are refused.
+zapret-import:
+    NEKOTUI_HOME=target/dev-home {{zapret_env}} cargo run -p nekotui --locked -- zapret import fixtures/zapret/bat --assets fixtures/zapret/assets --tag 1.10.3
+
+# Every strategy in the catalog, with the active one marked `*`.
+zapret-list:
+    NEKOTUI_HOME=target/dev-home {{zapret_env}} cargo run -p nekotui --locked -- zapret list
+
+# Bring one strategy up. `--no-wait` because on macOS the engine is a launchd daemon that outlives
+# this command; on Linux drop it, so the `nfqws` child and its nftables rule go away with the process.
+zapret-enable strategy:
+    NEKOTUI_HOME=target/dev-home {{zapret_env}} cargo run -p nekotui --locked -- zapret enable "{{strategy}}" --no-wait
+
+# Take the raw tier down. Safe when nothing was running, so it is the right first move when a previous
+# run left the engine up.
+zapret-stop:
+    NEKOTUI_HOME=target/dev-home {{zapret_env}} cargo run -p nekotui --locked -- zapret stop
+
+# Probe the endpoints a strategy exists to unblock (handbook §9.4). No argument tests the active
+# strategy. Exits non-zero when the strategy is unreachable, so it can drive a loop over the catalog.
+zapret-test strategy="":
+    NEKOTUI_HOME=target/dev-home {{zapret_env}} cargo run -p nekotui --locked -- zapret test {{strategy}}
+
+# How this platform captures traffic, and whether it is capturing now.
+zapret-capture:
+    NEKOTUI_HOME=target/dev-home {{zapret_env}} cargo run -p nekotui --locked -- zapret capture
+
+# The unprivileged half of the end-to-end flow: fetch this host's engine, import the corpus, read it
+# back, report capture. Stops short of `enable`, which is the step that asks for privilege — the
+# privileged half and what each step proves are in docs/zapret-dev-runbook.md.
+zapret-e2e: zapret-engines
+    just zapret-import
+    just zapret-list
+    just zapret-capture
+    @echo "next: just zapret-enable '<strategy>'   (installs the launchd daemon on macOS)"
+
+# Run the TUI with this host's engine wired, so the raw tier is exercisable without a packaged
+# install. The engine is looked up as a dev override only because `target/debug/bin/` has none;
+# `just zapret-setup` is what puts the bytes where this points.
+zapret-dev: upstreams zapret-engines
+    NEKOTUI_HOME=target/dev-home {{zapret_env}} sh scripts/run-dev.sh
+
+# Remove the engines `zapret-setup` fetched, so the "engine is absent" path can be exercised.
+#
+# The macOS launchd daemon is deliberately *not* touched: it is installed lazily by the first enable
+# and removed by the product's own step plan (`zapret_daemon::uninstall_steps`), and duplicating that
+# plan here would be a second source of truth for a privileged operation. `just zapret-status` says
+# whether it is installed.
+zapret-teardown:
+    rm -f target/nekotui-tools/bin/zapretd target/nekotui-tools/bin/zaprctl \
+        target/nekotui-tools/bin/nfqws target/nekotui-tools/bin/winws.exe \
+        target/nekotui-tools/bin/WinDivert.dll target/nekotui-tools/bin/WinDivert64.sys \
+        target/nekotui-tools/bin/cygwin1.dll \
+        target/nekotui-tools/zapret.stamp target/nekotui-tools/zapret-for-mac.stamp
+    @echo "removed the fetched zapret engines; 'just zapret-setup' fetches them again"
 
 run: upstreams
     sh scripts/run-dev.sh

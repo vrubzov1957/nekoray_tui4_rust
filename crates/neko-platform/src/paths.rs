@@ -164,6 +164,19 @@ impl AppPaths {
         self.zapret_catalog_dir().join("assets")
     }
 
+    /// Where the list files upstream's `service.bat` creates on first run are written, so that a
+    /// conversion of a freshly-unpacked release resolves them (see
+    /// `neko_import::zapret::USER_LIST_NAMES`).
+    ///
+    /// A directory of its own rather than `lists/` beside the scripts, because it is *ours*: the
+    /// upstream tree belongs to the user, and writing into it would put files in a checkout we do not
+    /// own. It is searched **after** the script's own neighbourhood and after any caller-supplied
+    /// directory, so a user who has edited their own `lists/list-general-user.txt` keeps it.
+    #[must_use]
+    pub fn zapret_user_lists_dir(&self) -> PathBuf {
+        self.zapret_catalog_dir().join("user-lists")
+    }
+
     /// Filesystem location of `asset`'s bytes inside the catalog.
     ///
     /// The digest spelling comes from [`AssetRef::store_file_name`], so this path and

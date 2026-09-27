@@ -8,6 +8,14 @@ use std::io::Write;
 pub enum OwnerKind {
     Daemon,
     EmbeddedTui,
+    /// A one-shot `nekotui zapret` command that owns the runtime for the duration of one operation.
+    ///
+    /// It takes the lock for the same reason the other two do: the raw tier is a single engine per
+    /// machine, so a command that brings it up must not do so behind a running TUI's back. The
+    /// variant exists rather than reusing [`Self::EmbeddedTui`] because the record is a diagnostic —
+    /// a user who finds `owner.json` claiming an embedded TUI when no TUI is running would be
+    /// reading a lie.
+    ZapretCli,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OwnerRecord {

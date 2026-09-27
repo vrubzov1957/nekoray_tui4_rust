@@ -180,9 +180,15 @@ from a single host:
   `Running` alone. A degraded engine has lost its capture rule but still holds the queue, so it must still
   block TUN — but it must **not** be reported as ready (§7).
 
-macOS is the opposite policy and is handled by *absence*: `tun_and_raw_tier_are_mutually_exclusive()` is
+macOS was the opposite policy and was handled by *absence*: `tun_and_raw_tier_are_mutually_exclusive()` was
 `false` there, because §1 п.11 makes the macOS daemon interface-aware (`--exclude-if`) and both planes may run.
-That is a policy statement in the same predicate, not a special case elsewhere.
+That was a policy statement in the same predicate, not a special case elsewhere.
+
+> **Corrected by ADR-0030 (2026-09-27).** The premise is false: the pinned upstream has no `--exclude-if`
+> flag at all, and its real gate — "a tunnel interface holds the IPv4 default route" — is tripped by our own
+> TUN profile, which compiles `auto_route: true`. The predicate now returns `true` on every platform. The
+> Z3 note above about §1 п.11's *rationale* being wrong about `--wf-tcp`/`--wf-udp` is a separate finding and
+> still stands.
 
 ---
 

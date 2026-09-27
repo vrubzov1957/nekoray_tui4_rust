@@ -14,3 +14,10 @@ pub use app::{AppService, AppServiceConfig};
 pub use event_hub::EventSubscription;
 
 pub mod runtime_recovery;
+pub mod zapret;
+
+pub use zapret::{
+    ZapretBatchFailure, ZapretBatchOutcome, ZapretCaptureReport, ZapretCatalog,
+    ZapretEnableOutcome, ZapretGroup, ZapretImportDefaults, ZapretImportOutcome,
+    ZapretImportRequest, ZapretService,
+};
