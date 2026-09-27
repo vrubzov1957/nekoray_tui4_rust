@@ -32,6 +32,13 @@ pub struct RuntimeRecoveryReport {
 /// be inside the current installation's private runtime root, and the PID's process-start identity
 /// must exactly match the recorded identity. A mismatch is treated as foreign ownership and startup
 /// fails closed rather than risking termination of an unrelated process.
+///
+/// # The one plane that is not recovered by signalling a process
+///
+/// The raw tier is a process this installation started on Linux and a system `LaunchDaemon` on
+/// macOS (ADR-0029), and the two need opposite treatment — see [`stop_raw_tier`]. The journal record
+/// is what makes the difference observable at all: it is the only durable statement that a datapath
+/// was live when the previous backend died.
 pub async fn recover_runtime_journal(
     paths: &AppPaths,
     records: &[RuntimeJournalRecord],
@@ -39,15 +46,25 @@ pub async fn recover_runtime_journal(
     let mut report = RuntimeRecoveryReport::default();
     for record in records {
         report.inspected = report.inspected.saturating_add(1);
+
+        // Asked first, and for the raw-tier slot only: where the plane has a control protocol, that
+        // protocol *is* the way to take it down, and the pid path below must not be reached for it.
+        if let Some(stopped) = stop_raw_tier(record).await? {
+            if stopped {
+                report.stopped = report.stopped.saturating_add(1);
+            }
+            continue;
+        }
+
         let config_path = record.config_path.as_deref();
         if let Some(path) = config_path {
             ensure_owned_runtime_path(&paths.runtime_dir, path)?;
         }
         let Some(pid) = record.pid else {
-            if let Some(path) = config_path {
-                if remove_owned_file(path)? {
-                    report.stale_files_removed = report.stale_files_removed.saturating_add(1);
-                }
+            if let Some(path) = config_path
+                && remove_owned_file(path)?
+            {
+                report.stale_files_removed = report.stale_files_removed.saturating_add(1);
             }
             continue;
         };
@@ -62,10 +79,10 @@ pub async fn recover_runtime_journal(
         };
         match ProcessIdentity::inspect(pid)? {
             None => {
-                if let Some(path) = config_path {
-                    if remove_owned_file(path)? {
-                        report.stale_files_removed = report.stale_files_removed.saturating_add(1);
-                    }
+                if let Some(path) = config_path
+                    && remove_owned_file(path)?
+                {
+                    report.stale_files_removed = report.stale_files_removed.saturating_add(1);
                 }
             }
             Some(process) if process.start_id != expected_start => {
@@ -80,10 +97,10 @@ pub async fn recover_runtime_journal(
             Some(_) => {
                 stop_exact_process(pid, expected_start, record.privileged).await?;
                 report.stopped = report.stopped.saturating_add(1);
-                if let Some(path) = config_path {
-                    if remove_owned_file(path)? {
-                        report.stale_files_removed = report.stale_files_removed.saturating_add(1);
-                    }
+                if let Some(path) = config_path
+                    && remove_owned_file(path)?
+                {
+                    report.stale_files_removed = report.stale_files_removed.saturating_add(1);
                 }
             }
         }
@@ -92,6 +109,66 @@ pub async fn recover_runtime_journal(
         .stale_files_removed
         .saturating_add(cleanup_stale_runtime_files(paths)?);
     Ok(report)
+}
+
+/// Take the raw tier down, or report that this platform's raw tier is recovered by its pid.
+///
+/// `Ok(Some(stopped))` means the plane was handled here and the caller must not touch the pid;
+/// `Ok(None)` means the raw tier is a process this installation owns and the identity-checked pid
+/// path below owns its recovery.
+///
+/// # Why this exists at all
+///
+/// Before the macOS engine became reachable, every journalled slot was a process this installation
+/// had started, so "recover it" and "signal its pid" were the same sentence. `zapretd` breaks that
+/// equivalence in both directions at once:
+///
+/// * **Signalling the daemon is wrong even when it works.** launchd restarts a `KeepAlive` job, and
+///   the restarted daemon reloads the strategy its plist names, so a successful `kill` restores the
+///   very datapath recovery was trying to remove — while reporting `stopped: 1`.
+/// * **Signalling the daemon usually cannot work.** It runs as root, so the kill needs
+///   `sudo -n /bin/kill`, which fails closed without a cached ticket and turns "you crashed with
+///   zapret enabled" into "the application will not start".
+///
+/// The daemon's own `stop` command is the platform's primitive for this: it tears down the datapath
+/// and leaves the job loaded, which is exactly what the next `Enable` wants to find.
+///
+/// # Errors
+///
+/// Whatever the control client reports, except "nothing is listening" — that is "there is no
+/// datapath to take down", the same success `Disable` after a crash is.
+#[cfg(target_os = "macos")]
+async fn stop_raw_tier(record: &RuntimeJournalRecord) -> Result<Option<bool>, PublicError> {
+    if record.slot != RuntimeSlot::Zapret {
+        return Ok(None);
+    }
+    // §12.3's socket. Resolving the constants reads no file and needs no privilege; connecting is
+    // what the socket's `0660 root:admin` mode allows an administrator without a prompt.
+    let paths = neko_platform::zapret_daemon::ZapretSystemPaths::resolve()?;
+    let client = crate::zapret::ZapretCtlClient::new(paths.socket_path);
+    match client.stop().await {
+        Ok(()) => Ok(Some(true)),
+        // Nothing is listening: the daemon was never installed, or is gone. Either way there is no
+        // datapath of ours left running, and the guard job — installed with the daemon — is what
+        // flushes the pf anchor in the window before the daemon comes back.
+        Err(error) if error.code == ErrorCode::ZapretEngineUnavailable => Ok(Some(false)),
+        Err(error) => Err(error),
+    }
+}
+
+/// The raw tier of a platform where it is a process this installation owns.
+///
+/// `None` for every record, including the raw-tier one: `nfqws` is started, journalled and killed by
+/// this installation, so its recovery is the identity-checked pid path — the same one the other four
+/// planes use.
+///
+/// # Errors
+///
+/// Never; the signature matches [`stop_raw_tier`]'s so the caller has one shape to handle.
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::unused_async)]
+async fn stop_raw_tier(_record: &RuntimeJournalRecord) -> Result<Option<bool>, PublicError> {
+    Ok(None)
 }
 
 pub fn cleanup_stale_runtime_files(paths: &AppPaths) -> Result<usize, PublicError> {
@@ -273,4 +350,60 @@ fn io_error(error: std::io::Error) -> PublicError {
         "runtime recovery filesystem operation failed",
     )
     .detail(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(slot: RuntimeSlot) -> RuntimeJournalRecord {
+        RuntimeJournalRecord {
+            slot,
+            generation: 1,
+            plan_hash: "plan".to_owned(),
+            owner_instance_id: "instance".to_owned(),
+            pid: Some(4242),
+            process_start_id: Some("start".to_owned()),
+            config_path: None,
+            privileged: true,
+            status: "running".to_owned(),
+        }
+    }
+
+    /// The three planes that are always processes this installation owns.
+    const OWNED_PLANES: [RuntimeSlot; 3] =
+        [RuntimeSlot::Primary, RuntimeSlot::Tun, RuntimeSlot::Aux];
+
+    /// Only the raw-tier slot is routed through a control protocol, and only on the platform whose
+    /// raw tier *has* one.
+    ///
+    /// This asserts the decision and deliberately not the request: taking the raw-tier branch would
+    /// open a socket, and on a machine that has the daemon installed that means stopping a datapath
+    /// the person running the suite may be relying on. The positive branch therefore belongs to the
+    /// flag-gated integration test (§19), like every other live-engine path in this track.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn only_the_raw_tier_slot_is_routed_through_a_control_plane() {
+        for slot in OWNED_PLANES {
+            assert_eq!(
+                stop_raw_tier(&record(slot))
+                    .await
+                    .expect("this arm does no I/O"),
+                None,
+                "{slot:?} is a process we started; the daemon knows nothing about it"
+            );
+        }
+    }
+
+    /// Where the raw tier is a child process, its recovery is the identity-checked pid path.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn the_raw_tier_is_recovered_by_its_pid_where_it_is_a_process_we_own() {
+        assert_eq!(
+            stop_raw_tier(&record(RuntimeSlot::Zapret))
+                .await
+                .expect("this arm does no I/O"),
+            None
+        );
+    }
 }

@@ -23,6 +23,7 @@ enum Cmd {
     },
 }
 impl ImportRegistry {
+    #[must_use]
     pub fn spawn() -> Self {
         let (tx, mut rx) = mpsc::channel(QUEUE);
         tokio::spawn(async move {

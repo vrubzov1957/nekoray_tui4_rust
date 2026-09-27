@@ -172,7 +172,11 @@ pub struct RuntimeFlowSummary {
     pub chains: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+// The four flags are independent facts about a service, not a state machine: a service can be
+// `installed` without being `running`, and `autostart` is a separate policy from `running`. Folding
+// them into an enum would make "installed but stopped with autostart on" unrepresentable.
+#[allow(clippy::struct_excessive_bools)]
 pub struct ServiceSnapshot {
     pub supported: bool,
     pub installed: bool,
@@ -181,18 +185,4 @@ pub struct ServiceSnapshot {
     pub program: Option<String>,
     pub expected_program: Option<String>,
     pub message: Option<String>,
-}
-
-impl Default for ServiceSnapshot {
-    fn default() -> Self {
-        Self {
-            supported: false,
-            installed: false,
-            running: false,
-            autostart: false,
-            program: None,
-            expected_program: None,
-            message: None,
-        }
-    }
 }

@@ -1146,11 +1146,11 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
             reply,
         } => send_reply(reply, delete_group(conn, id, expected_revision)),
         DbMsg::ReorderGroups { ordered_ids, reply } => {
-            send_reply(reply, reorder_groups(conn, ordered_ids))
+            send_reply(reply, reorder_groups(conn, ordered_ids));
         }
         DbMsg::ListSubscriptions(reply) => send_reply(reply, list_subscriptions(conn)),
         DbMsg::GetSubscriptionForGroup { group_id, reply } => {
-            send_reply(reply, get_subscription_for_group(conn, group_id))
+            send_reply(reply, get_subscription_for_group(conn, group_id));
         }
         DbMsg::MarkSubscriptionResult {
             group_id,
@@ -1163,7 +1163,7 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
             mark_subscription_result(conn, group_id, etag, last_modified, error),
         ),
         DbMsg::ListSummaries { group_id, reply } => {
-            send_reply(reply, list_summaries(conn, group_id))
+            send_reply(reply, list_summaries(conn, group_id));
         }
         DbMsg::GetServer { server_id, reply } => send_reply(reply, get_server(conn, server_id)),
         DbMsg::UpdateServer {
@@ -1223,7 +1223,7 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
             delete_server(conn, group_id, server_id, expected_revision),
         ),
         DbMsg::SetCurrentGroup { group_id, reply } => {
-            send_reply(reply, set_current_group(conn, group_id))
+            send_reply(reply, set_current_group(conn, group_id));
         }
         DbMsg::CurrentGroup(reply) => send_reply(reply, current_group(conn)),
         DbMsg::ListProfiles(reply) => send_reply(reply, list_profiles(conn)),
@@ -1235,7 +1235,7 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
             reply,
         } => send_reply(reply, save_selection(conn, profile_id, group_id, server_id)),
         DbMsg::SetActiveProfile { profile_id, reply } => {
-            send_reply(reply, set_active_profile(conn, profile_id))
+            send_reply(reply, set_active_profile(conn, profile_id));
         }
         DbMsg::CreateProfile {
             name,
@@ -1254,10 +1254,10 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
             update_profile(conn, profile_id, name, mode, final_outbound),
         ),
         DbMsg::DeleteProfile { profile_id, reply } => {
-            send_reply(reply, delete_profile(conn, profile_id))
+            send_reply(reply, delete_profile(conn, profile_id));
         }
         DbMsg::ListSplitRules { profile_id, reply } => {
-            send_reply(reply, list_split_rules(conn, profile_id))
+            send_reply(reply, list_split_rules(conn, profile_id));
         }
         DbMsg::ReplaceSplitRules {
             profile_id,
@@ -1293,11 +1293,11 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
             save_runtime_desired(conn, &desired, last_error.as_deref()),
         ),
         DbMsg::ClearRuntimeDesired { generation, reply } => {
-            send_reply(reply, clear_runtime_desired(conn, generation))
+            send_reply(reply, clear_runtime_desired(conn, generation));
         }
         DbMsg::LoadRuntimeJournal(reply) => send_reply(reply, load_runtime_journal(conn)),
         DbMsg::ReplaceRuntimeJournal { entries, reply } => {
-            send_reply(reply, replace_runtime_journal(conn, &entries))
+            send_reply(reply, replace_runtime_journal(conn, &entries));
         }
         DbMsg::ClearRuntimeJournal(reply) => send_reply(reply, clear_runtime_journal(conn)),
         DbMsg::PatchLatency {
@@ -1336,10 +1336,10 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
         } => send_reply(reply, add_traffic(conn, server_id, up_delta, down_delta)),
         DbMsg::LoadSystemProxyJournal(reply) => send_reply(reply, load_system_proxy_journal(conn)),
         DbMsg::SaveSystemProxyJournal { state, reply } => {
-            send_reply(reply, save_system_proxy_journal(conn, &state))
+            send_reply(reply, save_system_proxy_journal(conn, &state));
         }
         DbMsg::ExplainSummaryQuery { group_id, reply } => {
-            send_reply(reply, explain_summary_query(conn, group_id))
+            send_reply(reply, explain_summary_query(conn, group_id));
         }
         DbMsg::ZapretListSummaries { group_id, reply } => {
             send_reply(reply, zapret_list_summaries(conn, group_id));
@@ -2237,7 +2237,7 @@ fn restore_config(
                     group.id.to_string(),
                     subscription.url.trim(),
                     subscription.source_type.trim(),
-                    if subscription.enabled { 1i64 } else { 0i64 },
+                    i64::from(subscription.enabled),
                     subscription.user_agent.as_deref(),
                     now
                 ],
@@ -2265,7 +2265,7 @@ fn restore_config(
                 profile.selected_group_id.map(|id| id.to_string()),
                 profile.selected_server_id.map(|id| id.to_string()),
                 rule_action_to_db(profile.final_outbound),
-                if profile.active { 1i64 } else { 0i64 },
+                i64::from(profile.active),
                 now
             ],
         )
@@ -2279,7 +2279,7 @@ fn restore_config(
                     rule_action_to_db(rule.action),
                     rule_kind_to_db(rule.kind),
                     rule.value.trim(),
-                    if rule.enabled { 1i64 } else { 0i64 },
+                    i64::from(rule.enabled),
                     rule.sort_order,
                     now
                 ],
@@ -2974,7 +2974,7 @@ fn replace_split_rules(
         }
         tx.execute(
             "INSERT INTO split_rules(id,profile_id,action,kind,value,enabled,sort_order,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)",
-            params![rule.id.to_string(), profile_id.to_string(), rule_action_to_db(rule.action), rule_kind_to_db(rule.kind), value, if rule.enabled { 1i64 } else { 0i64 }, rule.sort_order, now],
+            params![rule.id.to_string(), profile_id.to_string(), rule_action_to_db(rule.action), rule_kind_to_db(rule.kind), value, i64::from(rule.enabled), rule.sort_order, now],
         ).map_err(db_error)?;
     }
     tx.commit().map_err(db_error)?;
@@ -3379,7 +3379,7 @@ fn replace_runtime_journal(
                 entry.pid.map(i64::from),
                 entry.process_start_id.as_deref(),
                 entry.config_path.as_deref(),
-                if entry.privileged { 1i64 } else { 0i64 },
+                i64::from(entry.privileged),
                 &entry.status,
                 now_ms(),
             ],
@@ -3405,7 +3405,7 @@ fn save_system_proxy_journal(
     conn: &Connection,
     state: &SystemProxyPersistedState,
 ) -> Result<(), PublicError> {
-    conn.execute("UPDATE system_proxy_journal SET generation=?1,backend=?2,enabled_by_us=?3,snapshot_json=?4,applied_state_json=?5,ownership_fingerprint=?6,status=?7,updated_at=?8 WHERE id=1",params![i64::try_from(state.generation).unwrap_or(i64::MAX),state.backend,state.enabled_by_us as i64,state.snapshot_json,state.applied_state_json,state.ownership_fingerprint,state.status,now_ms()]).map_err(db_error)?;
+    conn.execute("UPDATE system_proxy_journal SET generation=?1,backend=?2,enabled_by_us=?3,snapshot_json=?4,applied_state_json=?5,ownership_fingerprint=?6,status=?7,updated_at=?8 WHERE id=1",params![i64::try_from(state.generation).unwrap_or(i64::MAX),state.backend,i64::from(state.enabled_by_us),state.snapshot_json,state.applied_state_json,state.ownership_fingerprint,state.status,now_ms()]).map_err(db_error)?;
     Ok(())
 }
 

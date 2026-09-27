@@ -218,13 +218,13 @@ const fn is_c1_control(ch: char) -> bool {
 }
 
 fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String, PublicError> {
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return Err(PublicError::new(
             ErrorCode::ParseFailed,
             "UTF-16 import source has an odd byte length",
         ));
     }
-    let units = bytes.chunks_exact(2).map(|pair| {
+    let units = bytes.as_chunks::<2>().0.iter().map(|pair| {
         if little_endian {
             u16::from_le_bytes([pair[0], pair[1]])
         } else {
@@ -242,7 +242,7 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String, PublicError
 }
 
 fn likely_utf16(bytes: &[u8]) -> Option<bool> {
-    if bytes.len() < 8 || bytes.len() % 2 != 0 {
+    if bytes.len() < 8 || !bytes.len().is_multiple_of(2) {
         return None;
     }
     let sample = &bytes[..bytes.len().min(4096)];

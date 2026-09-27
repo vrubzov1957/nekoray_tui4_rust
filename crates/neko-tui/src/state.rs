@@ -55,6 +55,7 @@ pub struct TrafficHistory {
     pub all: VecDeque<TrafficPoint>,
 }
 impl TrafficHistory {
+    #[must_use]
     pub fn new() -> Self {
         Self {
             primary: VecDeque::with_capacity(TRAFFIC_HISTORY_LIMIT),
@@ -87,6 +88,7 @@ impl TrafficHistory {
         }
         true
     }
+    #[must_use]
     pub fn active(&self, mode: GraphMode) -> &VecDeque<TrafficPoint> {
         match mode {
             GraphMode::Primary => &self.primary,
@@ -110,6 +112,7 @@ pub struct UiCatalog {
     pub projection_pos: HashMap<ServerId, usize>,
 }
 impl UiCatalog {
+    #[must_use]
     pub fn empty() -> Self {
         Self {
             revision: 0,
@@ -136,10 +139,10 @@ impl UiCatalog {
             .map(|(i, row)| (row.id, i))
             .collect();
         self.rebuild_projection(sort);
-        if let Some(id) = old_cursor {
-            if self.projection_pos.contains_key(&id) {
-                return Some(id);
-            }
+        if let Some(id) = old_cursor
+            && self.projection_pos.contains_key(&id)
+        {
+            return Some(id);
         }
         if self.projection.is_empty() {
             return None;
@@ -180,9 +183,11 @@ impl UiCatalog {
             self.projection_pos.insert(self.summaries[idx].id, pos);
         }
     }
+    #[must_use]
     pub fn cursor_pos(&self, id: Option<ServerId>) -> Option<usize> {
         id.and_then(|value| self.projection_pos.get(&value).copied())
     }
+    #[must_use]
     pub fn row_by_projection(&self, p: usize) -> Option<&ServerSummary> {
         let idx = *self.projection.get(p)?;
         self.summaries.get(idx)
@@ -339,6 +344,7 @@ pub struct UiState {
     pub backend_transition: Option<BackendTransitionRequest>,
 }
 impl UiState {
+    #[must_use]
     pub fn from_bootstrap(b: neko_domain::BootstrapSnapshot) -> Self {
         let mut catalog = UiCatalog::empty();
         let mut cursor = None;
@@ -417,19 +423,23 @@ impl UiState {
             false
         }
     }
+    #[must_use]
     pub fn current_group_index(&self) -> Option<usize> {
         let id = self.status.current_group_id?;
         self.groups.iter().position(|g| g.id == id)
     }
+    #[must_use]
     pub fn cursor_row(&self) -> Option<&ServerSummary> {
         let pos = self.catalog.cursor_pos(self.cursor_id)?;
         self.catalog.row_by_projection(pos)
     }
+    #[must_use]
     pub fn current_subscription(&self) -> Option<&Subscription> {
         let group = self.status.current_group_id?;
         self.subscriptions.iter().find(|s| s.group_id == group)
     }
 
+    #[must_use]
     pub fn effective_connection(&self, server_id: ServerId) -> Option<&AppliedConnection> {
         self.runtime.applied.connections.iter().find(|connection| {
             connection.server_id == server_id
@@ -444,6 +454,7 @@ impl UiState {
         })
     }
 
+    #[must_use]
     pub fn effective_connection_count(&self) -> usize {
         self.runtime
             .applied
@@ -462,6 +473,7 @@ impl UiState {
             .count()
     }
 
+    #[must_use]
     pub fn primary_connection(&self) -> Option<&AppliedConnection> {
         if !runtime_slot_ready(&self.runtime, RuntimeSlot::Primary) {
             return None;
@@ -473,14 +485,17 @@ impl UiState {
             .find(|connection| connection.primary)
     }
 
+    #[must_use]
     pub fn primary_active(&self) -> bool {
         self.primary_connection().is_some()
     }
 
+    #[must_use]
     pub fn tun_active(&self) -> bool {
         self.primary_active() && runtime_slot_ready(&self.runtime, RuntimeSlot::Tun)
     }
 
+    #[must_use]
     pub fn system_proxy_active(&self) -> bool {
         self.primary_active() && self.status.system_proxy.status == SystemProxyStatus::Enabled
     }
@@ -521,8 +536,7 @@ impl UiState {
             .find(|group| group.id == summary.group_id)
             .map(|group| group.name.trim())
             .filter(|name| !name.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| summary.group_id.to_string());
+            .map_or_else(|| summary.group_id.to_string(), str::to_owned);
         let endpoint = if summary.address.trim().is_empty() {
             summary.name.trim().to_owned()
         } else {
@@ -592,8 +606,7 @@ impl UiState {
             .find(|group| group.id == meta.group_id)
             .map(|group| group.name.trim())
             .filter(|name| !name.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| meta.group_id.to_string());
+            .map_or_else(|| meta.group_id.to_string(), str::to_owned);
         if meta.group_label == next {
             return false;
         }

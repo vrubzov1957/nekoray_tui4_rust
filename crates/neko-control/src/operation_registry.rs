@@ -77,22 +77,22 @@ impl OperationRegistry {
                         reply,
                     } => {
                         prune(&mut entries, &mut order);
-                        if let Some(key) = busy_key.as_deref() {
-                            if let Some(existing) = entries.values().find(|entry| {
+                        if let Some(key) = busy_key.as_deref()
+                            && let Some(existing) = entries.values().find(|entry| {
                                 entry.busy_key.as_deref() == Some(key)
                                     && matches!(
                                         entry.snapshot.state,
                                         OperationState::Running | OperationState::Pending
                                     )
-                            }) {
-                                let mut error = PublicError::new(
-                                    ErrorCode::TestBusy,
-                                    "a test for this scope is already running",
-                                );
-                                error.operation_id = Some(existing.snapshot.id);
-                                let _ = reply.send(Err(error));
-                                continue;
-                            }
+                            })
+                        {
+                            let mut error = PublicError::new(
+                                ErrorCode::TestBusy,
+                                "a test for this scope is already running",
+                            );
+                            error.operation_id = Some(existing.snapshot.id);
+                            let _ = reply.send(Err(error));
+                            continue;
                         }
                         if entries.len() >= OPERATION_HISTORY_LIMIT {
                             let _ = reply.send(Err(PublicError::new(
@@ -410,6 +410,11 @@ fn prune(entries: &mut HashMap<OperationId, Entry>, order: &mut VecDeque<Operati
     }
 }
 
+fn closed<T: std::fmt::Display>(error: T) -> PublicError {
+    PublicError::new(ErrorCode::Internal, "operation registry unavailable")
+        .detail(error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,9 +490,4 @@ mod tests {
         assert_eq!(finished.completed, 7);
         assert_eq!(finished.test_progress, Some(summary));
     }
-}
-
-fn closed<T: std::fmt::Display>(error: T) -> PublicError {
-    PublicError::new(ErrorCode::Internal, "operation registry unavailable")
-        .detail(error.to_string())
 }

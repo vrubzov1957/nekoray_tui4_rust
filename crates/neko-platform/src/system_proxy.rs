@@ -156,18 +156,16 @@ fn parse_networksetup_proxy(raw: &str) -> MacProxyState {
         match key.trim().to_ascii_lowercase().as_str() {
             "enabled" => {
                 state.enabled =
-                    value.eq_ignore_ascii_case("yes") || value.eq_ignore_ascii_case("true")
+                    value.eq_ignore_ascii_case("yes") || value.eq_ignore_ascii_case("true");
             }
             "server" => state.server = value.to_owned(),
             "port" => state.port = value.parse().unwrap_or(0),
             "authenticated proxy enabled" => {
                 state.authenticated =
-                    value.eq_ignore_ascii_case("1") || value.eq_ignore_ascii_case("yes")
+                    value.eq_ignore_ascii_case("1") || value.eq_ignore_ascii_case("yes");
             }
-            "username" => {
-                if !value.is_empty() {
-                    state.username = Some(value.to_owned());
-                }
+            "username" if !value.is_empty() => {
+                state.username = Some(value.to_owned());
             }
             _ => {}
         }

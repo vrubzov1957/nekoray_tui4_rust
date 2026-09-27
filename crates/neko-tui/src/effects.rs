@@ -13,6 +13,7 @@ const METEOR_FIRST_MS: u64 = 600;
 const METEOR_PERIOD_MS: u64 = 16_000;
 const METEOR_DURATION_MS: u64 = 1_200;
 
+#[must_use]
 pub fn animation_active(tick: u64) -> bool {
     meteor_phase(tick.saturating_mul(FRAME_MS)).is_some()
 }

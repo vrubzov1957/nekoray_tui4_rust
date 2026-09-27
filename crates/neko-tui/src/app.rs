@@ -113,12 +113,12 @@ fn run_blocking(
                 UiInvalidation::Full => dirty = true,
             }
         }
-        if let Some(pending) = &pending_import {
-            if pending.handle.is_finished() {
-                let pending = pending_import.take().expect("checked Some above");
-                apply_pending_import(&mut state, rt.block_on(pending.handle));
-                dirty = true;
-            }
+        if let Some(pending) = &pending_import
+            && pending.handle.is_finished()
+        {
+            let pending = pending_import.take().expect("checked Some above");
+            apply_pending_import(&mut state, rt.block_on(pending.handle));
+            dirty = true;
         }
         if traffic_dirty && last_graph_draw.elapsed() >= GRAPH_FRAME_INTERVAL {
             dirty = true;
@@ -197,30 +197,30 @@ fn run_blocking(
                         }
                         break;
                     }
-                    if state.modal.is_some() {
-                        if handle_modal_key(&client, &rt, &mut state, &mut pending_import, key)? {
-                            dirty = true;
-                            if state.exit_requested {
-                                break;
-                            }
-                            continue;
+                    if state.modal.is_some()
+                        && handle_modal_key(&client, &rt, &mut state, &mut pending_import, key)?
+                    {
+                        dirty = true;
+                        if state.exit_requested {
+                            break;
                         }
+                        continue;
                     }
                     if let Some(action) = mapped {
                         let viewport = crate::layout::navigation_rows(
                             guard.terminal.size().map_err(ioe)?.into(),
                         );
                         reduce_local(&mut state, action, viewport);
-                        if is_backend_action(action) {
-                            if let Err(err) = perform_action(
+                        if is_backend_action(action)
+                            && let Err(err) = perform_action(
                                 &client,
                                 &rt,
                                 &mut state,
                                 &mut pending_import,
                                 action,
-                            ) {
-                                show_error(&mut state, err);
-                            }
+                            )
+                        {
+                            show_error(&mut state, err);
                         }
                         dirty = true;
                     }
@@ -284,11 +284,7 @@ fn perform_action(
             let Some(id) = state.cursor_id else {
                 return Ok(());
             };
-            if state.selected_id != Some(id) {
-                rt.block_on(client.select_server(id))?;
-                state.selected_id = Some(id);
-                state.set_notice("selection saved · press Enter again to connect".into());
-            } else {
+            if state.selected_id == Some(id) {
                 let active_primary = state
                     .primary_connection()
                     .is_some_and(|connection| connection.server_id == id);
@@ -298,6 +294,10 @@ fn perform_action(
                     rt.block_on(client.connect_primary(id))?
                 };
                 state.replace_runtime(runtime);
+            } else {
+                rt.block_on(client.select_server(id))?;
+                state.selected_id = Some(id);
+                state.set_notice("selection saved · press Enter again to connect".into());
             }
         }
         Action::ToggleAux => {
@@ -570,7 +570,7 @@ fn perform_action(
                 state.modal = Some(ModalState::Connections {
                     flows: Vec::new(),
                     error: Some(err.message),
-                })
+                });
             }
         },
         Action::Info => {
@@ -932,7 +932,7 @@ fn handle_modal_key(
             ..
         } => {
             match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                KeyCode::Char('y' | 'Y') => {
                     let Some(uri) = canonical_uri.as_deref() else {
                         state.modal = Some(ModalState::Error {
                             message: "this normalized server has no lossless canonical URI to copy"
@@ -948,7 +948,7 @@ fn handle_modal_key(
                     }
                     state.set_flash("canonical server URI copied".into());
                 }
-                KeyCode::Char('e') | KeyCode::Char('E') => {
+                KeyCode::Char('e' | 'E') => {
                     let input = canonical_uri.clone().unwrap_or_default();
                     state.modal = Some(ModalState::EditServer {
                         server_id: *server_id,
@@ -1015,10 +1015,10 @@ fn handle_modal_key(
                             .iter()
                             .position(|candidate| candidate.id == group.id)
                             .unwrap_or_else(|| state.groups.len().saturating_sub(1));
-                        if state.status.current_group_id.is_none() {
-                            if let Err(err) = switch_group_index(client, rt, state, new_index) {
-                                refresh_error = Some(public_error_text(&err));
-                            }
+                        if state.status.current_group_id.is_none()
+                            && let Err(err) = switch_group_index(client, rt, state, new_index)
+                        {
+                            refresh_error = Some(public_error_text(&err));
                         }
                         state.set_flash(format!("group created: {}", group.name));
                         if manager_index.is_some() {
@@ -1400,7 +1400,7 @@ fn handle_modal_key(
                     });
                     return Ok(true);
                 }
-                KeyCode::Char('e') | KeyCode::Char('v') | KeyCode::Char('E') => {
+                KeyCode::Char('e' | 'v' | 'E') => {
                     if let Some(group) = state.groups.get(*index).cloned() {
                         let url = state
                             .subscriptions
@@ -1473,7 +1473,7 @@ fn handle_modal_key(
                     });
                     return Ok(true);
                 }
-                KeyCode::Char('e') | KeyCode::Char('v') => {
+                KeyCode::Char('e' | 'v') => {
                     if let Some(profile) = state.profiles.get(*index).cloned() {
                         state.modal = Some(ModalState::ProfileEdit {
                             profile_id: Some(profile.id),
@@ -1542,10 +1542,10 @@ fn handle_modal_key(
                 KeyCode::Left if *field == 1 => *mode = cycle_profile_mode(*mode, -1),
                 KeyCode::Right if *field == 1 => *mode = cycle_profile_mode(*mode, 1),
                 KeyCode::Left if *field == 2 => {
-                    *final_outbound = cycle_rule_action(*final_outbound, -1)
+                    *final_outbound = cycle_rule_action(*final_outbound, -1);
                 }
                 KeyCode::Right if *field == 2 => {
-                    *final_outbound = cycle_rule_action(*final_outbound, 1)
+                    *final_outbound = cycle_rule_action(*final_outbound, 1);
                 }
                 _ if *field == 0 => edit_text(name, key, false),
                 _ => {}
@@ -1577,7 +1577,7 @@ fn handle_modal_key(
                         *index = (*index + 1).min(rules.len() - 1);
                     }
                 }
-                KeyCode::Char('a') | KeyCode::Char('N') => {
+                KeyCode::Char('a' | 'N') => {
                     state.modal = Some(ModalState::SplitRuleEdit {
                         profile_id: *profile_id,
                         rule_id: None,
@@ -1589,7 +1589,7 @@ fn handle_modal_key(
                     });
                     return Ok(true);
                 }
-                KeyCode::Char('e') | KeyCode::Char('v') => {
+                KeyCode::Char('e' | 'v') => {
                     if let Some(rule) = rules.get(*index).cloned() {
                         state.modal = Some(ModalState::SplitRuleEdit {
                             profile_id: *profile_id,
@@ -1610,16 +1610,13 @@ fn handle_modal_key(
                     *rules = updated;
                     state.set_flash("split rule toggled".into());
                 }
-                KeyCode::Char('D') | KeyCode::Delete => {
-                    if *index < rules.len() {
-                        rules.remove(*index);
-                        *rules =
-                            rt.block_on(client.replace_split_rules(*profile_id, rules.clone()))?;
-                        if !rules.is_empty() {
-                            *index = (*index).min(rules.len() - 1);
-                        }
-                        state.set_flash("split rule deleted".into());
+                KeyCode::Char('D') | KeyCode::Delete if *index < rules.len() => {
+                    rules.remove(*index);
+                    *rules = rt.block_on(client.replace_split_rules(*profile_id, rules.clone()))?;
+                    if !rules.is_empty() {
+                        *index = (*index).min(rules.len() - 1);
                     }
+                    state.set_flash("split rule deleted".into());
                 }
                 _ => {}
             }
@@ -1709,7 +1706,7 @@ fn edit_text(value: &mut String, key: crossterm::event::KeyEvent, multiline: boo
             if !key.modifiers.contains(KeyModifiers::CONTROL)
                 && !key.modifiers.contains(KeyModifiers::SUPER) =>
         {
-            value.push(c)
+            value.push(c);
         }
         KeyCode::Backspace => {
             value.pop();
@@ -1868,42 +1865,42 @@ fn apply_backend_event(
             patch,
         } => {
             let mut changed = false;
-            if let Some(row) = state.catalog.row_mut(id) {
-                if update_rev >= row.update_rev {
-                    if let Some(v) = patch.test_status {
-                        row.test_status = v;
-                    }
-                    if let Some(v) = patch.latency_ms {
-                        row.latency_ms = v;
-                    }
-                    if let Some(v) = patch.speed_down_mbps {
-                        row.speed_down_mbps = v;
-                    }
-                    if let Some(v) = patch.speed_up_mbps {
-                        row.speed_up_mbps = v;
-                    }
-                    if let Some(v) = patch.geo_country_code {
-                        row.geo_country_code = v.map(Into::into);
-                    }
-                    if let Some(v) = patch.geo_city {
-                        row.geo_city = v.map(Into::into);
-                    }
-                    if let Some(v) = patch.traffic_up_total {
-                        row.traffic_up_total = v;
-                    }
-                    if let Some(v) = patch.traffic_down_total {
-                        row.traffic_down_total = v;
-                    }
-                    row.update_rev = update_rev;
-                    changed = true;
-                    if matches!(
-                        state.sort,
-                        crate::state::ServerSort::Latency
-                            | crate::state::ServerSort::Speed
-                            | crate::state::ServerSort::Traffic
-                    ) {
-                        state.projection_dirty = true;
-                    }
+            if let Some(row) = state.catalog.row_mut(id)
+                && update_rev >= row.update_rev
+            {
+                if let Some(v) = patch.test_status {
+                    row.test_status = v;
+                }
+                if let Some(v) = patch.latency_ms {
+                    row.latency_ms = v;
+                }
+                if let Some(v) = patch.speed_down_mbps {
+                    row.speed_down_mbps = v;
+                }
+                if let Some(v) = patch.speed_up_mbps {
+                    row.speed_up_mbps = v;
+                }
+                if let Some(v) = patch.geo_country_code {
+                    row.geo_country_code = v.map(Into::into);
+                }
+                if let Some(v) = patch.geo_city {
+                    row.geo_city = v.map(Into::into);
+                }
+                if let Some(v) = patch.traffic_up_total {
+                    row.traffic_up_total = v;
+                }
+                if let Some(v) = patch.traffic_down_total {
+                    row.traffic_down_total = v;
+                }
+                row.update_rev = update_rev;
+                changed = true;
+                if matches!(
+                    state.sort,
+                    crate::state::ServerSort::Latency
+                        | crate::state::ServerSort::Speed
+                        | crate::state::ServerSort::Traffic
+                ) {
+                    state.projection_dirty = true;
                 }
             }
             if changed {
@@ -1914,18 +1911,18 @@ fn apply_backend_event(
             }
         }
         Event::CatalogInvalidated { group_id, .. } => {
-            if state.status.current_group_id == Some(group_id) {
-                if let Ok(c) = rt.block_on(client.catalog(group_id)) {
-                    state.cursor_id =
-                        state
-                            .catalog
-                            .replace(c.revision, c.rows, state.sort, state.cursor_id);
-                    state.status.current_group_revision = Some(c.revision);
-                    state.status.current_group_server_count =
-                        u32::try_from(c.total).unwrap_or(u32::MAX);
-                    state.sync_traffic_connection_from_catalog();
-                    return UiInvalidation::Full;
-                }
+            if state.status.current_group_id == Some(group_id)
+                && let Ok(c) = rt.block_on(client.catalog(group_id))
+            {
+                state.cursor_id =
+                    state
+                        .catalog
+                        .replace(c.revision, c.rows, state.sort, state.cursor_id);
+                state.status.current_group_revision = Some(c.revision);
+                state.status.current_group_server_count =
+                    u32::try_from(c.total).unwrap_or(u32::MAX);
+                state.sync_traffic_connection_from_catalog();
+                return UiInvalidation::Full;
             }
             UiInvalidation::None
         }

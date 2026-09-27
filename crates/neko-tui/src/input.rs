@@ -1,6 +1,7 @@
 use crate::action::Action;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+#[must_use]
 pub fn map_key(mut k: KeyEvent, modal_active: bool) -> Option<Action> {
     normalize_russian_layout(&mut k);
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
@@ -90,7 +91,7 @@ pub fn map_key(mut k: KeyEvent, modal_active: bool) -> Option<Action> {
 }
 
 /// Preserve physical hotkeys when the user accidentally has the Russian keyboard layout active.
-/// This mirrors the established NekoTUI UX without depending on OS keyboard APIs.
+/// This mirrors the established `NekoTUI` UX without depending on OS keyboard APIs.
 fn normalize_russian_layout(k: &mut KeyEvent) {
     let KeyCode::Char(ch) = k.code else {
         return;

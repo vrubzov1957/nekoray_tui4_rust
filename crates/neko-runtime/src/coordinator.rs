@@ -83,6 +83,7 @@ impl RuntimeManager {
     /// the same reason `sing_box` and `xray` are: the actor owns the *process*, not the search for
     /// the binary, and the search is the one part that must not be repeated per apply.
     #[allow(clippy::too_many_arguments)]
+    #[must_use]
     pub fn spawn(
         paths: AppPaths,
         sing_box: SingBoxInfo,
@@ -311,27 +312,34 @@ impl RuntimeManager {
 }
 
 impl RuntimeHandle {
+    #[must_use]
     pub fn subscribe(&self) -> watch::Receiver<RuntimeSnapshot> {
         self.rx.clone()
     }
+    #[must_use]
     pub fn snapshot(&self) -> RuntimeSnapshot {
         self.rx.borrow().clone()
     }
+    #[must_use]
     pub fn subscribe_journal(&self) -> watch::Receiver<Vec<RuntimeJournalRecord>> {
         self.journal_rx.clone()
     }
+    #[must_use]
     pub fn journal_snapshot(&self) -> Vec<RuntimeJournalRecord> {
         self.journal_rx.borrow().clone()
     }
+    #[must_use]
     pub fn subscribe_logs(&self) -> broadcast::Receiver<RuntimeLogLine> {
         self.log_tx.subscribe()
     }
     /// Watch the raw-tier engine's state (handbook §10.4).
+    #[must_use]
     pub fn subscribe_zapret(&self) -> watch::Receiver<ZapretEngineSnapshot> {
         self.zapret_rx.clone()
     }
     /// The raw-tier engine's state as of the last change. Readable even when nothing was ever
     /// applied, in which case it is the `Idle` default.
+    #[must_use]
     pub fn zapret_snapshot(&self) -> ZapretEngineSnapshot {
         self.zapret_rx.borrow().clone()
     }
@@ -961,17 +969,17 @@ async fn apply(
     // to the remote server. Only after that handoff is live do we retire the old sidecar.
     if xray_source_spec.is_some() {
         if let Some(new_xray) = candidate_xray.take() {
-            if let Some(old_xray) = primary_xray.take() {
-                if let Err(error) = old_xray.stop().await {
-                    tracing::warn!(code=?error.code, message=%error.message, "failed to stop replaced Xray sidecar");
-                }
+            if let Some(old_xray) = primary_xray.take()
+                && let Err(error) = old_xray.stop().await
+            {
+                tracing::warn!(code=?error.code, message=%error.message, "failed to stop replaced Xray sidecar");
             }
             *primary_xray = Some(new_xray);
         }
-    } else if let Some(old_xray) = primary_xray.take() {
-        if let Err(error) = old_xray.stop().await {
-            tracing::warn!(code=?error.code, message=%error.message, "failed to stop unused Xray sidecar");
-        }
+    } else if let Some(old_xray) = primary_xray.take()
+        && let Err(error) = old_xray.stop().await
+    {
+        tracing::warn!(code=?error.code, message=%error.message, "failed to stop unused Xray sidecar");
     }
 
     if let Err(error) = apply_slot(
@@ -1332,20 +1340,20 @@ async fn detect_runtime_exit(
         None
     };
     if let Some(status) = xray_exit {
-        if let Some(running) = tun.take() {
-            if let Err(error) = running.stop().await {
-                tracing::warn!(code=?error.code, message=%error.message, "failed to stop TUN after Xray exit");
-            }
+        if let Some(running) = tun.take()
+            && let Err(error) = running.stop().await
+        {
+            tracing::warn!(code=?error.code, message=%error.message, "failed to stop TUN after Xray exit");
         }
-        if let Some(running) = aux.take() {
-            if let Err(error) = running.stop().await {
-                tracing::warn!(code=?error.code, message=%error.message, "failed to stop AUX after Xray exit");
-            }
+        if let Some(running) = aux.take()
+            && let Err(error) = running.stop().await
+        {
+            tracing::warn!(code=?error.code, message=%error.message, "failed to stop AUX after Xray exit");
         }
-        if let Some(running) = primary.take() {
-            if let Err(error) = running.stop().await {
-                tracing::warn!(code=?error.code, message=%error.message, "failed to stop Primary after Xray exit");
-            }
+        if let Some(running) = primary.take()
+            && let Err(error) = running.stop().await
+        {
+            tracing::warn!(code=?error.code, message=%error.message, "failed to stop Primary after Xray exit");
         }
         let mut snapshot = current.clone();
         snapshot.applied.connections.clear();
@@ -1381,20 +1389,20 @@ async fn detect_runtime_exit(
 
     let mut snapshot = current.clone();
     if let Some(status) = primary_exit {
-        if let Some(xray) = primary_xray.take() {
-            if let Err(error) = xray.stop().await {
-                tracing::warn!(code=?error.code, message=%error.message, "failed to stop Xray after Primary exit");
-            }
+        if let Some(xray) = primary_xray.take()
+            && let Err(error) = xray.stop().await
+        {
+            tracing::warn!(code=?error.code, message=%error.message, "failed to stop Xray after Primary exit");
         }
-        if let Some(slot) = tun.take() {
-            if let Err(error) = slot.stop().await {
-                tracing::warn!(code=?error.code, message=%error.message, "failed to stop TUN after Primary exit");
-            }
+        if let Some(slot) = tun.take()
+            && let Err(error) = slot.stop().await
+        {
+            tracing::warn!(code=?error.code, message=%error.message, "failed to stop TUN after Primary exit");
         }
-        if let Some(slot) = aux.take() {
-            if let Err(error) = slot.stop().await {
-                tracing::warn!(code=?error.code, message=%error.message, "failed to stop AUX after Primary exit");
-            }
+        if let Some(slot) = aux.take()
+            && let Err(error) = slot.stop().await
+        {
+            tracing::warn!(code=?error.code, message=%error.message, "failed to stop AUX after Primary exit");
         }
         snapshot.applied.connections.clear();
         snapshot.applied.status = RuntimeStatus::Failed;

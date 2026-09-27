@@ -506,7 +506,7 @@ fn outbound(spec: &ServerSpec) -> Result<Value, String> {
             // silently reinterpret it in generated runtime config (reference mapper parity).
             add_tls_with_pin_policy(&mut x, &v.tls, false);
             if let Some(obfs) = &v.obfs {
-                x["obfs"] = json!({"type":obfs,"password":v.obfs_password.as_ref().map(|s|s.expose()).unwrap_or("")});
+                x["obfs"] = json!({"type":obfs,"password":v.obfs_password.as_ref().map_or("", neko_domain::SecretString::expose)});
             }
             if let Some(up) = v.up_mbps {
                 x["up_mbps"] = json!(up);
@@ -568,7 +568,7 @@ fn add_transport_tls(
             x["transport"] = json!({"type":"ws","path":path,"headers":headers});
         }
         Transport::Grpc { service_name } => {
-            x["transport"] = json!({"type":"grpc","service_name":service_name})
+            x["transport"] = json!({"type":"grpc","service_name":service_name});
         }
         Transport::Http { path, host } => {
             let mut headers = serde_json::Map::new();
@@ -612,10 +612,8 @@ fn add_tls_with_pin_policy(x: &mut Value, tls: &neko_domain::TlsOptions, render_
     if let Some(fp) = &tls.utls_fingerprint {
         value["utls"] = json!({"enabled":true,"fingerprint":fp});
     }
-    if render_pin {
-        if let Some(pin) = &tls.certificate_pin_sha256 {
-            value["certificate_public_key_sha256"] = json!([pin]);
-        }
+    if render_pin && let Some(pin) = &tls.certificate_pin_sha256 {
+        value["certificate_public_key_sha256"] = json!([pin]);
     }
     if let Some(reality) = &tls.reality {
         value["reality"] =
@@ -629,10 +627,12 @@ fn sing_box_server_name(raw: &str) -> String {
     if let Ok(socket) = value.parse::<std::net::SocketAddr>() {
         return socket.ip().to_string();
     }
-    if let Some((host, port)) = value.rsplit_once(':') {
-        if !host.is_empty() && port.parse::<u16>().is_ok() && !host.contains(':') {
-            return host.trim_matches(|ch| matches!(ch, '[' | ']')).to_owned();
-        }
+    if let Some((host, port)) = value.rsplit_once(':')
+        && !host.is_empty()
+        && port.parse::<u16>().is_ok()
+        && !host.contains(':')
+    {
+        return host.trim_matches(|ch| matches!(ch, '[' | ']')).to_owned();
     }
     value.to_owned()
 }
@@ -827,7 +827,8 @@ mod tests {
                 host: Some("cdn.example".into()),
             },
             &neko_domain::TlsOptions::default(),
-        );
+        )
+        .expect("map http transport");
         assert_eq!(http["transport"]["type"], "http");
         assert_eq!(http["transport"]["headers"]["Host"], "cdn.example");
 
@@ -839,7 +840,8 @@ mod tests {
                 host: Some("front.example".into()),
             },
             &neko_domain::TlsOptions::default(),
-        );
+        )
+        .expect("map httpupgrade transport");
         assert_eq!(upgrade["transport"]["headers"]["Host"], "front.example");
     }
 

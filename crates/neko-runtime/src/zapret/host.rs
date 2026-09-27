@@ -2,29 +2,57 @@
 //!
 //! A build selects exactly one engine at compile time, so the engine is a concrete type and never a
 //! trait object. This module is the single place that choice is written down: [`HostEngine`] is the
-//! supervised `nfqws` process on Linux, and an uninhabited, refusing type on the platforms whose
-//! engine arrives in a later bootstrap step (macOS `zapretd` = Z4, Windows `winws` = Z5).
+//! supervised `nfqws` process on Linux, the `zapretd` control-socket client on macOS, and an
+//! uninhabited, refusing type on the platform whose engine is still a later bootstrap step
+//! (Windows `winws` = Z5).
 //!
 //! # Why one type with a refusing constructor rather than `cfg` at every call site
 //!
-//! The alternative is to gate the coordinator's slot on `target_os = "linux"`, which would put the
-//! same `#[cfg]` into the file that owns the most intricate logic in the crate *and* make the whole
-//! fifth plane uncompilable — therefore untestable — on every other host. One type with one contract
+//! The alternative is to gate the coordinator's slot on `target_os`, which would put the same
+//! `#[cfg]` into the file that owns the most intricate logic in the crate *and* make the whole fifth
+//! plane uncompilable — therefore untestable — on every other host. One type with one contract
 //! leaves the coordinator a single code path and confines the platform difference to a constructor.
 //! `neko_platform::elevation::zapret_engine_run_command` is shaped the same way, for the same reason.
 //!
 //! # The placeholder is not a stub that pretends to work
 //!
-//! On those platforms [`HostEngine`] is an *empty enum*: no value of the type can exist, so
+//! On the remaining platform [`HostEngine`] is an *empty enum*: no value of the type can exist, so
 //! `Option<HostEngine>` is provably `None` and nothing downstream has to consult a flag to find out
 //! whether an engine is really there. The refusal lives in the constructor and names the bootstrap
 //! step that will add the engine, so the error a user sees says "not implemented yet, here is when",
 //! not "unavailable", which would suggest a missing file.
+//!
+//! # The two engines have different shapes, and the constructor hides that too
+//!
+//! `nfqws` is a child process this process owns; `zapretd` is a system `LaunchDaemon` reachable only
+//! over a Unix socket (ADR-0029). The difference is entirely inside the two arms below — the
+//! coordinator hands both the same four things (the resolved binary, the elevation runtime
+//! directory, the run directory and the content-addressed asset store) and receives the same five
+//! methods back.
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use neko_domain::RawEngineKind;
 
 #[cfg(target_os = "linux")]
 pub use linux::HostEngine;
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub use macos::HostEngine;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub use pending::HostEngine;
+
+/// The engine's name as the resolver and the argv spell it.
+///
+/// Shared by the two arms that can build an engine rather than repeated in each: a divergence here
+/// would show up only in a diagnostic on one platform, which is exactly the kind of drift that
+/// survives review.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const fn display(kind: RawEngineKind) -> &'static str {
+    match kind {
+        RawEngineKind::Winws => "winws",
+        RawEngineKind::Nfqws => "nfqws",
+        RawEngineKind::Zapretd => "zapretd",
+    }
+}
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -76,7 +104,7 @@ mod linux {
                     ErrorCode::InvalidArgument,
                     format!(
                         "this build runs the nfqws raw-tier engine, but the resolver returned {}",
-                        display(info.kind)
+                        super::display(info.kind)
                     ),
                 ));
             }
@@ -113,17 +141,103 @@ mod linux {
             ZapretEngineSupervisor::privileged(&self.inner)
         }
     }
+}
 
-    const fn display(kind: RawEngineKind) -> &'static str {
-        match kind {
-            RawEngineKind::Winws => "winws",
-            RawEngineKind::Nfqws => "nfqws",
-            RawEngineKind::Zapretd => "zapretd",
+#[cfg(target_os = "macos")]
+mod macos {
+    use crate::zapret::engines::zapretd::ZapretdEngine;
+    use crate::zapret::{
+        CompiledZapretConfig, ZapretEngineHealth, ZapretEngineInfo, ZapretEngineSupervisor,
+    };
+    use neko_domain::{ErrorCode, PublicError, RawEngineKind};
+    use neko_platform::zapret_daemon::ZapretSystemPaths;
+    use std::path::{Path, PathBuf};
+
+    /// The system `zapretd` daemon, driven over its control socket (handbook §12.3, ADR-0029).
+    ///
+    /// A newtype over [`ZapretdEngine`] for the same two reasons the Linux arm is a newtype over
+    /// `NfqwsEngine`: the coordinator names one type on every platform, and construction is where
+    /// "is this engine usable at all?" is decided.
+    #[derive(Debug)]
+    pub struct HostEngine {
+        inner: ZapretdEngine,
+    }
+
+    impl HostEngine {
+        /// Build the engine around the binary `info` resolved and the daemon's fixed system
+        /// locations.
+        ///
+        /// The system paths are resolved **here** rather than passed in, so the coordinator stays
+        /// platform-neutral: its call site is byte-for-byte the Linux one. They are compile-time
+        /// constants (§12.3), so resolving them neither reads the disk nor asks for privilege — the
+        /// daemon is *installed* later, by the first `start`, which is the step that spends the one
+        /// authorization (ADR-0029).
+        ///
+        /// # Errors
+        ///
+        /// Returns [`ErrorCode::ZapretEngineUnavailable`] when `info` did not resolve to a usable
+        /// engine, [`ErrorCode::InvalidArgument`] when `info` resolved to a *different* engine than
+        /// this build runs (a wiring bug, not a missing file), and whatever
+        /// [`ZapretdEngine::new`] reports for a binary path that is not absolute.
+        pub fn new(
+            info: &ZapretEngineInfo,
+            runtime_dir: &Path,
+            run_dir: PathBuf,
+            assets_dir: PathBuf,
+        ) -> Result<Self, PublicError> {
+            if let Some(error) = info.unavailable_error() {
+                return Err(error);
+            }
+            if info.kind != RawEngineKind::Zapretd {
+                return Err(PublicError::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "this build runs the zapretd raw-tier engine, but the resolver returned {}",
+                        super::display(info.kind)
+                    ),
+                ));
+            }
+            let paths = ZapretSystemPaths::resolve()?;
+            Ok(Self {
+                inner: ZapretdEngine::new(&info.path, runtime_dir, run_dir, assets_dir, paths)?,
+            })
+        }
+
+        /// The control socket this engine drives.
+        ///
+        /// Exposed because the socket *is* this platform's capture window: unlike `nfqws`, whose
+        /// packets are steered by a rule we build, `zapretd` owns its own pf anchor and the socket is
+        /// the only handle on it. A diagnostic that names the socket is naming the whole datapath.
+        #[must_use]
+        pub fn socket_path(&self) -> &Path {
+            self.inner.socket_path()
+        }
+    }
+
+    impl ZapretEngineSupervisor for HostEngine {
+        async fn start(&mut self, config: CompiledZapretConfig) -> Result<(), PublicError> {
+            ZapretEngineSupervisor::start(&mut self.inner, config).await
+        }
+
+        async fn stop(&mut self) -> Result<(), PublicError> {
+            ZapretEngineSupervisor::stop(&mut self.inner).await
+        }
+
+        async fn health(&mut self) -> ZapretEngineHealth {
+            ZapretEngineSupervisor::health(&mut self.inner).await
+        }
+
+        fn pid(&self) -> Option<u32> {
+            ZapretEngineSupervisor::pid(&self.inner)
+        }
+
+        fn privileged(&self) -> bool {
+            ZapretEngineSupervisor::privileged(&self.inner)
         }
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod pending {
     use crate::zapret::{
         CompiledZapretConfig, ZapretEngineHealth, ZapretEngineInfo, ZapretEngineSupervisor,
@@ -152,9 +266,7 @@ mod pending {
             _run_dir: PathBuf,
             _assets_dir: PathBuf,
         ) -> Result<Self, PublicError> {
-            let step = if cfg!(target_os = "macos") {
-                "the macOS raw-tier engine (`zapretd`) arrives in bootstrap step Z4"
-            } else if cfg!(windows) {
+            let step = if cfg!(windows) {
                 "the Windows raw-tier engine (`winws.exe`) arrives in bootstrap step Z5"
             } else {
                 "no raw-tier engine is planned for this platform"
@@ -194,5 +306,159 @@ mod pending {
         fn privileged(&self) -> bool {
             match *self {}
         }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::zapret::ZapretEngineInfo;
+        use neko_domain::RawEngineKind;
+
+        /// The host engine of a platform whose raw-tier backend is a later bootstrap step refuses to
+        /// be built, and says which step will add it.
+        ///
+        /// The assertion names the step rather than the code alone because that is the whole point of
+        /// the placeholder: "not implemented yet, here is when" is actionable, "unavailable" reads as
+        /// a missing file the user is expected to go and find.
+        #[test]
+        fn the_host_engine_refuses_where_the_backend_is_a_later_step() {
+            let info = ZapretEngineInfo {
+                kind: RawEngineKind::Winws,
+                path: PathBuf::from("/nonexistent/winws.exe"),
+                version: String::new(),
+                available: false,
+                unavailable_reason: Some("not installed".to_owned()),
+                foreign_install_detected: false,
+            };
+            let error = HostEngine::new(
+                &info,
+                &PathBuf::from("/tmp"),
+                PathBuf::from("/tmp/run"),
+                PathBuf::from("/tmp/assets"),
+            )
+            .expect_err("this platform has no engine yet");
+            assert_eq!(error.code, ErrorCode::ZapretEngineUnavailable);
+            assert!(
+                error.message.contains("Z5"),
+                "the refusal must name the bootstrap step that will add the engine: {error:?}"
+            );
+            assert_eq!(error.detail.as_deref(), Some("not installed"));
+        }
+    }
+}
+
+// The two arms that build an engine are the only ones whose behaviour is worth asserting here; the
+// remaining platform is covered by `pending`'s own test above, and `display` does not exist there.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+    use crate::zapret::ZapretEngineInfo;
+    use neko_domain::{ErrorCode, PublicError};
+    use std::path::PathBuf;
+
+    /// An `info` for `kind` that the resolver marked usable.
+    ///
+    /// `available: true` is what makes the constructor's second check reachable at all: the resolver
+    /// never returns this shape for a kind that does not belong to the host, which is precisely why
+    /// the check exists — it catches a caller that resolved one engine and compiled for another.
+    fn usable(kind: RawEngineKind) -> ZapretEngineInfo {
+        ZapretEngineInfo {
+            kind,
+            path: PathBuf::from("/usr/local/libexec").join(match kind {
+                RawEngineKind::Winws => "winws.exe",
+                RawEngineKind::Nfqws => "nfqws",
+                RawEngineKind::Zapretd => "nekotui-zapretd",
+            }),
+            version: "1.0".to_owned(),
+            available: true,
+            unavailable_reason: None,
+            foreign_install_detected: false,
+        }
+    }
+
+    /// The engine this test host actually runs.
+    fn host() -> RawEngineKind {
+        if cfg!(target_os = "linux") {
+            RawEngineKind::Nfqws
+        } else {
+            RawEngineKind::Zapretd
+        }
+    }
+
+    /// A kind that is not this host's engine.
+    fn foreign() -> RawEngineKind {
+        if host() == RawEngineKind::Nfqws {
+            RawEngineKind::Zapretd
+        } else {
+            RawEngineKind::Nfqws
+        }
+    }
+
+    fn build(info: &ZapretEngineInfo) -> Result<HostEngine, PublicError> {
+        HostEngine::new(
+            info,
+            std::path::Path::new("/tmp"),
+            PathBuf::from("/tmp/run"),
+            PathBuf::from("/tmp/assets"),
+        )
+    }
+
+    #[test]
+    fn an_unavailable_engine_is_refused_with_the_resolvers_own_error() {
+        // The refusal is the resolver's, not a second one built here: the reason names the concrete
+        // path or the concrete platform mismatch, and rebuilding it would lose that.
+        let mut info = usable(host());
+        info.available = false;
+        info.unavailable_reason = Some("not installed".to_owned());
+        let error = build(&info).expect_err("an unusable engine");
+        assert_eq!(error.code, ErrorCode::ZapretEngineUnavailable);
+        assert_eq!(error.detail.as_deref(), Some("not installed"));
+    }
+
+    #[test]
+    fn an_engine_of_another_kind_is_a_wiring_bug_not_a_missing_file() {
+        // `available: true` for a foreign kind is a state the resolver cannot produce, so reaching
+        // this branch means the caller resolved one engine and compiled for another. That is
+        // `InvalidArgument`, not `ZapretEngineUnavailable` — the difference decides whether the user
+        // goes looking for a file that was never the problem.
+        let error = build(&usable(foreign())).expect_err("a wiring bug");
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        assert!(
+            error.message.contains(super::display(host())),
+            "the refusal names the engine this build runs: {error:?}"
+        );
+        assert!(
+            error.message.contains(super::display(foreign())),
+            "and the one it was handed: {error:?}"
+        );
+    }
+
+    #[test]
+    fn the_host_engine_is_built_for_the_engine_this_platform_runs() {
+        // The one test that proves the arm exists at all: before Z4's continuation this constructor
+        // refused on macOS. It builds nothing on disk — `nfqws` is constructed around a path, and
+        // `zapretd` additionally resolves §12.3's compile-time constants, which touch no file.
+        let expected = if cfg!(target_os = "linux") {
+            "NfqwsEngine"
+        } else {
+            "ZapretdEngine"
+        };
+        let engine = build(&usable(host())).expect("this platform's own engine");
+        assert!(
+            format!("{engine:?}").contains(expected),
+            "the host engine wraps {expected}: {engine:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_macos_engine_drives_the_socket_the_handbook_fixes() {
+        // §12.3's socket is the whole datapath handle on this platform, so the constant the
+        // coordinator will actually talk to is pinned here rather than assumed.
+        let engine = build(&usable(RawEngineKind::Zapretd)).expect("zapretd");
+        assert_eq!(
+            engine.socket_path(),
+            std::path::Path::new("/var/run/nekotui-zapretd.sock")
+        );
     }
 }

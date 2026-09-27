@@ -278,10 +278,11 @@ fn parse_container(
     let (without_happ_meta, meta_warnings) = strip_happ_metadata(trimmed);
     state.warnings.extend(meta_warnings);
     let candidates = extract_candidates(&without_happ_meta);
-    if candidates.len() == 1 && !has_known_scheme(&candidates[0]) {
-        if let Some(decoded) = decode_probable_base64(&candidates[0]) {
-            return parse_container(&decoded, source, depth + 1, state);
-        }
+    if candidates.len() == 1
+        && !has_known_scheme(&candidates[0])
+        && let Some(decoded) = decode_probable_base64(&candidates[0])
+    {
+        return parse_container(&decoded, source, depth + 1, state);
     }
     if candidates.is_empty() {
         if let Some(decoded) = decode_probable_base64(trimmed) {
@@ -522,7 +523,7 @@ fn sanitize_message(mut message: String) -> String {
         message.truncate(500);
         message.push('…');
     }
-    message.replace('\n', " ").replace('\r', " ")
+    message.replace(['\n', '\r'], " ")
 }
 
 #[cfg(test)]

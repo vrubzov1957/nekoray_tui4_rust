@@ -985,8 +985,8 @@ mod tests {
     /// An engine whose socket nothing is listening on and whose binary is not the daemon, so any test
     /// that reaches the control plane fails loudly instead of talking to a real one.
     ///
-    /// **No test may get as far as [`ZapretdEngine::install`]**, because that is the step that asks
-    /// for a password. Every test below either refuses during validation or fails while staging the
+    /// **No test may get as far as `ensure_daemon`**, because that is the step that asks for a
+    /// password. Every test below either refuses during validation or fails while staging the
     /// assets, both of which happen first.
     fn engine(paths: &ZapretSystemPaths) -> ZapretdEngine {
         ZapretdEngine::new(

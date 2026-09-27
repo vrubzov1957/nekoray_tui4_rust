@@ -65,15 +65,14 @@ impl OwnerLock {
                     let existing = std::fs::read(&path)
                         .ok()
                         .and_then(|v| serde_json::from_slice::<OwnerRecord>(&v).ok());
-                    if let Some(existing) = existing {
-                        if let Some(live) = ProcessIdentity::inspect(existing.pid)? {
-                            if live.start_id == existing.process_start_id {
-                                return Err(PublicError::new(
-                                    ErrorCode::RuntimeOwnedElsewhere,
-                                    format!("runtime is already owned by pid {}", existing.pid),
-                                ));
-                            }
-                        }
+                    if let Some(existing) = existing
+                        && let Some(live) = ProcessIdentity::inspect(existing.pid)?
+                        && live.start_id == existing.process_start_id
+                    {
+                        return Err(PublicError::new(
+                            ErrorCode::RuntimeOwnedElsewhere,
+                            format!("runtime is already owned by pid {}", existing.pid),
+                        ));
                     }
                     let stale = path.with_extension(format!("stale.{}", now_ms()));
                     std::fs::rename(&path, stale).map_err(io_error)?;
@@ -89,12 +88,11 @@ impl OwnerLock {
 }
 impl Drop for OwnerLock {
     fn drop(&mut self) {
-        if let Ok(bytes) = std::fs::read(&self.path) {
-            if serde_json::from_slice::<OwnerRecord>(&bytes)
+        if let Ok(bytes) = std::fs::read(&self.path)
+            && serde_json::from_slice::<OwnerRecord>(&bytes)
                 .is_ok_and(|r| r.instance_id == self.record.instance_id)
-            {
-                let _ = std::fs::remove_file(&self.path);
-            }
+        {
+            let _ = std::fs::remove_file(&self.path);
         }
     }
 }

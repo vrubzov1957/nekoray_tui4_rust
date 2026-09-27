@@ -71,34 +71,36 @@ fn render_server_panel(frame: &mut Frame, state: &mut UiState, area: Rect) {
     let group_text = state
         .current_group_index()
         .and_then(|i| state.groups.get(i))
-        .map(|g| {
-            let profile = state
-                .profiles
-                .iter()
-                .find(|p| p.active)
-                .map_or("-", |p| p.name.as_str());
-            let source = state
-                .current_subscription()
-                .map_or("manual".to_owned(), |s| {
-                    if let Some(err) = &s.last_error {
-                        format!("sub:ERR {}", truncate(err, 20))
-                    } else {
-                        "subscription".into()
-                    }
-                });
-            format!(
-                " G:{}  {}/{} · {} srv · P:{} · {} · ↑{} ↓{} ",
-                g.name,
-                state.current_group_index().unwrap_or(0) + 1,
-                state.groups.len(),
-                g.server_count,
-                profile,
-                source,
-                human_bytes(g.traffic_up_total),
-                human_bytes(g.traffic_down_total)
-            )
-        })
-        .unwrap_or_else(|| " G:- · no groups ".into());
+        .map_or_else(
+            || " G:- · no groups ".into(),
+            |g| {
+                let profile = state
+                    .profiles
+                    .iter()
+                    .find(|p| p.active)
+                    .map_or("-", |p| p.name.as_str());
+                let source = state
+                    .current_subscription()
+                    .map_or("manual".to_owned(), |s| {
+                        if let Some(err) = &s.last_error {
+                            format!("sub:ERR {}", truncate(err, 20))
+                        } else {
+                            "subscription".into()
+                        }
+                    });
+                format!(
+                    " G:{}  {}/{} · {} srv · P:{} · {} · ↑{} ↓{} ",
+                    g.name,
+                    state.current_group_index().unwrap_or(0) + 1,
+                    state.groups.len(),
+                    g.server_count,
+                    profile,
+                    source,
+                    human_bytes(g.traffic_up_total),
+                    human_bytes(g.traffic_down_total)
+                )
+            },
+        );
     frame.render_widget(
         Paragraph::new(group_bar_line(
             chunks[1].width,
@@ -292,10 +294,10 @@ fn header_line(
 ) -> (Line<'static>, Color) {
     let mode = header_mode(state);
     let background = mode.surface;
-    let primary = state
-        .primary_connection()
-        .map(|connection| connection.socks_addr.to_string())
-        .unwrap_or_else(|| "-".into());
+    let primary = state.primary_connection().map_or_else(
+        || "-".into(),
+        |connection| connection.socks_addr.to_string(),
+    );
     let aux = state
         .runtime
         .applied

@@ -250,7 +250,7 @@ impl LogEventWriter {
         let event = std::mem::take(&mut self.buffer);
         match self.sender.try_send(LogMessage::Event(event)) {
             Ok(()) => {}
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }

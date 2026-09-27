@@ -1,4 +1,9 @@
-use crate::wire::*;
+use crate::wire::{
+    ApplyImport, AuxAction, BulkGroupAction, BulkResult, CreateGroup, DeleteGroup, GroupUris,
+    PreviewImport, ProfileAction, ProfileDraft, RenameGroup, ReorderAction, ReorderGroups,
+    ReplaceRules, ServerAction, SetGroup, StartTest, SystemProxyAction, TestModeWire,
+    TestScopeWire, UpdateGroup, UpdateServerText,
+};
 use futures_util::StreamExt;
 use neko_control::AppService;
 use neko_domain::{
@@ -1012,32 +1017,30 @@ impl Client {
                                     if let Some(data) = line
                                         .strip_prefix("data: ")
                                         .or_else(|| line.strip_prefix("data:"))
-                                    {
-                                        if let Ok(env) =
+                                        && let Ok(env) =
                                             serde_json::from_str::<EventEnvelope>(data.trim())
+                                    {
+                                        let instance = env.instance_id.to_string();
+                                        if current_instance
+                                            .as_ref()
+                                            .is_some_and(|known| known != &instance)
                                         {
-                                            let instance = env.instance_id.to_string();
-                                            if current_instance
-                                                .as_ref()
-                                                .is_some_and(|known| known != &instance)
-                                            {
-                                                let resync = EventEnvelope {
-                                                    instance_id: env.instance_id,
-                                                    seq: env.seq,
-                                                    at_ms: env.at_ms,
-                                                    event: Event::ResyncRequired {
-                                                        reason: "backend instance changed".into(),
-                                                    },
-                                                };
-                                                if tx.send(resync).await.is_err() {
-                                                    return;
-                                                }
-                                            }
-                                            current_instance = Some(instance.clone());
-                                            last_event_id = Some(format!("{instance}:{}", env.seq));
-                                            if tx.send(env).await.is_err() {
+                                            let resync = EventEnvelope {
+                                                instance_id: env.instance_id,
+                                                seq: env.seq,
+                                                at_ms: env.at_ms,
+                                                event: Event::ResyncRequired {
+                                                    reason: "backend instance changed".into(),
+                                                },
+                                            };
+                                            if tx.send(resync).await.is_err() {
                                                 return;
                                             }
+                                        }
+                                        current_instance = Some(instance.clone());
+                                        last_event_id = Some(format!("{instance}:{}", env.seq));
+                                        if tx.send(env).await.is_err() {
+                                            return;
                                         }
                                     }
                                 }

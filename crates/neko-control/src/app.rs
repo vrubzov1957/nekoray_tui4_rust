@@ -110,62 +110,51 @@ impl AppService {
         // replaying the old desired state here would turn remembered intent into a new live
         // connection and make `+`/`*` indistinguishable to the user. A daemon, by contrast, is a
         // continuity owner and may re-apply persisted desired runtime after safe crash recovery.
-        if this.inner.cfg.mode == BackendMode::Embedded {
-            if let Ok(persisted) = this.inner.db.load_runtime_state().await {
-                if persisted.desired.is_some() {
-                    this.inner
-                        .db
-                        .clear_runtime_desired(persisted.generation)
-                        .await?;
-                    this.inner
+        if this.inner.cfg.mode == BackendMode::Embedded
+            && let Ok(persisted) = this.inner.db.load_runtime_state().await
+            && persisted.desired.is_some()
+        {
+            this.inner
+                .db
+                .clear_runtime_desired(persisted.generation)
+                .await?;
+            this.inner
                         .events
                         .log(
                             "debug",
                             "embedded startup cleared stale desired runtime; persisted server selection is unchanged",
                         )
                         .await;
-                }
-            }
         }
         if this.inner.cfg.recover_runtime {
-            if this.inner.cfg.mode == BackendMode::Daemon {
-                if let Ok(persisted) = this.inner.db.load_runtime_state().await {
-                    if let Some(desired) = persisted
-                        .desired
-                        .filter(|d| d.socks_enabled && !d.connections.is_empty())
-                    {
-                        if let Some(profile) = this
-                            .inner
-                            .db
-                            .list_profiles()
-                            .await?
-                            .into_iter()
-                            .find(|p| p.id == desired.profile_id)
-                        {
-                            match this.apply_runtime(desired, profile).await {
-                                Ok(_) => {
-                                    this.inner
-                                        .events
-                                        .log(
-                                            "event",
-                                            "persisted desired runtime recovered by daemon",
-                                        )
-                                        .await
-                                }
-                                Err(err) => {
-                                    this.inner
-                                        .events
-                                        .log(
-                                            "warn",
-                                            format!(
-                                                "runtime recovery skipped/failed safely: {}",
-                                                err.message
-                                            ),
-                                        )
-                                        .await
-                                }
-                            }
-                        }
+            if this.inner.cfg.mode == BackendMode::Daemon
+                && let Ok(persisted) = this.inner.db.load_runtime_state().await
+                && let Some(desired) = persisted
+                    .desired
+                    .filter(|d| d.socks_enabled && !d.connections.is_empty())
+                && let Some(profile) = this
+                    .inner
+                    .db
+                    .list_profiles()
+                    .await?
+                    .into_iter()
+                    .find(|p| p.id == desired.profile_id)
+            {
+                match this.apply_runtime(desired, profile).await {
+                    Ok(_) => {
+                        this.inner
+                            .events
+                            .log("event", "persisted desired runtime recovered by daemon")
+                            .await;
+                    }
+                    Err(err) => {
+                        this.inner
+                            .events
+                            .log(
+                                "warn",
+                                format!("runtime recovery skipped/failed safely: {}", err.message),
+                            )
+                            .await;
                     }
                 }
             }
@@ -190,10 +179,12 @@ impl AppService {
         Ok(this)
     }
 
+    #[must_use]
     pub fn events(&self) -> EventHub {
         self.inner.events.clone()
     }
 
+    #[must_use]
     pub fn info(&self) -> InfoSnapshot {
         InfoSnapshot {
             api_major: 1,
@@ -264,19 +255,19 @@ impl AppService {
 
     pub async fn set_active_profile(&self, profile_id: ProfileId) -> Result<Profile, PublicError> {
         let runtime = self.inner.runtime.snapshot();
-        if let Some(desired) = runtime.desired.as_ref() {
-            if desired.profile_id != profile_id {
-                return Err(PublicError::new(
-                    ErrorCode::RuntimeConflict,
-                    "stop runtime before switching the active profile",
-                ));
-            }
+        if let Some(desired) = runtime.desired.as_ref()
+            && desired.profile_id != profile_id
+        {
+            return Err(PublicError::new(
+                ErrorCode::RuntimeConflict,
+                "stop runtime before switching the active profile",
+            ));
         }
         let profile = self.inner.db.set_active_profile(profile_id).await?;
         self.inner
             .events
             .emit(Event::ProfilesChanged {
-                revision: now_ms() as u64,
+                revision: revision_ms(),
             })
             .await;
         Ok(profile)
@@ -296,7 +287,7 @@ impl AppService {
         self.inner
             .events
             .emit(Event::ProfilesChanged {
-                revision: now_ms() as u64,
+                revision: revision_ms(),
             })
             .await;
         Ok(profile)
@@ -330,7 +321,7 @@ impl AppService {
         self.inner
             .events
             .emit(Event::ProfilesChanged {
-                revision: now_ms() as u64,
+                revision: revision_ms(),
             })
             .await;
         Ok(profile)
@@ -354,7 +345,7 @@ impl AppService {
         self.inner
             .events
             .emit(Event::ProfilesChanged {
-                revision: now_ms() as u64,
+                revision: revision_ms(),
             })
             .await;
         Ok(())
@@ -386,7 +377,7 @@ impl AppService {
         self.inner
             .events
             .emit(Event::ProfilesChanged {
-                revision: now_ms() as u64,
+                revision: revision_ms(),
             })
             .await;
         Ok(rules)
@@ -439,7 +430,7 @@ impl AppService {
         self.inner
             .events
             .emit(Event::GroupsChanged {
-                revision: now_ms() as u64,
+                revision: revision_ms(),
             })
             .await;
         Ok(group)
@@ -459,7 +450,7 @@ impl AppService {
         self.inner
             .events
             .emit(Event::GroupsChanged {
-                revision: now_ms() as u64,
+                revision: revision_ms(),
             })
             .await;
         Ok(group)
@@ -481,7 +472,7 @@ impl AppService {
         self.inner
             .events
             .emit(Event::GroupsChanged {
-                revision: now_ms() as u64,
+                revision: revision_ms(),
             })
             .await;
         Ok(group)
@@ -496,7 +487,7 @@ impl AppService {
         self.inner
             .events
             .emit(Event::GroupsChanged {
-                revision: now_ms() as u64,
+                revision: revision_ms(),
             })
             .await;
         Ok(())
@@ -508,13 +499,13 @@ impl AppService {
         expected_revision: u64,
     ) -> Result<(), PublicError> {
         let runtime = self.inner.runtime.snapshot();
-        if let Some(desired) = runtime.desired.as_ref() {
-            if desired.connections.iter().any(|c| c.group_id == group_id) {
-                return Err(PublicError::new(
-                    ErrorCode::RuntimeConflict,
-                    "disconnect runtime connections from the group before deleting it",
-                ));
-            }
+        if let Some(desired) = runtime.desired.as_ref()
+            && desired.connections.iter().any(|c| c.group_id == group_id)
+        {
+            return Err(PublicError::new(
+                ErrorCode::RuntimeConflict,
+                "disconnect runtime connections from the group before deleting it",
+            ));
         }
         self.inner
             .db
@@ -523,7 +514,7 @@ impl AppService {
         self.inner
             .events
             .emit(Event::GroupsChanged {
-                revision: now_ms() as u64,
+                revision: revision_ms(),
             })
             .await;
         if let Some(current) = self.inner.db.current_group().await? {
@@ -947,61 +938,61 @@ impl AppService {
             .filter(|name| !name.trim().is_empty())
             .unwrap_or_else(|| "Imported".into());
 
-        if let Some(source_url) = source_url.filter(|url| !url.trim().is_empty()) {
-            if matches!(source_kind, Some(SourceKind::Url) | Some(SourceKind::File)) {
-                let servers = preview
-                    .servers
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, draft)| {
-                        StoredServer::from_draft(
-                            ServerId::new(),
-                            group_id,
-                            i64::try_from(index).unwrap_or(i64::MAX),
-                            draft,
-                        )
-                    })
-                    .collect();
-                let source_type = if source_kind == Some(SourceKind::File) {
-                    "file"
-                } else {
-                    "http"
-                };
-                let applied = self
-                    .inner
-                    .db
-                    .apply_source_import(source_name, source_url, source_type.into(), servers)
-                    .await?;
-                if self.inner.db.current_group().await? == Some(applied.group_id) {
-                    self.reload_catalog(applied.group_id, CatalogReason::Import)
-                        .await?;
-                }
-                self.inner
-                    .events
-                    .log(
-                        "success",
-                        format!(
-                            "source import applied: {} new servers{}",
-                            applied.inserted,
-                            if applied.group_created {
-                                " · subscription group created"
-                            } else {
-                                ""
-                            }
-                        ),
+        if let Some(source_url) = source_url.filter(|url| !url.trim().is_empty())
+            && matches!(source_kind, Some(SourceKind::Url | SourceKind::File))
+        {
+            let servers = preview
+                .servers
+                .into_iter()
+                .enumerate()
+                .map(|(index, draft)| {
+                    StoredServer::from_draft(
+                        ServerId::new(),
+                        group_id,
+                        i64::try_from(index).unwrap_or(i64::MAX),
+                        draft,
                     )
-                    .await;
-                return Ok(neko_domain::ImportApplyResult {
-                    found,
-                    imported: applied.inserted,
-                    duplicates: input_dupes.saturating_add(applied.duplicates),
-                    invalid,
-                    revision: applied.revision,
-                    group_id: applied.group_id,
-                    group_created: applied.group_created,
-                    subscription_saved: true,
-                });
+                })
+                .collect();
+            let source_type = if source_kind == Some(SourceKind::File) {
+                "file"
+            } else {
+                "http"
+            };
+            let applied = self
+                .inner
+                .db
+                .apply_source_import(source_name, source_url, source_type.into(), servers)
+                .await?;
+            if self.inner.db.current_group().await? == Some(applied.group_id) {
+                self.reload_catalog(applied.group_id, CatalogReason::Import)
+                    .await?;
             }
+            self.inner
+                .events
+                .log(
+                    "success",
+                    format!(
+                        "source import applied: {} new servers{}",
+                        applied.inserted,
+                        if applied.group_created {
+                            " · subscription group created"
+                        } else {
+                            ""
+                        }
+                    ),
+                )
+                .await;
+            return Ok(neko_domain::ImportApplyResult {
+                found,
+                imported: applied.inserted,
+                duplicates: input_dupes.saturating_add(applied.duplicates),
+                invalid,
+                revision: applied.revision,
+                group_id: applied.group_id,
+                group_created: applied.group_created,
+                subscription_saved: true,
+            });
         }
 
         let base_order = self
@@ -1203,7 +1194,7 @@ impl AppService {
         self.inner
             .events
             .emit(Event::ProfilesChanged {
-                revision: now_ms() as u64,
+                revision: revision_ms(),
             })
             .await;
         Ok(())
@@ -1333,8 +1324,7 @@ impl AppService {
                     .iter()
                     .enumerate()
                     .min_by_key(|(_, c)| c.socks_port.unwrap_or(u16::MAX))
-                    .map(|(i, _)| i)
-                    .unwrap_or(0);
+                    .map_or(0, |(i, _)| i);
                 conns.swap(0, promote);
                 conns[0].primary = true;
                 conns[0].socks_port = primary_port;
@@ -1612,7 +1602,7 @@ impl AppService {
                             "debug",
                             format!("live flows unavailable for {slot:?}: {}", err.message),
                         )
-                        .await
+                        .await;
                 }
             }
             if flows.len() >= 512 {
@@ -2465,7 +2455,7 @@ impl AppService {
             latency_ms: latency_ms.map(Some),
             speed_down_mbps: Some(down_mbps),
             speed_up_mbps: Some(up_mbps),
-            geo_country_code: geo_country_code.clone().map(|value| Some(value)),
+            geo_country_code: geo_country_code.clone().map(Some),
             geo_city: geo_observed.then_some(geo_city.clone()),
             ..ServerPatch::default()
         };
@@ -2656,13 +2646,13 @@ impl AppService {
         self.inner
             .events
             .emit(Event::GroupsChanged {
-                revision: now_ms() as u64,
+                revision: revision_ms(),
             })
             .await;
         self.inner
             .events
             .emit(Event::ProfilesChanged {
-                revision: now_ms() as u64,
+                revision: revision_ms(),
             })
             .await;
         self.inner
@@ -2863,33 +2853,31 @@ impl AppService {
                 return;
             }
         };
-        let before = match journal
+        let before = if let Some(value) = journal
             .snapshot_json
             .as_deref()
             .and_then(|value| serde_json::from_str::<ProxySnapshot>(value).ok())
         {
-            Some(value) => value,
-            None => {
-                journal.enabled_by_us = false;
-                journal.status = "recovery_invalid_snapshot".into();
-                let _ = self.inner.db.save_system_proxy_journal(journal).await;
-                self.inner.events.log("warn", "system proxy recovery journal is incomplete; ownership was dropped without changing OS state").await;
-                return;
-            }
+            value
+        } else {
+            journal.enabled_by_us = false;
+            journal.status = "recovery_invalid_snapshot".into();
+            let _ = self.inner.db.save_system_proxy_journal(journal).await;
+            self.inner.events.log("warn", "system proxy recovery journal is incomplete; ownership was dropped without changing OS state").await;
+            return;
         };
-        let applied = match journal
+        let applied = if let Some(value) = journal
             .applied_state_json
             .as_deref()
             .and_then(|value| serde_json::from_str::<ProxySnapshot>(value).ok())
         {
-            Some(value) => value,
-            None => {
-                journal.enabled_by_us = false;
-                journal.status = "recovery_invalid_applied_state".into();
-                let _ = self.inner.db.save_system_proxy_journal(journal).await;
-                self.inner.events.log("warn", "system proxy applied-state journal is incomplete; ownership was dropped without changing OS state").await;
-                return;
-            }
+            value
+        } else {
+            journal.enabled_by_us = false;
+            journal.status = "recovery_invalid_applied_state".into();
+            let _ = self.inner.db.save_system_proxy_journal(journal).await;
+            self.inner.events.log("warn", "system proxy applied-state journal is incomplete; ownership was dropped without changing OS state").await;
+            return;
         };
         let current = match tokio::task::spawn_blocking(|| NativeSystemProxy.snapshot()).await {
             Ok(Ok(value)) => value,
@@ -2955,7 +2943,7 @@ impl AppService {
                             error.message
                         ),
                     )
-                    .await
+                    .await;
             }
             Err(error) => {
                 self.inner
@@ -2964,7 +2952,7 @@ impl AppService {
                         "error",
                         format!("system proxy restore task failed: {error}"),
                     )
-                    .await
+                    .await;
             }
         }
     }
@@ -3270,10 +3258,10 @@ impl AppService {
                                 continue;
                             }
                             current.insert(id.clone());
-                            if slot_seen.insert(id) {
-                                if let Some(line) = connection_log_line(&flow) {
-                                    new_lines.push(line);
-                                }
+                            if slot_seen.insert(id)
+                                && let Some(line) = connection_log_line(&flow)
+                            {
+                                new_lines.push(line);
                             }
                         }
                         if slot_seen.len() > 2048 {
@@ -3454,10 +3442,11 @@ impl AppService {
                             let connection_id = sample.flow.id.clone();
                             if !connection_id.is_empty() {
                                 current.insert(connection_id.clone());
-                                if aux_process_ready && aux_seen.insert(connection_id.clone()) {
-                                    if let Some(line) = connection_log_line(&sample.flow) {
-                                        new_lines.push(line);
-                                    }
+                                if aux_process_ready
+                                    && aux_seen.insert(connection_id.clone())
+                                    && let Some(line) = connection_log_line(&sample.flow)
+                                {
+                                    new_lines.push(line);
                                 }
                             }
                             let Some(aux_index) = sample.aux_index else {
@@ -3470,15 +3459,14 @@ impl AppService {
                             };
                             if let Some((previous_server, previous_up, previous_down)) =
                                 aux_previous.get(&connection_id).copied()
+                                && previous_server == server_id
                             {
-                                if previous_server == server_id {
-                                    add_pending_traffic(
-                                        &mut pending,
-                                        server_id,
-                                        sample.flow.upload.saturating_sub(previous_up),
-                                        sample.flow.download.saturating_sub(previous_down),
-                                    );
-                                }
+                                add_pending_traffic(
+                                    &mut pending,
+                                    server_id,
+                                    sample.flow.upload.saturating_sub(previous_up),
+                                    sample.flow.download.saturating_sub(previous_down),
+                                );
                             }
                             observed.insert(
                                 connection_id,
@@ -3728,7 +3716,7 @@ async fn flush_traffic_accounting(app: &AppService, pending: &mut HashMap<Server
         app.inner
             .events
             .emit(Event::GroupsChanged {
-                revision: now_ms() as u64,
+                revision: revision_ms(),
             })
             .await;
     }
@@ -3807,12 +3795,11 @@ async fn fetch_aux_controller_snapshot(
 fn parse_aux_runtime_index(value: &str) -> Option<usize> {
     let value = value.trim();
     for prefix in ["socks/aux-socks-in-", "aux-socks-in-", "aux-proxy-"] {
-        if let Some(rest) = value.strip_prefix(prefix) {
-            if let Ok(index) = rest.parse::<usize>() {
-                if index > 0 {
-                    return Some(index);
-                }
-            }
+        if let Some(rest) = value.strip_prefix(prefix)
+            && let Ok(index) = rest.parse::<usize>()
+            && index > 0
+        {
+            return Some(index);
         }
     }
     None
@@ -4061,16 +4048,16 @@ fn connection_target(flow: &RuntimeFlowSummary) -> Option<String> {
         .as_deref()
         .filter(|value| !value.trim().is_empty())
     {
-        if let Some(destination) = flow.destination.as_deref() {
-            if let Some((_, port)) = destination.rsplit_once(':') {
-                let port = port.trim_matches(']');
-                if port.parse::<u16>().is_ok() {
-                    return Some(if host.contains(':') {
-                        format!("[{host}]:{port}")
-                    } else {
-                        format!("{host}:{port}")
-                    });
-                }
+        if let Some(destination) = flow.destination.as_deref()
+            && let Some((_, port)) = destination.rsplit_once(':')
+        {
+            let port = port.trim_matches(']');
+            if port.parse::<u16>().is_ok() {
+                return Some(if host.contains(':') {
+                    format!("[{host}]:{port}")
+                } else {
+                    format!("{host}:{port}")
+                });
             }
         }
         return Some(host.to_owned());
@@ -4163,10 +4150,10 @@ fn import_path(value: &str) -> Result<PathBuf, PublicError> {
             )
         });
     }
-    if let Some(rest) = value.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return Ok(Path::new(&home).join(rest));
-        }
+    if let Some(rest) = value.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return Ok(Path::new(&home).join(rest));
     }
     Ok(Path::new(value).to_path_buf())
 }
@@ -4174,7 +4161,7 @@ fn import_path(value: &str) -> Result<PathBuf, PublicError> {
 fn source_group_name_from_url(url: &reqwest::Url) -> String {
     if let Some(segment) = url
         .path_segments()
-        .and_then(|segments| segments.filter(|segment| !segment.is_empty()).last())
+        .and_then(|segments| segments.filter(|segment| !segment.is_empty()).next_back())
     {
         return segment.to_owned();
     }
@@ -4275,6 +4262,17 @@ fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |v| i64::try_from(v.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// The revision stamp the change events carry.
+///
+/// [`now_ms`] is `i64` because the event fields that carry an actual timestamp (`at_ms`,
+/// `imported_at_ms`) are, but a *revision* is a "this changed at" marker and the event schema types
+/// it `u64`. `now_ms` is non-negative by construction — it falls back to `0`, never a negative
+/// duration — so the conversion cannot lose a sign. Doing it here keeps that argument in one place
+/// instead of restating it at every emit site.
+fn revision_ms() -> u64 {
+    u64::try_from(now_ms()).unwrap_or_default()
 }
 
 #[cfg(test)]

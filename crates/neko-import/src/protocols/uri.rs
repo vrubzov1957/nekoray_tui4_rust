@@ -336,9 +336,7 @@ fn prepare_hierarchical_credentials(value: &str) -> Result<(String, bool), Strin
 
     let authority_start = scheme_end + 3;
     let rest = &value[authority_start..];
-    let main_end = rest
-        .find(|ch| matches!(ch, '?' | '#'))
-        .unwrap_or(rest.len());
+    let main_end = rest.find(['?', '#']).unwrap_or(rest.len());
     let main = &rest[..main_end];
     let Some(at) = main.rfind('@') else {
         return Ok((value.to_owned(), false));
@@ -446,10 +444,10 @@ fn parse_hysteria2(url: &Url, source: SourceMeta) -> Result<Hysteria2Spec, Strin
     if tls.mode == TlsMode::Disabled {
         tls.mode = TlsMode::Tls;
     }
-    let password = if !url.username().is_empty() {
-        percent_decode(url.username())
-    } else {
+    let password = if url.username().is_empty() {
         lookup(&q, &["auth", "password"]).unwrap_or_default()
+    } else {
+        percent_decode(url.username())
     };
     if password.is_empty() {
         return Err("Hysteria2 password/auth is missing".into());
@@ -804,6 +802,7 @@ fn xray_tcp_http_header(q: &HashMap<String, String>) -> bool {
             .is_some_and(|value| transport_kind_token(&value) == "http")
 }
 
+#[must_use]
 pub fn parse_tls_fields(
     security: Option<&str>,
     sni: Option<&str>,

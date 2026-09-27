@@ -181,7 +181,6 @@ impl XhttpMode {
     pub fn parse(value: Option<&str>) -> Option<Self> {
         let value = value?.trim().to_ascii_lowercase();
         match value.as_str() {
-            "" => None,
             "auto" => Some(Self::Auto),
             "packet-up" | "packet_up" | "packetup" => Some(Self::PacketUp),
             "stream-up" | "stream_up" | "streamup" => Some(Self::StreamUp),
@@ -514,7 +513,7 @@ impl ServerSpec {
             matches!(transport, Transport::Xhttp { .. })
         }
 
-        match self {
+        if match self {
             Self::Vless(v) => {
                 v.flow
                     .as_deref()
@@ -533,11 +532,15 @@ impl ServerSpec {
             // FinalMask) are preserved by the domain model. Routing every HY2 node through Xray
             // merely because Xray can speak the protocol would violate the auxiliary-fallback
             // boundary recorded in ADR-0015.
-            Self::Hysteria2(_) => false,
-            Self::Tuic(_) | Self::Socks(_) => false,
+            //
+            // Tuic and Socks share that answer: the current model preserves no Xray-only feature
+            // for either, so they stay on sing-box for the same reason.
+            Self::Hysteria2(_) | Self::Tuic(_) | Self::Socks(_) => false,
+        } {
+            RequiredBackend::Xray
+        } else {
+            RequiredBackend::SingBox
         }
-        .then_some(RequiredBackend::Xray)
-        .unwrap_or(RequiredBackend::SingBox)
     }
 
     #[must_use]

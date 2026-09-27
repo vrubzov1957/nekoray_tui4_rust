@@ -54,6 +54,7 @@ impl TrafficWindow {
 /// the maximum raw rates from exactly the same visible sample window that is sent to the braille
 /// renderer. They are intentionally *not* the latest/current rate and are also not a second,
 /// independently-computed axis value.
+#[must_use]
 pub fn render_lines(
     history: &TrafficHistory,
     mode: GraphMode,
@@ -306,6 +307,7 @@ fn truncate_display(value: &str, width: usize) -> String {
     out
 }
 
+#[must_use]
 pub fn format_rate(v: f64) -> String {
     if v < 1024.0 {
         return format!("{v:.0} B/s");
@@ -362,10 +364,13 @@ mod tests {
                 down_bps: 20 * 1024,
             },
         );
+        // The header is a single line, so the scope note only survives when the rate label and
+        // the note still leave a two-cell gap between them. `↓ 220 KB/s` is 10 cells and
+        // `*only primary` is 13, so anything below 25 cells drops the note.
         let lines = render_lines(
             &history,
             GraphMode::Primary,
-            24,
+            32,
             true,
             None,
             Style::default(),
@@ -378,6 +383,14 @@ mod tests {
 
     #[test]
     fn visible_peak_stays_until_the_peak_leaves_the_visible_window() {
+        // One terminal cell carries two samples, so `WIDTH` cells show `WINDOW_SECONDS` samples.
+        // The width has to be wide enough to render `↑ 512 KB/s` in full: a narrower graph
+        // truncates the rate label and the assertion would be about truncation, not about which
+        // samples the peak was taken from.
+        const WIDTH: usize = 16;
+        const WINDOW_SECONDS: i64 = 32;
+        assert_eq!(WINDOW_SECONDS, i64::try_from(WIDTH).unwrap() * 2);
+
         let mut history = TrafficHistory::new();
         history.push(
             neko_domain::TrafficScope::Primary,
@@ -387,7 +400,10 @@ mod tests {
                 down_bps: 384 * 1024,
             },
         );
-        for second in 2..=12 {
+        // Fill the rest of the visible window with much smaller samples. The 512/384 KiB peak is
+        // still inside that window, so the labels must keep reporting it even though it is no
+        // longer the newest sample.
+        for second in 2..=WINDOW_SECONDS {
             history.push(
                 neko_domain::TrafficScope::Primary,
                 TrafficPoint {
@@ -398,12 +414,10 @@ mod tests {
             );
         }
 
-        // width=8 renders exactly the last 16 samples, so the older 512/384 KiB peak is still
-        // visible even though the newest/current sample is much smaller.
         let lines = render_lines(
             &history,
             GraphMode::Primary,
-            8,
+            WIDTH,
             false,
             None,
             Style::default(),
@@ -412,20 +426,19 @@ mod tests {
         assert!(format!("{:?}", lines[0]).contains("512 KB/s"));
         assert!(format!("{:?}", lines[3]).contains("384 KB/s"));
 
-        for second in 13..=17 {
-            history.push(
-                neko_domain::TrafficScope::Primary,
-                TrafficPoint {
-                    at_ms: second * 1_000,
-                    up_bps: 8 * 1024,
-                    down_bps: 12 * 1024,
-                },
-            );
-        }
+        // A single further sample pushes the window past the peak, so it is no longer visible.
+        history.push(
+            neko_domain::TrafficScope::Primary,
+            TrafficPoint {
+                at_ms: (WINDOW_SECONDS + 1) * 1_000,
+                up_bps: 8 * 1024,
+                down_bps: 12 * 1024,
+            },
+        );
         let lines = render_lines(
             &history,
             GraphMode::Primary,
-            8,
+            WIDTH,
             false,
             None,
             Style::default(),

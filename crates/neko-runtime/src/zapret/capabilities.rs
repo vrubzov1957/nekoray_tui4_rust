@@ -71,9 +71,9 @@ pub struct ZapretEngineInfo {
     /// An upstream `zapret-for-mac` installation was detected that is not ours (§9.5). Informational
     /// only: it never blocks our supervisor, which uses its own label, socket and anchor.
     ///
-    /// Populated by `neko-platform::zapret_daemon`, which the handbook schedules for the macOS
-    /// slice (Z4). On Linux — the platform this slice targets — `false` is the correct value, not a
-    /// placeholder.
+    /// Answered by `neko-platform::zapret_daemon` (Z4) and only ever `true` on the record of the
+    /// engine this host runs — see [`carries_foreign_install`]. On Linux and Windows it is `false`
+    /// because the condition cannot arise there, not because it was not checked.
     pub foreign_install_detected: bool,
 }
 
@@ -87,6 +87,16 @@ impl ZapretEngineInfo {
             unavailable_reason: Some(reason),
             foreign_install_detected: false,
         }
+    }
+
+    /// The same record, with §9.5's answer filled in.
+    ///
+    /// Applied to the unavailable records as well as the usable one: the case the warning exists for
+    /// is precisely "upstream is installed *and* our engine is missing", so suppressing it there
+    /// would silence it exactly when a user needs it.
+    fn with_foreign_install(mut self, detected: bool) -> Self {
+        self.foreign_install_detected = detected;
+        self
     }
 
     /// The error `Enable` raises when this engine cannot run the strategy (handbook §9.3 step 4,
@@ -144,14 +154,19 @@ impl ZapretEngineResolver {
     /// can apply the strategy's tier before deciding whether the absence is fatal (§9.3 step 4).
     pub async fn resolve(&self, kind: RawEngineKind) -> Result<ZapretEngineInfo, PublicError> {
         let expected = self.install_root.join("bin").join(binary_name(kind));
+        let host = host_kind();
+        // §9.5's question is about *this machine*, so it is asked once per probe and attached to the
+        // record it belongs to — the one for the engine this host runs.
+        let foreign = carries_foreign_install(kind, host) && foreign_install();
 
-        let Some(host) = host_kind() else {
+        let Some(host) = host else {
             return Ok(ZapretEngineInfo::absent(
                 kind,
                 expected,
                 "this host has no supported zapret raw-tier engine; only windows, linux and macos are"
                     .to_owned(),
-            ));
+            )
+            .with_foreign_install(foreign));
         };
         if host != kind {
             return Ok(ZapretEngineInfo::absent(
@@ -163,7 +178,8 @@ impl ZapretEngineResolver {
                     os_name(kind),
                     os_name(host)
                 ),
-            ));
+            )
+            .with_foreign_install(foreign));
         }
         // A raw-tier engine drives a kernel-level packet filter, so the platform that lacks a
         // signed driver cannot run one at all (§12.4) — an architectural limit, not a missing file.
@@ -172,14 +188,18 @@ impl ZapretEngineResolver {
                 kind,
                 expected,
                 "no signed WinDivert driver for ARM64".to_owned(),
-            ));
+            )
+            .with_foreign_install(foreign));
         }
 
         let env = std::env::var_os(env_override(kind));
         let candidate =
             match candidate_path(kind, &self.install_root, self.release_mode, env.as_deref()) {
                 Ok(candidate) => candidate,
-                Err(reason) => return Ok(ZapretEngineInfo::absent(kind, expected, reason)),
+                Err(reason) => {
+                    return Ok(ZapretEngineInfo::absent(kind, expected, reason)
+                        .with_foreign_install(foreign));
+                }
             };
 
         let absolute = std::fs::canonicalize(&candidate).map_err(|error| {
@@ -221,7 +241,7 @@ impl ZapretEngineResolver {
             version,
             available: true,
             unavailable_reason: None,
-            foreign_install_detected: false,
+            foreign_install_detected: foreign,
         })
     }
 
@@ -252,6 +272,31 @@ impl ZapretEngineResolver {
         }
         probes
     }
+}
+
+/// Whether §9.5's warning belongs on the record for `kind`.
+///
+/// A `zapret-for-mac` installation is a fact about the machine, not about the engine that was asked
+/// about — but the field it lands in is a field of an *engine record*, and the only record whose
+/// reader can act on it is the one for the engine this host runs. Attaching it to the other two
+/// would report the same machine fact three times and suggest three engines are affected by it.
+fn carries_foreign_install(kind: RawEngineKind, host: Option<RawEngineKind>) -> bool {
+    host == Some(kind)
+}
+
+/// Whether an upstream `zapret-for-mac` installation is present on this host (§9.5).
+///
+/// `false` off macOS is a fact about the platform rather than a placeholder: the predicate reads the
+/// two fixed Darwin paths that upstream's own installer owns, and on a host where that installer
+/// cannot exist the condition cannot hold.
+#[cfg(target_os = "macos")]
+fn foreign_install() -> bool {
+    neko_platform::zapret_daemon::foreign_install_detected()
+}
+
+#[cfg(not(target_os = "macos"))]
+const fn foreign_install() -> bool {
+    false
 }
 
 /// Pick the binary to probe, or explain why there is none (handbook §11.3 lookup order).
@@ -564,6 +609,54 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------------------------
+    // §9.5 — a foreign installation is reported, never adopted
+    // ---------------------------------------------------------------------------------------
+
+    #[test]
+    fn only_the_host_engines_record_carries_the_foreign_install_warning() {
+        // The warning is a fact about the machine, so a naive implementation would set it on all
+        // three records and a user would read "a foreign install affects nfqws, winws and zapretd".
+        assert!(carries_foreign_install(host(), Some(host())));
+        assert!(
+            !carries_foreign_install(foreign(), Some(host())),
+            "a foreign install is not a fact about the engine this host does not run"
+        );
+        assert!(
+            !carries_foreign_install(host(), None),
+            "a host with no supported engine has no engine record to warn about"
+        );
+    }
+
+    #[test]
+    fn the_host_engines_record_reports_the_machines_own_answer() {
+        // Asserts the *wiring*, not the machine's state: whether upstream is installed is a property
+        // of whoever runs the suite, so the claim has to be "the resolver reports what §9.5's
+        // predicate says" rather than a hard-coded `false` that would pass on a clean machine and
+        // fail on a developer's.
+        probe(async {
+            let root = temp_root("foreign-install");
+            let resolver = ZapretEngineResolver::new(&root, true);
+            let info = resolver.resolve(host()).await.expect("not an error");
+            assert_eq!(info.foreign_install_detected, foreign_install());
+        });
+    }
+
+    #[test]
+    fn an_absent_engine_still_reports_a_foreign_install() {
+        // The case the warning exists for is "upstream is installed *and* our engine is missing", so
+        // suppressing it on the unavailable paths would silence it exactly when it matters. This
+        // asserts the flag survives `absent`, independently of what the machine actually has.
+        let info = ZapretEngineInfo::absent(
+            RawEngineKind::Zapretd,
+            PathBuf::from("/opt/zapretd"),
+            "gone".to_owned(),
+        )
+        .with_foreign_install(true);
+        assert!(!info.available);
+        assert!(info.foreign_install_detected);
+    }
+
+    // ---------------------------------------------------------------------------------------
     // The lookup order (§11.3)
     // ---------------------------------------------------------------------------------------
 
@@ -726,7 +819,6 @@ mod tests {
             assert!(info.path.is_absolute());
             assert!(info.path.ends_with(binary_name(host())));
             assert!(info.unavailable_reason.is_none());
-            assert!(!info.foreign_install_detected, "§9.5 is a macOS slice");
         });
     }
 

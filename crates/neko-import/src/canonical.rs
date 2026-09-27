@@ -1,6 +1,7 @@
 use neko_domain::{ServerSpec, TlsMode, Transport};
 use sha2::{Digest, Sha256};
 
+#[must_use]
 pub fn dedupe_key_v1(spec: &ServerSpec) -> String {
     let mut w = CanonicalWriter::new();
     w.field("schema", "nekotui-dedupe-v1");

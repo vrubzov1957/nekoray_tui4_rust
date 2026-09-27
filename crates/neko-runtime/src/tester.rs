@@ -469,7 +469,7 @@ async fn probe_latency_relaxed(
         attempts.push(async move {
             let start = Instant::now();
             let response = tokio::select! {
-                _ = cancellation.cancelled() => {
+                () = cancellation.cancelled() => {
                     return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled"));
                 }
                 response = tokio::time::timeout(
@@ -515,7 +515,7 @@ async fn probe_latency(
         attempts.push(async move {
             let start = Instant::now();
             let response = tokio::select! {
-                _ = cancellation.cancelled() => return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled")),
+                () = cancellation.cancelled() => return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled")),
                 response = client.get(url).header("Cache-Control", "no-store").send() => response.map_err(|error| {
                     PublicError::new(ErrorCode::ExternalProcessFailed, "latency HTTP probe failed")
                         .detail(format!("{url}: {error}"))
@@ -691,7 +691,7 @@ async fn probe_geoip_provider(
         }
         "cloudflare-trace" => {
             let response = tokio::select! {
-                _ = cancellation.cancelled() => return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled")),
+                () = cancellation.cancelled() => return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled")),
                 response = client
                     .get("https://www.cloudflare.com/cdn-cgi/trace")
                     .header("User-Agent", "NekoTUI-GeoIP/1.0")
@@ -723,7 +723,7 @@ async fn geoip_get_json<T: serde::de::DeserializeOwned>(
     cancellation: CancellationToken,
 ) -> Result<T, PublicError> {
     let response = tokio::select! {
-        _ = cancellation.cancelled() => return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled")),
+        () = cancellation.cancelled() => return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled")),
         response = client
             .get(url)
             .header("Accept", "application/json")
@@ -921,7 +921,7 @@ async fn probe_relaxed_download_url(
 ) -> Result<f32, PublicError> {
     let started = Instant::now();
     let response = tokio::select! {
-        _ = cancellation.cancelled() => return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled")),
+        () = cancellation.cancelled() => return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled")),
         response = client
             .get(url)
             .header("Cache-Control", "no-store")
@@ -940,7 +940,7 @@ async fn probe_relaxed_download_url(
     let mut total = 0u64;
     while total < RELAXED_SPEED_SAMPLE_BYTES {
         let Some(next) = tokio::select!(
-            _ = cancellation.cancelled() => return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled")),
+            () = cancellation.cancelled() => return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled")),
             next = stream.next() => next,
         ) else {
             break;
@@ -952,8 +952,7 @@ async fn probe_relaxed_download_url(
         return Err(PublicError::new(
             ErrorCode::ExternalProcessFailed,
             format!(
-                "quick speed data proof read only {total}/{} bytes from {url}",
-                RELAXED_SPEED_PROOF_BYTES
+                "quick speed data proof read only {total}/{RELAXED_SPEED_PROOF_BYTES} bytes from {url}"
             ),
         ));
     }
@@ -1081,7 +1080,7 @@ async fn probe_download_url(
     cancellation: CancellationToken,
 ) -> Result<f32, PublicError> {
     let response = tokio::select! {
-        _ = cancellation.cancelled() => return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled")),
+        () = cancellation.cancelled() => return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled")),
         response = client.get(url).header("Cache-Control", "no-store").send() => response.map_err(http_error)?,
     };
     if response.status().is_client_error() || response.status().is_server_error() {
@@ -1098,7 +1097,7 @@ async fn probe_download_url(
     let mut last_bytes = 0u64;
     let mut last_elapsed = None;
     while let Some(next) = tokio::select! {
-        _ = cancellation.cancelled() => return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled")),
+        () = cancellation.cancelled() => return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled")),
         next = stream.next() => next,
     } {
         let chunk = next.map_err(http_error)?;
@@ -1161,7 +1160,7 @@ async fn probe_upload(
         }
     });
     let response = tokio::select! {
-        _ = cancellation.cancelled() => return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled")),
+        () = cancellation.cancelled() => return Err(PublicError::new(ErrorCode::Cancelled, "server test cancelled")),
         response = client
             .post(SPEED_UPLOAD_URL)
             .header("Cache-Control", "no-store")

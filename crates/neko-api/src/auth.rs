@@ -15,10 +15,9 @@ pub async fn require_local_auth(
     if let Some(peer) = req
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        && !peer.0.ip().is_loopback()
     {
-        if !peer.0.ip().is_loopback() {
-            return Err(StatusCode::FORBIDDEN);
-        }
+        return Err(StatusCode::FORBIDDEN);
     }
 
     if let Some(host) = req

@@ -13,6 +13,7 @@ pub struct NavigationRows {
     pub log: usize,
 }
 
+#[must_use]
 pub fn split(area: Rect) -> AppLayout {
     let footer_height = area.height.min(1);
     let available = area.height.saturating_sub(footer_height);
@@ -42,6 +43,7 @@ pub fn navigation_rows(area: Rect) -> NavigationRows {
     NavigationRows { servers, log }
 }
 
+#[must_use]
 pub fn centered(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
     let vertical = Layout::vertical([
         Constraint::Percentage((100 - percent_y) / 2),

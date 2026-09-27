@@ -67,6 +67,30 @@ unreachable_pub = "warn"
 all = "warn"
 pedantic = "warn"
 
+# Advisory lints this workspace deliberately does not enforce.
+#
+# Both are volume/style policy rather than correctness signals, and both were measured against the
+# tree at the moment of the decision (402 `clippy` findings under `all` + `pedantic`):
+#
+# - `missing_errors_doc` — 235 of the 402 findings. Every public fallible entry point already carries
+#   its contract in the `neko_domain::ErrorCode` it returns, which is a closed enum callers match on.
+#   An `# Errors` section per function would restate the signature 235 times and rot on the next
+#   edit, so the error *meaning* is documented once, at the variant, instead of 235 times, at the
+#   call site. Functions whose error behaviour is genuinely surprising still document it by hand.
+# - `too_many_lines` — 36 findings, and the functions it flags are state machines (the TUI reducer,
+#   the config compiler, the import sanitiser) whose length *is* the number of states they make
+#   visible. Splitting them into `step_7`-style helpers moves those states out of sight and makes
+#   the invariants harder to check, which is the opposite of what the limit is for.
+#
+# Everything else under `all` + `pedantic` is enforced, and CI runs the workspace with `-D warnings`,
+# so a new finding in any other lint fails the build.
+# `priority = 1` (higher than the `all`/`pedantic` groups, which default to 0) is what makes these
+# two overrides actually win: Cargo emits lint flags in ascending priority, so a *lower* priority
+# would be emitted first and then overridden by the group. A same-priority override is also wrong —
+# rustc reports `clippy::lint_groups_priority` because the outcome would depend on emission order.
+missing_errors_doc = { level = "allow", priority = 1 }
+too_many_lines = { level = "allow", priority = 1 }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

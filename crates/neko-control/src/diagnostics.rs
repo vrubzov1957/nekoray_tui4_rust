@@ -1,4 +1,5 @@
 use neko_domain::DiagnosticsSnapshot;
+#[must_use]
 pub fn empty(sing_box_version: Option<String>) -> DiagnosticsSnapshot {
     DiagnosticsSnapshot {
         catalog_size: 0,

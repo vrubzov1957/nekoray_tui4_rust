@@ -12,7 +12,9 @@ pub enum RuntimeOwner {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum RuntimeStatus {
+    #[default]
     Stopped,
     Starting,
     Running,
@@ -80,12 +82,6 @@ pub struct SlotStates {
     /// The zapret raw-tier plane (§11.1). It is `Stopped` whenever no strategy is active, which is
     /// the normal state of an installation that never used the zapret track.
     pub zapret: RuntimeStatus,
-}
-
-impl Default for RuntimeStatus {
-    fn default() -> Self {
-        Self::Stopped
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

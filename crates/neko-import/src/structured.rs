@@ -19,7 +19,7 @@ pub enum StructuredItem {
     Invalid(String),
 }
 
-/// Maps the stable JSON export shape used by the legacy Go NekoTUI into the Rust normalized
+/// Maps the stable JSON export shape used by the legacy Go `NekoTUI` into the Rust normalized
 /// domain model. This is intentionally field-based instead of depending on legacy Go types so the
 /// clean reimplementation boundary stays intact. The normalizer below performs the final repair
 /// policy (aliases, TLS inference, Reality validation, terminal safety and compatibility flags).
@@ -214,6 +214,7 @@ pub fn parse_legacy_neko_server(item: &Value, source: &SourceMeta) -> Result<Par
     Ok(ParsedDraft { draft, warnings })
 }
 
+#[must_use]
 pub fn parse_singbox(value: &Value, source: &SourceMeta) -> Option<Vec<StructuredItem>> {
     let outbounds = value.get("outbounds")?.as_array()?;
     let mut out = Vec::new();
@@ -347,6 +348,7 @@ fn singbox_outbound(item: &Value, source: SourceMeta) -> Result<ParsedDraft, Str
     finish(&name, spec)
 }
 
+#[must_use]
 pub fn parse_clash(value: &Value, source: &SourceMeta) -> Option<Vec<StructuredItem>> {
     let proxies = value.get("proxies")?.as_array()?;
     let mut out = Vec::new();
@@ -455,6 +457,7 @@ fn clash_proxy(v: &Value, source: SourceMeta) -> Result<ParsedDraft, String> {
     finish(&name, spec)
 }
 
+#[must_use]
 pub fn parse_xray(value: &Value, source: &SourceMeta) -> Option<Vec<StructuredItem>> {
     let outbounds = value.get("outbounds")?.as_array()?;
     let mut out = Vec::new();
@@ -683,23 +686,24 @@ pub fn decode_happ_payload(text: &str) -> Result<Option<String>, String> {
         return Ok(None);
     }
     if lower.starts_with("happ://") {
-        let payload = trimmed.split_once("://").map(|(_, v)| v).unwrap_or("");
+        let payload = trimmed.split_once("://").map_or("", |(_, v)| v);
         for engine in [
             &general_purpose::STANDARD,
             &general_purpose::STANDARD_NO_PAD,
             &general_purpose::URL_SAFE,
             &general_purpose::URL_SAFE_NO_PAD,
         ] {
-            if let Ok(bytes) = engine.decode(payload) {
-                if let Ok(s) = String::from_utf8(bytes) {
-                    return Ok(Some(s));
-                }
+            if let Ok(bytes) = engine.decode(payload)
+                && let Ok(s) = String::from_utf8(bytes)
+            {
+                return Ok(Some(s));
             }
         }
     }
     Ok(None)
 }
 
+#[must_use]
 pub fn strip_happ_metadata(text: &str) -> (String, Vec<ImportWarning>) {
     let mut out = Vec::new();
     let mut warnings = Vec::new();

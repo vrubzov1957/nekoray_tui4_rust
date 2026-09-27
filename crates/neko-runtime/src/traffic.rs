@@ -6,6 +6,7 @@ pub struct TrafficRing {
     items: VecDeque<TrafficPoint>,
 }
 impl TrafficRing {
+    #[must_use]
     pub fn new(cap: usize) -> Self {
         Self {
             cap,

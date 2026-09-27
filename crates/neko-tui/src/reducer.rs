@@ -84,7 +84,7 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
                 input: String::new(),
                 source_kind: SourceKind::Manual,
                 title: "Add servers · URI / config / URL / file path".into(),
-            })
+            });
         }
         Action::Delete => {
             if state.cursor_id.is_some() {
@@ -99,13 +99,13 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
                 field: 0,
                 manager_index: None,
                 error: None,
-            })
+            });
         }
         Action::GroupManager => {
             state.modal = Some(ModalState::GroupManager {
                 index: state.current_group_index().unwrap_or(0),
                 error: None,
-            })
+            });
         }
         Action::ProfileManager => {
             let index = state.profiles.iter().position(|p| p.active).unwrap_or(0);

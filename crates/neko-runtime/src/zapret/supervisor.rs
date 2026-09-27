@@ -292,6 +292,15 @@ impl<E: ZapretEngineSupervisor> ZapretEngineSlot<E> {
     /// The journal is what lets a crashed backend be cleaned up on the next start, and the recovery
     /// path refuses to kill anything whose recorded process-start identity does not match — so this
     /// deliberately reports the identity rather than only the PID.
+    ///
+    /// # What the record means on each platform
+    ///
+    /// On Linux the recorded pid *is* the thing to reap: an orphaned root-owned `nfqws` holds an
+    /// NFQUEUE and keeps capturing packets after the user asked it to stop. On macOS the pid is the
+    /// system daemon's, which is supposed to outlive us and is restarted by launchd if killed — so
+    /// recovery uses the record only as the statement "a datapath was live" and takes it down over
+    /// the control socket instead (`recovery::stop_raw_tier`). The identity is still recorded there
+    /// because the record's shape is the journal's, not this platform's.
     #[must_use]
     pub fn journal_record(&self, instance_id: InstanceId) -> Option<RuntimeJournalRecord> {
         let pid = self.engine.pid()?;
@@ -762,34 +771,46 @@ mod tests {
         );
     }
 
-    /// The host engine of a platform whose raw-tier backend is a later bootstrap step refuses to be
-    /// built, and says which step will add it. On Linux this test is vacuous by construction and the
-    /// Linux path is covered by `host.rs`'s own tests plus the runtime integration test (§19).
-    #[cfg(not(target_os = "linux"))]
-    #[test]
-    fn the_host_engine_refuses_where_the_backend_is_a_later_step() {
-        use crate::zapret::ZapretEngineInfo;
-        use std::path::PathBuf;
+    /// The real host engine — not a scripted one — satisfies the part of the contract an idle slot
+    /// depends on.
+    ///
+    /// Every other test in this module drives a `ScriptedEngine`, which proves the state machine but
+    /// not that the type the coordinator actually names fits it. This one builds the real engine for
+    /// this platform and asks the two questions the coordinator asks before anything is started. It
+    /// touches no disk on either arm: `nfqws` is constructed around a path, and `zapretd` resolves
+    /// §12.3's compile-time constants. The refusal of a platform whose engine is a later step is
+    /// `host.rs`'s own test.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn the_real_host_engine_reports_an_idle_slot_before_anything_is_started() {
+        use crate::zapret::{HostEngine, ZapretEngineInfo};
+        use std::path::{Path, PathBuf};
 
+        let (kind, binary) = if cfg!(target_os = "linux") {
+            (RawEngineKind::Nfqws, "nfqws")
+        } else {
+            (RawEngineKind::Zapretd, "nekotui-zapretd")
+        };
         let info = ZapretEngineInfo {
-            kind: RawEngineKind::Nfqws,
-            path: PathBuf::from("/nonexistent/nfqws"),
-            version: String::new(),
-            available: false,
-            unavailable_reason: Some("not installed".to_owned()),
+            kind,
+            path: PathBuf::from("/usr/local/libexec").join(binary),
+            version: "1.0".to_owned(),
+            available: true,
+            unavailable_reason: None,
             foreign_install_detected: false,
         };
-        let error = crate::zapret::host::HostEngine::new(
+        let mut engine = HostEngine::new(
             &info,
-            &PathBuf::from("/tmp"),
+            Path::new("/tmp"),
             PathBuf::from("/tmp/run"),
             PathBuf::from("/tmp/assets"),
         )
-        .expect_err("this platform has no engine yet");
-        assert_eq!(error.code, ErrorCode::ZapretEngineUnavailable);
-        assert!(
-            error.message.contains("Z4") || error.message.contains("Z5"),
-            "the refusal must name the bootstrap step that will add the engine: {error:?}"
+        .expect("this platform's own engine");
+        assert_eq!(
+            engine.pid(),
+            None,
+            "nothing has been started, so there is no pid to report"
         );
+        assert_eq!(engine.health().await, ZapretEngineHealth::Stopped);
     }
 }

@@ -23,7 +23,7 @@ pub struct ServerPatch {
     pub speed_up_mbps: Option<Option<f32>>,
     /// `None` means no geo update; `Some(None)` clears a previously stored value.
     pub geo_country_code: Option<Option<String>>,
-    /// Applied only together with a geo observation. `Some(None)` represents country-only GeoIP.
+    /// Applied only together with a geo observation. `Some(None)` represents country-only `GeoIP`.
     pub geo_city: Option<Option<String>>,
     pub traffic_up_total: Option<u64>,
     pub traffic_down_total: Option<u64>,

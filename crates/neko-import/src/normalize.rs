@@ -397,7 +397,7 @@ fn normalize_transport(transport: &mut neko_domain::Transport, warnings: &mut Ve
             }
         }
         neko_domain::Transport::Grpc { service_name } => {
-            *service_name = service_name.trim().to_owned()
+            *service_name = service_name.trim().to_owned();
         }
         neko_domain::Transport::Http { path, host } => {
             if path.as_ref().is_some_and(|v| v.trim().is_empty()) {
@@ -499,15 +499,12 @@ fn normalize_tls(
         if reality.public_key.trim().is_empty() {
             return Err("Reality public key is missing".into());
         }
-        if let Some(short) = reality.short_id.as_deref().filter(|v| !v.is_empty()) {
-            if short.len() > 16
+        if let Some(short) = reality.short_id.as_deref().filter(|v| !v.is_empty())
+            && (short.len() > 16
                 || short.len() % 2 != 0
-                || !short.bytes().all(|b| b.is_ascii_hexdigit())
-            {
-                return Err(
-                    "invalid Reality short ID: expected even-length hex up to 16 chars".into(),
-                );
-            }
+                || !short.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err("invalid Reality short ID: expected even-length hex up to 16 chars".into());
         }
         if tls.utls_fingerprint.is_none() {
             tls.utls_fingerprint = Some("chrome".into());

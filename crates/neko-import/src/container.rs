@@ -6,10 +6,10 @@ use base64::{
 pub(crate) fn decode_base64_text(input: &str) -> Option<String> {
     let compact: String = input.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     for engine in [&STANDARD, &URL_SAFE, &URL_SAFE_NO_PAD] {
-        if let Ok(bytes) = engine.decode(compact.as_bytes()) {
-            if let Ok(text) = String::from_utf8(bytes) {
-                return Some(text);
-            }
+        if let Ok(bytes) = engine.decode(compact.as_bytes())
+            && let Ok(text) = String::from_utf8(bytes)
+        {
+            return Some(text);
         }
     }
     let mut padded = compact;

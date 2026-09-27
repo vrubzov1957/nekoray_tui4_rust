@@ -152,7 +152,7 @@ async fn run(addr: SocketAddr) -> Result<()> {
     let server = ApiServer::serve_listener(app.clone(), token, listener);
     tokio::select! {
         result = server => result.map_err(anyhow::Error::msg)?,
-        _ = shutdown_signal() => { let _ = app.stop_runtime().await; }
+        () = shutdown_signal() => { let _ = app.stop_runtime().await; }
     }
     let _ = std::fs::remove_file(paths.daemon_file());
     Ok(())

@@ -3,6 +3,7 @@ use neko_domain::{ServerSpec, SocksVersion, TlsMode, Transport, XhttpMode};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::json;
 
+#[must_use]
 pub fn canonical_uri(spec: &ServerSpec, name: &str) -> Option<String> {
     let fragment = utf8_percent_encode(name, NON_ALPHANUMERIC).to_string();
     match spec {
@@ -30,10 +31,10 @@ pub fn canonical_uri(spec: &ServerSpec, name: &str) -> Option<String> {
             obj["host"] = json!(host);
             // The v2rayN VMess shape has no XHTTP mode slot. Carry it as an extra key so our own
             // importer round-trips losslessly; other clients ignore it and fall back to `auto`.
-            if let Transport::Xhttp { mode, .. } = &v.transport {
-                if *mode != XhttpMode::Auto {
-                    obj["mode"] = json!(mode.as_str());
-                }
+            if let Transport::Xhttp { mode, .. } = &v.transport
+                && *mode != XhttpMode::Auto
+            {
+                obj["mode"] = json!(mode.as_str());
             }
             obj["tls"] = json!(if v.tls.mode == TlsMode::Disabled {
                 ""

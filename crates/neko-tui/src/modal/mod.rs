@@ -31,7 +31,7 @@ pub fn render(frame: &mut Frame, state: &UiState) {
         ModalState::Help => {
             let mut lines = Vec::new();
             for context in [HotkeyContext::Global, HotkeyContext::Servers, HotkeyContext::Runtime, HotkeyContext::Groups, HotkeyContext::Profiles, HotkeyContext::Modal] {
-                lines.push(Line::from(Span::styled(format!(" {:?} ", context), Style::default().fg(theme::PURPLE).add_modifier(Modifier::BOLD))));
+                lines.push(Line::from(Span::styled(format!(" {context:?} "), Style::default().fg(theme::PURPLE).add_modifier(Modifier::BOLD))));
                 for b in BINDINGS.iter().filter(|b| b.context == context) {
                     lines.push(Line::from(vec![
                         Span::styled(format!("{:>12}", b.key), Style::default().fg(theme::BLUE).add_modifier(Modifier::BOLD)),

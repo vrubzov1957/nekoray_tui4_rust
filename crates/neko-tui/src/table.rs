@@ -18,7 +18,8 @@ pub(crate) fn visible_projection_range(
     start..end
 }
 
-pub fn server_table<'a>(state: &'a UiState, area: Rect) -> (Table<'a>, usize) {
+#[must_use]
+pub fn server_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
     let visible = visible_projection_range(
         state.catalog.projection.len(),
         state.viewport_start,
@@ -191,7 +192,7 @@ fn stable_table_display_name(name: &str, country_code: Option<&str>, city: Optio
     let country = country_code
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(|value| value.to_ascii_uppercase());
+        .map(str::to_ascii_uppercase);
     let Some(country) = country else {
         return base;
     };

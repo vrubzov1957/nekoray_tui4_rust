@@ -49,6 +49,7 @@ pub struct EventSubscription {
 }
 
 impl EventHub {
+    #[must_use]
     pub fn spawn(instance_id: InstanceId) -> Self {
         let (tx, mut rx) = mpsc::channel(QUEUE);
         let (btx, _) = broadcast::channel(QUEUE);
@@ -421,7 +422,7 @@ fn take_token(value: &str) -> Option<(&str, &str)> {
 
 fn looks_like_timezone(value: &str) -> bool {
     let bytes = value.as_bytes();
-    matches!(bytes.first().copied(), Some(b'+') | Some(b'-'))
+    matches!(bytes.first().copied(), Some(b'+' | b'-'))
         && ((bytes.len() == 5 && bytes[1..].iter().all(u8::is_ascii_digit))
             || (bytes.len() == 6
                 && bytes[3] == b':'
