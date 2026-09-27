@@ -9,7 +9,7 @@ mod profiles;
 mod runtime_journal;
 mod zapret;
 
-pub use actor::{DbHandle, StoreMetrics};
+pub use actor::{DbHandle, StoreMetrics, ZapretInsertOutcome};
 pub use backup::{
     ConfigRestorePlan, ConfigRestoreResult, RestoreGroup, RestoreProfile, RestoreSubscription,
 };

@@ -7,16 +7,19 @@
 //!
 //! # Two kinds of command, two kinds of session
 //!
-//! * **Read-only** — `status`, `list`, `capture`, `test`. These build a
+//! * **Runtime-free** — `status`, `list`, `capture`, `test`, `import`. These build a
 //!   [`ZapretService::read_only`] over the database alone. They take no owner lock and start no
 //!   runtime, so they work while a TUI is running — which is the only moment a diagnostic is worth
-//!   having.
-//! * **Mutating** — `import`, `enable`, `stop`. These take the owner lock and spawn a runtime,
-//!   because `enable` and `stop` reach the engine through
-//!   [`neko_runtime::RuntimeHandle::zapret_apply`] and the coordinator is the only thing that can
-//!   enforce handbook §1 п.11's exclusion against TUN. `import` needs none of that, but taking the
-//!   lock for it too means one rule instead of two: a mutating command does not run beside another
-//!   owner.
+//!   having — and they need no proxy binary. `test` and `import` write, but what they write is a row
+//!   in the database and a file in the asset catalog, and neither is the engine.
+//! * **Engine-owning** — `enable`, `stop`. These take the owner lock and spawn a runtime, because
+//!   they reach the engine through [`neko_runtime::RuntimeHandle::zapret_apply`] and the coordinator
+//!   is the only thing that can enforce handbook §1 п.11's exclusion against TUN.
+//!
+//! The lock guards the **engine**, not the database. That distinction is why `import` is in the first
+//! group: taking the lock for it (as this module originally did) meant a machine with no proxy binary
+//! could not import a strategy, because spawning the runtime requires sing-box — a dependency that
+//! has nothing to do with converting a `.bat`.
 //!
 //! # Why `enable` waits by default
 //!
@@ -37,7 +40,7 @@ use neko_domain::{
 use neko_platform::{AppConfig, AppPaths, OwnerLock, owner_lock::OwnerKind};
 use neko_runtime::{
     RuntimeManager, SingBoxResolver, XrayResolver, ZapretEngineResolver,
-    zapret::tester::ZapretTestReport,
+    zapret::tester::{HttpsProbe, ZapretTestConfig, ZapretTestReport},
 };
 use neko_store::DbHandle;
 use std::{
@@ -124,8 +127,6 @@ pub(crate) async fn run(
         } => {
             import(
                 paths,
-                &cfg,
-                &root,
                 &source,
                 ImportOptions {
                     name,
@@ -172,6 +173,9 @@ async fn status(paths: &AppPaths, root: &Path) -> Result<()> {
             RawEngineKind::Zapretd => "zapretd strategy document",
         }
     );
+    // The engine this build resolved, captured from the probe below so the daemon report can say
+    // whether the *installed* job is running it.
+    let mut resolved: Option<PathBuf> = None;
     for info in resolver.probe_all().await {
         let name = info.kind.display_name();
         if info.available {
@@ -192,8 +196,11 @@ async fn status(paths: &AppPaths, root: &Path) -> Result<()> {
                  alone (§9.5)"
             );
         }
+        if info.kind == host_engine() && info.available {
+            resolved = Some(info.path.clone());
+        }
     }
-    daemon_status();
+    daemon_status(resolved.as_deref());
     let service = read_only(paths)?;
     print_catalog(&service).await?;
     let snapshot = service
@@ -206,7 +213,13 @@ async fn status(paths: &AppPaths, root: &Path) -> Result<()> {
 }
 
 /// The macOS daemon's own state, or a note that this platform has no daemon.
-fn daemon_status() {
+///
+/// `resolved` is the engine this build resolved, when it resolved one, and it is what makes the
+/// report answer the question a developer on this machine actually has: the daemon's locations are
+/// **fixed system paths**, shared with a packaged installation, so the job on this machine may have
+/// been installed by a different build. Saying which program the job runs is the difference between
+/// "the daemon is installed" and "the daemon *I* installed is the one here".
+fn daemon_status(resolved: Option<&Path>) {
     if !cfg!(target_os = "macos") {
         return;
     }
@@ -220,6 +233,7 @@ fn daemon_status() {
     match neko_platform::zapret_daemon::status(&paths) {
         neko_platform::zapret_daemon::DaemonStatus::NotInstalled => {
             println!("  daemon   not installed (installed on the first enable)");
+            return;
         }
         neko_platform::zapret_daemon::DaemonStatus::Installed { running } => {
             println!(
@@ -233,6 +247,55 @@ fn daemon_status() {
             println!("           socket: {}", paths.socket_path.display());
         }
     }
+    match neko_platform::zapret_daemon::installed_program(&paths) {
+        Some(program) => {
+            println!("           job runs: {}", program.display());
+            match resolved {
+                Some(ours) if same_program(&program, ours) => {
+                    println!("           that is the engine this build resolved");
+                }
+                Some(ours) => {
+                    // The state this line exists for. Two builds share one launchd label, so the job
+                    // here can belong to whichever installed it last — and because launchd keeps the
+                    // program it started, replacing the plist does not move the running daemon.
+                    println!(
+                        "           WARNING: this is NOT the engine this build resolved ({}); the \
+                         job was installed by another build",
+                        ours.display()
+                    );
+                    println!(
+                        "           enabling from here rewrites the plist, but launchd keeps \
+                         running the loaded job until it is booted out"
+                    );
+                }
+                None => {
+                    println!(
+                        "           no engine resolved, so whether this is this build's is unknown"
+                    );
+                }
+            }
+        }
+        // Not a failure: a plist that is absent, unreadable or not one of ours answers nothing, and
+        // reporting that as a match would be the one wrong answer here.
+        None => println!("           job runs: unknown (the plist carries no readable Program)"),
+    }
+}
+
+/// Whether the installed job's program is the one this build resolved.
+///
+/// Compared after canonicalising, because the resolver canonicalises and the plist holds whatever
+/// was resolved — so the two can spell one file differently and still be the same file. A pair that
+/// cannot be canonicalised (a path that no longer exists) falls back to the literal comparison, and
+/// is reported as a mismatch rather than as a match: "I could not confirm" and "it is not ours" both
+/// mean the pin is unverified.
+fn same_program(installed: &Path, resolved: &Path) -> bool {
+    if installed == resolved {
+        return true;
+    }
+    matches!(
+        (installed.canonicalize(), resolved.canonicalize()),
+        (Ok(left), Ok(right)) if left == right
+    )
 }
 
 async fn list(paths: &AppPaths) -> Result<()> {
@@ -275,7 +338,29 @@ async fn print_catalog(service: &ZapretService) -> Result<()> {
             print_strategy(strategy);
         }
     }
+    print_duplicates(&catalog);
     Ok(())
+}
+
+/// Say so when the catalog holds a name twice.
+///
+/// A name is how a strategy is selected, so a duplicated one cannot be selected at all: `enable`
+/// refuses it with `"x" names 2 strategies`, and without this line the user has no way to find out
+/// why. The product does not create this state — storing a strategy replaces the group's row of the
+/// same name — so it means either one name used in two groups, which is a legitimate catalog that
+/// resolution nevertheless cannot address, or a catalog written before that rule existed.
+fn print_duplicates(catalog: &neko_control::ZapretCatalog) {
+    let duplicates = catalog.duplicated_names();
+    if duplicates.is_empty() {
+        return;
+    }
+    println!(
+        "warning  {} name{} held by more than one strategy: {}",
+        duplicates.len(),
+        if duplicates.len() == 1 { "" } else { "s" },
+        duplicates.join(", ")
+    );
+    println!("         a duplicated name cannot be used as a selector; pass an id instead");
 }
 
 /// One strategy line, in a fixed column layout so the output can be read and grepped.
@@ -405,21 +490,20 @@ struct ImportOptions {
     assets: Vec<PathBuf>,
 }
 
-async fn import(
-    paths: &AppPaths,
-    cfg: &AppConfig,
-    root: &Path,
-    source: &str,
-    options: ImportOptions,
-) -> Result<()> {
+async fn import(paths: &AppPaths, source: &str, options: ImportOptions) -> Result<()> {
     let ImportOptions {
         name,
         group,
         tag,
         assets,
     } = options;
-    let session = session(paths, cfg, root)?;
-    let mut service = session.service;
+    // No owner lock and no runtime, on purpose. Importing writes the database and the asset catalog
+    // and never touches the engine, so it needs neither the lock — which exists to serialise *engine*
+    // ownership, one raw tier per machine — nor sing-box, which the runtime needs only because it
+    // owns every plane. Taking them anyway made `nekotui zapret import` refuse to import a strategy
+    // on a machine without a proxy binary, which is both surprising and unnecessary; `test` already
+    // writes without the lock for the same reason.
+    let mut service = read_only(paths)?;
     if source == "-" {
         let mut buffer = String::new();
         std::io::stdin()
@@ -487,9 +571,18 @@ async fn import(
 
 /// Print one imported strategy.
 fn print_import(outcome: &neko_control::ZapretImportOutcome) {
+    // "updated" rather than "imported" when the group already held the name: the two are different
+    // facts about the catalog, and a user who re-ran an import needs to know the row was rewritten
+    // in place rather than added beside the old one.
     println!(
-        "imported {} into group {:?}{}",
+        "{} {} {} group {:?}{}",
+        if outcome.replaced {
+            "updated"
+        } else {
+            "imported"
+        },
         outcome.name,
+        if outcome.replaced { "in" } else { "into" },
         outcome.group_name,
         if outcome.group_created {
             " (created)"
@@ -515,21 +608,31 @@ fn print_import(outcome: &neko_control::ZapretImportOutcome) {
 
 /// Print a directory import: what landed, and what did not.
 fn print_batch(batch: &neko_control::ZapretBatchOutcome) {
-    println!(
-        "imported {} of {} file{} into group {:?}{}",
+    // `added` and `replaced` are separated because "imported 22 of 22" over a catalog that already
+    // held the corpus reads like a doubling, and the whole reason a name is the identity here is
+    // that a doubling makes every strategy unnameable.
+    let mut summary = format!(
+        "imported {} of {} file{} into group {:?}",
         batch.imported.len(),
         batch.total(),
         if batch.total() == 1 { "" } else { "s" },
         batch.group_name,
-        if batch.group_created {
-            " (created)"
-        } else {
-            ""
-        }
     );
+    if batch.group_created {
+        summary.push_str(" (created)");
+    }
+    if batch.replaced() > 0 {
+        summary.push_str(&format!(
+            " — {} added, {} updated in place",
+            batch.added(),
+            batch.replaced()
+        ));
+    }
+    println!("{summary}");
     for outcome in &batch.imported {
         println!(
-            "  ok      {:<34} {:<14} {}",
+            "  {:<7} {:<34} {:<14} {}",
+            if outcome.replaced { "upd" } else { "ok" },
             truncate(&outcome.source_file, 34),
             tier_name(outcome.tier),
             outcome.id
@@ -612,12 +715,15 @@ async fn test(paths: &AppPaths, strategy: Option<String>, refresh: bool) -> Resu
         None => active_selector(&service).await?,
     };
     let cancellation = CancellationToken::new();
+    // Read before `test`, because `test` takes the service mutably and the configuration is what
+    // the report has to describe itself with.
+    let config = service.test_config().clone();
     let report = service
         .test(&selector, refresh, &cancellation)
         .await
         .map_err(anyhow::Error::msg)
         .context("probe the endpoints")?;
-    print_report(&report);
+    print_report(&report, &config);
     if report.outcome == neko_domain::TestOutcome::Unreachable
         || report.outcome == neko_domain::TestOutcome::Error
     {
@@ -640,7 +746,12 @@ async fn active_selector(service: &ZapretService) -> Result<String> {
 }
 
 /// Print a test report.
-fn print_report(report: &ZapretTestReport) {
+///
+/// The `probes` line is not decoration. A verdict is only as good as the client that produced it —
+/// the strategy's desync is tuned against a browser's handshake, and this probe's is not a
+/// browser's — so the report says what it measured with rather than leaving the user to infer that
+/// a `cut` on a host their browser reaches means the strategy is broken.
+fn print_report(report: &ZapretTestReport, config: &ZapretTestConfig) {
     let outcome = outcome_name(report.outcome);
     if report.from_cache {
         println!(
@@ -654,6 +765,14 @@ fn print_report(report: &ZapretTestReport) {
         report.answered(),
         report.probes.len(),
         report.cut()
+    );
+    println!(
+        "probes   {} endpoints, {} KiB ranged GET, {}s budget, up to {} at once, {}",
+        config.targets.len(),
+        config.range_bytes / 1024,
+        config.timeout.as_secs(),
+        config.max_parallel,
+        HttpsProbe::DESCRIPTION,
     );
     for probe in &report.probes {
         let status = probe
@@ -809,5 +928,32 @@ mod tests {
         ] {
             assert!(!outcome_name(outcome).is_empty());
         }
+    }
+
+    /// The daemon report only claims the installed job is this build's when it can confirm it.
+    ///
+    /// The three answers must stay distinct, because they send the reader to three different places:
+    /// same file, a *different* file (another build installed the job), and "I could not tell".
+    #[test]
+    fn the_installed_program_is_only_matched_when_it_is_the_same_file() {
+        let ours = Path::new("/usr/local/libexec/nekotui-zapretd");
+        assert!(same_program(ours, ours));
+        assert!(
+            !same_program(
+                Path::new("/Applications/NekoTUI.app/Contents/MacOS/zapretd"),
+                ours
+            ),
+            "a different path is a different build, not a match"
+        );
+        // Neither path exists here, so the literal comparison decides — and a pair that cannot be
+        // canonicalised is reported as unverified rather than as ours.
+        assert!(same_program(
+            Path::new("/nonexistent/a/zapretd"),
+            Path::new("/nonexistent/a/zapretd")
+        ));
+        assert!(!same_program(
+            Path::new("/nonexistent/a/zapretd"),
+            Path::new("/nonexistent/b/zapretd")
+        ));
     }
 }

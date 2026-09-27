@@ -185,6 +185,33 @@ just zapret-stop
 Stop is safe when nothing is running — a stop after a crash, or before anything was ever enabled, is
 not an error.
 
+### Enabling again after a stop
+
+**This is the failure that made a working strategy look broken**, so it is worth knowing what the
+words mean. The daemon keeps two flags, and only one of them is about traffic:
+
+| Flag | Meaning | Set by |
+|---|---|---|
+| `enabled` | the user *wants* the datapath | `start` sets it, `stop` clears it |
+| `running` | the datapath is *actually steering* | the datapath goroutine |
+
+Selecting a strategy (`use`) switches it and touches **neither**. So a strategy can be selected,
+reported as active, and desynchronise nothing at all — the daemon says so in the reply, in a
+`warnings` field that reads *"the datapath is not running, so this takes effect when it starts"*.
+`enable` therefore sends **`use` and then `start`**, and `start` is what blocks until `running` is
+true (bounded at 12 s, and idempotent when it is already up). If it cannot come up, the daemon's own
+reason is what `enable` reports — it does not leave the slot `running` with a footnote.
+
+The one-line check that the datapath is really up, rather than merely selected:
+
+```sh
+just zapret-status   # the transport line must read `divert is running`, not `enabled`
+```
+
+Read the daemon's own stderr if the transport never comes up — `/var/log/nekotui-zapretd.err.log`,
+which launchd writes as root. There is deliberately no `just` recipe for it: reading a root-owned log
+is `sudo`'s job, not the build system's.
+
 ## Step 5 — probe it, the way the upstream tester does
 
 ```sh
@@ -213,6 +240,27 @@ Two properties are worth knowing before you read the output:
   no network I/O (handbook §9.4). That window survives the process boundary, because the observation
   time is a column — so `just zapret-test` twice in a row is one probe and one cache hit, and the
   output says `(cached; …)`.
+
+### A `cut` on a Google host is not yet proof the strategy failed
+
+Measured on this host with the datapath **up**, at the same moment, all direct (no proxy):
+
+| probe | `www.youtube.com` | `youtu.be` | `redirector.googlevideo.com` | `discord.com`, `i.ytimg.com`, `google.com`, `cloudflare.com` |
+|---|---|---|---|---|
+| ours (`reqwest` + rustls) | timeout | timeout | timeout | ok |
+| `curl` (LibreSSL) | ok < 0.6 s | ok | ok | ok |
+| `python ssl` (OpenSSL) | ok < 0.2 s | ok | ok | ok |
+
+With the datapath **down** all three agree. So the probe is not broken in general — it diverges *only
+on the desynced path*, and only for some hosts. The likely cause is that the desync (`fake`, `tlsrec`,
+`segment`) is tuned against a browser/`curl` ClientHello and rustls's differs in cipher list, extension
+set and length, so it is split at a different offset. `general-alt9` is `raw-required`, which makes this
+the path that matters.
+
+Until that is resolved, read a `cut`/`unreachable` verdict on a Google host as *"the rustls path is
+cut"*, not as *"the strategy does not work"* — cross-check with `curl` before believing it. The three
+options (probe another strategy, pin the probe to the platform TLS stack, or accept and document the
+divergence) are recorded in `docs/architecture/zapret-open-work.md` §3.1.
 
 ## Step 6 — how the machine's traffic is being captured
 
@@ -281,6 +329,7 @@ plist, and this product does not manage it.
 | `could not take the runtime owner lock` | The lock itself failed — most often because the process probe could not run. The `Caused by:` line carries the underlying error |
 | `the runtime needs the sing-box binary even for a zapret-only command` | A mutating command spawns the runtime, which owns every plane. Run `just upstreams` |
 | `no strategy is active; pass one explicitly` | `just zapret-test` with nothing enabled. Enable one first, or name one |
+| The engine reads `running` but nothing is unblocked | The datapath is selected but not steering. Before iteration 12 this was the normal outcome of enabling after a stop, because only `use` was sent; `enable` now sends `start` too. If it still happens, the transport line in `just zapret-status` is the fact to read, not the engine's pid |
 | The daemon is installed but not answering | `just zapret-status` says `installed, not answering`. Read `/var/log/nekotui-zapretd.err.log` — it is the daemon's own stderr, as root |
 
 ## What is still not proven
@@ -290,12 +339,20 @@ Honesty about the boundary is part of the procedure. As of this writing:
 * **Z3's exit criterion has never been demonstrated.** Every clause has an owner and the two things an
   argv engine cannot be told — where its assets are, and what traffic reaches the queue — are
   implemented, but no run has ever happened against a real `nfqws`, because this host is not Linux.
-* **Z4's exit criterion is the daemon actually capturing.** Steps 4–6 are the procedure that exercises
-  it; until someone runs them on a machine that can authorize a launchd install, `zapretd` has been
-  reached but never *observed working*.
+* **Z4's exit criterion HAS been demonstrated** (2026-09-27, macOS). A real `zapretd` v0.2.0 activated
+  `general-alt9`, brought the datapath up on `divert`, and direct `curl` reached `www.youtube.com`,
+  `youtu.be` and `i.ytimg.com` in under 0.6 s **only while it was up** — with the datapath down the
+  same three time out. The evidence, the `use`-vs-`start` defect it exposed and the fix are in
+  `docs/architecture/zapret-open-work.md` §1–§2.
 * **The TUI does not reach the raw tier yet.** This runbook is the CLI, which makes the same
   `ZapretService` calls a UI will. `neko-api` has no zapret routes and the header control has no
-  zapret screen; both are named as remaining in `project.json`.
+  zapret screen; the specified behaviour is in `docs/architecture/zapret-open-work.md` §4 and both are
+  named as remaining in `project.json`.
+* **Two steering questions are open** and are answered by a test, not a run: whether the TUN plane and
+  the raw tier may coexist on a platform where the transports are structurally different, and whether
+  traffic arriving through a **SOCKS inbound** can be kept out of the capture window at all. Today
+  steering is output-only and `WindowSpec` has no direction field, so an inbound window is
+  *unrepresentable in the IR* rather than merely unimplemented — see §5 of the same document.
 
 The end-to-end test that *is* run on every `cargo test` is
 `crates/neko-control/tests/zapret_slice.rs`: it imports the whole committed corpus through the same

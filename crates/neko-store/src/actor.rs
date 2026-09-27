@@ -45,6 +45,25 @@ pub struct StoreMetrics {
     pub queue_high_water: AtomicUsize,
 }
 
+/// What [`DbHandle::zapret_insert`] did.
+///
+/// A strategy's *name* is how a user selects it — `nekotui zapret enable general-alt9` — so a group
+/// holds at most one row per name, and storing a strategy whose name is already taken rewrites that
+/// row rather than adding a second one. The distinction is reported rather than swallowed because
+/// the two outcomes read very differently to the person who ran the import: "imported 22 of 22" on a
+/// second run of the same command means the catalog was **replaced**, not that it doubled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZapretInsertOutcome {
+    /// The row's id: the spec's own on a fresh insert, the **existing** row's when one was replaced.
+    ///
+    /// Carrying the existing id rather than the spec's is what keeps a replaced strategy addressable
+    /// — including when it is the active one, because `zapret_engine_state` refers to strategies by
+    /// id and a re-import must not orphan that reference.
+    pub id: ZapretStrategyId,
+    /// A strategy of this name was already in the group, and its row was rewritten in place.
+    pub replaced: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct DbHandle {
     tx: mpsc::Sender<DbMsg>,
@@ -260,7 +279,7 @@ enum DbMsg {
         group_id: GroupId,
         spec: Box<ZapretStrategySpec>,
         provenance: StrategyProvenance,
-        reply: Reply<ZapretStrategyId>,
+        reply: Reply<ZapretInsertOutcome>,
     },
     ZapretDelete {
         id: ZapretStrategyId,
@@ -962,21 +981,27 @@ impl DbHandle {
         recv(rx).await
     }
 
-    /// Insert a strategy into a [`GroupKind::Zapret`] group and bump the group revision.
+    /// Store a strategy in a [`GroupKind::Zapret`] group and bump the group revision.
     ///
     /// `provenance` is persisted in its own column; callers normally pass `spec.provenance` so the
     /// two copies agree.
     ///
+    /// **A name is the identity within a group.** When the group already holds a strategy called
+    /// `spec.name`, that row is rewritten in place and [`ZapretInsertOutcome::replaced`] is `true`;
+    /// nothing is added. Re-importing a release therefore updates the catalog instead of doubling
+    /// it, and the row keeps its id — which matters because the engine snapshot and the active
+    /// marker both refer to a strategy by id.
+    ///
     /// # Errors
     ///
     /// Returns `NotFound` for an unknown group, `InvalidArgument` when the target group is not a
-    /// zapret group, `DatabaseError` on a failed write.
+    /// zapret group or the name is empty, `DatabaseError` on a failed write.
     pub async fn zapret_insert(
         &self,
         group_id: GroupId,
         spec: ZapretStrategySpec,
         provenance: StrategyProvenance,
-    ) -> Result<ZapretStrategyId, PublicError> {
+    ) -> Result<ZapretInsertOutcome, PublicError> {
         let (tx, rx) = oneshot::channel();
         self.send(DbMsg::ZapretInsert {
             group_id,
@@ -3460,12 +3485,31 @@ fn zapret_get_spec(
     })
 }
 
+/// Store a strategy, replacing the group's row of the same name when there is one.
+///
+/// The whole operation is one transaction, and the lookup is inside it rather than done by the
+/// caller: "is this name taken?" followed by "then write it" is a race in any other arrangement, and
+/// the two halves have to agree about *which* row is being replaced. Every write goes through the
+/// store's single actor, so no two of these can interleave; two *processes* importing at once are
+/// serialised by SQLite's own write lock, which fails the loser rather than duplicating the row.
+///
+/// The lookup is by `(group_id, name)` and reads `idx_zapret_strategies_group_name`, which exists for
+/// it. That index is deliberately **not** unique, and the rule is enforced here rather than by the
+/// schema:
+///
+/// * a catalog written before the rule existed can already hold two rows of one name, and a migration
+///   that made the index enforcing would have to delete rows to get there — an irreversible repair of
+///   every installation, for a state only a development catalog can be in;
+/// * the same-name-in-two-groups case stays legal, because a group is the scope a name belongs to,
+///   even though resolution searches the whole catalog and therefore cannot address that name;
+/// * a duplicate that does slip in is *reported* by the catalog rather than being invisible, which is
+///   what [`crate::DbHandle::zapret_list_summaries`]'s callers can see and act on.
 fn zapret_insert(
     conn: &mut Connection,
     group_id: GroupId,
     spec: &ZapretStrategySpec,
     provenance: &StrategyProvenance,
-) -> Result<ZapretStrategyId, PublicError> {
+) -> Result<ZapretInsertOutcome, PublicError> {
     if stored_group_kind(conn, group_id)? != GroupKind::Zapret {
         return Err(PublicError::new(
             ErrorCode::InvalidArgument,
@@ -3479,51 +3523,112 @@ fn zapret_insert(
             "strategy name cannot be empty",
         ));
     }
-    let ir_json = serde_json::to_string(spec).map_err(|err| {
-        PublicError::new(
-            ErrorCode::Internal,
-            "could not serialize the zapret strategy IR",
-        )
-        .detail(err.to_string())
-    })?;
+    let ir_json = spec_json(spec)?;
     let provenance_json = serde_json::to_string(provenance).map_err(|err| {
         PublicError::new(ErrorCode::Internal, "could not serialize zapret provenance")
             .detail(err.to_string())
     })?;
 
     let tx = conn.transaction().map_err(db_error)?;
-    let next_sort: i64 = tx
+    let existing: Option<(String, String)> = tx
         .query_row(
-            "SELECT COALESCE(MAX(sort_order), -10) + 10 FROM zapret_strategies WHERE group_id=?1",
-            [group_id.to_string()],
-            |row| row.get(0),
+            "SELECT id,ir_json FROM zapret_strategies WHERE group_id=?1 AND name=?2 \
+             ORDER BY sort_order,id LIMIT 1",
+            params![group_id.to_string(), name],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
+        .optional()
         .map_err(db_error)?;
     let now = now_ms();
-    tx.execute(
-        "INSERT INTO zapret_strategies(id,group_id,name,tier,platform_mask,active,test_outcome,last_test_at,sort_order,search_key,update_rev,ir_schema_version,ir_json,provenance_json,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,0,'unknown',NULL,?6,?7,1,?8,?9,?10,?11,?11)",
-        params![
-            spec.id.to_string(),
-            group_id.to_string(),
-            name,
-            tier_to_db(spec.capability_tier()),
-            i64::from(spec.derived_platforms().bits()),
-            next_sort,
-            zapret_search_key(name),
-            i64::from(spec.ir_schema_version),
-            ir_json,
-            provenance_json,
-            now
-        ],
-    )
-    .map_err(db_error)?;
+    let outcome = match existing {
+        Some((existing_id, existing_ir)) => {
+            let id: ZapretStrategyId = parse_id(existing_id).map_err(db_error)?;
+            // The row keeps **its own** id, so the IR is rewritten under that id rather than the one
+            // the importer just minted. Writing the minted one would leave `zapret_get_spec(row.id)`
+            // returning a spec whose `id` field names a row that does not exist — and the engine
+            // snapshot refers to strategies by id.
+            let mut stored = spec.clone();
+            stored.id = id;
+            // A probe result describes the strategy that was probed, so it survives a replacement
+            // only when the strategy really is the same. A byte comparison cannot answer that: the
+            // importer mints a fresh id per conversion and the id is part of the persisted IR, so
+            // every re-import would look like a change. Comparing the specs with the id normalised
+            // away is what answers it. A stored IR that does not parse counts as changed, because
+            // the honest reading of "I cannot tell" is "reset it" rather than "it is still valid".
+            let strategy_changed = !serde_json::from_str::<ZapretStrategySpec>(&existing_ir)
+                .is_ok_and(|previous| previous == stored);
+            let stored_json = spec_json(&stored)?;
+            tx.execute(
+                "UPDATE zapret_strategies SET ir_json=?1,provenance_json=?2,tier=?3,platform_mask=?4,\
+                 ir_schema_version=?5,search_key=?6,\
+                 test_outcome=CASE WHEN ?7 THEN 'unknown' ELSE test_outcome END,\
+                 last_test_at=CASE WHEN ?7 THEN NULL ELSE last_test_at END,\
+                 update_rev=update_rev+1,updated_at=?8 WHERE id=?9",
+                params![
+                    stored_json,
+                    provenance_json,
+                    tier_to_db(stored.capability_tier()),
+                    i64::from(stored.derived_platforms().bits()),
+                    i64::from(stored.ir_schema_version),
+                    zapret_search_key(name),
+                    strategy_changed,
+                    now,
+                    id.to_string()
+                ],
+            )
+            .map_err(db_error)?;
+            ZapretInsertOutcome { id, replaced: true }
+        }
+        None => {
+            let next_sort: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(sort_order), -10) + 10 FROM zapret_strategies WHERE group_id=?1",
+                    [group_id.to_string()],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)?;
+            tx.execute(
+                "INSERT INTO zapret_strategies(id,group_id,name,tier,platform_mask,active,test_outcome,last_test_at,sort_order,search_key,update_rev,ir_schema_version,ir_json,provenance_json,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,0,'unknown',NULL,?6,?7,1,?8,?9,?10,?11,?11)",
+                params![
+                    spec.id.to_string(),
+                    group_id.to_string(),
+                    name,
+                    tier_to_db(spec.capability_tier()),
+                    i64::from(spec.derived_platforms().bits()),
+                    next_sort,
+                    zapret_search_key(name),
+                    i64::from(spec.ir_schema_version),
+                    ir_json,
+                    provenance_json,
+                    now
+                ],
+            )
+            .map_err(db_error)?;
+            ZapretInsertOutcome {
+                id: spec.id,
+                replaced: false,
+            }
+        }
+    };
     tx.execute(
         "UPDATE groups SET revision=revision+1,updated_at=?1 WHERE id=?2",
         params![now, group_id.to_string()],
     )
     .map_err(db_error)?;
     tx.commit().map_err(db_error)?;
-    Ok(spec.id)
+    Ok(outcome)
+}
+
+/// The persisted form of a strategy, with the one error a caller must not confuse with a store
+/// failure: a spec this build cannot serialise is a defect here, not a problem with the database.
+fn spec_json(spec: &ZapretStrategySpec) -> Result<String, PublicError> {
+    serde_json::to_string(spec).map_err(|err| {
+        PublicError::new(
+            ErrorCode::Internal,
+            "could not serialize the zapret strategy IR",
+        )
+        .detail(err.to_string())
+    })
 }
 
 fn zapret_delete(conn: &mut Connection, id: ZapretStrategyId) -> Result<(), PublicError> {
@@ -4204,7 +4309,11 @@ mod tests {
             .zapret_insert(group.id, spec.clone(), spec.provenance.clone())
             .await
             .expect("insert strategy");
-        assert_eq!(inserted, spec_id);
+        assert_eq!(inserted.id, spec_id);
+        assert!(
+            !inserted.replaced,
+            "a name the group did not hold is an insert, not a replacement"
+        );
 
         let summaries = db
             .zapret_list_summaries(group.id)
@@ -4294,6 +4403,130 @@ mod tests {
         assert_eq!(names, ["first", "second", "third"]);
         let listed: Vec<ZapretStrategyId> = summaries.iter().map(|row| row.id).collect();
         assert_eq!(listed, ids);
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn re_importing_a_name_replaces_its_row_instead_of_adding_one() {
+        // The defect this pins: `nekotui zapret import <release>` run twice used to leave 44
+        // strategies in a group of 22 names, and `enable general-alt9` then refused because the name
+        // matched two rows. A name is how a strategy is selected, so a group holds one row per name.
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-zapret-upsert-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let group = db
+            .create_group("Upsert".into(), GroupKind::Zapret, None)
+            .await
+            .expect("create zapret group");
+
+        let first = test_zapret_spec("general");
+        let inserted = db
+            .zapret_insert(group.id, first.clone(), first.provenance.clone())
+            .await
+            .expect("insert");
+        assert!(!inserted.replaced);
+
+        // A second import of the *same* bytes: same name, same IR, a different spec id because the
+        // importer mints one per conversion.
+        let again = test_zapret_spec("general");
+        assert_ne!(again.id, first.id, "each conversion mints a fresh id");
+        let replaced = db
+            .zapret_insert(group.id, again.clone(), again.provenance.clone())
+            .await
+            .expect("replace");
+        assert!(replaced.replaced);
+        assert_eq!(
+            replaced.id, first.id,
+            "the row keeps its id, so the active marker and the engine snapshot still resolve"
+        );
+
+        let summaries = db
+            .zapret_list_summaries(group.id)
+            .await
+            .expect("list summaries");
+        assert_eq!(summaries.len(), 1, "one name, one row");
+        assert_eq!(summaries[0].name, "general");
+        assert_eq!(summaries[0].id, first.id);
+        // `update_rev` is how a UI learns the row changed; a replacement is a change.
+        assert_eq!(summaries[0].update_rev, 2);
+        // The stored IR is the one that was just imported — under the row's own id, so the spec a
+        // caller reads back always names the row it came from.
+        let mut expected = again.clone();
+        expected.id = first.id;
+        assert_eq!(db.zapret_get_spec(first.id).await.expect("spec"), expected);
+
+        // A *different* name is still an insert — the rule is per name, not per group.
+        let other = test_zapret_spec("general-alt");
+        assert!(
+            !db.zapret_insert(group.id, other.clone(), other.provenance.clone())
+                .await
+                .expect("insert sibling")
+                .replaced
+        );
+        assert_eq!(
+            db.zapret_list_summaries(group.id)
+                .await
+                .expect("summaries")
+                .len(),
+            2
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn replacing_a_strategy_drops_a_probe_result_only_when_the_strategy_changed() {
+        // A probe outcome describes the strategy that was probed. Re-importing the same release must
+        // not discard the tests that were just run; re-importing a *different* strategy under the
+        // same name must, because the old result is now about something else.
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-zapret-replace-test-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let group = db
+            .create_group("Replace".into(), GroupKind::Zapret, None)
+            .await
+            .expect("create zapret group");
+
+        let spec = test_zapret_spec("general");
+        db.zapret_insert(group.id, spec.clone(), spec.provenance.clone())
+            .await
+            .expect("insert");
+        db.zapret_record_test(spec.id, TestOutcome::Reachable)
+            .await
+            .expect("record");
+        let summary = |rows: Vec<ZapretStrategySummary>| rows.into_iter().next().expect("a row");
+        let recorded = summary(db.zapret_list_summaries(group.id).await.expect("summaries"));
+        assert_eq!(recorded.last_test, Some(TestOutcome::Reachable));
+
+        // Identical bytes under the same name: the observation still describes the strategy.
+        let identical = test_zapret_spec("general");
+        db.zapret_insert(group.id, identical.clone(), identical.provenance.clone())
+            .await
+            .expect("re-import");
+        assert_eq!(
+            summary(db.zapret_list_summaries(group.id).await.expect("rows")).last_test,
+            Some(TestOutcome::Reachable),
+            "an unchanged strategy keeps its probe result"
+        );
+
+        // A different strategy under the same name: the observation is about the old one.
+        let mut changed = test_zapret_spec("general");
+        changed.description = Some("a different strategy entirely".to_owned());
+        db.zapret_insert(group.id, changed.clone(), changed.provenance.clone())
+            .await
+            .expect("replace with different bytes");
+        assert_eq!(
+            summary(db.zapret_list_summaries(group.id).await.expect("rows")).last_test,
+            None,
+            "a replaced strategy has not been probed"
+        );
 
         drop(db);
         let _ = std::fs::remove_file(path);

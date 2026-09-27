@@ -150,11 +150,20 @@ impl ZapretImportRequest {
 /// What an import produced.
 #[derive(Debug, Clone)]
 pub struct ZapretImportOutcome {
+    /// The **row's** id. On a fresh import this is the id the converter minted; when the group
+    /// already held a strategy of this name it is that row's id, because the import replaced it
+    /// rather than adding a second one.
     pub id: ZapretStrategyId,
     pub group_id: GroupId,
     pub group_name: String,
     /// The group did not exist and was created by this import.
     pub group_created: bool,
+    /// The group already held a strategy of this name, and this import rewrote that row.
+    ///
+    /// Reported rather than swallowed: re-running an import over an unchanged release is the normal
+    /// way to pick up an upstream update, and "imported 22 of 22" must not be read as "the catalog
+    /// doubled".
+    pub replaced: bool,
     /// The name of the file the buffer came from, which is not always the strategy's name: a batch
     /// import of `general (ALT).bat` with `--name` unset keeps the file's name, but a caller may
     /// override it, and a report that showed only one of the two would be unable to say which file
@@ -213,6 +222,27 @@ impl ZapretBatchOutcome {
     pub fn total(&self) -> usize {
         self.imported.len() + self.failed.len()
     }
+
+    /// How many strategies were added to the catalog by this batch.
+    #[must_use]
+    pub fn added(&self) -> usize {
+        self.imported
+            .iter()
+            .filter(|outcome| !outcome.replaced)
+            .count()
+    }
+
+    /// How many already-present strategies this batch rewrote in place.
+    ///
+    /// Separate from [`Self::added`] because the two read completely differently to the person who
+    /// ran the command: `22 added` on a catalog that already held the corpus would be a doubling.
+    #[must_use]
+    pub fn replaced(&self) -> usize {
+        self.imported
+            .iter()
+            .filter(|outcome| outcome.replaced)
+            .count()
+    }
 }
 
 /// One zapret group with its strategies.
@@ -249,6 +279,35 @@ impl ZapretCatalog {
             .iter()
             .flat_map(|group| group.strategies.iter())
             .collect()
+    }
+
+    /// Names held by more than one strategy, in first-appearance order.
+    ///
+    /// This is the explanation behind a refusal a user otherwise cannot account for:
+    /// [`ZapretService::resolve`] refuses a name that matches two strategies, and "general-alt9 names
+    /// 2 strategies" is only actionable once you know the catalog holds it twice. Counting across
+    /// the **whole catalog** rather than per group is deliberate, because that is the scope
+    /// [`ZapretService::resolve`] searches: two groups each holding `general` make the name
+    /// ambiguous exactly as much as one group holding it twice.
+    ///
+    /// A catalog written before importing became idempotent can hold such a pair, and this is how
+    /// that is reported rather than repaired — deleting a row the user may have chosen would be a
+    /// worse answer than naming it.
+    #[must_use]
+    pub fn duplicated_names(&self) -> Vec<&str> {
+        let mut seen: Vec<&str> = Vec::new();
+        let mut duplicated: Vec<&str> = Vec::new();
+        for strategy in self.strategies() {
+            let name = strategy.name.as_str();
+            if seen.contains(&name) {
+                if !duplicated.contains(&name) {
+                    duplicated.push(name);
+                }
+            } else {
+                seen.push(name);
+            }
+        }
+        duplicated
     }
 }
 
@@ -410,6 +469,13 @@ impl ZapretService {
 
     /// Import one strategy into a zapret group, creating the group when it does not exist.
     ///
+    /// **Importing is idempotent per name.** A group holds at most one strategy of a given name,
+    /// because the name is how the user selects one (`nekotui zapret enable general-alt9`); when the
+    /// group already holds that name the row is rewritten and
+    /// [`ZapretImportOutcome::replaced`] is `true`. Re-importing a release therefore updates the
+    /// catalog instead of doubling it — the failure this rule exists to prevent is a group of 44
+    /// rows holding 22 names, in which no strategy can be named at all.
+    ///
     /// # Errors
     ///
     /// * [`ErrorCode::InvalidArgument`] when the buffer is not a recognisable zapret strategy, or
@@ -428,11 +494,18 @@ impl ZapretService {
             .unwrap_or_else(|| DEFAULT_GROUP.to_owned());
         let (group_id, group_created) = self.ensure_group(&group_name).await?;
         let (spec, warnings) = self.convert(request)?;
+        let stored = self
+            .db
+            .zapret_insert(group_id, spec.clone(), provenance_of(request))
+            .await?;
         let outcome = ZapretImportOutcome {
-            id: spec.id,
+            // The row's id, not the converter's: on a replacement they differ, and the row is what
+            // every other command addresses.
+            id: stored.id,
             group_id,
             group_name,
             group_created,
+            replaced: stored.replaced,
             source_file: request.source_file.clone(),
             name: spec.name.clone(),
             tier: spec.capability_tier(),
@@ -443,9 +516,6 @@ impl ZapretService {
                 .collect(),
             warnings,
         };
-        self.db
-            .zapret_insert(group_id, spec, provenance_of(request))
-            .await?;
         Ok(outcome)
     }
 
@@ -817,6 +887,16 @@ impl ZapretService {
         Ok(report)
     }
 
+    /// What a report from [`Self::test`] was measured with.
+    ///
+    /// Exposed so a caller that has to *describe* a report can do so from the configuration that
+    /// actually ran rather than from a copy of the defaults — a second source of truth for the
+    /// budget is exactly how a report ends up claiming a number the probe never used.
+    #[must_use]
+    pub const fn test_config(&self) -> &ZapretTestConfig {
+        self.tester.config()
+    }
+
     /// The rate-limit window still covering `selector`, for a caller that wants to show a countdown.
     ///
     /// # Errors
@@ -986,6 +1066,22 @@ pub const fn host_engine() -> RawEngineKind {
 mod tests {
     use super::*;
 
+    /// A catalog row for the report tests. Only the fields the reports read are interesting, and a
+    /// fresh id per call is what makes "two rows, one name" expressible at all.
+    fn summary(name: &str) -> ZapretStrategySummary {
+        ZapretStrategySummary {
+            id: ZapretStrategyId::new(),
+            group_id: GroupId::new(),
+            name: name.to_owned(),
+            tier: CapabilityTier::RawRequired,
+            platforms: PlatformMask::ALL,
+            active: false,
+            last_test: None,
+            last_test_at_ms: None,
+            update_rev: 1,
+        }
+    }
+
     /// The default group is a name a user can predict, and it is not a reserved word anywhere else.
     #[test]
     fn the_default_group_is_stable() {
@@ -1108,17 +1204,7 @@ mod tests {
         let empty = ZapretCatalog::default();
         assert!(empty.is_empty());
         assert_eq!(empty.strategy_count(), 0);
-        let summary = |name: &str| ZapretStrategySummary {
-            id: ZapretStrategyId::new(),
-            group_id: GroupId::new(),
-            name: name.to_owned(),
-            tier: CapabilityTier::RawRequired,
-            platforms: PlatformMask::ALL,
-            active: false,
-            last_test: None,
-            last_test_at_ms: None,
-            update_rev: 1,
-        };
+        assert!(empty.duplicated_names().is_empty());
         let catalog = ZapretCatalog {
             groups: vec![
                 ZapretGroup {
@@ -1136,5 +1222,69 @@ mod tests {
         assert!(!catalog.is_empty());
         assert_eq!(catalog.strategy_count(), 3);
         assert_eq!(catalog.strategies().len(), 3);
+        assert!(catalog.duplicated_names().is_empty());
+    }
+
+    /// A duplicated name is reported once, in first-appearance order, and the scope is the whole
+    /// catalog — which is the scope `resolve` searches.
+    #[test]
+    fn a_name_held_twice_is_reported_once_across_the_whole_catalog() {
+        let catalog = ZapretCatalog {
+            groups: vec![
+                ZapretGroup {
+                    id: GroupId::new(),
+                    name: "zapret".to_owned(),
+                    // The shape a pre-idempotence import left behind: the corpus twice over.
+                    strategies: vec![
+                        summary("general"),
+                        summary("general-alt9"),
+                        summary("general"),
+                        summary("general-alt9"),
+                        summary("general"),
+                    ],
+                },
+                ZapretGroup {
+                    id: GroupId::new(),
+                    name: "mine".to_owned(),
+                    // A *different* group holding one of the same names is ambiguous too, because
+                    // `resolve` does not know about groups.
+                    strategies: vec![summary("general"), summary("only-here")],
+                },
+            ],
+        };
+        assert_eq!(catalog.duplicated_names(), ["general", "general-alt9"]);
+    }
+
+    /// A batch reports added and replaced separately, because the two read completely differently:
+    /// `22 added` against a catalog that already held the corpus is a doubling.
+    #[test]
+    fn a_batch_separates_what_it_added_from_what_it_replaced() {
+        let outcome = |name: &str, replaced: bool| ZapretImportOutcome {
+            id: ZapretStrategyId::new(),
+            group_id: GroupId::new(),
+            group_name: "zapret".to_owned(),
+            group_created: false,
+            replaced,
+            source_file: format!("{name}.bat"),
+            name: name.to_owned(),
+            tier: CapabilityTier::RawRequired,
+            platforms: PlatformMask::MACOS_DIVERT,
+            assets: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let batch = ZapretBatchOutcome {
+            group_id: GroupId::new(),
+            group_name: "zapret".to_owned(),
+            group_created: false,
+            imported: vec![
+                outcome("general", false),
+                outcome("general-alt", true),
+                outcome("general-alt2", true),
+            ],
+            failed: Vec::new(),
+        };
+        assert_eq!(batch.total(), 3);
+        assert_eq!(batch.added(), 1);
+        assert_eq!(batch.replaced(), 2);
     }
 }

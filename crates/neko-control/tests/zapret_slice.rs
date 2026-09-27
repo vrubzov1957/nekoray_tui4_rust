@@ -171,10 +171,13 @@ async fn the_corpus_imports_into_a_zapret_group_and_reads_back() {
     }
 }
 
-/// Importing the same corpus twice does not create a second group, and does not lose the first
-/// import's rows.
+/// Importing the same corpus twice updates the catalog rather than doubling it.
+///
+/// This is the shape of a real failure: `just zapret-import` run twice used to leave a group of 44
+/// rows holding 22 names, and the next command a user types — `enable general-alt9` — was refused
+/// with `"general-alt9" names 2 strategies`. The catalog was unusable and nothing said why.
 #[tokio::test]
-async fn a_second_import_reuses_the_group() {
+async fn a_second_import_replaces_the_rows_rather_than_duplicating_them() {
     let temp = TempRoot::new("twice");
     let mut service = temp.service();
     let defaults = ZapretImportDefaults {
@@ -187,16 +190,45 @@ async fn a_second_import_reuses_the_group() {
         .await
         .expect("first import");
     assert!(first.group_created);
+    assert_eq!(first.added(), 22, "a fresh group adds every strategy");
+    assert_eq!(first.replaced(), 0);
+
     let second = service
         .import_directory(&fixtures().join("bat"), &defaults)
         .await
         .expect("second import");
     assert!(!second.group_created, "the group already existed");
     assert_eq!(second.group_id, first.group_id);
+    // The second import rewrote all 22 rows and added none. `added() == 22` here would mean the
+    // catalog doubled, which is exactly what `enable <name>` cannot survive.
+    assert_eq!(second.added(), 0, "no row is added the second time");
+    assert_eq!(second.replaced(), 22, "every row is rewritten in place");
 
     let catalog = service.catalog().await.expect("read the catalog");
     assert_eq!(catalog.groups.len(), 1, "still one group, not two");
     assert_eq!(catalog.groups[0].name, "strategies");
+    assert_eq!(
+        catalog.strategy_count(),
+        22,
+        "22 scripts, 22 strategies — not 44"
+    );
+    assert!(
+        catalog.duplicated_names().is_empty(),
+        "no name is held twice: {:?}",
+        catalog.duplicated_names()
+    );
+
+    // The rows keep their identity, which is what keeps the names resolvable.
+    for imported in &first.imported {
+        let resolved = service
+            .resolve(&imported.name)
+            .await
+            .unwrap_or_else(|error| panic!("resolve {:?}: {error:?}", imported.name));
+        assert_eq!(
+            resolved.id, imported.id,
+            "a replacement keeps the row's id, so the name still resolves to it"
+        );
+    }
 }
 
 /// A named group is refused when the name already belongs to another kind, rather than silently

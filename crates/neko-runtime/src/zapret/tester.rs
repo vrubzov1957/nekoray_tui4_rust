@@ -127,8 +127,22 @@ pub const MIN_INTERVAL_PER_STRATEGY: Duration = Duration::from_secs(60);
 /// §9.4's default `jitter` — the upper bound; the actual delay is uniform in `0..=jitter`.
 pub const JITTER: Duration = Duration::from_secs(5);
 
-/// How long one probe may take, end to end.
-pub const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long one probe may take, end to end — DNS, connect, TLS, headers and the body read.
+///
+/// **5 s is the reference tester's value, not a round number.** `Flowseal/zapret-discord-youtube`
+/// runs two suites and this probe is shaped like the second one: a `Range` request that expects a
+/// real transfer, rather than the first suite's bare `-I`. The second suite budgets
+/// `$dpiTimeoutSeconds = 5`, the first `$standardCurlTimeout = 4`, and the larger of the two is the
+/// right one here because a false "unreachable" is the failure mode this tester must not produce.
+///
+/// It is one budget for the **whole** exchange, which is what the reference's `-m` is. Its separate
+/// `--connect-timeout` is deliberately **not** mirrored, and that is a measured decision rather than
+/// an omission: `reqwest`'s `connect_timeout` also bounds the TLS handshake, because the handshake
+/// happens inside its connector, so a 3 s budget there killed a `gateway.discord.gg` handshake that
+/// normally takes 350 ms and reported a working host as cut. curl's `--connect-timeout` covers the
+/// TCP connect only, so there is no faithful way to copy the flag — and the desync this tester
+/// exists to observe is precisely what makes a handshake slow.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How many body bytes a probe asks for, as `Range: bytes=0-<this - 1>`.
 ///
@@ -136,6 +150,24 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 /// resetting after a fixed number of bytes is caught, small enough that nine probes over a metered
 /// connection are not a problem.
 pub const PROBE_RANGE_BYTES: u32 = 64 * 1024;
+
+/// How many probes may be in flight at once, when the caller does not say.
+///
+/// The reference runs every target through a runspace pool sized
+/// `min(16, max(8, ProcessorCount * 2))`, and the shape matters more than the number: the targets
+/// are independent, so running them one at a time makes the report cost the **sum** of their
+/// budgets. With [`PROBE_TIMEOUT`] at 5 s and nine targets that is 45 s of waiting for an answer
+/// that a parallel run delivers in one budget — and the reference's own endpoint list is larger
+/// still.
+///
+/// The floor of 8 is the reference's, and it is not arbitrary either: the target set is nine
+/// endpoints, so anything below that leaves part of the set queued behind another probe for no
+/// reason on a machine that has cores to spare.
+#[must_use]
+pub fn default_max_parallel() -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    cores.saturating_mul(2).clamp(8, 16)
+}
 
 /// Everything §9.4's tester is configured with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,6 +182,8 @@ pub struct ZapretTestConfig {
     pub timeout: Duration,
     /// Body bytes to request, as `Range: bytes=0-<this - 1>`.
     pub range_bytes: u32,
+    /// How many probes may be in flight at once. Zero is treated as one.
+    pub max_parallel: usize,
 }
 
 impl Default for ZapretTestConfig {
@@ -160,6 +194,7 @@ impl Default for ZapretTestConfig {
             jitter: JITTER,
             timeout: PROBE_TIMEOUT,
             range_bytes: PROBE_RANGE_BYTES,
+            max_parallel: default_max_parallel(),
         }
     }
 }
@@ -174,8 +209,17 @@ pub enum ProbeFailureKind {
     /// The peer closed the connection before a complete response arrived. This is the DPI
     /// signature the whole subsystem exists to remove, so it is classified separately from every
     /// other failure rather than being folded into "it did not work".
+    ///
+    /// A request that spent its whole budget **after** the connection was established lands here
+    /// too: that is the same thing the middlebox does, observed a different way, and it is what the
+    /// reference tester calls `LIKELY_BLOCKED`. See [`classify_reqwest_error`].
     Cut,
-    /// The request ran out of time.
+    /// The request ran out of time in a way that says nothing about the path: the peer was never
+    /// reached (that is [`Self::Connect`]), or a response arrived and its body then stalled.
+    ///
+    /// Deliberately **not** where a stalled exchange lands — a bare timeout used to be classified
+    /// here, which made "the strategy did not unblock this" indistinguishable from "this machine's
+    /// network is broken".
     Timeout,
     /// The name did not resolve.
     Dns,
@@ -470,6 +514,12 @@ impl<P: ZapretProbe> ZapretTester<P> {
     /// The first probe of a real run is delayed by a random `0..=config.jitter`; the delay is
     /// cancellable, and a cancelled run returns an empty report classified as
     /// [`TestOutcome::Unknown`] rather than inventing a verdict.
+    ///
+    /// The probes themselves run **concurrently**, up to `config.max_parallel` at a time, because
+    /// the targets are independent and running them in sequence makes the report cost the sum of
+    /// their budgets — see [`default_max_parallel`]. `buffered` is used rather than
+    /// `buffer_unordered` so the report keeps `config.targets` order: a user comparing two
+    /// strategies reads the same line in the same place.
     pub async fn test(
         &mut self,
         id: ZapretStrategyId,
@@ -486,16 +536,12 @@ impl<P: ZapretProbe> ZapretTester<P> {
         if !self.settle(cancellation).await {
             return cancelled(id);
         }
-        let mut probes = Vec::with_capacity(self.config.targets.len());
-        for target in self.config.targets.clone() {
-            if cancellation.is_cancelled() {
-                return cancelled(id);
-            }
-            let response = self
-                .probe
-                .probe(target.url, self.config.range_bytes, self.config.timeout)
-                .await;
-            probes.push(into_target_probe(target, &response));
+        let probes = self.probe_all(cancellation).await;
+        // A run cancelled part-way reports no verdict. The probes already in flight are allowed to
+        // finish rather than being dropped mid-request: dropping them would leave their connections
+        // half-closed, and one budget is the whole cost of waiting.
+        if cancellation.is_cancelled() {
+            return cancelled(id);
         }
         let outcome = overall_outcome(&probes);
         self.cache.insert(
@@ -511,6 +557,35 @@ impl<P: ZapretProbe> ZapretTester<P> {
             from_cache: false,
             probes,
         }
+    }
+
+    /// Run every target's probe, at most `max_parallel` at a time, in target order.
+    async fn probe_all(&self, cancellation: &CancellationToken) -> Vec<TargetProbe> {
+        use futures_util::StreamExt;
+
+        // `max(1)`: a configuration asking for zero concurrency means "one at a time", not "never
+        // finish". A zero would make `buffered` panic, which is not a failure a config field should
+        // be able to cause.
+        let parallel = self.config.max_parallel.max(1);
+        let targets = self.config.targets.clone();
+        let mut stream = futures_util::stream::iter(targets.into_iter().map(|target| async move {
+            if cancellation.is_cancelled() {
+                return None;
+            }
+            let response = self
+                .probe
+                .probe(target.url, self.config.range_bytes, self.config.timeout)
+                .await;
+            Some(into_target_probe(target, &response))
+        }))
+        .buffered(parallel);
+        let mut probes = Vec::with_capacity(self.config.targets.len());
+        while let Some(probe) = stream.next().await {
+            if let Some(probe) = probe {
+                probes.push(probe);
+            }
+        }
+        probes
     }
 
     /// Sleep for the jitter delay. `false` means the run was cancelled while waiting.
@@ -586,6 +661,15 @@ pub struct HttpsProbe {
 }
 
 impl HttpsProbe {
+    /// What a real probe is, in one line, for a report that has to be read honestly.
+    ///
+    /// The TLS stack is named because it is load-bearing and not visible from a report: the desync
+    /// a raw-tier strategy applies is tuned against a browser's `ClientHello`, and a client whose
+    /// handshake differs can be blocked where a browser is not. A verdict from this probe is a
+    /// verdict about *this* client, and saying so is cheaper than letting a user conclude that the
+    /// strategy is broken. See `docs/architecture/zapret-open-work.md` §3.1.
+    pub const DESCRIPTION: &'static str = "rustls TLS client, HTTP/1.1";
+
     /// Build the probe's HTTP client.
     ///
     /// Two settings are load-bearing and neither is the default:
@@ -593,9 +677,13 @@ impl HttpsProbe {
     /// * `no_proxy()`. `reqwest` honours `HTTP_PROXY`/`HTTPS_PROXY` from the environment, and this
     ///   tester measures the *machine's* datapath — the one a raw-tier strategy rewrites. A probe
     ///   that quietly travelled through a proxy would report the proxy's health and call it the
-    ///   strategy's.
+    ///   strategy's. This is not hypothetical: a developer shell routinely has `HTTPS_PROXY` set,
+    ///   and every `curl` run from it then reports a fully blocked machine as healthy.
     /// * a bounded redirect policy. Following redirects is fine (a target may legitimately answer
     ///   `301`), but an unbounded chain would turn one probe into an unbounded number of requests.
+    ///
+    /// There is deliberately **no `connect_timeout`**; see [`PROBE_TIMEOUT`] for the measurement
+    /// that decided it.
     ///
     /// # Errors
     ///
@@ -631,14 +719,18 @@ impl ZapretProbe for HttpsProbe {
             Ok(response) => response,
             Err(error) => {
                 let kind = classify_reqwest_error(&error);
-                return ProbeResponse::failed(kind, error.to_string(), started.elapsed());
+                return ProbeResponse::failed(kind, error_chain(&error), started.elapsed());
             }
         };
         let status = response.status().as_u16();
-        // The body is drained up to the requested range, inside the same budget as the request, so
-        // a peer that answers the head and then stalls is a failure rather than a hang.
+        // The body is drained inside what is **left** of the budget, not inside a fresh one. The
+        // reference tester spells this with curl's `-m`, which covers the whole transfer; giving the
+        // body its own full budget would make one probe cost twice the documented `timeout`, and
+        // that number is what §9.4 and the UI both reason about. A peer that answers the head and
+        // then stalls is still a failure rather than a hang — it just has less time to recover.
+        let remaining = timeout.saturating_sub(started.elapsed());
         let read = tokio::time::timeout(
-            timeout,
+            remaining,
             drain(response, u64::from(range_bytes.saturating_add(1))),
         )
         .await;
@@ -647,6 +739,9 @@ impl ZapretProbe for HttpsProbe {
             Ok(Err(error)) => {
                 ProbeResponse::failed(ProbeFailureKind::Cut, error.to_string(), started.elapsed())
             }
+            // A response arrived and *then* stopped, so bytes did cross the connection. That is not
+            // the "nothing is being desynchronised" case this tester separates out, and the
+            // reference does not call it blocked either: its rule requires a zero-byte download.
             Err(_) => ProbeResponse::failed(
                 ProbeFailureKind::Timeout,
                 "the response body did not finish within the probe budget",
@@ -674,39 +769,110 @@ async fn drain(response: reqwest::Response, limit: u64) -> Result<u64, reqwest::
 
 /// Decide whether a transport error is the DPI signature or something else.
 ///
-/// `reqwest`'s error type exposes predicates for the cases it can classify — a timeout, a connect
-/// failure — and nothing for "the peer hung up mid-response", which is precisely the interesting
-/// one. That case therefore falls to a substring match on the transport's own message, which is
-/// ugly and is the reason this function exists in one place instead of being inlined: when
-/// `reqwest` grows a predicate for it, this is the only thing that changes.
+/// This reads the transport's **own words** rather than trusting `reqwest`'s predicates, and the
+/// reason is measured rather than assumed:
+///
+/// * `reqwest::Error::is_connect()` cannot separate the two cases this function exists to separate.
+///   `reqwest` folds connection establishment — including the TLS handshake — into its connector, so
+///   a DPI middlebox that accepts the TCP connection and then swallows the `ClientHello` reports a
+///   *connect* error, exactly like a host that never answered. Measured on the reference machine:
+///   `https://www.youtube.com` (blocked) and `https://10.255.255.1` (black-holed) both answer
+///   `is_timeout() == true` and `is_connect() == true`.
+/// * What separates the cases this function *can* separate is the connector's own marker. A refused
+///   connect leaves `client error (Connect): tcp connect error: Connection refused (os error 61)`,
+///   and a name that does not resolve leaves `… dns error: failed to lookup address information …`.
+/// * A blocked host leaves `client error (Connect): operation timed out` — no marker, because the
+///   socket *was* established and it was the exchange that stalled.
+///
+/// That last case is the reference tester's `LIKELY_BLOCKED` — its rule is "bytes went out, nothing
+/// came back, and the whole budget was spent" — and it is the single most useful thing this
+/// classifier can report, because it is the difference between "this strategy did not unblock the
+/// target" and "this machine has no usable network".
+///
+/// **Known limit.** A connect that *hangs* rather than being refused leaves no marker either, so it
+/// lands in [`ProbeFailureKind::Cut`] beside a blocked host. Making it distinguishable needs a
+/// connect budget, and that was tried and reverted: `reqwest`'s budget also covers the handshake, so
+/// 3 s turned a `gateway.discord.gg` handshake that normally takes 350 ms into a reported cut. A
+/// slow handshake and a blocked one are not separable on this path, because the desync is what makes
+/// the handshake slow in the first place. See [`PROBE_TIMEOUT`].
+///
+/// A substring match is ugly, and it is the reason this lives in one function instead of being
+/// inlined: when `reqwest` grows a predicate that separates these, this is the only thing that
+/// changes. The strings above are captured from real runs and are pinned by
+/// [`tests::the_connectors_own_words_separate_a_blocked_path_from_a_dead_one`].
 fn classify_reqwest_error(error: &reqwest::Error) -> ProbeFailureKind {
-    if error.is_timeout() {
-        return ProbeFailureKind::Timeout;
+    classify_transport_error(&error_chain(error), error.is_timeout())
+}
+
+/// [`classify_reqwest_error`]'s rule, over the transport's own words.
+///
+/// Split out because `reqwest::Error` cannot be constructed outside `reqwest`, so a rule that read
+/// the error directly could only ever be exercised by a real request — and the interesting cases are
+/// a blocked host, a black-holed address and a DNS failure, which no gate can produce. Over the text
+/// and a timeout flag, the rule is a pure function of two values that were captured from real runs.
+fn classify_transport_error(text: &str, timed_out: bool) -> ProbeFailureKind {
+    let text = text.to_lowercase();
+    if text.contains("dns error") || text.contains("failed to lookup") {
+        return ProbeFailureKind::Dns;
     }
-    if error.is_connect() {
-        let text = error.to_string().to_lowercase();
-        return if text.contains("dns") || text.contains("resolve") || text.contains("name") {
-            ProbeFailureKind::Dns
-        } else {
-            ProbeFailureKind::Connect
-        };
+    // Checked before the timeout branch: a connect that timed out is a *timeout* by `reqwest`'s own
+    // reckoning, and calling it a cut would report a dead host as a blocked one.
+    if CONNECT_FAILURE_MARKERS
+        .iter()
+        .any(|needle| text.contains(needle))
+    {
+        return ProbeFailureKind::Connect;
     }
-    let text = error.to_string().to_lowercase();
-    let cut = [
-        "end of file",
-        "unexpected eof",
-        "connection reset",
-        "connection closed",
-        "broken pipe",
-        "incomplete message",
-        "peer closed",
-    ]
-    .iter()
-    .any(|needle| text.contains(needle));
-    if cut {
+    if timed_out {
+        // A connection was established and the exchange stalled for the whole budget. This is the
+        // DPI signature; see the doc comment.
+        return ProbeFailureKind::Cut;
+    }
+    if CUT_MARKERS.iter().any(|needle| text.contains(needle)) {
         return ProbeFailureKind::Cut;
     }
     ProbeFailureKind::Other
+}
+
+/// What the connector leaves behind when the peer was never reached.
+///
+/// `tcp connect error` is the marker that matters and the one `CONNECT_TIMEOUT` exists to produce;
+/// the rest are the connector's own spellings for the same outcome on other hosts.
+const CONNECT_FAILURE_MARKERS: &[&str] = &[
+    "tcp connect error",
+    "connection refused",
+    "network is unreachable",
+    "no route to host",
+];
+
+/// What a connection that *was* established leaves behind when the peer hangs up mid-response.
+const CUT_MARKERS: &[&str] = &[
+    "end of file",
+    "unexpected eof",
+    "connection reset",
+    "connection closed",
+    "broken pipe",
+    "incomplete message",
+    "peer closed",
+];
+
+/// The cause chain of `error`, flattened onto one line.
+///
+/// `reqwest::Error`'s `Display` is only `error sending request for url (…)` — it names no phase and
+/// no reason, and the reason lives in `source()`. A report built from `Display` alone cannot be
+/// diagnosed: the three failures a user most needs to tell apart (a timeout, a refused connect and
+/// a DNS failure) all render as that one sentence.
+fn error_chain(error: &reqwest::Error) -> String {
+    let mut parts = Vec::new();
+    let mut source = std::error::Error::source(error);
+    while let Some(next) = source {
+        parts.push(next.to_string());
+        source = next.source();
+    }
+    if parts.is_empty() {
+        return error.to_string();
+    }
+    parts.join(": ")
 }
 
 #[cfg(test)]
@@ -756,6 +922,35 @@ mod tests {
         }
     }
 
+    /// A probe that records how many requests were in flight at once.
+    ///
+    /// It yields to the runtime between the counter's two halves rather than sleeping, so the test
+    /// measures the *tester's* scheduling and not the host's timer resolution: with the probes run in
+    /// sequence the counter can never exceed one, and with `buffered(n)` it reaches exactly `n`.
+    #[derive(Default)]
+    struct ConcurrencyProbe {
+        in_flight: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ConcurrencyProbe {
+        fn peak(&self) -> usize {
+            self.peak.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl ZapretProbe for ConcurrencyProbe {
+        async fn probe(&self, _url: &str, _range_bytes: u32, _timeout: Duration) -> ProbeResponse {
+            use std::sync::atomic::Ordering;
+
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            answered()
+        }
+    }
+
     fn config(targets: usize) -> ZapretTestConfig {
         ZapretTestConfig {
             targets: MVP_TARGETS.iter().take(targets).copied().collect(),
@@ -765,6 +960,10 @@ mod tests {
             jitter: Duration::ZERO,
             timeout: Duration::from_millis(50),
             range_bytes: 1024,
+            // One at a time unless a test says otherwise, so a scripted probe's scripted order is
+            // the order the probes are issued in. Concurrency is exercised deliberately by
+            // `probes_run_concurrently_up_to_the_configured_limit`.
+            max_parallel: 1,
         }
     }
 
@@ -912,6 +1111,135 @@ mod tests {
         assert_eq!(tester.probe.calls(), 0);
     }
 
+    /// The classifier's rule, against the strings real runs actually produce.
+    ///
+    /// Every literal below was captured from a run on the reference machine. The last two are the
+    /// pair this function exists for, and the last one is also its known limit.
+    #[test]
+    fn the_connectors_own_words_separate_a_blocked_path_from_a_dead_one() {
+        // A refused connect: the peer answered, and said no.
+        assert_eq!(
+            classify_transport_error(
+                "client error (Connect): tcp connect error: Connection refused (os error 61)",
+                false,
+            ),
+            ProbeFailureKind::Connect
+        );
+        // A name that does not resolve.
+        assert_eq!(
+            classify_transport_error(
+                "client error (Connect): dns error: failed to lookup address information: \
+                 nodename nor servname provided, or not known",
+                false,
+            ),
+            ProbeFailureKind::Dns
+        );
+        // A black-holed network, which the connector names directly rather than timing out.
+        assert_eq!(
+            classify_transport_error("client error (Connect): no route to host", true),
+            ProbeFailureKind::Connect
+        );
+        // A blocked host: the socket was established and the exchange stalled for the whole budget.
+        // This is the DPI signature and the reference's `LIKELY_BLOCKED`.
+        assert_eq!(
+            classify_transport_error("client error (Connect): operation timed out", true),
+            ProbeFailureKind::Cut
+        );
+        // A connect that *hangs* leaves the same chain, so it lands in `Cut` too. That is the
+        // accepted cost of having no connect budget — see the function's doc comment for the
+        // measurement that made a budget worse than this imprecision.
+        assert_eq!(
+            classify_transport_error("client error (Connect): operation timed out", true),
+            ProbeFailureKind::Cut
+        );
+        // The peer hung up mid-response, without a timeout being involved at all.
+        assert_eq!(
+            classify_transport_error("connection closed before message completed", false),
+            ProbeFailureKind::Cut
+        );
+        // Anything else the transport says, when it is not a timeout either.
+        assert_eq!(
+            classify_transport_error("something nobody has seen before", false),
+            ProbeFailureKind::Other
+        );
+    }
+
+    /// A stalled exchange after the headers is a timeout, and it never reaches the classifier.
+    ///
+    /// Worth pinning because it is the one case the rule above deliberately does *not* cover: a body
+    /// that stops part-way has already delivered bytes, so calling it a cut would overstate what is
+    /// known. `HttpsProbe::probe` builds that verdict itself, from the drain phase, and this asserts
+    /// the two agree rather than drifting apart.
+    #[test]
+    fn a_stalled_body_is_a_timeout_rather_than_a_cut() {
+        let response = ProbeResponse::failed(
+            ProbeFailureKind::Timeout,
+            "the response body did not finish within the probe budget",
+            Duration::from_secs(5),
+        );
+        assert_eq!(classify(&response), ProbeOutcome::Failed);
+    }
+
+    /// A timed-out exchange is a cut, and that is what turns "no network" into "blocked".
+    ///
+    /// The verdict is the point: with every endpoint stalling, `Error` claims the machine has no
+    /// usable network while `Unreachable` says the traffic is being interfered with. Only the second
+    /// is true on a machine whose targets are DPI-blocked, which is the machine this whole subsystem
+    /// exists for.
+    #[test]
+    fn a_fully_blocked_target_set_is_unreachable_rather_than_an_error() {
+        let probes: Vec<TargetProbe> = MVP_TARGETS
+            .iter()
+            .take(3)
+            .map(|target| TargetProbe {
+                target: *target,
+                outcome: classify(&ProbeResponse::failed(
+                    ProbeFailureKind::Cut,
+                    "client error (Connect): operation timed out",
+                    Duration::from_secs(5),
+                )),
+                status: None,
+                bytes: 0,
+                elapsed_ms: 5000,
+                detail: None,
+            })
+            .collect();
+        assert_eq!(overall_outcome(&probes), TestOutcome::Unreachable);
+    }
+
+    /// Concurrency is bounded by the configuration and the report keeps target order.
+    #[tokio::test]
+    async fn probes_run_concurrently_up_to_the_configured_limit() {
+        let probe = ConcurrencyProbe::default();
+        let mut config = config(MVP_TARGETS.len());
+        config.max_parallel = 3;
+        let mut tester = ZapretTester::new(probe, config);
+        let report = tester
+            .test(ZapretStrategyId::new(), &CancellationToken::new())
+            .await;
+
+        assert_eq!(report.probes.len(), MVP_TARGETS.len());
+        // Sequential would be 1; unbounded would be the whole target set.
+        assert_eq!(tester.probe.peak(), 3);
+        // `buffered` preserves order, and a report is read line by line against the target list.
+        let keys: Vec<&str> = report.probes.iter().map(|probe| probe.target.key).collect();
+        let expected: Vec<&str> = MVP_TARGETS.iter().map(|target| target.key).collect();
+        assert_eq!(keys, expected);
+    }
+
+    /// A configuration asking for zero concurrency means "one at a time", not "never finish".
+    #[tokio::test]
+    async fn a_zero_parallel_limit_still_runs_every_probe() {
+        let mut config = config(3);
+        config.max_parallel = 0;
+        let mut tester = ZapretTester::new(ConcurrencyProbe::default(), config);
+        let report = tester
+            .test(ZapretStrategyId::new(), &CancellationToken::new())
+            .await;
+        assert_eq!(report.probes.len(), 3);
+        assert_eq!(tester.probe.peak(), 1);
+    }
+
     /// Jitter stays inside `0..=jitter`, and a zero jitter costs nothing.
     #[test]
     fn jitter_stays_within_its_bound() {
@@ -930,11 +1258,23 @@ mod tests {
         assert_eq!(config.min_interval_per_strategy, Duration::from_secs(60));
         assert_eq!(config.jitter, Duration::from_secs(5));
         assert_eq!(config.range_bytes, 64 * 1024);
+        assert_eq!(config.timeout, Duration::from_secs(5));
         let groups: Vec<&str> = config.targets.iter().map(|target| target.group).collect();
         assert!(groups.contains(&"YouTube"));
         assert!(groups.contains(&"Discord"));
         // A control group is part of the design: a target blocked by an unrelated policy would make
         // the report lie in the other direction.
         assert!(groups.contains(&"Google"));
+    }
+
+    /// The concurrency bound is the reference's, and it is at least the size of the target set.
+    #[test]
+    fn the_default_parallelism_covers_the_target_set() {
+        let parallel = default_max_parallel();
+        assert!((8..=16).contains(&parallel), "{parallel}");
+        assert!(
+            parallel >= MVP_TARGETS.len().min(16),
+            "a target set this small should not queue behind itself: {parallel}"
+        );
     }
 }

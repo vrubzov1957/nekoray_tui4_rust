@@ -247,6 +247,33 @@ pub fn status_at(plist_path: &Path, socket_path: &Path) -> DaemonStatus {
     }
 }
 
+/// The program the **installed** daemon job runs, as the plist on disk records it.
+///
+/// The question this answers is "which build installed the job here?", and the plist is the right
+/// place to read it: it is the file a future `launchctl bootstrap` will read, and reading the system
+/// domain through `launchctl print` would need root.
+///
+/// It is *not* the same question as "which daemon is running". Replacing a plist under an
+/// already-loaded label does not change the loaded job — launchd keeps the program it started until
+/// the job is booted out and bootstrapped again — so a machine can hold one build's plist and
+/// another build's process. That divergence is precisely what a caller must be able to see, which is
+/// why this reports what the file says and leaves the comparison to the caller.
+///
+/// `None` means the answer is unknown: the plist is absent, unreadable, or carries no `Program` key.
+/// A diagnostic must report that as unknown rather than as a match.
+#[must_use]
+pub fn installed_program(paths: &ZapretSystemPaths) -> Option<PathBuf> {
+    installed_program_at(&paths.plist_path)
+}
+
+/// [`installed_program`] over an explicit path, so the parse can be tested without the real system
+/// locations.
+#[must_use]
+pub fn installed_program_at(plist_path: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(plist_path).ok()?;
+    plist_string(&text, "Program").map(PathBuf::from)
+}
+
 /// A pre-existing `zapret-for-mac` installation was detected (§9.5).
 ///
 /// Informational only: it is neither an error nor a reason to block, because our label, socket,
@@ -666,6 +693,56 @@ fn escape(value: &str) -> String {
     out
 }
 
+/// The value of a `<key>KEY</key>` / `<string>…</string>` pair in a plist **we** rendered.
+///
+/// Deliberately a text scan rather than a plist parser. The only plists this ever reads are the ones
+/// [`daemon_plist_xml`] and [`guard_plist_xml`] write, whose shape is fixed and whose keys are one
+/// per line, so a dependency that parses arbitrary plists would buy nothing. Anything it cannot read
+/// — a binary plist, a file somebody hand-wrote — answers `None`, and every caller reports that as
+/// "unknown" rather than as a match.
+///
+/// Matching on `<key>Program</key>` and not on `Program` alone is what keeps it from reading
+/// `ProgramArguments`, whose value is an array rather than a string.
+fn plist_string(text: &str, key: &str) -> Option<String> {
+    let (_, rest) = text.split_once(&format!("<key>{key}</key>"))?;
+    let (_, rest) = rest.trim_start().split_once("<string>")?;
+    let (value, _) = rest.split_once("</string>")?;
+    Some(unescape(value))
+}
+
+/// Reverse [`escape`], so a path containing `&` or a quote reads back as itself.
+fn unescape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(index) = rest.find('&') {
+        out.push_str(&rest[..index]);
+        rest = &rest[index..];
+        let entity = [
+            ("&amp;", '&'),
+            ("&lt;", '<'),
+            ("&gt;", '>'),
+            ("&quot;", '"'),
+            ("&apos;", '\''),
+        ]
+        .into_iter()
+        .find(|(text, _)| rest.starts_with(text));
+        match entity {
+            Some((text, ch)) => {
+                out.push(ch);
+                rest = &rest[text.len()..];
+            }
+            // An `&` that begins no entity we emit is kept as itself: mangling text we did not
+            // escape would be worse than reading it literally.
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn bootstrap_step(plist: &Path) -> DaemonStep {
     DaemonStep {
         what: BOOTSTRAP_STEP,
@@ -788,6 +865,15 @@ mod tests {
             std::fs::create_dir_all(parent).expect("parent");
         }
         std::fs::write(path, b"<plist/>").expect("write");
+    }
+
+    /// Write `contents` to `path`, creating any missing parents — as [`touch`], for a plist whose
+    /// bytes the test needs to control.
+    fn write_file(path: &Path, contents: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("parent");
+        }
+        std::fs::write(path, contents).expect("write");
     }
 
     #[test]
@@ -1025,6 +1111,61 @@ mod tests {
         let p = paths(&root);
         let error = daemon_plist_xml(Path::new("zapretd"), &p).expect_err("must refuse");
         assert_eq!(error.code, ErrorCode::InvalidArgument);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_installed_jobs_program_is_read_back_out_of_the_rendered_plist() {
+        // The round trip is the whole contract: a diagnostic can only say "the installed job runs
+        // *this* build's engine" if what it reads back is what the renderer wrote.
+        let root = scratch("installed-program");
+        let p = paths(&root);
+        let program = Path::new("/usr/local/libexec/nekotui-zapretd");
+        let xml = daemon_plist_xml(program, &p).expect("render");
+        write_file(&p.plist_path, &xml);
+        assert_eq!(installed_program(&p), Some(program.to_path_buf()));
+
+        // `ProgramArguments` begins with the same path and is an array, so a scan that matched
+        // `Program` without its closing tag would find the wrong thing — or nothing.
+        assert!(installed_program_at(&p.plist_path).is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_unreadable_or_foreign_plist_answers_unknown_rather_than_matching() {
+        // "I cannot tell" must never be reported as a match: a diagnostic that claimed the installed
+        // job runs this build's engine on the strength of a file it could not parse would hide the
+        // exact divergence it exists to show.
+        let root = scratch("unknown-program");
+        assert_eq!(installed_program_at(&root.join("absent.plist")), None);
+
+        let foreign = root.join("foreign.plist");
+        write_file(
+            &foreign,
+            "<?xml version=\"1.0\"?><plist><dict></dict></plist>\n",
+        );
+        assert_eq!(installed_program_at(&foreign), None);
+
+        // A binary plist is not something this reads; it answers `None` instead of guessing.
+        let binary = root.join("binary.plist");
+        std::fs::write(&binary, [0x62_u8, 0x70, 0x6c, 0x69, 0x73, 0x74, 0x30, 0x30])
+            .expect("write");
+        assert_eq!(installed_program_at(&binary), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_path_with_metacharacters_survives_the_round_trip() {
+        // The renderer escapes; the reader has to unescape, or a program path containing `&` would be
+        // reported as a different path and read as "another build installed this".
+        let root = scratch("round-trip");
+        let p = paths(&root);
+        let program = Path::new("/Users/dev/a&b/\"c\"/<d>/zapretd");
+        let xml = daemon_plist_xml(program, &p).expect("render");
+        write_file(&p.plist_path, &xml);
+        assert_eq!(installed_program(&p), Some(program.to_path_buf()));
         let _ = std::fs::remove_dir_all(&root);
     }
 

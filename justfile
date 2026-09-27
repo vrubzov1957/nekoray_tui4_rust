@@ -56,6 +56,18 @@ zapret-engine-macos:
 # lets one recipe be correct on all three platforms without branching on `uname`.
 zapret_env := "NEKOTUI_ZAPRET_NFQWS=target/nekotui-tools/bin/nfqws NEKOTUI_ZAPRET_WINWS=target/nekotui-tools/bin/winws.exe NEKOTUI_ZAPRET_ZAPRETD=target/nekotui-tools/bin/zapretd"
 
+# The proxy binaries, which the *runtime* needs because it owns every plane.
+#
+# These are separate from `zapret_env` because they answer a different question — not "where is the
+# raw-tier engine" but "where is the runtime's own engine" — and they are set for every zapret
+# subcommand rather than only for `enable`/`stop`, which are the two that spawn a runtime. A recipe
+# that set them per-command would fail with "sing-box not found" on exactly the commands that need
+# them and work everywhere else, which is how this went wrong once already.
+proxy_env := "NEKOTUI_SING_BOX=target/nekotui-tools/bin/sing-box NEKOTUI_XRAY=target/nekotui-tools/bin/xray"
+
+# Everything a dev-mode `nekotui zapret` invocation could need, for every subcommand.
+zapret_cli_env := zapret_env + " " + proxy_env
+
 # One command for the whole dev environment: fetch this host's engine, then report what the product
 # makes of it. Idempotent — both halves are cached and cheap on a second run.
 zapret-setup: zapret-engines
@@ -66,7 +78,7 @@ zapret-setup: zapret-engines
 # engines, and on macOS whether our launchd daemon is up. Read-only and unprivileged — it is the
 # "why can't I enable a strategy?" answer, and the same report a packaged install can produce.
 zapret-status:
-    NEKOTUI_HOME=target/dev-home {{zapret_env}} cargo run -p nekotui --locked -- zapret status
+    NEKOTUI_HOME=target/dev-home {{zapret_cli_env}} cargo run -p nekotui --locked -- zapret status
 
 # Import the committed strategy corpus into the `zapret` group.
 #
@@ -74,31 +86,35 @@ zapret-status:
 # each payload serves every strategy that names it. The three `*-user.txt` lists the corpus does not
 # hold are created by the import itself, exactly as upstream's `service.bat` does on first run — the
 # upstream release does not ship them either, and without them all 22 strategies are refused.
+#
+# Needs no sing-box: importing writes the database and the asset catalog, never the engine.
 zapret-import:
-    NEKOTUI_HOME=target/dev-home {{zapret_env}} cargo run -p nekotui --locked -- zapret import fixtures/zapret/bat --assets fixtures/zapret/assets --tag 1.10.3
+    NEKOTUI_HOME=target/dev-home {{zapret_cli_env}} cargo run -p nekotui --locked -- zapret import fixtures/zapret/bat --assets fixtures/zapret/assets --tag 1.10.3
 
 # Every strategy in the catalog, with the active one marked `*`.
 zapret-list:
-    NEKOTUI_HOME=target/dev-home {{zapret_env}} cargo run -p nekotui --locked -- zapret list
+    NEKOTUI_HOME=target/dev-home {{zapret_cli_env}} cargo run -p nekotui --locked -- zapret list
 
 # Bring one strategy up. `--no-wait` because on macOS the engine is a launchd daemon that outlives
 # this command; on Linux drop it, so the `nfqws` child and its nftables rule go away with the process.
+#
+# This one DOES need the proxy binaries: it spawns the runtime.
 zapret-enable strategy:
-    NEKOTUI_HOME=target/dev-home {{zapret_env}} cargo run -p nekotui --locked -- zapret enable "{{strategy}}" --no-wait
+    NEKOTUI_HOME=target/dev-home {{zapret_cli_env}} cargo run -p nekotui --locked -- zapret enable "{{strategy}}" --no-wait
 
 # Take the raw tier down. Safe when nothing was running, so it is the right first move when a previous
-# run left the engine up.
+# run left the engine up. Spawns the runtime, so it needs the proxy binaries too.
 zapret-stop:
-    NEKOTUI_HOME=target/dev-home {{zapret_env}} cargo run -p nekotui --locked -- zapret stop
+    NEKOTUI_HOME=target/dev-home {{zapret_cli_env}} cargo run -p nekotui --locked -- zapret stop
 
 # Probe the endpoints a strategy exists to unblock (handbook §9.4). No argument tests the active
 # strategy. Exits non-zero when the strategy is unreachable, so it can drive a loop over the catalog.
 zapret-test strategy="":
-    NEKOTUI_HOME=target/dev-home {{zapret_env}} cargo run -p nekotui --locked -- zapret test {{strategy}}
+    NEKOTUI_HOME=target/dev-home {{zapret_cli_env}} cargo run -p nekotui --locked -- zapret test {{strategy}}
 
 # How this platform captures traffic, and whether it is capturing now.
 zapret-capture:
-    NEKOTUI_HOME=target/dev-home {{zapret_env}} cargo run -p nekotui --locked -- zapret capture
+    NEKOTUI_HOME=target/dev-home {{zapret_cli_env}} cargo run -p nekotui --locked -- zapret capture
 
 # The unprivileged half of the end-to-end flow: fetch this host's engine, import the corpus, read it
 # back, report capture. Stops short of `enable`, which is the step that asks for privilege — the
@@ -113,7 +129,7 @@ zapret-e2e: zapret-engines
 # install. The engine is looked up as a dev override only because `target/debug/bin/` has none;
 # `just zapret-setup` is what puts the bytes where this points.
 zapret-dev: upstreams zapret-engines
-    NEKOTUI_HOME=target/dev-home {{zapret_env}} sh scripts/run-dev.sh
+    NEKOTUI_HOME=target/dev-home {{zapret_cli_env}} sh scripts/run-dev.sh
 
 # Remove the engines `zapret-setup` fetched, so the "engine is absent" path can be exercised.
 #
