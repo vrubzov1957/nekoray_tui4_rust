@@ -100,6 +100,38 @@ pub enum CompileTarget {
 }
 
 impl CompileTarget {
+    /// The target this build compiles for (ADR-0027 decision 2: one engine per build).
+    ///
+    /// This is the **only** place the platform picks a target, and it exists because the choice is
+    /// otherwise invisible: [`compile`] takes the target as a parameter, so a caller that guessed
+    /// would fail with "engine unavailable" — which reads as a missing file rather than as a wrong
+    /// target. Pairing the answer with [`crate::zapret::host::HostEngine`] makes the two halves of
+    /// that decision one decision; `host`'s own tests assert they agree.
+    ///
+    /// It deliberately does **not** consult whether an engine is actually installed. On Windows this
+    /// answers [`Self::WinwsArgv`] while `HostEngine` still refuses with bootstrap step Z5, and that
+    /// pairing is correct: the target is known and the *engine* is what is missing, so the error
+    /// names the step that will add it instead of blaming the target.
+    ///
+    /// The arms mirror `HostEngine`'s exactly, including the "not Linux, not macOS" one that stands
+    /// in for the Z5 platform. A platform outside that set cannot reach this answer: `HostEngine`
+    /// refuses to be constructed there before any target is used.
+    #[must_use]
+    pub const fn host() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self::NfqwsArgv
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Self::ZapretdToml
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            Self::WinwsArgv
+        }
+    }
+
     /// The engine this target feeds.
     ///
     /// The correspondence is 1:1 by decision, not by coincidence (ADR-0027): a target that did not
@@ -2333,6 +2365,25 @@ mod tests {
         assert!(CompileTarget::WinwsArgv.is_argv());
         assert!(CompileTarget::NfqwsArgv.is_argv());
         assert!(!CompileTarget::ZapretdToml.is_argv());
+    }
+
+    #[test]
+    fn the_host_target_is_the_one_this_platform_compiles_for() {
+        // `host` is the only place the platform picks a target, so it is pinned here rather than
+        // inferred. This duplicates the `cfg!` chain on purpose: it fails if `host` and the
+        // platform disagree, which is the whole risk of writing the mapping in two shapes.
+        //
+        // `host`'s answer is *not* a claim that an engine is installed — on Windows it is
+        // `WinwsArgv` while the host engine still refuses with bootstrap step Z5. `zapret::host`
+        // asserts the other half of the pairing (target -> engine).
+        let expected = if cfg!(target_os = "linux") {
+            CompileTarget::NfqwsArgv
+        } else if cfg!(target_os = "macos") {
+            CompileTarget::ZapretdToml
+        } else {
+            CompileTarget::WinwsArgv
+        };
+        assert_eq!(CompileTarget::host(), expected);
     }
 
     #[test]

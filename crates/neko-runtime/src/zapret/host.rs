@@ -352,7 +352,7 @@ mod pending {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
-    use crate::zapret::ZapretEngineInfo;
+    use crate::zapret::{CompileTarget, ZapretEngineInfo};
     use neko_domain::{ErrorCode, PublicError};
     use std::path::PathBuf;
 
@@ -459,6 +459,25 @@ mod tests {
         assert_eq!(
             engine.socket_path(),
             std::path::Path::new("/var/run/nekotui-zapretd.sock")
+        );
+    }
+
+    /// The hinge Z4 handed to Z5: the target a caller compiles for and the engine the coordinator
+    /// accepts must be the same choice.
+    ///
+    /// The two answers live in different files — [`CompileTarget::host`] in `compiler.rs`, the arm
+    /// selected here — so nothing but this assertion stops them drifting. A mismatch would not fail
+    /// loudly: [`compile`] would succeed and `HostEngine::new` would then refuse with
+    /// `InvalidArgument` ("this build runs X, but the resolver returned Y"), which is easy to
+    /// misread as a broken installation rather than as the wrong target.
+    ///
+    /// [`compile`]: crate::zapret::compile
+    #[test]
+    fn the_host_compile_target_feeds_the_engine_this_build_runs() {
+        assert_eq!(
+            CompileTarget::host().engine(),
+            host(),
+            "the target this build compiles for must name the engine this build runs"
         );
     }
 }
