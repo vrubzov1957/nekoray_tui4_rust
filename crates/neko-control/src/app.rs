@@ -8,6 +8,7 @@ use crate::{
     import_registry::ImportRegistry,
     operation_registry::OperationRegistry,
     subscription_service,
+    zapret::{ZapretCatalog, ZapretEnableOutcome, ZapretService},
 };
 use futures_util::{StreamExt, stream};
 use neko_domain::{
@@ -18,7 +19,7 @@ use neko_domain::{
     RuntimeConnection, RuntimeFlowSummary, RuntimeSlot, RuntimeSnapshot, RuntimeStatus,
     ServerDetails, ServerId, ServerPatch, ServiceAction, ServiceSnapshot, SourceKind, SourceMeta,
     SplitRule, StatusSnapshot, SystemProxySnapshot, SystemProxyStatus, TestOrder,
-    TestProgressSummary, TestStatus, TrafficPoint, TrafficScope,
+    TestProgressSummary, TestStatus, TrafficPoint, TrafficScope, ZapretEngineSnapshot,
 };
 use neko_import::{preview_text, source::SourceLimits};
 use neko_platform::{AppConfig, AppPaths, NativeSystemProxy, ProxySnapshot, SystemProxyBackend};
@@ -3492,6 +3493,84 @@ impl AppService {
                 }
             }
         });
+    }
+}
+
+/// The raw-tier (zapret) surface — handbook §9.1 and §15.
+///
+/// Every method builds a [`ZapretService`] over the same three handles the rest of `AppService` uses
+/// rather than storing one. Two reasons, and the first is not style: `ZapretService` owns a TLS
+/// client for the §9.4 tester, so a stored one would make every process pay for a prober it may
+/// never use; and the three handles are `Arc` clones, so building it per call costs three refcount
+/// bumps. Nothing here is stateful between calls — the active strategy and the engine snapshot live
+/// in the database, which is what makes a CLI, a TUI and the daemon agree.
+///
+/// `enable`/`disable` reach the engine **only** through `RuntimeHandle::zapret_apply`, which is where
+/// §1 п.11's exclusion against the TUN plane is enforced. A method here that started the engine
+/// itself would be able to put the raw tier up while a TUN profile was already capturing — the
+/// combination ADR-0030 refuses on every platform.
+impl AppService {
+    /// Build the zapret service over this instance's paths, database and runtime.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::Internal`] when the tester's TLS backend cannot be initialised, which is a
+    /// defect in the build rather than anything about the user's machine.
+    fn zapret_service(&self) -> Result<ZapretService, PublicError> {
+        ZapretService::new(
+            self.inner.cfg.paths.clone(),
+            self.inner.db.clone(),
+            self.inner.runtime.clone(),
+        )
+    }
+
+    /// Every strategy in every zapret group, with the active one marked.
+    ///
+    /// An empty catalog is the state a fresh install is in and is not an error: the TUI renders it
+    /// as an empty list, which is what makes "no strategies installed yet" distinguishable from
+    /// "the subsystem is broken".
+    ///
+    /// # Errors
+    ///
+    /// Whatever the store reports when the catalog cannot be read.
+    pub async fn zapret_catalog(&self) -> Result<ZapretCatalog, PublicError> {
+        self.zapret_service()?.catalog().await
+    }
+
+    /// The engine's own reported state — status, pid, generation and last error.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the store reports when the snapshot cannot be read.
+    pub async fn zapret_engine(&self) -> Result<ZapretEngineSnapshot, PublicError> {
+        self.zapret_service()?.engine_snapshot().await
+    }
+
+    /// Bring `selector`'s strategy up, replacing whatever was active.
+    ///
+    /// Switching strategies is one call rather than a stop followed by a start, so there is no
+    /// window in which the machine is unprotected between two activations.
+    ///
+    /// # Errors
+    ///
+    /// As [`ZapretService::enable`]: [`ErrorCode::NotFound`]/[`ErrorCode::InvalidArgument`] for an
+    /// ambiguous or unknown selector, [`ErrorCode::ZapretCapabilityUnsupported`] for a strategy this
+    /// platform's tier cannot express, [`ErrorCode::ZapretMutualExclusionTun`] when the TUN plane is
+    /// live, and [`ErrorCode::ZapretEngineUnavailable`] when the engine is not installed.
+    pub async fn zapret_enable(&self, selector: &str) -> Result<ZapretEnableOutcome, PublicError> {
+        self.zapret_service()?.enable(selector).await
+    }
+
+    /// Take the raw tier down and clear the active marker with it.
+    ///
+    /// Succeeds when nothing was running, which is what makes a `Disable` after a crash — or before
+    /// anything was ever enabled — not an error, and what lets the TUI's `z` toggle be idempotent.
+    ///
+    /// # Errors
+    ///
+    /// Only when a running engine cannot be reaped.
+    pub async fn zapret_disable(&self) -> Result<ZapretEngineSnapshot, PublicError> {
+        self.zapret_service()?.disable().await
     }
 }
 

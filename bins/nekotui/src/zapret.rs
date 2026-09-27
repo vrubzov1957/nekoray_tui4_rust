@@ -657,7 +657,10 @@ async fn enable(
     no_wait: bool,
 ) -> Result<()> {
     let session = session(paths, cfg, root)?;
-    let mut service = session.service;
+    // Not `mut`: `enable` takes `&self`, because nothing on the activation path touches the §9.4
+    // tester. `test` and `retest_after` still need `&mut`, which is why this is the only command
+    // that does not ask for one.
+    let service = session.service;
     if cfg!(target_os = "macos") {
         println!(
             "enabling on macOS installs a system LaunchDaemon; expect one authorization prompt"

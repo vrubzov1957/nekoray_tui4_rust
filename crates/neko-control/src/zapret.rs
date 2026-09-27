@@ -50,6 +50,7 @@ use neko_runtime::{
     },
 };
 use neko_store::DbHandle;
+use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -246,7 +247,11 @@ impl ZapretBatchOutcome {
 }
 
 /// One zapret group with its strategies.
-#[derive(Debug, Clone)]
+///
+/// Serializable because it crosses the `neko-api` boundary to reach the TUI, which is the consumer
+/// §15's catalog surface was specified for. `strategies` is a `Vec` rather than a map because the
+/// order is the catalog's own and the UI renders it as-is.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ZapretGroup {
     pub id: GroupId,
     pub name: String,
@@ -254,7 +259,7 @@ pub struct ZapretGroup {
 }
 
 /// The whole zapret catalog.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ZapretCatalog {
     pub groups: Vec<ZapretGroup>,
 }
@@ -312,7 +317,11 @@ impl ZapretCatalog {
 }
 
 /// What an enable produced.
-#[derive(Debug, Clone)]
+///
+/// Serializable for the same reason the catalog is: it is the `neko-api` response the TUI's `Enter`
+/// handler reads, and it carries the three things a UI has to show — which strategy went up, what
+/// the engine says now, and what the compile target could not express.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ZapretEnableOutcome {
     pub strategy: ZapretStrategySummary,
     pub snapshot: ZapretEngineSnapshot,
@@ -798,7 +807,11 @@ impl ZapretService {
     /// * [`ErrorCode::ZapretMutualExclusionTun`] when the TUN plane is live (handbook §1 п.11).
     /// * [`ErrorCode::ZapretEngineUnavailable`] when the engine is not installed.
     /// * Whatever the engine reports when it refuses to start.
-    pub async fn enable(&mut self, selector: &str) -> Result<ZapretEnableOutcome, PublicError> {
+    ///
+    /// Takes `&self` rather than `&mut self`, unlike [`Self::test`]: nothing here touches the tester,
+    /// so requiring exclusive access would have made the service unusable from a shared handle —
+    /// which is exactly the shape a TUI holds it in.
+    pub async fn enable(&self, selector: &str) -> Result<ZapretEnableOutcome, PublicError> {
         let strategy = self.resolve(selector).await?;
         let spec = self.db.zapret_get_spec(strategy.id).await?;
         let target = CompileTarget::host();

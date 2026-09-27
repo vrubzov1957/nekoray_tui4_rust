@@ -11,7 +11,7 @@ use neko_domain::{
     GroupKind, GroupSummary, ImportApplyResult, ImportPreview, InfoSnapshot, OperationId,
     OperationSnapshot, Profile, ProfileId, PublicError, RuntimeFlowSummary, RuntimeSnapshot,
     ServerDetails, ServerId, ServiceAction, ServiceSnapshot, SourceKind, StatusSnapshot,
-    SystemProxySnapshot, TestOrder,
+    SystemProxySnapshot, TestOrder, ZapretEngineSnapshot,
 };
 use reqwest::Method;
 use serde::{Serialize, de::DeserializeOwned};
@@ -963,6 +963,64 @@ impl Client {
         match self {
             Self::Embedded(a) => Ok(a.diagnostics().await),
             Self::Remote(r) => r.request(Method::GET, "/v1/doctor/summary", None).await,
+        }
+    }
+
+    /// Every zapret strategy in every group, with the active one marked.
+    ///
+    /// An empty catalog is the state a fresh install is in, not an error — the TUI renders it as an
+    /// empty strategy list, which is what keeps "nothing is installed" distinguishable from "the
+    /// subsystem is broken".
+    pub async fn zapret_catalog(&self) -> Result<neko_control::ZapretCatalog, PublicError> {
+        match self {
+            Self::Embedded(a) => a.zapret_catalog().await,
+            Self::Remote(r) => {
+                r.request(Method::GET, crate::wire::ZAPRET_CATALOG_PATH, None)
+                    .await
+            }
+        }
+    }
+
+    /// The raw-tier engine's own reported state.
+    pub async fn zapret_engine(&self) -> Result<ZapretEngineSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.zapret_engine().await,
+            Self::Remote(r) => {
+                r.request(Method::GET, crate::wire::ZAPRET_ENGINE_PATH, None)
+                    .await
+            }
+        }
+    }
+
+    /// Bring one strategy up, replacing whatever was active.
+    ///
+    /// One call rather than a stop followed by a start, so switching strategies has no window in
+    /// which the machine is unprotected.
+    pub async fn zapret_enable(
+        &self,
+        selector: &str,
+    ) -> Result<neko_control::ZapretEnableOutcome, PublicError> {
+        match self {
+            Self::Embedded(a) => a.zapret_enable(selector).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    crate::wire::ZAPRET_ENABLE_PATH,
+                    Some(serde_json::json!({ "selector": selector })),
+                )
+                .await
+            }
+        }
+    }
+
+    /// Take the raw tier down. Succeeds when nothing was running.
+    pub async fn zapret_disable(&self) -> Result<ZapretEngineSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.zapret_disable().await,
+            Self::Remote(r) => {
+                r.request(Method::POST, crate::wire::ZAPRET_DISABLE_PATH, None)
+                    .await
+            }
         }
     }
 

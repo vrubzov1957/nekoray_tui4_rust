@@ -4,7 +4,8 @@ use crate::{
         ApplyImport, AuxAction, BulkGroupAction, BulkResult, CreateGroup, DeleteGroup, GroupUris,
         PreviewImport, ProfileAction, ProfileDraft, RenameGroup, ReorderAction, ReorderGroups,
         ReplaceRules, ServerAction, SetGroup, StartTest, SystemProxyAction, TestModeWire,
-        TestScopeWire, UpdateGroup, UpdateServerText,
+        TestScopeWire, UpdateGroup, UpdateServerText, ZAPRET_CATALOG_PATH, ZAPRET_DISABLE_PATH,
+        ZAPRET_ENABLE_PATH, ZAPRET_ENGINE_PATH, ZapretEnable,
     },
 };
 use axum::{
@@ -133,6 +134,13 @@ impl ApiServer {
             .route("/v1/doctor/summary", get(diagnostics))
             .route("/v1/service", get(service_status))
             .route("/v1/service/action", post(service_action))
+            // The raw tier. Four routes rather than one "zapret action" verb because the two reads
+            // are what the TUI polls and the two writes are what it triggers; folding them together
+            // would make the read path carry a payload it never uses.
+            .route(ZAPRET_CATALOG_PATH, get(zapret_catalog))
+            .route(ZAPRET_ENGINE_PATH, get(zapret_engine))
+            .route(ZAPRET_ENABLE_PATH, post(zapret_enable))
+            .route(ZAPRET_DISABLE_PATH, post(zapret_disable))
             .route("/v1/events", get(events))
             .layer(DefaultBodyLimit::max(1024 * 1024));
         let import = Router::new()
@@ -566,6 +574,36 @@ async fn service_action(
     Json(action): Json<neko_domain::ServiceAction>,
 ) -> Result<Json<neko_domain::ServiceSnapshot>, ApiErr> {
     Ok(Json(s.app.service_action(action).await?))
+}
+
+async fn zapret_catalog(
+    State(s): State<ApiState>,
+) -> Result<Json<neko_control::ZapretCatalog>, ApiErr> {
+    Ok(Json(s.app.zapret_catalog().await?))
+}
+
+async fn zapret_engine(
+    State(s): State<ApiState>,
+) -> Result<Json<neko_domain::ZapretEngineSnapshot>, ApiErr> {
+    Ok(Json(s.app.zapret_engine().await?))
+}
+
+async fn zapret_enable(
+    State(s): State<ApiState>,
+    Json(v): Json<ZapretEnable>,
+) -> Result<Json<neko_control::ZapretEnableOutcome>, ApiErr> {
+    Ok(Json(s.app.zapret_enable(&v.selector).await?))
+}
+
+/// Take the raw tier down.
+///
+/// Answers with the engine's resulting snapshot rather than `204`, because the TUI needs the new
+/// status to decide whether the `z` control is still lit and a second round trip to fetch it would
+/// be a second chance to disagree with the write.
+async fn zapret_disable(
+    State(s): State<ApiState>,
+) -> Result<Json<neko_domain::ZapretEngineSnapshot>, ApiErr> {
+    Ok(Json(s.app.zapret_disable().await?))
 }
 
 async fn events(

@@ -450,9 +450,77 @@ mod tests {
     fn the_rule_steers_outbound_traffic_only() {
         // zapret's own Linux default is outbound-only; `WindowSpec` has no direction field, so an
         // inbound window is unrepresentable rather than unimplemented.
+        //
+        // Necessary, and **not sufficient** for the claim this test's name makes: the hook is what
+        // keeps *arriving* packets out, and it says nothing about which of the packets this host
+        // *sends* are in scope. See `a_window_that_reaches_the_ephemeral_range_steers_our_own_replies`
+        // for the half the hook cannot cover.
         let batch = ruleset(200, &window(&["443"], &["443"])).expect("a window");
         assert!(batch.contains("hook postrouting"), "{batch}");
         assert!(!batch.contains("hook prerouting"), "{batch}");
         assert!(!batch.contains("hook input"), "{batch}");
+    }
+
+    /// The window every strategy in the pinned Flowseal corpus carries, transcribed from
+    /// `fixtures/zapret/toml/general-alt9.toml`. `"12"` is `GAME_FILTER_DISABLED_PORTS` — the
+    /// placeholder upstream's `service.bat` writes when the game filter is off — so the corpus is
+    /// not the whole story: turning that filter on replaces it with `1024-65535`.
+    const CORPUS_TCP: &[&str] = &["80", "443", "2053", "2083", "2087", "2096", "8443", "12"];
+    const CORPUS_UDP: &[&str] = &["443", "19294-19344", "50000-50100", "12"];
+
+    /// The low end of the range this host's stack hands out to a connecting socket.
+    ///
+    /// macOS defaults `net.inet.ip.portrange.first`/`last` to 49152–65535 and Linux defaults
+    /// `ip_local_port_range` to 32768–60999, so 49152 is the narrower of the two lows — a window that
+    /// reaches it reaches the client's source port on **both** targets.
+    const EPHEMERAL_LOW: u16 = 49_152;
+
+    /// Whether a `PortSpec` token overlaps the ephemeral range.
+    fn reaches_ephemeral(token: &str) -> bool {
+        let high = token.rsplit_once('-').map_or(token, |(_, high)| high);
+        high.parse::<u16>().expect("a validated port spec") >= EPHEMERAL_LOW
+    }
+
+    #[test]
+    fn a_window_that_reaches_the_ephemeral_range_steers_our_own_replies() {
+        // The rule matches on `dport` alone, so it cannot tell "this host is connecting out to
+        // :443" from "this host is answering a local client that happens to have bound a source port
+        // the window names". Both are locally-generated packets leaving through `postrouting`, and
+        // only the first is what the module doc claims to steer.
+        //
+        // This is not theoretical. The corpus's UDP window names `50000-50100`, which is inside the
+        // ephemeral range on both targets, so a reply this host sends to a local client whose source
+        // port lands there is handed to `nfqws` and desynced. A SOCKS5 `UDP ASSOCIATE` relay is
+        // squarely in that set, and enabling the game filter widens the window to `1024-65535` —
+        // the whole range, i.e. every TCP packet this host sends.
+        //
+        // The test pins the exposure rather than the fix, because no fix has been chosen:
+        // docs/architecture/zapret-open-work.md §5.2 has the options and why the obvious one
+        // (`ct state new`) is wrong.
+        let corpus = window(CORPUS_TCP, CORPUS_UDP);
+        let reaching: Vec<&str> = corpus
+            .udp
+            .iter()
+            .chain(corpus.tcp.iter())
+            .map(PortSpec::as_str)
+            .filter(|token| reaches_ephemeral(token))
+            .collect();
+        assert_eq!(
+            reaching,
+            vec!["50000-50100"],
+            "exactly one corpus port reaches a client's source port"
+        );
+
+        // And the rendered rule really does match it, with nothing restricting the match to
+        // flows this host initiated or excluding our own listeners.
+        let batch = ruleset(200, &corpus).expect("a window");
+        let udp_rule = batch
+            .lines()
+            .find(|line| line.contains("udp dport"))
+            .expect("a udp rule");
+        assert!(udp_rule.contains("50000-50100"), "{udp_rule}");
+        assert!(!udp_rule.contains("ct state"), "{udp_rule}");
+        assert!(!udp_rule.contains("skuid"), "{udp_rule}");
+        assert!(!udp_rule.contains("sport"), "{udp_rule}");
     }
 }

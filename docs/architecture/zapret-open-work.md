@@ -151,8 +151,7 @@ verdict on a Google host should not be taken as proof that the strategy failed �
 
 ## 4. The TUI integration the product still owes
 
-Today every zapret operation is reachable only through `just` recipes or `nekotui zapret …`
-subcommands. The target behaviour, as specified:
+The target behaviour, as specified:
 
 - A **`z` button at the top** of the TUI. Purple when the subsystem is live, plain otherwise.
 - `z` **enables**: install/bring up the daemon if needed, and make a **virtual group `Zapret`**
@@ -165,6 +164,49 @@ subcommands. The target behaviour, as specified:
 - `z` again **tears everything down**: strategies off, daemon off, the virtual group disappears, and
   if it held the focus the focus moves to its neighbour. The `z` button stops glowing purple.
 
+### 4.1 What is done — the backend is complete and tested
+
+`neko-control` and `neko-api` are **finished** as of this document:
+
+- `AppService::{zapret_catalog, zapret_engine, zapret_enable, zapret_disable}`, each building a
+  `ZapretService` over the same `AppService` handles. `enable`/`disable` reach the engine only
+  through `RuntimeHandle::zapret_apply`, so §1 п.11's TUN exclusion is enforced on this path too.
+  `ZapretService::enable` was relaxed from `&mut self` to `&self` — nothing on the activation path
+  touches the §9.4 tester — which is what lets a shared handle call it.
+- Four routes — `GET /v1/zapret/catalog`, `GET /v1/zapret/engine`, `POST /v1/zapret/enable`,
+  `POST /v1/zapret/disable` — with the paths named once as `wire::ZAPRET_*_PATH` so `server.rs` and
+  `client.rs` cannot disagree about them, and `Client::{zapret_catalog, zapret_engine,
+  zapret_enable, zapret_disable}` on both the embedded and remote arms.
+- `ZapretCatalog`, `ZapretGroup` and `ZapretEnableOutcome` are `Serialize`/`Deserialize`, and a
+  round-trip test covers the catalog (including the empty case, which is how "nothing installed"
+  stays distinguishable from "broken").
+
+So "every zapret operation is reachable only through `just`" is **no longer true**, and has not been
+since the CLI landed: `nekotui zapret {status,import,list,enable,stop,test,capture}` is the same
+service the UI will call, and now so is the HTTP API. What `just` adds is only the *environment* —
+`NEKOTUI_HOME`, the `NEKOTUI_ZAPRET_*` engine paths and the proxy binaries — plus the corpus paths.
+Nothing about the raw tier is reachable *only* from `just`.
+
+### 4.2 What is left — the view, and it is not small
+
+The remaining work is entirely in `neko-tui`, and the reason it is a slice of its own is that the
+virtual group is not a rendering detail: it is a new member of the **navigation order**.
+
+- `UiState.groups` is a `Vec<GroupSummary>` and every group operation is an index into it —
+  `current_group_index()`, `switch_group`, `switch_group_index`, the group bar's `i/n` counter, the
+  group-manager modal in `reducer.rs`, and `[`/`]`. Roughly 60 call sites touch that model.
+- A virtual member therefore needs the order to become something like
+  `GroupRef::{Zapret, Real(GroupId)}` with a derived `[Zapret] + groups` sequence, rather than a
+  fabricated `GroupSummary` — fabricating one would give the virtual group a `GroupId` that no
+  `groups` row backs, which is exactly the collision the "must not be a `groups` row" rule exists to
+  prevent.
+- The table has to render **strategies** rather than servers while the virtual group is current
+  (`table::server_table` builds from `state.catalog`, which is servers), and `Action::SelectConnect`
+  has to branch to activate/deactivate/switch instead of connecting.
+- The `z` control is the easy part: a fourth entry in `render::runtime_buttons` with
+  `ControlKind::Toggle` and `theme::PURPLE` as its active colour, plus `Action::Zapret` in
+  `action.rs`/`input.rs` (`z` is currently unbound) and a handler in `app.rs`.
+
 Design notes that follow from the code as it stands:
 
 - The group is **virtual**: it is not a row in `groups` and must not be written to
@@ -174,29 +216,110 @@ Design notes that follow from the code as it stands:
   collide with the importer's group.
 - The runtime plane already exists and already owns a slot: `RuntimeSlot::Zapret`, with its own
   `watch` channel, its own `Command::{ZapretApply, ZapretStop}` and its own `SlotStates` entry. The
-  TUI work is a **view + key binding** over `ZapretService`, not new runtime plumbing.
-- `z`'s "off" must be `ZapretService::disable`, which sends `stop` **on every stop** — that is what
-  clears a datapath left steering by a previous session (§2).
+  TUI work is a **view + key binding** over the API above, not new runtime plumbing.
+- `z`'s "off" must be `zapret_disable`, which sends `stop` **on every stop** — that is what clears a
+  datapath left steering by a previous session (§2).
+- "Live" for the `z` button should be `state.zapret.enabled` derived from the **engine snapshot plus
+  the observed slot**, not from the persisted active row alone: §2's whole defect was a product that
+  claimed a strategy was active while nothing was being desynchronised. `runtime_slot_ready` already
+  has the right shape for this and `RuntimeSlot::Zapret` is already wired into it.
 
 ---
 
-## 5. To verify — TUN coexistence and SOCKS
+## 5. TUN coexistence and SOCKS — what was asked, and what the code actually does
 
-Two questions were raised and are **not** answered yet:
+Two questions were raised: *can zapret run at the same time as the TUN, and if so does target traffic
+still go through the TUN when zapret is off?* and *traffic arriving through a SOCKS inbound must never
+be touched by zapret — it should always go through the VPN.*
 
-1. **Does zapret coexist with the TUN plane?** The handbook §1 п.11 exclusion is currently enforced
-   in both directions, which is the *conservative* choice. On macOS the transports are structurally
-   different (`divert`/`proxy` vs a `utun`), so coexistence may be possible there while it is not on
-   Linux (`nfqws` + a TUN both own the routing decision). If coexistence is allowed, the requirement
-   is that **with zapret off, traffic to the target hosts must go through the TUN** — i.e. turning
-   zapret off must not leave the machine relying on it.
-2. **Traffic arriving through a SOCKS inbound must never be touched by zapret.** A SOCKS inbound is
-   already a proxied flow; desyncing it would corrupt a connection that is not being blocked. This
-   needs to be checked in the steering rule, not in the strategy: the pf window is built from the
-   strategy's ports, so an inbound SOCKS connection to a window port *is* currently in scope.
+### 5.1 TUN coexistence — answered, and the answer is "no, by decision"
 
-Both are questions about `zapret/capture.rs` and the exclusion predicate, and both are cheaper to
-answer with a test than with a run.
+`tun_and_raw_tier_are_mutually_exclusive()` returns `true` on **every** platform, macOS included
+(ADR-0030). It is a policy value, not a capability one: the exclusion predicate has a permissive
+branch that stays implemented and tested, because split-tunnel TUN plus `--allow-vpn`/`--iface` is a
+real upstream-supported combination and that is where a future relaxation goes.
+
+The reason it is refused rather than allowed is upstream's own gate, measured against the pinned
+`naladwepo/zapret-for-mac` v0.2.0: `internal/transport/divert/divert.go:436-446` refuses to start
+when a tunnel interface holds the IPv4 default route unless `--allow-vpn` accepts the breakage, and
+`transport=auto` then silently falls back to the **proxy** transport — which cannot honour
+`fake`/`rst`/`seqovl`. Our TUN profile compiles `auto_route: true`, so it *is* that case. Allowing
+coexistence would therefore have licensed exactly the silent degradation §9.3 forbids.
+
+**The second half of the requirement holds by construction.** With zapret off there is nothing of
+ours left on the packet path: on Linux teardown is `delete table inet nekotui-zapret`, the whole
+table, and on macOS `stop` clears `enabled` and flushes the daemon's own pf anchor. So "turn zapret
+off and target traffic goes through the TUN" needs no extra mechanism — the TUN's routing decision
+is untouched by anything we install.
+
+### 5.2 SOCKS — the requirement is only *incidentally* satisfied today, and one corpus window breaks it
+
+`capture.rs`'s module doc claims "only outbound packets are steered… the rule hooks `postrouting` and
+matches `dport`, so it steers the packets *this host sends*". The claim is right about the direction
+and **wrong about the set**, and the gap matters for exactly the SOCKS case that was asked about.
+
+The rule is:
+
+```
+add rule inet nekotui-zapret output <proto> dport { <window ports> } queue num <n> bypass
+```
+
+Three things follow, none of which the existing tests can see — they assert only that the hook is
+`postrouting` and not `prerouting`/`input`, which is necessary but nowhere near sufficient:
+
+1. **A reply to a local client is steered whenever the client's port is in the window.** The rule
+   matches on `dport` alone, and for an inbound-originated flow our *reply* is a locally-generated
+   packet whose `dport` is the client's ephemeral port. It is therefore in scope whenever the client
+   happened to bind a source port the window names.
+
+2. **The committed corpus makes that happen today — on UDP.** Every one of the 22 strategies carries
+   the same window:
+
+   ```
+   [window]
+   tcp = ["80", "443", "2053", "2083", "2087", "2096", "8443", "12"]
+   udp = ["443", "19294-19344", "50000-50100", "12"]
+   ```
+
+   (`"12"` is `GAME_FILTER_DISABLED_PORTS`, the placeholder upstream's `service.bat` writes when the
+   game filter is off.) The UDP range **`50000-50100` sits inside the ephemeral range on both
+   targets**: Linux is 32768–60999 and macOS is 49152–65535. So a UDP reply this host sends to a
+   local client whose source port lands in that 101-port window is handed to `nfqws`, which applies
+   `--dpi-desync=fake --dpi-desync-repeats=6` to it. That is not a SOCKS-only exposure — it is any
+   local UDP flow — but a SOCKS5 `UDP ASSOCIATE` relay is squarely in it.
+
+3. **Enabling the game filter makes the window "everything".** `GAME_FILTER_DEFAULT_PORTS` is
+   `1024-65535`, so a user who turns the game filter on in `service.bat` gets
+   `tcp dport { 80, 443, …, 1024-65535 }` — the entire ephemeral range, and therefore *every* TCP
+   packet this host sends, replies to local clients included. The importer supports that setting
+   deliberately (`GameFilter::enabled_tcp`/`enabled_both`, and a `GameFilterDisabled` warning when it
+   is off), so this is a reachable state and not a hypothetical.
+
+4. **The outbound leg of a SOCKS-proxied flow cannot be excluded by port at all.** Our proxy process
+   connecting to `www.youtube.com:443` and a browser connecting to `www.youtube.com:443` produce the
+   same `(this host, dport 443)` pair. No port-shaped rule separates them. Excluding SOCKS-origin
+   traffic needs a match the rule does not have — the proxy's **uid** (`meta skuid`), a **socket
+   mark**, or a dedicated egress interface (`oifname`) — and today it has none of them.
+
+So the honest answer to "does zapret stay out of SOCKS traffic?" is: **partly, and by luck.** The
+inbound leg is safe because it never reaches `postrouting` at all. Everything else is in scope, and
+the concrete harm above is real rather than theoretical.
+
+Options, none of them decided:
+
+| Option | Effect | Cost |
+|---|---|---|
+| Exclude replies to local clients (`ip daddr != <local>` / `fib daddr type != local`) | Fixes (1)–(3) exactly: only traffic leaving toward a remote peer is steered | One clause in the rule; needs the local-address set, which is not currently a parameter |
+| Exclude our own listeners by source port (`tcp sport != { <socks ports> }`) | Precise for (1) and for our own reply traffic; the ports are already in `RuntimeSnapshot` | Threads the SOCKS listen ports into `capture.rs`, which does not have them today |
+| Restrict to `ct state new` | Looks right and is **wrong**: `--dpi-desync=fake,hostfakesplit` acts on the ClientHello, which is not the flow's first packet, so this would feed `nfqws` only the SYN | Would silently disable most desyncs |
+| Match the proxy's uid or a socket mark | The only option that addresses (4) | Needs a distinct uid or a marking layer; neither exists |
+| Keep zapret and any proxied path mutually exclusive, as the TUN already is | Honest and cheap; makes the guarantee structural instead of incidental | Loses the "both at once" case the question was asking for |
+
+**Until one is chosen, a strategy's window is a statement about ports, not about flows**, and a
+`cut`/`unreachable` verdict — or a local UDP connection behaving oddly while a strategy is enabled —
+should be read with that in mind. `WindowSpec`'s missing direction field (handbook gap
+`window-direction`) is the same gap seen from the other side: the IR cannot express *which* flows a
+window is about, so `capture.rs` can only render the ports it is given.
 
 ---
 
