@@ -98,6 +98,16 @@ backend: the application prefers a compatible running daemon and otherwise owns 
 embedded mode, and the in-engine switch moves between the two. `just run-package doctor` runs the
 packaged non-interactive self-check.
 
+A staged bundle starts with an **empty catalog**: `just zapret-import` writes the `target/dev-home`
+sandbox that this run deliberately does not read, so a first `just run-package` reports
+`catalog empty` and `z` shows no strategies. `just zapret-import-package` fills the application
+directory instead and `just zapret-status-package` reports it; both run through
+`scripts/run-package.sh`, so they and the TUI agree on which home counts. The bundle carries no
+raw-tier engine either — `package` stages `sing-box` and `xray` only, and ADR-0031 keeps the engine
+out of release archives — so `just zapret-engines-package` copies the fetched bytes into
+`dist/<platform>/bin/` for the local run, and `scripts/archive-release.py` refuses to archive a
+bundle that still holds them. *Step 2* of `docs/zapret-dev-runbook.md` covers both.
+
 `package-macos`, `package-linux` and `package-windows` are host-OS-guarded aliases of `package`. For
 an explicit target:
 

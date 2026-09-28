@@ -4,8 +4,10 @@
 `xtask package --target <triple>` stages a complete bundle into `dist/<platform>/`.
 This script archives that directory as `dist/nekotui-<platform>.tar.gz` (or `.zip` for
 Windows) with `nekotui-<platform>` as the single top-level directory, which is exactly the
-layout the generated installers unpack. The platform table below mirrors `PLATFORM_TARGETS` in
-`tools/xtask/src/main.rs`; `scripts/verify-static.py` fails when the two tables drift apart.
+layout the generated installers unpack. It refuses a bundle that carries the raw-tier zapret
+engine, which `just zapret-engines-package` may stage into the same directory for a local
+preflight run. The platform table below mirrors `PLATFORM_TARGETS` in `tools/xtask/src/main.rs`;
+`scripts/verify-static.py` fails when the two tables drift apart.
 """
 from __future__ import annotations
 
@@ -27,6 +29,19 @@ PLATFORMS = {
 # Members every bundle must carry. `scripts/install.sh` refuses a release missing any of the first
 # four, so an incomplete staging directory is rejected here instead of by end users.
 REQUIRED_MEMBERS = ("nekotui", "nekotuid", "bin/sing-box", "bin/xray")
+# Members no bundle may carry. `just zapret-engines-package` stages these for a local preflight
+# run, and this script archives the directory verbatim, so a staging directory that still holds an
+# engine would publish it — the one act ADR-0031 exists to avoid. Missing is fine, present is not.
+RAW_TIER_MEMBERS = (
+    "bin/zapretd",
+    "bin/zapretd.exe",
+    "bin/nfqws",
+    "bin/winws.exe",
+    "bin/zaprctl",
+    "bin/WinDivert.dll",
+    "bin/WinDivert64.sys",
+    "bin/cygwin1.dll",
+)
 
 
 def workspace_version() -> str:
@@ -62,6 +77,18 @@ def verify_staging(source: Path, platform: str) -> None:
         raise RuntimeError(f"{source} is incomplete; missing: {', '.join(missing)}")
 
 
+def refuse_redistributed_engine(source: Path) -> None:
+    """Fail closed on a bundle carrying bytes that are fetched, never archived (ADR-0031)."""
+    present = [member for member in RAW_TIER_MEMBERS if (source / member).is_file()]
+    if present:
+        raise RuntimeError(
+            f"{source} carries the raw-tier zapret engine ({', '.join(present)}); "
+            "a staged engine is local only, because the engine is fetched at install time "
+            "and never redistributed (ADR-0031). Re-run `just package` to re-stage the "
+            "bundle without it, then archive again"
+        )
+
+
 def main() -> int:
     if len(sys.argv) not in (2, 3) or sys.argv[1] not in PLATFORMS:
         choices = ", ".join(sorted(PLATFORMS))
@@ -83,6 +110,7 @@ def main() -> int:
         return 1
     try:
         verify_staging(source, platform)
+        refuse_redistributed_engine(source)
     except RuntimeError as error:
         print(str(error), file=sys.stderr)
         return 1

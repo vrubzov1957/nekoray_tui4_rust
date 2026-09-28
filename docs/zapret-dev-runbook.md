@@ -120,6 +120,54 @@ nekotui zapret import "general (ALT).bat" --group my-strategies --tag 1.10.3
 nekotui zapret import - --name pasted < some-strategy.bat    # standard input
 ```
 
+### For the catalog and the engine a packaged run reads
+
+Everything above writes `target/dev-home`, the disposable dev sandbox. `just run-package` starts the
+staged bundle with `NEKOTUI_HOME` cleared, so that run keeps its catalog in the platform's own
+application directory instead — `~/Library/Application Support/NekoTUI/catalog-v1.sqlite3` on macOS,
+`$XDG_DATA_HOME/nekotui/catalog-v1.sqlite3` (or `~/.local/share/nekotui/…`) on Linux,
+`%LOCALAPPDATA%\NekoTUI\catalog-v1.sqlite3` on Windows. Nothing the dev import wrote is visible from
+there, which is what a packaged run reporting `catalog empty` and a `z` group with no strategies is.
+
+```sh
+just zapret-import-package     # the same corpus, into the catalog a packaged run reads
+just zapret-status-package     # read-only: that run's engine paths, placement and catalog
+```
+
+Both go through `scripts/run-package.sh` on purpose — it is the single definition of "a packaged
+run", so the importer and the TUI cannot drift about which home counts. The recipes need the staged
+bundle and fail with `run: just package` when it is missing, exactly as `run-package` does. Close a
+running packaged TUI first: the import writes the database that process holds open. It is
+idempotent — a second run reports `0 added, 22 updated in place` — and, like the dev recipe, needs
+no engine and no proxy binaries.
+
+Nothing is downloaded by either recipe above. The corpus is committed in `fixtures/zapret`, and
+`scripts/install-zapret.sh` fetches the *engine* only: "No strategy collection is downloaded:
+strategies arrive through the application."
+
+The engine is the same story in another key. `just package` stages `sing-box` and `xray` into the
+bundle but deliberately stages no zapret engine — ADR-0031: the engine is fetched, never
+redistributed — so `zapret status` from the bundle reports `zapretd` absent at
+`dist/<platform>/bin/zapretd`:
+
+```sh
+just zapret-engines-package   # fetch if needed, then copy the engine into dist/<platform>/bin/
+just zapret-status-package    # zapretd now reports `available` at that path
+```
+
+The bundle resolves it exactly as an installed app does, because `install_root` is the directory the
+executable sits in. The bytes come from `target/nekotui-tools/bin`, the same files `zapret_env`
+points the dev recipes at: they are read and never moved, so the `target/dev-home` sandbox and the
+dev loop are untouched. Only the file the resolver asks for travels — `zaprctl` does not, because the
+product speaks the control socket itself instead of shelling out to upstream's CLI.
+
+It cannot leak into a release either. `scripts/archive-release.py` refuses to archive a bundle that
+carries a raw-tier engine, so a local copy is not a redistribution path, and `just package`
+re-stages `dist/` from scratch, dropping it again — re-run `zapret-engines-package` after every
+packaging. The environment override `NEKOTUI_ZAPRET_ZAPRETD=...` still works as a scratch
+alternative, since `release_mode` is `false` in every build today, but it has to be set on every
+invocation while the staged copy is resolved on its own.
+
 ## Step 3 — see what you got
 
 ```sh

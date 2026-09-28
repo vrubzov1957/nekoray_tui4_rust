@@ -91,6 +91,54 @@ zapret-status:
 zapret-import:
     NEKOTUI_HOME=target/dev-home {{zapret_cli_env}} cargo run -p nekotui --locked -- zapret import fixtures/zapret/bat --assets fixtures/zapret/assets --tag 1.10.3
 
+# Stage this host's fetched zapret engine into the bundle `run-package` starts — the answer to
+# "`zapretd` is not installed at dist/<platform>/bin/zapretd".
+#
+# `zapret-engines` fetches into `target/nekotui-tools/bin`, where `zapret_env` points the dev
+# recipes. A packaged run clears those overrides and resolves the engine from `<install_root>/bin/`
+# instead, and `just package` stages `sing-box` and `xray` there but no zapret engine (ADR-0031), so
+# the engine is absent until this copies the bytes across. The source directory is read and never
+# written: the `target/dev-home` sandbox and the engine the dev recipes use are untouched.
+#
+# The staging is local by construction rather than by discipline: `scripts/archive-release.py`
+# refuses to archive a bundle that carries a raw-tier engine, so these bytes cannot reach a release
+# archive — the property ADR-0031 holds of a default install. `just package` re-stages `dist/` from
+# scratch and drops them again, so run this after packaging rather than before.
+#
+# The packaged counterpart of `zapret-engines`.
+zapret-engines-package: zapret-engines
+    sh scripts/stage-zapret-engine.sh
+
+# Import the committed strategy corpus into the catalog a *packaged* run reads — the answer to
+# "`z` says there are no strategies" after `just run-package`.
+#
+# `zapret-import` writes `target/dev-home`, the disposable dev sandbox. The bundle `run-package`
+# starts deliberately clears `NEKOTUI_HOME` and keeps its state in the platform's own application
+# directory — `~/Library/Application Support/NekoTUI` on macOS, the XDG triple on Linux,
+# `%LOCALAPPDATA%\NekoTUI` on Windows — where the database is `catalog-v1.sqlite3` and the corpus
+# lands in `zapret-catalog/`. Nothing a dev import wrote is visible from there, which is exactly
+# what the empty group is.
+#
+# `scripts/run-package.sh` performs that switch and is reused here on purpose: it is the single
+# definition of "a packaged run", so the script that launches the TUI is also the one that fills it,
+# and the two cannot drift about which home counts. Close a running packaged TUI first — this writes
+# the database that process holds open.
+#
+# Importing needs no engine and no proxy binaries: it writes the database and the asset catalog and
+# never starts a runtime, which is why none of `zapret_cli_env` is set here. Idempotent — a
+# re-import replaces the row it already owns instead of doubling it.
+#
+# The packaged counterpart of `zapret-import`: same corpus, the catalog `run-package` reads.
+zapret-import-package:
+    sh scripts/run-package.sh zapret import fixtures/zapret/bat --assets fixtures/zapret/assets --tag 1.10.3
+
+# Read-only report of what a packaged run makes of the raw tier: the engine paths it can reach, the
+# placement in force, and the catalog the recipe above filled.
+#
+# The packaged counterpart of `zapret-status`.
+zapret-status-package:
+    sh scripts/run-package.sh zapret status
+
 # Every strategy in the catalog, with the active one marked `*`.
 zapret-list:
     NEKOTUI_HOME=target/dev-home {{zapret_cli_env}} cargo run -p nekotui --locked -- zapret list
