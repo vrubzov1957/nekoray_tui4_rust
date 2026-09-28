@@ -40,7 +40,7 @@ pub fn save_private_json_export(contents: &str) -> Result<PathBuf, PublicError> 
                 file.sync_all().map_err(io_error)?;
                 return Ok(path);
             }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(io_error(error)),
         }
     }

@@ -86,9 +86,7 @@ fn render_meteor(frame: &mut Frame, area: Rect, elapsed_ms: u64) {
         let y = head_y.saturating_sub(offset / 3);
         let glyph = if offset == 0 {
             "✦"
-        } else if offset < 4 {
-            "·"
-        } else if offset % 3 == 0 {
+        } else if offset < 4 || offset % 3 == 0 {
             "·"
         } else {
             " "

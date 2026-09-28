@@ -101,7 +101,7 @@ async fn main() -> Result<()> {
     }
     match cli.command {
         Some(Command::Doctor { bundle }) => return doctor(&paths, bundle).await,
-        Some(Command::Migrate { from, dry_run }) => return migrate(&paths, &from, dry_run).await,
+        Some(Command::Migrate { from, dry_run }) => return migrate(&paths, &from, dry_run),
         Some(Command::Zapret { action }) => {
             return zapret::run(&paths, cfg, install_root(), action).await;
         }
@@ -120,7 +120,6 @@ async fn main() -> Result<()> {
 
     // `--auto` is explicit documentation of the default behavior. It does not need a separate
     // branch; keeping it in the CLI makes scripts self-describing.
-    let _auto = cli.auto;
     let mut backend = if cli.remote {
         (None, Client::Remote(require_remote(&paths).await?))
     } else if cli.embedded {
@@ -428,7 +427,7 @@ async fn doctor(paths: &AppPaths, bundle: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-async fn migrate(_paths: &AppPaths, from: &Path, dry_run: bool) -> Result<()> {
+fn migrate(_paths: &AppPaths, from: &Path, dry_run: bool) -> Result<()> {
     if !from.exists() {
         return Err(anyhow::anyhow!(
             "migration source does not exist: {}",

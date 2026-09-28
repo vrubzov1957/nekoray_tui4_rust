@@ -272,8 +272,16 @@ def check_architecture_constants() -> None:
             and 'format!("{label:<label_width$} │ {value}")' in server_details
             and "pub(crate) fn format" in server_details
             and "Y copy URI · E edit · D delete · Esc close" in tui_modal
-            and "KeyCode::Char('e') => Some(Action::Details)" in tui_input
-            and "KeyCode::Char('v') => Some(Action::Details)" in tui_input,
+            # Both keys must reach `Details`. They are written as one or-pattern arm now that
+            # clippy's `unnested_or_patterns` asks for `Char('e' | 'v')`; the two-arm spelling
+            # stays acceptable so a future re-split of the arms does not fail this check.
+            and (
+                "KeyCode::Char('e' | 'v') => Some(Action::Details)" in tui_input
+                or (
+                    "KeyCode::Char('e') => Some(Action::Details)" in tui_input
+                    and "KeyCode::Char('v') => Some(Action::Details)" in tui_input
+                )
+            ),
         ),
         (
             "full JSON backup/restore preserves IDs and uses a private bounded file path",

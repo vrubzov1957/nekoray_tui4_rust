@@ -499,7 +499,7 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     /// A one-shot stand-in for `zapretd`: accept one connection, read one line, write `reply`.
-    async fn serve_once(path: &Path, reply: &str) -> tokio::task::JoinHandle<String> {
+    fn serve_once(path: &Path, reply: &str) -> tokio::task::JoinHandle<String> {
         let _ = std::fs::remove_file(path);
         let listener = tokio::net::UnixListener::bind(path).expect("bind");
         let reply = reply.to_owned();
@@ -528,8 +528,7 @@ mod tests {
         let server = serve_once(
             &path,
             r#"{"ok":true,"data":{"version":"v0.2.0","go":"go1.26.3","pid":4242,"binary":"/usr/local/libexec/zapretd"}}"#,
-        )
-        .await;
+        );
         let client = ZapretCtlClient::new(&path);
         let version = client.version().await.expect("version");
         assert_eq!(version.version, "v0.2.0");
@@ -544,8 +543,7 @@ mod tests {
         let server = serve_once(
             &path,
             r#"{"ok":true,"data":{"version":"v0.2.0","pid":7,"running":true,"transport":"divert","strategy":"general","unsupported":["udplen"],"warnings":["ipset is empty"],"stats":{"pkts_in":9}}}"#,
-        )
-        .await;
+        );
         let client = ZapretCtlClient::new(&path);
         let status = client.status().await.expect("status");
         assert!(status.running);
@@ -566,8 +564,7 @@ mod tests {
         let server = serve_once(
             &path,
             r#"{"ok":true,"data":{"pid":7,"running":true,"transport":"divert","strategy":"general"}}"#,
-        )
-        .await;
+        );
         let client = ZapretCtlClient::new(&path);
         let status = client.start().await.expect("start");
         assert!(status.running);
@@ -584,8 +581,7 @@ mod tests {
         let server = serve_once(
             &path,
             r#"{"ok":false,"error":"the datapath did not come up: pfctl: pf already enabled"}"#,
-        )
-        .await;
+        );
         let client = ZapretCtlClient::new(&path);
         let error = client.start().await.expect_err("must fail");
         assert_eq!(error.code, ErrorCode::ExternalProcessFailed);
@@ -604,8 +600,7 @@ mod tests {
         let server = serve_once(
             &path,
             r#"{"ok":true,"extra":1,"data":{"running":true,"brand_new_field":{"a":1}}}"#,
-        )
-        .await;
+        );
         let client = ZapretCtlClient::new(&path);
         assert!(client.status().await.expect("status").running);
         server.await.expect("server");
@@ -614,7 +609,7 @@ mod tests {
     #[tokio::test]
     async fn a_missing_field_in_a_reply_is_not_an_error() {
         let path = socket_path("missing-field");
-        let server = serve_once(&path, r#"{"ok":true,"data":{}}"#).await;
+        let server = serve_once(&path, r#"{"ok":true,"data":{}}"#);
         let client = ZapretCtlClient::new(&path);
         let status = client.status().await.expect("status");
         assert!(!status.running);
@@ -628,8 +623,7 @@ mod tests {
         let server = serve_once(
             &path,
             r#"{"ok":true,"data":{"strategy":"nekotui-0123456789abcdef","restarted":true}}"#,
-        )
-        .await;
+        );
         let client = ZapretCtlClient::new(&path);
         let reply = client
             .use_strategy("nekotui-0123456789abcdef")
@@ -653,8 +647,7 @@ mod tests {
         let server = serve_once(
             &path,
             r#"{"ok":true,"data":{"strategy":"general","path":"/Library/x/general.toml","restarted":false,"unsupported":["udplen","frag"],"warnings":["the datapath is not running"]}}"#,
-        )
-        .await;
+        );
         let client = ZapretCtlClient::new(&path);
         let reply = client.use_strategy("general").await.expect("use");
         assert_eq!(
@@ -691,7 +684,7 @@ mod tests {
     #[tokio::test]
     async fn stop_sends_no_arguments() {
         let path = socket_path("stop");
-        let server = serve_once(&path, r#"{"ok":true,"data":{"running":false}}"#).await;
+        let server = serve_once(&path, r#"{"ok":true,"data":{"running":false}}"#);
         let client = ZapretCtlClient::new(&path);
         client.stop().await.expect("stop");
         assert_eq!(server.await.expect("server"), "{\"cmd\":\"stop\"}\n");
@@ -703,8 +696,7 @@ mod tests {
         let server = serve_once(
             &path,
             r#"{"ok":true,"data":{"transport":"proxy","reason":"no divert","inject":false,"seq":false,"udp":false,"unsupported":["inject","seq"]}}"#,
-        )
-        .await;
+        );
         let client = ZapretCtlClient::new(&path);
         let caps = client.caps().await.expect("caps");
         assert_eq!(caps.transport, "proxy");
@@ -722,8 +714,7 @@ mod tests {
         let server = serve_once(
             &path,
             r#"{"ok":false,"error":"cannot load strategy: fakes/x.bin does not exist"}"#,
-        )
-        .await;
+        );
         let client = ZapretCtlClient::new(&path);
         let error = client.stop().await.expect_err("must fail");
         assert_eq!(error.code, ErrorCode::ExternalProcessFailed);
@@ -737,7 +728,7 @@ mod tests {
     #[tokio::test]
     async fn a_failure_without_a_reason_still_says_so() {
         let path = socket_path("no-reason");
-        let server = serve_once(&path, r#"{"ok":false}"#).await;
+        let server = serve_once(&path, r#"{"ok":false}"#);
         let client = ZapretCtlClient::new(&path);
         let error = client.stop().await.expect_err("must fail");
         assert_eq!(error.code, ErrorCode::ExternalProcessFailed);
@@ -750,7 +741,7 @@ mod tests {
         // A foreign daemon on our socket is the case this guards: something answered, and it was not
         // ours. Treating that as a transport error would invite a retry loop against a stranger.
         let path = socket_path("not-json");
-        let server = serve_once(&path, "<html>404</html>").await;
+        let server = serve_once(&path, "<html>404</html>");
         let client = ZapretCtlClient::new(&path);
         let error = client.status().await.expect_err("must fail");
         assert_eq!(error.code, ErrorCode::ApiIncompatible);
@@ -760,7 +751,7 @@ mod tests {
     #[tokio::test]
     async fn a_payload_of_the_wrong_shape_is_api_incompatible() {
         let path = socket_path("wrong-shape");
-        let server = serve_once(&path, r#"{"ok":true,"data":{"running":"yes"}}"#).await;
+        let server = serve_once(&path, r#"{"ok":true,"data":{"running":"yes"}}"#);
         let client = ZapretCtlClient::new(&path);
         let error = client.status().await.expect_err("must fail");
         assert_eq!(error.code, ErrorCode::ApiIncompatible);
@@ -770,7 +761,7 @@ mod tests {
     #[tokio::test]
     async fn a_connection_closed_without_an_answer_is_api_incompatible() {
         let path = socket_path("empty");
-        let server = serve_once(&path, "").await;
+        let server = serve_once(&path, "");
         let client = ZapretCtlClient::new(&path);
         let error = client.status().await.expect_err("must fail");
         assert_eq!(error.code, ErrorCode::ApiIncompatible);
@@ -811,7 +802,7 @@ mod tests {
             "{{\"ok\":true,\"data\":{{\"strategy\":\"{}\"}}}}",
             "x".repeat(MAX_LINE + 64)
         );
-        let server = serve_once(&path, &huge).await;
+        let server = serve_once(&path, &huge);
         let client = ZapretCtlClient::new(&path);
         let error = client.status().await.expect_err("must fail");
         assert_eq!(error.code, ErrorCode::ApiIncompatible);

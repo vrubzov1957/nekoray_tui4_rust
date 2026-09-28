@@ -814,10 +814,12 @@ pub fn parse_tls_fields(
     pin: Option<&str>,
 ) -> TlsOptions {
     let security = security.unwrap_or("").trim().to_ascii_lowercase();
+    // The recognised off-sentinels are `none`, `false`, `0` and `""`; an unrecognised value is off
+    // for the same reason rather than being an error, because `security` arrives from arbitrary
+    // share links and failing to parse it would drop the whole server over one field.
     let mode = match security.as_str() {
         "reality" => TlsMode::Reality,
         "tls" | "xtls" | "1" | "true" => TlsMode::Tls,
-        "none" | "false" | "0" | "" => TlsMode::Disabled,
         _ => TlsMode::Disabled,
     };
     let has_reality_fields = public_key.is_some_and(|v| !v.trim().is_empty())

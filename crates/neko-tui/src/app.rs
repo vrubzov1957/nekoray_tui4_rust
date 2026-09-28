@@ -1213,7 +1213,7 @@ fn handle_modal_key(
                 }
             } else {
                 match key.code {
-                    KeyCode::Tab => {
+                    KeyCode::Tab | KeyCode::Enter => {
                         *field = (*field + 1) % 3;
                         *error = None;
                     }
@@ -1223,10 +1223,6 @@ fn handle_modal_key(
                     }
                     KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if *field == 1 => {
                         *subscription = !*subscription;
-                        *error = None;
-                    }
-                    KeyCode::Enter => {
-                        *field = (*field + 1) % 3;
                         *error = None;
                     }
                     _ => match *field {
@@ -1298,7 +1294,7 @@ fn handle_modal_key(
                 }
             } else {
                 match key.code {
-                    KeyCode::Tab => {
+                    KeyCode::Tab | KeyCode::Enter => {
                         *field = (*field + 1) % 3;
                         *error = None;
                     }
@@ -1308,10 +1304,6 @@ fn handle_modal_key(
                     }
                     KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if *field == 1 => {
                         *subscription = !*subscription;
-                        *error = None;
-                    }
-                    KeyCode::Enter => {
-                        *field = (*field + 1) % 3;
                         *error = None;
                     }
                     _ => match *field {

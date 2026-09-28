@@ -562,6 +562,7 @@ fn semantic_hash(spec: &ServerSpec) -> Result<String, PublicError> {
 }
 
 fn write_private_json(path: &Path, value: &Value) -> Result<(), PublicError> {
+    use std::io::Write;
     let bytes = serde_json::to_vec_pretty(value).map_err(|error| {
         PublicError::new(ErrorCode::Internal, "failed to serialize Xray config")
             .detail(error.to_string())
@@ -573,7 +574,6 @@ fn write_private_json(path: &Path, value: &Value) -> Result<(), PublicError> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    use std::io::Write;
     let mut file = options.open(path).map_err(io_error)?;
     file.write_all(&bytes).map_err(io_error)?;
     file.sync_all().map_err(io_error)

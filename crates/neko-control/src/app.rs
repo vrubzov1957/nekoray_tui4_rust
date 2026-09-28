@@ -4259,7 +4259,7 @@ fn import_path(value: &str) -> Result<PathBuf, PublicError> {
 fn source_group_name_from_url(url: &reqwest::Url) -> String {
     if let Some(segment) = url
         .path_segments()
-        .and_then(|segments| segments.filter(|segment| !segment.is_empty()).next_back())
+        .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
     {
         return segment.to_owned();
     }

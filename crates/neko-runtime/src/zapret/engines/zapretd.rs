@@ -642,14 +642,13 @@ impl ZapretdEngine {
         if let Some(pid) = daemon_pid {
             let _ = run_privileged_kill(pid, "-TERM").await;
         }
-        if let Some(mut child) = self.child.take() {
-            if tokio::time::timeout(CHILD_REAP_WAIT, child.wait())
+        if let Some(mut child) = self.child.take()
+            && tokio::time::timeout(CHILD_REAP_WAIT, child.wait())
                 .await
                 .is_err()
-            {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-            }
+        {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
         }
     }
 

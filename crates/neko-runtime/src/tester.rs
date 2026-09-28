@@ -198,8 +198,9 @@ impl ServerTester {
         let stop_result = sidecar.stop().await;
         match (result, stop_result) {
             (Ok(result), Ok(())) => Ok(result),
-            (Err(error), _) => Err(error),
-            (Ok(_), Err(error)) => Err(error),
+            // A failed probe wins over a failed stop: the caller wants to know why the test
+            // failed, and the stop can only ever add a second cause to it.
+            (Err(error), _) | (Ok(_), Err(error)) => Err(error),
         }
     }
 

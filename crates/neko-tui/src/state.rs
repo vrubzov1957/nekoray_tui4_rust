@@ -106,8 +106,7 @@ impl TrafficHistory {
     pub fn active(&self, mode: GraphMode) -> &VecDeque<TrafficPoint> {
         match mode {
             GraphMode::Primary => &self.primary,
-            GraphMode::All => &self.all,
-            GraphMode::Off => &self.all,
+            GraphMode::All | GraphMode::Off => &self.all,
         }
     }
 }
