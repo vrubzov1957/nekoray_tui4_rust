@@ -150,19 +150,23 @@ fn render_server_panel(frame: &mut Frame, state: &mut UiState, area: Rect) {
 /// the two fields that mean nothing here: there is no subscription and no per-group traffic behind a
 /// view, so the engine's own state takes their place — which is the fact a user in this view is
 /// actually looking for.
+///
+/// The counter is the one field that does *not* keep the shape. `i/n` over the navigation order
+/// would have to be `1/75` here — the virtual entry's own position over a total that includes it —
+/// and that is a lie in the only way this bar can tell one: 75 is a number no `[`/`]` walk reaches,
+/// because the last real group is `74/74`. The virtual entry is not a position in `groups`, so it
+/// gets a *name* instead (`Z`) and the denominator stays the count the walk actually visits.
+/// Reporting the order's index instead would make the bar's own total disagree with the number the
+/// user reaches by pressing `]` one group at a time.
 fn zapret_group_text(state: &UiState) -> String {
     let profile = state
         .profiles
         .iter()
         .find(|p| p.active)
         .map_or("-", |p| p.name.as_str());
-    let position = state
-        .current_group_ref()
-        .map_or(0, |reference| state.group_ref_position(reference) + 1);
     format!(
-        " G:Zapret  {}/{} · {} strateg · P:{} · engine: {} ",
-        position,
-        state.group_count(),
+        " G:Zapret  Z/{} · {} strateg · P:{} · engine: {} ",
+        state.groups.len(),
         state.zapret_strategies().len(),
         profile,
         zapret_engine_label(&state.zapret),
@@ -1062,21 +1066,23 @@ mod zapret_group_bar_tests {
         }
     }
 
-    /// The bar keeps the group bar's shape and counts the virtual entry like any other, so a user
-    /// reading `i/n` is reading the same order `[`/`]` walks.
+    /// The bar names the virtual entry instead of numbering it, and its denominator is the count
+    /// `[`/`]` actually walks — so the number a user reads here is one they can reach.
     #[test]
-    fn the_bar_names_the_virtual_group_and_counts_it() {
+    fn the_bar_names_the_virtual_group_and_counts_only_the_real_ones() {
         let mut state = test_state();
         state.zapret = running(ZapretEngineStatus::Running);
         state.zapret_view = true;
         state.zapret_catalog = test_zapret_catalog(&[("a", false), ("b", true)]);
         let text = zapret_group_text(&state);
-        assert!(text.starts_with(" G:Zapret  1/1 "), "{text}");
+        assert!(text.starts_with(" G:Zapret  Z/0 "), "{text}");
         assert!(text.contains("2 strateg"), "{text}");
         assert!(text.contains("engine: running"), "{text}");
 
-        // With real groups present the virtual entry is still first, so the position it reports is
-        // the position the navigation order gives it.
+        // With real groups present the denominator is their count — **not** the navigation order's
+        // length. The order includes the virtual entry, so numbering it made the bar read `1/75` on
+        // a machine with 74 real groups: a total no `]` walk reaches, because the last real group is
+        // `74/74`. The virtual entry is named instead.
         let mut with_groups = test_state();
         with_groups.zapret = running(ZapretEngineStatus::Running);
         with_groups.groups = vec![neko_domain::GroupSummary {
@@ -1093,9 +1099,14 @@ mod zapret_group_bar_tests {
         }];
         with_groups.status.current_group_id = with_groups.groups.first().map(|group| group.id);
         with_groups.zapret_view = true;
-        assert!(
-            zapret_group_text(&with_groups).starts_with(" G:Zapret  1/2 "),
-            "counted as 1 of 2"
+        let text = zapret_group_text(&with_groups);
+        assert!(text.starts_with(" G:Zapret  Z/1 "), "{text}");
+        // The virtual entry is still *in* the order — it is only the counter that does not number
+        // it. If this ever stops being true the bar's denominator is hiding a real entry.
+        assert_eq!(
+            with_groups.group_count(),
+            2,
+            "the navigation order still holds both entries"
         );
     }
 

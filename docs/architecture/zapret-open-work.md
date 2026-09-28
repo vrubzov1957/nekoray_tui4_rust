@@ -189,6 +189,15 @@ Nothing about the raw tier is reachable *only* from `just`.
 
 ### 4.2 What is left — the view, and it is not small
 
+> **Built.** This section is kept as the design record; the decisions it was planned from are in
+> ADR-0035 (the control), ADR-0036 (the view in the navigation order), ADR-0037 (presence follows
+> the plane) and ADR-0039 (the counter, the exclusion's predicate width, and the async transition).
+> Two departures from the target behaviour above were taken deliberately and are recorded rather
+> than silent: the entry is present **iff** the plane is live (so `z`-off *does* make it disappear
+> and hand focus to its neighbour, as §4 asks — ADR-0037 reversed ADR-0036 decision 2 to get there),
+> and the bar **names** the entry (`Z/74`) rather than numbering it as a position in `groups`, which
+> is what `i/n` produced a `1/75` from.
+
 The remaining work is entirely in `neko-tui`, and the reason it is a slice of its own is that the
 virtual group is not a rendering detail: it is a new member of the **navigation order**.
 
@@ -223,6 +232,17 @@ Design notes that follow from the code as it stands:
   the observed slot**, not from the persisted active row alone: §2's whole defect was a product that
   claimed a strategy was active while nothing was being desynchronised. `runtime_slot_ready` already
   has the right shape for this and `RuntimeSlot::Zapret` is already wired into it.
+- **As built, "live" is two predicates rather than one**, and the distinction is load-bearing. What
+  the button *paints* is `zapret_active()` (engine snapshot ‖ observed-ready slot), because a
+  strategy that is merely being started is not yet a state worth claiming. What the TUN exclusion
+  *decides on* is `zapret_plane_held()` (applied slot ‖ `Starting`/`Running`/`Stopping`), because a
+  plane between two states still has the packet path — and the backend refuses coexistence on
+  exactly that. Using the painting predicate for the decision is what made the confirmation modal
+  absent in the one window it exists for (ADR-0039 decision 1). The same pair exists for TUN
+  (`tun_active()` / `tun_plane_held()`).
+- **The transition itself must not run on the render thread.** `zapret_enable`/`zapret_disable` and
+  `toggle_tun` each mean a privileged process or a control socket, so awaiting one inside the event
+  loop freezes input and repaint for its whole duration (ADR-0039 decision 3).
 
 ---
 

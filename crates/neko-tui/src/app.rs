@@ -52,6 +52,95 @@ struct PendingImport {
     handle: tokio::task::JoinHandle<Result<neko_domain::ImportPreview, neko_domain::PublicError>>,
 }
 
+/// A plane transition — the raw tier's enable/disable, a TUN flip, or the confirmed exchange
+/// between the two — running on the Tokio runtime instead of the render thread.
+///
+/// The same reason as [`PendingImport`], with a much larger constant. Bringing `zapretd` up means
+/// spawning a privileged process and waiting for its control socket; taking it down means
+/// signalling a rooted daemon and reaping it. Both used to be awaited inline in the event loop, so
+/// the interface froze — no input, no repaint — for as long as the engine took, which is the lag
+/// that was reported. Nothing here is a *decision*: the caller has already made it, including
+/// whether the user had to confirm the exchange first.
+struct PendingPlane {
+    handle: tokio::task::JoinHandle<Result<PlaneOutcome, neko_domain::PublicError>>,
+}
+
+/// Work the render thread has handed to the Tokio runtime and not yet collected.
+///
+/// One struct rather than a second `&mut Option<…>` parameter threaded through every function: the
+/// two slots are the same kind of thing (a handle to poll) and they are consumed in the same place,
+/// so they belong together.
+#[derive(Default)]
+struct PendingWork {
+    import: Option<PendingImport>,
+    plane: Option<PendingPlane>,
+}
+
+impl PendingWork {
+    /// Whether a plane transition is in flight.
+    ///
+    /// The plane controls are refused while one is, and the reason is not politeness: they are
+    /// *flips*. `toggle_tun` inverts whatever the runtime is currently set to, so a second press
+    /// issued before the first has landed would be applied against the pre-transition state and
+    /// cancel it out. The refusal is announced rather than silent.
+    fn plane_in_flight(&self) -> bool {
+        self.plane.is_some()
+    }
+}
+
+/// What a plane transition is for.
+///
+/// The two `Switch*` arms are a *sequence*, not one call: the intermediate state — neither plane
+/// up — is not a state the user asked for, and running the steps on the runtime keeps it off the
+/// render thread and out of the interface.
+enum PlaneIntent {
+    /// Take the raw tier down.
+    ZapretOff,
+    /// Bring the raw tier up on a strategy, replacing whatever was active.
+    ZapretOn { selector: String },
+    /// Flip TUN. The caller has already established that there is no conflict.
+    TunToggle,
+    /// The confirmed exchange, TUN → raw tier.
+    SwitchToZapret {
+        selector: String,
+        /// Whether the TUN side still has to be stopped first.
+        ///
+        /// Carried rather than re-derived in the task because the client only offers `toggle_tun`:
+        /// "stop TUN" and "flip TUN" are the same call only while TUN is *wanted*. A TUN that is
+        /// already on its way down (`applied` running, `desired` off) still holds the path — so it
+        /// still blocks the raw tier and still has to be waited out — but flipping it would turn it
+        /// back on. The caller decides once, from the state it decided the modal on.
+        stop_tun: bool,
+    },
+    /// The confirmed exchange, raw tier → TUN.
+    SwitchToTun,
+}
+
+/// What to say once a transition lands.
+///
+/// A name rather than a finished string because one of these can only be decided *after* the new
+/// state is applied: "TUN enabled" versus "TUN disabled" is a question about the runtime the task
+/// produced, not about what was asked for.
+enum PlaneMessage {
+    Tun,
+    Zapret { enabled: bool },
+    SwitchToZapret,
+    SwitchToTun,
+}
+
+/// What a finished plane transition hands back to the render thread.
+///
+/// Every field is optional because the transition decides what it moved: a TUN flip returns a
+/// runtime snapshot and no engine state, a strategy change the reverse. The catalog is re-read
+/// *inside* the task whenever the transition wrote the persisted `active` row, so this path does no
+/// I/O on the render thread at all.
+struct PlaneOutcome {
+    runtime: Option<neko_domain::RuntimeSnapshot>,
+    zapret: Option<neko_domain::ZapretEngineSnapshot>,
+    catalog: Option<neko_control::ZapretCatalog>,
+    message: PlaneMessage,
+}
+
 pub async fn run(client: Client) -> Result<RunOutcome, neko_domain::PublicError> {
     let bootstrap = client.bootstrap().await?;
     let service =
@@ -104,7 +193,7 @@ fn run_blocking(
     // it here is what makes the first frame honest instead of "off until the user touches something".
     // After this the `ZapretEngineChanged` event keeps it current.
     refresh_zapret_state(&client, &rt, &mut state);
-    let mut pending_import: Option<PendingImport> = None;
+    let mut pending = PendingWork::default();
     let mut dirty = true;
     let mut traffic_dirty = false;
     let mut last_graph_draw = Instant::now();
@@ -120,11 +209,24 @@ fn run_blocking(
                 UiInvalidation::Full => dirty = true,
             }
         }
-        if let Some(pending) = &pending_import
-            && pending.handle.is_finished()
+        // Both handles are polled, never awaited: `rt.block_on` on a finished handle returns at
+        // once, so the loop collects the result without ever waiting for it (see `PendingImport`
+        // and `PendingPlane`). This is the only place the results are applied, which is why the
+        // render thread holds no lock, no `await` and no privileged call while one is in flight.
+        if let Some(import) = &pending.import
+            && import.handle.is_finished()
         {
-            let pending = pending_import.take().expect("checked Some above");
-            apply_pending_import(&mut state, rt.block_on(pending.handle));
+            let finished = pending.import.take().expect("checked finished above");
+            apply_pending_import(&mut state, rt.block_on(finished.handle));
+            dirty = true;
+        }
+        let plane_finished = pending
+            .plane
+            .as_ref()
+            .is_some_and(|plane| plane.handle.is_finished());
+        if plane_finished {
+            let finished = pending.plane.take().expect("checked finished above");
+            apply_pending_plane(&mut state, rt.block_on(finished.handle));
             dirty = true;
         }
         if traffic_dirty && last_graph_draw.elapsed() >= GRAPH_FRAME_INTERVAL {
@@ -218,7 +320,7 @@ fn run_blocking(
                         break;
                     }
                     if state.modal.is_some()
-                        && handle_modal_key(&client, &rt, &mut state, &mut pending_import, key)?
+                        && handle_modal_key(&client, &rt, &mut state, &mut pending, key)?
                     {
                         dirty = true;
                         if state.exit_requested {
@@ -232,13 +334,8 @@ fn run_blocking(
                         );
                         reduce_local(&mut state, action, viewport);
                         if is_backend_action(action)
-                            && let Err(err) = perform_action(
-                                &client,
-                                &rt,
-                                &mut state,
-                                &mut pending_import,
-                                action,
-                            )
+                            && let Err(err) =
+                                perform_action(&client, &rt, &mut state, &mut pending, action)
                         {
                             show_error(&mut state, err);
                         }
@@ -301,6 +398,17 @@ fn is_backend_action(action: Action) -> bool {
 /// which way the toggle goes and what the flash says.
 fn refresh_zapret_state(client: &Client, rt: &tokio::runtime::Handle, state: &mut UiState) {
     refresh_zapret_catalog(client, rt, state);
+    refresh_zapret_engine(client, rt, state);
+}
+
+/// Read the engine's own snapshot, best-effort.
+///
+/// Split out from [`refresh_zapret_state`] because it is the half the *conflict decision* needs:
+/// whether a plane is live is a question about the machine, and answering it from a snapshot the
+/// caller did not just read is how the confirmation modal went missing. It is a read — small and
+/// bounded — not a transition, which is why it may stay on the render thread while the transition
+/// itself does not (see [`PendingPlane`]).
+fn refresh_zapret_engine(client: &Client, rt: &tokio::runtime::Handle, state: &mut UiState) {
     if let Ok(snapshot) = rt.block_on(client.zapret_engine()) {
         state.zapret = snapshot;
     }
@@ -336,63 +444,179 @@ fn is_server_row_action(action: Action) -> bool {
     )
 }
 
-/// Turn the raw tier on or off — the operation the `z` control and the `Zapret` view's Enter share.
+/// Hand a plane transition to the runtime and say so immediately.
 ///
-/// `off` is decided by the caller because the two surfaces ask it differently: `z` means "whatever is
-/// live, stop it", while Enter in the view means "stop it *only* if the row under the cursor is the
-/// strategy running it" — otherwise Enter on a different strategy switches, rather than stops.
-///
-/// The caller refreshes first: whether the plane is live is a question for the engine, and this
-/// function must not decide it from a snapshot the caller did not just refresh.
-fn toggle_zapret(
+/// The notice is set *before* the transition lands, because the whole point of the arrangement is
+/// that the interface keeps working while it runs: a user who gets no feedback would press the key
+/// again. [`PendingWork::plane_in_flight`] is what actually stops that second press from racing the
+/// first; the notice is what explains the wait.
+fn request_plane(
     client: &Client,
     rt: &tokio::runtime::Handle,
     state: &mut UiState,
-    off: bool,
-) -> Result<(), neko_domain::PublicError> {
-    if off {
-        let snapshot = rt.block_on(client.zapret_disable())?;
-        state.zapret = snapshot;
-        // The row that was marked active is not any more, and the TUI is the one that has to say so:
-        // the catalog is read back only on request, so without this the star stayed on a strategy
-        // that had just been stopped (ADR-0037 decision 3).
-        refresh_zapret_catalog(client, rt, state);
-        state.set_flash("zapret disabled".into());
-    } else if state.tun_active() {
-        // The same conflict from the other side: TUN is steering, so confirm the switch.
-        state.modal = Some(ModalState::PlaneSwitch {
-            enable_zapret: true,
-        });
-    } else {
-        let Some(selector) = state.active_zapret_selector() else {
-            state.set_notice(
-                "no zapret strategies installed; import one with `nekotui zapret import`"
-                    .to_owned(),
-            );
-            return Ok(());
-        };
-        let outcome = rt.block_on(client.zapret_enable(&selector))?;
-        state.zapret = outcome.snapshot;
-        refresh_zapret_catalog(client, rt, state);
-        state.set_flash("zapret enabled".into());
+    pending: &mut PendingWork,
+    intent: PlaneIntent,
+) {
+    let notice = match &intent {
+        PlaneIntent::ZapretOff => "stopping the zapret raw tier…",
+        PlaneIntent::ZapretOn { .. } => "starting the zapret raw tier…",
+        PlaneIntent::TunToggle => "switching TUN…",
+        PlaneIntent::SwitchToZapret { .. } => "switching to zapret · stopping TUN first…",
+        PlaneIntent::SwitchToTun => "switching to TUN · stopping zapret first…",
+    };
+    let client = client.clone();
+    let handle = rt.spawn(async move { run_plane_intent(&client, intent).await });
+    pending.plane = Some(PendingPlane { handle });
+    state.set_notice(notice.to_owned());
+}
+
+/// Run one plane transition to completion, on the runtime rather than the render thread.
+///
+/// The catalog is re-read *here* whenever the transition wrote the persisted `active` row: leaving
+/// it stale would offer the next `z` the strategy that *was* active (ADR-0037 decision 3), and
+/// doing it in the task keeps that obligation off the render thread. A failed re-read is not a
+/// failed transition — the write already happened — so it is dropped exactly as the render-thread
+/// version dropped it.
+async fn run_plane_intent(
+    client: &Client,
+    intent: PlaneIntent,
+) -> Result<PlaneOutcome, neko_domain::PublicError> {
+    match intent {
+        PlaneIntent::ZapretOff => {
+            let zapret = client.zapret_disable().await?;
+            Ok(PlaneOutcome {
+                runtime: None,
+                zapret: Some(zapret),
+                catalog: client.zapret_catalog().await.ok(),
+                message: PlaneMessage::Zapret { enabled: false },
+            })
+        }
+        PlaneIntent::ZapretOn { selector } => {
+            let outcome = client.zapret_enable(&selector).await?;
+            Ok(PlaneOutcome {
+                runtime: None,
+                zapret: Some(outcome.snapshot),
+                catalog: client.zapret_catalog().await.ok(),
+                message: PlaneMessage::Zapret { enabled: true },
+            })
+        }
+        PlaneIntent::TunToggle => Ok(PlaneOutcome {
+            runtime: Some(client.toggle_tun().await?),
+            zapret: None,
+            catalog: None,
+            message: PlaneMessage::Tun,
+        }),
+        PlaneIntent::SwitchToZapret { selector, stop_tun } => {
+            // Ordered stop-then-start. The runtime must never hold both planes, which is the
+            // property the backend's own refusal exists to guarantee (ADR-0034 decision 2); the
+            // modal is what lets the client perform the ordered exchange instead of being refused.
+            //
+            // `None` when there was nothing to stop: the snapshot that came back would be the one
+            // the TUI already holds, and applying it would only overwrite a newer push.
+            let runtime = if stop_tun {
+                Some(client.toggle_tun().await?)
+            } else {
+                None
+            };
+            let outcome = client.zapret_enable(&selector).await?;
+            Ok(PlaneOutcome {
+                runtime,
+                zapret: Some(outcome.snapshot),
+                catalog: client.zapret_catalog().await.ok(),
+                message: PlaneMessage::SwitchToZapret,
+            })
+        }
+        PlaneIntent::SwitchToTun => {
+            let zapret = client.zapret_disable().await?;
+            let runtime = client.toggle_tun().await?;
+            Ok(PlaneOutcome {
+                runtime: Some(runtime),
+                zapret: Some(zapret),
+                catalog: client.zapret_catalog().await.ok(),
+                message: PlaneMessage::SwitchToTun,
+            })
+        }
     }
-    Ok(())
+}
+
+/// Apply the result of a finished [`PendingPlane`], polled from `run_blocking`.
+///
+/// The three surfaces that describe the raw tier — the engine snapshot behind the `z` control and
+/// the bar, the runtime slots behind the header and the virtual group's presence, and the catalog
+/// behind the strategy rows — are all written from the one outcome here, so a transition cannot
+/// leave them disagreeing about what happened. That convergence is the point: the state-tracking
+/// confusion the user reported was three readers updated at three different moments.
+fn apply_pending_plane(
+    state: &mut UiState,
+    joined: Result<Result<PlaneOutcome, neko_domain::PublicError>, tokio::task::JoinError>,
+) {
+    let outcome = match joined {
+        Ok(outcome) => outcome,
+        Err(join_error) => Err(neko_domain::PublicError::new(
+            ErrorCode::Internal,
+            "plane transition task failed",
+        )
+        .detail(join_error.to_string())),
+    };
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            show_error(state, error);
+            return;
+        }
+    };
+    if let Some(runtime) = outcome.runtime {
+        state.replace_runtime(runtime);
+    }
+    if let Some(zapret) = outcome.zapret {
+        state.zapret = zapret;
+    }
+    if let Some(catalog) = outcome.catalog {
+        state.zapret_catalog = catalog;
+    }
+    // "TUN enabled" versus "TUN disabled" is a question about the runtime that just landed, not
+    // about the intent, so it is answered here rather than in the task.
+    let flash = match outcome.message {
+        PlaneMessage::Tun => {
+            if state.tun_active() {
+                "TUN enabled"
+            } else {
+                "TUN disabled"
+            }
+        }
+        PlaneMessage::Zapret { enabled: true } => "zapret enabled",
+        PlaneMessage::Zapret { enabled: false } => "zapret disabled",
+        PlaneMessage::SwitchToZapret => "zapret enabled · TUN stopped",
+        PlaneMessage::SwitchToTun => "TUN enabled · zapret stopped",
+    };
+    state.set_flash(flash.to_owned());
 }
 
 /// Enter on a row of the `Zapret` view: activate the strategy under the cursor, switch to it when a
 /// different one is running, stop the plane when it is the one already running.
+///
+/// Infallible on purpose: everything that can fail here is the *transition*, which
+/// [`request_plane`] hands to the runtime and [`apply_pending_plane`] reports. An `Ok` this
+/// function cannot turn into an `Err` would be a signature claiming a failure mode it does not
+/// have — and the readers of this file are the ones who would have to re-derive that it has none.
 fn zapret_row_select(
     client: &Client,
     rt: &tokio::runtime::Handle,
     state: &mut UiState,
-) -> Result<(), neko_domain::PublicError> {
-    refresh_zapret_state(client, rt, state);
+    pending: &mut PendingWork,
+) {
+    if refuse_while_switching(state, pending) {
+        return;
+    }
+    // The engine's own snapshot is what the "is this row the one running?" question is answered
+    // from, and it is read here because that question is about the machine.
+    refresh_zapret_engine(client, rt, state);
     let Some(strategy) = state
         .zapret_cursor_pos()
         .and_then(|position| state.zapret_row_at(position))
     else {
         state.set_notice("no strategies here; import one with `nekotui zapret import`".to_owned());
-        return Ok(());
+        return;
     };
     let selected = strategy.id.to_string();
     // The engine's own answer, not the catalog's `active` row: "this row is the one running" is a
@@ -403,14 +627,45 @@ fn zapret_row_select(
         .is_some_and(|active| active.to_string() == selected);
     // Off only when this very strategy is the one steering; otherwise this is an activation (or a
     // switch to it), which `ZapretEngineSlot::start` handles by replacing the running configuration.
-    toggle_zapret(client, rt, state, state.zapret_active() && running)
+    // `zapret_plane_held()` rather than `zapret_active()`: an engine that is starting or stopping is
+    // between two states, and asking it to start again on top of itself is not a switch.
+    if state.zapret_plane_held() && running {
+        request_plane(client, rt, state, pending, PlaneIntent::ZapretOff);
+    } else if state.tun_plane_held() {
+        // Switching *to* a strategy while TUN holds the path is the same conflict as enabling one,
+        // so it takes the same confirmation. The modal carries only the direction: the strategy is
+        // re-derived from the cursor when it is confirmed, which is the row the user is on.
+        state.modal = Some(ModalState::PlaneSwitch {
+            enable_zapret: true,
+        });
+    } else {
+        request_plane(
+            client,
+            rt,
+            state,
+            pending,
+            PlaneIntent::ZapretOn { selector: selected },
+        );
+    }
+}
+
+/// Refuse a plane control while a transition is already in flight, and say why.
+///
+/// See [`PendingWork::plane_in_flight`] for why the refusal is a correctness requirement rather
+/// than a courtesy. Returns whether the caller should stop.
+fn refuse_while_switching(state: &mut UiState, pending: &PendingWork) -> bool {
+    if pending.plane_in_flight() {
+        state.set_notice("a plane switch is already in progress…".to_owned());
+        return true;
+    }
+    false
 }
 
 fn perform_action(
     client: &Client,
     rt: &tokio::runtime::Handle,
     state: &mut UiState,
-    pending_import: &mut Option<PendingImport>,
+    pending: &mut PendingWork,
     action: Action,
 ) -> Result<(), neko_domain::PublicError> {
     // Inert while the `Zapret` view is current: these act on the *server* row under the cursor, and
@@ -429,7 +684,8 @@ fn perform_action(
             // it is the one already running) — the same operation the `z` control performs, one row
             // further along.
             if state.zapret_view {
-                return zapret_row_select(client, rt, state);
+                zapret_row_select(client, rt, state, pending);
+                return Ok(());
             }
             let Some(id) = state.cursor_id else {
                 return Ok(());
@@ -483,7 +739,7 @@ fn perform_action(
                 client,
                 rt,
                 state,
-                pending_import,
+                pending,
                 text,
                 SourceKind::Clipboard,
                 None,
@@ -636,27 +892,59 @@ fn perform_action(
             });
         }
         Action::Tun => {
-            // Enabling TUN while the zapret raw tier is live would start a second packet plane on
-            // top of one that is already steering (§1 п.11). Ask first: the modal stops zapret and
-            // then enables TUN, or does nothing on Esc.
-            if !state.tun_active() && state.zapret_active() {
+            if refuse_while_switching(state, pending) {
+                return Ok(());
+            }
+            // Enabling TUN while the zapret raw tier holds the packet path would start a second
+            // plane on top of one that is already steering (§1 п.11). Ask first: the modal stops
+            // zapret and then enables TUN, or does nothing on Esc.
+            //
+            // The predicate is the *held* one, not `tun_active()`/`zapret_active()`: those require
+            // an observed-ready slot and so read "not live" for the whole of a transition — which
+            // is when the user presses this key. A plane that is starting or stopping still holds
+            // the path, and the backend refuses on exactly that. Deciding from the narrow predicate
+            // is what made the modal skip the one case it exists for. The engine's own snapshot is
+            // re-read first because it is the only reader that survives a process boundary.
+            refresh_zapret_engine(client, rt, state);
+            if !state.tun_plane_held() && state.zapret_plane_held() {
                 state.modal = Some(ModalState::PlaneSwitch {
                     enable_zapret: false,
                 });
                 return Ok(());
             }
-            let runtime = rt.block_on(client.toggle_tun())?;
-            state.replace_runtime(runtime);
-            state.set_flash(if state.tun_active() {
-                "TUN enabled".into()
-            } else {
-                "TUN disabled".into()
-            });
+            request_plane(client, rt, state, pending, PlaneIntent::TunToggle);
         }
         Action::Zapret => {
-            refresh_zapret_state(client, rt, state);
-            let off = state.zapret_active();
-            toggle_zapret(client, rt, state, off)?;
+            if refuse_while_switching(state, pending) {
+                return Ok(());
+            }
+            refresh_zapret_engine(client, rt, state);
+            // "Held", not "active": pressing `z` while the engine is starting or stopping means
+            // "stop it", and asking a plane that is already between states to start again would be
+            // a second start on top of the first.
+            if state.zapret_plane_held() {
+                request_plane(client, rt, state, pending, PlaneIntent::ZapretOff);
+            } else if state.tun_plane_held() {
+                // The same conflict from the other side: TUN holds the path, so confirm the switch.
+                state.modal = Some(ModalState::PlaneSwitch {
+                    enable_zapret: true,
+                });
+            } else {
+                let Some(selector) = state.active_zapret_selector() else {
+                    state.set_notice(
+                        "no zapret strategies installed; import one with `nekotui zapret import`"
+                            .to_owned(),
+                    );
+                    return Ok(());
+                };
+                request_plane(
+                    client,
+                    rt,
+                    state,
+                    pending,
+                    PlaneIntent::ZapretOn { selector },
+                );
+            }
         }
         Action::Service => {
             let current = rt.block_on(client.service_status())?;
@@ -811,14 +1099,14 @@ fn request_import(
     client: &Client,
     rt: &tokio::runtime::Handle,
     state: &mut UiState,
-    pending_import: &mut Option<PendingImport>,
+    pending: &mut PendingWork,
     text: String,
     kind: SourceKind,
     name: Option<String>,
 ) {
     let client = client.clone();
     let handle = rt.spawn(async move { client.preview_import(text, kind, name).await });
-    *pending_import = Some(PendingImport { handle });
+    pending.import = Some(PendingImport { handle });
     state.set_notice(match kind {
         SourceKind::Url => "import requested · fetching subscription URL…".into(),
         _ => "import requested · processing…".into(),
@@ -1106,7 +1394,7 @@ fn handle_modal_key(
     client: &Client,
     rt: &tokio::runtime::Handle,
     state: &mut UiState,
-    pending_import: &mut Option<PendingImport>,
+    pending: &mut PendingWork,
     key: crossterm::event::KeyEvent,
 ) -> Result<bool, neko_domain::PublicError> {
     let mapped = map_key(key, true);
@@ -1203,7 +1491,7 @@ fn handle_modal_key(
             } else if submit {
                 let text = std::mem::take(input);
                 let kind = *source_kind;
-                request_import(client, rt, state, pending_import, text, kind, None);
+                request_import(client, rt, state, pending, text, kind, None);
                 return Ok(true);
             } else {
                 edit_text(input, key, true);
@@ -1486,34 +1774,38 @@ fn handle_modal_key(
             state.set_flash("server deleted".into());
         }
         ModalState::PlaneSwitch { enable_zapret } if submit || key.code == KeyCode::Enter => {
+            // The confirmation is the *only* way this exchange happens, and it happens on the
+            // runtime: the ordered stop-then-start is exactly the part that used to freeze the
+            // interface, because bringing a plane up means a privileged process and a control
+            // socket. Cancelling (Esc, handled above) leaves both planes exactly as they were —
+            // which is what makes the modal a real choice rather than a notification.
             if *enable_zapret {
-                // TUN is live (that is why this modal exists): stop it, then start the raw tier.
-                if state.tun_active() {
-                    let runtime = rt.block_on(client.toggle_tun())?;
-                    state.replace_runtime(runtime);
-                }
-                refresh_zapret_state(client, rt, state);
-                if let Some(selector) = state.active_zapret_selector() {
-                    let outcome = rt.block_on(client.zapret_enable(&selector))?;
-                    state.zapret = outcome.snapshot;
-                    refresh_zapret_catalog(client, rt, state);
-                    state.set_flash("zapret enabled · TUN stopped".into());
-                } else {
+                // TUN holds the path (that is why this modal exists). The task stops it before
+                // starting the raw tier, so the runtime never holds both. Whether it still has to
+                // be *stopped* is decided here, from the state the modal was raised on: `toggle_tun`
+                // flips the request, so calling it on a TUN that is already going down would bring
+                // it back up (see `PlaneIntent::SwitchToZapret`).
+                let Some(selector) = state.active_zapret_selector() else {
                     state.set_notice(
                         "no zapret strategies installed; import one with `nekotui zapret import`"
                             .to_owned(),
                     );
-                }
+                    return Ok(true);
+                };
+                let stop_tun = state
+                    .runtime
+                    .desired
+                    .as_ref()
+                    .is_some_and(|desired| desired.tun_enabled);
+                request_plane(
+                    client,
+                    rt,
+                    state,
+                    pending,
+                    PlaneIntent::SwitchToZapret { selector, stop_tun },
+                );
             } else {
-                // The raw tier is live: stop it, then bring TUN up.
-                if state.zapret_active() {
-                    let snapshot = rt.block_on(client.zapret_disable())?;
-                    state.zapret = snapshot;
-                    refresh_zapret_catalog(client, rt, state);
-                }
-                let runtime = rt.block_on(client.toggle_tun())?;
-                state.replace_runtime(runtime);
-                state.set_flash("TUN enabled · zapret stopped".into());
+                request_plane(client, rt, state, pending, PlaneIntent::SwitchToTun);
             }
             return Ok(true);
         }

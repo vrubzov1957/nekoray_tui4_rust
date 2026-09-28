@@ -650,6 +650,47 @@ impl UiState {
             || self.zapret.status == ZapretEngineStatus::Running
     }
 
+    /// Whether the **TUN plane** holds the packet path — the predicate the TUN ⇄ raw-tier exclusion
+    /// is decided on, as opposed to the one the header paints.
+    ///
+    /// Deliberately wider than [`Self::tun_active`], which answers a different question ("is TUN
+    /// steering *this session's* traffic") and therefore requires a ready primary connection **and**
+    /// an *observed-ready* TUN slot. The exclusion asks which plane holds the packet path, and a
+    /// plane that is starting, stopping or degraded still holds it. The backend refuses coexistence
+    /// on the coordinator's *held* slot rather than on a health observation, so a TUI that decided
+    /// from `tun_active()` skipped the confirmation modal for the whole transition window — which
+    /// is exactly the window a user acts in — and the modal was then missing precisely where
+    /// ADR-0034 requires it. `desired` is consulted as well because it flips the moment the toggle
+    /// is issued, before any apply has reported back.
+    #[must_use]
+    pub fn tun_plane_held(&self) -> bool {
+        self.runtime.applied.slots.tun == RuntimeStatus::Running
+            || self
+                .runtime
+                .desired
+                .as_ref()
+                .is_some_and(|desired| desired.tun_enabled)
+    }
+
+    /// Whether the **raw tier** holds the packet path — the other half of the same exclusion.
+    ///
+    /// Wider than [`Self::zapret_active`] in one direction and narrower in another. Wider: an engine
+    /// in `Starting` or `Stopping` is between two states with its packet filter loaded for part of
+    /// the window, so it counts as holding the path; `Idle` and `Failed` do not, because nothing is
+    /// steering then — "the engine exists" is not the question. The engine's own snapshot is
+    /// consulted alongside the applied slot for the reason [`Self::zapret_active`] gives: a daemon
+    /// left live by a previous process is invisible in this process's slots.
+    #[must_use]
+    pub fn zapret_plane_held(&self) -> bool {
+        self.runtime.applied.slots.zapret == RuntimeStatus::Running
+            || matches!(
+                self.zapret.status,
+                ZapretEngineStatus::Starting
+                    | ZapretEngineStatus::Running
+                    | ZapretEngineStatus::Stopping
+            )
+    }
+
     /// The strategy the engine reports as running, when it reports one.
     ///
     /// The **engine's** answer, not the catalog's `active` flag: the catalog row is written by
@@ -964,6 +1005,104 @@ mod runtime_truth_tests {
             100
         );
         assert_eq!(history.active(GraphMode::All).back().unwrap().up_bps, 300);
+    }
+}
+
+/// The exclusion's two predicates, which are deliberately not the header's.
+///
+/// The property under test is a *width*, so each case is written as a pair: the state where the
+/// narrow predicate is still false and the wide one is already true. Those are the states the user
+/// acts in — a plane coming up or going down — and a decision made from the narrow one skips the
+/// confirmation modal there, which is what let TUN and the raw tier swap without being asked
+/// (ADR-0034 decision 2, ADR-0039 decision 1).
+#[cfg(test)]
+mod plane_exclusion_tests {
+    use super::*;
+    use neko_domain::{ZapretEngineSnapshot, ZapretEngineStatus};
+
+    fn engine(status: ZapretEngineStatus) -> ZapretEngineSnapshot {
+        ZapretEngineSnapshot {
+            status,
+            ..ZapretEngineSnapshot::default()
+        }
+    }
+
+    /// A plane that is up but not yet *observed* ready: applied, unhealth-checked.
+    fn applied(slot: fn(&mut neko_domain::SlotStates) -> &mut RuntimeStatus) -> RuntimeSnapshot {
+        let mut runtime = RuntimeSnapshot::default();
+        *slot(&mut runtime.applied.slots) = RuntimeStatus::Running;
+        runtime
+    }
+
+    #[test]
+    fn a_tun_plane_that_is_not_yet_observed_still_holds_the_path() {
+        let mut state = test_state();
+        state.runtime = applied(|slots| &mut slots.tun);
+        // No primary connection, so the header's predicate has nothing to paint — and it is
+        // exactly this disagreement that used to skip the modal.
+        assert!(!state.tun_active(), "the header has nothing to paint yet");
+        assert!(state.tun_plane_held(), "but the plane has the path");
+    }
+
+    #[test]
+    fn a_tun_plane_that_was_only_requested_already_counts_as_held() {
+        let mut state = test_state();
+        assert!(!state.tun_plane_held());
+        // The toggle flips `desired` before any apply has reported back. Reading only `applied`
+        // would call this "off" for the whole round trip and let the raw tier start on top of it.
+        state.runtime.desired = Some(neko_domain::DesiredRuntime {
+            generation: 1,
+            profile_id: ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: true,
+            connections: Vec::new(),
+        });
+        assert!(state.tun_plane_held());
+    }
+
+    #[test]
+    fn a_raw_tier_between_two_states_holds_the_path_and_a_dead_one_does_not() {
+        let mut state = test_state();
+        assert!(!state.zapret_plane_held(), "idle: nothing is steering");
+
+        // `Starting`/`Stopping` have the packet filter loaded for part of the window, so a TUN
+        // start must not slip through them. `Failed` and `Idle` are the honest negatives: the
+        // question is not "does the engine exist" but "does it have the path".
+        for status in [
+            ZapretEngineStatus::Starting,
+            ZapretEngineStatus::Running,
+            ZapretEngineStatus::Stopping,
+        ] {
+            state.zapret = engine(status);
+            assert!(state.zapret_plane_held(), "{status:?} holds the path");
+        }
+        for status in [ZapretEngineStatus::Idle, ZapretEngineStatus::Failed] {
+            state.zapret = engine(status);
+            assert!(!state.zapret_plane_held(), "{status:?} does not");
+        }
+    }
+
+    #[test]
+    fn a_running_slot_alone_is_enough_for_the_raw_tier() {
+        let mut state = test_state();
+        // The engine snapshot can be idle while this process's own runtime reports the slot up —
+        // the two are written at different moments, and the exclusion must not be blind to either.
+        state.runtime = applied(|slots| &mut slots.zapret);
+        state.zapret = engine(ZapretEngineStatus::Idle);
+        assert!(state.zapret_plane_held());
+    }
+
+    #[test]
+    fn a_degraded_engine_keeps_its_hold() {
+        // `Running` *with* an error is upstream's degraded case: alive, holding the path, and not
+        // desynchronising. It must not read as "free to start TUN over".
+        let mut state = test_state();
+        state.zapret = ZapretEngineSnapshot {
+            status: ZapretEngineStatus::Running,
+            last_error: Some("the daemon is up but its datapath is not active".to_owned()),
+            ..ZapretEngineSnapshot::default()
+        };
+        assert!(state.zapret_plane_held());
     }
 }
 

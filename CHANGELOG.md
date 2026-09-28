@@ -2,6 +2,57 @@
 
 ## Unreleased — iteration 12
 
+- **made the plane switch be decided on the plane that is *held*, and stopped awaiting it on the
+  render thread** (ADR-0039, amending ADR-0034 decision 2 and extending ADR-0037 decision 3). Three
+  reports from the next session; the third was the substantive one.
+  - **the confirmation modal was absent in exactly the window it exists for.** ADR-0034 decision 2
+    asserted the property that makes the modal trustworthy — "the modal appears exactly when the
+    backend would have refused" — and **that was never true in the code**. The two sides asked
+    different questions: the backend refuses coexistence on a *held* plane (`tun.is_some()`,
+    `raw_tier_is_live()`), while the TUI decided on `tun_active()`/`zapret_active()`, which are built
+    on `runtime_slot_ready()` = `applied == Running && observed.ready`, with `tun_active()`
+    additionally requiring a ready primary connection. The health observation arrives on a tick, so
+    from a plane's apply until its first observation the TUI said "not live" while the backend would
+    have refused — and that interval is precisely the one in which a user who has just watched the
+    button change presses the other key. The modal was skipped where it was required and the user got
+    a backend refusal (`ZapretMutualExclusionTun`) or a no-op, which is the "state is tracked
+    incorrectly" the report names. `UiState::tun_plane_held()` / `UiState::zapret_plane_held()` are
+    now the exclusion's own predicates — wider than the header's (a plane that is starting, stopping
+    or degraded still holds the packet path, and `desired` is consulted for TUN because the toggle
+    flips the request before any apply reports back), narrower than "the engine exists" (`Idle` and
+    `Failed` hold nothing and raise no modal) — and all three entry points plus the confirm handler
+    use them. The engine's own snapshot is re-read immediately before the decision, because it is the
+    only reader that survives a process boundary. No switch happens without confirmation in either
+    direction; `Esc` still leaves both planes exactly as they were, and the backend still refuses
+    coexistence as defence in depth;
+  - **plane transitions no longer block the interface.** `zapret_enable`/`zapret_disable`/`toggle_tun`
+    and the confirmed exchange ran through `rt.block_on` **inside the event loop**, so input and
+    repaint stopped for the whole duration — and bringing the raw tier up means a privileged process
+    and a control socket. A transition is now a spawned task behind a polled handle (the
+    `PendingImport` idiom: `is_finished()` then `rt.block_on(finished_handle)`, which returns at
+    once), described by `PlaneIntent` and applied by `apply_pending_plane`. The two pending slots
+    live in one `PendingWork`; `PlaneOutcome` carries the runtime snapshot, the engine snapshot and
+    the catalog, and **the catalog re-read happens inside the task**, so the render thread does no
+    I/O on this path at all. `apply_pending_plane` writes all three from the one outcome, because the
+    reported confusion was three readers updated at three different moments. A second plane control
+    is refused while one is in flight — they are *flips*, so `toggle_tun` issued twice cancels itself
+    out — and the refusal is announced. One client-shape consequence is carried rather than
+    re-derived: `Client` has `toggle_tun`, not `set_tun(bool)`, so a TUN already going down still
+    holds the path but must not be flipped; `PlaneIntent::SwitchToZapret` carries `stop_tun`;
+  - **the virtual group's counter is a name, not a position.** The bar read `1/75` on a machine whose
+    last real group is `74/74` — a total no `]` walk reaches — because it numbered the virtual entry
+    with `group_ref_position(..) + 1` over `group_count()`, which includes that entry. It now reads
+    `G:Zapret  Z/74`, with the denominator the count `[`/`]` actually visits. The entry stays *in* the
+    navigation order; only the counter stops numbering it, and the test asserts both halves so the
+    denominator cannot later hide a real entry;
+- verified: `cargo fmt --all -- --check` clean; `cargo check --workspace --all-targets
+  --all-features --locked` clean; `cargo test --workspace --locked --no-fail-fast`
+  **560 passed / 0 failed / 1 ignored** (`neko-tui` 59, up from 54 — the five new
+  `plane_exclusion_tests`, each written as a pair that pins the *width* of the new predicate against
+  the header's); `scripts/verify-static.py` 79 passed with its one pre-existing build-cache failure;
+  clippy adds no finding in `app.rs`/`state.rs`/`render.rs`. `ADR-0039` records the four decisions.
+  The macOS embed spawn/reap path remains unexecuted on this host — this work changes *where* it runs
+  (a spawned task rather than the render loop), not what it does.
 - **made the raw tier's UI stop claiming a state the machine is not in** (ADR-0037). Four reports
   from a real session — «при закрытии nekotui не закрывается zapretd», «звездочка … а написано
   внизу что отключено», «нажатие на стратегию отключает сиреневую кнопку», «виртуальная группа
