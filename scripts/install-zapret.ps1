@@ -33,7 +33,7 @@ if ($arch -ne "X64") {
 #
 # The digests are the ones the manifest pins, and `tools/xtask` asserts that agreement in
 # `the_install_scripts_pin_exactly_what_the_manifests_pin`, so this table cannot drift from the
-# manifest the developer's `just zapret-engines` uses.
+# manifest the developer's `just zapret-dev-engines` uses.
 #
 # The member is named by *suffix* rather than by full path because the archive's top-level directory
 # carries its version (`zapret-v72.13/`), which changes with every upstream release.

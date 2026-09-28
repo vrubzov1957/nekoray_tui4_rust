@@ -175,6 +175,7 @@ impl AppService {
             )
             .await;
         this.spawn_runtime_event_bridge();
+        this.spawn_zapret_event_bridge();
         this.spawn_connection_observer();
         this.spawn_traffic_collector();
         Ok(this)
@@ -3200,6 +3201,29 @@ impl AppService {
                             .await;
                     }
                 }
+            }
+        });
+    }
+
+    /// Push the raw-tier engine's own state to subscribers, the way `RuntimeChanged` pushes the
+    /// runtime's.
+    ///
+    /// Without this a UI learned of a zapret change only when it had caused one: `enable`/`disable`
+    /// return a snapshot, and nothing else ever reported. So a plane that stopped, degraded, or was
+    /// taken down by the TUN side of the exclusion kept whatever state was last written to the row
+    /// — which is how a strategy could stay starred, and the header control stay purple, after the
+    /// engine had gone (ADR-0037 decision 3). The watch channel already existed
+    /// ([`neko_runtime::RuntimeHandle::subscribe_zapret`]); nothing was reading it.
+    fn spawn_zapret_event_bridge(&self) {
+        let mut rx = self.inner.runtime.subscribe_zapret();
+        let this = self.clone();
+        tokio::spawn(async move {
+            while rx.changed().await.is_ok() {
+                let snapshot = rx.borrow().clone();
+                this.inner
+                    .events
+                    .emit(Event::ZapretEngineChanged { snapshot })
+                    .await;
             }
         });
     }

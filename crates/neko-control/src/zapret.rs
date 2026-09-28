@@ -865,7 +865,7 @@ impl ZapretService {
     ///
     /// The stronger sibling of [`Self::disable`], and the one `nekotui zapret stop` uses: a plain
     /// stop leaves a `RunAtLoad` job that brings the datapath back at the next boot, which is the
-    /// state a user who just ran `just zapret-stop` does not expect to be left in.
+    /// state a user who just ran `just zapret-dev-stop` does not expect to be left in.
     ///
     /// On a platform whose engine is a child process this is the same as [`Self::disable`], because
     /// there is no system job to remove.

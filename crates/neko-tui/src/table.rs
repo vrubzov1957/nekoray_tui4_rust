@@ -134,11 +134,17 @@ pub fn zapret_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
         let on_cursor = cursor == Some(position);
         // `*` is the server table's "applied" marker, reused for "this is the strategy the engine
         // is running" — the one row that differs from the rest in a way the user acts on.
-        let marker = if strategy.active { "*" } else { " " };
+        //
+        // The authority is the **engine**, not the catalog's `active` flag. That flag is written by
+        // `ZapretService::enable`/`disable` and read back only on request, so after a toggle — or
+        // after a crash — it can still name a strategy that is not steering. Drawing the star from
+        // it is what made a stopped plane look enabled (ADR-0037 decision 3).
+        let running = is_running_strategy(state, &strategy.id);
+        let marker = if running { "*" } else { " " };
         let (test, test_style) = test_outcome_display(strategy.last_test);
         let style = if on_cursor {
             Style::default().bg(theme::SELECTION).fg(theme::TEXT)
-        } else if strategy.active {
+        } else if running {
             Style::default().fg(theme::GREEN)
         } else {
             Style::default().fg(theme::TEXT)
@@ -168,6 +174,14 @@ pub fn zapret_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
             .column_spacing(1),
         formatted,
     )
+}
+
+/// Whether a strategy row is the one the engine is running — the `*` marker and the green style.
+///
+/// Split out so the "the engine is the authority, not the catalog's `active` flag" rule is
+/// unit-testable without a terminal: the table widget itself exposes nothing to assert on.
+fn is_running_strategy(state: &UiState, id: &neko_domain::ZapretStrategyId) -> bool {
+    state.zapret_running_strategy().as_ref() == Some(id)
 }
 
 /// Column widths for [`zapret_table`], responsive the same way [`responsive_widths`] is: the name is
@@ -551,8 +565,11 @@ mod tests {
 
 #[cfg(test)]
 mod zapret_table_tests {
-    use super::{platform_list, test_outcome_display, tier_label, zapret_widths};
-    use neko_domain::{CapabilityTier, PlatformMask, TestOutcome};
+    use super::{
+        is_running_strategy, platform_list, test_outcome_display, tier_label, zapret_widths,
+    };
+    use crate::state::{test_state, test_zapret_catalog};
+    use neko_domain::{CapabilityTier, PlatformMask, TestOutcome, ZapretEngineStatus};
 
     /// The same words the CLI prints, so the two surfaces can be compared line for line.
     #[test]
@@ -598,5 +615,31 @@ mod zapret_table_tests {
         assert_eq!(narrow[4], ratatui::layout::Constraint::Length(0));
         let wide = zapret_widths(140);
         assert_eq!(wide[3], ratatui::layout::Constraint::Min(16));
+    }
+
+    /// The star follows the engine, not the catalog row. A catalog that still says `active` while
+    /// nothing is running — the state after a toggle the TUI has not re-read — must mark nothing.
+    #[test]
+    fn the_star_marks_what_the_engine_runs_not_what_the_catalog_persisted() {
+        let mut state = test_state();
+        state.zapret_catalog = test_zapret_catalog(&[("first", true), ("second", false)]);
+        let first = state.zapret_strategies()[0].id;
+        let second = state.zapret_strategies()[1].id;
+
+        assert!(
+            !is_running_strategy(&state, &first),
+            "the catalog's `active` flag is not proof that anything is steering"
+        );
+
+        state.zapret.status = ZapretEngineStatus::Running;
+        state.zapret.active_strategy_id = Some(second);
+        assert!(is_running_strategy(&state, &second));
+        assert!(
+            !is_running_strategy(&state, &first),
+            "the strategy the catalog marked active is not the one running"
+        );
+
+        state.zapret.status = ZapretEngineStatus::Idle;
+        assert!(!is_running_strategy(&state, &second));
     }
 }

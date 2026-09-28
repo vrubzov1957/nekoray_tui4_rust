@@ -18,6 +18,7 @@ Companion documents:
 | `docs/adr/ADR-0034-*` | **the exclusion's liveness + the confirmed switch** — written from S2/D2 |
 | `docs/adr/ADR-0035-*` | **the header control + its interim strategy pick** — written from S4 |
 | `docs/adr/ADR-0036-*` | **the virtual `Zapret` group: a view in the navigation order, not a `groups` row** — written from S5 |
+| `docs/adr/ADR-0037-*` | **the raw tier's UI must not claim a state it is not in** — written from S6; amends ADR-0036 decision 2 (the entry's presence now follows the plane) and ADR-0033 decision 3 (the TUI's own quit path now tears every plane down) |
 | `docs/zapret-dev-runbook.md` | how to drive the raw tier on a dev machine |
 
 ---
@@ -26,12 +27,12 @@ Companion documents:
 
 1. «Проблема в том что сейчас реализовали и мы не можем запустить tun, когда включаем tun то
    zapretd все перехватывает. just zapret-stop не помогает»
-   → Enabling TUN while zapret is live leaves zapretd steering packets; `just zapret-stop` does not
+   → Enabling TUN while zapret is live leaves zapretd steering packets; `just zapret-dev-stop` does not
    clear it.
 2. «zapretd когда активен — бывает зависает, ложит всю сеть макос когда появляется нагрузка»
    → Under load the running zapretd wedges and takes the whole macOS network down.
 3. «just zapret-stop — демон zapretd остается работать»
-   → `just zapret-stop` stops the *datapath* at best, and the `zapretd` **daemon/job keeps running**.
+   → `just zapret-dev-stop` stops the *datapath* at best, and the `zapretd` **daemon/job keeps running**.
 4. «организовать жизненный цикл service/embed как у нас реализовано с nekotuid — по умолчанию
    никакой демон не ставится, работаем с zapretd как с embed; если TUI закроется, он тоже должен
    закрыться; никаких автозапусков после перезапуска машины; но когда в интерфейсе жмём "установить
@@ -56,7 +57,7 @@ let outcome = match zapret.as_mut() {
 };
 ```
 
-`zapret: Option<ZapretEngineSlot<HostEngine>>` is **in-memory, per-process**. `just zapret-stop`
+`zapret: Option<ZapretEngineSlot<HostEngine>>` is **in-memory, per-process**. `just zapret-dev-stop`
 spawns a brand-new runtime, so `zapret == None`, the arm returns `Ok(())`, and **no `stop` is ever
 sent on the control socket**. The daemon keeps its datapath — exactly what the user sees.
 
@@ -317,6 +318,12 @@ existing 500 ms health tick that stops the engine when the datapath has stayed `
       cannot move under the user), and `z`-off therefore does not make the group disappear or hand off
       focus. Still not built: the group-list badge, a strategy details modal, and the §13.3 SSE event
       (the TUI polls the two read routes).
+- [x] **S6 — the four reports from a real session.** → ADR-0037 (which amends ADR-0036 decision 2 and
+      ADR-0033 decision 3). The quit path tears down every plane the embedded runtime owns; the `*`
+      marker and the bar's `engine:` field read the engine rather than the catalog; the engine's state
+      is pushed as `Event::ZapretEngineChanged` (defined since the domain types landed and never
+      emitted); and the virtual entry's presence follows the plane, which reverses ADR-0036 decision 2.
+      See the progress log below.
 
 ## 6. Verification
 
@@ -330,7 +337,7 @@ existing 500 ms health tick that stops the engine when the datapath has stayed `
   `nekotui` 7, `zapret_slice` 3); `scripts/verify-static.py` 79 passed with its one pre-existing
   build-cache failure; clippy warning counts unchanged by this work (every finding is in code the
   slices did not touch).
-- Manual (macOS, privileged): `just zapret-enable '<s>'`, then `just zapret-stop` **must** leave the
+- Manual (macOS, privileged): `just zapret-dev-enable '<s>'`, then `just zapret-dev-stop` **must** leave the
   datapath down *and* (in the embed/no-service case) no `zapretd` process / no loaded job;
   `nekotui zapret status` must say which of the two it is (`placement` line).
   `d` → Install service must install `nekotuid` **and** write both zapretd plists, and **not** load
@@ -414,12 +421,49 @@ existing 500 ms health tick that stops the engine when the datapath has stayed `
   conditioned on liveness, because a group that vanishes when the plane stops moves `[`/`]`, the
   bar's `i/n` and the header counter under the user — and therefore `z`-off does **not** make the
   group disappear or hand focus to a neighbour. Tests: `neko-tui` 50 (was 34).
-- **Still open after S5** (stated so it is not implied to be done): the wedge watchdog of D4; the
-  group-list **badge**, a strategy **details** modal, and the §13.3 SSE event for zapret changes (the
-  TUI polls `GET /v1/zapret/catalog` and `GET /v1/zapret/engine` until it exists); §4's focus handoff
-  on `z`-off; the capture-window exposure of `zapret-open-work.md` §5.2 (no fix chosen, by design);
-  and **one privileged run on a real machine** for the macOS embed spawn/reap/install path, which is
-  code-complete and unexecuted here.
+- **2026-09-28 — S6 done: the four reports from a real session, fixed at their causes.** The build
+  was complete and still wrong in the way the notes' own thesis predicts — the UI claimed states the
+  machine was not in. The reports and the causes:
+  («при закрытии nekotui не закрывается zapretd в embed режиме») `run_blocking`'s quit handler gated
+  the `QuitRuntime` modal — the only path that *awaits* `stop_runtime()` → `Command::Stop` →
+  `stop_all` — on `effective_connection_count() > 0`, which counts **proxy** connections; the raw
+  tier owns none, so the exit fell through to `break` and the actor's own teardown is a task nothing
+  awaits. Fixed with `UiState::runtime_owns_live_plane()` (= connections ‖ `tun_active()` ‖
+  `zapret_active()`) and a modal body that names the planes.
+  («звездочка … а написано внизу что отключено», «нажатие на стратегию отключает сиреневую кнопку»)
+  `table::zapret_table` drew `*`/green from `ZapretStrategySummary::active` — a **database column**
+  the TUI re-reads only on request — so after a disable the star survived on a stopped strategy while
+  the bar said `engine: off`. The marker, the style and `zapret_row_select`'s "is this the row already
+  running?" now use `UiState::zapret_running_strategy()` (engine status `Running` **and** a named
+  strategy), and `toggle_zapret` re-reads the catalog afterwards via the new
+  `refresh_zapret_catalog`. Root of the staleness: **`Event::ZapretEngineChanged` existed and had
+  never been emitted** — `AppService::spawn_zapret_event_bridge` now reads the watch channel that was
+  already there (`RuntimeHandle::subscribe_zapret`) and emits it, the TUI handles it, and
+  `zapret_engine_label` takes the whole snapshot so a `Running` engine with a `last_error` reads
+  `degraded` rather than "running". `run_blocking` also reads the zapret state once **before the
+  first frame**, because the bootstrap carries only what the coordinator knows — nothing, on a fresh
+  process — while the raw tier can be live from a previous session.
+  («виртуальная группа видна даже когда мы не включили zapret подсистему») presence now follows the
+  plane: `zapret_entry_present()` = `zapret_active()` gates the four order readers, and
+  `reconcile_zapret_view()` (once per loop iteration, where every source of the change converges)
+  leaves the view when the entry goes — which *is* §4's focus handoff, since the view never touched
+  `status.current_group_id`. `switch_group_position` now switches on the `GroupRef` instead of
+  re-deriving a real index by subtracting a constant, which the conditional offset would have made
+  wrong the moment the plane stopped. **This reverses ADR-0036 decision 2** and is recorded in
+  `ADR-0037`; the consequence that the empty strategy list is no longer reachable inside the group is
+  recorded there too rather than hidden.
+  **Verified:** `cargo test --workspace` 555 passed / 0 failed / 1 ignored (`neko-tui` 54, was 50);
+  `cargo check --workspace --all-targets --all-features --locked` clean; `cargo fmt --check` clean;
+  `scripts/verify-static.py` 79 passed with its one pre-existing build-cache failure; clippy's
+  warning count unchanged. The macOS embed spawn/reap path is still **unexecuted** here — decision 1
+  is what a privileged run would exercise end to end.
+- **Still open after S5/S6** (stated so it is not implied to be done): the wedge watchdog of D4; the
+  group-list **badge**, a strategy **details** modal, and the §13.3 SSE event for zapret changes
+  (`ZapretEngineChanged` is now emitted, so the engine half of §13.3 is done; the strategy-row half —
+  `ZapretStrategyChanged` — is still never emitted, and the TUI still polls
+  `GET /v1/zapret/catalog`); the capture-window exposure of `zapret-open-work.md` §5.2 (no fix
+  chosen, by design); and **one privileged run on a real machine** for the macOS embed
+  spawn/reap/install path, which is code-complete and unexecuted here.
 
 ### 8.1 Skeleton for the remaining slices (so the groundwork is recorded, not re-derived)
 
@@ -463,18 +507,35 @@ existing 500 ms health tick that stops the engine when the datapath has stayed `
   two rows are different types with different columns, and what they share (viewport, cursor/marker
   columns, selection rule) is a contract, not code.
 - Focus move on `z`-off when the virtual group held focus.
-  **Not built**, deliberately: the entry stays in the order when the plane stops, so there is no
-  neighbour to hand focus to without moving the user off a table they are looking at. Recorded as
-  open above and in ADR-0036 decision 2.
+  **Not built** in S5, deliberately: the entry stayed in the order when the plane stopped, so there
+  was no neighbour to hand focus to without moving the user off a table they were looking at.
+  **Built in S6** (ADR-0037 decision 2): the entry now leaves the order with the plane, so
+  `reconcile_zapret_view()` *is* the handoff — the view never touched `status.current_group_id`, so
+  the bar and the table return to the real group that was already selected.
 
 ## 7. Orienting notes / traps
 
-- `project.json` and `CHANGELOG.md` are updated with this commit: `untouchedCrates` is now empty
-  (`neko-tui` moved to `touchedCrates`), `vcs.workingTree` names this commit, two `done[]` entries
-  record S1–S4 + S3a and S5, the three `remaining[]` entries that said the TUI half, the header
-  control and the §15 surface were unbuilt now say what is built and what is still missing, and the
-  `exitCriterionEvidence` gap is no longer "exactly one crate" but the badge / details modal / SSE
-  event / §5.2 exposure. `headCommit` records `cefdc72`, the commit this one sits on.
+- **S6's own trap, and the one to remember when touching this UI:** three separate readers of the
+  raw tier's state existed — the catalog's persisted `active` column, `UiState::zapret`, and
+  `RuntimeSnapshot::applied.slots.zapret` — and they can all disagree. The rule ADR-0037 settles is
+  that **the engine's snapshot is the authority for "what is running"** (marker, bar, `Enter`'s
+  stop-vs-switch decision) and the catalog is only the *fallback selector* for a bare `z`. A new
+  surface that reads the catalog's `active` flag to decide something about the machine reintroduces
+  the exact defect S6 removed.
+- `Event::ZapretEngineChanged` is emitted by `AppService::spawn_zapret_event_bridge` from
+  `RuntimeHandle::subscribe_zapret()`. `Event::ZapretStrategyChanged` is still **never emitted** —
+  the strategy-row half of §13.3 — so a test outcome changed by another process is still only seen
+  by the next catalog read.
+- The virtual `Zapret` entry is present **iff** `zapret_active()`. Anything that changes that
+  predicate (a new plane state, a new liveness source) must go through `reconcile_zapret_view()` in
+  the TUI loop, or the view can be left current with no entry behind it.
+- `project.json` and `CHANGELOG.md` are updated with each commit. The S5 commit (eb50689) emptied
+  `untouchedCrates` (`neko-tui` moved to `touchedCrates`), added two `done[]` entries for S1–S4 + S3a
+  and S5, and rewrote the three `remaining[]` entries that said the TUI half, the header control and
+  the §15 surface were unbuilt. **S6 adds a `done[]` entry for itself, moves `headCommit` to `2b9b3b7`
+  (the commit it sits on), and narrows the two `remaining[]` entries and the `exitCriterionEvidence`
+  that spoke of the §13.3 SSE event as entirely missing** — the engine half is now emitted, the
+  strategy-row half is not. `record` now names ADR-0033…0037 and this file.
 - ADR-0029 chose the system LaunchDaemon **on purpose** (root + pf + outlives the session). Changing
   to embed reverses a documented decision → needs a new/amended ADR, not a silent code change.
   **Done: `ADR-0033` amends it** (with `ADR-0034` amending ADR-0030 and `ADR-0035` extending

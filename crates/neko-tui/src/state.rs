@@ -477,8 +477,20 @@ impl UiState {
         self.groups.iter().position(|g| g.id == id)
     }
 
-    /// One entry of the main table's navigation order — the virtual `Zapret` group first, then every
-    /// real group.
+    /// Whether the virtual `Zapret` entry is part of the navigation order.
+    ///
+    /// The entry is present exactly while the raw tier is live, which is §4's own rule ("`z`
+    /// enables … a virtual group appear", "`z` again … the virtual group disappears") and the one
+    /// the user asked for. ADR-0036 made it unconditional to keep `i/n` from moving under the
+    /// reader; ADR-0037 reverses that, and the movement is bounded by the fact that the only thing
+    /// which changes this flag is an explicit plane transition.
+    #[must_use]
+    pub fn zapret_entry_present(&self) -> bool {
+        self.zapret_active()
+    }
+
+    /// One entry of the main table's navigation order — the virtual `Zapret` group first, when the
+    /// raw tier is live, then every real group.
     ///
     /// The order is *derived* rather than stored, so the virtual member cannot drift out of sync
     /// with `groups`, and it is a `GroupRef` rather than a `GroupSummary` because a fabricated
@@ -486,8 +498,9 @@ impl UiState {
     /// to prevent.
     #[must_use]
     pub fn group_count(&self) -> usize {
-        // +1 for the virtual entry, which exists whether or not any real group does.
-        self.groups.len().saturating_add(1)
+        self.groups
+            .len()
+            .saturating_add(usize::from(self.zapret_entry_present()))
     }
 
     /// Which entry the group bar is on, if any.
@@ -496,22 +509,21 @@ impl UiState {
     /// a fresh install is in, where the bar says "no groups".
     #[must_use]
     pub fn current_group_ref(&self) -> Option<GroupRef> {
-        if self.zapret_view {
+        if self.zapret_view && self.zapret_entry_present() {
             return Some(GroupRef::Zapret);
         }
         self.current_group_index().map(GroupRef::Real)
     }
 
-    /// The entry at a position in that order, `0` being the virtual one.
+    /// The entry at a position in that order, the virtual one first when it is present.
     #[must_use]
     pub fn group_ref_at(&self, position: usize) -> Option<GroupRef> {
-        match position {
-            0 => Some(GroupRef::Zapret),
-            position => self
-                .groups
-                .get(position.saturating_sub(1))
-                .map(|_| GroupRef::Real(position - 1)),
+        let offset = usize::from(self.zapret_entry_present());
+        if offset == 1 && position == 0 {
+            return Some(GroupRef::Zapret);
         }
+        let index = position.saturating_sub(offset);
+        self.groups.get(index).map(|_| GroupRef::Real(index))
     }
 
     /// The position of an entry in that order — the inverse of [`Self::group_ref_at`].
@@ -519,8 +531,22 @@ impl UiState {
     pub fn group_ref_position(&self, reference: GroupRef) -> usize {
         match reference {
             GroupRef::Zapret => 0,
-            GroupRef::Real(index) => index.saturating_add(1),
+            GroupRef::Real(index) => index.saturating_add(usize::from(self.zapret_entry_present())),
         }
+    }
+
+    /// Leave the virtual `Zapret` view when the entry has left the order.
+    ///
+    /// Called after anything that can change the plane's liveness. Leaving the view is all that is
+    /// needed to hand focus to its neighbour: the view never touched `status.current_group_id`, so
+    /// the bar and the table return to the real group that was already selected. Returns whether
+    /// anything changed, so the caller can repaint only when it did.
+    pub fn reconcile_zapret_view(&mut self) -> bool {
+        if self.zapret_view && !self.zapret_entry_present() {
+            self.zapret_view = false;
+            return true;
+        }
+        false
     }
 
     /// Every strategy in the `Zapret` view, in catalog order.
@@ -622,6 +648,33 @@ impl UiState {
         // catches up, and the toggle must see it either way.
         runtime_slot_ready(&self.runtime, RuntimeSlot::Zapret)
             || self.zapret.status == ZapretEngineStatus::Running
+    }
+
+    /// The strategy the engine reports as running, when it reports one.
+    ///
+    /// The **engine's** answer, not the catalog's `active` flag: the catalog row is written by
+    /// `ZapretService::enable`/`disable` and read back only when the TUI asks, so it is a record of
+    /// what the *database* last heard rather than of what is steering. The two disagree in exactly
+    /// the window the user acts in — right after a toggle, or after a crash that left the row
+    /// behind — and the row marker used to be drawn from the stale one, which is why a strategy
+    /// could carry the "active" star while the plane was down (ADR-0037 decision 3).
+    #[must_use]
+    pub fn zapret_running_strategy(&self) -> Option<neko_domain::ZapretStrategyId> {
+        if self.zapret.status != ZapretEngineStatus::Running {
+            return None;
+        }
+        self.zapret.active_strategy_id
+    }
+
+    /// Whether the embedded runtime owns a plane that has to be torn down before the process exits.
+    ///
+    /// Wider than [`Self::effective_connection_count`]: that counts *proxy connections*, and the raw
+    /// tier owns none. A session with only a zapret strategy live therefore looked idle to the quit
+    /// path, which skipped the awaited `stop_runtime()` and let an embedded `zapretd` child outlive
+    /// the TUI (ADR-0037 decision 1).
+    #[must_use]
+    pub fn runtime_owns_live_plane(&self) -> bool {
+        self.effective_connection_count() > 0 || self.tun_active() || self.zapret_active()
     }
 
     /// The strategy the `z` toggle would activate: the `Zapret` view's cursor when it is current,
@@ -1007,10 +1060,17 @@ mod group_view_tests {
         state
     }
 
-    /// The navigation order is `[Zapret] + groups`, and the two directions agree about it.
+    /// A state whose raw tier is live, which is what puts the virtual entry in the order.
+    fn live(mut state: UiState) -> UiState {
+        state.zapret.status = ZapretEngineStatus::Running;
+        state
+    }
+
+    /// The navigation order is `[Zapret] + groups` while the plane is live, and the two directions
+    /// agree about it.
     #[test]
     fn the_navigation_order_is_virtual_first_then_every_real_group() {
-        let state = with_groups(3);
+        let state = live(with_groups(3));
         assert_eq!(
             state.group_count(),
             4,
@@ -1026,32 +1086,97 @@ mod group_view_tests {
         }
     }
 
+    /// With the plane down the virtual entry is *not* in the order — §4's rule, restored by
+    /// ADR-0037 — and every real group keeps its own position.
+    #[test]
+    fn the_virtual_entry_is_absent_while_the_plane_is_down() {
+        let state = with_groups(3);
+        assert!(!state.zapret_entry_present());
+        assert_eq!(state.group_count(), 3, "three real groups, no virtual one");
+        assert_eq!(state.group_ref_at(0), Some(GroupRef::Real(0)));
+        assert_eq!(state.group_ref_at(2), Some(GroupRef::Real(2)));
+        assert_eq!(state.group_ref_at(3), None, "past the end");
+        for position in 0..state.group_count() {
+            let reference = state.group_ref_at(position).expect("in range");
+            assert_eq!(state.group_ref_position(reference), position);
+        }
+    }
+
     /// The virtual entry exists whether or not any real group does — that is the whole point of it
     /// being a view rather than a row.
     #[test]
     fn the_virtual_entry_survives_a_catalog_with_no_groups() {
-        let state = with_groups(0);
+        let state = live(with_groups(0));
         assert_eq!(state.group_count(), 1);
         assert_eq!(state.group_ref_at(0), Some(GroupRef::Zapret));
         assert_eq!(state.group_ref_at(1), None);
         assert_eq!(state.current_group_ref(), None, "nothing is selected yet");
     }
 
-    /// The current entry follows the view flag, not `current_group_id`.
+    /// The current entry follows the view flag, not `current_group_id` — and only while the entry is
+    /// actually in the order, so the bar can never name a group that is not there.
     #[test]
     fn the_current_entry_reports_the_view_before_the_persisted_group() {
-        let mut state = with_groups(2);
+        let mut state = live(with_groups(2));
         assert_eq!(state.current_group_ref(), Some(GroupRef::Real(0)));
         state.zapret_view = true;
         assert_eq!(state.current_group_ref(), Some(GroupRef::Zapret));
         assert_eq!(state.group_ref_position(GroupRef::Zapret), 0);
+
+        state.zapret.status = ZapretEngineStatus::Idle;
+        assert_eq!(
+            state.current_group_ref(),
+            Some(GroupRef::Real(0)),
+            "the view flag alone does not name an entry that is not in the order"
+        );
+    }
+
+    /// `z`-off leaves the view, and leaving it is the whole of the focus handoff: the view never
+    /// touched `current_group_id`, so the bar and the table return to the real group that was
+    /// already selected.
+    #[test]
+    fn stopping_the_plane_leaves_the_view_and_keeps_the_persisted_group() {
+        let mut state = live(with_groups(2));
+        let selected = state.status.current_group_id;
+        state.zapret_view = true;
+
+        state.zapret.status = ZapretEngineStatus::Idle;
+        assert!(state.reconcile_zapret_view(), "the view was left");
+        assert!(!state.zapret_view);
+        assert_eq!(state.status.current_group_id, selected);
+        assert_eq!(state.current_group_ref(), Some(GroupRef::Real(0)));
+        assert!(
+            !state.reconcile_zapret_view(),
+            "a second pass changes nothing"
+        );
+    }
+
+    /// The marker's authority is the engine, not the catalog's persisted row: a catalog that still
+    /// says `active` while the plane is down must not name a running strategy.
+    #[test]
+    fn the_running_strategy_comes_from_the_engine_not_the_catalog() {
+        let mut state = test_state();
+        state.zapret_catalog = test_zapret_catalog(&[("first", true)]);
+        let id = state.zapret_strategies()[0].id;
+        assert_eq!(
+            state.zapret_running_strategy(),
+            None,
+            "the catalog's `active` flag is not proof that anything runs"
+        );
+
+        state.zapret.status = ZapretEngineStatus::Running;
+        state.zapret.active_strategy_id = Some(id);
+        assert_eq!(state.zapret_running_strategy(), Some(id));
+
+        state.zapret.status = ZapretEngineStatus::Idle;
+        assert_eq!(state.zapret_running_strategy(), None);
     }
 
     /// The toggle's strategy comes from the view's cursor while the view is current, and from the
     /// persisted choice outside it.
     #[test]
     fn the_toggle_selector_follows_the_cursor_only_inside_the_view() {
-        let mut state = test_state();
+        let mut state = live(test_state());
         state.zapret_catalog = test_zapret_catalog(&[("first", true), ("second", false)]);
         let ids: Vec<String> = state
             .zapret_strategies()
@@ -1093,7 +1218,7 @@ mod group_view_tests {
     /// An empty catalog is a legitimate state the toggle reports instead of guessing.
     #[test]
     fn an_empty_catalog_has_no_selector() {
-        let mut state = test_state();
+        let mut state = live(test_state());
         state.zapret_view = true;
         assert_eq!(state.active_zapret_selector(), None);
         assert_eq!(state.zapret_cursor_pos(), None);

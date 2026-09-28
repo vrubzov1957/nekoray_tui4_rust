@@ -24,7 +24,7 @@ the code rather than reasoned about:
 
 1. **`stop` from a fresh process never reached the daemon.** `coordinator.rs`'s `Command::ZapretStop`
    read `match zapret.as_mut() { Some(slot) => slot.stop().await, None => Ok(()) }`. `zapret` is
-   `Option<ZapretEngineSlot<HostEngine>>`, an **in-memory, per-process** value. `just zapret-stop`
+   `Option<ZapretEngineSlot<HostEngine>>`, an **in-memory, per-process** value. `just zapret-dev-stop`
    spawns a brand-new runtime, so the slot was `None`, the arm returned `Ok(())`, and **no `stop` was
    ever sent on the control socket**. `ZapretdEngine::stop_inner`'s doc comment promises "always sent,
    even when `active` is `None`" — that promise only holds once a slot has been built, which the stop

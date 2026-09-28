@@ -61,7 +61,7 @@ fetched separately, for legal reasons rather than architectural ones.
 
 The cost is real and is recorded rather than hidden: **upgrading the base application does not carry
 the engine across**, because the upgrade stages a new version directory. The installer is idempotent
-and cheap to re-run, and `just zapret-status` / the doctor report an engine that is missing for the
+and cheap to re-run, and `just zapret-dev-run-status` / the doctor report an engine that is missing for the
 active version with the command that fixes it, so the state is visible rather than mysterious. Making
 the engine survive upgrades instead would mean either writing into a directory the resolver does not
 read, or teaching `install.sh` about zapret — and the second is exactly the coupling the separation
@@ -125,7 +125,7 @@ So `ZapretdEngine::ensure_daemon` installs the jobs lazily on the first `start`,
 self-healing repair that spends at most one authorization and needs none at all when the plists, the
 document and the loaded jobs are all current. The installer could only duplicate that plan in shell —
 a second source of truth for a privileged operation — and it would have to write a strategy document
-it does not have. `just zapret-status` reports the daemon's state so the installer's outcome is
+it does not have. `just zapret-dev-run-status` reports the daemon's state so the installer's outcome is
 visible either way.
 
 ## Consequences

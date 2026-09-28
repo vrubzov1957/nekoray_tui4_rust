@@ -44,12 +44,18 @@ just xray
 just upstreams
 just upstream-check
 
-just zapret-engines     # this host's engine only
-just zapret-setup       # fetch it and report what the product makes of it
-just zapret-status      # engine availability and version; macOS daemon state
-just zapret-dev         # run the TUI with the engine wired
-just zapret-teardown    # remove the fetched engines
+just zapret-dev-engines     # this host's engine only
+just zapret-dev-setup       # fetch it, import the corpus, report what the product makes of it
+just zapret-dev-status      # engine availability and version; macOS daemon state
+just zapret-dev-run         # run the TUI with the engine wired
+just zapret-dev-teardown    # remove the fetched engines
 ```
+
+Every environment-scoped zapret recipe names its environment as its second segment: `zapret-dev-*`
+acts on the `target/dev-home` sandbox and the `target/nekotui-tools` engine overrides, while
+`zapret-pkg-*` acts on the staged bundle in `dist/<platform>` through `scripts/run-package.sh`. So
+`just --list | grep zapret-dev` and `grep zapret-pkg` each print a complete surface, and no recipe
+has to be guessed at (ADR-0038).
 
 `just setup` runs `just upstreams` and deliberately does not fetch an engine; it prints the hint
 instead. `xtask package` always stages both `bin/sing-box` and `bin/xray`
@@ -98,15 +104,28 @@ backend: the application prefers a compatible running daemon and otherwise owns 
 embedded mode, and the in-engine switch moves between the two. `just run-package doctor` runs the
 packaged non-interactive self-check.
 
-A staged bundle starts with an **empty catalog**: `just zapret-import` writes the `target/dev-home`
+A staged bundle starts with an **empty catalog**: `just zapret-dev-import` writes the `target/dev-home`
 sandbox that this run deliberately does not read, so a first `just run-package` reports
-`catalog empty` and `z` shows no strategies. `just zapret-import-package` fills the application
-directory instead and `just zapret-status-package` reports it; both run through
-`scripts/run-package.sh`, so they and the TUI agree on which home counts. The bundle carries no
-raw-tier engine either — `package` stages `sing-box` and `xray` only, and ADR-0031 keeps the engine
-out of release archives — so `just zapret-engines-package` copies the fetched bytes into
-`dist/<platform>/bin/` for the local run, and `scripts/archive-release.py` refuses to archive a
-bundle that still holds them. *Step 2* of `docs/zapret-dev-runbook.md` covers both.
+`catalog empty` and `z` shows no strategies. One command fills in both halves — the engine and the
+catalog:
+
+```sh
+just package           # stage the bundle (no raw-tier engine — ADR-0031)
+just zapret-pkg-setup  # stage the engine AND import the corpus, then report
+```
+
+The bundle carries no raw-tier engine by design: `package` stages `sing-box` and `xray` only, and
+ADR-0031 keeps the engine out of release archives, so `just zapret-pkg-engines` copies the fetched
+bytes into `dist/<platform>/bin/`. The strategies arrive with them because they are already on disk
+in `fixtures/zapret` — an engine that resolves but has an empty catalog reads as a broken raw tier,
+so requiring a third command would be ceremony. `just zapret-pkg-import` and `just zapret-pkg-status`
+stay available alone, and all of them run through `scripts/run-package.sh`, so they and the TUI agree
+on which home counts. `scripts/archive-release.py` refuses to archive a bundle that still holds the
+engine bytes. *Step 2* of `docs/zapret-dev-runbook.md` covers all of it.
+
+`run-package` itself requires none of this. A bundle without the engine is complete and runs exactly
+as an installed release does; `run-package` prints one line naming `just zapret-pkg-setup` when it
+notices the engine is absent, so the missing half is a signpost rather than a dead end.
 
 `package-macos`, `package-linux` and `package-windows` are host-OS-guarded aliases of `package`. For
 an explicit target:

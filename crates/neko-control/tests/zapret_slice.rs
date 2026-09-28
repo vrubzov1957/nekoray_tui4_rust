@@ -82,7 +82,7 @@ async fn the_corpus_imports_into_a_zapret_group_and_reads_back() {
 
     // The batch needs `--assets` because the corpus keeps scripts and payloads apart on purpose: one
     // copy of each payload serves every strategy that names it. This is the same flag the CLI exposes
-    // and the same directory `just zapret-import` passes.
+    // and the same directory `just zapret-dev-import` passes.
     let defaults = ZapretImportDefaults {
         group: None,
         upstream_tag: Some("1.10.3".to_owned()),
@@ -173,7 +173,7 @@ async fn the_corpus_imports_into_a_zapret_group_and_reads_back() {
 
 /// Importing the same corpus twice updates the catalog rather than doubling it.
 ///
-/// This is the shape of a real failure: `just zapret-import` run twice used to leave a group of 44
+/// This is the shape of a real failure: `just zapret-dev-import` run twice used to leave a group of 44
 /// rows holding 22 names, and the next command a user types — `enable general-alt9` — was refused
 /// with `"general-alt9" names 2 strategies`. The catalog was unusable and nothing said why.
 #[tokio::test]

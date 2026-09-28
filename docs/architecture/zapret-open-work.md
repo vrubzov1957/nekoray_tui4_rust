@@ -17,7 +17,7 @@ Companion documents:
 ## 1. What is now proven on a real machine
 
 The Z4 exit criterion — "the macOS daemon is reached and observed working" — was demonstrated. A
-real `zapretd` (upstream v0.2.0, built by `just zapret-setup`) was installed, bootstrapped, and
+real `zapretd` (upstream v0.2.0, built by `just zapret-dev-setup`) was installed, bootstrapped, and
 activated `general-alt9`:
 
 ```text

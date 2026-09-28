@@ -99,7 +99,7 @@ every later fetch.
 5. If the release notes mention changes to the desync mode table, re-check
    `crates/neko-runtime/src/zapret/compiler.rs` (the comment naming `v72.13` records the revision the
    table was transcribed from).
-6. `just zapret-engines && just zapret-status` to re-fetch and confirm.
+6. `just zapret-dev-engines && just zapret-dev-status` to re-fetch and confirm.
 
 There is deliberately **no macOS target**: bol-van's `binaries/mac64/` ships `ip2net`, `mdig` and
 `tpws` but no packet engine, so macOS takes its engine from `zapret-for-mac` instead.
@@ -116,7 +116,7 @@ There is deliberately **no macOS target**: bol-van's `binaries/mac64/` ships `ip
    `strategies/*.toml`, and the compiler is golden-tested against them. If the tag's strategy set
    changed, follow `fixtures/zapret/README.md` § *Refreshing* — it is the detailed procedure, and it
    also rewrites the digest tables and the count assertions.
-6. `just zapret-engines && just zapret-status`.
+6. `just zapret-dev-engines && just zapret-dev-status`.
 
 Only `aarch64-apple-darwin` exists, because that is the only asset upstream publishes. There is no
 Intel-macOS entry and no fallback: on `x86_64-apple-darwin` the engine is reported absent, and
@@ -204,7 +204,7 @@ digest. A digest in the wrong script also fails, because the split is by platfor
 
 ```sh
 just upstream-check                                   # what moved
-just zapret-engines && just zapret-status             # re-fetch and ask the product
+just zapret-dev-engines && just zapret-dev-status   # re-fetch and ask the product
 cargo test -p xtask                                   # pins, schema, script agreement
 python3 scripts/verify-static.py                      # static gates
 just verify                                           # fmt, check, test, clippy

@@ -21,7 +21,7 @@ is a private `target/dev-home/` rather than the developer's real `NEKOTUI_HOME`.
 |---|---|
 | Host | macOS on Apple silicon. `zapretd` is published for `darwin-arm64` only — upstream ships no Intel-macOS asset, and the capability probe reports that absence rather than failing |
 | Toolchain | Rust 1.98.1 (`rust-toolchain.toml`), `just`, and `cargo` on `PATH` |
-| Network | Only for `just upstreams` and `just zapret-engines`, which fetch and SHA-256-verify pinned releases. Nothing else here reaches the network |
+| Network | Only for `just upstreams` and `just zapret-dev-engines`, which fetch and SHA-256-verify pinned releases. Nothing else here reaches the network |
 | Privilege | One administrator authorization, at step 4 only. Steps 1–3 and 5–7 need none |
 
 Linux and Windows are the same flow with a different engine — `nfqws` and `winws.exe` — and one
@@ -32,21 +32,27 @@ started it, so `enable` stays in the foreground and takes the raw tier down when
 ## One-time setup
 
 ```sh
-just upstreams        # pinned sing-box and Xray
-just zapret-engines   # this host's zapret engine, SHA-256 verified per file
+just upstreams          # pinned sing-box and Xray
+just zapret-dev-setup   # this host's engine (SHA-256 verified per file) + the corpus + a report
 ```
 
-`just zapret-engines` is deliberately **not** part of `just upstreams` or `just setup`: the engine is
-not ours to redistribute, and an installation without it stays fully functional because the capability
+`just zapret-dev-setup` is three steps in one, and the strategies are part of it on purpose: they are
+already on disk in `fixtures/zapret`, so an engine that resolves but has an empty catalog would only
+look broken. The two halves stay available alone — `just zapret-dev-engines` for the bytes and
+`just zapret-dev-import` for the catalog — and every step is idempotent, so a second run is cheap.
+
+The engine fetch is deliberately **not** part of `just upstreams` or `just setup`: the engine is not
+ours to redistribute, and an installation without it stays fully functional because the capability
 probe reports it as absent rather than as an error (ADR-0031).
 
-Both halves are cached and cheap on a second run. `just zapret-setup` runs the fetch and then reports
-what the product makes of the result.
+Every recipe below that acts on this sandbox is named `zapret-dev-*`. The `zapret-pkg-*` family is the
+same flow against the staged bundle in `dist/<platform>`, and the two never see each other's state —
+see the packaged section under step 2.
 
 ## Step 1 — see that the engine is there
 
 ```sh
-just zapret-status
+just zapret-dev-status
 ```
 
 What it prints on this machine, and what each line is evidence of:
@@ -75,7 +81,7 @@ otherwise be a job that cannot come up until a strategy exists (ADR-0029, ADR-00
 ## Step 2 — get strategies into a group
 
 ```sh
-just zapret-import
+just zapret-dev-import
 ```
 
 This imports the committed corpus — all 22 Flowseal `1.10.3` strategies — into a group called
@@ -129,49 +135,75 @@ application directory instead — `~/Library/Application Support/NekoTUI/catalog
 `%LOCALAPPDATA%\NekoTUI\catalog-v1.sqlite3` on Windows. Nothing the dev import wrote is visible from
 there, which is what a packaged run reporting `catalog empty` and a `z` group with no strategies is.
 
-```sh
-just zapret-import-package     # the same corpus, into the catalog a packaged run reads
-just zapret-status-package     # read-only: that run's engine paths, placement and catalog
-```
-
-Both go through `scripts/run-package.sh` on purpose — it is the single definition of "a packaged
-run", so the importer and the TUI cannot drift about which home counts. The recipes need the staged
-bundle and fail with `run: just package` when it is missing, exactly as `run-package` does. Close a
-running packaged TUI first: the import writes the database that process holds open. It is
-idempotent — a second run reports `0 added, 22 updated in place` — and, like the dev recipe, needs
-no engine and no proxy binaries.
-
-Nothing is downloaded by either recipe above. The corpus is committed in `fixtures/zapret`, and
-`scripts/install-zapret.sh` fetches the *engine* only: "No strategy collection is downloaded:
-strategies arrive through the application."
-
-The engine is the same story in another key. `just package` stages `sing-box` and `xray` into the
-bundle but deliberately stages no zapret engine — ADR-0031: the engine is fetched, never
-redistributed — so `zapret status` from the bundle reports `zapretd` absent at
-`dist/<platform>/bin/zapretd`:
+**One command takes a fresh bundle to a usable raw tier:**
 
 ```sh
-just zapret-engines-package   # fetch if needed, then copy the engine into dist/<platform>/bin/
-just zapret-status-package    # zapretd now reports `available` at that path
+just package             # stage the bundle (no zapret engine — ADR-0031)
+just zapret-pkg-setup    # stage the engine AND import the corpus, then report
 ```
 
-The bundle resolves it exactly as an installed app does, because `install_root` is the directory the
-executable sits in. The bytes come from `target/nekotui-tools/bin`, the same files `zapret_env`
-points the dev recipes at: they are read and never moved, so the `target/dev-home` sandbox and the
-dev loop are untouched. Only the file the resolver asks for travels — `zaprctl` does not, because the
-product speaks the control socket itself instead of shelling out to upstream's CLI.
+`zapret-pkg-setup` is the entry point, and the packaged twin of `zapret-dev-setup`. It fetches this
+host's engine if it is absent, copies it into `dist/<platform>/bin/`, imports the committed corpus
+into the packaged application directory, and reports what the product makes of the result. The
+strategies arrive with the engine because they are already on disk in `fixtures/zapret`: an engine
+that resolves but has an empty catalog reads as a broken raw tier in the TUI, so a third command to
+reach a usable state would be ceremony rather than a choice.
+
+Its two halves are also available alone, for re-running one of them:
+
+```sh
+just zapret-pkg-engines   # fetch if needed, then copy the engine into dist/<platform>/bin/
+just zapret-pkg-import    # the same corpus, into the catalog a packaged run reads
+just zapret-pkg-status    # read-only: that run's engine paths, placement and catalog
+```
+
+Every one of them goes through `scripts/run-package.sh` on purpose — it is the single definition of
+"a packaged run", so the preparers and the TUI cannot drift about which home counts. The recipes need
+the staged bundle and fail with `run: just package` when it is missing, exactly as `run-package`
+does. Close a running packaged TUI before an import: it writes the database that process holds open.
+The import is idempotent — a second run reports `0 added, 22 updated in place` — and needs no engine
+and no proxy binaries.
+
+`run-package` itself never requires any of this. A bundle without a raw-tier engine is complete and
+runs as an installed release does, and `run-package` prints one line naming `just zapret-pkg-setup`
+rather than letting the TUI's `unavailable` be the only sign that anything is missing.
+
+Nothing is downloaded by the recipes above except the engine. The corpus is committed in
+`fixtures/zapret`, and `scripts/install-zapret.sh` fetches the *engine* only: "No strategy collection
+is downloaded: strategies arrive through the application."
+
+`just package` stages `sing-box` and `xray` into the bundle but deliberately stages no zapret engine
+— ADR-0031: the engine is fetched, never redistributed — so `zapret status` from a fresh bundle
+reports `zapretd` absent at `dist/<platform>/bin/zapretd`, and that is precisely the state
+`zapret-pkg-engines` exists for.
+
+The bundle resolves the engine exactly as an installed app does, because `install_root` is the
+directory the executable sits in. The bytes come from `target/nekotui-tools/bin`, the same files
+`zapret_env` points the dev recipes at: they are read and never moved, so the `target/dev-home`
+sandbox and the dev loop are untouched. Only the file the resolver asks for travels — `zaprctl` does
+not, because the product speaks the control socket itself instead of shelling out to upstream's CLI.
 
 It cannot leak into a release either. `scripts/archive-release.py` refuses to archive a bundle that
 carries a raw-tier engine, so a local copy is not a redistribution path, and `just package`
-re-stages `dist/` from scratch, dropping it again — re-run `zapret-engines-package` after every
-packaging. The environment override `NEKOTUI_ZAPRET_ZAPRETD=...` still works as a scratch
-alternative, since `release_mode` is `false` in every build today, but it has to be set on every
-invocation while the staged copy is resolved on its own.
+re-stages `dist/` from scratch, dropping it again — re-run `zapret-pkg-setup` after every packaging,
+or `zapret-pkg-teardown` to drop the engine without re-packaging. The environment override
+`NEKOTUI_ZAPRET_ZAPRETD=...` still works as a scratch alternative, since `release_mode` is `false` in
+every build today, but it has to be set on every invocation while the staged copy is resolved on its
+own.
+
+### Which environment a recipe acts on
+
+Every environment-scoped recipe says so in its name: `zapret-dev-*` acts on `target/dev-home` plus
+the `target/nekotui-tools` engine overrides, and `zapret-pkg-*` acts on `dist/<platform>` through
+`scripts/run-package.sh`. `just --list | grep zapret-dev` and `grep zapret-pkg` therefore print two
+complete surfaces, and no recipe has to be guessed at. The two environments are independent by
+construction: the dev sandbox is disposable and lives in the build tree, while the packaged run keeps
+its state in the platform's own application directories, so neither can see the other's catalog.
 
 ## Step 3 — see what you got
 
 ```sh
-just zapret-list
+just zapret-dev-list
 ```
 
 One line per strategy: a `*` when it is the active one, its name, its capability tier, its last probe
@@ -190,7 +222,7 @@ Nothing is active yet, and nothing is capturing. That is the state the next step
 ## Step 4 — bring one up, and see that it is up
 
 ```sh
-just zapret-enable 'general-alt'
+just zapret-dev-enable 'general-alt'
 ```
 
 **This is the step that asks for privilege.** On macOS the first enable installs a system launchd job,
@@ -214,8 +246,8 @@ The pf anchor is `nekotui-zapret`, and it is the daemon's to own — see step 6.
 Now look at the same two reports again:
 
 ```sh
-just zapret-status
-just zapret-list
+just zapret-dev-status
+just zapret-dev-list
 ```
 
 `status` should now show `daemon installed, answering on the control socket`, and an engine snapshot
@@ -227,7 +259,7 @@ not.
 To take it down:
 
 ```sh
-just zapret-stop
+just zapret-dev-stop
 ```
 
 Stop is safe when nothing is running — a stop after a crash, or before anything was ever enabled, is
@@ -253,7 +285,7 @@ reason is what `enable` reports — it does not leave the slot `running` with a 
 The one-line check that the datapath is really up, rather than merely selected:
 
 ```sh
-just zapret-status   # the transport line must read `divert is running`, not `enabled`
+just zapret-dev-status   # the transport line must read `divert is running`, not `enabled`
 ```
 
 Read the daemon's own stderr if the transport never comes up — `/var/log/nekotui-zapretd.err.log`,
@@ -263,9 +295,9 @@ is `sudo`'s job, not the build system's.
 ## Step 5 — probe it, the way the upstream tester does
 
 ```sh
-just zapret-test                  # the active strategy
-just zapret-test general-simple-fake
-just zapret-test --refresh        # ignore the rate-limit and probe again
+just zapret-dev-test                  # the active strategy
+just zapret-dev-test general-simple-fake
+just zapret-dev-test --refresh        # ignore the rate-limit and probe again
 ```
 
 The endpoint set mirrors Flowseal's own `utils/test zapret.ps1` / `utils/targets.txt`: Discord,
@@ -286,7 +318,7 @@ Two properties are worth knowing before you read the output:
   proxy's health and call it the strategy's.
 * A second probe of the same strategy within 60 s returns the **persisted** observation and performs
   no network I/O (handbook §9.4). That window survives the process boundary, because the observation
-  time is a column — so `just zapret-test` twice in a row is one probe and one cache hit, and the
+  time is a column — so `just zapret-dev-test` twice in a row is one probe and one cache hit, and the
   output says `(cached; …)`.
 
 ### A `cut` on a Google host is not yet proof the strategy failed
@@ -313,7 +345,7 @@ divergence) are recorded in `docs/architecture/zapret-open-work.md` §3.1.
 ## Step 6 — how the machine's traffic is being captured
 
 ```sh
-just zapret-capture
+just zapret-dev-capture
 ```
 
 There is **no separate capture switch, on any platform**, and the output says so out loud:
@@ -332,14 +364,14 @@ active. `ON`/`off` here tracks the engine snapshot from step 4, so this line is 
 step 4's `running`, stated in terms of packet capture.
 
 One consequence is worth stating plainly: **while a strategy is enabled, this machine's traffic is
-being captured and rewritten.** If you want your machine back, `just zapret-stop`.
+being captured and rewritten.** If you want your machine back, `just zapret-dev-stop`.
 
 ## Step 7 — the whole thing, in order
 
 The unprivileged half is one recipe:
 
 ```sh
-just zapret-e2e
+just zapret-dev-e2e
 ```
 
 which fetches the engine, imports the corpus, lists it, and reports capture. It stops short of
@@ -347,38 +379,117 @@ which fetches the engine, imports the corpus, lists it, and reports capture. It 
 dialog on someone who ran it for the listing. The privileged half is then, in order:
 
 ```sh
-just zapret-enable 'general-alt'
-just zapret-test
-just zapret-capture
-just zapret-stop
+just zapret-dev-enable 'general-alt'
+just zapret-dev-test
+just zapret-dev-capture
+just zapret-dev-stop
 ```
 
 ## Undoing it
 
 | | |
 |---|---|
-| Stop the engine | `just zapret-stop` |
-| Remove the fetched engines | `just zapret-teardown` |
-| Remove the launchd job | Not scripted here on purpose. The uninstall plan lives in the product (`zapret_daemon::uninstall_steps`) and duplicating it in a recipe would be a second source of truth for a privileged operation. It boots both jobs out and removes both plists |
+| Stop the engine, and remove the launchd jobs with it | `just zapret-dev-stop` |
+| Remove the fetched engines | `just zapret-dev-teardown` |
 | Start over completely | `rm -rf target/dev-home` — the catalog, the group and the seeded user lists all live under it, and nothing outside it is touched by steps 1–3 |
+
+`just zapret-dev-stop` runs `nekotui zapret stop`, which is the *teardown*: it sends the daemon a
+`stop` even when this process holds no engine slot (a fresh process holds none, which is why this used
+to be a no-op), then boots both launchd jobs out and removes both plists
+(`zapret_daemon::uninstall_steps`). That plan is deliberately **not** duplicated in a recipe — a
+second source of truth for a privileged operation — so the recipe calls the product's own.
 
 The upstream `zapret-for-mac` installation, if the machine has one, is **never touched**: the probe
 notices it and `status` says so (§9.5). It is a different label, a different socket and a different
 plist, and this product does not manage it.
 
+## Finding and removing a daemon that is already installed
+
+Use this to confirm a clean slate before checking that the product brings the raw tier up correctly,
+or to clean up after a run that died badly. Everything in the first block is **read-only and
+unprivileged except where marked**, and none of it starts or stops anything.
+
+```sh
+# The product's own view. This is the one command that answers "is any of this ours, and is it live?",
+# and it reads the plist, the socket and the capability probe rather than a shell guess.
+just zapret-dev-status
+
+# The two jobs, and the two job definitions.
+launchctl print system/dev.nekotui.zapretd
+launchctl print system/dev.nekotui.zapretd.guard
+ls -la /Library/LaunchDaemons/dev.nekotui.zapretd*.plist
+
+# The process and the control socket it listens on.
+pgrep -fl zapretd
+ls -la /var/run/nekotui-zapretd.sock
+
+# The pf rules the daemon owns, one anchor per placement. Needs root, and starts nothing.
+sudo pfctl -a nekotui-zapret -s rules
+sudo pfctl -a nekotui-zapret-embed -s rules
+
+# Leftovers. None of these is a running datapath — the data directory is deliberately kept across an
+# uninstall so a re-install remembers the last strategy, and `state/` is root-only.
+ls -la "/Library/Application Support/NekoTUI-Zapret"
+ls -la /var/log/nekotui-zapretd.log /var/log/nekotui-zapretd.err.log
+
+# A foreign install, which we report and never touch.
+ls -la /Library/LaunchDaemons/io.zapretmac.zapretd.plist /var/run/zapret-mac.sock
+```
+
+To suppress all of it, use the product's own teardown — it is one command and one authorization:
+
+```sh
+just zapret-dev-stop          # dev sandbox; `just zapret-pkg-stop` for a packaged run
+```
+
+If the application is gone but its job is not, do it by hand. **The order matters**: boot the guard
+out first, then the daemon. `bootout` sends `SIGTERM`, and the daemon answers it by running its own
+rollback — it flushes its anchor and reverts what it journalled — so nothing here has to touch pf.
+Removing the plists without booting out first would leave a loaded job with no definition, which
+launchd keeps until the next boot.
+
+```sh
+sudo launchctl bootout system/dev.nekotui.zapretd.guard
+sudo launchctl bootout system/dev.nekotui.zapretd
+sudo rm -f /Library/LaunchDaemons/dev.nekotui.zapretd.plist \
+           /Library/LaunchDaemons/dev.nekotui.zapretd.guard.plist
+```
+
+The leftovers are optional, and each has a cost worth knowing before you remove it:
+
+```sh
+# The daemon's own state, including the strategy document it last loaded. Removing it means a
+# re-install starts from "no strategy was ever active".
+sudo rm -rf "/Library/Application Support/NekoTUI-Zapret"
+
+# launchd's captured stdout/stderr. The `.err.log` is what step 4's troubleshooting table points at.
+sudo rm -f /var/log/nekotui-zapretd.log /var/log/nekotui-zapretd.err.log
+```
+
+Two things **not** to do. Do not `kill -9` the daemon and stop there: the steering rule carries a
+`route-to` at the daemon's own `utun`, and the rule outlives the process, so a hard kill leaves every
+connection in the strategy's port window black-holed until something flushes the anchor. The guard job
+exists to bound exactly that window, and `bootout` avoids the situation entirely by letting the daemon
+roll back. And do not remove the **upstream** plist or socket: `io.zapretmac.zapretd.plist` and
+`/var/run/zapret-mac.sock` belong to `zapret-for-mac`, not to this product.
+
+On Linux and Windows there is nothing persistent to find or remove: the engine is a child of the
+process that started it, so stopping that process (or `just zapret-dev-stop`) takes the datapath and
+its rule with it, and no job is ever installed.
+
 ## When something goes wrong
 
 | Symptom | What it means |
 |---|---|
-| `zapretd unavailable` in step 1 | `just zapret-engines` was never run, or `target/nekotui-tools/bin/zapretd` was removed. The `reason:` line says which |
-| Every strategy refused for three `*-user.txt` names | An import that predates the user-list seeding, run against a tree that does not have them. Re-run `just zapret-import`; the files are created on the way through |
+| `zapretd unavailable` in step 1 | `just zapret-dev-engines` was never run, or `target/nekotui-tools/bin/zapretd` was removed. The `reason:` line says which |
+| Every strategy refused for three `*-user.txt` names | An import that predates the user-list seeding, run against a tree that does not have them. Re-run `just zapret-dev-import`; the files are created on the way through |
 | `3 referenced asset(s) could not be resolved: …` naming a payload | The strategy names a blob that is not in the search path. For the fixture corpus that means `--assets fixtures/zapret/assets` was omitted; for a checkout it means the file is genuinely missing from `bin/` |
 | `another NekoTUI runtime owns this installation` | Something else holds the runtime owner lock — a running TUI, or another `nekotui zapret` command. Stop it, or run the command from that runtime's own UI. This message is now used **only** for that case; a lock that could not be taken for any other reason says so instead |
 | `could not take the runtime owner lock` | The lock itself failed — most often because the process probe could not run. The `Caused by:` line carries the underlying error |
 | `the runtime needs the sing-box binary even for a zapret-only command` | A mutating command spawns the runtime, which owns every plane. Run `just upstreams` |
-| `no strategy is active; pass one explicitly` | `just zapret-test` with nothing enabled. Enable one first, or name one |
-| The engine reads `running` but nothing is unblocked | The datapath is selected but not steering. Before iteration 12 this was the normal outcome of enabling after a stop, because only `use` was sent; `enable` now sends `start` too. If it still happens, the transport line in `just zapret-status` is the fact to read, not the engine's pid |
-| The daemon is installed but not answering | `just zapret-status` says `installed, not answering`. Read `/var/log/nekotui-zapretd.err.log` — it is the daemon's own stderr, as root |
+| `no strategy is active; pass one explicitly` | `just zapret-dev-test` with nothing enabled. Enable one first, or name one |
+| The engine reads `running` but nothing is unblocked | The datapath is selected but not steering. Before iteration 12 this was the normal outcome of enabling after a stop, because only `use` was sent; `enable` now sends `start` too. If it still happens, the transport line in `just zapret-dev-status` is the fact to read, not the engine's pid |
+| The daemon is installed but not answering | `just zapret-dev-status` says `installed, not answering`. Read `/var/log/nekotui-zapretd.err.log` — it is the daemon's own stderr, as root |
 
 ## What is still not proven
 

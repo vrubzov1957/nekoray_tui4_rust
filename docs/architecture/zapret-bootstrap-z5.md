@@ -69,7 +69,7 @@ carry correction notes.
 * `nekotui zapret status` — a read-only, unprivileged report of all three engines and, on macOS, the
   daemon's state. It reuses `ZapretEngineResolver::probe_all` and `zapret_daemon::status`, so the
   installer, the developer recipes and the product cannot disagree about where the engine is.
-* `just zapret-setup` / `zapret-status` / `zapret-dev` / `zapret-teardown`, plus a hint in `just setup`.
+* `just zapret-dev-setup` / `zapret-dev-status` / `zapret-dev-run` / `zapret-dev-teardown`, plus a hint in `just setup`.
   `just setup` deliberately still fetches no engine.
 
 ### 2.3 The pins are central, and the duplication is guarded
@@ -239,9 +239,9 @@ system daemon.
 | `cargo test --workspace --locked --no-fail-fast` | green; `zapret_slice` adds 3, `neko-control` 2, `nekotui` unchanged at 5 |
 | `cargo check --workspace --all-targets --all-features --locked` | clean |
 | `cargo clippy` on the four touched crates | no new findings in any changed file |
-| `just zapret-status` on macOS arm64 | resolves `zapretd v0.2.0` through the env override; the daemon is correctly reported `not installed` |
+| `just zapret-dev-status` on macOS arm64 | resolves `zapretd v0.2.0` through the env override; the daemon is correctly reported `not installed` |
 
-Executed by hand on this host: `just zapret-engines` fetched and verified the macOS engine, and
+Executed by hand on this host: `just zapret-dev-engines` fetched and verified the macOS engine, and
 `nekotui zapret status` produced the full report. **Not executed:** `enable`, and therefore the daemon
 install, the engine start, the probe and the capture report against a live engine. That is the
 privileged boundary — the first `enable` writes root-owned plists into `/Library/LaunchDaemons` and runs

@@ -165,16 +165,22 @@ fn zapret_group_text(state: &UiState) -> String {
         state.group_count(),
         state.zapret_strategies().len(),
         profile,
-        zapret_engine_label(state.zapret.status),
+        zapret_engine_label(&state.zapret),
     )
 }
 
 /// The engine's own status, named for the bar.
-fn zapret_engine_label(status: neko_domain::ZapretEngineStatus) -> &'static str {
+///
+/// Read from the whole snapshot rather than its `status` alone because a `Running` engine that
+/// carries a `last_error` is upstream's *degraded* case — alive but not desynchronising, which is
+/// the state §2 of `zapret-open-work.md` is about. Calling that "running" would be the same lie in
+/// the bar that the `*` marker used to tell.
+fn zapret_engine_label(snapshot: &neko_domain::ZapretEngineSnapshot) -> &'static str {
     use neko_domain::ZapretEngineStatus;
-    match status {
+    match snapshot.status {
         ZapretEngineStatus::Idle => "off",
         ZapretEngineStatus::Starting => "starting",
+        ZapretEngineStatus::Running if snapshot.last_error.is_some() => "degraded",
         ZapretEngineStatus::Running => "running",
         ZapretEngineStatus::Stopping => "stopping",
         ZapretEngineStatus::Failed => "failed",
@@ -1046,23 +1052,33 @@ mod tests {
 mod zapret_group_bar_tests {
     use super::{zapret_engine_label, zapret_group_text};
     use crate::state::{test_state, test_zapret_catalog};
-    use neko_domain::ZapretEngineStatus;
+    use neko_domain::{ZapretEngineSnapshot, ZapretEngineStatus};
+
+    /// A snapshot in the state a running plane is in, which is the only state the view exists in.
+    fn running(status: ZapretEngineStatus) -> ZapretEngineSnapshot {
+        ZapretEngineSnapshot {
+            status,
+            ..ZapretEngineSnapshot::default()
+        }
+    }
 
     /// The bar keeps the group bar's shape and counts the virtual entry like any other, so a user
     /// reading `i/n` is reading the same order `[`/`]` walks.
     #[test]
     fn the_bar_names_the_virtual_group_and_counts_it() {
         let mut state = test_state();
+        state.zapret = running(ZapretEngineStatus::Running);
         state.zapret_view = true;
         state.zapret_catalog = test_zapret_catalog(&[("a", false), ("b", true)]);
         let text = zapret_group_text(&state);
         assert!(text.starts_with(" G:Zapret  1/1 "), "{text}");
         assert!(text.contains("2 strateg"), "{text}");
-        assert!(text.contains("engine: off"), "{text}");
+        assert!(text.contains("engine: running"), "{text}");
 
         // With real groups present the virtual entry is still first, so the position it reports is
         // the position the navigation order gives it.
         let mut with_groups = test_state();
+        with_groups.zapret = running(ZapretEngineStatus::Running);
         with_groups.groups = vec![neko_domain::GroupSummary {
             id: neko_domain::GroupId::new(),
             name: "manual".to_owned(),
@@ -1083,7 +1099,8 @@ mod zapret_group_bar_tests {
         );
     }
 
-    /// Every engine state has a name, so no branch of the bar can fall through.
+    /// Every engine state has a name, so no branch of the bar can fall through — and a `Running`
+    /// engine that carries an error is *degraded*, not running: it is alive without desynchronising.
     #[test]
     fn the_engine_state_is_always_named() {
         for status in [
@@ -1093,8 +1110,17 @@ mod zapret_group_bar_tests {
             ZapretEngineStatus::Stopping,
             ZapretEngineStatus::Failed,
         ] {
-            assert!(!zapret_engine_label(status).is_empty());
+            assert!(!zapret_engine_label(&running(status)).is_empty());
         }
-        assert_eq!(zapret_engine_label(ZapretEngineStatus::Running), "running");
+        assert_eq!(
+            zapret_engine_label(&running(ZapretEngineStatus::Running)),
+            "running"
+        );
+
+        let degraded = ZapretEngineSnapshot {
+            last_error: Some("the daemon is up but its datapath is not active".to_owned()),
+            ..running(ZapretEngineStatus::Running)
+        };
+        assert_eq!(zapret_engine_label(&degraded), "degraded");
     }
 }

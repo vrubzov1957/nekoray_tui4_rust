@@ -97,6 +97,13 @@ fn run_blocking(
     let mut state = UiState::from_bootstrap(bootstrap);
     state.service = service;
     ensure_traffic_connection_meta(&mut state, &client, &rt);
+    // Once, before the first frame: the bootstrap carries the runtime the *coordinator* knows about,
+    // which on a fresh process is nothing, while the raw tier can be live from a previous session
+    // (a service daemon, or an embed child that outlived a killed TUI). The engine's own report is
+    // what decides the `z` control's colour and whether the virtual group exists at all, so reading
+    // it here is what makes the first frame honest instead of "off until the user touches something".
+    // After this the `ZapretEngineChanged` event keeps it current.
+    refresh_zapret_state(&client, &rt, &mut state);
     let mut pending_import: Option<PendingImport> = None;
     let mut dirty = true;
     let mut traffic_dirty = false;
@@ -124,6 +131,13 @@ fn run_blocking(
             dirty = true;
         }
         if state.expire_flash(Instant::now()) {
+            dirty = true;
+        }
+        // The virtual `Zapret` entry is present exactly while the plane is live, so a plane that
+        // stopped — from the `z` control, a TUN switch, or a health tick that saw the engine exit —
+        // takes the entry out of the order. Reconcile here rather than at each transition: this is
+        // the one place every source of the change converges (ADR-0037 decision 2).
+        if state.reconcile_zapret_view() {
             dirty = true;
         }
         if state.projection_dirty && last_resort.elapsed() >= Duration::from_millis(250) {
@@ -188,8 +202,14 @@ fn run_blocking(
                 CEvent::Key(key) => {
                     let mapped = map_key(key, state.modal.is_some());
                     if mapped == Some(Action::Quit) {
+                        // Any live plane the embedded runtime owns has to be stopped *before* the
+                        // process exits, not left to the actor's drop: dropping the handle only
+                        // closes the command channel, and the teardown that follows is a task the
+                        // exiting runtime never awaits. The raw tier owns no proxy connection, so
+                        // counting connections alone let a `zapretd` child outlive the TUI
+                        // (ADR-0037 decision 1).
                         if state.mode == neko_domain::BackendMode::Embedded
-                            && state.effective_connection_count() > 0
+                            && state.runtime_owns_live_plane()
                         {
                             state.modal = Some(ModalState::QuitRuntime);
                             dirty = true;
@@ -280,11 +300,21 @@ fn is_backend_action(action: Action) -> bool {
 /// toggle (`z` has no selection of its own until the virtual group exists); the snapshot decides
 /// which way the toggle goes and what the flash says.
 fn refresh_zapret_state(client: &Client, rt: &tokio::runtime::Handle, state: &mut UiState) {
-    if let Ok(catalog) = rt.block_on(client.zapret_catalog()) {
-        state.zapret_catalog = catalog;
-    }
+    refresh_zapret_catalog(client, rt, state);
     if let Ok(snapshot) = rt.block_on(client.zapret_engine()) {
         state.zapret = snapshot;
+    }
+}
+
+/// Re-read the catalog, which is the only record of the persisted `active` strategy.
+///
+/// Needed after a toggle and not only before it: `enable`/`disable` write the row, but the copy the
+/// TUI holds is what `active_zapret_selector` falls back to, and leaving it stale would offer the
+/// next `z` the strategy that *was* active. The engine snapshot is not read here — a caller that
+/// just acted already holds the authoritative one.
+fn refresh_zapret_catalog(client: &Client, rt: &tokio::runtime::Handle, state: &mut UiState) {
+    if let Ok(catalog) = rt.block_on(client.zapret_catalog()) {
+        state.zapret_catalog = catalog;
     }
 }
 
@@ -323,6 +353,10 @@ fn toggle_zapret(
     if off {
         let snapshot = rt.block_on(client.zapret_disable())?;
         state.zapret = snapshot;
+        // The row that was marked active is not any more, and the TUI is the one that has to say so:
+        // the catalog is read back only on request, so without this the star stayed on a strategy
+        // that had just been stopped (ADR-0037 decision 3).
+        refresh_zapret_catalog(client, rt, state);
         state.set_flash("zapret disabled".into());
     } else if state.tun_active() {
         // The same conflict from the other side: TUN is steering, so confirm the switch.
@@ -339,6 +373,7 @@ fn toggle_zapret(
         };
         let outcome = rt.block_on(client.zapret_enable(&selector))?;
         state.zapret = outcome.snapshot;
+        refresh_zapret_catalog(client, rt, state);
         state.set_flash("zapret enabled".into());
     }
     Ok(())
@@ -360,10 +395,11 @@ fn zapret_row_select(
         return Ok(());
     };
     let selected = strategy.id.to_string();
+    // The engine's own answer, not the catalog's `active` row: "this row is the one running" is a
+    // question about the machine, and answering it from a flag the TUI may not have re-read is what
+    // let Enter stop a plane the user believed was starting (ADR-0037 decision 3).
     let running = state
-        .zapret
-        .active_strategy_id
-        .as_ref()
+        .zapret_running_strategy()
         .is_some_and(|active| active.to_string() == selected);
     // Off only when this very strategy is the one steering; otherwise this is an activation (or a
     // switch to it), which `ZapretEngineSlot::start` handles by replacing the running configuration.
@@ -917,14 +953,17 @@ fn switch_group_position(
     state: &mut UiState,
     position: usize,
 ) -> Result<(), neko_domain::PublicError> {
-    let Some(reference) = state.group_ref_at(position) else {
-        return Ok(());
-    };
-    if reference == crate::state::GroupRef::Zapret {
-        enter_zapret_view(client, rt, state);
-        return Ok(());
+    // The `GroupRef` carries the real group's *index*, so the caller must not re-derive it from the
+    // position: the virtual entry shifts every real one by one while it is present, and subtracting
+    // a constant here would select the wrong group the moment the plane stops (ADR-0037 decision 2).
+    match state.group_ref_at(position) {
+        Some(crate::state::GroupRef::Zapret) => {
+            enter_zapret_view(client, rt, state);
+            Ok(())
+        }
+        Some(crate::state::GroupRef::Real(index)) => switch_group_index(client, rt, state, index),
+        None => Ok(()),
     }
-    switch_group_index(client, rt, state, position.saturating_sub(1))
 }
 /// Open the virtual `Zapret` view.
 ///
@@ -936,14 +975,21 @@ fn enter_zapret_view(client: &Client, rt: &tokio::runtime::Handle, state: &mut U
     if !state.zapret_view {
         state.zapret_view = true;
         state.focus = crate::state::FocusPanel::Servers;
-        // Land on the strategy that is already active, so the first Enter does the expected thing.
+        // Land on the strategy that is already running, so the cursor starts on the row the plane
+        // is on rather than on a row the catalog merely remembered. Falls back to the persisted
+        // choice and then to the first, because an engine that reports no strategy id (a daemon
+        // started by something other than this build) is still a plane the user wants to browse.
         if state.zapret_cursor.is_none() {
             let strategies = state.zapret_strategies();
-            state.zapret_cursor = strategies
-                .iter()
-                .find(|strategy| strategy.active)
-                .or_else(|| strategies.first())
-                .map(|strategy| strategy.id);
+            state.zapret_cursor = state
+                .zapret_running_strategy()
+                .or_else(|| {
+                    strategies
+                        .iter()
+                        .find(|strategy| strategy.active)
+                        .map(|s| s.id)
+                })
+                .or_else(|| strategies.first().map(|strategy| strategy.id));
         }
         state.set_notice("Zapret strategies · Enter activates · ] leaves the group".to_owned());
     }
@@ -1450,6 +1496,7 @@ fn handle_modal_key(
                 if let Some(selector) = state.active_zapret_selector() {
                     let outcome = rt.block_on(client.zapret_enable(&selector))?;
                     state.zapret = outcome.snapshot;
+                    refresh_zapret_catalog(client, rt, state);
                     state.set_flash("zapret enabled · TUN stopped".into());
                 } else {
                     state.set_notice(
@@ -1462,6 +1509,7 @@ fn handle_modal_key(
                 if state.zapret_active() {
                     let snapshot = rt.block_on(client.zapret_disable())?;
                     state.zapret = snapshot;
+                    refresh_zapret_catalog(client, rt, state);
                 }
                 let runtime = rt.block_on(client.toggle_tun())?;
                 state.replace_runtime(runtime);
@@ -2005,6 +2053,14 @@ fn apply_backend_event(
         }
         Event::SystemProxyChanged { snapshot } => {
             state.status.system_proxy = snapshot;
+            UiInvalidation::Full
+        }
+        Event::ZapretEngineChanged { snapshot } => {
+            // The engine's own report, pushed rather than polled. It is what makes the `z` control,
+            // the group bar's `engine:` field and the `*` row marker agree: all three read this
+            // snapshot, and before it existed the TUI only learned of a change it had itself caused
+            // — so a plane that stopped on its own kept glowing purple (ADR-0037 decision 3).
+            state.zapret = snapshot;
             UiInvalidation::Full
         }
         Event::OperationProgress { snapshot } => {

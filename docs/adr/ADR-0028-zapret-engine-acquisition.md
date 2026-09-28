@@ -59,8 +59,8 @@ product, and no source-build fallback is shipped.**
    proves what was downloaded; the per-file pin names the exact bytes that will later run with
    `CAP_NET_ADMIN` or Administrator. `extract_members` verifies each file as it lands.
 3. `xtask zapret-engine --target <triple>` is the single entry point, and the platform picks the
-   upstream. `just zapret-engines` fetches for the host; the three `zapret-engine-<platform>` recipes
-   are explicit.
+   upstream. `just zapret-dev-engines` fetches for the host; the three `zapret-dev-engines-<platform>`
+   recipes are explicit.
 4. **Windows takes its engine from bol-van, not from Flowseal.** Flowseal's distribution contains the
    same four files byte for byte (sizes 223232 / 47616 / 94144 / 2954293 and matching digests), so
    fetching them from the copyright holder removes a trust hop. Flowseal's archive remains the source of
@@ -77,7 +77,7 @@ product, and no source-build fallback is shipped.**
 
 ## Consequences
 
-**Gained.** `just zapret-engine-linux` installs a working engine with no C toolchain, no cmake, no
+**Gained.** `just zapret-dev-engines-linux` installs a working engine with no C toolchain, no cmake, no
 development headers and nothing installed on the user's machine — which is what "turnkey" has to mean if
 it is to mean anything. The product never redistributes an engine, so the licensing question for a binary
 whose upstream ships no licence file stays between the user and upstream. Two-level digest pinning makes

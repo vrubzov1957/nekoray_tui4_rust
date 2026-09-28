@@ -45,6 +45,18 @@ foreach ($file in @("nekotui.exe", "nekotuid.exe", "bin\sing-box.exe", "bin\xray
     }
 }
 
+# The raw tier is optional and its absence is NOT an error: the bundle is complete without it, the
+# VPN half is unaffected, and `z` reports the engine as absent rather than as broken (ADR-0031). Say
+# so once, naming the single command that fixes it, rather than letting the TUI's `unavailable` be
+# the only sign that anything is missing (ADR-0038).
+$rawTier = switch -Wildcard ($platform) {
+    "windows-*" { "winws.exe" }
+    default { "" }
+}
+if ($rawTier -and -not (Test-Path (Join-Path $bundle "bin\$rawTier"))) {
+    Write-Warning "The zapret raw tier is not staged in this bundle (bin\$rawTier is absent). VPN-only use is unaffected; to exercise the raw tier too, run: just zapret-pkg-setup"
+}
+
 Remove-Item Env:NEKOTUI_HOME -ErrorAction SilentlyContinue
 $env:NEKOTUI_SING_BOX = Join-Path $bundle "bin\sing-box.exe"
 $env:NEKOTUI_XRAY = Join-Path $bundle "bin\xray.exe"

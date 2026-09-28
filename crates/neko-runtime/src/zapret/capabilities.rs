@@ -324,7 +324,7 @@ fn candidate_path(
     match env.filter(|value| !value.is_empty()) {
         Some(value) => Ok(PathBuf::from(value)),
         None => Err(format!(
-            "{} is not installed at {}; build it with `just zapret-engines` or point {} at a binary",
+            "{} is not installed at {}; fetch it with `just zapret-dev-setup` or point {} at a binary",
             display_name(kind),
             bundled.display(),
             env_override(kind)
@@ -745,7 +745,7 @@ mod tests {
             assert!(!info.available);
             assert_eq!(info.path, root.join("bin").join(binary_name(host())));
             let reason = info.unavailable_reason.expect("a reason");
-            assert!(reason.contains("just zapret-engines"), "{reason}");
+            assert!(reason.contains("just zapret-dev-setup"), "{reason}");
             assert!(reason.contains(env_override(host())), "{reason}");
         });
     }

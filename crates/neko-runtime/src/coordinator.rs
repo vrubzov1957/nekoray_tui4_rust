@@ -248,7 +248,7 @@ impl RuntimeManager {
                                     // outlives the process that activated a strategy. Send `stop`
                                     // anyway: that is the whole point of a `Disable` after a crash
                                     // or after a restart, and skipping it here was the reason
-                                    // `just zapret-stop` did nothing (RC-1).
+                                    // `just zapret-dev-stop` did nothing (RC-1).
                                     None => stop_orphan_daemon().await,
                                 };
                                 plane = plane_after(zapret.as_ref(), ZapretEngineHealth::Stopped);
@@ -441,7 +441,7 @@ impl RuntimeHandle {
     ///
     /// Unlike [`Self::zapret_stop`], this removes the `RunAtLoad` job as well, so the datapath does
     /// not come back at the next boot. Used by `nekotui zapret stop` (and therefore
-    /// `just zapret-stop`), not by the TUI toggle — the toggle means "pause", this means "uninstall".
+    /// `just zapret-dev-stop`), not by the TUI toggle — the toggle means "pause", this means "uninstall".
     ///
     /// # Errors
     ///

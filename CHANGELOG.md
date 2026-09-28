@@ -2,6 +2,121 @@
 
 ## Unreleased — iteration 12
 
+- **made the raw tier's UI stop claiming a state the machine is not in** (ADR-0037). Four reports
+  from a real session — «при закрытии nekotui не закрывается zapretd», «звездочка … а написано
+  внизу что отключено», «нажатие на стратегию отключает сиреневую кнопку», «виртуальная группа
+  видна даже когда мы не включили zapret подсистему» — were four faces of one failure, and all four
+  are fixed at their cause:
+  - **the embedded runtime's quit path counted the wrong planes.** `QuitRuntime` — the only path
+    that calls `stop_runtime()`, and so the only one that *awaits* `Command::Stop` → `stop_all` —
+    was shown only when `effective_connection_count() > 0`, which counts **proxy** connections. The
+    raw tier owns none, so a session whose only live plane was a zapret strategy fell through to
+    `break`, and the actor's own teardown is a task nothing awaits: an embedded `zapretd
+    --foreground` child outlived the TUI with its `pf` anchor loaded. `UiState::runtime_owns_live_plane()`
+    is now `connections || tun_active() || zapret_active()`, and the modal's body names the planes.
+    `stop_all` already stopped the raw tier first and `stop_inner` already reaped the child — the
+    call simply never happened;
+  - **the `*` marker read a database column instead of the engine.** `table::zapret_table` drew the
+    star and the green row from `ZapretStrategySummary::active`, which `ZapretService::enable`/
+    `disable` write and the TUI re-reads only when it asks — so after a disable the star stayed on a
+    strategy that had just been stopped, while the bar said `engine: off`. The marker, the green
+    style and `zapret_row_select`'s "is this the row already running?" now go through
+    `UiState::zapret_running_strategy()`, which answers only when the snapshot is `Running` *and*
+    names a strategy;
+  - **the engine's state was never pushed.** `Event::ZapretEngineChanged` has existed since the
+    domain types landed and **nothing has ever emitted it**, so the TUI learned of a zapret change
+    only when it had caused one. `AppService::spawn_zapret_event_bridge` now reads the watch channel
+    that already existed (`RuntimeHandle::subscribe_zapret`) and emits it, the TUI handles it, and
+    the group bar's `engine:` field reads the same snapshot as the star — with `zapret_engine_label`
+    taking the whole snapshot rather than its `status` alone, so a `Running` engine carrying a
+    `last_error` reads `degraded` (upstream's alive-but-not-desynchronising case) instead of
+    "running". The catalog is re-read after every toggle, and `run_blocking` reads the zapret state
+    **once before the first frame**, because the bootstrap carries the runtime the coordinator knows
+    about — which on a fresh process is nothing, while the raw tier can be live from a previous
+    session;
+  - **the virtual `Zapret` entry's presence now follows the plane** (ADR-0037 decision 2,
+    **reversing ADR-0036 decision 2**). `zapret_entry_present()` = `zapret_active()` gates
+    `group_count`/`group_ref_at`/`group_ref_position`/`current_group_ref`, so the order is
+    `[Zapret] + groups` only while the raw tier is live; `switch_group_position` switches on the
+    `GroupRef` rather than re-deriving a real index by subtracting a constant (with the offset
+    conditional, that would select the wrong group the moment the plane stopped), and
+    `UiState::reconcile_zapret_view()` — called once per loop iteration, where the `z` control, the
+    switch modal, the engine event and the health tick all converge — leaves the view when the entry
+    goes. Leaving the view *is* §4's focus handoff: the view never touched
+    `status.current_group_id`, so the bar and table return to the real group already selected, with
+    no round trip and no fabricated `GroupId`. ADR-0036's reasoning was sound as far as it went; what
+    it got wrong is the size of the window — the only thing that moves this predicate is a plane
+    transition, and every one of those is either an explicit user action or a health tick reporting a
+    real failure. A consequence is accepted rather than hidden: with no strategies imported `z` never
+    brings a plane up, so the empty strategy list is no longer reachable *inside* the group (the
+    toggle's notice and `nekotui zapret list` still render it);
+- verified: `cargo fmt --all -- --check` clean; `cargo check --workspace --all-targets
+  --all-features --locked` clean; `cargo test --workspace --locked --no-fail-fast`
+  **555 passed / 0 failed / 1 ignored** (`neko-tui` 54, up from 50 — the presence/absence round
+  trip, the reconcile, the engine-not-catalog marker, the degraded label and the wider
+  `runtime_owns_live_plane` predicate); `scripts/verify-static.py` 79 passed with its one
+  pre-existing build-cache failure; clippy's warning count unchanged, with every finding in code
+  this work did not touch. `ADR-0037` records the three decisions and amends ADR-0036 decision 2 and
+  ADR-0033 decision 3.
+
+- **gave the raw tier's recipes one environment axis, and made the engine arrive with its strategies**
+  (ADR-0038). A second report from the same session: `just run-package` said there was no engine, and
+  nothing in that failure named the command that fixes it — because the recipe that did
+  (`zapret-engines-package`) was named for what it did to the repository rather than for the
+  environment it prepared.
+  - **every environment-scoped recipe now names its environment as its second segment.** `zapret-dev-*`
+    acts on the `target/dev-home` sandbox plus the `target/nekotui-tools` engine overrides;
+    `zapret-pkg-*` acts on the staged bundle in `dist/<platform>` through `scripts/run-package.sh`,
+    which is the single definition of "a packaged run", so the preparers and the launcher cannot
+    drift about which home counts. `just --list | grep zapret-dev` and `grep zapret-pkg` therefore
+    print two complete surfaces. The surface had drifted into a `-package` suffix on four recipes, no
+    marker at all on five (`list`, `enable`, `stop`, `test`, `capture` had no packaged counterpart),
+    and a mixture everywhere else — with the dev/packaged distinction expressed **twice**, as that
+    suffix *and* as the `NEKOTUI_ZAPRET_*` overrides being set or cleared per recipe. `test-zapret`,
+    `test-zapret-golden`, `zapret-check` and `run-package` stay unprefixed on purpose: they are
+    repository-level, or they run a bundle without preparing anything inside it;
+  - **`zapret-pkg-setup` is now the one command that completes a bundle.** It stages this host's
+    engine into `dist/<platform>/bin/`, imports the committed corpus into the packaged application
+    directory, and reports. The strategies come with the engine because they are already on disk in
+    `fixtures/zapret`, and an engine that resolves with an empty catalog reads as a broken raw tier —
+    so a third command would be ceremony rather than a choice. The five missing packaged counterparts
+    (`-list`, `-enable`, `-stop`, `-test`, `-capture`) now exist, plus `zapret-pkg-teardown`, and
+    `scripts/stage-zapret-engine.sh` gained `--uninstall` so the staging and removal directions cannot
+    drift;
+  - **`just package` deliberately still stages no engine.** A bundle that carries one cannot be
+    archived — `scripts/archive-release.py` refuses it by design, because the engine is fetched at
+    install time and never redistributed (ADR-0031) — so staging it in the default packaging path
+    would produce an unarchivable bundle and make that guard's own remedy text false; and the
+    bundle's contents would then depend on whether the developer happened to have run
+    `zapret-dev-engines` earlier, which is implicit local state deciding what an artifact contains;
+  - **`run-package` names the fix instead of dead-ending.** `scripts/run-package.sh` and
+    `run-package.ps1` print one line naming `just zapret-pkg-setup` when the bundle has no raw-tier
+    engine. It is a signpost, not a requirement: the bundle is complete without the engine, the VPN
+    half is unaffected, `z` reports the engine as absent rather than as broken, and the check reads
+    the bundle and nothing else — no network, no privilege, no runtime. The same treatment went to the
+    message a dev build prints when the engine is missing, which now names the entry point rather than
+    the primitive;
+  - **recorded, because the question was asked: the three layers stay separated, and only one of them
+    is a preference.** The engine *bytes* are fetched rather than bundled because `bol-van/zapret`
+    ships no licence file at all and the MIT grant we rely on rests on the redistribution notices; the
+    macOS *system integration* installs itself on the first `Enable` because upstream's daemon loads
+    its active strategy before it binds the control socket, so a job installed any earlier is a job
+    that cannot come up; and the *runtime* starts only when the user asks. A VPN-only user therefore
+    gets no engine byte, no rule, no job and no privilege prompt. The daemon is still never installed
+    by a script — an installer could only duplicate `job_install_steps()` in shell, a second source of
+    truth for a privileged operation — and the product's own *Install service* action is the right
+    place because it is reachable only once a strategy exists;
+  - historical records (`CHANGELOG.md` and `project.json`'s `done[]` entries) keep the names they were
+    written with; current-state fields were renamed. `docs/architecture/zaprs-implementation-…` and
+    `zaprs-terrain-map-v1.md` are the normative plan and its landmarks map and are **not** rewritten:
+    their forward-looking `just zapret-engines` references are superseded by ADR-0038 decision 1 when
+    those items are implemented.
+- verified: `cargo fmt --all -- --check` clean; `cargo check --workspace --all-targets
+  --all-features --locked` clean; `cargo test --workspace --locked --no-fail-fast` **555 passed /
+  0 failed / 1 ignored**; `scripts/verify-static.py` 79 passed with its one pre-existing build-cache
+  failure; `just --list` parses the renamed surface; clippy's warning count unchanged. `ADR-0038`
+  records the four decisions.
+
 - **made `stop` actually stop, from any process, and turned it into a teardown.** This is the root of
   two of the four user reports («`just zapret-stop` не помогает» and «демон zapretd остаётся
   работать»). `Command::ZapretStop` matched "no in-memory slot" to `Ok(())`, and `zapret` is a
