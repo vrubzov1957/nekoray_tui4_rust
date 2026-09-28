@@ -7,7 +7,7 @@ use crate::{
     tester::{ServerTestMode, ServerTestResult, ServerTester},
     xray::{RunningXray, XrayInfo, synthetic_socks_spec},
     zapret::{
-        CompiledZapretConfig, HostEngine, ZapretEngineHealth, ZapretEngineResolver,
+        CompileTarget, CompiledZapretConfig, HostEngine, ZapretEngineHealth, ZapretEngineResolver,
         ZapretEngineSlot, ZapretPlacement,
     },
 };
@@ -80,6 +80,16 @@ enum Command {
     /// this installation".
     ZapretTeardown {
         reply: oneshot::Sender<Result<ZapretEngineSnapshot, PublicError>>,
+    },
+    /// Write the service's launchd job **definitions** (macOS), loading nothing.
+    ///
+    /// The `zapretd` half of "Install service": the user asked for `nekotuid` and `zapretd` to be
+    /// installed together, and only one of them is installed by `neko_platform::service`. The job is
+    /// written but deliberately **not** bootstrapped — `zapretd` loads its strategy before it binds
+    /// its socket, so a job loaded now with no document would restart in a throttle loop. The first
+    /// daemon-mode enable is what loads it (ADR-0033 decision 5).
+    ZapretInstallJobs {
+        reply: oneshot::Sender<Result<(), PublicError>>,
     },
 }
 
@@ -274,6 +284,12 @@ impl RuntimeManager {
                                 let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux, zapret.as_ref()));
                                 let _ = reply.send(outcome.map(|()| plane.snapshot.clone()));
                             }
+                            Command::ZapretInstallJobs { reply } => {
+                                // No snapshot, no journal: writing a job definition starts no
+                                // engine and changes nothing the plane reports. The reply is the
+                                // whole result.
+                                let _ = reply.send(install_zapret_jobs(&zapret_engines, &paths).await);
+                            }
                         }
                     }
                     _ = health.tick() => {
@@ -434,6 +450,20 @@ impl RuntimeHandle {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(Command::ZapretTeardown { reply: tx })
+            .await
+            .map_err(|_| PublicError::new(ErrorCode::RuntimeBusy, "runtime coordinator stopped"))?;
+        rx.await.map_err(|_| {
+            PublicError::new(ErrorCode::RuntimeBusy, "runtime coordinator dropped reply")
+        })?
+    }
+    /// Write the service's launchd job definitions without loading them (ADR-0033 decision 5).
+    ///
+    /// `Ok(())` on every platform that has no system daemon, so a caller may unconditionally pair it
+    /// with `neko_platform::service::perform(ServiceAction::Install)`.
+    pub async fn zapret_install_jobs(&self) -> Result<(), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Command::ZapretInstallJobs { reply: tx })
             .await
             .map_err(|_| PublicError::new(ErrorCode::RuntimeBusy, "runtime coordinator stopped"))?;
         rx.await.map_err(|_| {
@@ -748,6 +778,45 @@ fn remove_daemon_jobs(paths: &AppPaths) -> Result<(), PublicError> {
 /// A platform with no system daemon has no job to remove.
 #[cfg(not(target_os = "macos"))]
 fn remove_daemon_jobs(_paths: &AppPaths) -> Result<(), PublicError> {
+    Ok(())
+}
+
+/// Write the service's launchd job definitions without loading them (ADR-0033 decision 5).
+///
+/// The engine is built here rather than reused from the plane's slot for a reason that matters: the
+/// slot belongs to *this* runtime and is usually `Embed` in a TUI, and writing a system plist out of
+/// an embedded engine would produce the autostart embed mode exists to prevent. So a fresh engine is
+/// built in `Service` placement, used for its render+copy, and dropped — nothing is started, nothing
+/// is loaded, and the next daemon-mode enable bootstraps the job when a strategy document exists.
+///
+/// # Errors
+///
+/// A missing engine, an unbuildable engine, or whatever the privileged copy reports.
+#[cfg(target_os = "macos")]
+async fn install_zapret_jobs(
+    engines: &ZapretEngineResolver,
+    paths: &AppPaths,
+) -> Result<(), PublicError> {
+    let info = engines.resolve(CompileTarget::host().engine()).await?;
+    let engine = HostEngine::new(
+        &info,
+        &paths.runtime_dir,
+        paths.zapret_run_dir(),
+        paths.zapret_assets_dir(),
+        ZapretPlacement::Service,
+    )?;
+    engine.install_zapret_jobs()
+}
+
+/// A platform with no system daemon has no job definitions to write.
+///
+/// Not `cfg`-gated at the call site: the command exists everywhere and answers `Ok(())` here, so
+/// "Install service" is the same operation on every platform.
+#[cfg(not(target_os = "macos"))]
+async fn install_zapret_jobs(
+    _engines: &ZapretEngineResolver,
+    _paths: &AppPaths,
+) -> Result<(), PublicError> {
     Ok(())
 }
 

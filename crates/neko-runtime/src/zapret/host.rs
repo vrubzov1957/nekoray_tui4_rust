@@ -121,6 +121,18 @@ mod linux {
                 ),
             })
         }
+
+        /// A platform with no system daemon has no job definitions to install.
+        ///
+        /// Present so the coordinator's "Install service" path is byte-for-byte the macOS one, and
+        /// so the answer is stated in code rather than in a `cfg` at the call site.
+        ///
+        /// # Errors
+        ///
+        /// Always `Ok(())`.
+        pub fn install_zapret_jobs(&self) -> Result<(), PublicError> {
+            Ok(())
+        }
     }
 
     impl ZapretEngineSupervisor for HostEngine {
@@ -231,6 +243,18 @@ mod macos {
         pub fn socket_path(&self) -> &Path {
             self.inner.socket_path()
         }
+
+        /// Write the service's launchd job definitions without loading them.
+        ///
+        /// The platform-neutral name for ADR-0033 decision 5's second half: "Install service"
+        /// installs `nekotuid` *and* `zapretd`, and only this platform has anything to install.
+        ///
+        /// # Errors
+        ///
+        /// Whatever rendering the plists or the privileged copy reports.
+        pub fn install_zapret_jobs(&self) -> Result<(), PublicError> {
+            self.inner.install_jobs()
+        }
     }
 
     impl ZapretEngineSupervisor for HostEngine {
@@ -298,6 +322,15 @@ mod pending {
                         .unwrap_or_else(|| "this build has no engine for this host".to_owned()),
                 ),
             )
+        }
+
+        /// Nothing to install: this platform has no engine, so it has no service either.
+        ///
+        /// # Errors
+        ///
+        /// Never reached — there is no value of this type to call it on.
+        pub fn install_zapret_jobs(&self) -> Result<(), PublicError> {
+            match *self {}
         }
     }
 

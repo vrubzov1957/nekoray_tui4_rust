@@ -113,6 +113,148 @@ pub fn server_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
     )
 }
 
+/// The `Zapret` view's table: strategies, not servers.
+///
+/// A sibling of [`server_table`] rather than branches inside it, because the two rows are different
+/// types with different columns. What they deliberately share is the *contract*: the same viewport
+/// window, the same cursor/marker columns, and the same rule that the cursor row is the only one
+/// painted with the selection colour — so a user who switches groups with `[`/`]` lands on a table
+/// that behaves the way they already know.
+#[must_use]
+pub fn zapret_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
+    let strategies = state.zapret_strategies();
+    let visible =
+        visible_projection_range(strategies.len(), state.zapret_viewport_start, area.height);
+    let cursor = state.zapret_cursor_pos();
+    let mut rows = Vec::with_capacity(visible.len());
+    for position in visible {
+        let Some(strategy) = strategies.get(position).copied() else {
+            continue;
+        };
+        let on_cursor = cursor == Some(position);
+        // `*` is the server table's "applied" marker, reused for "this is the strategy the engine
+        // is running" — the one row that differs from the rest in a way the user acts on.
+        let marker = if strategy.active { "*" } else { " " };
+        let (test, test_style) = test_outcome_display(strategy.last_test);
+        let style = if on_cursor {
+            Style::default().bg(theme::SELECTION).fg(theme::TEXT)
+        } else if strategy.active {
+            Style::default().fg(theme::GREEN)
+        } else {
+            Style::default().fg(theme::TEXT)
+        };
+        rows.push(
+            Row::new(vec![
+                Cell::from(if on_cursor { ">" } else { " " }),
+                Cell::from(marker),
+                Cell::from(format!("{:>4}", position + 1)),
+                Cell::from(strategy.name.clone()),
+                Cell::from(platform_list(strategy.platforms)),
+                Cell::from(tier_label(strategy.tier)),
+                Cell::from(Line::from(Span::styled(test, test_style))),
+            ])
+            .style(style),
+        );
+    }
+    let formatted = rows.len();
+    let header = Row::new(vec!["", "s", "#", "strategy", "platforms", "tier", "test"]).style(
+        Style::default()
+            .fg(theme::MUTED)
+            .add_modifier(Modifier::BOLD),
+    );
+    (
+        Table::new(rows, zapret_widths(area.width))
+            .header(header)
+            .column_spacing(1),
+        formatted,
+    )
+}
+
+/// Column widths for [`zapret_table`], responsive the same way [`responsive_widths`] is: the name is
+/// the column that gets the leftover, and everything but the marks is dropped when narrow.
+fn zapret_widths(width: u16) -> Vec<Constraint> {
+    if width < 78 {
+        vec![
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(4),
+            Constraint::Min(6),
+            Constraint::Length(0),
+            Constraint::Length(0),
+            Constraint::Length(0),
+        ]
+    } else if width < 110 {
+        vec![
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(4),
+            Constraint::Min(10),
+            Constraint::Length(0),
+            Constraint::Length(0),
+            Constraint::Length(12),
+        ]
+    } else {
+        vec![
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(4),
+            Constraint::Min(16),
+            Constraint::Length(22),
+            Constraint::Length(7),
+            Constraint::Length(14),
+        ]
+    }
+}
+
+/// The platforms a strategy can run on, in the CLI's own vocabulary (`nekotui zapret status` prints
+/// the same names) so the two surfaces can be compared line for line.
+fn platform_list(platforms: neko_domain::PlatformMask) -> String {
+    let mut names = Vec::new();
+    for (bit, name) in [
+        (neko_domain::PlatformMask::WINDOWS, "windows"),
+        (neko_domain::PlatformMask::LINUX, "linux"),
+        (neko_domain::PlatformMask::MACOS_DIVERT, "macos-divert"),
+        (neko_domain::PlatformMask::MACOS_PROXY, "macos-proxy"),
+    ] {
+        if platforms.contains(bit) {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        return "none".to_owned();
+    }
+    names.join(",")
+}
+
+/// What a capability tier means for the engine, in four characters.
+fn tier_label(tier: neko_domain::CapabilityTier) -> &'static str {
+    match tier {
+        neko_domain::CapabilityTier::ProxyOnly => "proxy",
+        neko_domain::CapabilityTier::RawSupported => "raw+",
+        neko_domain::CapabilityTier::RawRequired => "raw",
+    }
+}
+
+/// The last probe of a strategy, painted like the server table's result column.
+fn test_outcome_display(outcome: Option<neko_domain::TestOutcome>) -> (String, Style) {
+    match outcome {
+        None => (String::new(), Style::default()),
+        Some(neko_domain::TestOutcome::Testing) => {
+            ("testing…".into(), Style::default().fg(theme::YELLOW))
+        }
+        Some(neko_domain::TestOutcome::Reachable) => {
+            ("ok".into(), Style::default().fg(theme::GREEN))
+        }
+        Some(neko_domain::TestOutcome::Unreachable) => {
+            ("unreachable".into(), Style::default().fg(theme::RED))
+        }
+        Some(neko_domain::TestOutcome::Error) => ("error".into(), Style::default().fg(theme::RED)),
+        Some(neko_domain::TestOutcome::Unknown) => {
+            ("untested".into(), Style::default().fg(theme::MUTED))
+        }
+    }
+}
+
 fn protocol_badge(server: &neko_domain::ServerSummary) -> String {
     let mut label = server.protocol.to_string();
     if server.required_backend == neko_domain::RequiredBackend::Xray {
@@ -404,5 +546,57 @@ mod tests {
     fn virtual_rows_clip_at_end() {
         let range = visible_projection_range(100_000, 99_975, 82);
         assert_eq!(range, 99_975..100_000);
+    }
+}
+
+#[cfg(test)]
+mod zapret_table_tests {
+    use super::{platform_list, test_outcome_display, tier_label, zapret_widths};
+    use neko_domain::{CapabilityTier, PlatformMask, TestOutcome};
+
+    /// The same words the CLI prints, so the two surfaces can be compared line for line.
+    #[test]
+    fn platform_lists_use_the_cli_vocabulary() {
+        assert_eq!(
+            platform_list(PlatformMask::ALL),
+            "windows,linux,macos-divert,macos-proxy"
+        );
+        assert_eq!(platform_list(PlatformMask::LINUX), "linux");
+        assert_eq!(platform_list(PlatformMask::NONE), "none");
+    }
+
+    #[test]
+    fn tier_labels_say_what_the_engine_needs() {
+        assert_eq!(tier_label(CapabilityTier::ProxyOnly), "proxy");
+        assert_eq!(tier_label(CapabilityTier::RawSupported), "raw+");
+        assert_eq!(tier_label(CapabilityTier::RawRequired), "raw");
+    }
+
+    /// A strategy that was never probed must not read as one that answered.
+    #[test]
+    fn an_untested_strategy_says_so() {
+        assert_eq!(test_outcome_display(None).0, "");
+        assert_eq!(
+            test_outcome_display(Some(TestOutcome::Unknown)).0,
+            "untested"
+        );
+        assert_eq!(test_outcome_display(Some(TestOutcome::Reachable)).0, "ok");
+        assert_eq!(
+            test_outcome_display(Some(TestOutcome::Unreachable)).0,
+            "unreachable"
+        );
+    }
+
+    /// On a narrow terminal the name survives and the columns after it go — the same rule the
+    /// server table follows.
+    #[test]
+    fn the_name_survives_a_narrow_terminal() {
+        let narrow = zapret_widths(60);
+        assert_eq!(narrow.len(), 7);
+        assert_eq!(narrow[0], ratatui::layout::Constraint::Length(1));
+        assert_eq!(narrow[3], ratatui::layout::Constraint::Min(6));
+        assert_eq!(narrow[4], ratatui::layout::Constraint::Length(0));
+        let wide = zapret_widths(140);
+        assert_eq!(wide[3], ratatui::layout::Constraint::Min(16));
     }
 }

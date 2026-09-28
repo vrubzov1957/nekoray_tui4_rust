@@ -98,9 +98,9 @@ group slice (S5) is the only remaining piece of the user's ask, and it is record
   the repository still has no placeholder control that silently does nothing.
 * The interim selector is testable in isolation (`active_zapret_selector` is a pure function of the
   state), which is what lets it be replaced confidently when the group lands.
-* The remaining work is now: the virtual group (which supplies the real selection), and the S3
-  remainder in ADR-0033 (install-service covering both agents, embed-vs-service in `status`, the
-  orphan guard).
+* The remaining work is now **the virtual group** (which supplies the real selection). The S3
+  remainder in ADR-0033 — install-service covering both agents, `status` reporting embed vs service,
+  the embed orphan guard — has since been built.
 
 ## References
 

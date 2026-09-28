@@ -142,6 +142,14 @@ So "install both" is: install `nekotuid`, and render/write the zapretd plists no
 job on the first daemon-mode enable (which is when a strategy first exists). The installer cannot
 duplicate this plan without also inventing a strategy document.
 
+This is implemented as `AppService::service_action(Install)` → `RuntimeHandle::zapret_install_jobs`
+→ `ZapretdEngine::install_jobs`, whose plan is a separate function (`job_install_steps`) so that
+"what would this authorize?" is answerable **without authorizing**: an engine whose plists are
+already current, and an embed engine, both return an empty plan and spend nothing. A failure is
+folded into `ServiceSnapshot.message` rather than raised, because the service *is* installed and
+refusing the whole operation over an optional engine (ADR-0031 decision 1 makes it optional) would
+hide the half that worked.
+
 ## Consequences
 
 * **ADR-0029 is amended, not deleted.** Its premise (root is required, launchd is how a root
@@ -154,18 +162,30 @@ duplicate this plan without also inventing a strategy document.
 * **The guard job belongs to service mode only.** With no job installed, the five-second `guard`
   process has nothing to guard; it stays a service-mode safety net
   (`docs/zapret-dev-runbook.md`, upstream `docs/known-issues.md` §2.5).
-* **A `SIGKILL`ed embed owner can orphan the child.** macOS has no `PR_SET_PDEATHSIG`, and a process
-  killed with `SIGKILL` runs no drop handler, so an embedded `zapretd` can survive with its pf rules
-  loaded. Linux is covered by `PR_SET_PDEATHSIG` and Windows by job objects. This is **not solved by
-  this ADR**; the mitigation in the plan is a startup-time anchor flush plus a wedge watchdog on the
-  coordinator's existing 500 ms tick. It is recorded in
-  `docs/architecture/zapret-embed-tui-work-notes.md` §5 (S3 remainder) so it cannot be forgotten.
+* **A `SIGKILL`ed embed owner can orphan the child.** macOS has no `PR_SET_PDEATHSIG`, and a
+  process killed with `SIGKILL` runs no drop handler, so an embedded `zapretd` can survive with its
+  pf rules loaded. Linux is covered by `PR_SET_PDEATHSIG` and Windows by job objects. The answer
+  taken is **a one-shot `zapretd guard` at embed start** — upstream's own dead-man's switch, run on
+  the sudo lease the spawn was already buying, and best effort because it can only ever improve on
+  the state we found. Embed mode cannot have the periodic guard *job*: a launchd job is precisely
+  what embed refuses by construction, so the service keeps the periodic job and embed keeps the
+  one-shot. What remains uncovered is the **live** orphan — an instance still holding the lock, which
+  upstream's `guard` deliberately does not disturb. That case is reported rather than masked: the
+  child's stderr is drained for its whole life and folded into the bring-up error, so the failure
+  says "another instance is running (pid N)" instead of timing out on a socket.
+* The **wedge watchdog** that D4 pairs with embed teardown (stop the engine when the datapath has
+  stayed `!running` for a bounded number of consecutive polls on the coordinator's 500 ms tick) is
+  **not delivered by this ADR** and is not yet built; it is recorded as D4 in
+  `docs/architecture/zapret-embed-tui-work-notes.md` so it cannot be forgotten.
 * **The macOS spawn/reap path is code-complete but unexecuted.** It needs one privileged run on a
   real machine. Everything off macOS is a no-op: `ZapretPlacement` changes no Linux or Windows
   behaviour by construction, which is the property the cross-platform table exists to state.
 * The remaining wiring — "Install service" covering both agents, `status` reporting embed vs
-  service, the orphan guard — is **pending**, and is `remaining` in the work notes rather than
-  implied to be done.
+  service, the orphan guard — **is built**: `service_action(Install)` writes the job definitions
+  through `ZapretdEngine::install_jobs`, `status` reports a `placement` line (service / embedded /
+  none), and embed start flushes an orphaned anchor. What is still *open* is the wedge watchdog
+  above, the virtual `Zapret` group (ADR-0035), and **one privileged run on a real machine** — the
+  macOS spawn/reap/install path is code-complete and unexecuted here.
 
 ## References
 

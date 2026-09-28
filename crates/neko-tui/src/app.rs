@@ -288,6 +288,88 @@ fn refresh_zapret_state(client: &Client, rt: &tokio::runtime::Handle, state: &mu
     }
 }
 
+/// Actions that act on the **server** row under the cursor, and therefore mean nothing while the
+/// `Zapret` view is current.
+fn is_server_row_action(action: Action) -> bool {
+    matches!(
+        action,
+        Action::ToggleAux
+            | Action::ToggleAuxPinned(_)
+            | Action::ToggleLan
+            | Action::Details
+            | Action::Edit
+            | Action::CopyServerUri
+            | Action::Latency
+            | Action::Speed
+            | Action::DropUnavailable
+            | Action::Dedupe
+    )
+}
+
+/// Turn the raw tier on or off — the operation the `z` control and the `Zapret` view's Enter share.
+///
+/// `off` is decided by the caller because the two surfaces ask it differently: `z` means "whatever is
+/// live, stop it", while Enter in the view means "stop it *only* if the row under the cursor is the
+/// strategy running it" — otherwise Enter on a different strategy switches, rather than stops.
+///
+/// The caller refreshes first: whether the plane is live is a question for the engine, and this
+/// function must not decide it from a snapshot the caller did not just refresh.
+fn toggle_zapret(
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+    state: &mut UiState,
+    off: bool,
+) -> Result<(), neko_domain::PublicError> {
+    if off {
+        let snapshot = rt.block_on(client.zapret_disable())?;
+        state.zapret = snapshot;
+        state.set_flash("zapret disabled".into());
+    } else if state.tun_active() {
+        // The same conflict from the other side: TUN is steering, so confirm the switch.
+        state.modal = Some(ModalState::PlaneSwitch {
+            enable_zapret: true,
+        });
+    } else {
+        let Some(selector) = state.active_zapret_selector() else {
+            state.set_notice(
+                "no zapret strategies installed; import one with `nekotui zapret import`"
+                    .to_owned(),
+            );
+            return Ok(());
+        };
+        let outcome = rt.block_on(client.zapret_enable(&selector))?;
+        state.zapret = outcome.snapshot;
+        state.set_flash("zapret enabled".into());
+    }
+    Ok(())
+}
+
+/// Enter on a row of the `Zapret` view: activate the strategy under the cursor, switch to it when a
+/// different one is running, stop the plane when it is the one already running.
+fn zapret_row_select(
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+    state: &mut UiState,
+) -> Result<(), neko_domain::PublicError> {
+    refresh_zapret_state(client, rt, state);
+    let Some(strategy) = state
+        .zapret_cursor_pos()
+        .and_then(|position| state.zapret_row_at(position))
+    else {
+        state.set_notice("no strategies here; import one with `nekotui zapret import`".to_owned());
+        return Ok(());
+    };
+    let selected = strategy.id.to_string();
+    let running = state
+        .zapret
+        .active_strategy_id
+        .as_ref()
+        .is_some_and(|active| active.to_string() == selected);
+    // Off only when this very strategy is the one steering; otherwise this is an activation (or a
+    // switch to it), which `ZapretEngineSlot::start` handles by replacing the running configuration.
+    toggle_zapret(client, rt, state, state.zapret_active() && running)
+}
+
 fn perform_action(
     client: &Client,
     rt: &tokio::runtime::Handle,
@@ -295,8 +377,24 @@ fn perform_action(
     pending_import: &mut Option<PendingImport>,
     action: Action,
 ) -> Result<(), neko_domain::PublicError> {
+    // Inert while the `Zapret` view is current: these act on the *server* row under the cursor, and
+    // in that view the row under the cursor is a strategy while `cursor_id` points at a server the
+    // user cannot see. Firing one would act on an invisible row — the exact class of lie the "the UI
+    // must not claim a state it is not in" rule exists to prevent. Said out loud rather than dropped.
+    if state.zapret_view && is_server_row_action(action) {
+        state.set_notice(
+            "that acts on a server row · ] to go back to a server group first".to_owned(),
+        );
+        return Ok(());
+    }
     match action {
         Action::SelectConnect => {
+            // Enter in the `Zapret` view activates the strategy under the cursor (or stops it when
+            // it is the one already running) — the same operation the `z` control performs, one row
+            // further along.
+            if state.zapret_view {
+                return zapret_row_select(client, rt, state);
+            }
             let Some(id) = state.cursor_id else {
                 return Ok(());
             };
@@ -521,27 +619,8 @@ fn perform_action(
         }
         Action::Zapret => {
             refresh_zapret_state(client, rt, state);
-            if state.zapret_active() {
-                let snapshot = rt.block_on(client.zapret_disable())?;
-                state.zapret = snapshot;
-                state.set_flash("zapret disabled".into());
-            } else if state.tun_active() {
-                // The same conflict from the other side: TUN is steering, so confirm the switch.
-                state.modal = Some(ModalState::PlaneSwitch {
-                    enable_zapret: true,
-                });
-            } else {
-                let Some(selector) = state.active_zapret_selector() else {
-                    state.set_notice(
-                        "no zapret strategies installed; import one with `nekotui zapret import`"
-                            .to_owned(),
-                    );
-                    return Ok(());
-                };
-                let outcome = rt.block_on(client.zapret_enable(&selector))?;
-                state.zapret = outcome.snapshot;
-                state.set_flash("zapret enabled".into());
-            }
+            let off = state.zapret_active();
+            toggle_zapret(client, rt, state, off)?;
         }
         Action::Service => {
             let current = rt.block_on(client.service_status())?;
@@ -811,18 +890,63 @@ fn switch_group(
     state: &mut UiState,
     delta: isize,
 ) -> Result<(), neko_domain::PublicError> {
-    let Some(i) = state.current_group_index() else {
+    let total = state.group_count();
+    // The order walked by `[`/`]` is `GroupRef` — the virtual `Zapret` entry first, then every real
+    // group — so the count includes the virtual one even when `groups` is empty.
+    let next = match state.current_group_ref() {
+        Some(reference) => {
+            let i = state.group_ref_position(reference);
+            if delta < 0 {
+                i.saturating_sub(delta.unsigned_abs())
+            } else {
+                i.saturating_add(delta as usize).min(total - 1)
+            }
+        }
+        // No group is selected at all (a fresh install): land on the entry this direction asks for
+        // rather than refusing, because the virtual entry exists whether or not any real one does.
+        None if delta < 0 => total.saturating_sub(1),
+        None => 0,
+    };
+    switch_group_position(client, rt, state, next)
+}
+/// Move to a position in the [`crate::state::GroupRef`] order: `0` enters the virtual `Zapret` view
+/// (no API call — it is a view, not a selection), anything else selects that real group.
+fn switch_group_position(
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+    state: &mut UiState,
+    position: usize,
+) -> Result<(), neko_domain::PublicError> {
+    let Some(reference) = state.group_ref_at(position) else {
         return Ok(());
     };
-    if state.groups.is_empty() {
+    if reference == crate::state::GroupRef::Zapret {
+        enter_zapret_view(client, rt, state);
         return Ok(());
     }
-    let next = if delta < 0 {
-        i.saturating_sub(delta.unsigned_abs())
-    } else {
-        i.saturating_add(delta as usize).min(state.groups.len() - 1)
-    };
-    switch_group_index(client, rt, state, next)
+    switch_group_index(client, rt, state, position.saturating_sub(1))
+}
+/// Open the virtual `Zapret` view.
+///
+/// Deliberately *not* a `set_current_group` call: the virtual group has no `GroupId`, must not be
+/// written to `groups`, and must not disturb `status.current_group_id` — leaving the view therefore
+/// restores the server catalog with no round trip (`zapret-open-work.md` §4.2).
+fn enter_zapret_view(client: &Client, rt: &tokio::runtime::Handle, state: &mut UiState) {
+    refresh_zapret_state(client, rt, state);
+    if !state.zapret_view {
+        state.zapret_view = true;
+        state.focus = crate::state::FocusPanel::Servers;
+        // Land on the strategy that is already active, so the first Enter does the expected thing.
+        if state.zapret_cursor.is_none() {
+            let strategies = state.zapret_strategies();
+            state.zapret_cursor = strategies
+                .iter()
+                .find(|strategy| strategy.active)
+                .or_else(|| strategies.first())
+                .map(|strategy| strategy.id);
+        }
+        state.set_notice("Zapret strategies · Enter activates · ] leaves the group".to_owned());
+    }
 }
 fn switch_group_index(
     client: &Client,
@@ -835,6 +959,9 @@ fn switch_group_index(
     };
     let id = group.id;
     let c = rt.block_on(client.set_current_group(id))?;
+    // Any real-group selection ends the virtual view — it is a different table, and leaving it set
+    // would render servers under a `Zapret` header.
+    state.zapret_view = false;
     state.status.current_group_id = Some(id);
     state.status.current_group_revision = Some(c.revision);
     state.status.current_group_server_count = u32::try_from(c.total).unwrap_or(u32::MAX);

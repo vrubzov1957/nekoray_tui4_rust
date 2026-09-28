@@ -1642,12 +1642,31 @@ impl AppService {
             });
             return Ok(snapshot);
         }
-        tokio::task::spawn_blocking(move || neko_platform::service::perform(action))
-            .await
-            .map_err(|e| {
-                PublicError::new(ErrorCode::Internal, "service action task failed")
-                    .detail(e.to_string())
-            })?
+        let installing = action == ServiceAction::Install;
+        let mut snapshot =
+            tokio::task::spawn_blocking(move || neko_platform::service::perform(action))
+                .await
+                .map_err(|e| {
+                    PublicError::new(ErrorCode::Internal, "service action task failed")
+                        .detail(e.to_string())
+                })??;
+        // "Устанавливается и nekotuid, и zapretd" (ADR-0033 decision 5). `perform` above installs
+        // the user agent and nothing else; the `zapretd` job definitions are written **without**
+        // being loaded, because `zapretd` cannot come up before a strategy document exists — the
+        // first daemon-mode enable loads them.
+        //
+        // A failure here is reported, never raised: the service *is* installed, and refusing the
+        // whole operation over a zapret job the user may not have fetched would hide the half that
+        // worked. The engine is optional by construction (ADR-0031 decision 1), so "no engine" is
+        // the normal state of a default install.
+        if installing && let Err(error) = self.inner.runtime.zapret_install_jobs().await {
+            let note = format!("zapret service jobs not installed: {}", error.message);
+            snapshot.message = Some(match snapshot.message.take() {
+                Some(existing) => format!("{existing}; {note}"),
+                None => note,
+            });
+        }
+        Ok(snapshot)
     }
 
     pub async fn stop_runtime(&self) -> Result<RuntimeSnapshot, PublicError> {

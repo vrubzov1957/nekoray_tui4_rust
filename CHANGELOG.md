@@ -2,6 +2,122 @@
 
 ## Unreleased — iteration 12
 
+- **made `stop` actually stop, from any process, and turned it into a teardown.** This is the root of
+  two of the four user reports («`just zapret-stop` не помогает» and «демон zapretd остаётся
+  работать»). `Command::ZapretStop` matched "no in-memory slot" to `Ok(())`, and `zapret` is a
+  per-process field — so a *fresh* process, which is what every `just zapret-stop` and every second
+  TUI is, sent **no `stop` at all** and the daemon kept its datapath, straight contrary to
+  `ZapretdEngine::stop_inner`'s own "Always sent, even when `active` is `None`" comment, which only
+  ever held once a slot existed. It now reaches the daemon without one. Added
+  `Command::ZapretTeardown` / `RuntimeHandle::zapret_teardown` / `ZapretService::teardown`, which
+  adds the other half — `zapret_daemon::uninstall_steps`, booting both launchd jobs out and removing
+  both plists: that function existed, was tested, and had **no production caller at all** before this
+  (ADR-0033 decision 4);
+- **made the raw tier owned by whatever owns the runtime — embed by default, service on request**
+  (ADR-0033, which amends ADR-0029 rather than reversing it silently). `ZapretPlacement::{Embed,
+  Service}` is threaded `RuntimeManager::spawn` → `HostEngine::new` → `ZapretdEngine`: the TUI and
+  the CLI now default to **embed**, meaning `zapretd --foreground` as a child of the runtime on
+  **app-owned** `--data`/`--socket`/`--anchor` under `AppPaths` (anchor `nekotui-zapret-embed`), not
+  `/Library/...` or `/var/run/...`, reaped when the owner exits — reached through the same
+  `elevation::zapretd_foreground_command` / `authorize_macos_sudo` shape macOS TUN already uses, so
+  no new elevation mechanism was needed. `--no-wait` selects the service (only a service survives the
+  command) and `nekotuid` keeps the root `LaunchDaemon`, because a user agent cannot spawn a rooted
+  packet interceptor headlessly. Off macOS the placement is a no-op: `nfqws`/`winws` are already
+  runtime-owned children, so Linux and Windows need no daemon at all;
+- **taught the TUN exclusion to read the machine instead of the process** (ADR-0034, amending
+  ADR-0030's liveness input, not its conclusion). Both sides of `mutual_exclusion_error` were fed
+  in-process state (`plane.health.is_alive()`, `tun.is_some()`), which on macOS is exactly the wrong
+  authority — the daemon outlives the process, so a fresh TUI saw `plane = idle` while a rooted
+  interceptor was steering and enabling TUN went ahead: the reported «zapretd всё перехватывает».
+  The raw side now consults `ZapretCtlClient::status` → `status.running` (`raw_tier_is_live`), and
+  only when TUN is actually being requested, so a disable pays no round trip;
+- **gave the header a `z` control and the plane switch a modal** (ADR-0035, extending ADR-0031
+  decision 2, whose four missing links had all closed). `ControlKind::Zapret` sits between `TUN` and
+  `Service`, is painted `theme::PURPLE` whenever live **whatever the header's mode is** (the raw tier
+  is orthogonal to the port-owning planes, so borrowing the mode accent would say "this is how the
+  current mode is served" in exactly the state where that is false), and is bound `z`/`я` — `z` was
+  unbound. `zapret_active()` is `runtime_slot_ready(Zapret) || snapshot.status == Running`, both
+  sources because they answer different questions and can disagree in a window the user can be in.
+  Pressing `t` while zapret is live, or `z` while TUN is live, sets `ModalState::PlaneSwitch`:
+  confirm stops the plane holding the runtime and starts the other, `Esc` does nothing — the
+  symmetric D2 rule, and the backend still refuses coexistence underneath it;
+- **made "Install service" install both agents without autostarting either** (ADR-0033 decision 5).
+  `AppService::service_action(Install)` → `RuntimeHandle::zapret_install_jobs` →
+  `ZapretdEngine::install_jobs` writes **both** launchd job *definitions* and loads nothing, because
+  `zapretd` loads its strategy before it binds its socket and there is no strategy document yet — so
+  the first daemon-mode enable is what bootstraps, and that is exactly why `install_steps` and
+  `bootstrap_steps` are separate functions. It is split out as `job_install_steps()` so "what would
+  this authorize?" is answerable **without** authorizing: an engine whose plists are current, and an
+  embed engine, both return an empty plan and spend nothing. A failure is folded into
+  `ServiceSnapshot.message` rather than raised, because the service *is* installed and refusing it
+  over an optional engine would hide the half that worked. Off macOS the command answers `Ok(())`, so
+  the caller is the same code on every platform;
+- **gave embed mode a dead-man's switch and a mouth** — the `SIGKILL`-orphan problem, for which
+  macOS has no `PR_SET_PDEATHSIG`. Embed refuses a launchd guard *job* by construction, so the
+  one-shot `zapretd guard --data <app-owned> --anchor nekotui-zapret-embed` runs at embed start:
+  `elevation::zapretd_guard_command`, `sudo -n` on purpose, riding the sudo lease the spawn was
+  already buying so it costs no second password prompt, and best effort because it can only improve
+  on the state we found. The child's stderr is now **piped and drained for its whole life** into a
+  4 KB cap: reading it is what keeps a chatty daemon from blocking on a full pipe *and* what lets
+  `describe_embed_failure` report upstream's own reason ("another instance is running (pid N)") in
+  place of a socket timeout, with the manual remedy named. What is still uncovered — a *live* orphan
+  holding the instance lock — is reported rather than masked;
+- **`nekotui zapret status` now says which placement owns the tier**, which is the question the split
+  created: a `placement` line reading `service` / `embedded` / `none`, from the socket liveness of
+  both placements, with `placement_label` giving the service priority when both look present (upstream
+  `flock`s the instance, so at most one daemon is real and a stale embedded socket left by a
+  `SIGKILL`ed child must not be reported as the live one). The "not installed (installed on the first
+  enable)" line was corrected too — it claimed an enable installs the job, and an enable that stays
+  embedded never does;
+- **the virtual `Zapret` group is built, as a view in the navigation order rather than a `groups` row**
+  (ADR-0036). The navigation order became `enum GroupRef { Zapret, Real(usize) }` behind
+  `group_count`/`group_ref_at`/`group_ref_position`/`current_group_ref`, **derived** so the virtual
+  member cannot drift out of `groups` — `UiState::groups` is a `Vec<GroupSummary>` that ~60 call
+  sites index into, and fabricating one would mint a `GroupId` no row backs, which is the collision
+  §4.2 exists to prevent. The group itself is a view flag (`UiState::zapret_view`) plus its own
+  `zapret_cursor` and `zapret_viewport_start`: entering makes no API call, leaving restores the
+  server catalog with no round trip, `status.current_group_id` is never touched and nothing is
+  written to SQLite. `table::zapret_table` is a **sibling** of `server_table` (same viewport window,
+  cursor/marker columns and selection rule; columns `> * # strategy platforms tier test`), the group
+  bar keeps its `G:Zapret  i/n` shape and swaps the two fields a view has no answer for —
+  subscription and per-group traffic — for `engine: <status>`, `header_line` counts the table it is
+  showing, and `reducer::row_count()` gives both tables one set of bindings while
+  `is_server_row_action` makes server-row actions inert **and announced** inside the view (acting on
+  an invisible server row is the same class of lie the rest of this work exists to prevent). `Enter`
+  → `zapret_row_select` activates, switches (one `ZapretEngineSlot::start`, never stop-then-start)
+  or stops — and stops only when the cursor row *is* the strategy already running;
+- **ADR-0035 decision 4's interim selector now yields where the group can answer instead.**
+  `active_zapret_selector()` prefers the view's cursor while the view is current and keeps the old
+  "persisted active, else first" rule outside it (the bare `z` has no cursor to consult), with a
+  cursor pointing at a re-imported strategy — `zapret_insert` mints a fresh id — falling back rather
+  than being offered to the engine as a selector;
+- **two deliberate departures from `zapret-open-work.md` §4, recorded rather than taken quietly**
+  (ADR-0036 decision 2): the virtual entry is **always** in the navigation order, because presence
+  conditioned on liveness would make `[`/`]`, the group bar's `i/n` and the header counter move under
+  the user whenever the plane stopped; and therefore `z`-off does **not** make the group disappear or
+  hand focus to a neighbour, which is what §4 asks for. What `z`-off does do is tear the plane down
+  (`zapret_disable`, which sends `stop` on every stop);
+- **recorded the decisions instead of leaving them in a working file:** `ADR-0033`
+  (placement/lifecycle + `stop` = teardown, amending ADR-0029), `ADR-0034` (the exclusion's
+  liveness input and the confirmed switch, amending ADR-0030), `ADR-0035` (the header control and
+  the interim pick, extending ADR-0031) and `ADR-0036` (the virtual group), with
+  `docs/architecture/zapret-embed-tui-work-notes.md` carrying the root causes RC-1…RC-6, the
+  cross-platform lifecycle table and the per-slice log;
+- **stated what this round did *not* build:** the wedge watchdog of D4, the group-list badge, a
+  strategy details modal, the §13.3 SSE event for zapret changes (the TUI polls
+  `GET /v1/zapret/catalog` and `GET /v1/zapret/engine` until it exists), §4's focus handoff on
+  `z`-off, and the capture-window exposure of `zapret-open-work.md` §5.2 (still no fix chosen, by
+  design). The macOS embed spawn/reap/install path is **code-complete and unexecuted** — it needs
+  one privileged run on a real machine, and this host's tests deliberately never reach a password
+  prompt;
+- verified: `cargo fmt --check` clean; `cargo check --workspace --all-targets --locked` clean;
+  `cargo test --workspace` **551 passed / 0 failed / 1 ignored** (`neko-tui` 50, up from 34 — the
+  virtual-group cursor, order, bar and table tests; `neko-runtime` 215, `neko-platform` 49, `nekotui`
+  7, `zapret_slice` 3); `scripts/verify-static.py` 79 passed with its one pre-existing build-cache
+  failure; clippy's warning count unchanged, with every finding in code these slices did not touch.
+  `project.json`'s `untouchedCrates` no longer names `neko-tui`, and its `activeSlice` records this
+  work under `done`/`remaining`.
+
 - **answered the two steering questions with measurements rather than assurances, and found one real defect doing it.** *Does zapret coexist with the TUN?* No, by decision: `tun_and_raw_tier_are_mutually_exclusive()` returns `true` on every platform (ADR-0030), because the pinned upstream's `divert` transport refuses to start when a tunnel holds the IPv4 default route unless `--allow-vpn` accepts the breakage and `transport=auto` then falls back to the **proxy** transport, which cannot honour `fake`/`rst`/`seqovl` — and our own TUN profile compiles `auto_route: true`, so it *is* that case. The second half of the requirement holds by construction: with zapret off there is nothing of ours left on the packet path (`delete table inet nekotui-zapret` on Linux, a flushed anchor on macOS), so target traffic reaches the TUN through the TUN's own routing decision and nothing we install can divert it. *Does zapret stay out of SOCKS traffic?* **Only partly, and by luck**, which is the defect. `capture.rs`'s rule matches `dport` on the `postrouting` hook, so it steers every packet this host *sends* whose destination port is in the window — not only the flows the host initiates. Three consequences, none of which the existing tests could see (they assert only that the hook is `postrouting` and not `prerouting`/`input`, which is necessary and nowhere near sufficient):
   - **a reply to a local client is in scope whenever the client's source port is in the window**, because our reply is a locally-generated packet whose `dport` is the client's ephemeral port;
   - **the committed corpus makes that happen today, on UDP**: every one of the 22 strategies carries `udp = ["443", "19294-19344", "50000-50100", "12"]`, and `50000-50100` sits **inside the ephemeral range on both targets** (Linux 32768–60999, macOS 49152–65535), so a UDP reply to a local client whose source port lands there is handed to `nfqws` and desynced. A SOCKS5 `UDP ASSOCIATE` relay is squarely in that set;

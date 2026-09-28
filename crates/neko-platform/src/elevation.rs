@@ -845,6 +845,85 @@ pub fn zapretd_foreground_command(
     })
 }
 
+/// The `sudo -n --` argv that runs `zapretd guard` once: the embedded anchor's dead-man's switch.
+///
+/// Kept pure for the same reason as [`zapretd_foreground_args`]: the argv can be asserted without a
+/// password prompt.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::InvalidArgument`] for a relative `data_dir` or an anchor that is not a bare
+/// name — refused here rather than after the authorization.
+#[cfg(target_os = "macos")]
+fn zapretd_guard_args(
+    binary: &Path,
+    data_dir: &Path,
+    anchor: &str,
+) -> Result<Vec<String>, PublicError> {
+    if !binary.is_absolute() || !data_dir.is_absolute() {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "the zapretd embed paths must be absolute",
+        ));
+    }
+    if anchor.is_empty() || anchor.contains(['/', '\\']) {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "the zapretd anchor must be a bare pf anchor name",
+        ));
+    }
+    Ok(vec![
+        "-n".to_owned(),
+        "--".to_owned(),
+        binary.display().to_string(),
+        "guard".to_owned(),
+        "--data".to_owned(),
+        data_dir.display().to_string(),
+        "--anchor".to_owned(),
+        anchor.to_owned(),
+    ])
+}
+
+/// The privileged one-shot that flushes the embed anchor when no daemon owns it.
+///
+/// This is the other half of the embed lifecycle, and it exists because embed mode has no guard
+/// **job**: a `SIGKILL`ed runtime owner runs no drop handler, and macOS has no `PR_SET_PDEATHSIG`, so
+/// an embedded `zapretd` can die with its pf rules still installed — the black hole upstream's
+/// periodic guard job is written to bound. The engine therefore runs this once, immediately after
+/// the authorization it was already taking, so the flush costs no second prompt.
+///
+/// **No authorization is requested here.** It is `sudo -n` on purpose: the caller has just
+/// authorized (or already holds a live lease, which `authorize_macos_sudo` keeps refreshed), and a
+/// guard that prompted would be a second password prompt for a best-effort cleanup. If the lease is
+/// gone this fails immediately and harmlessly, and the caller treats it as best effort.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::InvalidArgument`] for unusable arguments, and
+/// [`ErrorCode::TunAuthorizationRequired`] when `/usr/bin/sudo` is missing.
+#[cfg(target_os = "macos")]
+pub fn zapretd_guard_command(
+    binary: &Path,
+    data_dir: &Path,
+    anchor: &str,
+) -> Result<ElevatedCommand, PublicError> {
+    let args = zapretd_guard_args(binary, data_dir, anchor)?;
+    let sudo = PathBuf::from("/usr/bin/sudo");
+    if !sudo.is_file() {
+        return Err(PublicError::new(
+            ErrorCode::TunAuthorizationRequired,
+            "flushing the zapret embed anchor requires /usr/bin/sudo",
+        ));
+    }
+    Ok(ElevatedCommand {
+        program: sudo,
+        args,
+        env: BTreeMap::new(),
+        readiness_timeout_secs: 0,
+        process_privileged: true,
+    })
+}
+
 /// Off macOS the raw-tier engine is not a daemon, so there is no foreground daemon to start.
 ///
 /// Defined on every platform so the engine supervisor compiles everywhere and the platform
@@ -865,6 +944,25 @@ pub fn zapretd_foreground_command(
     Err(PublicError::new(
         ErrorCode::UnsupportedEnvironment,
         "the zapretd foreground daemon exists only on macOS; this platform runs its own raw-tier binary as a child",
+    ))
+}
+
+/// Off macOS there is no pf anchor to flush, so there is no guard to run.
+///
+/// Defined on every platform for the same reason as [`zapretd_foreground_command`].
+///
+/// # Errors
+///
+/// Always [`ErrorCode::UnsupportedEnvironment`].
+#[cfg(not(target_os = "macos"))]
+pub fn zapretd_guard_command(
+    _binary: &Path,
+    _data_dir: &Path,
+    _anchor: &str,
+) -> Result<ElevatedCommand, PublicError> {
+    Err(PublicError::new(
+        ErrorCode::UnsupportedEnvironment,
+        "the zapretd anchor guard exists only on macOS; this platform runs its own raw-tier binary as a child",
     ))
 }
 
@@ -1195,6 +1293,50 @@ mod macos_tests {
         assert_eq!(error.code, ErrorCode::InvalidArgument);
         let error = zapretd_foreground_args(Path::new("zapretd"), data, socket, "anchor", "ok")
             .expect_err("must refuse");
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn the_guard_argv_is_one_shot_and_app_owned() {
+        // The embed dead-man's switch: `guard` is a one-shot flush, it takes the same app-owned
+        // `--data` as the daemon it guards (so it finds *our* instance lock), and it is `sudo -n` —
+        // a best-effort cleanup must never ask for a password a second time.
+        let args = zapretd_guard_args(
+            Path::new("/opt/nekotui/bin/zapretd"),
+            Path::new("/home/u/.nekotui/zapretd-data"),
+            "nekotui-zapret-embed",
+        )
+        .expect("a usable argv");
+        assert_eq!(args[0], "-n", "no second authorization prompt");
+        assert_eq!(args[1], "--");
+        assert_eq!(args[3], "guard");
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--data", "/home/u/.nekotui/zapretd-data"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--anchor", "nekotui-zapret-embed"])
+        );
+        assert!(
+            !args.iter().any(|a| a == "--foreground"),
+            "guard is not a daemon"
+        );
+    }
+
+    #[test]
+    fn a_guard_with_an_unusable_anchor_or_path_is_refused() {
+        let binary = Path::new("/opt/nekotui/bin/zapretd");
+        let data = Path::new("/data");
+        for anchor in ["a/b", ""] {
+            let error = zapretd_guard_args(binary, data, anchor).expect_err("must refuse");
+            assert_eq!(error.code, ErrorCode::InvalidArgument, "{anchor:?}");
+        }
+        let error =
+            zapretd_guard_args(Path::new("zapretd"), data, "anchor").expect_err("must refuse");
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        let error =
+            zapretd_guard_args(binary, Path::new("data"), "anchor").expect_err("must refuse");
         assert_eq!(error.code, ErrorCode::InvalidArgument);
     }
 

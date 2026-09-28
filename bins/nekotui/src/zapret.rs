@@ -204,7 +204,7 @@ async fn status(paths: &AppPaths, root: &Path) -> Result<()> {
             resolved = Some(info.path.clone());
         }
     }
-    daemon_status(resolved.as_deref());
+    placement_status(paths, resolved.as_deref());
     let service = read_only(paths)?;
     print_catalog(&service).await?;
     let snapshot = service
@@ -216,17 +216,30 @@ async fn status(paths: &AppPaths, root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The macOS daemon's own state, or a note that this platform has no daemon.
+/// What owns the raw tier on this machine, and on which of the two placements.
+///
+/// This is the question `status` exists to answer after ADR-0033 split the lifecycle, because the two
+/// placements have different owners and therefore different “what do I do about it” answers: an
+/// embedded daemon belongs to a running TUI or CLI and dies with it, an installed service belongs to
+/// launchd and outlives everything. Reporting only one of them would make the other invisible.
 ///
 /// `resolved` is the engine this build resolved, when it resolved one, and it is what makes the
-/// report answer the question a developer on this machine actually has: the daemon's locations are
+/// report answer the question a developer on this machine actually has: the service's locations are
 /// **fixed system paths**, shared with a packaged installation, so the job on this machine may have
 /// been installed by a different build. Saying which program the job runs is the difference between
 /// "the daemon is installed" and "the daemon *I* installed is the one here".
-fn daemon_status(resolved: Option<&Path>) {
+fn placement_status(paths: &AppPaths, resolved: Option<&Path>) {
     if !cfg!(target_os = "macos") {
+        // Not a gap: the other platforms have no daemon to report on, and the line says why so the
+        // absence reads as a design rather than as a missing feature.
+        println!(
+            "  placement embedded (this platform has no daemon; the engine is a child of the \
+             runtime that started it)"
+        );
         return;
     }
+    let embedded_socket = paths.zapret_embed_socket();
+    let embedded_live = neko_platform::zapret_daemon::socket_is_listening(&embedded_socket);
     let paths = match neko_platform::zapret_daemon::ZapretSystemPaths::resolve() {
         Ok(paths) => paths,
         Err(error) => {
@@ -234,9 +247,19 @@ fn daemon_status(resolved: Option<&Path>) {
             return;
         }
     };
-    match neko_platform::zapret_daemon::status(&paths) {
+    let service = neko_platform::zapret_daemon::status(&paths);
+    println!("  placement {}", placement_label(service, embedded_live));
+    if embedded_live {
+        println!("            embedded socket: {}", embedded_socket.display());
+    }
+    match service {
         neko_platform::zapret_daemon::DaemonStatus::NotInstalled => {
-            println!("  daemon   not installed (installed on the first enable)");
+            // Service placement only: an enable that stays embedded never installs this, and this
+            // line used to claim the first enable did.
+            println!(
+                "  daemon   not installed (installed by \"Install service\", or by an enable that \
+                 asks for the service)"
+            );
             return;
         }
         neko_platform::zapret_daemon::DaemonStatus::Installed { running } => {
@@ -282,6 +305,36 @@ fn daemon_status(resolved: Option<&Path>) {
         // Not a failure: a plist that is absent, unreadable or not one of ours answers nothing, and
         // reporting that as a match would be the one wrong answer here.
         None => println!("           job runs: unknown (the plist carries no readable Program)"),
+    }
+}
+
+/// The placement that owns the raw tier right now, named for the report.
+///
+/// The service wins over the embedded socket when both look present: upstream takes an `flock` on the
+/// instance lock, so at most one daemon is real, and a socket left behind by a `SIGKILL`ed embedded
+/// child must not be reported as the live placement while an installed service is answering.
+fn placement_label(
+    service: neko_platform::zapret_daemon::DaemonStatus,
+    embedded_live: bool,
+) -> &'static str {
+    match service {
+        neko_platform::zapret_daemon::DaemonStatus::Installed { running: true } => {
+            "service (the installed system daemon is answering)"
+        }
+        neko_platform::zapret_daemon::DaemonStatus::Installed { running: false }
+            if embedded_live =>
+        {
+            "embedded (a running runtime owns it; the installed job is not answering)"
+        }
+        neko_platform::zapret_daemon::DaemonStatus::Installed { running: false } => {
+            "service (installed, not answering)"
+        }
+        neko_platform::zapret_daemon::DaemonStatus::NotInstalled if embedded_live => {
+            "embedded (a running runtime owns it; no service is installed)"
+        }
+        neko_platform::zapret_daemon::DaemonStatus::NotInstalled => {
+            "none (no daemon installed and none embedded)"
+        }
     }
 }
 
@@ -954,6 +1007,38 @@ mod tests {
         ] {
             assert!(!outcome_name(outcome).is_empty());
         }
+    }
+
+    /// The placement line distinguishes what `status` used to conflate.
+    ///
+    /// The states have to stay distinct because each sends the reader somewhere different: an
+    /// answering service is launchd's, an embedded socket is a running TUI's, and "none" is the
+    /// default state ADR-0033 makes peaceful.
+    #[test]
+    fn the_placement_line_names_the_owner() {
+        use neko_platform::zapret_daemon::DaemonStatus;
+        assert!(
+            placement_label(DaemonStatus::Installed { running: true }, false)
+                .starts_with("service")
+        );
+        // Both present: the service is the one that is really steering, because the instance lock
+        // allows only one daemon and a stale embedded socket outlives a `SIGKILL`ed child.
+        assert!(
+            placement_label(DaemonStatus::Installed { running: true }, true).starts_with("service")
+        );
+        assert!(
+            placement_label(DaemonStatus::Installed { running: false }, true)
+                .starts_with("embedded")
+        );
+        assert!(
+            placement_label(DaemonStatus::NotInstalled, true).starts_with("embedded"),
+            "an embedded daemon with no service installed is the default state"
+        );
+        assert!(placement_label(DaemonStatus::NotInstalled, false).starts_with("none"));
+        assert!(
+            placement_label(DaemonStatus::Installed { running: false }, false)
+                .starts_with("service")
+        );
     }
 
     /// The daemon report only claims the installed job is this build's when it can confirm it.

@@ -83,8 +83,10 @@ use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Arc, Mutex},
     time::Duration,
 };
+use tokio::process::ChildStderr;
 
 /// The file name of the staged document inside the strategy's run directory.
 ///
@@ -279,6 +281,8 @@ impl ZapretdEngine {
 
     /// Spawn `zapretd --foreground` and wait for its control socket.
     async fn spawn_child(&mut self) -> Result<(), PublicError> {
+        // Building the command first is what takes the single authorization (it refreshes the sudo
+        // lease), so the guard below can ride on it with plain `sudo -n` and cost no second prompt.
         let command = elevation::zapretd_foreground_command(
             &self.binary,
             &self.paths.data_dir,
@@ -287,17 +291,24 @@ impl ZapretdEngine {
             STRATEGY_NAME,
             &self.runtime_dir,
         )?;
+        // Before the child exists: if a previous embed child was SIGKILLed with its pf rules loaded,
+        // flushing them here is the difference between a clean bring-up and a stale port window.
+        self.flush_orphaned_anchor().await;
         tracing::info!(
             target: "zapret_engine",
             socket = %self.paths.socket_path.display(),
             "starting the embedded zapret daemon"
         );
-        let child = tokio::process::Command::new(&command.program)
+        let mut child = tokio::process::Command::new(&command.program)
             .args(&command.args)
             .envs(&command.env)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            // Piped, and drained immediately for the whole life of the child: a daemon that logs to
+            // stderr with nobody reading the pipe blocks once the kernel buffer fills, so the pipe
+            // has to be consumed while the child runs — and consuming it is what lets a child that
+            // dies explain itself instead of leaving us to time out and blame the socket.
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|error| {
                 PublicError::new(
@@ -306,8 +317,80 @@ impl ZapretdEngine {
                 )
                 .detail(format!("{}: {error}", command.program.display()))
             })?;
+        let stderr_sink = Arc::new(Mutex::new(String::new()));
+        drain_child_stderr(child.stderr.take(), Arc::clone(&stderr_sink));
         self.child = Some(child);
-        self.await_socket().await
+        if let Err(error) = self.await_socket().await {
+            return Err(describe_embed_failure(
+                error,
+                &stderr_sink,
+                self.paths.anchor,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Flush the embed anchor if a `SIGKILL`ed embed child left rules in it — best effort.
+    ///
+    /// This is the embed-mode replacement for the guard **job** upstream installs with the service:
+    /// macOS has no `PR_SET_PDEATHSIG` and a process killed with `SIGKILL` runs no drop handler, so an
+    /// embedded `zapretd` can die with its pf rules still installed. The job cannot exist here (it
+    /// would be a launchd job, which embed mode refuses by construction), so the dead-man's switch is
+    /// this one shot, run while we already hold a sudo lease.
+    ///
+    /// Nothing here can fail the start: upstream's `guard` deliberately does nothing when a daemon
+    /// holds the instance lock (an *alive* orphan is a live daemon, not a black hole) and answers
+    /// success when there is nothing to flush. A refusal — a stale lease, a missing binary — is logged
+    /// rather than raised, because the alternative is refusing to start the raw tier over a cleanup
+    /// that is only ever an improvement over the state we found.
+    async fn flush_orphaned_anchor(&self) {
+        let command = match elevation::zapretd_guard_command(
+            &self.binary,
+            &self.paths.data_dir,
+            self.paths.anchor,
+        ) {
+            Ok(command) => command,
+            Err(error) => {
+                tracing::debug!(
+                    target: "zapret_engine",
+                    message = %error.message,
+                    "not flushing the embed anchor: the guard command is unavailable"
+                );
+                return;
+            }
+        };
+        let outcome = tokio::process::Command::new(&command.program)
+            .args(&command.args)
+            .envs(&command.env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        match outcome {
+            Ok(status) if status.success() => {
+                tracing::debug!(
+                    target: "zapret_engine",
+                    anchor = %self.paths.anchor,
+                    "the embed anchor guard found nothing to undo (or undid it)"
+                );
+            }
+            Ok(status) => {
+                tracing::warn!(
+                    target: "zapret_engine",
+                    anchor = %self.paths.anchor,
+                    status = %status,
+                    "the embed anchor guard reported a failure; a stale anchor may survive"
+                );
+            }
+            Err(error) => {
+                tracing::debug!(
+                    target: "zapret_engine",
+                    message = %error,
+                    "the embed anchor guard could not run"
+                );
+            }
+        }
     }
 
     /// Put the strategy's files where the document says they are, and render the document.
@@ -407,6 +490,82 @@ impl ZapretdEngine {
             steps.extend(zapret_daemon::bootstrap_steps(&self.paths, false));
         }
         Ok(steps)
+    }
+
+    /// Install the service's two launchd job **definitions**, and load nothing.
+    ///
+    /// The other half of "Install service" (ADR-0033 decision 5): the user's "устанавливается и
+    /// nekotuid, и zapretd" has to be split into two steps, and the split is forced rather than
+    /// chosen — `Daemon.Run` loads the active strategy *before* it binds the control socket, so a job
+    /// bootstrapped at install time has no document to load and restarts in a throttle loop with no
+    /// socket. The files can be in place as soon as the service is asked for; the **job** is
+    /// bootstrapped by the first daemon-mode enable, which is when a strategy document first exists.
+    ///
+    /// So this is [`Self::repair_steps`]' plist half and nothing else: no document, no
+    /// `launchctl bootstrap`. It is also the half that is allowed to be idempotent — a second install
+    /// that finds both plists byte-identical to what this build renders spends no authorization at
+    /// all, which is the property that makes "Install service" affordable to press while the engine
+    /// is already current.
+    ///
+    /// # Errors
+    ///
+    /// Whatever rendering the plists or the privileged copy reports. An embed placement returns
+    /// `Ok(())` without touching anything: embed installs no job by construction (ADR-0033 decision
+    /// 2), and a system path write here would be exactly the autostart embed mode exists to avoid.
+    pub fn install_jobs(&self) -> Result<(), PublicError> {
+        let steps = self.job_install_steps()?;
+        if steps.is_empty() {
+            tracing::debug!(
+                target: "zapret_engine",
+                "the zapret service job definitions are already what this build renders"
+            );
+            return Ok(());
+        }
+        let commands = elevation::zapret_daemon_commands(
+            &steps,
+            &self.runtime_dir,
+            "install the zapret service jobs",
+        )?;
+        tracing::info!(
+            target: "zapret_engine",
+            "installing the zapret service job definitions"
+        );
+        for command in &commands {
+            run_elevated(command)?;
+        }
+        Ok(())
+    }
+
+    /// The privileged steps [`Self::install_jobs`] would run, empty when there is nothing to do.
+    ///
+    /// Split out so "what would this authorize?" is answerable without authorizing: the whole point
+    /// of the branch below is that an engine which finds both plists current, or an embed engine
+    /// which has no plists to write, spends **no** authorization at all — and a test can only assert
+    /// that if the decision is a function rather than a side effect.
+    ///
+    /// # Errors
+    ///
+    /// Whatever rendering the plists or comparing them reports.
+    fn job_install_steps(&self) -> Result<Vec<DaemonStep>, PublicError> {
+        if self.placement != ZapretPlacement::Service {
+            return Ok(Vec::new());
+        }
+        let daemon_plist = self.run_dir.join(STAGED_DAEMON_PLIST);
+        let guard_plist = self.run_dir.join(STAGED_GUARD_PLIST);
+        write_file(
+            &daemon_plist,
+            zapret_daemon::daemon_plist_xml(&self.binary, &self.paths)?.as_bytes(),
+        )?;
+        write_file(
+            &guard_plist,
+            zapret_daemon::guard_plist_xml(&self.binary, &self.paths)?.as_bytes(),
+        )?;
+        if same_file(&daemon_plist, &self.paths.plist_path)?
+            && same_file(&guard_plist, &self.paths.guard_plist_path())?
+        {
+            return Ok(Vec::new());
+        }
+        zapret_daemon::install_steps(&self.binary, &self.paths, &daemon_plist, &guard_plist)
     }
 
     /// Wait for a freshly loaded job to bind its socket.
@@ -677,6 +836,78 @@ async fn run_privileged_kill(pid: u32, signal: &str) -> Result<(), PublicError> 
 #[allow(clippy::unused_async)]
 async fn run_privileged_kill(_pid: u32, _signal: &str) -> Result<(), PublicError> {
     Ok(())
+}
+
+/// How much of an embed child's stderr is kept for diagnostics.
+///
+/// Bounded, and keeping the **first** bytes rather than the last: upstream prints its reason on the
+/// first line ("another instance is running (pid N)", a refused pf rule, a document it could not
+/// load), and a failure that already wrote four kilobytes is one whose reason has come and gone.
+const STDERR_CAP: usize = 4096;
+
+/// Consume an embed child's stderr for as long as it lives, into a bounded shared buffer.
+///
+/// The pipe is drained rather than read-on-demand for a reason that is easy to miss: a daemon that
+/// logs to stderr and has nobody reading it **blocks** the moment the kernel's pipe buffer fills. So
+/// the diagnostic and the anti-hang are the same code — reading the pipe is what keeps the child
+/// running and what makes its last words available when the socket never comes up.
+fn drain_child_stderr(pipe: Option<ChildStderr>, sink: Arc<Mutex<String>>) {
+    let Some(mut pipe) = pipe else {
+        return;
+    };
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut chunk = [0_u8; 1024];
+        loop {
+            match pipe.read(&mut chunk).await {
+                // End of stream, or a pipe we can no longer read: the child is gone.
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    // Continue reading even past the cap, so a chatty child stays unstuck; only the
+                    // sink stops growing.
+                    let Ok(mut guard) = sink.lock() else {
+                        break;
+                    };
+                    if guard.len() < STDERR_CAP {
+                        let taken = read.min(STDERR_CAP - guard.len());
+                        guard.push_str(&String::from_utf8_lossy(&chunk[..taken]));
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Turn a failed bring-up into the reason the child gave, when it gave one.
+///
+/// A timeout is a truthful report of the observation and a useless one: it says the socket never
+/// appeared and not why. The original error is returned unchanged whenever the child is still alive
+/// or said nothing — then the socket really is late rather than impossible — so this can only ever
+/// *add* the diagnosis.
+fn describe_embed_failure(error: PublicError, sink: &Mutex<String>, anchor: &str) -> PublicError {
+    let reason = sink
+        .lock()
+        .map(|buffer| buffer.clone())
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if reason.is_empty() {
+        return error;
+    }
+    tracing::warn!(
+        target: "zapret_engine",
+        reason = %reason,
+        "the embedded zapret daemon exited before it bound its control socket"
+    );
+    PublicError::new(
+        ErrorCode::ExternalProcessFailed,
+        "the embedded zapret daemon exited before it bound its control socket",
+    )
+    .detail(format!(
+        "{}; if a previous embedded daemon outlived a killed runtime, stop it with `sudo \
+         pfctl -a {anchor} -F all` if the port window is still black",
+        reason.replace('\n', " ")
+    ))
 }
 
 /// Run one elevated step to completion, reporting its own stderr on failure.
@@ -1138,14 +1369,102 @@ mod tests {
     /// password. Every test below either refuses during validation or fails while staging the
     /// assets, both of which happen first.
     fn engine(paths: &ZapretSystemPaths) -> ZapretdEngine {
+        engine_in(paths, ZapretPlacement::Service)
+    }
+
+    /// [`engine`] with the placement chosen, because the placement is what the two tests below are
+    /// about.
+    fn engine_in(paths: &ZapretSystemPaths, placement: ZapretPlacement) -> ZapretdEngine {
         ZapretdEngine::new(
             "/usr/local/libexec/nekotui-zapretd",
             &paths.data_dir,
             paths.data_dir.join("run"),
             paths.data_dir.join("assets"),
             paths.clone(),
-            ZapretPlacement::Service,
+            placement,
         )
         .expect("an absolute binary")
+    }
+
+    /// Embed mode installs no job at all (ADR-0033 decision 2).
+    ///
+    /// This is the property that keeps "Install service" from turning the engine a TUI owns into
+    /// something that outlives the TUI: an embed engine asked to install the service does nothing —
+    /// no staged definition, no system path, no authorization. It asserts the *absence* of files
+    /// rather than a return value, because the failure this guards against is a write.
+    #[test]
+    fn an_embed_engine_installs_no_job_definition() {
+        let paths = ZapretSystemPaths::embedded_in(&scratch("embed-install"));
+        let engine = engine_in(&paths, ZapretPlacement::Embed);
+        assert!(
+            engine
+                .job_install_steps()
+                .expect("there is nothing to render")
+                .is_empty()
+        );
+        assert!(
+            !paths
+                .data_dir
+                .join("run")
+                .join(STAGED_DAEMON_PLIST)
+                .exists(),
+            "an embed engine renders no launchd definition"
+        );
+        assert!(!paths.data_dir.join("run").join(STAGED_GUARD_PLIST).exists());
+    }
+
+    /// "Install service" writes both job definitions and loads neither (ADR-0033 decision 5).
+    ///
+    /// The split is the decision: `zapretd` loads its active strategy *before* it binds its socket,
+    /// so a job bootstrapped by the installer — with no strategy document in existence yet — could
+    /// not come up and would be restarted in a throttle loop. So the installer's plan must contain
+    /// the two copies and nothing that loads them, and a second install whose definitions are
+    /// already current must contain nothing at all (which is what spares it an authorization).
+    ///
+    /// The steps are read rather than run, as the fixture above requires: running them is the one
+    /// thing a test must never do here, because that is where the password prompt lives.
+    #[test]
+    fn installing_the_service_writes_the_job_definitions_and_loads_nothing() {
+        let paths = temp_paths("service-install");
+        let engine = engine_in(&paths, ZapretPlacement::Service);
+        let steps = engine.job_install_steps().expect("the plists render");
+        assert!(
+            steps
+                .iter()
+                .any(|step| step.what == "install the daemon job definition"),
+            "the daemon definition is installed"
+        );
+        assert!(
+            steps
+                .iter()
+                .any(|step| step.what == "install the anchor-guard job definition"),
+            "the anchor guard goes with it"
+        );
+        assert!(
+            steps.iter().all(|step| step.what != BOOTSTRAP_STEP),
+            "the job is bootstrapped by the first daemon-mode enable, never by the installer"
+        );
+
+        // Put exactly this build's definitions where launchd would read them. The second install
+        // then has nothing to do — the branch that makes "Install service" free to press again.
+        let staged_daemon = paths.data_dir.join("run").join(STAGED_DAEMON_PLIST);
+        let staged_guard = paths.data_dir.join("run").join(STAGED_GUARD_PLIST);
+        write_file(
+            &paths.plist_path,
+            &std::fs::read(&staged_daemon).expect("the staged daemon definition"),
+        )
+        .expect("install the definition we just rendered");
+        write_file(
+            &paths.guard_plist_path(),
+            &std::fs::read(&staged_guard).expect("the staged guard definition"),
+        )
+        .expect("install the definition we just rendered");
+        assert!(
+            engine
+                .job_install_steps()
+                .expect("re-render the same bytes")
+                .is_empty(),
+            "definitions that are already current cost no authorization"
+        );
     }
 }

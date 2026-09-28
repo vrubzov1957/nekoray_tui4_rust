@@ -51,8 +51,9 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
         Action::PageDown => move_cursor(state, row_delta(rows.servers), rows.servers),
         Action::Home => set_pos(state, 0, rows.servers),
         Action::End => {
-            if !state.catalog.projection.is_empty() {
-                set_pos(state, state.catalog.projection.len() - 1, rows.servers);
+            let len = row_count(state);
+            if len > 0 {
+                set_pos(state, len - 1, rows.servers);
             }
         }
         Action::Graph => {
@@ -76,7 +77,7 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
             };
             state.catalog.rebuild_projection(state.sort);
             if let Some(pos) = state.catalog.cursor_pos(state.cursor_id) {
-                ensure_visible(state, pos, rows.servers);
+                ensure_visible(&mut state.viewport_start, pos, rows.servers);
             }
         }
         Action::AddServers => {
@@ -116,13 +117,28 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
 }
 
 fn move_cursor(s: &mut UiState, delta: isize, rows: usize) {
-    let len = s.catalog.projection.len();
+    let len = row_count(s);
     if len == 0 {
         return;
     }
-    let cur = s.catalog.cursor_pos(s.cursor_id).unwrap_or(0);
+    let cur = if s.zapret_view {
+        s.zapret_cursor_pos().unwrap_or(0)
+    } else {
+        s.catalog.cursor_pos(s.cursor_id).unwrap_or(0)
+    };
     let next = wrap_index(cur, len, delta);
     set_pos(s, next, rows);
+}
+
+/// How many rows the main table is showing: the `Zapret` view's strategies, or the server
+/// projection. One function so every cursor rule below counts the table the user is actually on —
+/// the two views have separate cursors and separate viewports, but one set of key bindings.
+fn row_count(s: &UiState) -> usize {
+    if s.zapret_view {
+        s.zapret_strategies().len()
+    } else {
+        s.catalog.projection.len()
+    }
 }
 
 fn row_delta(rows: usize) -> isize {
@@ -174,14 +190,21 @@ fn wrap_index(current: usize, len: usize, delta: isize) -> usize {
     }
 }
 fn set_pos(s: &mut UiState, pos: usize, rows: usize) {
+    if s.zapret_view {
+        // The strategy cursor, and *its* viewport: the server cursor and its window are left alone
+        // so that leaving the view returns to exactly the row the user was on.
+        s.zapret_cursor = s.zapret_row_at(pos).map(|strategy| strategy.id);
+        ensure_visible(&mut s.zapret_viewport_start, pos, rows);
+        return;
+    }
     s.cursor_id = s.catalog.row_by_projection(pos).map(|r| r.id);
-    ensure_visible(s, pos, rows);
+    ensure_visible(&mut s.viewport_start, pos, rows);
 }
-fn ensure_visible(s: &mut UiState, pos: usize, rows: usize) {
-    if pos < s.viewport_start {
-        s.viewport_start = pos;
-    } else if rows > 0 && pos >= s.viewport_start + rows {
-        s.viewport_start = pos + 1 - rows;
+fn ensure_visible(viewport: &mut usize, pos: usize, rows: usize) {
+    if pos < *viewport {
+        *viewport = pos;
+    } else if rows > 0 && pos >= *viewport + rows {
+        *viewport = pos + 1 - rows;
     }
 }
 
@@ -202,5 +225,89 @@ mod tests {
         assert_eq!(max_log_scroll(100, 18), 82);
         assert_eq!(max_log_scroll(10, 18), 0);
         assert_eq!(max_log_scroll(0, 18), 0);
+    }
+}
+
+#[cfg(test)]
+mod zapret_view_cursor_tests {
+    use super::*;
+    use crate::state::{test_state, test_zapret_catalog};
+    use neko_domain::ServerId;
+
+    fn view_state() -> UiState {
+        let mut state = test_state();
+        state.zapret_catalog = test_zapret_catalog(&[("a", false), ("b", false), ("c", true)]);
+        state.zapret_view = true;
+        state.zapret_cursor = Some(state.zapret_strategies()[0].id);
+        state.cursor_id = Some(ServerId::new());
+        state
+    }
+
+    const ROWS: NavigationRows = NavigationRows { servers: 5, log: 5 };
+
+    /// The two tables have two cursors: moving in the `Zapret` view must not move the server cursor
+    /// that is parked underneath it, or leaving the view would silently change where the user was.
+    #[test]
+    fn the_view_moves_its_own_cursor_and_leaves_the_server_cursor_alone() {
+        let mut state = view_state();
+        let server_cursor = state.cursor_id;
+
+        reduce_local(&mut state, Action::Down, ROWS);
+        assert_eq!(state.zapret_cursor_pos(), Some(1));
+        assert_eq!(state.cursor_id, server_cursor);
+
+        reduce_local(&mut state, Action::Up, ROWS);
+        assert_eq!(state.zapret_cursor_pos(), Some(0));
+
+        reduce_local(&mut state, Action::Up, ROWS);
+        assert_eq!(
+            state.zapret_cursor_pos(),
+            Some(2),
+            "wraps, like the server table"
+        );
+        assert_eq!(state.cursor_id, server_cursor);
+    }
+
+    /// Home/End are bounded by the strategies, not by the server projection — which is empty here.
+    #[test]
+    fn home_and_end_are_bounded_by_the_strategies() {
+        let mut state = view_state();
+        reduce_local(&mut state, Action::End, ROWS);
+        assert_eq!(state.zapret_cursor_pos(), Some(2));
+        reduce_local(&mut state, Action::Home, ROWS);
+        assert_eq!(state.zapret_cursor_pos(), Some(0));
+        assert_eq!(state.zapret_viewport_start, 0);
+    }
+
+    /// Page keys count the same rows as the arrow keys.
+    #[test]
+    fn paging_counts_strategies() {
+        let mut state = view_state();
+        reduce_local(&mut state, Action::PageDown, ROWS);
+        assert_eq!(state.zapret_cursor_pos(), Some(2));
+        reduce_local(&mut state, Action::PageUp, ROWS);
+        assert_eq!(state.zapret_cursor_pos(), Some(0));
+    }
+
+    /// The same bindings outside the view still drive the server table.
+    #[test]
+    fn the_server_table_keeps_its_own_cursor_outside_the_view() {
+        let mut state = test_state();
+        state.cursor_id = None;
+        state.zapret_catalog = test_zapret_catalog(&[("a", false)]);
+        reduce_local(&mut state, Action::Down, ROWS);
+        assert_eq!(state.zapret_cursor_pos(), None, "no cursor is taken up");
+        assert_eq!(state.zapret_viewport_start, 0);
+    }
+
+    /// A view with nothing in it must not panic or move anywhere: an empty catalog is the state a
+    /// fresh install is in, and Enter then reports it rather than guessing.
+    #[test]
+    fn an_empty_view_has_nowhere_to_move() {
+        let mut state = test_state();
+        state.zapret_view = true;
+        reduce_local(&mut state, Action::Down, ROWS);
+        reduce_local(&mut state, Action::End, ROWS);
+        assert_eq!(state.zapret_cursor, None);
     }
 }

@@ -18,6 +18,19 @@ pub enum FocusPanel {
     Servers,
     Log,
 }
+
+/// An entry of the main table's navigation order.
+///
+/// The virtual member is a *reference*, not a row: it never becomes a [`GroupSummary`], is never
+/// written to `catalog-v1.sqlite3`, and carries no `GroupId` (`zapret-open-work.md` §4.2,
+/// ADR-0035).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupRef {
+    /// The virtual `Zapret` group: strategies, not servers.
+    Zapret,
+    /// A real group, by index into [`UiState::groups`].
+    Real(usize),
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphMode {
     Off,
@@ -331,6 +344,21 @@ pub struct UiState {
     pub focus: FocusPanel,
     pub cursor_id: Option<ServerId>,
     pub viewport_start: usize,
+    /// Whether the main table is showing the **virtual** `Zapret` group instead of a real group.
+    ///
+    /// TUI-local and never persisted: the virtual group is a view over `zapret_catalog` + the engine
+    /// snapshot, not a row in `groups`, so `status.current_group_id` is left exactly as it was —
+    /// leaving the view restores the server catalog with no API call and no fabricated `GroupId`
+    /// (`zapret-open-work.md` §4.2).
+    pub zapret_view: bool,
+    /// The cursor inside the `Zapret` view, as the strategy it is on.
+    ///
+    /// Separate from [`Self::cursor_id`] on purpose: the two cursors describe different tables, and
+    /// overwriting the server cursor with a strategy id would move the user's place in the real
+    /// group every time they glanced at the zapret strategies.
+    pub zapret_cursor: Option<neko_domain::ZapretStrategyId>,
+    /// The window into the `Zapret` view's rows — [`Self::viewport_start`]'s counterpart.
+    pub zapret_viewport_start: usize,
     pub sort: ServerSort,
     pub selected_id: Option<ServerId>,
     pub runtime: RuntimeSnapshot,
@@ -379,6 +407,9 @@ impl UiState {
             focus: FocusPanel::Servers,
             cursor_id: cursor,
             viewport_start: 0,
+            zapret_view: false,
+            zapret_cursor: None,
+            zapret_viewport_start: 0,
             sort: ServerSort::Original,
             selected_id: b.status.selected_primary_server_id,
             runtime: b.status.runtime,
@@ -445,6 +476,73 @@ impl UiState {
     pub fn current_group_index(&self) -> Option<usize> {
         let id = self.status.current_group_id?;
         self.groups.iter().position(|g| g.id == id)
+    }
+
+    /// One entry of the main table's navigation order — the virtual `Zapret` group first, then every
+    /// real group.
+    ///
+    /// The order is *derived* rather than stored, so the virtual member cannot drift out of sync
+    /// with `groups`, and it is a `GroupRef` rather than a `GroupSummary` because a fabricated
+    /// summary would claim a `GroupId` that no `groups` row backs — exactly the collision §4.2 exists
+    /// to prevent.
+    #[must_use]
+    pub fn group_count(&self) -> usize {
+        // +1 for the virtual entry, which exists whether or not any real group does.
+        self.groups.len().saturating_add(1)
+    }
+
+    /// Which entry the group bar is on, if any.
+    ///
+    /// `None` only when no real group is selected *and* the virtual view is not current — the state
+    /// a fresh install is in, where the bar says "no groups".
+    #[must_use]
+    pub fn current_group_ref(&self) -> Option<GroupRef> {
+        if self.zapret_view {
+            return Some(GroupRef::Zapret);
+        }
+        self.current_group_index().map(GroupRef::Real)
+    }
+
+    /// The entry at a position in that order, `0` being the virtual one.
+    #[must_use]
+    pub fn group_ref_at(&self, position: usize) -> Option<GroupRef> {
+        match position {
+            0 => Some(GroupRef::Zapret),
+            position => self
+                .groups
+                .get(position.saturating_sub(1))
+                .map(|_| GroupRef::Real(position - 1)),
+        }
+    }
+
+    /// The position of an entry in that order — the inverse of [`Self::group_ref_at`].
+    #[must_use]
+    pub fn group_ref_position(&self, reference: GroupRef) -> usize {
+        match reference {
+            GroupRef::Zapret => 0,
+            GroupRef::Real(index) => index.saturating_add(1),
+        }
+    }
+
+    /// Every strategy in the `Zapret` view, in catalog order.
+    #[must_use]
+    pub fn zapret_strategies(&self) -> Vec<&ZapretStrategySummary> {
+        self.zapret_catalog.strategies()
+    }
+
+    /// Where the `Zapret` view's cursor is, by position.
+    #[must_use]
+    pub fn zapret_cursor_pos(&self) -> Option<usize> {
+        let cursor = self.zapret_cursor.as_ref()?;
+        self.zapret_strategies()
+            .iter()
+            .position(|strategy| &strategy.id == cursor)
+    }
+
+    /// The strategy the `Zapret` view's cursor is on.
+    #[must_use]
+    pub fn zapret_row_at(&self, position: usize) -> Option<&ZapretStrategySummary> {
+        self.zapret_strategies().get(position).copied()
     }
     #[must_use]
     pub fn cursor_row(&self) -> Option<&ServerSummary> {
@@ -527,12 +625,27 @@ impl UiState {
             || self.zapret.status == ZapretEngineStatus::Running
     }
 
-    /// The strategy the `z` toggle would activate: the persisted active one, else the first.
+    /// The strategy the `z` toggle would activate: the `Zapret` view's cursor when it is current,
+    /// else the persisted active one, else the first.
+    ///
+    /// The cursor wins while the virtual view is open because that is the view *being* a selection:
+    /// moving the cursor there and then pressing `z` would be a round trip through a different
+    /// strategy otherwise. Outside the view there is no cursor in it, so the persisted choice — and
+    /// with nothing chosen, the first strategy — is the least surprising default.
     ///
     /// `None` means the catalog is empty — a legitimate state (nothing imported yet) that the
     /// toggle reports rather than guessing at.
     #[must_use]
     pub fn active_zapret_selector(&self) -> Option<String> {
+        if self.zapret_view
+            && let Some(cursor) = &self.zapret_cursor
+            && self
+                .zapret_strategies()
+                .iter()
+                .any(|strategy| &strategy.id == cursor)
+        {
+            return Some(cursor.to_string());
+        }
         let strategies = self.zapret_catalog.strategies();
         strategies
             .iter()
@@ -799,5 +912,191 @@ mod runtime_truth_tests {
             100
         );
         assert_eq!(history.active(GraphMode::All).back().unwrap().up_bps, 300);
+    }
+}
+
+/// A `UiState` with nothing in it: no groups, no catalog, no runtime, embedded backend.
+///
+/// Test-only, and shared with this crate's other test modules — the virtual-group work needs a state
+/// to navigate, and building a `BootstrapSnapshot` by hand in every file would be four copies of the
+/// same nine-field literal.
+#[cfg(test)]
+pub(crate) fn test_state() -> UiState {
+    use neko_domain::{BackendMode, InfoSnapshot, InstanceId, StatusSnapshot};
+    let info = InfoSnapshot {
+        api_major: 1,
+        api_minor: 0,
+        app_version: "test".to_owned(),
+        instance_id: InstanceId::new(),
+        capabilities: Vec::new(),
+        sing_box_version: None,
+        xray_version: None,
+        mode: BackendMode::Embedded,
+        effects_enabled: false,
+    };
+    let status = StatusSnapshot {
+        info: info.clone(),
+        current_group_id: None,
+        current_group_revision: None,
+        current_group_server_count: 0,
+        active_profile_id: None,
+        selected_primary_server_id: None,
+        runtime: RuntimeSnapshot::default(),
+        system_proxy: neko_domain::SystemProxySnapshot::default(),
+        operations: Vec::new(),
+        health_errors: Vec::new(),
+    };
+    UiState::from_bootstrap(neko_domain::BootstrapSnapshot {
+        info,
+        status,
+        groups: Vec::new(),
+        profiles: Vec::new(),
+        subscriptions: Vec::new(),
+        catalog: None,
+        log_tail: Vec::new(),
+    })
+}
+
+/// A zapret catalog holding one group of strategies, `active` naming the one marked as running.
+#[cfg(test)]
+pub(crate) fn test_zapret_catalog(names: &[(&str, bool)]) -> neko_control::ZapretCatalog {
+    use neko_domain::{CapabilityTier, PlatformMask, ZapretStrategyId, ZapretStrategySummary};
+    neko_control::ZapretCatalog {
+        groups: vec![neko_control::ZapretGroup {
+            id: neko_domain::GroupId::new(),
+            name: "zapret".to_owned(),
+            strategies: names
+                .iter()
+                .map(|(name, active)| ZapretStrategySummary {
+                    id: ZapretStrategyId::new(),
+                    group_id: neko_domain::GroupId::new(),
+                    name: (*name).to_owned(),
+                    tier: CapabilityTier::RawRequired,
+                    platforms: PlatformMask::ALL,
+                    active: *active,
+                    last_test: None,
+                    last_test_at_ms: None,
+                    update_rev: 0,
+                })
+                .collect(),
+        }],
+    }
+}
+
+#[cfg(test)]
+mod group_view_tests {
+    use super::*;
+    use neko_domain::GroupKind;
+
+    fn with_groups(count: usize) -> UiState {
+        let mut state = test_state();
+        state.groups = (0..count)
+            .map(|index| GroupSummary {
+                id: GroupId::new(),
+                name: format!("g{index}"),
+                kind: GroupKind::Manual,
+                revision: 0,
+                server_count: 0,
+                zapret_strategy_count: 0,
+                traffic_up_total: 0,
+                traffic_down_total: 0,
+                last_update_at_ms: None,
+                last_error: None,
+            })
+            .collect();
+        state.status.current_group_id = state.groups.first().map(|group| group.id);
+        state
+    }
+
+    /// The navigation order is `[Zapret] + groups`, and the two directions agree about it.
+    #[test]
+    fn the_navigation_order_is_virtual_first_then_every_real_group() {
+        let state = with_groups(3);
+        assert_eq!(
+            state.group_count(),
+            4,
+            "one virtual entry plus three real ones"
+        );
+        assert_eq!(state.group_ref_at(0), Some(GroupRef::Zapret));
+        assert_eq!(state.group_ref_at(1), Some(GroupRef::Real(0)));
+        assert_eq!(state.group_ref_at(3), Some(GroupRef::Real(2)));
+        assert_eq!(state.group_ref_at(4), None, "past the end");
+        for position in 0..state.group_count() {
+            let reference = state.group_ref_at(position).expect("in range");
+            assert_eq!(state.group_ref_position(reference), position);
+        }
+    }
+
+    /// The virtual entry exists whether or not any real group does — that is the whole point of it
+    /// being a view rather than a row.
+    #[test]
+    fn the_virtual_entry_survives_a_catalog_with_no_groups() {
+        let state = with_groups(0);
+        assert_eq!(state.group_count(), 1);
+        assert_eq!(state.group_ref_at(0), Some(GroupRef::Zapret));
+        assert_eq!(state.group_ref_at(1), None);
+        assert_eq!(state.current_group_ref(), None, "nothing is selected yet");
+    }
+
+    /// The current entry follows the view flag, not `current_group_id`.
+    #[test]
+    fn the_current_entry_reports_the_view_before_the_persisted_group() {
+        let mut state = with_groups(2);
+        assert_eq!(state.current_group_ref(), Some(GroupRef::Real(0)));
+        state.zapret_view = true;
+        assert_eq!(state.current_group_ref(), Some(GroupRef::Zapret));
+        assert_eq!(state.group_ref_position(GroupRef::Zapret), 0);
+    }
+
+    /// The toggle's strategy comes from the view's cursor while the view is current, and from the
+    /// persisted choice outside it.
+    #[test]
+    fn the_toggle_selector_follows_the_cursor_only_inside_the_view() {
+        let mut state = test_state();
+        state.zapret_catalog = test_zapret_catalog(&[("first", true), ("second", false)]);
+        let ids: Vec<String> = state
+            .zapret_strategies()
+            .iter()
+            .map(|strategy| strategy.id.to_string())
+            .collect();
+        assert_eq!(
+            state.active_zapret_selector().as_deref(),
+            Some(ids[0].as_str()),
+            "outside the view the running strategy wins"
+        );
+
+        state.zapret_view = true;
+        state.zapret_cursor = Some(state.zapret_strategies()[1].id);
+        assert_eq!(
+            state.active_zapret_selector().as_deref(),
+            Some(ids[1].as_str()),
+            "inside the view the cursor wins"
+        );
+
+        // A cursor left pointing at a strategy that has since been imported over is ignored rather
+        // than handed to the engine as a selector.
+        state.zapret_cursor = Some(neko_domain::ZapretStrategyId::new());
+        assert_eq!(
+            state.active_zapret_selector().as_deref(),
+            Some(ids[0].as_str()),
+            "a stale cursor falls back to the running strategy"
+        );
+
+        state.zapret_view = false;
+        state.zapret_cursor = Some(state.zapret_strategies()[1].id);
+        assert_eq!(
+            state.active_zapret_selector().as_deref(),
+            Some(ids[0].as_str()),
+            "outside the view the cursor is not a selection"
+        );
+    }
+
+    /// An empty catalog is a legitimate state the toggle reports instead of guessing.
+    #[test]
+    fn an_empty_catalog_has_no_selector() {
+        let mut state = test_state();
+        state.zapret_view = true;
+        assert_eq!(state.active_zapret_selector(), None);
+        assert_eq!(state.zapret_cursor_pos(), None);
     }
 }

@@ -17,6 +17,7 @@ Companion documents:
 | `docs/adr/ADR-0033-*` | **the placement/lifecycle decision** (embed by default, service on request; `stop` = teardown) — written from S1/S3 |
 | `docs/adr/ADR-0034-*` | **the exclusion's liveness + the confirmed switch** — written from S2/D2 |
 | `docs/adr/ADR-0035-*` | **the header control + its interim strategy pick** — written from S4 |
+| `docs/adr/ADR-0036-*` | **the virtual `Zapret` group: a view in the navigation order, not a `groups` row** — written from S5 |
 | `docs/zapret-dev-runbook.md` | how to drive the raw tier on a dev machine |
 
 ---
@@ -156,13 +157,22 @@ What this means concretely:
 - "Install service" therefore installs `nekotuid` **and, on macOS, the zapretd launchd job**
   (`install_steps` + `bootstrap_steps`, as today) — which is the user's own phrasing: "устанавливается
   и nekotuid, и zapretd". Installing is an explicit action; nothing installs it on first enable in
-  embed mode.
+  embed mode. **Done:** `AppService::service_action(Install)` now also runs
+  `RuntimeHandle::zapret_install_jobs` → `ZapretdEngine::install_jobs`, which writes both job
+  **definitions** and loads nothing (see S3 remainder below).
 - In embed mode the `zapret_daemon` launchd code is not used at all; `uninstall_steps` stays so that
   `stop`/teardown can remove a job left by an older build or a previous service install.
-- **Open detail:** a `SIGKILL`ed TUI cannot run its drop handler, so an embedded `zapretd` child can
-  be orphaned with its pf rules loaded. Linux has `PR_SET_PDEATHSIG`; macOS does not. So embed mode
-  still needs *something* that flushes the anchor when the owner dies — either a lightweight guard
-  check on startup, or `launchd`'s guard job kept **only** for service mode. To resolve in S3.
+- **Resolved (this detail was open until S3 remainder):** a `SIGKILL`ed TUI cannot run its drop
+  handler, so an embedded `zapretd` child can be orphaned with its pf rules loaded. Linux has
+  `PR_SET_PDEATHSIG`; macOS does not. **The answer taken:** embed mode has no guard *job* (a launchd
+  job is exactly what embed refuses), so the dead-man's switch is a one-shot `zapretd guard` run at
+  embed start — `elevation::zapretd_guard_command` → `ZapretdEngine::flush_orphaned_anchor`,
+  best-effort, riding the sudo lease the spawn already bought. The **service** keeps launchd's
+  periodic guard job. What is still *not* covered: a live orphan (a child that outlived a killed TUI
+  and is still steering) — upstream's `guard` deliberately does nothing while it holds the instance
+  lock, so the next embed start fails on the lock. That is reported rather than hidden: the child's
+  stderr is drained for the whole life of the process and folded into the bring-up error, which
+  names upstream's reason (and its pid) plus the manual remedy.
 
 ---
 
@@ -271,12 +281,42 @@ existing 500 ms health tick that stops the engine when the datapath has stayed `
       plists now, bootstrap the job on first daemon-mode enable. (b) the `SIGKILL`-orphan guard for an
       embedded child; (c) `status` should say embed vs service. The macOS runtime path is
       code-complete but **not executed here** — it needs one privileged run on a real machine.
+      **⇒ (a), (b), (c) done — see S3a below; ADR-0033 decision 5 covers (a).**
 - [x] **S4 — header control.** → ADR-0035 (control + interim pick), ADR-0034 decision 2 (the modal). `z` next to `TUN` (`Action::Zapret`, `ControlKind::Zapret`, purple
       when live), `input.rs` binding (`z`/`я`), `state.zapret_active()` + `active_zapret_selector()`,`
       and the `ModalState::PlaneSwitch` confirm/cancel modal for the TUN⇄zapret switch (D2).
       **Interim:** the toggle picks the persisted active strategy, else the first in the catalog;
       S5 replaces that with the group's own selection.
-- [ ] **S5 — virtual `Zapret` group.** Per `zapret-open-work.md` §4.2.
+- [x] **S3a — S3 remainder: service installs both, the orphan guard, and `status` says which.**
+      (a) `Command::ZapretInstallJobs` / `RuntimeHandle::zapret_install_jobs` /
+      `ZapretdEngine::install_jobs` (split from `job_install_steps` so "what would this authorize?"
+      is answerable without authorizing), called from `AppService::service_action(Install)` after
+      `neko_platform::service::perform` — writes both job definitions, **never** bootstraps, and a
+      failure is folded into `ServiceSnapshot.message` rather than failing an install that already
+      worked. (b) the embed orphan guard: `elevation::zapretd_guard_command` + a one-shot
+      `zapretd guard --data <app-owned> --anchor nekotui-zapret-embed` run at embed start while the
+      lease is fresh, best effort, plus the child's stderr drained for its whole life so a spawn that
+      dies says *why* instead of timing out on the socket. (c) `status` prints a `placement` line:
+      service / embedded / none, from the socket liveness of both placements (`placement_label`).
+      Tests: `neko-platform` 49, `neko-runtime` 215, `nekotui` 7, all green.
+- [x] **S5 — virtual `Zapret` group.** → ADR-0036. Per `zapret-open-work.md` §4.2. The navigation order
+      became `GroupRef::{Zapret, Real(usize)}` (`group_count`/`group_ref_at`/`group_ref_position`/
+      `current_group_ref`, derived so the virtual member cannot drift out of `groups`), and the group
+      itself is a **view flag** — `UiState::zapret_view` plus its own `zapret_cursor` and
+      `zapret_viewport_start` — that never touches `status.current_group_id` and never writes a row.
+      `table::zapret_table` is a sibling of `server_table` (same viewport/cursor/selection contract,
+      columns `> * # strategy platforms tier test`), the group bar keeps its `G:Zapret  i/n` shape and
+      swaps subscription/traffic for `engine: <status>`, the header counts the table it is showing, and
+      the reducer's `row_count()` gives both tables one set of bindings while `is_server_row_action`
+      makes server-row actions inert (and announced) inside the view. `Enter` → `zapret_row_select`
+      activates, switches or stops, stopping **only** when the cursor row is the strategy already
+      running; the cursor now wins in `active_zapret_selector()` while the view is current (ADR-0035
+      decision 4's interim rule, superseded where the group exists).
+      **Two deliberate departures from §4, recorded rather than silently taken:** the entry is always
+      in the order (presence is not conditioned on liveness, so `[`/`]`, the bar's `i/n` and the header
+      cannot move under the user), and `z`-off therefore does not make the group disappear or hand off
+      focus. Still not built: the group-list badge, a strategy details modal, and the §13.3 SSE event
+      (the TUI polls the two read routes).
 
 ## 6. Verification
 
@@ -284,19 +324,28 @@ existing 500 ms health tick that stops the engine when the datapath has stayed `
   clippy all+pedantic; `missing_errors_doc`/`too_many_lines` allowed).
 - `cargo test -p neko-control --test zapret_slice` and the `neko-runtime`/`neko-platform` zapret unit
   tests (they deliberately never touch a live daemon — keep that property).
+- **State at the end of S5:** `cargo fmt --check` clean; `cargo check --workspace --all-targets
+  --locked` clean; `cargo test --workspace` **551 passed / 0 failed / 1 ignored** (`neko-tui` 50, up
+  from 34 — the S5 cursor, order, bar and table tests; `neko-runtime` 215, `neko-platform` 49,
+  `nekotui` 7, `zapret_slice` 3); `scripts/verify-static.py` 79 passed with its one pre-existing
+  build-cache failure; clippy warning counts unchanged by this work (every finding is in code the
+  slices did not touch).
 - Manual (macOS, privileged): `just zapret-enable '<s>'`, then `just zapret-stop` **must** leave the
   datapath down *and* (in the embed/no-service case) no `zapretd` process / no loaded job;
-  `nekotui zapret status` must say which of the two it is.
+  `nekotui zapret status` must say which of the two it is (`placement` line).
+  `d` → Install service must install `nekotuid` **and** write both zapretd plists, and **not** load
+  the job (loading happens on the first daemon-mode enable).
 - `cargo run -p nekotui` (TUI): `z` next to `t`; enabling TUN while zapret is live must not leave a
   rooted packet filter steering.
 
 ## 8. Progress log (keep this current)
 
-- **2026-09-28 — ADRs written.** Three ADRs record the decisions this work took, so the reversal of
+- **2026-09-28 — ADRs written.** Four ADRs record the decisions this work took, so the reversal of
   ADR-0029 and the amendment of ADR-0030 are documented rather than silent:
   `ADR-0033` (placement/lifecycle + `stop` = teardown, amends ADR-0029),
   `ADR-0034` (exclusion liveness + the confirmed switch, amends ADR-0030),
-  `ADR-0035` (the header control + the interim strategy selection, extends ADR-0031).
+  `ADR-0035` (the header control + the interim strategy selection, extends ADR-0031),
+  `ADR-0036` (the virtual `Zapret` group as a view in the navigation order, extends ADR-0035).
 
 - **2026-09-28** — notes created; six root causes identified (RC-1…RC-6); decisions D1–D4 taken.
 - **2026-09-28 — S1 done.** `Command::ZapretStop` no longer treats "no in-memory slot" as "nothing to
@@ -328,10 +377,55 @@ existing 500 ms health tick that stops the engine when the datapath has stayed `
   `neko-runtime` 212 (incl. a new `the_macos_embed_engine_drives_an_app_owned_socket_not_the_system_one`);
   `cargo test --workspace` green, clippy no new warnings, fmt clean. **Caveat:** the macOS
   spawn/reap path cannot be exercised on this host without a privileged daemon run.
-- **TODO** — S3 remainder (Install service installs both; SIGKILL-orphan guard; status embed vs
-  service) and S5 virtual `Zapret` group (skeleton below).
+- **2026-09-28 — S3a done (the S3 remainder).** (a) "Install service" installs both agents:
+  `service_action(Install)` → `RuntimeHandle::zapret_install_jobs` → `ZapretdEngine::install_jobs`,
+  which renders both plists, compares, and copies — and stops there, because the job can only be
+  bootstrapped once a strategy document exists (ADR-0033 decision 5). It is split into
+  `job_install_steps()` so the "no authorization when current / embed installs nothing" properties
+  are unit-testable without a password prompt. (b) The embed orphan guard: `zapretd_guard_command` +
+  `flush_orphaned_anchor` at embed start (upstream's dead-man's switch, one shot, on the lease the
+  spawn already took), and the child's stderr is now drained continuously (`drain_child_stderr`,
+  4 KB cap) so `describe_embed_failure` reports upstream's own reason instead of a socket timeout.
+  (c) `status` gained a `placement` line — service / embedded / none — from both placements'
+  socket liveness, and the "not installed (installed on the first enable)" line now names the two
+  ways a job actually gets installed. **Verified:** `cargo test --workspace` green (platform 49,
+  runtime 215, nekotui 7), clippy warning counts unchanged, `cargo fmt --check` clean,
+  `scripts/verify-static.py` 79 passed (the 1 failure is the pre-existing build-cache check).
+- **2026-09-28 — S5 done (the last slice of this file's scope).** The virtual `Zapret` group is built
+  and recorded in `ADR-0036`. Navigation: `GroupRef::{Zapret, Real(usize)}` with a *derived*
+  `[Zapret] + groups` order behind `group_count`/`group_ref_at`/`group_ref_position`/
+  `current_group_ref`, so `[`/`]`, the group bar's `i/n` and the header's counter all read one order
+  and none of them indexes `groups` directly any more. The group itself is a view flag
+  (`UiState::zapret_view`) with its own cursor and viewport: entering it makes no API call, leaving
+  it restores the server catalog with no round trip, `status.current_group_id` is never touched and
+  nothing is written to `groups` — which is the "must not be a `groups` row" rule from §4.2 held in
+  code rather than in a comment. `table::zapret_table` is a sibling of `server_table` (same viewport
+  window, cursor/marker columns and selection rule), the group bar keeps its shape and swaps
+  subscription/traffic for `engine: <status>`, `header_line` counts the table it is showing, and
+  `reducer::row_count()` gives both tables one set of bindings while `is_server_row_action` makes
+  server-row actions inert **and announced** inside the view — acting on an invisible server row is
+  the same class of lie the rest of this work exists to prevent. `Enter` → `zapret_row_select`
+  activates, switches (one `ZapretEngineSlot::start`, never stop-then-start) or stops, and stops only
+  when the cursor row *is* the strategy already running. `active_zapret_selector()` now prefers the
+  view's cursor while the view is current, superseding ADR-0035 decision 4 exactly where the group
+  supplies the selection; a stale cursor (a re-import mints a fresh id) falls back instead of being
+  offered to the engine. **Two deliberate departures from `zapret-open-work.md` §4, both recorded in
+  ADR-0036 rather than taken quietly:** the entry is *always* in the order — presence is not
+  conditioned on liveness, because a group that vanishes when the plane stops moves `[`/`]`, the
+  bar's `i/n` and the header counter under the user — and therefore `z`-off does **not** make the
+  group disappear or hand focus to a neighbour. Tests: `neko-tui` 50 (was 34).
+- **Still open after S5** (stated so it is not implied to be done): the wedge watchdog of D4; the
+  group-list **badge**, a strategy **details** modal, and the §13.3 SSE event for zapret changes (the
+  TUI polls `GET /v1/zapret/catalog` and `GET /v1/zapret/engine` until it exists); §4's focus handoff
+  on `z`-off; the capture-window exposure of `zapret-open-work.md` §5.2 (no fix chosen, by design);
+  and **one privileged run on a real machine** for the macOS embed spawn/reap/install path, which is
+  code-complete and unexecuted here.
 
 ### 8.1 Skeleton for the remaining slices (so the groundwork is recorded, not re-derived)
+
+> **Every slice of this file is now built** (S1, S2, S3 + S3a, S4, S5 — see §5 and the progress log
+> above; ADR-0033/0034/0035/0036 record the decisions). The skeletons below are kept as the design
+> record of how they were planned, not as a to-do list.
 
 **S3 — embed lifecycle (D1).** Mirror the macOS TUN sidecar exactly.
 - New: `ZapretdEngine` gains an **embed** construction that spawns `zapretd --foreground` as an owned
@@ -358,19 +452,33 @@ existing 500 ms health tick that stops the engine when the datapath has stayed `
   `client.zapret_enable`/`zapret_disable`. `handle_modal_key` confirm ⇒ stop the other plane then
   start this one; `Esc` ⇒ nothing.
 
-**S5 — virtual `Zapret` group (skeleton, from `zapret-open-work.md` §4.2).**
+**S5 — virtual `Zapret` group (skeleton, from `zapret-open-work.md` §4.2). → built, see ADR-0036.**
 - Replace index-only group navigation with `enum GroupRef { Zapret, Real(GroupId) }` and derive
   `[Zapret] + groups`; never fabricate a `GroupSummary`/`groups` row.
+  **As built:** `Real(usize)` — an index into `groups`, not a `GroupId`, because every call site this
+  replaced was already index-based and the virtual arm carries no id at all.
 - `table.rs::server_table` renders strategies (from `zapret_catalog`) while `Zapret` is current;
   `Action::SelectConnect` branches to activate/deactivate/switch.
+  **As built:** a *sibling* `table::zapret_table` rather than branches inside `server_table` — the
+  two rows are different types with different columns, and what they share (viewport, cursor/marker
+  columns, selection rule) is a contract, not code.
 - Focus move on `z`-off when the virtual group held focus.
+  **Not built**, deliberately: the entry stays in the order when the plane stops, so there is no
+  neighbour to hand focus to without moving the user off a table they are looking at. Recorded as
+  open above and in ADR-0036 decision 2.
 
 ## 7. Orienting notes / traps
 
-- `project.json` currently says `neko-tui` is the only untouched crate and iteration 12. Update it
-  (and `CHANGELOG.md`) when slices land.
+- `project.json` and `CHANGELOG.md` are updated with this commit: `untouchedCrates` is now empty
+  (`neko-tui` moved to `touchedCrates`), `vcs.workingTree` names this commit, two `done[]` entries
+  record S1–S4 + S3a and S5, the three `remaining[]` entries that said the TUI half, the header
+  control and the §15 surface were unbuilt now say what is built and what is still missing, and the
+  `exitCriterionEvidence` gap is no longer "exactly one crate" but the badge / details modal / SSE
+  event / §5.2 exposure. `headCommit` records `cefdc72`, the commit this one sits on.
 - ADR-0029 chose the system LaunchDaemon **on purpose** (root + pf + outlives the session). Changing
   to embed reverses a documented decision → needs a new/amended ADR, not a silent code change.
+  **Done: `ADR-0033` amends it** (with `ADR-0034` amending ADR-0030 and `ADR-0035` extending
+  ADR-0031).
 - The `run_elevated` path runs one-shot commands; a long-lived elevated child (decision 1A) is a new
   elevation mechanism — check `neko-platform/src/elevation.rs` before assuming reuse.
 - Keep read-only diagnostics (`status`, `list`, `capture`, `test`) runtime-free and lock-free — that

@@ -53,59 +53,54 @@ fn render_server_panel(frame: &mut Frame, state: &mut UiState, area: Rect) {
         ])
         .split(area);
 
-    let visible_start = state
-        .catalog
-        .cursor_pos(state.cursor_id)
-        .map_or(0, |position| position + 1);
-    let (header, header_bg) = header_line(
-        chunks[0].width,
-        visible_start,
-        state.catalog.projection.len(),
-        state,
-    );
+    let (header, header_bg) = header_line(chunks[0].width, state);
     frame.render_widget(
         Paragraph::new(header).style(Style::default().bg(header_bg).fg(theme::HEADER_TEXT)),
         chunks[0],
     );
 
-    let group_text = state
-        .current_group_index()
-        .and_then(|i| state.groups.get(i))
-        .map_or_else(
-            || " G:- · no groups ".into(),
-            |g| {
-                let profile = state
-                    .profiles
-                    .iter()
-                    .find(|p| p.active)
-                    .map_or("-", |p| p.name.as_str());
-                let source = state
-                    .current_subscription()
-                    .map_or("manual".to_owned(), |s| {
-                        if let Some(err) = &s.last_error {
-                            format!("sub:ERR {}", truncate(err, 20))
-                        } else {
-                            "subscription".into()
-                        }
-                    });
-                format!(
-                    " G:{}  {}/{} · {} srv · P:{} · {} · ↑{} ↓{} ",
-                    g.name,
-                    state.current_group_index().unwrap_or(0) + 1,
-                    state.groups.len(),
-                    g.server_count,
-                    profile,
-                    source,
-                    human_bytes(g.traffic_up_total),
-                    human_bytes(g.traffic_down_total)
-                )
-            },
-        );
+    let group_text = if state.zapret_view {
+        zapret_group_text(state)
+    } else {
+        state
+            .current_group_index()
+            .and_then(|i| state.groups.get(i))
+            .map_or_else(
+                || " G:- · no groups ".into(),
+                |g| {
+                    let profile = state
+                        .profiles
+                        .iter()
+                        .find(|p| p.active)
+                        .map_or("-", |p| p.name.as_str());
+                    let source = state
+                        .current_subscription()
+                        .map_or("manual".to_owned(), |s| {
+                            if let Some(err) = &s.last_error {
+                                format!("sub:ERR {}", truncate(err, 20))
+                            } else {
+                                "subscription".into()
+                            }
+                        });
+                    format!(
+                        " G:{}  {}/{} · {} srv · P:{} · {} · ↑{} ↓{} ",
+                        g.name,
+                        state.current_group_index().unwrap_or(0) + 1,
+                        state.groups.len(),
+                        g.server_count,
+                        profile,
+                        source,
+                        human_bytes(g.traffic_up_total),
+                        human_bytes(g.traffic_down_total)
+                    )
+                },
+            )
+    };
     frame.render_widget(
         Paragraph::new(group_bar_line(
             chunks[1].width,
             group_text,
-            state.current_subscription().is_some(),
+            !state.zapret_view && state.current_subscription().is_some(),
         ))
         .style(Style::default().bg(theme::MANTLE).fg(theme::TEXT)),
         chunks[1],
@@ -129,7 +124,11 @@ fn render_server_panel(frame: &mut Frame, state: &mut UiState, area: Rect) {
         chunks[2],
     );
 
-    let (table_widget, formatted) = table::server_table(state, chunks[3]);
+    let (table_widget, formatted) = if state.zapret_view {
+        table::zapret_table(state, chunks[3])
+    } else {
+        table::server_table(state, chunks[3])
+    };
     frame.render_widget(
         table_widget.block(
             Block::default()
@@ -143,6 +142,43 @@ fn render_server_panel(frame: &mut Frame, state: &mut UiState, area: Rect) {
         chunks[3],
     );
     state.rows_formatted_this_frame = formatted;
+}
+
+/// The group bar's text while the virtual `Zapret` group is current.
+///
+/// It keeps the bar's shape (`G:<name>  i/n · …`) so the row still reads as a group, and replaces
+/// the two fields that mean nothing here: there is no subscription and no per-group traffic behind a
+/// view, so the engine's own state takes their place — which is the fact a user in this view is
+/// actually looking for.
+fn zapret_group_text(state: &UiState) -> String {
+    let profile = state
+        .profiles
+        .iter()
+        .find(|p| p.active)
+        .map_or("-", |p| p.name.as_str());
+    let position = state
+        .current_group_ref()
+        .map_or(0, |reference| state.group_ref_position(reference) + 1);
+    format!(
+        " G:Zapret  {}/{} · {} strateg · P:{} · engine: {} ",
+        position,
+        state.group_count(),
+        state.zapret_strategies().len(),
+        profile,
+        zapret_engine_label(state.zapret.status),
+    )
+}
+
+/// The engine's own status, named for the bar.
+fn zapret_engine_label(status: neko_domain::ZapretEngineStatus) -> &'static str {
+    use neko_domain::ZapretEngineStatus;
+    match status {
+        ZapretEngineStatus::Idle => "off",
+        ZapretEngineStatus::Starting => "starting",
+        ZapretEngineStatus::Running => "running",
+        ZapretEngineStatus::Stopping => "stopping",
+        ZapretEngineStatus::Failed => "failed",
+    }
 }
 
 /// Runtime ownership of the title row. One branch paints one surface plus one accent, and the
@@ -301,12 +337,27 @@ fn runtime_buttons(
     buttons
 }
 
-fn header_line(
-    width: u16,
-    visible_start: usize,
-    total: usize,
-    state: &UiState,
-) -> (Line<'static>, Color) {
+fn header_line(width: u16, state: &UiState) -> (Line<'static>, Color) {
+    // Which table the header is counting: the `Zapret` view's strategies, or the server projection.
+    // One branch so the title, the counter and its unit can never disagree with the table below.
+    let (visible_start, total, subject, unit) = if state.zapret_view {
+        (
+            state.zapret_cursor_pos().map_or(0, |position| position + 1),
+            state.zapret_strategies().len(),
+            "Zapret Strategies",
+            "strat",
+        )
+    } else {
+        (
+            state
+                .catalog
+                .cursor_pos(state.cursor_id)
+                .map_or(0, |position| position + 1),
+            state.catalog.projection.len(),
+            "Proxy Servers",
+            "srv",
+        )
+    };
     let mode = header_mode(state);
     let background = mode.surface;
     let primary = state.primary_connection().map_or_else(
@@ -331,7 +382,7 @@ fn header_line(
         String::new()
     };
     let mut left = format!(
-        " 🐱 NekoTUI — Proxy Servers  {} {}{detail} | {visible_start}/{total} srv  [{:?}]",
+        " 🐱 NekoTUI — {subject}  {} {}{detail} | {visible_start}/{total} {unit}  [{:?}]",
         mode.marker, mode.label, state.mode,
     );
     let runtime_buttons = runtime_buttons(
@@ -988,5 +1039,62 @@ mod tests {
             (theme::GREEN, theme::GREEN),
             "a running service/engine is green while the header itself is neutral gray"
         );
+    }
+}
+
+#[cfg(test)]
+mod zapret_group_bar_tests {
+    use super::{zapret_engine_label, zapret_group_text};
+    use crate::state::{test_state, test_zapret_catalog};
+    use neko_domain::ZapretEngineStatus;
+
+    /// The bar keeps the group bar's shape and counts the virtual entry like any other, so a user
+    /// reading `i/n` is reading the same order `[`/`]` walks.
+    #[test]
+    fn the_bar_names_the_virtual_group_and_counts_it() {
+        let mut state = test_state();
+        state.zapret_view = true;
+        state.zapret_catalog = test_zapret_catalog(&[("a", false), ("b", true)]);
+        let text = zapret_group_text(&state);
+        assert!(text.starts_with(" G:Zapret  1/1 "), "{text}");
+        assert!(text.contains("2 strateg"), "{text}");
+        assert!(text.contains("engine: off"), "{text}");
+
+        // With real groups present the virtual entry is still first, so the position it reports is
+        // the position the navigation order gives it.
+        let mut with_groups = test_state();
+        with_groups.groups = vec![neko_domain::GroupSummary {
+            id: neko_domain::GroupId::new(),
+            name: "manual".to_owned(),
+            kind: neko_domain::GroupKind::Manual,
+            revision: 0,
+            server_count: 0,
+            zapret_strategy_count: 0,
+            traffic_up_total: 0,
+            traffic_down_total: 0,
+            last_update_at_ms: None,
+            last_error: None,
+        }];
+        with_groups.status.current_group_id = with_groups.groups.first().map(|group| group.id);
+        with_groups.zapret_view = true;
+        assert!(
+            zapret_group_text(&with_groups).starts_with(" G:Zapret  1/2 "),
+            "counted as 1 of 2"
+        );
+    }
+
+    /// Every engine state has a name, so no branch of the bar can fall through.
+    #[test]
+    fn the_engine_state_is_always_named() {
+        for status in [
+            ZapretEngineStatus::Idle,
+            ZapretEngineStatus::Starting,
+            ZapretEngineStatus::Running,
+            ZapretEngineStatus::Stopping,
+            ZapretEngineStatus::Failed,
+        ] {
+            assert!(!zapret_engine_label(status).is_empty());
+        }
+        assert_eq!(zapret_engine_label(ZapretEngineStatus::Running), "running");
     }
 }
