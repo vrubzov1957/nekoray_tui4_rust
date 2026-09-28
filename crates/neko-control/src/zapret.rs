@@ -33,7 +33,7 @@
 use neko_domain::{
     CapabilityTier, ErrorCode, GroupId, GroupKind, PlatformMask, PublicError, RawEngineKind,
     StrategyProvenance, TestOutcome, ZapretEngineSnapshot, ZapretEngineStatus, ZapretStrategyId,
-    ZapretStrategySpec, ZapretStrategySummary,
+    ZapretStrategySpec, ZapretStrategySummary, ZapretTestDegree,
 };
 use neko_import::zapret::{
     ZapretSource,
@@ -331,6 +331,42 @@ pub struct ZapretEnableOutcome {
     pub dropped: Vec<String>,
     /// How many files the strategy references and therefore needs staged.
     pub asset_count: usize,
+}
+
+/// One strategy's line in a sweep: what was put up, and what the probe then observed.
+///
+/// The activation is part of the step rather than something the caller does first, because the two
+/// are not separable in fact. The probe issues an ordinary HTTPS request through the operating
+/// system's network stack, so what it measures is **whatever datapath is currently steering** — a
+/// probe of a strategy that is not running measures the one that is, and reports it under the
+/// candidate's name. `sweep_step` is therefore the smallest honest unit: activate, then measure, and
+/// the caller that wants to compare strategies has to walk it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ZapretSweepStep {
+    /// The strategy as the catalog holds it *after* the observation was recorded, so the degree on
+    /// it is the one that was just written rather than the one that preceded it.
+    pub strategy: ZapretStrategySummary,
+    pub outcome: TestOutcome,
+    pub degree: ZapretTestDegree,
+    /// `true` when §9.4's rate-limit returned the persisted observation and no probe ran.
+    ///
+    /// Carried rather than folded into the outcome because it changes what the line *means*: a
+    /// cached step reports what was measured some minutes ago, and a caller that presented it as a
+    /// fresh measurement would be claiming a probe that did not happen.
+    pub from_cache: bool,
+}
+
+impl ZapretSweepStep {
+    /// Whether this step found the strategy working, in whole.
+    ///
+    /// "In whole" is [`neko_domain::TestOutcome::Reachable`]'s own definition — every endpoint
+    /// answered — and it is deliberately not "answered something". §25's rule against optimistic
+    /// reporting decides it: a strategy that unblocks the front page and leaves the video CDN cut
+    /// has not done what the user asked, and a sweep exists to tell the user which strategies did.
+    #[must_use]
+    pub fn is_whole(&self) -> bool {
+        self.outcome == TestOutcome::Reachable
+    }
 }
 
 /// How this platform captures the machine's traffic, and whether it is capturing now.
@@ -913,10 +949,54 @@ impl ZapretService {
         let report = self.tester.test(strategy.id, cancellation).await;
         if !report.from_cache && report.outcome != TestOutcome::Unknown {
             self.db
-                .zapret_record_test(strategy.id, report.outcome)
+                .zapret_record_test(strategy.id, report.outcome, report.degree())
                 .await?;
         }
         Ok(report)
+    }
+
+    /// Put `selector`'s strategy up and probe it, as one step of a sweep.
+    ///
+    /// This is the only honest way to test a strategy that is not already running, and the reason is
+    /// physical rather than stylistic: the probe is an ordinary HTTPS request, so it traverses the
+    /// operating system's network stack and is desynced — or not — by whichever engine holds the
+    /// datapath at that moment. Probing without activating would measure the *incumbent* strategy and
+    /// file the result under the candidate's name, which is exactly the class of lie ADR-0037 exists
+    /// to keep out of this subsystem.
+    ///
+    /// The cost is honest too: a sweep restarts the engine once per strategy. A caller that wants
+    /// the machine left as it found it has to put the original back — see
+    /// `AppService::start_zapret_test_from`, which does.
+    ///
+    /// # Errors
+    ///
+    /// * As [`Self::enable`]: the platform tier, the TUN exclusion, a missing engine.
+    /// * As [`Self::test`]: selector resolution and the recording write.
+    pub async fn sweep_step(
+        &mut self,
+        selector: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ZapretSweepStep, PublicError> {
+        let enabled = self.enable(selector).await?;
+        // By id rather than by the caller's spelling: `enable` has already resolved the selector, and
+        // re-resolving a name could pick a different row if the catalog changed in between.
+        let id = enabled.strategy.id.to_string();
+        // `refresh = false` on purpose. §9.4's rate-limit is not a UI hint that a sweep may bypass —
+        // handbook §9.4 says the opposite in as many words ("rate-limit **не** обходится повторным
+        // нажатием") — and a persisted observation from the last minute is a legitimate answer. A
+        // re-sweep therefore costs nothing for the strategies already measured, which is what makes
+        // the control safe to press twice.
+        let report = self.test(&id, false, cancellation).await?;
+        // Re-read the row rather than patching the summary in hand: the degree lives in the database
+        // (migration `0006`), and a step that reported the pre-test row would tell the caller the
+        // observation was not recorded.
+        let strategy = self.resolve(&id).await?;
+        Ok(ZapretSweepStep {
+            strategy,
+            outcome: report.outcome,
+            degree: report.degree(),
+            from_cache: report.from_cache,
+        })
     }
 
     /// What a report from [`Self::test`] was measured with.
@@ -1110,6 +1190,7 @@ mod tests {
             active: false,
             last_test: None,
             last_test_at_ms: None,
+            last_test_degree: None,
             update_rev: 1,
         }
     }

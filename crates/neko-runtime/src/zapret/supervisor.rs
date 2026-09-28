@@ -284,6 +284,11 @@ impl<E: ZapretEngineSupervisor> ZapretEngineSlot<E> {
             status,
             last_error,
             updated_at_ms,
+            // The engine's own view, which knows what it is running and nothing about what the user
+            // last *chose* — that is a preference the store owns (`zapret_engine_state.
+            // last_strategy_id`), and a supervisor that guessed at it would be a second, worse
+            // source of truth for it.
+            last_strategy_id: None,
         }
     }
 

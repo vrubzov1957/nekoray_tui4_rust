@@ -1,6 +1,6 @@
 use crate::{
     GroupId, InstanceId, OperationSnapshot, RuntimeSnapshot, ServerId, SystemProxySnapshot,
-    TestOutcome, TestStatus, ZapretEngineSnapshot, ZapretStrategyId,
+    TestOutcome, TestStatus, ZapretEngineSnapshot, ZapretStrategyId, ZapretTestDegree,
 };
 use serde::{Deserialize, Serialize};
 
@@ -113,6 +113,14 @@ pub enum Event {
         id: ZapretStrategyId,
         update_rev: u64,
         outcome: Option<TestOutcome>,
+        /// The measurement `outcome` was judged from, when the producer measured one.
+        ///
+        /// Carried alongside the verdict rather than left for the reader to fetch, because a sweep
+        /// is exactly the case this event exists for: it rewrites one row every few seconds, and a
+        /// reader that had to re-read the catalog to learn the degree would either poll (which is
+        /// what this event removes) or show a row whose verdict and numbers disagree.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        degree: Option<ZapretTestDegree>,
     },
     /// Full snapshot of the single raw-tier engine slot, which is small and machine-wide.
     ZapretEngineChanged {

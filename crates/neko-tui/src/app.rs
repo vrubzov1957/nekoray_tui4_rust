@@ -649,6 +649,87 @@ fn zapret_row_select(
     }
 }
 
+/// `l` on the `Zapret` view: walk the strategies from the cursor down, activating and probing each.
+///
+/// A sweep rather than a plain probe because the probe is an ordinary HTTPS request through the OS
+/// stack: it measures whatever datapath is steering at that moment, so testing a strategy without
+/// activating it would report the *incumbent's* result under the candidate's name. Activating first
+/// is what makes the number mean what the row says it means, and it is why a sweep is minutes long
+/// and gets an operation of its own instead of a spinner.
+///
+/// Infallible for the same reason as [`zapret_row_select`]: the walk runs on the backend and reports
+/// through events, so the only outcomes reachable here are the two refusals and the start itself, and
+/// each is said out loud rather than returned.
+fn zapret_sweep(
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+    state: &mut UiState,
+    pending: &PendingWork,
+) {
+    if let Some(id) = active_zapret_sweep(state) {
+        match rt.block_on(client.cancel_operation(id)) {
+            Ok(operation) => {
+                upsert_operation(state, operation);
+                state.set_notice("zapret sweep cancelled".to_owned());
+            }
+            Err(error) => show_error(state, error),
+        }
+        return;
+    }
+    if refuse_while_switching(state, pending) {
+        return;
+    }
+    // The engine's own snapshot, because the conflict below is a question about the machine.
+    refresh_zapret_engine(client, rt, state);
+    // TUN holds the packet path, so every step would be measuring TUN — and the backend refuses the
+    // activation for exactly that reason. Refused here instead of started and failed on step one:
+    // an operation the user watches fail is worse than a sentence that explains why it did not run.
+    if state.tun_plane_held() {
+        state.set_notice(
+            "TUN is holding the packet path · press t to stop it before testing strategies"
+                .to_owned(),
+        );
+        return;
+    }
+    if state.zapret_catalog.is_empty() {
+        state.set_notice("no strategies here; import one with `nekotui zapret import`".to_owned());
+        return;
+    }
+    // The cursor's **id**, not its name: the catalog can legitimately hold two strategies under one
+    // name, and the request addresses a row. `None` means "start at the top", which is what an empty
+    // cursor means.
+    let start = state
+        .zapret_cursor_pos()
+        .and_then(|position| state.zapret_row_at(position))
+        .map(|strategy| strategy.id);
+    match rt.block_on(client.start_zapret_test_from(start)) {
+        Ok(operation) => {
+            upsert_operation(state, operation.clone());
+            state.set_notice(format!("zapret sweep started · {}", operation.id));
+        }
+        Err(error) => show_error(state, error),
+    }
+}
+
+/// The zapret sweep in flight, if any.
+///
+/// Deliberately not routed through [`operation_matches_action`]: `l` means a server latency test
+/// everywhere except the `Zapret` view, and one action naming both operations would let the two
+/// cancel paths reach for each other's work — pressing `l` on a server group would stop a sweep.
+fn active_zapret_sweep(state: &UiState) -> Option<neko_domain::OperationId> {
+    state
+        .status
+        .operations
+        .iter()
+        .find(|operation| {
+            matches!(
+                operation.state,
+                OperationState::Pending | OperationState::Running
+            ) && operation.kind == OperationKind::ZapretTest
+        })
+        .map(|operation| operation.id)
+}
+
 /// Refuse a plane control while a transition is already in flight, and say why.
 ///
 /// See [`PendingWork::plane_in_flight`] for why the refusal is a correctness requirement rather
@@ -668,6 +749,14 @@ fn perform_action(
     pending: &mut PendingWork,
     action: Action,
 ) -> Result<(), neko_domain::PublicError> {
+    // `l` inside the `Zapret` view is the strategy sweep, not a server latency test. It has to be
+    // decided *before* the "acts on a server row" guard below, because that guard exists precisely to
+    // stop `l` from firing at a server row the user cannot see in this view — the same reason applies
+    // here, and the answer is to do the zapret-shaped thing rather than nothing.
+    if state.zapret_view && action == Action::Latency {
+        zapret_sweep(client, rt, state, pending);
+        return Ok(());
+    }
     // Inert while the `Zapret` view is current: these act on the *server* row under the cursor, and
     // in that view the row under the cursor is a strategy while `cursor_id` points at a server the
     // user cannot see. Firing one would act on an invisible row — the exact class of lie the "the UI
@@ -1279,7 +1368,10 @@ fn enter_zapret_view(client: &Client, rt: &tokio::runtime::Handle, state: &mut U
                 })
                 .or_else(|| strategies.first().map(|strategy| strategy.id));
         }
-        state.set_notice("Zapret strategies · Enter activates · ] leaves the group".to_owned());
+        state.set_notice(
+            "Zapret strategies · Enter activates · l tests this row and below · ] leaves the group"
+                .to_owned(),
+        );
     }
 }
 fn switch_group_index(
@@ -2371,9 +2463,31 @@ fn apply_backend_event(
                     FlashSeverity::Neutral
                 }
             };
+            // A finished sweep has rewritten the catalog's `active` rows — one per strategy it
+            // activated, plus the restore — and it is the row `active_zapret_selector` falls back to
+            // outside the view. The per-strategy observations arrive on their own event, so this is
+            // only about the flag the sweep moved as a side effect of measuring.
+            if snapshot.kind == OperationKind::ZapretTest {
+                refresh_zapret_catalog(client, rt, state);
+            }
             upsert_operation(state, snapshot);
             state.set_flash_with_severity(message, severity);
             UiInvalidation::Full
+        }
+        Event::ZapretStrategyChanged {
+            id,
+            update_rev,
+            outcome,
+            degree,
+        } => {
+            // The point patch of one strategy row (§13.3's strategy-row half), which is what makes a
+            // sweep readable while it runs: each step rewrites one row and the rest of the table is
+            // untouched, so the numbers land as they are measured rather than at the end.
+            if state.apply_zapret_strategy_patch(&id, update_rev, outcome, degree) {
+                UiInvalidation::Full
+            } else {
+                UiInvalidation::None
+            }
         }
         Event::TrafficSample { scope, sample } => {
             let visible = state.traffic_sample_visible(scope);
@@ -2537,7 +2651,11 @@ fn apply_backend_event(
                 UiInvalidation::None
             }
         }
-        _ => UiInvalidation::None,
+        // The one event that changes nothing on screen: it announces that the backend finished
+        // starting, and the TUI only gets here by having already bootstrapped against it. Named
+        // rather than folded into a `_` so that a future event cannot be dropped from the repaint
+        // path by accident — this match is the list of things that can change what is drawn.
+        Event::BackendReady { .. } => UiInvalidation::None,
     }
 }
 
@@ -2581,4 +2699,86 @@ impl Drop for TerminalGuard {
 fn ioe(e: io::Error) -> neko_domain::PublicError {
     neko_domain::PublicError::new(ErrorCode::IoError, "terminal operation failed")
         .detail(e.to_string())
+}
+
+#[cfg(test)]
+mod zapret_sweep_tests {
+    use super::{active_zapret_sweep, operation_matches_action};
+    use crate::action::Action;
+    use crate::state::test_state;
+    use neko_domain::{OperationId, OperationKind, OperationSnapshot, OperationState};
+
+    fn operation(
+        kind: OperationKind,
+        state: OperationState,
+        scope: Option<&str>,
+    ) -> OperationSnapshot {
+        OperationSnapshot {
+            id: OperationId::new(),
+            kind,
+            state,
+            scope: scope.map(str::to_owned),
+            completed: 0,
+            total: None,
+            message: None,
+            error: None,
+            test_progress: None,
+        }
+    }
+
+    /// The sweep is found by its kind, so `l` inside the view cancels the walk it started — and a
+    /// finished one is not found at all, because a second `l` must start a new sweep rather than try
+    /// to cancel an operation that is over.
+    #[test]
+    fn the_sweep_in_flight_is_found_by_kind() {
+        let mut state = test_state();
+        assert_eq!(active_zapret_sweep(&state), None);
+
+        let running = operation(
+            OperationKind::ZapretTest,
+            OperationState::Running,
+            Some("zapret:sweep"),
+        );
+        let id = running.id;
+        state.status.operations.push(running);
+        assert_eq!(active_zapret_sweep(&state), Some(id));
+
+        state.status.operations[0].state = OperationState::Finished;
+        assert_eq!(active_zapret_sweep(&state), None);
+    }
+
+    /// The two `l` operations never reach for each other's work: a latency test in the current group
+    /// is not a sweep, and the sweep's scope is not a group's, so pressing `l` on a server group
+    /// cannot stop a walk that is running behind it.
+    #[test]
+    fn a_group_latency_test_is_not_mistaken_for_the_sweep() {
+        let mut state = test_state();
+        let group = neko_domain::GroupId::new();
+        state.status.current_group_id = Some(group);
+
+        let latency = operation(
+            OperationKind::LatencyTest,
+            OperationState::Running,
+            Some(&format!("group:{group}")),
+        );
+        assert!(
+            operation_matches_action(&state, &latency, Action::Latency),
+            "the server-row meaning of `l` still finds its own operation"
+        );
+        assert_eq!(
+            active_zapret_sweep(&state),
+            None,
+            "a latency test is not a sweep"
+        );
+
+        let sweep = operation(
+            OperationKind::ZapretTest,
+            OperationState::Running,
+            Some("zapret:sweep"),
+        );
+        assert!(
+            !operation_matches_action(&state, &sweep, Action::Latency),
+            "the sweep must not be cancellable through the server-row `l`"
+        );
+    }
 }

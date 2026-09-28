@@ -10,7 +10,9 @@ const MIGRATION_2: &str = include_str!("../migrations/0002_group_sort_order.sql"
 const MIGRATION_3: &str = include_str!("../migrations/0003_runtime_backend.sql");
 const MIGRATION_4: &str = include_str!("../migrations/0004_zapret.sql");
 const MIGRATION_5: &str = include_str!("../migrations/0005_runtime_journal_zapret_slot.sql");
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 5;
+const MIGRATION_6: &str = include_str!("../migrations/0006_zapret_test_degree.sql");
+const MIGRATION_7: &str = include_str!("../migrations/0007_zapret_last_strategy.sql");
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 7;
 
 pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
@@ -154,6 +156,26 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         tx.execute_batch(MIGRATION_5)?;
         tx.execute(
             "INSERT INTO schema_migrations(version, applied_at) VALUES(5, ?1)",
+            [now_ms()],
+        )?;
+        tx.commit()?;
+    }
+    if current < 6 {
+        // `0006` and `0007` are pure `ALTER TABLE … ADD COLUMN` batches. Nothing is dropped and
+        // nothing is rebuilt, so unlike `0004`/`0005` there is no cascade to avoid and no index to
+        // recreate — only the added columns' defaults, which is why the two run together: they are
+        // one change to how the raw tier records what it has been doing, and a failure between them
+        // would leave a database the code below cannot read.
+        //
+        // `0007` adds a column with a `REFERENCES` clause. SQLite permits that only while the
+        // column's default is NULL, which is exactly the state the migration wants: a database that
+        // has never chosen a strategy has nothing remembered, and the TUI's fallback chain reads
+        // NULL as "never chose".
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_6)?;
+        tx.execute_batch(MIGRATION_7)?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(6, ?1), (7, ?1)",
             [now_ms()],
         )?;
         tx.commit()?;

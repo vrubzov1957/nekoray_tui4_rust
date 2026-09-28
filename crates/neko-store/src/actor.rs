@@ -11,9 +11,9 @@ use crate::{
         RuntimePersistedState, RuntimeSlotPersistedState, SystemProxyPersistedState,
     },
     zapret::{
-        ZAPRET_SUMMARY_COLUMNS, asset_kind_to_db, asset_source_to_db, engine_status_to_db,
-        engine_to_db, row_engine_state, row_zapret_summary, search_key as zapret_search_key,
-        test_outcome_to_db, tier_to_db,
+        ZAPRET_SUMMARY_COLUMNS, asset_kind_to_db, asset_source_to_db, clear_groups_to_db,
+        engine_status_to_db, engine_to_db, row_engine_state, row_zapret_summary,
+        search_key as zapret_search_key, test_outcome_to_db, tier_to_db,
     },
 };
 use neko_domain::{
@@ -21,7 +21,7 @@ use neko_domain::{
     Profile, ProfileId, ProfileMode, PublicError, RequiredBackend, RuleAction, RuleId,
     RuntimeCompatibility, ServerId, ServerSpec, ServerSummary, SplitRule, StrategyProvenance,
     Subscription, SubscriptionId, TestOutcome, TestStatus, ZapretEngineSnapshot, ZapretStrategyId,
-    ZapretStrategySpec, ZapretStrategySummary,
+    ZapretStrategySpec, ZapretStrategySummary, ZapretTestDegree,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, types::Type};
 use std::{
@@ -292,6 +292,7 @@ enum DbMsg {
     ZapretRecordTest {
         id: ZapretStrategyId,
         outcome: TestOutcome,
+        degree: ZapretTestDegree,
         reply: Reply<u64>,
     },
     ZapretAssetKnown {
@@ -1048,11 +1049,13 @@ impl DbHandle {
         &self,
         id: ZapretStrategyId,
         outcome: TestOutcome,
+        degree: ZapretTestDegree,
     ) -> Result<u64, PublicError> {
         let (tx, rx) = oneshot::channel();
         self.send(DbMsg::ZapretRecordTest {
             id,
             outcome,
+            degree,
             reply: tx,
         })
         .await?;
@@ -1378,8 +1381,13 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
         } => send_reply(reply, zapret_insert(conn, group_id, &spec, &provenance)),
         DbMsg::ZapretDelete { id, reply } => send_reply(reply, zapret_delete(conn, id)),
         DbMsg::ZapretSetActive { id, reply } => send_reply(reply, zapret_set_active(conn, id)),
-        DbMsg::ZapretRecordTest { id, outcome, reply } => {
-            send_reply(reply, zapret_record_test(conn, id, outcome));
+        DbMsg::ZapretRecordTest {
+            id,
+            outcome,
+            degree,
+            reply,
+        } => {
+            send_reply(reply, zapret_record_test(conn, id, outcome, &degree));
         }
         DbMsg::ZapretAssetKnown { sha256, reply } => {
             send_reply(reply, zapret_asset_known(conn, &sha256));
@@ -3699,7 +3707,22 @@ fn zapret_set_active(
             params![now_ms(), id.to_string()],
         )
         .map_err(db_error)?;
+        // Choosing a strategy *is* remembering it, so the memory is written here rather than by
+        // each caller — a caller that forgot would produce the exact defect this column exists to
+        // fix, and it would do so silently. The upsert rather than a plain `UPDATE` because this is
+        // the only write to `last_strategy_id` and it must not depend on the engine-state row
+        // already existing: `zapret_save_engine_state` would create it, but only *after* this call,
+        // which would lose the choice on a database that had never enabled anything.
+        tx.execute(
+            "INSERT INTO zapret_engine_state(id,last_strategy_id,updated_at) VALUES(1,?1,?2)
+             ON CONFLICT(id) DO UPDATE SET last_strategy_id=excluded.last_strategy_id,updated_at=excluded.updated_at",
+            params![id.to_string(), now_ms()],
+        )
+        .map_err(db_error)?;
     } else {
+        // Only the *active* flag is cleared. `last_strategy_id` deliberately survives, because
+        // surviving a stop is the whole point of it (migration `0007`): the next `z` has to
+        // re-activate the strategy the user chose, not the first row in the catalog.
         tx.execute(
             "UPDATE zapret_strategies SET active=0,updated_at=?1 WHERE active=1",
             [now_ms()],
@@ -3714,6 +3737,7 @@ fn zapret_record_test(
     conn: &mut Connection,
     id: ZapretStrategyId,
     outcome: TestOutcome,
+    degree: &ZapretTestDegree,
 ) -> Result<u64, PublicError> {
     let tx = conn.transaction().map_err(db_error)?;
     let current: Option<i64> = tx
@@ -3733,12 +3757,15 @@ fn zapret_record_test(
     let next = u64::try_from(current).unwrap_or_default().saturating_add(1);
     let now = now_ms();
     tx.execute(
-        "UPDATE zapret_strategies SET test_outcome=?1,last_test_at=?2,update_rev=?3,updated_at=?2 WHERE id=?4",
+        "UPDATE zapret_strategies SET test_outcome=?1,last_test_at=?2,update_rev=?3,updated_at=?2,test_answered=?5,test_total=?6,test_clear_groups=?7 WHERE id=?4",
         params![
             test_outcome_to_db(outcome),
             now,
             i64::try_from(next).unwrap_or(i64::MAX),
-            id.to_string()
+            id.to_string(),
+            i64::from(degree.answered),
+            i64::from(degree.total),
+            clear_groups_to_db(&degree.clear_groups)
         ],
     )
     .map_err(db_error)?;
@@ -3778,7 +3805,7 @@ fn zapret_asset_register(
 
 fn zapret_load_engine_state(conn: &Connection) -> Result<ZapretEngineSnapshot, PublicError> {
     conn.query_row(
-        "SELECT active_strategy_id,engine,generation,pid,status,last_error,updated_at FROM zapret_engine_state WHERE id=1",
+        "SELECT active_strategy_id,engine,generation,pid,status,last_error,updated_at,last_strategy_id FROM zapret_engine_state WHERE id=1",
         [],
         row_engine_state,
     )
@@ -3796,6 +3823,11 @@ fn zapret_save_engine_state(
     conn: &Connection,
     snapshot: &ZapretEngineSnapshot,
 ) -> Result<(), PublicError> {
+    // `last_strategy_id` is absent from both halves of this statement on purpose, and its absence is
+    // load-bearing rather than an oversight: this is the write a `disable` performs, and a column
+    // list that "completed" itself here would clear the remembered choice on every stop — which is
+    // the one thing migration `0007` exists to prevent. The choice is written by
+    // `zapret_set_active`, the only place a strategy is chosen.
     conn.execute(
         "INSERT INTO zapret_engine_state(id,active_strategy_id,engine,generation,pid,status,last_error,updated_at) VALUES(1,?1,?2,?3,?4,?5,?6,?7)
          ON CONFLICT(id) DO UPDATE SET active_strategy_id=excluded.active_strategy_id,engine=excluded.engine,generation=excluded.generation,pid=excluded.pid,status=excluded.status,last_error=excluded.last_error,updated_at=excluded.updated_at",
@@ -4230,6 +4262,18 @@ mod tests {
     // Z0 — zapret strategy catalog (domain + storage only, no runtime/import/UI)
     // -----------------------------------------------------------------------------------------
 
+    /// A probe degree for a test that does not care which endpoints answered.
+    ///
+    /// Every recording call has to pass one, so a helper keeps the tests about the *thing under
+    /// test* rather than about §9.4's target set.
+    fn test_degree(answered: u32, total: u32, clear: &[&str]) -> ZapretTestDegree {
+        ZapretTestDegree {
+            answered,
+            total,
+            clear_groups: clear.iter().map(|group| (*group).to_owned()).collect(),
+        }
+    }
+
     fn test_zapret_spec(name: &str) -> ZapretStrategySpec {
         ZapretStrategySpec {
             id: ZapretStrategyId::new(),
@@ -4498,9 +4542,13 @@ mod tests {
         db.zapret_insert(group.id, spec.clone(), spec.provenance.clone())
             .await
             .expect("insert");
-        db.zapret_record_test(spec.id, TestOutcome::Reachable)
-            .await
-            .expect("record");
+        db.zapret_record_test(
+            spec.id,
+            TestOutcome::Reachable,
+            test_degree(9, 9, &["Discord", "YouTube"]),
+        )
+        .await
+        .expect("record");
         let summary = |rows: Vec<ZapretStrategySummary>| rows.into_iter().next().expect("a row");
         let recorded = summary(db.zapret_list_summaries(group.id).await.expect("summaries"));
         assert_eq!(recorded.last_test, Some(TestOutcome::Reachable));
@@ -4625,6 +4673,7 @@ mod tests {
             status: neko_domain::ZapretEngineStatus::Running,
             last_error: None,
             updated_at_ms: 1_700_000_000_000,
+            last_strategy_id: Some(id),
         })
         .await
         .expect("save engine state");
@@ -4674,7 +4723,7 @@ mod tests {
             .revision;
 
         let next = db
-            .zapret_record_test(id, TestOutcome::Reachable)
+            .zapret_record_test(id, TestOutcome::Reachable, test_degree(4, 9, &["Discord"]))
             .await
             .expect("record test");
         assert_eq!(next, 2);
@@ -4688,6 +4737,14 @@ mod tests {
             .expect("summary");
         assert_eq!(summary.last_test, Some(TestOutcome::Reachable));
         assert_eq!(summary.update_rev, 2);
+        // The degree is part of the same observation, so it lands in the same write: the verdict
+        // alone cannot distinguish 4-of-9 from nothing-at-all (both are `unreachable`), and the
+        // sweep that reads these rows back ranks strategies by exactly this pair.
+        assert_eq!(
+            summary.last_test_degree,
+            Some(test_degree(4, 9, &["Discord"]))
+        );
+        assert_eq!(summary.last_test_at_ms.is_some(), true);
 
         // A probe observation is not a structural edit, so the group revision must not move.
         let revision_after = db
@@ -4811,6 +4868,10 @@ mod tests {
             status: neko_domain::ZapretEngineStatus::Running,
             last_error: None,
             updated_at_ms: 1_700_000_000_123,
+            // `zapret_save_engine_state` deliberately ignores the remembered choice, so this field
+            // is not part of what that call round-trips — see
+            // `the_remembered_strategy_survives_a_stop_and_not_a_delete` for the write that owns it.
+            last_strategy_id: None,
         };
         db.zapret_save_engine_state(snapshot.clone())
             .await
@@ -4818,6 +4879,106 @@ mod tests {
         assert_eq!(
             db.zapret_engine_state().await.expect("engine state"),
             snapshot
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// The remembered choice outlives a stop, and does not outlive the strategy.
+    ///
+    /// This is the whole point of `zapret_engine_state.last_strategy_id` (migration `0007`), and
+    /// both halves of it are silent failures if they break: a `disable` that cleared the column
+    /// would send the next `z` back to the first row in the catalog, and a delete that left it set
+    /// would point the control at a strategy that no longer exists.
+    #[tokio::test]
+    async fn the_remembered_strategy_survives_a_stop_and_not_a_delete() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-zapret-remember-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let group = db
+            .create_group("Remember".into(), GroupKind::Zapret, None)
+            .await
+            .expect("create zapret group");
+        let first = test_zapret_spec("first");
+        let second = test_zapret_spec("second");
+        for spec in [&first, &second] {
+            db.zapret_insert(group.id, spec.clone(), spec.provenance.clone())
+                .await
+                .expect("insert");
+        }
+        assert_eq!(
+            db.zapret_engine_state()
+                .await
+                .expect("engine state")
+                .last_strategy_id,
+            None,
+            "a database that never chose anything remembers nothing"
+        );
+
+        // Choosing writes both halves: the active flag the catalog lists by, and the memory.
+        db.zapret_set_active(Some(second.id))
+            .await
+            .expect("activate");
+        db.zapret_save_engine_state(ZapretEngineSnapshot {
+            active_strategy_id: Some(second.id),
+            status: neko_domain::ZapretEngineStatus::Running,
+            updated_at_ms: 1_700_000_000_000,
+            ..ZapretEngineSnapshot::default()
+        })
+        .await
+        .expect("save running state");
+        let running = db.zapret_engine_state().await.expect("engine state");
+        assert_eq!(running.active_strategy_id, Some(second.id));
+        assert_eq!(running.last_strategy_id, Some(second.id));
+
+        // A stop clears what is *running* and nothing else.
+        db.zapret_set_active(None).await.expect("deactivate");
+        db.zapret_save_engine_state(ZapretEngineSnapshot {
+            active_strategy_id: None,
+            status: neko_domain::ZapretEngineStatus::Idle,
+            updated_at_ms: 1_700_000_000_001,
+            ..ZapretEngineSnapshot::default()
+        })
+        .await
+        .expect("save idle state");
+        let stopped = db.zapret_engine_state().await.expect("engine state");
+        assert_eq!(
+            stopped.active_strategy_id, None,
+            "nothing is steering after a stop"
+        );
+        assert_eq!(
+            stopped.last_strategy_id,
+            Some(second.id),
+            "the choice survives the stop: the next `z` must re-activate it, not the first row"
+        );
+        // And the strategy the choice names is not the first one, so a fallback that ignored the
+        // column would be observably different rather than accidentally right.
+        assert_ne!(first.id, second.id);
+
+        // Choosing a different one replaces the memory rather than accumulating.
+        db.zapret_set_active(Some(first.id))
+            .await
+            .expect("activate the other");
+        assert_eq!(
+            db.zapret_engine_state()
+                .await
+                .expect("engine state")
+                .last_strategy_id,
+            Some(first.id)
+        );
+
+        // Deleting the strategy the memory names must not leave it dangling.
+        db.zapret_delete(first.id).await.expect("delete");
+        assert_eq!(
+            db.zapret_engine_state()
+                .await
+                .expect("engine state")
+                .last_strategy_id,
+            None,
+            "`ON DELETE SET NULL` keeps the memory from outliving the row it names"
         );
 
         drop(db);

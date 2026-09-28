@@ -39,7 +39,7 @@
 //! implementation, and the classification, caching, jitter and rate-limit logic — which is all of
 //! the logic that can be wrong in an interesting way — is exercised by scripted probes instead.
 
-use neko_domain::{PublicError, TestOutcome, ZapretStrategyId};
+use neko_domain::{PublicError, TestOutcome, ZapretStrategyId, ZapretTestDegree};
 use std::{
     collections::HashMap,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -384,6 +384,46 @@ impl ZapretTestReport {
             .iter()
             .filter(|probe| probe.outcome == ProbeOutcome::Cut)
             .count()
+    }
+
+    /// The measurement behind [`Self::outcome`], in the shape a row and a database column need.
+    ///
+    /// Derived here rather than in each caller because "which groups came back whole" is a rule
+    /// about *this* target set, and a caller that recomputed it would be a second source of truth
+    /// for a question the report can already answer. A cached report performed no probe, so its
+    /// degree is empty by construction — the caller that skips persisting a cached observation must
+    /// skip persisting its degree too, which is why this returns a value rather than an `Option`:
+    /// the emptiness is visible at the call site instead of hidden behind a `None` that reads like
+    /// "no measurement exists".
+    ///
+    /// A group counts as clear only when **every** one of its targets answered — the same rule
+    /// [`overall_outcome`] applies to the strategy as a whole, and the only reading under which the
+    /// label means what a user takes it to mean. The check is deliberately order-independent: the
+    /// probe order is a configuration detail, and a verdict that changed when `targets` was
+    /// reordered would be a verdict about the configuration rather than about the network.
+    #[must_use]
+    pub fn degree(&self) -> ZapretTestDegree {
+        let mut groups: Vec<&str> = Vec::new();
+        for probe in &self.probes {
+            if !groups.contains(&probe.target.group) {
+                groups.push(probe.target.group);
+            }
+        }
+        let clear_groups = groups
+            .into_iter()
+            .filter(|group| {
+                self.probes
+                    .iter()
+                    .filter(|probe| probe.target.group == *group)
+                    .all(|probe| probe.outcome == ProbeOutcome::Answered)
+            })
+            .map(str::to_owned)
+            .collect();
+        ZapretTestDegree {
+            answered: u32::try_from(self.answered()).unwrap_or(u32::MAX),
+            total: u32::try_from(self.probes.len()).unwrap_or(u32::MAX),
+            clear_groups,
+        }
     }
 }
 
@@ -1205,6 +1245,137 @@ mod tests {
             })
             .collect();
         assert_eq!(overall_outcome(&probes), TestOutcome::Unreachable);
+    }
+
+    /// The degree counts endpoints and names the services that came back **whole**.
+    ///
+    /// Both halves matter and they fail differently. A count that drifted would rank strategies
+    /// wrongly; a group list that admitted a partly-answered service would claim videos play on a
+    /// strategy that only unblocked a front page, which is the reading `overall_outcome` already
+    /// refuses at the strategy level.
+    #[test]
+    fn the_degree_counts_endpoints_and_only_calls_a_group_clear_when_all_of_it_answered() {
+        use ProbeOutcome::{Answered, Cut};
+        use std::collections::HashSet;
+
+        let report = |outcomes: &[(usize, ProbeOutcome)]| ZapretTestReport {
+            strategy_id: ZapretStrategyId::new(),
+            outcome: TestOutcome::Reachable,
+            from_cache: false,
+            probes: outcomes
+                .iter()
+                .map(|(index, outcome)| TargetProbe {
+                    target: MVP_TARGETS[*index],
+                    outcome: *outcome,
+                    status: None,
+                    bytes: 0,
+                    elapsed_ms: 1,
+                    detail: None,
+                })
+                .collect(),
+        };
+
+        // Nothing probed: a cached report, whose emptiness is what tells the caller not to persist.
+        let empty = report(&[]);
+        assert_eq!(empty.degree().total, 0);
+        assert!(empty.degree().is_empty());
+
+        // The whole set, everything answered: every group is clear and the ratio is the set size.
+        let all: Vec<(usize, ProbeOutcome)> = (0..MVP_TARGETS.len())
+            .map(|index| (index, Answered))
+            .collect();
+        let degree = report(&all).degree();
+        assert_eq!(degree.answered, 9);
+        assert_eq!(degree.total, 9);
+        assert_eq!(degree.ratio(), "9/9");
+        assert_eq!(
+            degree.clear_groups,
+            vec!["Discord", "YouTube", "Google", "Cloudflare"]
+        );
+
+        // One YouTube endpoint cut: the count drops by one *and* YouTube is retracted, because a
+        // partial service is not a working service. The groups are compared as sets so the assertion
+        // is about membership rather than about target order.
+        let partial: Vec<(usize, ProbeOutcome)> = (0..MVP_TARGETS.len())
+            .map(|index| {
+                let outcome = if MVP_TARGETS[index].key == "youtube-video-redirect" {
+                    Cut
+                } else {
+                    Answered
+                };
+                (index, outcome)
+            })
+            .collect();
+        let degree = report(&partial).degree();
+        assert_eq!(degree.ratio(), "8/9");
+        let clear: HashSet<&str> = degree.clear_groups.iter().map(String::as_str).collect();
+        assert!(clear.contains("Discord"));
+        assert!(clear.contains("Google"));
+        assert!(
+            !clear.contains("YouTube"),
+            "a service with one endpoint cut is not clear, however many of its others answered"
+        );
+
+        // And the rule is about the whole group, not about the first target seen: a group whose
+        // *leading* target fails must be retracted too. Probe order is a configuration detail
+        // (§9.4's `targets`) and the verdict must not depend on it.
+        let leading: Vec<(usize, ProbeOutcome)> = (0..MVP_TARGETS.len())
+            .map(|index| {
+                let outcome = if MVP_TARGETS[index].key == "discord-main" {
+                    Cut
+                } else {
+                    Answered
+                };
+                (index, outcome)
+            })
+            .collect();
+        let degree = report(&leading).degree();
+        assert!(
+            !degree.clear_groups.iter().any(|group| group == "Discord"),
+            "the first target of a group failing must retract the group: {:?}",
+            degree.clear_groups
+        );
+        assert_eq!(degree.ratio(), "8/9");
+    }
+
+    /// The badge the TUI draws abbreviates a clear group by its first letter, so two groups that
+    /// shared one would be indistinguishable — and the collision would be silent.
+    ///
+    /// This is the guard rather than a lookup table: a table would be a second copy of the target
+    /// set that could drift, while this fails the moment a group is added or renamed into a
+    /// collision and forces the decision to be made deliberately.
+    #[test]
+    fn the_target_groups_are_distinct_and_start_with_distinct_letters() {
+        // Deduplicated by name first: several targets share a group (`Discord` has three), and the
+        // badge is per *group*, so an initial repeated by a second target of the same service is not
+        // a collision at all.
+        let mut names: Vec<&str> = Vec::new();
+        for target in MVP_TARGETS {
+            if !names.contains(&target.group) {
+                names.push(target.group);
+            }
+        }
+        let mut initials = std::collections::HashSet::new();
+        for name in &names {
+            let initial = name.chars().next().expect("a group name is never empty");
+            assert!(
+                initials.insert(initial),
+                "two target groups start with {initial:?}; a one-letter badge cannot tell them apart"
+            );
+        }
+        assert_eq!(
+            names.len(),
+            4,
+            "the target set is expected to span four services: {names:?}"
+        );
+        // A comma in a group name would split into two entries in the persisted list
+        // (`neko-store`'s `clear_groups_to_db`), which is why the encoding's guard lives here.
+        for name in names {
+            assert!(
+                !name.contains(','),
+                "a group name must not contain a comma: {name:?}"
+            );
+        }
     }
 
     /// Concurrency is bounded by the configuration and the report keeps target order.

@@ -147,6 +147,12 @@ probe to the platform TLS stack (`native-tls`) so it fingerprints like curl, or 
 and accept that the probe measures the rustls path. Until it is decided, a `cut`/`unreachable`
 verdict on a Google host should not be taken as proof that the strategy failed — the runbook says so.
 
+**This is now a caveat on the TUI's `l` too, and a sharper one**, because `l` presents the numbers as
+a row's *result*: a sweep row reading `6/9 Y+D` means "six of nine endpoints answered **over the
+rustls path**", so the three that did not may be three the strategy handles fine for a browser. The
+degree does not make the verdict less ambiguous here — it makes the ambiguity countable, which is the
+most it can do until §3.1 is decided (ADR-0040).
+
 ---
 
 ## 4. The TUI integration the product still owes
@@ -161,6 +167,12 @@ The target behaviour, as specified:
   which is a legitimate state and must render as one.
 - **`Enter` on a strategy activates it.** `Enter` on the active one disables it. `Enter` on another
   **switches atomically** — never "stop, then maybe start".
+- **`l` tests the strategies from the cursor down** — "does this strategy work, and how much of it"
+  (§9.4). It is a *sweep* rather than a probe, and it cannot be anything else: the probe is an
+  ordinary HTTPS request through the OS stack, so it measures whatever datapath is currently steering
+  and cannot address a strategy. Testing one without activating it would report the incumbent's result
+  under the candidate's name. Each row's result is `x/y` endpoints answered plus the services that
+  answered in full, persisted so it can be read back later (ADR-0040).
 - `z` again **tears everything down**: strategies off, daemon off, the virtual group disappears, and
   if it held the focus the focus moves to its neighbour. The `z` button stops glowing purple.
 
@@ -168,15 +180,20 @@ The target behaviour, as specified:
 
 `neko-control` and `neko-api` are **finished** as of this document:
 
-- `AppService::{zapret_catalog, zapret_engine, zapret_enable, zapret_disable}`, each building a
-  `ZapretService` over the same `AppService` handles. `enable`/`disable` reach the engine only
-  through `RuntimeHandle::zapret_apply`, so §1 п.11's TUN exclusion is enforced on this path too.
-  `ZapretService::enable` was relaxed from `&mut self` to `&self` — nothing on the activation path
-  touches the §9.4 tester — which is what lets a shared handle call it.
-- Four routes — `GET /v1/zapret/catalog`, `GET /v1/zapret/engine`, `POST /v1/zapret/enable`,
-  `POST /v1/zapret/disable` — with the paths named once as `wire::ZAPRET_*_PATH` so `server.rs` and
-  `client.rs` cannot disagree about them, and `Client::{zapret_catalog, zapret_engine,
-  zapret_enable, zapret_disable}` on both the embedded and remote arms.
+- `AppService::{zapret_catalog, zapret_engine, zapret_enable, zapret_disable,
+  start_zapret_test_from}`, each building a `ZapretService` over the same `AppService` handles.
+  `enable`/`disable` reach the engine only through `RuntimeHandle::zapret_apply`, so §1 п.11's TUN
+  exclusion is enforced on this path too. `ZapretService::enable` was relaxed from `&mut self` to
+  `&self` — nothing on the activation path touches the §9.4 tester — which is what lets a shared
+  handle call it.
+- Five routes — `GET /v1/zapret/catalog`, `GET /v1/zapret/engine`, `POST /v1/zapret/enable`,
+  `POST /v1/zapret/disable`, `POST /v1/zapret/test` — with the paths named once as
+  `wire::ZAPRET_*_PATH` so `server.rs` and `client.rs` cannot disagree about them, and
+  `Client::{zapret_catalog, zapret_engine, zapret_enable, zapret_disable, start_zapret_test_from}` on
+  both the embedded and remote arms. The fifth answers with an `OperationSnapshot` rather than a
+  report: a sweep restarts the engine once per strategy and is minutes long, so it is started and
+  watched through `Event::OperationProgress`/`Event::OperationFinished` and cancelled through
+  `cancel_operation` like every other test.
 - `ZapretCatalog`, `ZapretGroup` and `ZapretEnableOutcome` are `Serialize`/`Deserialize`, and a
   round-trip test covers the catalog (including the empty case, which is how "nothing installed"
   stays distinguishable from "broken").
@@ -191,12 +208,19 @@ Nothing about the raw tier is reachable *only* from `just`.
 
 > **Built.** This section is kept as the design record; the decisions it was planned from are in
 > ADR-0035 (the control), ADR-0036 (the view in the navigation order), ADR-0037 (presence follows
-> the plane) and ADR-0039 (the counter, the exclusion's predicate width, and the async transition).
+> the plane), ADR-0039 (the counter, the exclusion's predicate width, and the async transition) and
+> ADR-0040 (the `l` sweep, the persisted degree, and the remembered strategy).
 > Two departures from the target behaviour above were taken deliberately and are recorded rather
 > than silent: the entry is present **iff** the plane is live (so `z`-off *does* make it disappear
 > and hand focus to its neighbour, as §4 asks — ADR-0037 reversed ADR-0036 decision 2 to get there),
 > and the bar **names** the entry (`Z/74`) rather than numbering it as a position in `groups`, which
 > is what `i/n` produced a `1/75` from.
+>
+> Two things §4 does not ask for and the built UI does anyway, both because the alternative is worse:
+> `z`-on activates a strategy (the engines are configured *from* a strategy document, so a
+> strategy-less mode does not exist to enable) and it re-activates **the one the user last chose**
+> rather than the first row; and `l` is refused while TUN holds the packet path, because every step
+> would then be measuring TUN.
 
 The remaining work is entirely in `neko-tui`, and the reason it is a slice of its own is that the
 virtual group is not a rendering detail: it is a new member of the **navigation order**.

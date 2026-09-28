@@ -7,7 +7,7 @@
 use crate::actor::{invalid_db, parse_id};
 use neko_domain::{
     CapabilityTier, PlatformMask, RawEngineKind, TestOutcome, ZapretEngineSnapshot,
-    ZapretEngineStatus, ZapretStrategyId, ZapretStrategySummary,
+    ZapretEngineStatus, ZapretStrategyId, ZapretStrategySummary, ZapretTestDegree,
 };
 use rusqlite::Row;
 
@@ -15,8 +15,7 @@ use rusqlite::Row;
 ///
 /// `ir_json` and `provenance_json` are absent on purpose: the list path must never materialise the
 /// full strategy, exactly as `SUMMARY_COLUMNS` for servers never selects `spec_json`.
-pub(crate) const ZAPRET_SUMMARY_COLUMNS: &str =
-    "id,group_id,name,tier,platform_mask,active,test_outcome,last_test_at,update_rev";
+pub(crate) const ZAPRET_SUMMARY_COLUMNS: &str = "id,group_id,name,tier,platform_mask,active,test_outcome,last_test_at,update_rev,test_answered,test_total,test_clear_groups";
 
 /// Lowercased strategy name, the only user-searchable field of a summary row.
 pub(crate) fn search_key(name: &str) -> String {
@@ -34,6 +33,13 @@ pub(crate) fn row_zapret_summary(row: &Row<'_>) -> rusqlite::Result<ZapretStrate
     let outcome =
         test_outcome_from_db(&outcome_text).ok_or_else(|| invalid_db("invalid zapret outcome"))?;
     let last_test_at: Option<i64> = row.get(7)?;
+    // `test_total` is the discriminator, not `last_test_at`: the two are written by the same call,
+    // but a zero total is what the column *means* ("no probe measured anything"), so reading the
+    // degree's presence from it keeps the rule in one place instead of restating "an observation
+    // happened" through a timestamp.
+    let answered = u32::try_from(row.get::<_, i64>(9)?).unwrap_or(0);
+    let total = u32::try_from(row.get::<_, i64>(10)?).unwrap_or(0);
+    let clear_groups_text: String = row.get(11)?;
     Ok(ZapretStrategySummary {
         id,
         group_id,
@@ -45,6 +51,11 @@ pub(crate) fn row_zapret_summary(row: &Row<'_>) -> rusqlite::Result<ZapretStrate
         // observation once a probe actually ran.
         last_test: last_test_at.map(|_| outcome),
         last_test_at_ms: last_test_at,
+        last_test_degree: (total > 0).then(|| ZapretTestDegree {
+            answered,
+            total,
+            clear_groups: clear_groups_from_db(&clear_groups_text),
+        }),
         update_rev: u64::try_from(row.get::<_, i64>(8)?).unwrap_or_default(),
     })
 }
@@ -68,7 +79,26 @@ pub(crate) fn row_engine_state(row: &Row<'_>) -> rusqlite::Result<ZapretEngineSn
         status,
         last_error: row.get(5)?,
         updated_at_ms: row.get(6)?,
+        last_strategy_id: row.get::<_, Option<String>>(7)?.map(parse_id).transpose()?,
     })
+}
+
+/// The group list as it is stored: a comma-separated run of names, empty when nothing came back.
+///
+/// A name containing a comma would not survive the round trip. None can — the names come from
+/// `MVP_TARGETS`, and `neko-runtime`'s own test pins them — and a name that did would decode as two
+/// groups, which is why the runtime test that pins the target set is the guard for this encoding
+/// rather than a note here.
+pub(crate) fn clear_groups_to_db(groups: &[String]) -> String {
+    groups.join(",")
+}
+
+pub(crate) fn clear_groups_from_db(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .filter(|group| !group.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 pub(crate) fn tier_to_db(tier: CapabilityTier) -> &'static str {
@@ -224,5 +254,19 @@ mod tests {
     #[test]
     fn search_key_is_the_lowercased_trimmed_name() {
         assert_eq!(search_key("  General ALT11 "), "general alt11");
+    }
+
+    /// The group list is a comma-separated run, and the empty list is the empty string rather than a
+    /// one-element list holding nothing — which is what `split` would produce if the filter were
+    /// dropped, and would render as a badge for a group named "".
+    #[test]
+    fn clear_groups_round_trip_and_an_empty_list_stays_empty() {
+        let groups = vec!["Discord".to_owned(), "YouTube".to_owned()];
+        assert_eq!(clear_groups_to_db(&groups), "Discord,YouTube");
+        assert_eq!(clear_groups_from_db("Discord,YouTube"), groups);
+        assert_eq!(clear_groups_from_db(""), Vec::<String>::new());
+        assert_eq!(clear_groups_to_db(&[]), "");
+        // A trailing separator is what a naive join on a partially-cleared list would leave.
+        assert_eq!(clear_groups_from_db("Discord,"), vec!["Discord".to_owned()]);
     }
 }

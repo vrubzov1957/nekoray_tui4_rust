@@ -8,7 +8,7 @@ use crate::{
     import_registry::ImportRegistry,
     operation_registry::OperationRegistry,
     subscription_service,
-    zapret::{ZapretCatalog, ZapretEnableOutcome, ZapretService},
+    zapret::{ZapretCatalog, ZapretEnableOutcome, ZapretService, ZapretSweepStep},
 };
 use futures_util::{StreamExt, stream};
 use neko_domain::{
@@ -20,6 +20,7 @@ use neko_domain::{
     ServerDetails, ServerId, ServerPatch, ServiceAction, ServiceSnapshot, SourceKind, SourceMeta,
     SplitRule, StatusSnapshot, SystemProxySnapshot, SystemProxyStatus, TestOrder,
     TestProgressSummary, TestStatus, TrafficPoint, TrafficScope, ZapretEngineSnapshot,
+    ZapretStrategyId,
 };
 use neko_import::{preview_text, source::SourceLimits};
 use neko_platform::{AppConfig, AppPaths, NativeSystemProxy, ProxySnapshot, SystemProxyBackend};
@@ -40,6 +41,60 @@ const LATENCY_TEST_PARALLELISM: usize = 32;
 const SPEED_TEST_PARALLELISM: usize = 3;
 const TEST_PROGRESS_BATCH: u64 = 32;
 const TEST_PROGRESS_MAX_DELAY: Duration = Duration::from_millis(100);
+
+/// The scope a zapret sweep is busy on, for [`OperationRegistry::begin_test`]'s mutual exclusion.
+///
+/// One scope for the whole machine rather than one per group, because the raw tier is one per
+/// machine: two sweeps over two groups would still be restarting the same engine under each other,
+/// so scoping this per group would let exactly the interference through that the scope exists to
+/// prevent.
+const ZAPRET_SWEEP_SCOPE: &str = "zapret:sweep";
+
+/// The strategies a sweep will walk: `start_strategy` and everything after it in catalog order.
+///
+/// The walk is "from the cursor down" because that is how the user aims it — the rows below the
+/// cursor are the ones they have not settled on yet — and it is deliberately **not** "the whole
+/// catalog": sweeping 22 strategies restarts the engine 22 times, and the cursor is the only
+/// selection the view has.
+///
+/// Selectors are ids rather than names, and that is not a detail: `ZapretCatalog::duplicated_names`
+/// exists because a name can be held by more than one strategy, and a name is refused as a selector
+/// in exactly that case. A sweep that built its list from names would fail partway through on a
+/// catalog the user can legitimately have.
+///
+/// # Errors
+///
+/// [`ErrorCode::NotFound`] when there is nothing to sweep, with the fix in the detail — an empty
+/// catalog is a legitimate state, not a broken one, and it is the state a fresh install is in.
+fn zapret_sweep_selectors(
+    catalog: &ZapretCatalog,
+    start_strategy: Option<ZapretStrategyId>,
+) -> Result<Vec<String>, PublicError> {
+    let strategies = catalog.strategies();
+    if strategies.is_empty() {
+        return Err(
+            PublicError::new(ErrorCode::NotFound, "no zapret strategies to test")
+                .detail("the catalog is empty; import one with `nekotui zapret import <file.bat>`"),
+        );
+    }
+    let from = match start_strategy {
+        Some(id) => strategies
+            .iter()
+            .position(|strategy| strategy.id == id)
+            .ok_or_else(|| {
+                PublicError::new(
+                    ErrorCode::NotFound,
+                    "that strategy is no longer in the catalog",
+                )
+                .detail("re-read the list and try again")
+            })?,
+        None => 0,
+    };
+    Ok(strategies[from..]
+        .iter()
+        .map(|strategy| strategy.id.to_string())
+        .collect())
+}
 
 #[derive(Debug, Clone)]
 pub struct AppServiceConfig {
@@ -3214,12 +3269,25 @@ impl AppService {
     /// — which is how a strategy could stay starred, and the header control stay purple, after the
     /// engine had gone (ADR-0037 decision 3). The watch channel already existed
     /// ([`neko_runtime::RuntimeHandle::subscribe_zapret`]); nothing was reading it.
+    ///
+    /// The snapshot is completed from the store before it is sent, because the two halves of the row
+    /// live in different processes' heads: the runtime reports what it is doing and owns no
+    /// preference, so it answers `last_strategy_id: None` — while the column belongs to the store and
+    /// holds the strategy the user last chose. Forwarding the runtime's answer unchanged would erase
+    /// that choice on every transition, *including the stop that must not erase it*, and every
+    /// subscriber would inherit the erasure. Read back here, at the one place all of them pass
+    /// through, rather than patched by each reader (ADR-0040 decision 2).
     fn spawn_zapret_event_bridge(&self) {
         let mut rx = self.inner.runtime.subscribe_zapret();
         let this = self.clone();
         tokio::spawn(async move {
             while rx.changed().await.is_ok() {
-                let snapshot = rx.borrow().clone();
+                let mut snapshot = rx.borrow().clone();
+                if snapshot.last_strategy_id.is_none()
+                    && let Ok(stored) = this.zapret_engine().await
+                {
+                    snapshot.last_strategy_id = stored.last_strategy_id;
+                }
                 this.inner
                     .events
                     .emit(Event::ZapretEngineChanged { snapshot })
@@ -3614,6 +3682,245 @@ impl AppService {
     /// Only when a running engine cannot be reaped.
     pub async fn zapret_disable(&self) -> Result<ZapretEngineSnapshot, PublicError> {
         self.zapret_service()?.disable().await
+    }
+
+    /// Sweep §9.4's connectivity probe over the catalog, from `start_strategy` down, as one
+    /// operation.
+    ///
+    /// # Why this is a sweep and not a loop of reads
+    ///
+    /// The probe is an ordinary HTTPS request through the operating system's stack, so it measures
+    /// whatever datapath is currently steering — which is why a test of a strategy that is *not*
+    /// running would report the incumbent's result under the candidate's name. Comparing strategies
+    /// therefore means putting each one up, measuring, and moving on; `ZapretService::sweep_step` is
+    /// that pair and this is the walk over it.
+    ///
+    /// # What it leaves behind
+    ///
+    /// The engine is put back where the sweep found it — the strategy that was running, or down when
+    /// none was. A measurement that silently leaves the machine on the last strategy it happened to
+    /// try is the kind of surprise this subsystem's ADRs keep refusing, and the results are persisted
+    /// per strategy (migration `0006`) precisely so that acting on them is a separate, deliberate
+    /// act. A cancelled sweep restores too: the side effect is meant to be transient whatever ends it.
+    ///
+    /// # Why an operation rather than a spawned task in the caller
+    ///
+    /// Handbook §9.4 specifies `Test` as an asynchronous `OperationKind::ZapretTest` with progress
+    /// through `OperationProgress`, and the shape earns its keep here: the sweep is minutes long, it
+    /// must be cancellable, and its progress belongs on the footer that already renders latency and
+    /// speed tests. It also gets the mutual exclusion for free — `begin_test` refuses a second sweep
+    /// on the same scope — which matters because each step restarts the engine.
+    ///
+    /// # Errors
+    ///
+    /// * [`ErrorCode::NotFound`] when the catalog is empty, or when `start_strategy` is not in it.
+    /// * [`ErrorCode::TestBusy`] when a sweep is already running.
+    pub async fn start_zapret_test_from(
+        &self,
+        start_strategy: Option<ZapretStrategyId>,
+    ) -> Result<OperationSnapshot, PublicError> {
+        let catalog = self.zapret_service()?.catalog().await?;
+        let selectors = zapret_sweep_selectors(&catalog, start_strategy)?;
+        let total = u64::try_from(selectors.len()).unwrap_or(u64::MAX);
+        // Read *before* the first step, because the first step replaces whatever is running. The
+        // engine's own record is the authority on what that is (ADR-0037 decision 3).
+        let restore = self
+            .zapret_service()?
+            .engine_snapshot()
+            .await
+            .ok()
+            .and_then(|snapshot| snapshot.active_strategy_id);
+        let (snapshot, cancellation) = self
+            .inner
+            .operations
+            .begin_test(
+                OperationKind::ZapretTest,
+                ZAPRET_SWEEP_SCOPE,
+                Some(total),
+                Some(format!(
+                    "zapret · {total} strateg{} from the cursor down",
+                    if total == 1 { "y" } else { "ies" }
+                )),
+            )
+            .await?;
+        self.inner
+            .events
+            .emit(Event::OperationProgress {
+                snapshot: snapshot.clone(),
+            })
+            .await;
+        let this = self.clone();
+        let id = snapshot.id;
+        tokio::spawn(async move {
+            this.run_zapret_sweep(id, selectors, restore, cancellation)
+                .await;
+        });
+        Ok(snapshot)
+    }
+
+    /// Walk a sweep to the end, reporting each step and restoring the datapath on the way out.
+    ///
+    /// Split from [`Self::start_zapret_test_from`] because the two have different lifetimes: the
+    /// start returns to the caller as soon as the operation exists, and everything below happens
+    /// after the response has already been sent.
+    async fn run_zapret_sweep(
+        &self,
+        id: OperationId,
+        selectors: Vec<String>,
+        restore: Option<ZapretStrategyId>,
+        cancellation: CancellationToken,
+    ) {
+        let mut service = match self.zapret_service() {
+            Ok(service) => service,
+            Err(error) => {
+                self.fail_zapret_sweep(id, error).await;
+                return;
+            }
+        };
+        let total = u64::try_from(selectors.len()).unwrap_or(u64::MAX);
+        let mut completed = 0u64;
+        let mut whole = 0usize;
+        let mut partial = 0usize;
+        let mut errored = 0usize;
+        let mut activated = false;
+        let mut failure: Option<PublicError> = None;
+        for selector in &selectors {
+            if cancellation.is_cancelled() {
+                break;
+            }
+            match service.sweep_step(selector, &cancellation).await {
+                Ok(step) => {
+                    activated = true;
+                    completed = completed.saturating_add(1);
+                    match step.outcome {
+                        neko_domain::TestOutcome::Reachable => whole = whole.saturating_add(1),
+                        neko_domain::TestOutcome::Unreachable => {
+                            partial = partial.saturating_add(1);
+                        }
+                        _ => errored = errored.saturating_add(1),
+                    }
+                    self.emit_zapret_step(&step).await;
+                    self.publish_operation_progress(
+                        id,
+                        completed,
+                        Some(format!("{whole} ok · {partial} partial · {errored} error")),
+                    )
+                    .await;
+                }
+                // The first failure ends the sweep. Continuing would measure the strategies after it
+                // against a datapath the failed step never established, and reporting those as their
+                // own results is the same lie a probe-without-activation would tell.
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+        // Whatever ended the walk, the datapath goes back first: a failure that left the engine on a
+        // half-tested strategy would be a worse outcome than the failure itself.
+        let restored = self
+            .restore_after_sweep(&mut service, restore, activated)
+            .await;
+        if let Some(error) = failure {
+            let error = match &restored {
+                Ok(note) => {
+                    error.detail(format!("the sweep stopped early; the raw tier was {note}"))
+                }
+                Err(restore_error) => error.detail(format!(
+                    "the sweep stopped early and the raw tier could not be put back: {}",
+                    restore_error.message
+                )),
+            };
+            self.fail_zapret_sweep(id, error).await;
+            return;
+        }
+        let restore_note = match &restored {
+            Ok(note) => (*note).to_owned(),
+            Err(error) => format!("could not be put back ({})", error.message),
+        };
+        let cancelled = cancellation.is_cancelled();
+        let message = format!(
+            "zapret sweep {} · {completed}/{total} · {whole} ok · {partial} partial · \
+             {errored} error · raw tier {restore_note}",
+            if cancelled { "cancelled" } else { "complete" }
+        );
+        self.finish_operation(id, message).await;
+    }
+
+    /// Put the raw tier back where the sweep found it.
+    ///
+    /// Returns a phrase for the closing message rather than only a result, because the caller has to
+    /// say *what* it left behind either way — "restored general-alt9" and "left stopped" are
+    /// different facts about the machine and a caller that reported only success would leave the user
+    /// to guess which one happened.
+    async fn restore_after_sweep(
+        &self,
+        service: &mut ZapretService,
+        restore: Option<ZapretStrategyId>,
+        activated: bool,
+    ) -> Result<&'static str, PublicError> {
+        if !activated {
+            return Ok("untouched");
+        }
+        let Some(id) = restore else {
+            // Nothing was running when the sweep started, so nothing should be running when it ends.
+            // Leaving the last-tested strategy up would turn a measurement into a configuration
+            // change the user never asked for.
+            service.disable().await?;
+            return Ok("left stopped");
+        };
+        service.enable(&id.to_string()).await?;
+        Ok("restored")
+    }
+
+    /// Push one sweep step's observation to every reader of the strategy rows.
+    ///
+    /// The values come from the row `sweep_step` re-read rather than from the report, so the event
+    /// says what the catalog now holds: a step the rate-limit answered from cache writes nothing, and
+    /// an event built from the report would announce a revision and a timestamp that were never
+    /// stored.
+    async fn emit_zapret_step(&self, step: &ZapretSweepStep) {
+        self.inner
+            .events
+            .emit(Event::ZapretStrategyChanged {
+                id: step.strategy.id,
+                update_rev: step.strategy.update_rev,
+                outcome: step.strategy.last_test,
+                degree: step.strategy.last_test_degree.clone(),
+            })
+            .await;
+    }
+
+    async fn publish_operation_progress(
+        &self,
+        id: OperationId,
+        completed: u64,
+        message: Option<String>,
+    ) {
+        if let Ok(progress) = self.inner.operations.progress(id, completed, message).await {
+            self.inner
+                .events
+                .emit(Event::OperationProgress { snapshot: progress })
+                .await;
+        }
+    }
+
+    async fn fail_zapret_sweep(&self, id: OperationId, error: PublicError) {
+        if let Ok(failed) = self.inner.operations.fail(id, error).await {
+            self.inner
+                .events
+                .emit(Event::OperationFinished { snapshot: failed })
+                .await;
+        }
+    }
+
+    async fn finish_operation(&self, id: OperationId, message: String) {
+        if let Ok(finished) = self.inner.operations.finish(id, Some(message)).await {
+            self.inner
+                .events
+                .emit(Event::OperationFinished { snapshot: finished })
+                .await;
+        }
     }
 }
 
@@ -4456,6 +4763,87 @@ mod tests {
             process_path_basename("/usr/bin/curl").as_deref(),
             Some("curl")
         );
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The zapret sweep's walk
+    // -----------------------------------------------------------------------------------------
+
+    /// A catalog of `names.len()` strategies, in the given order.
+    fn sweep_catalog(names: &[&str]) -> ZapretCatalog {
+        ZapretCatalog {
+            groups: vec![crate::zapret::ZapretGroup {
+                id: GroupId::new(),
+                name: "zapret".into(),
+                strategies: names
+                    .iter()
+                    .map(|name| neko_domain::ZapretStrategySummary {
+                        id: ZapretStrategyId::new(),
+                        group_id: GroupId::new(),
+                        name: (*name).to_owned(),
+                        tier: neko_domain::CapabilityTier::RawRequired,
+                        platforms: neko_domain::PlatformMask::ALL,
+                        active: false,
+                        last_test: None,
+                        last_test_at_ms: None,
+                        last_test_degree: None,
+                        update_rev: 1,
+                    })
+                    .collect(),
+            }],
+        }
+    }
+
+    /// The walk starts at the cursor and runs to the end — not the whole catalog, and not the rows
+    /// above the cursor.
+    #[test]
+    fn a_sweep_walks_from_the_cursor_to_the_end_of_the_catalog() {
+        let catalog = sweep_catalog(&["a", "b", "c", "d"]);
+        let ids: Vec<ZapretStrategyId> = catalog
+            .strategies()
+            .iter()
+            .map(|strategy| strategy.id)
+            .collect();
+
+        let all = zapret_sweep_selectors(&catalog, None).expect("the whole catalog");
+        assert_eq!(all, ids.iter().map(ToString::to_string).collect::<Vec<_>>());
+
+        let from_second = zapret_sweep_selectors(&catalog, Some(ids[1])).expect("from the cursor");
+        assert_eq!(
+            from_second,
+            ids[1..].iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "the cursor's own row is included, and nothing above it is"
+        );
+
+        let from_last = zapret_sweep_selectors(&catalog, Some(ids[3])).expect("one row");
+        assert_eq!(from_last.len(), 1);
+    }
+
+    /// A sweep of an empty catalog is a named state, not a silent no-op: pressing the key on a fresh
+    /// install has to say what to do about it.
+    #[test]
+    fn sweeping_an_empty_catalog_is_refused_with_the_fix() {
+        let error =
+            zapret_sweep_selectors(&ZapretCatalog::default(), None).expect_err("nothing to sweep");
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert!(
+            error
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("import")),
+            "the refusal has to name the command that fixes it: {error:?}"
+        );
+    }
+
+    /// A start id that is no longer in the catalog is refused rather than rounded to the first row —
+    /// the user's cursor pointed at a strategy that has since been deleted, and sweeping from
+    /// somewhere else would measure a different set than the one they asked for.
+    #[test]
+    fn a_stale_cursor_is_refused_rather_than_moved() {
+        let catalog = sweep_catalog(&["a", "b"]);
+        let error = zapret_sweep_selectors(&catalog, Some(ZapretStrategyId::new()))
+            .expect_err("a strategy that is not in the catalog");
+        assert_eq!(error.code, ErrorCode::NotFound);
     }
 
     #[test]

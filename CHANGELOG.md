@@ -2,6 +2,83 @@
 
 ## Unreleased — iteration 12
 
+- **made a strategy test reachable, as a sweep, and made `z` remember the strategy the user chose**
+  (ADR-0040, extending ADR-0037 decision 3 and ADR-0036 decision 2, and superseding ADR-0035
+  decision 4's interim rule as far as a bare `z` is concerned). Two asks from one session; the first
+  one's reconnaissance changed its shape.
+  - **the tester was complete and unreachable.** §9.4's prober — the fixed endpoint set, the 60 s
+    per-strategy rate limit that survives a process boundary, the persisted verdict — was already
+    built, and there was no way to reach it: no `Client::zapret_test`, no route, no binding. That is
+    why the feature read as absent;
+  - **so `l` in the virtual `Zapret` group is a *sweep*, not a probe.** The probe is an ordinary HTTPS
+    GET through the OS stack, so it measures **whatever datapath is currently steering** — it cannot
+    address a strategy, and a "test this strategy" that did not activate it would report the
+    *incumbent's* result under the candidate's name. `ZapretService::sweep_step` is therefore
+    `enable` → `test(refresh = false)` → re-`resolve`, and `run_zapret_sweep` walks it from the cursor
+    row to the end of the catalog. `refresh = false` because the rate limit exists to stop a *process*
+    re-probing inside a minute, and a 74-row walk whose second half was answered from the first half's
+    cache would be measuring nothing. The **first failure ends the walk** — continuing would measure
+    the remaining rows against a datapath the failed step never established — and the pre-sweep
+    datapath is restored on every exit path including cancellation, with the restore's own outcome in
+    the closing message (`restored` / `left stopped` / `untouched`), because "it worked" and "the
+    machine is where you left it" are different facts;
+  - **it is an operation, with a scope of its own.** `OperationKind::ZapretTest` on `zapret:sweep`, so
+    progress, cancellation and `TestBusy` come from the registry that already does those; two sweeps
+    would each be pulling the datapath out from under the other's measurement. The TUI finds it to
+    cancel by *kind*, not through `operation_matches_action`, because `l` means a server latency test
+    everywhere else and one action naming both operations would let the two cancel paths reach for
+    each other's work. `l` is refused, with a notice, while a plane transition is in flight and while
+    TUN holds the packet path — the second because every step would be measuring TUN and the backend
+    refuses the activation for exactly that reason, so the alternative is an operation the user
+    watches fail on step one;
+  - **the verdict is now a degree.** `x/y` alone cannot distinguish "all of YouTube missed" from "one
+    endpoint of each of four services missed", so `ZapretTestReport::degree()` computes
+    `ZapretTestDegree { answered, total, clear_groups }` while the runtime still holds the probe
+    results, and the row stores it in the *same* statement as the verdict (`test_answered` /
+    `test_total` / `test_clear_groups`, migration `0006`). `clear_groups` names only the services where
+    **every** endpoint answered — the report's `Y+D` — and is a comma-separated run of names rather
+    than a bitmask so the target set is not duplicated; the runtime's own test pins that the names are
+    distinct, start with distinct letters and contain no comma, which is what makes the encoding safe.
+    The `test` cell renders `7/9 D+G`, its colour follows the **verdict** rather than the ratio (a
+    strategy the engine calls unreachable while some endpoints answered is still one that does not
+    work), and the row is patched as each step lands through `Event::ZapretStrategyChanged` — the
+    strategy-row half of §13.3, defined when the domain types landed and never emitted until now —
+    under the same `update_rev` guard `ServerPatched` uses. The footer shows the sweep's progress;
+  - **`z`-on re-activates the strategy the user last chose.** The engines are configured *from* a
+    strategy document (`Daemon.Run` loads it before binding the socket), so a strategy-less "zapret
+    mode" does not exist to enable — which the user accepted; what was unacceptable was the *choice*,
+    and the cause was structural: `disable` clears the catalog's `active` column, so the fallback
+    chain ended at the first row and the memory had nowhere to live.
+    `zapret_engine_state.last_strategy_id` (migration `0007`) is that place. It is written by
+    `zapret_set_active(Some(id))` — the only place a strategy is chosen, so choosing *is* remembering
+    and no caller can forget — as an upsert, because it must not depend on the engine-state row
+    already existing; it is **not** cleared by `zapret_set_active(None)`, because surviving a stop is
+    the whole point; `zapret_save_engine_state` omits the column on purpose and that omission is
+    load-bearing (it is the write a `disable` performs, and a "completed" column list there would
+    erase the memory on every stop); the FK is `ON DELETE SET NULL`. A store test pins both halves —
+    survives a stop, cleared by a delete. `UiState::active_zapret_selector()` reads cursor →
+    remembered (validated against the catalog, since the row can be gone) → the catalog's `active` row
+    → the first; the catalog's flag stays as the rung *below* rather than being dropped, because it is
+    what carries an upgrade forward from a database written before `0007`;
+  - **one hole found while wiring the reader.** The engine event bridge forwards the *runtime's*
+    snapshot, and the runtime owns no preference — it answers `last_strategy_id: None`, because the
+    column belongs to the store. Forwarding that unchanged would erase the remembered choice on every
+    transition, *including the stop that must not erase it*, and every subscriber would inherit the
+    erasure. The bridge now completes the snapshot from the store before emitting, at the one place
+    all readers pass through, rather than leaving each reader to patch it;
+  - new API: `POST /v1/zapret/test` and `Client::start_zapret_test_from`;
+- verified: `cargo fmt --all -- --check` clean; `cargo check --workspace --all-targets
+  --all-features --locked` clean; `cargo test --workspace --locked --no-fail-fast`
+  **575 passed / 0 failed / 1 ignored** (`neko-tui` 66, up from 59 — the sweep lookup, the state
+  patch, the remembered selector and the degree cell; `neko-api` 5; `neko-runtime` 217;
+  `neko-control` 39 + 1 ignored; `neko-store` 23); `scripts/verify-static.py` 79 passed with its one
+  pre-existing build-cache failure; clippy adds no finding in any touched crate — the sweep's own
+  three findings in `neko-control` (`single_match_else` twice, `redundant_closure` once) were
+  **rewritten rather than allowed**, and the one new finding in `neko-tui`
+  (`match_wildcard_for_single_variants`, because adding the `ZapretStrategyChanged` arm left the `_`
+  covering only `BackendReady`) was fixed by **naming** the variant, so the match is now exhaustive
+  and a future event cannot be dropped from the repaint path by accident. `ADR-0040` records the four
+  decisions.
 - **made the plane switch be decided on the plane that is *held*, and stopped awaiting it on the
   render thread** (ADR-0039, amending ADR-0034 decision 2 and extending ADR-0037 decision 3). Three
   reports from the next session; the third was the substantive one.

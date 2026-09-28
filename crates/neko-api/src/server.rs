@@ -5,7 +5,7 @@ use crate::{
         PreviewImport, ProfileAction, ProfileDraft, RenameGroup, ReorderAction, ReorderGroups,
         ReplaceRules, ServerAction, SetGroup, StartTest, SystemProxyAction, TestModeWire,
         TestScopeWire, UpdateGroup, UpdateServerText, ZAPRET_CATALOG_PATH, ZAPRET_DISABLE_PATH,
-        ZAPRET_ENABLE_PATH, ZAPRET_ENGINE_PATH, ZapretEnable,
+        ZAPRET_ENABLE_PATH, ZAPRET_ENGINE_PATH, ZAPRET_TEST_PATH, ZapretEnable, ZapretTestRequest,
     },
 };
 use axum::{
@@ -134,13 +134,14 @@ impl ApiServer {
             .route("/v1/doctor/summary", get(diagnostics))
             .route("/v1/service", get(service_status))
             .route("/v1/service/action", post(service_action))
-            // The raw tier. Four routes rather than one "zapret action" verb because the two reads
-            // are what the TUI polls and the two writes are what it triggers; folding them together
+            // The raw tier. Five routes rather than one "zapret action" verb because the two reads
+            // are what the TUI polls and the three writes are what it triggers; folding them together
             // would make the read path carry a payload it never uses.
             .route(ZAPRET_CATALOG_PATH, get(zapret_catalog))
             .route(ZAPRET_ENGINE_PATH, get(zapret_engine))
             .route(ZAPRET_ENABLE_PATH, post(zapret_enable))
             .route(ZAPRET_DISABLE_PATH, post(zapret_disable))
+            .route(ZAPRET_TEST_PATH, post(zapret_test))
             .route("/v1/events", get(events))
             .layer(DefaultBodyLimit::max(1024 * 1024));
         let import = Router::new()
@@ -604,6 +605,21 @@ async fn zapret_disable(
     State(s): State<ApiState>,
 ) -> Result<Json<neko_domain::ZapretEngineSnapshot>, ApiErr> {
     Ok(Json(s.app.zapret_disable().await?))
+}
+
+/// Start a connectivity sweep over the catalog, from the named row down.
+///
+/// Answers with the operation's snapshot rather than a report, because the sweep is minutes long and
+/// restarts the engine once per strategy: the caller watches `Event::OperationProgress` /
+/// `Event::OperationFinished` and cancels through `cancel_operation` exactly as for a latency or
+/// speed test. A second sweep while one is in flight is refused with `ErrorCode::TestBusy` by the
+/// operation registry's scope, not by a check here — two sweeps would each be restarting the engine
+/// underneath the other.
+async fn zapret_test(
+    State(s): State<ApiState>,
+    Json(v): Json<ZapretTestRequest>,
+) -> Result<Json<neko_domain::OperationSnapshot>, ApiErr> {
+    Ok(Json(s.app.start_zapret_test_from(v.strategy).await?))
 }
 
 async fn events(

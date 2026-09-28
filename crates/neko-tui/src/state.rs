@@ -2,8 +2,8 @@ use neko_domain::{
     AppliedConnection, BackendMode, GroupId, GroupSummary, Profile, ProfileId, ProfileMode,
     PublicLogEntry, RuleAction, RuleId, RuleKind, RuntimeFlowSummary, RuntimeSlot, RuntimeSnapshot,
     RuntimeStatus, ServerId, ServerSummary, ServiceSnapshot, SourceKind, SplitRule, StatusSnapshot,
-    Subscription, SystemProxyStatus, TrafficPoint, ZapretEngineSnapshot, ZapretEngineStatus,
-    ZapretStrategySummary,
+    Subscription, SystemProxyStatus, TestOutcome, TrafficPoint, ZapretEngineSnapshot,
+    ZapretEngineStatus, ZapretStrategySummary, ZapretTestDegree,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -564,6 +564,42 @@ impl UiState {
             .position(|strategy| &strategy.id == cursor)
     }
 
+    /// Patch one strategy row from a test observation, refusing a stale one.
+    ///
+    /// The `update_rev` guard is the same one the `ServerPatched` arm applies: a sweep rewrites one
+    /// row every few seconds and its observations can overtake each other on the wire, so an older
+    /// one must not overwrite a newer one. Returns whether the row changed, which is what lets the
+    /// caller skip a repaint for an event it already had.
+    ///
+    /// `outcome` and `degree` are taken together rather than separately because the store writes the
+    /// columns behind them in one statement: a row showing a fresh verdict next to the previous
+    /// numbers would be exactly the disagreement the degree exists to remove.
+    #[must_use]
+    pub fn apply_zapret_strategy_patch(
+        &mut self,
+        id: &neko_domain::ZapretStrategyId,
+        update_rev: u64,
+        outcome: Option<TestOutcome>,
+        degree: Option<ZapretTestDegree>,
+    ) -> bool {
+        let Some(row) = self
+            .zapret_catalog
+            .groups
+            .iter_mut()
+            .flat_map(|group| group.strategies.iter_mut())
+            .find(|strategy| &strategy.id == id)
+        else {
+            return false;
+        };
+        if update_rev < row.update_rev {
+            return false;
+        }
+        row.last_test = outcome;
+        row.last_test_degree = degree;
+        row.update_rev = update_rev;
+        true
+    }
+
     /// The strategy the `Zapret` view's cursor is on.
     #[must_use]
     pub fn zapret_row_at(&self, position: usize) -> Option<&ZapretStrategySummary> {
@@ -719,32 +755,48 @@ impl UiState {
     }
 
     /// The strategy the `z` toggle would activate: the `Zapret` view's cursor when it is current,
-    /// else the persisted active one, else the first.
+    /// else the one last chosen on this machine, else the persisted active row, else the first.
     ///
     /// The cursor wins while the virtual view is open because that is the view *being* a selection:
     /// moving the cursor there and then pressing `z` would be a round trip through a different
-    /// strategy otherwise. Outside the view there is no cursor in it, so the persisted choice — and
-    /// with nothing chosen, the first strategy — is the least surprising default.
+    /// strategy otherwise.
     ///
-    /// `None` means the catalog is empty — a legitimate state (nothing imported yet) that the
-    /// toggle reports rather than guessing at.
+    /// Outside the view the **remembered** choice comes first — `last_strategy_id`, written when a
+    /// strategy is activated and deliberately *not* cleared when the raw tier is stopped. The
+    /// engines cannot start without a strategy, so `z`-on always activates one, and the user's
+    /// complaint was that it was always the first: stopping the plane and starting it again forgot
+    /// which strategy they had picked. The catalog's `active` flag is the rung below it rather than
+    /// the same one, because `disable` clears it — it survives only to carry an upgrade forward, from
+    /// a database written before the remembered column existed (ADR-0040 decision 2).
+    ///
+    /// `None` means the catalog is empty — a legitimate state (nothing imported yet) that the toggle
+    /// reports rather than guessing at.
     #[must_use]
     pub fn active_zapret_selector(&self) -> Option<String> {
+        let strategies = self.zapret_catalog.strategies();
         if self.zapret_view
             && let Some(cursor) = &self.zapret_cursor
-            && self
-                .zapret_strategies()
-                .iter()
-                .any(|strategy| &strategy.id == cursor)
+            && strategies.iter().any(|strategy| &strategy.id == cursor)
         {
             return Some(cursor.to_string());
         }
-        let strategies = self.zapret_catalog.strategies();
-        strategies
-            .iter()
-            .find(|strategy| strategy.active)
-            .or_else(|| strategies.first())
-            .map(|strategy: &&ZapretStrategySummary| strategy.id.to_string())
+        // Validated against the catalog, not trusted: the row can be gone — the store nulls the
+        // column on delete, but this copy was read before that — and a selector naming a strategy
+        // that no longer exists is a refusal the user cannot act on.
+        let remembered = self
+            .zapret
+            .last_strategy_id
+            .as_ref()
+            .filter(|id| strategies.iter().any(|strategy| &strategy.id == *id));
+        remembered
+            .or_else(|| {
+                strategies
+                    .iter()
+                    .find(|strategy| strategy.active)
+                    .map(|strategy| &strategy.id)
+            })
+            .or_else(|| strategies.first().map(|strategy| &strategy.id))
+            .map(ToString::to_string)
     }
 
     #[must_use]
@@ -1167,6 +1219,7 @@ pub(crate) fn test_zapret_catalog(names: &[(&str, bool)]) -> neko_control::Zapre
                     active: *active,
                     last_test: None,
                     last_test_at_ms: None,
+                    last_test_degree: None,
                     update_rev: 0,
                 })
                 .collect(),
@@ -1325,7 +1378,7 @@ mod group_view_tests {
         assert_eq!(
             state.active_zapret_selector().as_deref(),
             Some(ids[0].as_str()),
-            "outside the view the running strategy wins"
+            "outside the view the catalog's persisted active row wins"
         );
 
         state.zapret_view = true;
@@ -1342,7 +1395,7 @@ mod group_view_tests {
         assert_eq!(
             state.active_zapret_selector().as_deref(),
             Some(ids[0].as_str()),
-            "a stale cursor falls back to the running strategy"
+            "a stale cursor falls back to the persisted row"
         );
 
         state.zapret_view = false;
@@ -1354,6 +1407,44 @@ mod group_view_tests {
         );
     }
 
+    /// `z`-on brings back the strategy the user last activated rather than the first row, and falls
+    /// back to the first only when nothing was ever chosen.
+    #[test]
+    fn the_toggle_remembers_the_last_strategy_it_activated() {
+        let mut state = test_state();
+        // Neither row is `active`: this is the state `disable` leaves behind, which is exactly when
+        // the remembered choice is the only thing that can name the right strategy.
+        state.zapret_catalog = test_zapret_catalog(&[("first", false), ("second", false)]);
+        let ids: Vec<neko_domain::ZapretStrategyId> = state
+            .zapret_strategies()
+            .iter()
+            .map(|strategy| strategy.id)
+            .collect();
+        let first = ids[0].to_string();
+        let second = ids[1].to_string();
+
+        assert_eq!(
+            state.active_zapret_selector().as_deref(),
+            Some(first.as_str()),
+            "nothing chosen yet: the first strategy is the default"
+        );
+
+        state.zapret.last_strategy_id = Some(ids[1]);
+        assert_eq!(
+            state.active_zapret_selector().as_deref(),
+            Some(second.as_str()),
+            "the remembered strategy outranks the first row"
+        );
+
+        // A remembered row that has since been deleted is ignored rather than handed to the engine.
+        state.zapret.last_strategy_id = Some(neko_domain::ZapretStrategyId::new());
+        assert_eq!(
+            state.active_zapret_selector().as_deref(),
+            Some(first.as_str()),
+            "a remembered row that is gone falls back rather than refusing"
+        );
+    }
+
     /// An empty catalog is a legitimate state the toggle reports instead of guessing.
     #[test]
     fn an_empty_catalog_has_no_selector() {
@@ -1361,5 +1452,48 @@ mod group_view_tests {
         state.zapret_view = true;
         assert_eq!(state.active_zapret_selector(), None);
         assert_eq!(state.zapret_cursor_pos(), None);
+    }
+
+    /// A sweep observation writes the verdict and the numbers in one go, and an observation that
+    /// arrives after a newer one is dropped rather than allowed to move the row backwards.
+    #[test]
+    fn a_strategy_patch_writes_the_verdict_and_the_degree_together() {
+        let mut state = test_state();
+        state.zapret_catalog = test_zapret_catalog(&[("first", false)]);
+        let id = state.zapret_strategies()[0].id;
+        let degree = ZapretTestDegree {
+            answered: 7,
+            total: 9,
+            clear_groups: vec!["Discord".to_owned()],
+        };
+
+        assert!(state.apply_zapret_strategy_patch(
+            &id,
+            4,
+            Some(TestOutcome::Unreachable),
+            Some(degree.clone())
+        ));
+        let row = state.zapret_strategies()[0];
+        assert_eq!(row.last_test, Some(TestOutcome::Unreachable));
+        assert_eq!(
+            row.last_test_degree.as_ref().map(ZapretTestDegree::ratio),
+            Some("7/9".to_owned()),
+            "the numbers land with the verdict, not on a later refresh"
+        );
+        assert_eq!(row.update_rev, 4);
+
+        // An older observation, still in flight while a newer one landed, must not undo it.
+        assert!(!state.apply_zapret_strategy_patch(&id, 3, Some(TestOutcome::Reachable), None));
+        let row = state.zapret_strategies()[0];
+        assert_eq!(row.last_test, Some(TestOutcome::Unreachable));
+        assert_eq!(row.update_rev, 4);
+
+        // A row that is not in the catalog at all is not a change the caller must repaint for.
+        assert!(!state.apply_zapret_strategy_patch(
+            &neko_domain::ZapretStrategyId::new(),
+            9,
+            None,
+            None
+        ));
     }
 }

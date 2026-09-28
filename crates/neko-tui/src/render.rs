@@ -693,7 +693,7 @@ fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {
                 OperationState::Pending | OperationState::Running
             ) && matches!(
                 operation.kind,
-                OperationKind::LatencyTest | OperationKind::SpeedTest
+                OperationKind::LatencyTest | OperationKind::SpeedTest | OperationKind::ZapretTest
             )
         })
         .take(2)
@@ -707,13 +707,42 @@ fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {
             let kind = match operation.kind {
                 OperationKind::LatencyTest => "latency",
                 OperationKind::SpeedTest => "speed",
+                OperationKind::ZapretTest => "zapret",
                 _ => "test",
             };
             let total = operation
                 .total
                 .map_or_else(|| "?".to_owned(), |value| value.to_string());
-            let progress = operation.test_progress.unwrap_or_default();
             let prefix = format!(" {kind} {}/{total} · ", operation.completed);
+            // A sweep counts *strategies* and reports one verdict each, so it shows the backend's own
+            // running tally. It never fills `test_progress`, and rendering the pair below for it would
+            // print `light 0 · full 0` — a measurement the sweep did not make, which is worse than
+            // showing no number at all.
+            if operation.kind == OperationKind::ZapretTest {
+                let detail = operation.message.clone().unwrap_or_default();
+                let suffix = "  ";
+                let item_width = unicode_width::UnicodeWidthStr::width(prefix.as_str())
+                    + unicode_width::UnicodeWidthStr::width(detail.as_str())
+                    + suffix.len();
+                if used.saturating_add(item_width) > budget {
+                    break;
+                }
+                spans.push(Span::styled(
+                    prefix,
+                    Style::default().bg(theme::MANTLE).fg(theme::TEXT),
+                ));
+                spans.push(Span::styled(
+                    detail,
+                    Style::default()
+                        .bg(theme::MANTLE)
+                        .fg(theme::PURPLE)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                spans.push(Span::raw(suffix));
+                used = used.saturating_add(item_width);
+                continue;
+            }
+            let progress = operation.test_progress.unwrap_or_default();
             let light = format!("light {}", progress.reachable);
             let full = format!(" · full {}", progress.available);
             let suffix = "  ";

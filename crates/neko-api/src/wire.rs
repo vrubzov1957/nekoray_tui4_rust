@@ -1,6 +1,6 @@
 use neko_domain::{
     GroupId, GroupKind, OperationId, ProfileId, ProfileMode, RuleAction, ServerId, SourceKind,
-    SplitRule, TestOrder,
+    SplitRule, TestOrder, ZapretStrategyId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -143,23 +143,42 @@ pub struct ZapretEnable {
     pub selector: String,
 }
 
+/// Start a connectivity sweep over the catalog, from `strategy` down.
+///
+/// `strategy` is an **id** rather than a selector string, unlike [`ZapretEnable`], and the difference
+/// is deliberate. `ZapretService::resolve` accepts a name, and a name can be held by more than one
+/// strategy — which the catalog itself reports through `duplicated_names` — so a sweep that addressed
+/// its starting row by name would fail partway through a catalog the user can legitimately have. The
+/// request names a row, and the TUI has the row's id.
+///
+/// `None` starts at the top of the catalog. The response is an `OperationSnapshot` rather than a
+/// result: a sweep restarts the engine once per strategy and is minutes long, so it is started and
+/// watched through `Event::OperationProgress` / `Event::OperationFinished`, and cancelled through
+/// `cancel_operation` like every other test.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ZapretTestRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<ZapretStrategyId>,
+}
+
 /// The raw-tier routes, named once.
 ///
 /// `server.rs` registers them and `client.rs` requests them, and the failure this prevents is a
 /// silent one: a typo on either side yields a `404` that reads like "the daemon does not support
-/// this" rather than like a bug. Two reads because the TUI polls them and two writes because it
+/// this" rather than like a bug. Two reads because the TUI polls them and three writes because it
 /// triggers them; folding them into one verb would make the read path carry a payload it never uses.
 pub const ZAPRET_CATALOG_PATH: &str = "/v1/zapret/catalog";
 pub const ZAPRET_ENGINE_PATH: &str = "/v1/zapret/engine";
 pub const ZAPRET_ENABLE_PATH: &str = "/v1/zapret/enable";
 pub const ZAPRET_DISABLE_PATH: &str = "/v1/zapret/disable";
+pub const ZAPRET_TEST_PATH: &str = "/v1/zapret/test";
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The four paths are distinct and share the prefix the router groups them under. A duplicate
-    /// would silently route two different operations to one handler.
+    /// The paths are distinct and share the prefix the router groups them under. A duplicate would
+    /// silently route two different operations to one handler.
     #[test]
     fn the_zapret_routes_are_distinct_and_namespaced() {
         let paths = [
@@ -167,6 +186,7 @@ mod tests {
             ZAPRET_ENGINE_PATH,
             ZAPRET_ENABLE_PATH,
             ZAPRET_DISABLE_PATH,
+            ZAPRET_TEST_PATH,
         ];
         for path in paths {
             assert!(path.starts_with("/v1/zapret/"), "{path}");
@@ -176,6 +196,26 @@ mod tests {
         let before = sorted.len();
         sorted.dedup();
         assert_eq!(sorted.len(), before, "a path is registered twice");
+    }
+
+    /// A sweep request with no starting row is expressible on the wire and means "from the top".
+    ///
+    /// Worth pinning because the field is optional and skipped when absent: a client that sent
+    /// `{}` and a server that required the key would disagree only at runtime, on the one request
+    /// the TUI sends when its cursor has nowhere to point.
+    #[test]
+    fn a_zapret_test_request_round_trips_with_and_without_a_starting_row() {
+        let from_top = ZapretTestRequest::default();
+        let json = serde_json::to_string(&from_top).expect("serialize");
+        assert_eq!(json, "{}");
+        let back: ZapretTestRequest = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back.strategy, None);
+
+        let id = ZapretStrategyId::new();
+        let json =
+            serde_json::to_string(&ZapretTestRequest { strategy: Some(id) }).expect("serialize");
+        let back: ZapretTestRequest = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back.strategy, Some(id));
     }
 
     /// The catalog is the payload the TUI's strategy list is built from, so its round trip is the
@@ -196,6 +236,7 @@ mod tests {
                     active: true,
                     last_test: None,
                     last_test_at_ms: None,
+                    last_test_degree: None,
                     update_rev: 3,
                 }],
             }],

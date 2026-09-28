@@ -854,8 +854,60 @@ pub struct ZapretStrategySummary {
     /// the observation time exists, so the summary carries it back out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_test_at_ms: Option<i64>,
+    /// How much of the last probe's endpoint set came back, when one ran.
+    ///
+    /// `last_test` alone is lossy in a way the user notices: `overall_outcome` maps both "8 of 9
+    /// endpoints answered" and "nothing answered and something was cut" to
+    /// [`TestOutcome::Unreachable`], so the verdict cannot distinguish a strategy that nearly works
+    /// from one that does not work at all. The degree is what makes the row say `8/9` instead of
+    /// just `unreachable`.
+    ///
+    /// Present exactly when `last_test` is, and for the same reason: the columns behind both are
+    /// written together by the one call that records an observation, so a row cannot carry one
+    /// without the other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_test_degree: Option<ZapretTestDegree>,
     /// Incremented by test observations, not by structural edits.
     pub update_rev: u64,
+}
+
+/// The degree of one probe: how many endpoints answered, out of how many, and which services came
+/// back whole.
+///
+/// Split from [`TestOutcome`] rather than folded into it because the two answer different questions
+/// and have different lifetimes. The verdict is a four-value judgement (`reachable` / `unreachable`
+/// / `error` / `unknown`); the degree is the measurement the judgement was made from. A UI that
+/// wants to be honest about a partial result needs the measurement, and a schema that wants to
+/// stay stable wants the judgement.
+///
+/// `clear_groups` names the groups whose **every** endpoint answered, in the probe's target order.
+/// "Every endpoint" rather than "at least one" is the same rule
+/// `neko_runtime::zapret::tester::overall_outcome` applies to the strategy as a whole, and it is the
+/// only reading under which the label means what a user takes it to mean: a YouTube entry in this
+/// list claims videos play, not that the front page loads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZapretTestDegree {
+    /// Endpoints that returned a complete HTTP response.
+    pub answered: u32,
+    /// Endpoints probed. `0` only for a report that performed no probe at all.
+    pub total: u32,
+    /// The groups every one of whose endpoints answered, in target order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clear_groups: Vec<String>,
+}
+
+impl ZapretTestDegree {
+    /// `answered/total`, the form the TUI's row and the CLI's report both print.
+    #[must_use]
+    pub fn ratio(&self) -> String {
+        format!("{}/{}", self.answered, self.total)
+    }
+
+    /// Whether nothing at all came back.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.total == 0
+    }
 }
 
 /// Result of the last connectivity probe of a strategy.
@@ -894,6 +946,19 @@ pub struct ZapretEngineSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     pub updated_at_ms: i64,
+    /// The strategy the user last chose, kept across a stop.
+    ///
+    /// Deliberately *not* [`Self::active_strategy_id`], which answers "what is steering right now"
+    /// and is cleared by a `disable`/`teardown` because after one nothing is. The two coincide while
+    /// a strategy runs and diverge the moment it is stopped — and it is the stopped case the control
+    /// needs, because a `z` with no selection of its own has to re-activate *the user's* strategy
+    /// rather than fall back to the first row in the catalog.
+    ///
+    /// `None` means "no strategy was ever chosen", which the fallback chain treats as "use the
+    /// first"; a strategy that was chosen and later deleted also reads as `None`, because the
+    /// column's `ON DELETE SET NULL` says a remembered id must not outlive the row it names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_strategy_id: Option<ZapretStrategyId>,
 }
 
 impl Default for ZapretEngineSnapshot {
@@ -906,6 +971,7 @@ impl Default for ZapretEngineSnapshot {
             status: ZapretEngineStatus::Idle,
             last_error: None,
             updated_at_ms: 0,
+            last_strategy_id: None,
         }
     }
 }
@@ -1436,6 +1502,7 @@ mod tests {
             active: false,
             last_test: None,
             last_test_at_ms: None,
+            last_test_degree: None,
             update_rev: 1,
         };
         let encoded = serde_json::to_string(&CatalogItemKind::Zapret(summary))

@@ -253,6 +253,15 @@ impl OperationRegistry {
         self.begin_inner(kind, None, total, message).await
     }
 
+    /// Begin a test-shaped operation, which is one that has a scope to be busy on.
+    ///
+    /// The scope is what makes "start" and "cancel" the same key: a second `LatencyTest` for the
+    /// group already being tested is refused with [`ErrorCode::TestBusy`] and the id of the running
+    /// one, which is exactly what a caller needs in order to toggle instead of duplicate.
+    ///
+    /// `ZapretTest` belongs here for the same reason and not merely to satisfy the assertion: a sweep
+    /// restarts the raw-tier engine once per strategy, so two of them interleaved would each be
+    /// measuring a datapath the other keeps changing.
     pub async fn begin_test(
         &self,
         kind: OperationKind,
@@ -262,7 +271,7 @@ impl OperationRegistry {
     ) -> Result<(OperationSnapshot, CancellationToken), PublicError> {
         debug_assert!(matches!(
             kind,
-            OperationKind::LatencyTest | OperationKind::SpeedTest
+            OperationKind::LatencyTest | OperationKind::SpeedTest | OperationKind::ZapretTest
         ));
         self.begin_inner(kind, Some(scope_key.into()), total, message)
             .await

@@ -11,7 +11,7 @@ use neko_domain::{
     GroupKind, GroupSummary, ImportApplyResult, ImportPreview, InfoSnapshot, OperationId,
     OperationSnapshot, Profile, ProfileId, PublicError, RuntimeFlowSummary, RuntimeSnapshot,
     ServerDetails, ServerId, ServiceAction, ServiceSnapshot, SourceKind, StatusSnapshot,
-    SystemProxySnapshot, TestOrder, ZapretEngineSnapshot,
+    SystemProxySnapshot, TestOrder, ZapretEngineSnapshot, ZapretStrategyId,
 };
 use reqwest::Method;
 use serde::{Serialize, de::DeserializeOwned};
@@ -1020,6 +1020,33 @@ impl Client {
             Self::Remote(r) => {
                 r.request(Method::POST, crate::wire::ZAPRET_DISABLE_PATH, None)
                     .await
+            }
+        }
+    }
+
+    /// Start a connectivity sweep over the catalog, from `strategy` down to the last row.
+    ///
+    /// `strategy` is an id, not a name, because the catalog can legitimately hold two strategies
+    /// with the same name and a sweep addressed by name would stop on the ambiguity partway through.
+    /// `None` starts at the top.
+    ///
+    /// Returns as soon as the sweep is under way: it walks one strategy at a time, and each step
+    /// restarts the engine, so the result arrives as a stream of `Event::ZapretStrategyChanged`
+    /// patches plus `Event::OperationProgress`, ending in `Event::OperationFinished`. Cancel it
+    /// through `cancel_operation` with the returned id, like any other test.
+    pub async fn start_zapret_test_from(
+        &self,
+        strategy: Option<ZapretStrategyId>,
+    ) -> Result<OperationSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.start_zapret_test_from(strategy).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    crate::wire::ZAPRET_TEST_PATH,
+                    Some(serde_json::json!({ "strategy": strategy })),
+                )
+                .await
             }
         }
     }

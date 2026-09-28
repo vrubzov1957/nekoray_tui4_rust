@@ -141,7 +141,7 @@ pub fn zapret_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
         // it is what made a stopped plane look enabled (ADR-0037 decision 3).
         let running = is_running_strategy(state, &strategy.id);
         let marker = if running { "*" } else { " " };
-        let (test, test_style) = test_outcome_display(strategy.last_test);
+        let (test, test_style) = zapret_test_display(strategy);
         let style = if on_cursor {
             Style::default().bg(theme::SELECTION).fg(theme::TEXT)
         } else if running {
@@ -250,6 +250,73 @@ fn tier_label(tier: neko_domain::CapabilityTier) -> &'static str {
 }
 
 /// The last probe of a strategy, painted like the server table's result column.
+/// The `test` cell of one strategy row: the degree (`x/y` endpoints answered) and a badge naming the
+/// services that answered **in full**.
+///
+/// `x/y` alone cannot tell "7/9, all of YouTube missed" from "7/9, one endpoint of each of four
+/// services missed": the first says YouTube is blocked, the second says the machine is flaky. The
+/// badge is that distinction, and it is built from the runtime's own `clear_groups` rather than from a
+/// second copy of the target list kept here — a group is named only when every one of its endpoints
+/// answered, which is a fact the runtime computed while it still held the probe results.
+///
+/// The badge is initials (`D+Y+G+C`) because the column is fourteen cells wide and the service names
+/// are not, and it keeps the order `clear_groups` arrived in — the target-set order — instead of
+/// sorting, so the same observation renders identically on every repaint.
+fn zapret_test_display(strategy: &neko_domain::ZapretStrategySummary) -> (String, Style) {
+    let Some(outcome) = strategy.last_test else {
+        return (String::new(), Style::default());
+    };
+    if outcome == neko_domain::TestOutcome::Testing {
+        return ("testing…".into(), Style::default().fg(theme::YELLOW));
+    }
+    // A row whose degree is absent or empty has nothing to add to the verdict, so it renders exactly
+    // as it did before the degree existed — including "untested", which is what `Unknown` means.
+    let Some(degree) = strategy
+        .last_test_degree
+        .as_ref()
+        .filter(|degree| !degree.is_empty())
+    else {
+        return test_outcome_display(Some(outcome));
+    };
+    let mut label = degree.ratio();
+    if !degree.clear_groups.is_empty() {
+        label.push(' ');
+        label.push_str(&clear_group_badge(&degree.clear_groups));
+    }
+    // The colour follows the **verdict**, not the ratio. A strategy the engine calls unreachable while
+    // some endpoints answered is still a strategy that does not work, and painting it green on the
+    // strength of `7/9` would be the row arguing with its own verdict.
+    let style = match outcome {
+        neko_domain::TestOutcome::Reachable => Style::default().fg(theme::GREEN),
+        neko_domain::TestOutcome::Unreachable | neko_domain::TestOutcome::Error => {
+            Style::default().fg(theme::RED)
+        }
+        // `Unknown` next to numbers is a state the store cannot produce — the two columns are written
+        // by one statement — but the cell must still render something rather than guess a verdict.
+        neko_domain::TestOutcome::Unknown | neko_domain::TestOutcome::Testing => {
+            Style::default().fg(theme::MUTED)
+        }
+    };
+    (label, style)
+}
+
+/// The initials of the services that answered in full, in the order the runtime listed them.
+fn clear_group_badge(groups: &[String]) -> String {
+    let mut badge = String::new();
+    for group in groups {
+        // A group with no name has no initial; skipping it is better than emitting a separator with
+        // nothing on either side of it.
+        let Some(initial) = group.chars().next() else {
+            continue;
+        };
+        if !badge.is_empty() {
+            badge.push('+');
+        }
+        badge.push(initial.to_ascii_uppercase());
+    }
+    badge
+}
+
 fn test_outcome_display(outcome: Option<neko_domain::TestOutcome>) -> (String, Style) {
     match outcome {
         None => (String::new(), Style::default()),
@@ -566,10 +633,33 @@ mod tests {
 #[cfg(test)]
 mod zapret_table_tests {
     use super::{
-        is_running_strategy, platform_list, test_outcome_display, tier_label, zapret_widths,
+        clear_group_badge, is_running_strategy, platform_list, test_outcome_display, tier_label,
+        zapret_test_display, zapret_widths,
     };
     use crate::state::{test_state, test_zapret_catalog};
-    use neko_domain::{CapabilityTier, PlatformMask, TestOutcome, ZapretEngineStatus};
+    use crate::theme;
+    use neko_domain::{
+        CapabilityTier, PlatformMask, TestOutcome, ZapretEngineStatus, ZapretTestDegree,
+    };
+
+    /// One strategy row, with the two probe fields the `test` cell reads.
+    fn strategy(
+        outcome: Option<TestOutcome>,
+        degree: Option<ZapretTestDegree>,
+    ) -> neko_domain::ZapretStrategySummary {
+        neko_domain::ZapretStrategySummary {
+            id: neko_domain::ZapretStrategyId::new(),
+            group_id: neko_domain::GroupId::new(),
+            name: "general-alt9".to_owned(),
+            tier: CapabilityTier::RawRequired,
+            platforms: PlatformMask::ALL,
+            active: false,
+            last_test: outcome,
+            last_test_at_ms: outcome.map(|_| 1),
+            last_test_degree: degree,
+            update_rev: 1,
+        }
+    }
 
     /// The same words the CLI prints, so the two surfaces can be compared line for line.
     #[test]
@@ -641,5 +731,105 @@ mod zapret_table_tests {
 
         state.zapret.status = ZapretEngineStatus::Idle;
         assert!(!is_running_strategy(&state, &second));
+    }
+
+    /// The cell says how much of the endpoint set answered, and names only the services that came
+    /// back whole.
+    #[test]
+    fn the_test_cell_shows_the_degree_and_the_services_that_answered_in_full() {
+        let degree = ZapretTestDegree {
+            answered: 7,
+            total: 9,
+            clear_groups: vec!["Discord".to_owned(), "Google".to_owned()],
+        };
+        let (label, style) =
+            zapret_test_display(&strategy(Some(TestOutcome::Unreachable), Some(degree)));
+        assert_eq!(label, "7/9 D+G");
+        assert_eq!(
+            style.fg,
+            Some(theme::RED),
+            "the verdict decides the colour, not the ratio"
+        );
+
+        // A service that lost one endpoint is not named at all: `D` alone means Discord answered in
+        // full while the endpoint that missed belongs to something else.
+        let youtube_cut = ZapretTestDegree {
+            answered: 8,
+            total: 9,
+            clear_groups: vec!["Discord".to_owned()],
+        };
+        assert_eq!(
+            zapret_test_display(&strategy(Some(TestOutcome::Unreachable), Some(youtube_cut))).0,
+            "8/9 D"
+        );
+
+        // Everything answered: green, and every service is named.
+        let clean = ZapretTestDegree {
+            answered: 9,
+            total: 9,
+            clear_groups: vec![
+                "Discord".to_owned(),
+                "YouTube".to_owned(),
+                "Google".to_owned(),
+                "Cloudflare".to_owned(),
+            ],
+        };
+        let (label, style) =
+            zapret_test_display(&strategy(Some(TestOutcome::Reachable), Some(clean)));
+        assert_eq!(label, "9/9 D+Y+G+C");
+        assert_eq!(style.fg, Some(theme::GREEN));
+    }
+
+    /// A row the sweep has not reached renders exactly as it did before the degree existed — the
+    /// verdict alone, and "untested" for a row nothing has ever probed.
+    #[test]
+    fn a_row_without_a_degree_falls_back_to_the_verdict() {
+        assert_eq!(
+            zapret_test_display(&strategy(Some(TestOutcome::Unknown), None)).0,
+            "untested"
+        );
+        assert_eq!(
+            zapret_test_display(&strategy(Some(TestOutcome::Unreachable), None)).0,
+            "unreachable"
+        );
+        assert_eq!(zapret_test_display(&strategy(None, None)).0, "");
+        // A zero-total degree is the same nothing, and must not render as `0/0`.
+        assert_eq!(
+            zapret_test_display(&strategy(
+                Some(TestOutcome::Unknown),
+                Some(ZapretTestDegree {
+                    answered: 0,
+                    total: 0,
+                    clear_groups: Vec::new(),
+                })
+            ))
+            .0,
+            "untested"
+        );
+        // `Testing` short-circuits: a row being probed right now has no numbers to show yet.
+        assert_eq!(
+            zapret_test_display(&strategy(
+                Some(TestOutcome::Testing),
+                Some(ZapretTestDegree {
+                    answered: 0,
+                    total: 9,
+                    clear_groups: Vec::new(),
+                })
+            ))
+            .0,
+            "testing…"
+        );
+    }
+
+    /// The badge is initials, lower-cased names are folded up, and a nameless group contributes
+    /// nothing rather than a stray separator.
+    #[test]
+    fn the_clear_badge_uses_initials_and_skips_a_nameless_group() {
+        assert_eq!(clear_group_badge(&[]), "");
+        assert_eq!(clear_group_badge(&["YouTube".to_owned()]), "Y");
+        assert_eq!(
+            clear_group_badge(&[String::new(), "discord".to_owned()]),
+            "D"
+        );
     }
 }
