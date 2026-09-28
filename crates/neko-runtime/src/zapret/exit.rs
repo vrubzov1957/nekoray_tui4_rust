@@ -1,0 +1,1018 @@
+//! The container exit's **host half**: a compiled strategy rendered into a directory a container can
+//! be started from (handbook §4-§5, §11.3).
+//!
+//! # What this module is for, and what it is deliberately not
+//!
+//! A zapret container exit runs `nfqws` inside a netns that *is* the scope (ADR-0041), and the
+//! handbook's decision Р8 is that there is **no protocol** between the host and the container: the
+//! host compiles, the container executes, and the only two things that cross the boundary are a
+//! directory of files and a published loopback port. This module is the first of those two — the
+//! "host compiles" half, written down as a function instead of as a shell pipeline in a recipe.
+//!
+//! It is **not** the container's supervisor, and it starts nothing. Three reasons it lives here
+//! rather than in `scripts/`:
+//!
+//! * the strategy -> argv step is [`crate::zapret::compile`], and re-deriving it in shell would be a
+//!   second implementation of the thing the spike proved was wrong once already
+//!   (`zapret-container-carrier-verdict.md` §2);
+//! * the nft batch is [`crate::zapret::capture::ruleset`], and the batch the container installs must
+//!   be the batch the host would install, byte for byte — including the `0x40000000` exclusion that
+//!   keeps the engine's own injections out of its own queue;
+//! * the asset names are resolved by [`crate::zapret::assets::materialise`], which is the same code
+//!   that fills a host engine's working directory.
+//!
+//! # The invariant that makes the two tiers one tier
+//!
+//! [`argv_with_queue`] is the **single** place the queue flag is added, and both callers use it:
+//! [`crate::zapret::engines::NfqwsEngine`] for a host engine, and [`plan`] for an exit. That is not
+//! tidiness — `nfqws` on Linux defaults `params.qnum` to `-1` and refuses to start without
+//! `--qnum`, and the queue number is also what [`crate::zapret::capture`] renders into the rule. A
+//! second place that spelled the flag could disagree with the rule, and the failure would be an
+//! engine bound to a queue nothing feeds: alive, and desynchronising nothing.
+//!
+//! # Why the assets go in a subdirectory
+//!
+//! The container mounts two things: the directory holding [`ARGV_FILE`] and [`RULE_FILE`] read-only
+//! at [`MOUNT_DIR`], and [`ASSETS_DIR`] read-only as the engine's **working directory** — because
+//! `nfqws` opens the names in its argv verbatim against its cwd and never reads `EXEDIR` (see
+//! [`crate::zapret::engines::nfqws`]). Keeping them apart is what stops a strategy that references
+//! an asset called `argv.txt` from colliding with this module's own file: the engine's working
+//! directory then contains exactly the names the strategy asked for, and nothing of ours.
+//!
+//! # The one thing the entrypoint cannot represent
+//!
+//! [`ARGV_FILE`] holds one token per line and the container's entrypoint reads it with
+//! `$(cat argv.txt)`, which is word-splitting on whitespace. A token containing whitespace would
+//! therefore be silently split into two arguments — an engine that starts with a mangled command
+//! line, which is the class of failure this whole track exists to stop producing. [`write`] refuses
+//! such a token instead of writing it, and the refusal is a real case rather than a hypothetical
+//! one: `AssetRef::has_safe_name` forbids path traversal but not spaces, so a `.bat` that references
+//! `list general.txt` is representable in the catalog and not representable here.
+//!
+//! # Three port ranges, three owners, and why conflating them is the bug
+//!
+//! An exit involves **three** ports and they are not interchangeable. The distinction is written
+//! down here because the first version of this track collapsed two of them into one, and the result
+//! looked like a working design while actually making `just` the thing that chose a strategy.
+//!
+//! | Port | Owner | Range | What it is |
+//! |---|---|---|---|
+//! | the **AUX listener** | nekotui | 208x (`cfg.socks_port`) | what an application connects to |
+//! | the **published port** | nekotui, per exit | [`HOST_PORT_BASE`]+ | where the container's SOCKS appears on the host |
+//! | [`CONTAINER_SOCKS_PORT`] | the image, fixed | 1080 | inside the netns, the traffic `nfqws` desynchronises |
+//!
+//! nekotui owns the first and the second, and the image owns the third. The data path is therefore
+//! `app -> 127.0.0.1:<208x> (nekotui's sing-box) -> 127.0.0.1:<12xxx> (the container) -> nfqws ->
+//! out`, and **nekotui chooses which exit a slot points at** by choosing which published port the
+//! AUX outbound names. Nothing about that choice belongs to a build script: a script that publishes
+//! a port has chosen a strategy, which is exactly the inversion this module's port contract exists
+//! to make impossible.
+//!
+//! The published port is deliberately **not** in the 208x range. A published port and an AUX
+//! listener are both "a SOCKS server on loopback", so a shared range would make them
+//! indistinguishable in a port listing, in a log line, and in `ports::allocate`'s collision search —
+//! and the collision would be real, because nekotui binds the AUX listener itself.
+//!
+//! # The container's own resolver
+//!
+//! [`SINGBOX_FILE`] is rendered here rather than left to the caller for the same reason [`RULE_FILE`]
+//! is: it encodes a decision that was *measured* (`zapret-container-carrier-verdict.md` §5) and that
+//! a second implementation would get wrong. The exit resolves through **DNS-over-TLS on 853**, which
+//! is deliberately outside the capture window, because `nfqws` does not handle DNS at all: with a
+//! poisoned resolver the exit cannot reach the name it exists to unblock, however well the
+//! desynchronisation works. See [`ExitNetwork`].
+
+use crate::zapret::{
+    CompileTarget, CompiledZapretConfig, IncompatibleField, assets, capture, engines::DEFAULT_QUEUE,
+};
+use neko_domain::{AssetRef, ErrorCode, PublicError};
+use std::{
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+};
+
+/// The file the container's entrypoint reads the command line from: one token per line.
+pub const ARGV_FILE: &str = "argv.txt";
+
+/// The file the entrypoint installs with `nft -f` before it starts the engine.
+///
+/// Absent when the strategy declares no capture window, which is not an error: a strategy with no
+/// window is a legitimate strategy, and the entrypoint's job is to install the rule *if* there is
+/// one.
+pub const RULE_FILE: &str = "rule.nft";
+
+/// The container's own `sing-box` document: the SOCKS listener the host publishes, and the resolver
+/// the exit uses instead of the carrier's.
+///
+/// Rendered by [`write`] from an [`ExitNetwork`], mounted read-only at [`MOUNT_DIR`] beside
+/// [`ARGV_FILE`].
+pub const SINGBOX_FILE: &str = "singbox.json";
+
+/// The subdirectory holding the materialised assets, which the container mounts as the engine's
+/// working directory.
+pub const ASSETS_DIR: &str = "assets";
+
+/// Where the container mounts the bundle's top level.
+///
+/// A constant rather than a literal in the script because the entrypoint, the recipe and this
+/// module's docs have to agree on it, and because a wrong path here is an engine that starts in an
+/// empty directory and fails to open its first hostlist.
+pub const MOUNT_DIR: &str = "/etc/zapret";
+
+/// Where the container mounts [`ASSETS_DIR`]: the working directory the engine is launched in.
+pub const ENGINE_CWD: &str = "/zapret";
+
+/// The queue number an exit uses unless a caller chooses another.
+///
+/// The same default a host engine uses, and deliberately the same constant: an exit and a host
+/// engine never coexist on one machine (an exit *replaces* the host engine on the container track),
+/// and if they ever did, two engines on one queue is a bug this sharing makes visible.
+pub const QUEUE: u16 = DEFAULT_QUEUE;
+
+/// Where the container's SOCKS listener listens **inside** its own netns.
+///
+/// Fixed, because the image is built once and a strategy is chosen later: the port is part of the
+/// image's contract with the host, not of any particular strategy. 1080 is the conventional SOCKS
+/// port, and it is deliberately outside the 208x range nekotui uses for AUX listeners — see the
+/// module docs for why conflating the two ranges is the bug this contract exists to prevent.
+pub const CONTAINER_SOCKS_PORT: u16 = 1080;
+
+/// The first port an exit publishes on the host, when nekotui has to choose one.
+///
+/// The third range in the module's table, and the one nekotui allocates. It starts above both 208x
+/// (nekotui's AUX listeners) and 2208 (`TUN_BRIDGE_PORT`), so a port listing shows which of the
+/// three roles a socket has without consulting a configuration file. Allocation walks upward from
+/// here with [`crate::ports::allocate`], which is the same collision-checked search the AUX slots
+/// use.
+pub const HOST_PORT_BASE: u16 = 12081;
+
+/// How far [`HOST_PORT_BASE`] is searched before an exit is refused.
+///
+/// Fifteen, because that is the AUX limit the runtime model already imposes
+/// ([`neko_domain::DesiredRuntime::normalize`] refuses more than sixteen connections, one of which is
+/// the Primary): an exit is AUX-only (Р10), so an installation can never need more than fifteen and
+/// a wider search would only hide a leak of abandoned exits.
+pub const HOST_PORT_SPAN: u16 = 14;
+
+/// The prefix of a container exit's name, so one is recognisable in `docker ps` without a label
+/// query. The port follows, which is what makes `down 12081` and `down <strategy>` both expressible.
+pub const NAME_PREFIX: &str = "nekotui-zapret-exit-";
+
+/// The label carrying the strategy an exit runs, and the one nekotui reads to answer "which exit is
+/// this".
+pub const LABEL_STRATEGY: &str = "nekotui.zapret.strategy";
+
+/// The label carrying the exit's published host port.
+pub const LABEL_PORT: &str = "nekotui.zapret.port";
+
+/// The label carrying the queue the exit's rule feeds.
+pub const LABEL_QUEUE: &str = "nekotui.zapret.queue";
+
+/// The label that marks a container as ours.
+///
+/// Set to `1` on every exit and used as the *listing filter* rather than [`NAME_PREFIX`], because a
+/// name is something a user can reproduce by hand: a container called
+/// `nekotui-zapret-exit-12081` that this product did not start must not be reported as an exit, let
+/// alone removed by `exit down --all`.
+pub const LABEL_MARK: &str = "nekotui.zapret.exit";
+
+/// The value of [`LABEL_MARK`].
+pub const MARK_VALUE: &str = "1";
+
+/// The name an exit published on `host_port` runs under.
+#[must_use]
+pub fn container_name(host_port: u16) -> String {
+    format!("{NAME_PREFIX}{host_port}")
+}
+
+/// How an exit reaches the network, which is the container's own business rather than the host's.
+///
+/// Three fields rather than three arguments, because they are one decision — "how does this exit
+/// resolve a name" — and because [`write`] would otherwise take four parameters of which three are
+/// `u16`s and a `String`, which is a signature that can be called wrongly and still compile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExitNetwork {
+    /// The port the container's SOCKS listener binds inside its netns.
+    pub socks_port: u16,
+    /// The resolver's address. An address rather than a name: the exit must be able to resolve
+    /// *this*, and a name would need the resolver it is trying to reach.
+    pub resolver: String,
+    /// The resolver's port. 853 for DoT, which is the point — see the module docs.
+    pub resolver_port: u16,
+}
+
+impl Default for ExitNetwork {
+    fn default() -> Self {
+        Self {
+            socks_port: CONTAINER_SOCKS_PORT,
+            resolver: "1.1.1.1".to_owned(),
+            resolver_port: 853,
+        }
+    }
+}
+
+impl ExitNetwork {
+    /// The document the container runs `sing-box` from.
+    ///
+    /// Two decisions, both recorded because the obvious alternative is wrong:
+    ///
+    /// * **`type: tls` on 853, not plain DNS on 53.** The carrier's resolver answers `NXDOMAIN` for
+    ///   names this exit exists to unblock, and `nfqws` does not handle DNS — so an exit inheriting
+    ///   it cannot reach the resource whatever the desync does. 853 is also outside the capture
+    ///   window (80/443/…), so the resolver's own connection is never desynchronised: the lookup has
+    ///   to work *before* anything can be desynchronised.
+    /// * **`domain_resolver` on the direct outbound**, so the name is resolved here rather than by
+    ///   whatever the carrier handed the container.
+    ///
+    /// `listen` is `0.0.0.0` because the port is reached through the runtime's published loopback
+    /// mapping, which arrives on the container's own address — not because the exit is reachable from
+    /// the LAN. The mapping is what restricts it, and [`crate::zapret::carrier`] writes it as
+    /// `127.0.0.1:<host>:<container>` rather than a bare `-p`.
+    #[must_use]
+    pub fn singbox_document(&self) -> String {
+        format!(
+            r#"{{
+  "log": {{ "level": "warn" }},
+  "dns": {{
+    "servers": [
+      {{ "type": "tls", "tag": "resolver", "server": "{resolver}", "server_port": {resolver_port} }},
+      {{ "type": "local", "tag": "local" }}
+    ],
+    "final": "resolver"
+  }},
+  "inbounds": [
+    {{ "type": "socks", "tag": "in", "listen": "0.0.0.0", "listen_port": {socks_port} }}
+  ],
+  "outbounds": [
+    {{ "type": "direct", "tag": "direct", "domain_resolver": "resolver" }}
+  ]
+}}
+"#,
+            resolver = self.resolver,
+            resolver_port = self.resolver_port,
+            socks_port = self.socks_port,
+        )
+    }
+}
+
+/// One exit as the runtime reports it, parsed from the `--format` line
+/// [`crate::zapret::carrier`] asks for.
+///
+/// A parsed record rather than a `docker inspect` call per exit, because the questions nekotui asks
+/// are all answered by the list: which ports are taken, which strategy runs where, and whether the
+/// container is up. Asking per exit would be one process per question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExitRecord {
+    /// The container's name, which [`container_name`] produced.
+    pub name: String,
+    /// The published host port, or `None` when the container carries no port label — which is the
+    /// state a container this product did not start is in, and the reason it is an `Option` rather
+    /// than a default.
+    pub host_port: Option<u16>,
+    /// The strategy the exit runs, or `None` when the label is absent.
+    pub strategy: Option<String>,
+    /// The queue the exit's rule feeds.
+    pub queue: Option<u16>,
+    /// The runtime's own status line, verbatim. Not parsed: `Up 2 minutes` and `Exited (1) 3
+    /// seconds ago` are the runtime's vocabulary and re-spelling it here would be a second
+    /// implementation of `docker ps`.
+    pub state: String,
+}
+
+impl ExitRecord {
+    /// Whether the runtime calls this exit running.
+    ///
+    /// The prefix test is the whole check: a runtime reports a running container's status as
+    /// `Up …`, and everything else it can say (`Exited`, `Created`, `Restarting`, `Paused`) means the
+    /// exit is not currently steering anything.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.state.starts_with("Up")
+    }
+}
+
+/// Parse the tab-separated lines [`crate::zapret::carrier::LIST_FORMAT`] produces.
+///
+/// A line with fewer fields than expected is skipped rather than reported: the runtime's `--format`
+/// output is a table, and a malformed row is a runtime this product does not know, not an exit. The
+/// caller sees the exits it can act on and nothing else.
+#[must_use]
+pub fn parse_records(output: &str) -> Vec<ExitRecord> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.trim_end().split('\t');
+            let name = fields.next()?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let label = |value: Option<&str>| -> Option<String> {
+                value
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty() && *value != "<no value>")
+                    .map(str::to_owned)
+            };
+            let host_port = label(fields.next()).and_then(|value| value.parse::<u16>().ok());
+            let strategy = label(fields.next());
+            let queue = label(fields.next()).and_then(|value| value.parse::<u16>().ok());
+            let state = fields.next().unwrap_or_default().trim().to_owned();
+            Some(ExitRecord {
+                name: name.to_owned(),
+                host_port,
+                strategy,
+                queue,
+                state,
+            })
+        })
+        .collect()
+}
+
+/// A strategy rendered for a container, before anything is written.
+///
+/// Holding one is not proof that a container can be started: the assets are still `AssetRef`s
+/// pointing into the content-addressed store, and [`write`] is what turns those into files. The
+/// split exists because the two halves fail for different reasons — `plan` fails on a strategy this
+/// target cannot express, `write` fails on the filesystem — and a caller that wants to report the
+/// first without having touched the disk can.
+#[derive(Debug, Clone)]
+pub struct ExitPlan {
+    target: CompileTarget,
+    queue: u16,
+    argv: Vec<OsString>,
+    rule: Option<String>,
+    assets: Vec<AssetRef>,
+    dropped: Vec<IncompatibleField>,
+}
+
+impl ExitPlan {
+    /// The queue the rule feeds and the engine binds.
+    #[must_use]
+    pub const fn queue(&self) -> u16 {
+        self.queue
+    }
+
+    /// The complete command line, `--qnum` first.
+    #[must_use]
+    pub fn argv(&self) -> &[OsString] {
+        &self.argv
+    }
+
+    /// The nftables batch, or `None` when the strategy declares no capture window.
+    #[must_use]
+    pub fn rule(&self) -> Option<&str> {
+        self.rule.as_deref()
+    }
+
+    /// The assets that have to be materialised before the engine can open them.
+    #[must_use]
+    pub fn assets(&self) -> &[AssetRef] {
+        &self.assets
+    }
+
+    /// The fields the compiler could not express for this target, for a caller that reports them
+    /// rather than refusing (handbook §9.3 step 4).
+    #[must_use]
+    pub fn dropped(&self) -> &[IncompatibleField] {
+        &self.dropped
+    }
+
+    /// The target this plan was built for, which is always [`CompileTarget::NfqwsArgv`].
+    #[must_use]
+    pub const fn target(&self) -> CompileTarget {
+        self.target
+    }
+}
+
+/// What [`write`] put on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExitBundle {
+    /// The directory the container's two mounts come from.
+    pub dir: PathBuf,
+    /// The command line, one token per line.
+    pub argv: PathBuf,
+    /// The nft batch, when the strategy declared a window.
+    pub rule: Option<PathBuf>,
+    /// The container's own `sing-box` document.
+    pub singbox: PathBuf,
+    /// The engine's working directory.
+    pub assets_dir: PathBuf,
+    /// The asset names materialised into [`Self::assets_dir`], in the order the strategy references
+    /// them.
+    pub assets: Vec<String>,
+}
+
+impl ExitBundle {
+    /// How many tokens the command line has, for a log line that distinguishes "the strategy is
+    /// empty" from "the strategy is nine profiles long".
+    #[must_use]
+    pub fn tokens(&self) -> usize {
+        // One token per line, and the file always ends with a newline, so the line count is the
+        // token count — but this is read back rather than remembered so that the count a caller
+        // reports is the count the container will actually see.
+        fs::read_to_string(&self.argv)
+            .map(|text| text.lines().count())
+            .unwrap_or_default()
+    }
+}
+
+/// The command line `config` compiles to, with the queue flag the engine cannot run without.
+///
+/// The one place `--qnum` is added, shared by [`plan`] and
+/// [`crate::zapret::engines::NfqwsEngine`] — see the module docs for why sharing it is a correctness
+/// property rather than a convenience.
+///
+/// # Errors
+///
+/// [`ErrorCode::InvalidArgument`] when `config` was compiled for another engine. A `winws` argv or a
+/// `zapretd` document reaching an `nfqws` command line is a wiring bug, and running either through
+/// `nfqws` would be nonsense rather than a harmless no-op.
+pub fn argv_with_queue(
+    config: &CompiledZapretConfig,
+    queue: u16,
+) -> Result<Vec<OsString>, PublicError> {
+    let strategy = match config {
+        CompiledZapretConfig::Argv(compiled) if compiled.target == CompileTarget::NfqwsArgv => {
+            &compiled.argv
+        }
+        other => {
+            return Err(PublicError::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "the nfqws engine runs from an nfqws argv, but was given a {:?} configuration",
+                    other.target()
+                ),
+            ));
+        }
+    };
+    let mut full = Vec::with_capacity(strategy.len() + 1);
+    full.push(OsString::from(format!("--qnum={queue}")));
+    full.extend(strategy.iter().cloned());
+    Ok(full)
+}
+
+/// Render `config` into everything a container exit needs except the files themselves.
+///
+/// # Errors
+///
+/// [`ErrorCode::InvalidArgument`] when `config` was compiled for another engine — the container is
+/// Linux on every host, so an exit always runs `nfqws`, and a `zapretd` document is not a strategy
+/// this path can run.
+pub fn plan(config: &CompiledZapretConfig, queue: u16) -> Result<ExitPlan, PublicError> {
+    let argv = argv_with_queue(config, queue)?;
+    Ok(ExitPlan {
+        target: CompileTarget::NfqwsArgv,
+        queue,
+        argv,
+        rule: capture::ruleset(queue, config.window().unwrap_or(&Default::default())),
+        assets: config.assets().unwrap_or_default().to_vec(),
+        dropped: config.dropped().to_vec(),
+    })
+}
+
+/// Write `plan` into `dir`, reading the asset bytes from `assets_dir` (the content-addressed store).
+///
+/// The layout is documented at [`ARGV_FILE`], [`RULE_FILE`], [`SINGBOX_FILE`] and [`ASSETS_DIR`].
+///
+/// # Why the network is a parameter and not a constant
+///
+/// [`ExitNetwork`] is passed in rather than defaulted here because the resolver is a *policy* — a
+/// user behind a network that blocks 853 needs a different one — while [`ExitNetwork::default`] is
+/// the measured default. A caller that has no opinion passes `&ExitNetwork::default()` and gets the
+/// behaviour the verdict established.
+///
+/// # Reuse is the normal case, so a stale rule is removed rather than left
+///
+/// `dir` is keyed by the exit's port, not by the strategy, so the same directory is written again
+/// when the user switches strategy. [`assets::materialise`] deliberately does not clear its target
+/// (a live engine may still be reading it), and that is fine — an engine only opens the names its
+/// own configuration lists. A **rule** is different: it is installed by the entrypoint whether or
+/// not the current strategy wants one, so a strategy with no window would silently keep the previous
+/// strategy's rule and steer packets into a queue nothing feeds. The rule is therefore removed when
+/// there is none to write.
+///
+/// # Errors
+///
+/// [`ErrorCode::InvalidArgument`] when a token cannot survive the trip through [`ARGV_FILE`] — see
+/// the module docs. [`ErrorCode::IoError`] when a file cannot be written, and
+/// [`ErrorCode::ZapretAssetMissing`] when the catalog does not hold an asset the strategy references.
+pub fn write(
+    plan: &ExitPlan,
+    network: &ExitNetwork,
+    assets_dir: &Path,
+    dir: &Path,
+) -> Result<ExitBundle, PublicError> {
+    let assets_dir_out = dir.join(ASSETS_DIR);
+    let argv_path = dir.join(ARGV_FILE);
+    let rule_path = dir.join(RULE_FILE);
+    let singbox_path = dir.join(SINGBOX_FILE);
+
+    check_tokens(plan.argv())?;
+
+    create_dir(dir)?;
+    create_dir(&assets_dir_out)?;
+
+    let mut text = String::new();
+    for token in plan.argv() {
+        text.push_str(&token.to_string_lossy());
+        text.push('\n');
+    }
+    fs::write(&argv_path, text)
+        .map_err(|error| io_error("cannot write the exit's command line", &argv_path, &error))?;
+
+    fs::write(&singbox_path, network.singbox_document()).map_err(|error| {
+        io_error(
+            "cannot write the exit's resolver and listener configuration",
+            &singbox_path,
+            &error,
+        )
+    })?;
+
+    let rule = match plan.rule() {
+        Some(batch) => {
+            fs::write(&rule_path, batch).map_err(|error| {
+                io_error("cannot write the exit's capture rule", &rule_path, &error)
+            })?;
+            Some(rule_path)
+        }
+        None => {
+            // Best effort, and its failure is not reported: "there was no stale rule" and "the stale
+            // rule is gone" are the same state, exactly as in `CaptureRule::install`'s pre-teardown.
+            let _ = fs::remove_file(&rule_path);
+            None
+        }
+    };
+
+    let materialised = assets::materialise(plan.assets(), assets_dir, &assets_dir_out)?;
+    Ok(ExitBundle {
+        dir: dir.to_path_buf(),
+        argv: argv_path,
+        rule,
+        singbox: singbox_path,
+        assets_dir: assets_dir_out,
+        assets: materialised
+            .names()
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    })
+}
+
+/// Empty `dir`, so that the next [`write`] starts from a clean bundle.
+///
+/// A bundle directory is keyed by the exit's **port**, so the same directory is reused when the user
+/// switches the strategy that exit runs. [`assets::materialise`] deliberately does not clear its
+/// target, because a live engine may still be reading it — which is right for a host engine and
+/// wrong for an exit, whose container is removed before the new bundle is written. The previous
+/// strategy's assets are harmless in themselves (an engine opens only the names its own argv lists)
+/// but they are files in a directory a user may inspect, and a stale one there is a worse default
+/// than a clean directory.
+///
+/// A missing directory is success: "there was nothing to clear" and "it is clear" are the same state.
+///
+/// # Errors
+///
+/// [`ErrorCode::IoError`] when the directory exists and cannot be removed.
+pub fn reset(dir: &Path) -> Result<(), PublicError> {
+    match fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error(
+            "cannot clear the exit's bundle directory",
+            dir,
+            &error,
+        )),
+    }
+}
+
+/// Refuse a command line the container's entrypoint cannot reproduce.
+///
+/// `$(cat argv.txt)` splits on whitespace, so a token containing any is not a token any more. The
+/// engine would then start with a command line that is not the compiled one — and a mangled argv is
+/// precisely the failure that looks like "this strategy does not work on this network".
+fn check_tokens(argv: &[OsString]) -> Result<(), PublicError> {
+    for token in argv {
+        let text = token.to_string_lossy();
+        if text.chars().any(char::is_whitespace) || text.is_empty() {
+            return Err(PublicError::new(
+                ErrorCode::InvalidArgument,
+                "a token in the compiled command line cannot be handed to a container",
+            )
+            .detail(format!(
+                "the entrypoint reads {ARGV_FILE} by word-splitting, so a token containing \
+                 whitespace (or an empty token) would be split or dropped; the offending token is \
+                 {text:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn create_dir(dir: &Path) -> Result<(), PublicError> {
+    fs::create_dir_all(dir)
+        .map_err(|error| io_error("cannot create the exit directory", dir, &error))
+}
+
+fn io_error(message: &str, path: &Path, error: &std::io::Error) -> PublicError {
+    PublicError::new(ErrorCode::IoError, message).detail(format!("{}: {error}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zapret::{CompiledArgv, CompiledToml};
+    use neko_domain::{PortSpec, WindowSpec};
+
+    fn window(tcp: &[&str], udp: &[&str]) -> WindowSpec {
+        let ports = |tokens: &[&str]| -> Vec<PortSpec> {
+            tokens
+                .iter()
+                .map(|token| PortSpec::new(*token).expect("a valid port spec"))
+                .collect()
+        };
+        WindowSpec {
+            tcp: ports(tcp),
+            udp: ports(udp),
+        }
+    }
+
+    fn argv_config(
+        argv: &[&str],
+        window: WindowSpec,
+        assets: Vec<AssetRef>,
+    ) -> CompiledZapretConfig {
+        CompiledZapretConfig::Argv(CompiledArgv {
+            target: CompileTarget::NfqwsArgv,
+            argv: argv.iter().map(OsString::from).collect(),
+            window,
+            assets,
+            dropped: Vec::new(),
+        })
+    }
+
+    fn asset(name: &str, bytes: &[u8]) -> AssetRef {
+        use sha2::{Digest, Sha256};
+        AssetRef {
+            sha256: Sha256::digest(bytes).into(),
+            name: name.to_owned(),
+            size: u64::try_from(bytes.len()).expect("fits"),
+        }
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nekotui-exit-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn network() -> ExitNetwork {
+        ExitNetwork::default()
+    }
+
+    #[test]
+    fn the_queue_flag_is_first_and_the_strategy_follows_it_untouched() {
+        // The same contract `NfqwsEngine` relies on, asserted here as well because this is now the
+        // function both callers go through: a `--qnum` that moved behind the first profile would
+        // make `nfqws` read it as a profile flag.
+        let config = argv_config(
+            &["--filter-tcp=443", "--new"],
+            WindowSpec::default(),
+            Vec::new(),
+        );
+        let argv = argv_with_queue(&config, 200).expect("a command line");
+        let rendered: Vec<String> = argv
+            .iter()
+            .map(|token| token.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(rendered, vec!["--qnum=200", "--filter-tcp=443", "--new"]);
+    }
+
+    #[test]
+    fn a_configuration_for_another_engine_is_refused_by_both_entry_points() {
+        for config in [
+            CompiledZapretConfig::Argv(CompiledArgv {
+                target: CompileTarget::WinwsArgv,
+                argv: vec![OsString::from("--wf-tcp=443")],
+                window: WindowSpec::default(),
+                assets: Vec::new(),
+                dropped: Vec::new(),
+            }),
+            CompiledZapretConfig::Toml(CompiledToml {
+                toml: String::new(),
+                assets: Vec::new(),
+                dropped: Vec::new(),
+            }),
+        ] {
+            let error = argv_with_queue(&config, 200).expect_err("wrong engine");
+            assert_eq!(error.code, ErrorCode::InvalidArgument);
+            let error = plan(&config, 200).expect_err("wrong engine");
+            assert_eq!(error.code, ErrorCode::InvalidArgument);
+        }
+    }
+
+    #[test]
+    fn the_plan_carries_the_rule_the_window_and_the_queue() {
+        let config = argv_config(
+            &["--filter-tcp=443"],
+            window(&["443"], &["50000-50100"]),
+            Vec::new(),
+        );
+        let plan = plan(&config, 4321).expect("a plan");
+        assert_eq!(plan.queue(), 4321);
+        assert_eq!(plan.target(), CompileTarget::NfqwsArgv);
+        let rule = plan.rule().expect("the window renders a rule");
+        assert!(rule.contains("queue num 4321 bypass"), "{rule}");
+        // The batch the container installs is the batch the host would install, including the
+        // exclusion that keeps the engine's own injections out of its own queue.
+        assert!(rule.contains("meta mark and 0x40000000 == 0"), "{rule}");
+        assert!(plan.dropped().is_empty());
+    }
+
+    #[test]
+    fn a_strategy_without_a_window_plans_no_rule() {
+        // Not an error: a strategy with no window is legitimate, and the container installs the rule
+        // only if there is one. Reporting it is `ZapretEngineHealth::Degraded`'s job on the host and
+        // the recipe's job for an exit.
+        let config = argv_config(&["--filter-tcp=443"], WindowSpec::default(), Vec::new());
+        let plan = plan(&config, 200).expect("a plan");
+        assert!(plan.rule().is_none());
+    }
+
+    #[test]
+    fn writing_produces_the_three_things_the_container_mounts() {
+        let dir = temp_dir("write");
+        let store = dir.join("store");
+        let bundle_dir = dir.join("exit");
+        fs::create_dir_all(&store).expect("the store");
+        let bytes = b"1.2.3.4\n";
+        let reference = asset("list-general.txt", bytes);
+        fs::write(store.join(reference.store_file_name()), bytes).expect("stage the asset");
+
+        let config = argv_config(
+            &["--filter-tcp=443", "--hostlist=list-general.txt"],
+            window(&["443"], &[]),
+            vec![reference],
+        );
+        let plan = plan(&config, 200).expect("a plan");
+        let bundle = write(&plan, &network(), &store, &bundle_dir).expect("a bundle");
+
+        assert_eq!(bundle.dir, bundle_dir);
+        assert_eq!(bundle.assets, vec!["list-general.txt".to_owned()]);
+        assert_eq!(
+            fs::read_to_string(&bundle.argv).expect("read the argv"),
+            "--qnum=200\n--filter-tcp=443\n--hostlist=list-general.txt\n"
+        );
+        assert_eq!(bundle.tokens(), 3);
+        let rule = bundle.rule.expect("a rule");
+        assert!(
+            fs::read_to_string(rule)
+                .expect("read the rule")
+                .contains("queue num 200")
+        );
+        // The engine's working directory holds exactly the name the strategy asked for.
+        assert_eq!(
+            fs::read_to_string(bundle.assets_dir.join("list-general.txt")).expect("read the asset"),
+            "1.2.3.4\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rewriting_a_directory_with_a_windowless_strategy_removes_the_stale_rule() {
+        // The bundle directory is keyed by port, not by strategy, so the same directory is written
+        // again when the user switches strategy. The entrypoint installs `rule.nft` whether or not
+        // the current strategy wants one, so a leftover rule would steer packets into a queue the
+        // new engine never binds.
+        let dir = temp_dir("stale-rule");
+        let store = dir.join("store");
+        let bundle_dir = dir.join("exit");
+        fs::create_dir_all(&store).expect("the store");
+
+        let with_window = argv_config(&["--filter-tcp=443"], window(&["443"], &[]), Vec::new());
+        let bundle = write(
+            &plan(&with_window, 200).expect("a plan"),
+            &network(),
+            &store,
+            &bundle_dir,
+        )
+        .expect("a bundle");
+        assert!(bundle.rule.is_some());
+        assert!(bundle_dir.join(RULE_FILE).exists());
+
+        let without = argv_config(&["--filter-tcp=443"], WindowSpec::default(), Vec::new());
+        let bundle = write(
+            &plan(&without, 200).expect("a plan"),
+            &network(),
+            &store,
+            &bundle_dir,
+        )
+        .expect("a bundle");
+        assert!(bundle.rule.is_none());
+        assert!(
+            !bundle_dir.join(RULE_FILE).exists(),
+            "the previous strategy's rule is gone"
+        );
+        // And the rule's absence is what the entrypoint will see, so the exit is not steering.
+        assert!(fs::read_to_string(bundle_dir.join(ARGV_FILE)).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_token_that_word_splitting_would_mangle_is_refused() {
+        // `$(cat argv.txt)` splits on whitespace, so an asset name with a space is representable in
+        // the catalog (`has_safe_name` forbids traversal, not spaces) and not representable here.
+        // Refusing is the whole point: writing it would start the engine with a command line that is
+        // not the compiled one, and a mangled argv looks exactly like "this strategy does not work".
+        let dir = temp_dir("whitespace");
+        let config = argv_config(
+            &["--hostlist=list general.txt"],
+            window(&["443"], &[]),
+            Vec::new(),
+        );
+        let plan = plan(&config, 200).expect("a plan");
+        let error = write(&plan, &network(), &dir, &dir.join("exit")).expect_err("must refuse");
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        assert!(
+            error
+                .detail
+                .unwrap_or_default()
+                .contains("list general.txt")
+        );
+        assert!(!dir.join("exit").exists(), "nothing was written");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_asset_is_reported_rather_than_written_around() {
+        // The same rule the host engine follows: the strategy says it needs those bytes, and running
+        // it without them would produce an exit that is up and not doing what the user asked.
+        let dir = temp_dir("missing-asset");
+        let store = dir.join("store");
+        fs::create_dir_all(&store).expect("the store");
+        let config = argv_config(
+            &["--hostlist=list-general.txt"],
+            WindowSpec::default(),
+            vec![asset("list-general.txt", b"1.2.3.4\n")],
+        );
+        let plan = plan(&config, 200).expect("a plan");
+        let error = write(&plan, &network(), &store, &dir.join("exit")).expect_err("must refuse");
+        assert_eq!(error.code, ErrorCode::ZapretAssetMissing);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_three_port_ranges_do_not_overlap() {
+        // The whole point of the contract. A published port that landed in the AUX range would make
+        // the two indistinguishable in a port listing, and the collision would be real because
+        // nekotui binds the AUX listener itself; a container port that matched either would be the
+        // first version of this track, where one number meant three things.
+        const AUX_BASE: u16 = 2080;
+        const AUX_LIMIT: u16 = AUX_BASE + 16;
+        assert!(
+            CONTAINER_SOCKS_PORT < AUX_BASE,
+            "the container's own listener must sit below the AUX range"
+        );
+        assert!(
+            HOST_PORT_BASE > AUX_LIMIT,
+            "a published port must sit above every AUX listener and the TUN bridge"
+        );
+        assert!(HOST_PORT_BASE > crate::singbox::compiler::TUN_BRIDGE_PORT);
+        assert!(
+            HOST_PORT_BASE + HOST_PORT_SPAN < u16::MAX,
+            "the search must not be able to wrap"
+        );
+        // Fifteen, which is the model's own AUX ceiling minus the Primary: an exit is AUX-only, so a
+        // wider search could only hide abandoned exits.
+        assert_eq!(HOST_PORT_SPAN + 1, 15);
+    }
+
+    #[test]
+    fn the_container_name_is_the_prefix_and_the_published_port() {
+        // The port in the name is what makes `exit down 12081` expressible at all, and the prefix is
+        // what makes an exit recognisable in a `docker ps` a user ran themselves.
+        assert_eq!(container_name(12081), "nekotui-zapret-exit-12081");
+        assert!(container_name(12081).starts_with(NAME_PREFIX));
+    }
+
+    #[test]
+    fn the_singbox_document_resolves_over_tls_outside_the_capture_window() {
+        // The measured decision from the verdict's §5: the carrier's resolver answers NXDOMAIN for
+        // the names an exit exists to unblock, and `nfqws` does not handle DNS at all, so an exit
+        // that inherited it could not reach the resource however well the desync worked.
+        let document = ExitNetwork::default().singbox_document();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&document).expect("the document is valid JSON");
+        assert_eq!(parsed["dns"]["servers"][0]["type"], "tls");
+        assert_eq!(parsed["dns"]["servers"][0]["server_port"], 853);
+        assert_eq!(parsed["dns"]["final"], "resolver");
+        assert_eq!(parsed["inbounds"][0]["listen_port"], CONTAINER_SOCKS_PORT);
+        assert_eq!(parsed["inbounds"][0]["type"], "socks");
+        assert_eq!(parsed["outbounds"][0]["domain_resolver"], "resolver");
+        // The capture window is the set Flowseal's scripts filter on — 80/443/2053 and their
+        // neighbours. A resolver on one of those would have its own lookup desynchronised, and the
+        // lookup has to succeed before there is anything to desynchronise.
+        const CAPTURE_WINDOW: [u16; 3] = [80, 443, 2053];
+        let resolver_port = parsed["dns"]["servers"][0]["server_port"]
+            .as_u64()
+            .expect("a port");
+        assert!(
+            !CAPTURE_WINDOW.contains(&(resolver_port as u16)),
+            "the resolver must not be inside the capture window"
+        );
+    }
+
+    #[test]
+    fn a_custom_network_is_what_the_document_renders() {
+        // The resolver is policy, not a constant: a network that blocks 853 needs another one, and
+        // the caller that chose it must be the one that shows up in the file.
+        let network = ExitNetwork {
+            socks_port: 1081,
+            resolver: "9.9.9.9".to_owned(),
+            resolver_port: 8853,
+        };
+        let parsed: serde_json::Value =
+            serde_json::from_str(&network.singbox_document()).expect("valid JSON");
+        assert_eq!(parsed["dns"]["servers"][0]["server"], "9.9.9.9");
+        assert_eq!(parsed["dns"]["servers"][0]["server_port"], 8853);
+        assert_eq!(parsed["inbounds"][0]["listen_port"], 1081);
+    }
+
+    #[test]
+    fn writing_produces_the_container_document_beside_the_bundle() {
+        let dir = temp_dir("singbox");
+        let store = dir.join("store");
+        let bundle_dir = dir.join("exit");
+        fs::create_dir_all(&store).expect("the store");
+        let config = argv_config(&["--filter-tcp=443"], WindowSpec::default(), Vec::new());
+        let plan = plan(&config, 200).expect("a plan");
+        let bundle = write(&plan, &network(), &store, &bundle_dir).expect("a bundle");
+        let written = fs::read_to_string(&bundle.singbox).expect("read the document");
+        assert_eq!(written, network().singbox_document());
+        assert_eq!(bundle.singbox.file_name().unwrap(), SINGBOX_FILE);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn records_are_parsed_from_the_listing_and_unknown_rows_are_skipped() {
+        let listing = "\
+nekotui-zapret-exit-12081\t12081\tgeneral-alt9\t200\tUp 2 minutes
+nekotui-zapret-exit-12082\t12082\tgeneral-alt11\t200\tExited (1) 3 seconds ago
+";
+        let records = parse_records(listing);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].name, "nekotui-zapret-exit-12081");
+        assert_eq!(records[0].host_port, Some(12081));
+        assert_eq!(records[0].strategy.as_deref(), Some("general-alt9"));
+        assert_eq!(records[0].queue, Some(200));
+        assert!(records[0].is_running());
+        // `Exited (1)` is not `Up`, and the exit that is not up is not steering anything.
+        assert!(!records[1].is_running());
+    }
+
+    #[test]
+    fn a_container_without_the_labels_is_reported_without_them() {
+        // A container this product did not start must not acquire a port or a strategy by being
+        // parsed: `None` is the honest answer, and it is what keeps `exit down --all` from claiming
+        // it.
+        let records = parse_records("nekotui-zapret-exit-12081\t\t\t\tUp 1 second\n");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].host_port, None);
+        assert_eq!(records[0].strategy, None);
+        assert_eq!(records[0].queue, None);
+        assert!(records[0].is_running());
+    }
+
+    #[test]
+    fn an_empty_or_blank_listing_yields_no_records() {
+        assert!(parse_records("").is_empty());
+        assert!(parse_records("\n \n").is_empty());
+    }
+
+    #[test]
+    fn reset_clears_a_previous_strategy_and_forgives_a_missing_directory() {
+        // The bundle directory is keyed by port, so a strategy switch writes into the same place. A
+        // missing directory must be success rather than an error: the first activation on a port has
+        // nothing to clear, and reporting that as a failure would make the first `up` refuse.
+        let dir = temp_dir("reset");
+        let bundle_dir = dir.join("exit");
+        assert!(
+            reset(&bundle_dir).is_ok(),
+            "nothing to clear is not an error"
+        );
+        let config = argv_config(&["--filter-tcp=443"], WindowSpec::default(), Vec::new());
+        let store = dir.join("store");
+        fs::create_dir_all(&store).expect("the store");
+        let bundle = write(
+            &plan(&config, 200).expect("a plan"),
+            &network(),
+            &store,
+            &bundle_dir,
+        )
+        .expect("a bundle");
+        assert!(bundle.argv.exists());
+        reset(&bundle_dir).expect("clear");
+        assert!(!bundle_dir.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

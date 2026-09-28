@@ -44,8 +44,7 @@
 //! strategies unrunnable rather than merely reported.
 
 use crate::zapret::{
-    CompileTarget, CompiledZapretConfig, ZapretEngineHealth, ZapretEngineSupervisor, assets,
-    capture::CaptureRule,
+    CompiledZapretConfig, ZapretEngineHealth, ZapretEngineSupervisor, assets, capture::CaptureRule,
 };
 use neko_domain::{ErrorCode, PublicError, RawEngineKind};
 use neko_platform::elevation;
@@ -160,15 +159,17 @@ impl NfqwsEngine {
     }
 
     /// The full command line: the strategy's argv plus the process-level flags it cannot know.
+    ///
+    /// Delegates to [`crate::zapret::exit::argv_with_queue`] rather than building the line here, so
+    /// that a host engine and a container exit run **the same** command line — the queue flag is
+    /// added in one place, and the queue number is also what the capture rule renders. Two places
+    /// that spelled `--qnum` could disagree with the rule, and the failure would be an engine bound
+    /// to a queue nothing feeds: alive, and desynchronising nothing.
     fn command_line(
         config: &CompiledZapretConfig,
         queue: u16,
     ) -> Result<Vec<OsString>, PublicError> {
-        let mut argv = nfqws_argv(config)?;
-        let mut full = Vec::with_capacity(argv.len() + 1);
-        full.push(OsString::from(format!("--qnum={queue}")));
-        full.append(&mut argv);
-        Ok(full)
+        crate::zapret::exit::argv_with_queue(config, queue)
     }
 
     async fn start_inner(&mut self, config: CompiledZapretConfig) -> Result<(), PublicError> {
@@ -424,22 +425,6 @@ impl Running {
     }
 }
 
-/// The compiled argv, or a refusal naming what was handed over instead.
-fn nfqws_argv(config: &CompiledZapretConfig) -> Result<Vec<OsString>, PublicError> {
-    match config {
-        CompiledZapretConfig::Argv(compiled) if compiled.target == CompileTarget::NfqwsArgv => {
-            Ok(compiled.argv.clone())
-        }
-        other => Err(PublicError::new(
-            ErrorCode::InvalidArgument,
-            format!(
-                "the nfqws engine runs from an nfqws argv, but was given a {:?} configuration",
-                other.target()
-            ),
-        )),
-    }
-}
-
 /// Wait up to `grace` for the child to exit. `Ok(Some(_))` means it died; `Ok(None)` means it
 /// survived the window.
 async fn settle(
@@ -508,7 +493,7 @@ fn summarise(lines: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::zapret::{CompiledArgv, IncompatibleField};
+    use crate::zapret::{CompileTarget, CompiledArgv, IncompatibleField};
 
     fn argv_config(target: CompileTarget, argv: &[&str]) -> CompiledZapretConfig {
         argv_config_with(target, argv, neko_domain::WindowSpec::default(), Vec::new())
@@ -588,6 +573,10 @@ mod tests {
     fn a_configuration_for_another_engine_is_refused() {
         // A winws argv or a zapretd document reaching the Linux engine is a wiring bug, and running
         // either through `nfqws` would be nonsense rather than a harmless no-op.
+        //
+        // Asserted through the engine's own entry point rather than through the shared helper that
+        // implements the check: the claim is about what *this* engine refuses, and a future change
+        // that stopped calling the helper would leave a test of the helper passing.
         for config in [
             argv_config(CompileTarget::WinwsArgv, &["--wf-tcp=443"]),
             CompiledZapretConfig::Toml(crate::zapret::CompiledToml {
@@ -596,7 +585,8 @@ mod tests {
                 dropped: Vec::new(),
             }),
         ] {
-            let error = nfqws_argv(&config).expect_err("wrong engine");
+            let error =
+                NfqwsEngine::command_line(&config, DEFAULT_QUEUE).expect_err("wrong engine");
             assert_eq!(error.code, ErrorCode::InvalidArgument);
             assert!(error.message.contains("nfqws argv"), "{error:?}");
         }

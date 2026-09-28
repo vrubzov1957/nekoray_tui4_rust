@@ -1,5 +1,11 @@
 //! Raw-tier engine discovery (handbook §11.3, §5.1, §9.5).
 //!
+//! **Deprecated (ADR-0044).** Discovering the three per-platform engines is no longer on the path a
+//! strategy takes: the container exit's engine ships **inside the image**, so there is nothing on
+//! this host to discover, and the question "is the engine installed here?" has stopped being the
+//! question. Kept because the native paths are preserved (ADR-0041 decision 2) and because
+//! [`ZapretEngineInfo`] is still how the legacy path names what it is about to run.
+//!
 //! Structurally this mirrors [`crate::singbox::capabilities`]: one bundled path, one dev-only
 //! environment override, an explicit failure instead of a silent `PATH` search, and
 //! `std::fs::canonicalize` before an absolute path is handed to a supervisor.

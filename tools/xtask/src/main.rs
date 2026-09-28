@@ -126,6 +126,22 @@ fn read_manifest(path: &str) -> Result<Manifest> {
     toml::from_str(&text).with_context(|| format!("parse {path}"))
 }
 
+/// The root of the fetched-upstream cache, `target/nekotui-tools` unless the environment moves it.
+///
+/// `NEKOTUI_TOOLS_DIR` exists because two environments now fetch **different targets of the same
+/// artefact under the same file name**: the host tier fetches this host's `sing-box`/`nfqws` (for an
+/// Apple Silicon macOS host, `aarch64-apple-darwin`), and the container tier fetches the Linux build
+/// for the carrier's architecture (`aarch64-unknown-linux-gnu`). Both land in `<root>/bin/sing-box`,
+/// so with one root the second fetch silently replaces the first — and the visible symptom would be
+/// `just zapret-dev-run` starting a Linux binary, or the container running a Darwin one.
+///
+/// One variable rather than a flag per command, and the per-tool stamp moves with it: a stamp that
+/// stayed behind would make the second root's cache look valid after the first root was refetched.
+fn tools_root() -> PathBuf {
+    std::env::var_os("NEKOTUI_TOOLS_DIR")
+        .map_or_else(|| PathBuf::from("target/nekotui-tools"), PathBuf::from)
+}
+
 fn host_target() -> Result<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
@@ -317,7 +333,7 @@ async fn fetch_upstream_members(
         .get(&asset_target)
         .with_context(|| format!("no {tool} asset for {asset_target}"))?;
     let wanted = wanted_members(spec, binary_stem, &target)?;
-    let out_dir = PathBuf::from("target/nekotui-tools/bin");
+    let out_dir = tools_root().join("bin");
     let outputs: Vec<PathBuf> = wanted
         .iter()
         .map(|member| out_dir.join(&member.name))
@@ -326,7 +342,7 @@ async fn fetch_upstream_members(
     // both the requested target and the concrete upstream asset. Without both, an old-macOS
     // compatibility fetch or alternating cross-target package build could silently reuse the
     // wrong executable.
-    let stamp = PathBuf::from("target/nekotui-tools").join(format!("{tool}.stamp"));
+    let stamp = tools_root().join(format!("{tool}.stamp"));
     let expected_stamp = format!("{}\n{target}\n{asset_target}", manifest.version);
     if outputs.iter().all(|out| out.exists())
         && std::fs::read_to_string(&stamp).is_ok_and(|cached| cached.trim_end() == expected_stamp)

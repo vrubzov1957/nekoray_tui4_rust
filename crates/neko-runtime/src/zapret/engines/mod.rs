@@ -1,5 +1,10 @@
 //! Raw-tier engine backends.
 //!
+//! **Deprecated (ADR-0044).** The engine runs inside a container exit now, so nothing in this module
+//! is on the path a strategy takes; [`crate::zapret::exit`] and [`crate::zapret::carrier`] are. Kept
+//! because ADR-0041 decision 2 preserves the per-platform engines, and because the state machines
+//! below are what the legacy path still runs.
+//!
 //! One engine per platform (ADR-0027 decision 2), so each module here supervises exactly the engine
 //! of one platform. The shared contract lives in [`crate::zapret::supervisor`], not here.
 //!
@@ -25,3 +30,8 @@
 
 pub mod nfqws;
 pub mod zapretd;
+
+/// The queue number the Linux engine binds when the caller does not choose one, re-exported so that
+/// the container exit's default and the host engine's default are one constant rather than two
+/// numbers that happen to match.
+pub use nfqws::DEFAULT_QUEUE;

@@ -1,5 +1,11 @@
 //! The packet-steering rule that feeds the queue `nfqws` binds (handbook §1 п.11, §12.2).
 //!
+//! **Deprecated as a *host* rule (ADR-0044).** The rule now lives inside the container's network
+//! namespace, where [`crate::zapret::exit`] renders it into the batch the entrypoint applies — so
+//! nothing installs it on the host any more, and "stale rules on the host" has stopped being a state
+//! this code can produce. The renderer itself is not deprecated: it is the same function both paths
+//! call, and it is the reason the container needs no rule of its own.
+//!
 //! On Windows the capture window travels inside the engine's own command line (`--wf-tcp`/`--wf-udp`,
 //! which `nfq/nfqws.c` declares under `#ifdef __CYGWIN__`). On Linux those flags do not exist: the
 //! engine's only window-related flag is `--qnum=<n>`, and the single thing it does with it is

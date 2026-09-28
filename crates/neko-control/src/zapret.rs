@@ -43,9 +43,9 @@ use neko_import::zapret::{
 };
 use neko_platform::AppPaths;
 use neko_runtime::{
-    RuntimeHandle,
+    RuntimeHandle, ports,
     zapret::{
-        CompileTarget, compile, referenced_assets,
+        Carrier, CompileTarget, ExitNetwork, ExitRun, compile, exit, referenced_assets,
         tester::{HttpsProbe, ZapretTestConfig, ZapretTestReport, ZapretTester},
     },
 };
@@ -331,6 +331,61 @@ pub struct ZapretEnableOutcome {
     pub dropped: Vec<String>,
     /// How many files the strategy references and therefore needs staged.
     pub asset_count: usize,
+    /// Where the strategy actually went.
+    ///
+    /// Reported rather than implied, because the answer stopped being obvious the moment there were
+    /// two placements: "enabled" now means either a container exists at a loopback endpoint or the
+    /// deprecated host engine is steering, and a UI that cannot tell them apart cannot explain why
+    /// traffic behaves the way it does.
+    pub placement: ZapretEnablePlacement,
+}
+
+/// Which placement took a strategy, and what a caller needs to say about it.
+///
+/// The container exit is the main path (ADR-0041) and the host engine is legacy. The variant is
+/// therefore not a preference but a fact about the machine — and the legacy variant carries its
+/// reason so the UI can say *why* the main path was unavailable instead of leaving the user to guess.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ZapretEnablePlacement {
+    /// A container exit runs the strategy and publishes SOCKS on `endpoint`.
+    ///
+    /// `endpoint` is what an application — or an AUX slot — connects to. It is **inert** until
+    /// something routes into it, because an AUX inbound exists only inside a running `sing-box` and
+    /// `sing-box` is started for the Primary (ADR-0042 decision 1); the UI must say so rather than
+    /// leave the user wondering why a running exit changed nothing.
+    Exit {
+        container: String,
+        endpoint: String,
+        strategy: String,
+    },
+    /// The deprecated per-platform engine steers on this host, because no container runtime could.
+    ///
+    /// DEPRECATED — see ADR-0044. Reached only when the container tier cannot serve at all, so that a
+    /// machine without a container runtime is not left without a product (ADR-0041 decision 2).
+    HostEngine {
+        engine: RawEngineKind,
+        reason: String,
+    },
+}
+
+impl ZapretEnablePlacement {
+    /// The one line a UI shows about where the strategy went.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Exit { endpoint, .. } => format!("exit at {endpoint}"),
+            Self::HostEngine { engine, .. } => {
+                format!("deprecated host engine ({})", engine.display_name())
+            }
+        }
+    }
+
+    /// Whether this placement is the deprecated one.
+    #[must_use]
+    pub const fn is_deprecated(&self) -> bool {
+        matches!(self, Self::HostEngine { .. })
+    }
 }
 
 /// One strategy's line in a sweep: what was put up, and what the probe then observed.
@@ -834,20 +889,124 @@ fn resolve_by_prefix(
 // =============================================================================================
 
 impl ZapretService {
-    /// Compile `selector`'s strategy and bring the raw tier up (handbook §9.3 steps 1-8).
+    /// Bring `selector`'s strategy up, on the **container exit** (ADR-0041).
+    ///
+    /// # The main path is the container, and the host engine is deprecated
+    ///
+    /// This method used to resolve the **host** engine — `zapretd` on macOS, `nfqws` on Linux,
+    /// `winws` on Windows — and fail with `the <engine> raw-tier engine is unavailable` when that
+    /// binary was absent. That is the failure a user reported from a machine where the whole
+    /// container ecosystem was already built and ready: the product told them to fetch a binary it
+    /// had stopped needing. ADR-0041 moved the engine into a container whose netns is the scope, so
+    /// this method now starts (or re-points) an exit, and the machine needs **no engine of its own**.
+    ///
+    /// The per-platform engine is not gone. It is the **deprecated** fallback
+    /// ([`Self::enable_host_engine`], ADR-0044), taken only when the container tier cannot serve at
+    /// all, so that a machine without a container runtime keeps a working product rather than losing
+    /// the feature outright (ADR-0041 decision 2). The reason travels into the outcome, so the
+    /// caller can always say which placement took the strategy and why.
     ///
     /// # Errors
     ///
-    /// * [`ErrorCode::ZapretCapabilityUnsupported`] when the strategy needs a technique this
-    ///   platform's tier cannot express, with every incompatible field listed rather than the first.
-    /// * [`ErrorCode::ZapretMutualExclusionTun`] when the TUN plane is live (handbook §1 п.11).
-    /// * [`ErrorCode::ZapretEngineUnavailable`] when the engine is not installed.
-    /// * Whatever the engine reports when it refuses to start.
+    /// * [`ErrorCode::ZapretCapabilityUnsupported`] when the strategy needs a technique the
+    ///   container's engine cannot express, with every incompatible field listed rather than the
+    ///   first. This is now `nfqws` on **every** platform, including macOS, where the host target
+    ///   would have been the `zapretd` TOML document — so a strategy only the Darwin daemon could
+    ///   express is refused on the main path and is reachable through the deprecated one.
+    /// * Whatever the container tier reports when it cannot serve **and** the deprecated path cannot
+    ///   either — the exit's own failure is a reason, not the answer, once a fallback was possible.
+    /// * [`ErrorCode::ZapretMutualExclusionTun`] when the TUN plane is live (handbook §1 п.11). Raised
+    ///   by the deprecated path: an exit holds no host rule, so it has nothing to conflict with.
     ///
     /// Takes `&self` rather than `&mut self`, unlike [`Self::test`]: nothing here touches the tester,
     /// so requiring exclusive access would have made the service unusable from a shared handle —
     /// which is exactly the shape a TUI holds it in.
     pub async fn enable(&self, selector: &str) -> Result<ZapretEnableOutcome, PublicError> {
+        match self.enable_exit(selector).await {
+            Ok(outcome) => Ok(outcome),
+            Err(exit_error) => self.enable_host_engine(selector, exit_error).await,
+        }
+    }
+
+    /// The main path: start (or re-point) the exit that runs `selector`'s strategy, and record it.
+    ///
+    /// Split out from [`Self::enable`] so the deprecated path is a sibling of it rather than an
+    /// `else` buried in the middle of a long function — the two placements differ in far more than a
+    /// branch, and a reader has to be able to see which one is primary.
+    ///
+    /// # Errors
+    ///
+    /// Everything [`Self::exit_up`] reports, plus the store's errors.
+    async fn enable_exit(&self, selector: &str) -> Result<ZapretEnableOutcome, PublicError> {
+        let exit = self.exit_up(selector, None).await?;
+        let snapshot = self.record_placement_running(exit.strategy.id).await?;
+        Ok(ZapretEnableOutcome {
+            strategy: exit.strategy.clone(),
+            snapshot,
+            dropped: exit.dropped.clone(),
+            asset_count: exit.assets,
+            placement: ZapretEnablePlacement::Exit {
+                container: exit.container.clone(),
+                endpoint: exit.endpoint(),
+                strategy: exit.strategy.name.clone(),
+            },
+        })
+    }
+
+    /// Record that `id` is the strategy now steering, in the placement the caller just established.
+    ///
+    /// The row this writes is the one every reader of the raw tier consults — `nekotui zapret status`,
+    /// the TUI's zapret toggle, and `z`'s own "re-activate what the user last chose". So it has to be
+    /// written by **both** placements and describe neither: `engine` stays `None` for an exit because
+    /// no per-platform engine is involved, and `pid` stays `None` because a container's process id is
+    /// in the container's namespace and naming it here would be a number the user cannot use.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the store reports. A failed write is returned rather than swallowed: a strategy that
+    /// is running but not recorded is exactly the state `z` cannot recover from.
+    async fn record_placement_running(
+        &self,
+        id: ZapretStrategyId,
+    ) -> Result<ZapretEngineSnapshot, PublicError> {
+        let previous = self.db.zapret_engine_state().await?;
+        let snapshot = ZapretEngineSnapshot {
+            active_strategy_id: Some(id),
+            engine: None,
+            generation: previous.generation.saturating_add(1),
+            pid: None,
+            status: ZapretEngineStatus::Running,
+            last_error: None,
+            updated_at_ms: now_ms(),
+            last_strategy_id: previous.last_strategy_id,
+        };
+        // `zapret_set_active` first: it is the write that records the *choice*, and the column it
+        // touches is deliberately absent from `zapret_save_engine_state` (migration `0007`).
+        self.db.zapret_set_active(Some(id)).await?;
+        self.db.zapret_save_engine_state(snapshot.clone()).await?;
+        Ok(snapshot)
+    }
+
+    /// The **deprecated** per-platform path: compile for the host engine and start it.
+    ///
+    /// DEPRECATED — see ADR-0044. Reached from [`Self::enable`] only when the container tier cannot
+    /// serve, so that a machine without a container runtime keeps a working product (ADR-0041
+    /// decision 2). Everything it needs still works and ADR-0028's pins still resolve; what changed
+    /// is that it is no longer where a strategy goes by default, and the outcome says so.
+    ///
+    /// Kept as a separate method rather than deleted because the alternative — removing it — would
+    /// leave a user with no container runtime with no raw tier at all, and would throw away a
+    /// documented, pinned engine path that ADR-0041 decision 2 explicitly preserves.
+    ///
+    /// # Errors
+    ///
+    /// The failure of the deprecated path, with the container tier's own failure folded into the
+    /// detail so the user sees both halves of "nothing can run this".
+    async fn enable_host_engine(
+        &self,
+        selector: &str,
+        exit_error: PublicError,
+    ) -> Result<ZapretEnableOutcome, PublicError> {
         let strategy = self.resolve(selector).await?;
         let spec = self.db.zapret_get_spec(strategy.id).await?;
         let target = CompileTarget::host();
@@ -871,7 +1030,10 @@ impl ZapretService {
         })?;
         let asset_count = config.assets().map_or(0, <[_]>::len);
         let dropped: Vec<String> = config.dropped().iter().map(ToString::to_string).collect();
-        let snapshot = self.runtime()?.zapret_apply(strategy.id, config).await?;
+        let snapshot = match self.runtime()?.zapret_apply(strategy.id, config).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => return Err(explain_deprecated_fallback(error, &exit_error)),
+        };
         self.db.zapret_set_active(Some(strategy.id)).await?;
         self.db.zapret_save_engine_state(snapshot.clone()).await?;
         Ok(ZapretEnableOutcome {
@@ -879,21 +1041,65 @@ impl ZapretService {
             snapshot,
             dropped,
             asset_count,
+            placement: ZapretEnablePlacement::HostEngine {
+                engine: target.engine(),
+                reason: exit_error.message,
+            },
         })
     }
 
-    /// Take the raw tier down.
+    /// Take the raw tier down, whichever placement is holding it.
+    ///
+    /// # Both placements, in the order that cannot strand anything
+    ///
+    /// The exits go first and best effort: they are the main path, and a machine with no container
+    /// runtime has none to stop — which is not a failure, it is the same success that "there was
+    /// nothing running" is. The deprecated host engine is stopped after, and **also** best effort,
+    /// because a strategy enabled by an older build is still steering on this host and a `disable`
+    /// that skipped it would leave a datapath the user cannot see and did not ask for.
+    ///
+    /// Neither half is allowed to mask the other: a failure to stop the exits is reported only when
+    /// the host engine stopped cleanly, so the user is told about the thing that is still running
+    /// rather than about the thing that already went away.
     ///
     /// Succeeds when nothing was running, which is what makes a `Disable` after a crash — or before
     /// anything was ever enabled — not an error.
     ///
     /// # Errors
     ///
-    /// Only when a running engine cannot be reaped.
+    /// Only when a running engine cannot be reaped, or the daemon refuses a container removal.
     pub async fn disable(&self) -> Result<ZapretEngineSnapshot, PublicError> {
-        let snapshot = self.runtime()?.zapret_stop().await?;
+        // "There is no container runtime on this machine" is not a failure to stop exits — it is the
+        // proof that there are none. Treating it as one would make `z`-off fail on every machine that
+        // has no Docker, which is the opposite of what the container tier being optional means.
+        let exit_error = match self.exit_down(&ZapretExitTarget::All).await {
+            Err(error) if error.code == ErrorCode::UnsupportedEnvironment => None,
+            other => other.err(),
+        };
+        // The host half runs regardless: an exit failing to go away says nothing about whether a
+        // legacy engine is steering, and the two are independent. It is best effort for the same
+        // reason the exit half is — a service with no coordinator handle still has exits to stop, and
+        // returning early there would leave the database claiming a datapath that is gone.
+        let host = match self.runtime() {
+            Ok(runtime) => runtime.zapret_stop().await,
+            Err(error) => Err(error),
+        };
+        let host_error = host.as_ref().err().map(ToString::to_string);
+        let snapshot = match host {
+            Ok(snapshot) => snapshot,
+            Err(_) => ZapretEngineSnapshot::default(),
+        };
         self.db.zapret_set_active(None).await?;
         self.db.zapret_save_engine_state(snapshot.clone()).await?;
+        // The exits are reported second so that a user who cannot stop them still learns that the
+        // host engine is down — the more surprising of the two states.
+        if let Some(error) = exit_error {
+            return Err(error.detail(format!(
+                "the deprecated host engine was stopped ({}); the exits could not be, so one may \
+                 still be listening — run 'nekotui zapret exit status'",
+                host_error.as_deref().unwrap_or("nothing was running")
+            )));
+        }
         Ok(snapshot)
     }
 
@@ -1036,6 +1242,539 @@ impl ZapretService {
     pub const fn paths(&self) -> &AppPaths {
         &self.paths
     }
+
+    /// Render `selector`'s strategy into a directory a **container exit** can be started from.
+    ///
+    /// This is the host half of the container track and the answer to "the container executes, the
+    /// host compiles" (handbook §5.2, Р8). Nothing is started and no runtime is needed: the output is
+    /// four things on disk — a command line, an nftables batch, the exit's own `sing-box` document
+    /// and the strategy's assets — which `docker run` mounts. See [`neko_runtime::zapret::exit`] for
+    /// the layout and for why the entrypoint reads the command line by word-splitting.
+    ///
+    /// # Why the target is `NfqwsArgv` and not [`CompileTarget::host`]
+    ///
+    /// The container is **Linux on every host**, so an exit is always an `nfqws` argv. On macOS
+    /// [`CompileTarget::host`] answers [`CompileTarget::ZapretdToml`], and a document for the Darwin
+    /// daemon mounted into an Alpine/Debian container would be an engine that starts with nothing to
+    /// run — the silent failure this track exists to stop producing. The target is therefore spelled
+    /// out rather than derived, and `the_export_target_is_the_containers_not_the_hosts` fails if that
+    /// ever changes back.
+    ///
+    /// # Errors
+    ///
+    /// * [`ErrorCode::NotFound`] / [`ErrorCode::InvalidArgument`] from [`Self::resolve`].
+    /// * [`ErrorCode::ZapretCapabilityUnsupported`] when the strategy needs a technique the `nfqws`
+    ///   argv cannot express, with every incompatible field listed rather than the first.
+    /// * Whatever [`neko_runtime::zapret::exit::write`] reports: [`ErrorCode::IoError`] when the
+    ///   directory cannot be written, [`ErrorCode::ZapretAssetMissing`] when the catalog does not hold
+    ///   an asset the strategy references, and [`ErrorCode::InvalidArgument`] when a token cannot
+    ///   survive the trip through the command-line file.
+    pub async fn export_exit(
+        &self,
+        selector: &str,
+        dir: &Path,
+    ) -> Result<ZapretExitExport, PublicError> {
+        self.export_exit_network(selector, dir, &ExitNetwork::default())
+            .await
+    }
+
+    /// [`Self::export_exit`], with the exit's network made explicit.
+    ///
+    /// Split out rather than folded into one method with a parameter, because the resolver is a
+    /// policy a caller usually has no opinion about: an exit that is being rendered for inspection
+    /// (`nekotui zapret export`) wants the measured default, and one that is being started
+    /// ([`Self::exit_up`]) wants whatever the environment configured. Making both spell it would put
+    /// the default in two places.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::export_exit`].
+    pub async fn export_exit_network(
+        &self,
+        selector: &str,
+        dir: &Path,
+        network: &ExitNetwork,
+    ) -> Result<ZapretExitExport, PublicError> {
+        let strategy = self.resolve(selector).await?;
+        let spec = self.db.zapret_get_spec(strategy.id).await?;
+        let target = exit_target();
+        let config = compile(&spec, target).map_err(|error| {
+            PublicError::new(
+                ErrorCode::ZapretCapabilityUnsupported,
+                format!(
+                    "{} cannot run {:?} in a container",
+                    target.engine().display_name(),
+                    strategy.name
+                ),
+            )
+            .detail(
+                error
+                    .incompatible
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            )
+        })?;
+        let plan = exit::plan(&config, exit::QUEUE)?;
+        let dropped: Vec<String> = plan.dropped().iter().map(ToString::to_string).collect();
+        let queue = plan.queue();
+        let bundle = exit::write(&plan, network, &self.paths.zapret_assets_dir(), dir)?;
+        Ok(ZapretExitExport {
+            strategy,
+            queue,
+            tokens: bundle.tokens(),
+            bundle,
+            dropped,
+        })
+    }
+}
+
+/// What [`ZapretService::export_exit`] wrote, for a caller that reports it.
+#[derive(Debug)]
+pub struct ZapretExitExport {
+    /// The strategy that was rendered.
+    pub strategy: ZapretStrategySummary,
+    /// The queue the exit's rule feeds and its engine binds.
+    pub queue: u16,
+    /// How many tokens the container will run, so "the strategy is empty" is visible before the
+    /// container is started rather than after.
+    pub tokens: usize,
+    /// Where everything landed, including the two paths the container mounts.
+    pub bundle: exit::ExitBundle,
+    /// The fields the compiler could not express, reported rather than refused (handbook §9.3 step 4).
+    pub dropped: Vec<String>,
+}
+
+// =============================================================================================
+// Container exits: the product owns the traffic
+// =============================================================================================
+
+/// The image the ecosystem tier builds, and the one an exit is started from unless told otherwise.
+pub const DEFAULT_EXIT_IMAGE: &str = "nekotui-zapret-exit:latest";
+
+/// How an exit is configured beyond the strategy it runs.
+///
+/// Two fields, and neither is a strategy or a port: those are the two choices this product makes per
+/// activation, and a configuration object that could carry them would be a place for a script to put
+/// them back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZapretExitConfig {
+    /// The image, which the ecosystem tier built and this tier only names.
+    pub image: String,
+    /// How the exit resolves names and where it listens inside its netns.
+    pub network: ExitNetwork,
+}
+
+impl Default for ZapretExitConfig {
+    fn default() -> Self {
+        Self {
+            image: DEFAULT_EXIT_IMAGE.to_owned(),
+            network: ExitNetwork::default(),
+        }
+    }
+}
+
+impl ZapretExitConfig {
+    /// The configuration the environment asks for, over the measured defaults.
+    ///
+    /// The variable names are the **ecosystem tier's own** (`NEKOTUI_CTR_*`), deliberately: the image
+    /// name and the resolver are the two things a build script and the product must agree about, and
+    /// two spellings of them would be two machines that look like one.
+    #[must_use]
+    pub fn from_env() -> Self {
+        let mut config = Self::default();
+        if let Some(image) = env_non_empty("NEKOTUI_CTR_IMAGE") {
+            config.image = image;
+        }
+        if let Some(resolver) = env_non_empty("NEKOTUI_CTR_RESOLVER") {
+            config.network.resolver = resolver;
+        }
+        if let Some(port) =
+            env_non_empty("NEKOTUI_CTR_RESOLVER_PORT").and_then(|value| value.parse::<u16>().ok())
+        {
+            config.network.resolver_port = port;
+        }
+        config
+    }
+}
+
+/// One exit, as [`ZapretService::exit_up`] left it.
+#[derive(Debug, Clone)]
+pub struct ZapretExit {
+    /// The strategy the exit runs.
+    pub strategy: ZapretStrategySummary,
+    /// The loopback port the exit is published on: nekotui's choice, and the exit's identity.
+    pub host_port: u16,
+    /// The container's name.
+    pub container: String,
+    /// The queue the exit's rule feeds and its engine binds.
+    pub queue: u16,
+    /// How many tokens the engine runs, so "the strategy is empty" is visible.
+    pub tokens: usize,
+    /// The fields the compiler could not express, reported rather than refused (handbook §9.3 step 4).
+    ///
+    /// Carried on the exit rather than only on [`ZapretExitExport`] because `enable` reaches the exit
+    /// through `exit_up`, and a caller that never sees the export would otherwise lose the report —
+    /// which is exactly the §25 requirement that a strategy running "slightly different" from its
+    /// text must be surfaced rather than hidden.
+    pub dropped: Vec<String>,
+    /// How many asset files the strategy references and the bundle therefore staged.
+    pub assets: usize,
+    /// Where the bundle the container mounts lives.
+    pub bundle: PathBuf,
+    /// The runtime's log output so far, empty when the entrypoint has printed nothing.
+    pub logs: String,
+}
+
+impl ZapretExit {
+    /// The endpoint an application — or an AUX slot — connects to.
+    ///
+    /// The one line a caller needs to wire this exit into the runtime, which is why it is a method
+    /// rather than a `format!` at each site: the published port and the container's own port are
+    /// different numbers and it is the **published** one that goes here.
+    #[must_use]
+    pub fn endpoint(&self) -> String {
+        format!("127.0.0.1:{}", self.host_port)
+    }
+}
+
+/// Which exits [`ZapretService::exit_down`] should remove.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ZapretExitTarget {
+    /// Every exit this product started.
+    All,
+    /// The exit published on this port.
+    Port(u16),
+    /// The exit running this strategy.
+    Strategy(String),
+}
+
+/// One row of [`ZapretExitStatus`].
+#[derive(Debug, Clone)]
+pub struct ZapretExitRow {
+    /// The container's name.
+    pub name: String,
+    /// The published port, or `None` for a container carrying no port label.
+    pub host_port: Option<u16>,
+    /// The strategy it runs, or `None`.
+    pub strategy: Option<String>,
+    /// Whether the runtime calls it running.
+    pub running: bool,
+    /// The runtime's own status line, verbatim.
+    pub state: String,
+}
+
+impl ZapretExitRow {
+    fn from_record(record: &exit::ExitRecord) -> Self {
+        Self {
+            name: record.name.clone(),
+            host_port: record.host_port,
+            strategy: record.strategy.clone(),
+            running: record.is_running(),
+            state: record.state.clone(),
+        }
+    }
+}
+
+/// What [`ZapretService::exit_status`] found.
+#[derive(Debug, Clone)]
+pub struct ZapretExitStatus {
+    /// The container runtime's CLI, or `None` when there is none — in which case [`Self::guidance`]
+    /// says what to install and the rest of the struct is empty rather than an error.
+    pub runtime: Option<String>,
+    /// Whether that runtime's **daemon** answers.
+    ///
+    /// A separate field from [`Self::runtime`] because a CLI with a stopped daemon is the state a
+    /// fresh install is in, and it has a different fix from "nothing is installed": telling someone
+    /// to install Docker when they already have it wastes the one message they will read.
+    pub daemon: bool,
+    /// The image name this tier would start an exit from.
+    pub image: String,
+    /// Whether that image exists locally.
+    pub image_present: bool,
+    /// The exits this product started, running or not.
+    pub exits: Vec<ZapretExitRow>,
+    /// The ecosystem commands to run, set exactly when [`Self::runtime`] is `None`.
+    pub guidance: Option<String>,
+}
+
+impl ZapretExitStatus {
+    /// Whether an exit could be started right now.
+    ///
+    /// All three halves are required and none is optional: a runtime with no daemon can start
+    /// nothing, a daemon with no image can start nothing, and an image with no runtime is a tarball.
+    #[must_use]
+    pub fn ready(&self) -> bool {
+        self.runtime.is_some() && self.daemon && self.image_present
+    }
+
+    /// The **one line** to print when an exit cannot be started, or that it can.
+    ///
+    /// One line is the contract rather than a figure of speech: the CLI prints it under an `advice`
+    /// label, and the TUI uses it as the heading of the error modal *and* as the footer flash, which
+    /// is a single clipped row. So each arm names the state and the command and nothing else — the
+    /// spelling-out lives in [`Self::guidance`], which is a block, and in the error's `detail`.
+    ///
+    /// A single method rather than a `match` at each surface, because this is the text a user reads
+    /// at the exact moment the product has failed them. Three spellings of "what do I do now" is how
+    /// a user ends up doing the wrong one.
+    ///
+    /// The four states are distinguished rather than collapsed into "unavailable", and the
+    /// distinction is the point: `docker` installed with the daemon stopped and `docker` not
+    /// installed at all look identical to a version check and have different fixes.
+    #[must_use]
+    pub fn advice(&self) -> String {
+        match (self.runtime.as_deref(), self.daemon, self.image_present) {
+            (None, _, _) => {
+                "no container runtime — run `just zapret-ctr-doctor` to see what to install"
+                    .to_owned()
+            }
+            (Some(runtime), false, _) => format!(
+                "the {runtime} daemon is not answering — start it, then `just zapret-ctr-setup`"
+            ),
+            (Some(_), true, false) => format!(
+                "the exit image {} is not built — `just zapret-ctr-setup`",
+                self.image
+            ),
+            (Some(runtime), true, true) => format!(
+                "the container exit is ready on {runtime} — `nekotui zapret exit up <strategy>`"
+            ),
+        }
+    }
+}
+
+impl ZapretService {
+    /// Start (or re-point) the exit that runs `selector`'s strategy.
+    ///
+    /// # The three choices this method makes, and why they are here rather than in a recipe
+    ///
+    /// * **Which strategy.** The argument, resolved against the catalog — the same resolution
+    ///   `import` and `enable` use, so a strategy the CLI can enable is one an exit can run.
+    /// * **Which port.** `port` when the caller named one, otherwise the port an exit already running
+    ///   this strategy publishes, otherwise the first free port above [`exit::HOST_PORT_BASE`]. The
+    ///   middle case is what makes a repeated `exit up` idempotent instead of piling up exits, and it
+    ///   is the reason the port is the exit's identity rather than the strategy's.
+    /// * **Which container.** [`exit::container_name`] of that port, which is why re-pointing an exit
+    ///   at a new strategy replaces a container rather than adding one.
+    ///
+    /// # The order, which is not arbitrary
+    ///
+    /// The previous container is removed **before** the bundle is rewritten. The bundle directory is
+    /// mounted into it, so clearing the directory while the old container still ran would leave it
+    /// reading a hole; and removing the container first costs nothing because the netns and the rule
+    /// inside it die with it (handbook §5.4). The removal is best effort: "there was no previous
+    /// exit" and "it is gone" are the same state.
+    ///
+    /// # Errors
+    ///
+    /// * [`ErrorCode::UnsupportedEnvironment`] when there is no container runtime, with the
+    ///   ecosystem commands in the detail. This is the "nekotui cannot reach the container-router"
+    ///   case, and it is answered by telling the user what to install rather than by failing quietly.
+    /// * [`ErrorCode::ExternalProcessFailed`] when the daemon is stopped, or when the image is not
+    ///   built — the two states that look the same to a user and have different fixes, so they are
+    ///   reported separately.
+    /// * [`ErrorCode::PortBusy`] when no port above the base is free.
+    /// * Everything [`Self::export_exit_network`] reports.
+    pub async fn exit_up(
+        &self,
+        selector: &str,
+        port: Option<u16>,
+    ) -> Result<ZapretExit, PublicError> {
+        let config = ZapretExitConfig::from_env();
+        let carrier = Carrier::detect(&config.image).await?;
+        if !carrier.daemon_answers().await {
+            return Err(PublicError::new(
+                ErrorCode::ExternalProcessFailed,
+                format!("the {} daemon is not answering", carrier.cli()),
+            )
+            .detail(
+                "the container runtime is installed but its daemon is stopped; start it and try \
+                 again, or run 'just zapret-ctr-doctor' to see what this machine can do",
+            ));
+        }
+        if !carrier.image_present().await {
+            return Err(PublicError::new(
+                ErrorCode::NotFound,
+                format!("the exit image {} is not built", carrier.image()),
+            )
+            .detail(
+                "the ecosystem tier builds it: 'just zapret-ctr-setup' checks the carrier, builds \
+                 the image and converts the strategy corpus",
+            ));
+        }
+
+        let strategy = self.resolve(selector).await?;
+        let existing = carrier.list().await.unwrap_or_default();
+        let host_port = match port {
+            Some(port) => port,
+            None => existing
+                .iter()
+                .find(|record| record.strategy.as_deref() == Some(strategy.name.as_str()))
+                .and_then(|record| record.host_port)
+                .map_or_else(
+                    || ports::allocate(exit::HOST_PORT_BASE, exit::HOST_PORT_SPAN),
+                    Ok,
+                )?,
+        };
+        let name = exit::container_name(host_port);
+
+        // Best effort, and before the bundle is rewritten: see the order note above.
+        let _ = carrier.remove(&name).await;
+
+        let dir = self.paths.zapret_ctr_exit_dir(host_port);
+        exit::reset(&dir)?;
+        let exported = self
+            .export_exit_network(&strategy.id.to_string(), &dir, &config.network)
+            .await?;
+
+        let started = carrier
+            .run(&ExitRun {
+                name: name.clone(),
+                host_port,
+                container_port: config.network.socks_port,
+                strategy: &strategy.name,
+                queue: exported.queue,
+                bundle_dir: &exported.bundle.dir,
+                assets_dir: &exported.bundle.assets_dir,
+                resolver: &config.network.resolver,
+            })
+            .await?;
+
+        Ok(ZapretExit {
+            strategy,
+            host_port,
+            container: name,
+            queue: exported.queue,
+            tokens: exported.tokens,
+            dropped: exported.dropped,
+            assets: exported.bundle.assets.len(),
+            bundle: exported.bundle.dir.clone(),
+            logs: started.logs,
+        })
+    }
+
+    /// Stop and remove exits, returning the containers that were removed.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::UnsupportedEnvironment`] when there is no container runtime, and
+    /// [`ErrorCode::ExternalProcessFailed`] when the daemon refuses a removal.
+    pub async fn exit_down(&self, target: &ZapretExitTarget) -> Result<Vec<String>, PublicError> {
+        let config = ZapretExitConfig::from_env();
+        let carrier = Carrier::detect(&config.image).await?;
+        let records = carrier.list().await?;
+        let selected = records.iter().filter(|record| match target {
+            ZapretExitTarget::All => true,
+            ZapretExitTarget::Port(port) => record.host_port == Some(*port),
+            ZapretExitTarget::Strategy(name) => record.strategy.as_deref() == Some(name.as_str()),
+        });
+        let mut removed = Vec::new();
+        for record in selected {
+            carrier.remove(&record.name).await?;
+            removed.push(record.name.clone());
+        }
+        Ok(removed)
+    }
+
+    /// What exits exist, and whether this machine could start one.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::ExternalProcessFailed`] when a runtime is present but its daemon refuses to
+    /// list. The no-runtime case is **not** an error: it is the state a fresh machine is in, and
+    /// [`ZapretExitStatus::guidance`] is the answer to it.
+    pub async fn exit_status(&self) -> Result<ZapretExitStatus, PublicError> {
+        let config = ZapretExitConfig::from_env();
+        let Ok(carrier) = Carrier::detect(&config.image).await else {
+            return Ok(ZapretExitStatus {
+                runtime: None,
+                daemon: false,
+                image: config.image,
+                image_present: false,
+                exits: Vec::new(),
+                guidance: Some(neko_runtime::zapret::CARRIER_GUIDANCE.to_owned()),
+            });
+        };
+        let daemon = carrier.daemon_answers().await;
+        // Only asked when the daemon answers: `image inspect` against a stopped daemon fails for a
+        // reason that has nothing to do with the image, and reporting "not built" there would send a
+        // user to rebuild something that is already there.
+        let image_present = daemon && carrier.image_present().await;
+        let exits = if daemon {
+            carrier
+                .list()
+                .await?
+                .iter()
+                .map(ZapretExitRow::from_record)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(ZapretExitStatus {
+            runtime: Some(carrier.cli().to_owned()),
+            daemon,
+            image: config.image,
+            image_present,
+            exits,
+            guidance: None,
+        })
+    }
+}
+
+/// A non-empty environment variable, trimmed.
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// The one sentence that says which placement is which, for a message that has to distinguish them.
+///
+/// A function rather than a literal in [`ZapretService::enable`]'s message so that the CLI's `status`
+/// and the TUI's raw-tier screen can say the same thing. The point of the container track is that a
+/// user stops needing to know the host engine exists, and three different phrasings of that is three
+/// chances to imply the opposite.
+#[must_use]
+pub fn container_tier_hint() -> &'static str {
+    "a zapret exit is a container, so it needs no engine on this host — see `nekotui zapret exit status`"
+}
+
+/// Recompose the two failures — the container exit's and the deprecated host engine's — into one.
+///
+/// Reached only when **both** placements have failed, which is now the only way a raw-tier error
+/// reaches a user at all: the container is the main path, and the host engine is only tried when the
+/// container could not serve. So this is not "the host engine is missing, here is an alternative" —
+/// that case no longer produces an error. It is "nothing on this machine could run this strategy",
+/// and the message has to say both halves or it under-reports what was attempted.
+///
+/// The **container's** failure is reported inside the detail even though the host engine's is the one
+/// that finally failed, because the two are not equally actionable: the container's fix is
+/// `just zapret-ctr-setup`, which is where the project is going, and the host engine's fix is
+/// `just zapret-dev-setup`, which is the path ADR-0044 deprecates. A user who reads only the message
+/// learns what finally failed; a user who opens the detail learns which fix is worth doing.
+///
+/// Pure, and separate from the service, because the probing half needs a `ZapretService` and the
+/// composition half is the part with a contract worth testing.
+fn explain_deprecated_fallback(host_error: PublicError, exit_error: &PublicError) -> PublicError {
+    let mut host_error = host_error;
+    let mut detail = format!(
+        "the container exit could not run it either: {}",
+        exit_error.message
+    );
+    if let Some(existing) = exit_error.detail.as_deref() {
+        detail.push_str("\n\n");
+        detail.push_str(existing);
+    }
+    if let Some(existing) = host_error.detail.take() {
+        detail.push_str("\n\n");
+        detail.push_str(&existing);
+    }
+    detail.push_str("\n\n");
+    detail.push_str(container_tier_hint());
+    host_error.detail = Some(detail);
+    host_error
 }
 
 /// Why `selector` is ambiguous.
@@ -1174,6 +1913,21 @@ pub const fn host_engine() -> RawEngineKind {
     CompileTarget::host().engine()
 }
 
+/// The compile target a **container exit** is built for.
+///
+/// Always [`CompileTarget::NfqwsArgv`], because the container is Linux on every host: an exit runs
+/// `nfqws` inside its own netns whatever the developer's machine is. Deliberately **not**
+/// [`CompileTarget::host`], and the difference is a real trap rather than a formality — on macOS the
+/// host target is [`CompileTarget::ZapretdToml`], a document for the Darwin PFLOG/BPF daemon, and
+/// mounting that into a Linux container would produce an engine that starts with nothing to run.
+///
+/// A named function rather than a literal at the call site so that the decision has one home and the
+/// test that guards it (`the_export_target_is_the_containers_not_the_hosts`) cannot drift from it.
+#[must_use]
+pub const fn exit_target() -> CompileTarget {
+    CompileTarget::NfqwsArgv
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1224,6 +1978,283 @@ mod tests {
     #[test]
     fn the_host_engine_is_the_compile_targets_engine() {
         assert_eq!(host_engine(), CompileTarget::host().engine());
+    }
+
+    /// A container exit is compiled for `nfqws` **whatever the host is** — the container is Linux.
+    ///
+    /// The interesting half is the platform split: on Linux the two answers coincide, which is
+    /// exactly why the bug would be invisible on the machine most of this work was written on. Off
+    /// Linux they must not, because the host target there is a `zapretd` document or a `winws` argv,
+    /// and neither is something a Linux container can run.
+    #[test]
+    fn the_export_target_is_the_containers_not_the_hosts() {
+        assert_eq!(exit_target(), CompileTarget::NfqwsArgv);
+        assert_eq!(exit_target().engine(), RawEngineKind::Nfqws);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            exit_target(),
+            CompileTarget::host(),
+            "on Linux the container's target and the host's are the same answer"
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert_ne!(
+            exit_target(),
+            CompileTarget::host(),
+            "the host compiles for its own engine here, which a Linux container cannot run"
+        );
+    }
+
+    /// The exit's default queue is the engine's, because one number is rendered into the rule and
+    /// passed to `--qnum`; two defaults that happened to match would be a queue nothing feeds.
+    #[test]
+    fn the_exit_queue_is_the_engine_default() {
+        assert_eq!(exit::QUEUE, 200);
+        assert_eq!(exit::QUEUE, neko_runtime::zapret::engines::DEFAULT_QUEUE);
+    }
+
+    /// The placement says which path took the strategy, and only the legacy one is deprecated.
+    ///
+    /// The distinction is load-bearing rather than cosmetic: the two placements need different
+    /// follow-ups, and ADR-0044 makes the host engine a path the project has stopped developing. A UI
+    /// that cannot tell them apart cannot warn the user that they are on the road being abandoned.
+    #[test]
+    fn only_the_host_engine_placement_is_deprecated() {
+        let exit = ZapretEnablePlacement::Exit {
+            container: exit::container_name(12081),
+            endpoint: "127.0.0.1:12081".to_owned(),
+            strategy: "general-alt9".to_owned(),
+        };
+        // The summary names the endpoint an application connects to — the published port — and
+        // never the container's own, which is a number nothing outside the container can use.
+        assert_eq!(exit.summary(), "exit at 127.0.0.1:12081");
+        assert!(!exit.is_deprecated());
+
+        let host = ZapretEnablePlacement::HostEngine {
+            engine: RawEngineKind::Zapretd,
+            reason: "no container runtime on this machine".to_owned(),
+        };
+        assert!(host.is_deprecated());
+        // The legacy summary says so in words, because a user reading a status line is the only one
+        // who can decide whether to move off it.
+        assert!(host.summary().contains("deprecated"));
+        assert!(host.summary().contains("zapretd"));
+    }
+
+    /// The exit's endpoint is the **published** port, not the container's own.
+    ///
+    /// The two are different numbers by design (see `neko_runtime::zapret::exit`'s port table), and
+    /// this is the line a caller pastes into the runtime's server list. Printing the container's
+    /// internal port here would produce a connection refused that looks like a broken exit.
+    #[test]
+    fn the_exit_endpoint_is_the_published_port() {
+        let exit = ZapretExit {
+            strategy: summary("general-alt9"),
+            host_port: 12081,
+            container: exit::container_name(12081),
+            queue: exit::QUEUE,
+            tokens: 87,
+            dropped: Vec::new(),
+            assets: 2,
+            bundle: PathBuf::from("/state/exits/12081"),
+            logs: String::new(),
+        };
+        assert_eq!(exit.endpoint(), "127.0.0.1:12081");
+        assert_ne!(
+            exit.host_port,
+            exit::CONTAINER_SOCKS_PORT,
+            "the published port must not be the container's own, or the two roles would collide"
+        );
+        assert_eq!(exit.container, "nekotui-zapret-exit-12081");
+    }
+
+    /// The configuration's environment variables are the ecosystem tier's own names.
+    ///
+    /// Two spellings of the image name would be two machines that look like one: the script builds
+    /// `nekotui-zapret-exit:latest` and this tier has to start *that*, not a name it invented.
+    #[test]
+    fn the_exit_configuration_reads_the_ecosystem_variables() {
+        // Not set in the test environment, so the measured defaults stand.
+        assert_eq!(ZapretExitConfig::from_env().image, DEFAULT_EXIT_IMAGE);
+        assert_eq!(
+            ZapretExitConfig::default().network,
+            ExitNetwork::default(),
+            "the default configuration is the measured one"
+        );
+        assert_eq!(DEFAULT_EXIT_IMAGE, "nekotui-zapret-exit:latest");
+    }
+
+    /// A status with no runtime is not an error, and it carries the commands to fix it.
+    ///
+    /// The distinction matters: a fresh machine has no runtime, and reporting that as a failure
+    /// would make `exit status` unusable exactly when a user needs it to find out what to install.
+    #[test]
+    fn a_status_without_a_runtime_is_ready_to_be_unready_and_says_what_to_run() {
+        let status = ZapretExitStatus {
+            runtime: None,
+            daemon: false,
+            image: DEFAULT_EXIT_IMAGE.to_owned(),
+            image_present: false,
+            exits: Vec::new(),
+            guidance: Some(neko_runtime::zapret::CARRIER_GUIDANCE.to_owned()),
+        };
+        assert!(!status.ready());
+        let guidance = status.guidance.as_ref().expect("guidance");
+        assert!(guidance.contains("zapret-ctr-setup"));
+        assert!(guidance.contains("nekotui zapret exit up"));
+        assert!(status.advice().contains("zapret-ctr-doctor"));
+    }
+
+    /// A runtime with no image can start nothing, and `ready` has to say so.
+    ///
+    /// The two halves fail with different fixes — start the daemon versus run the ecosystem setup —
+    /// so a `ready` that only checked the runtime would send a user down the wrong one.
+    #[test]
+    fn an_image_that_is_not_built_is_not_ready() {
+        let status = ZapretExitStatus {
+            runtime: Some("docker".to_owned()),
+            daemon: true,
+            image: DEFAULT_EXIT_IMAGE.to_owned(),
+            image_present: false,
+            exits: Vec::new(),
+            guidance: None,
+        };
+        assert!(!status.ready());
+        assert!(
+            status.guidance.is_none(),
+            "there is a runtime, so nothing to install"
+        );
+        assert!(status.advice().contains("zapret-ctr-setup"));
+    }
+
+    /// The four readiness states are distinguished, because they have four different fixes.
+    ///
+    /// This is the message a user reads at the moment the product failed them, and the whole reason
+    /// it is a check rather than a sentence: "docker is not installed" and "docker is installed and
+    /// its daemon is stopped" are the same answer to a version check and opposite instructions.
+    #[test]
+    fn the_advice_names_the_state_the_machine_is_actually_in() {
+        let status = |runtime: Option<&str>, daemon: bool, image_present: bool| ZapretExitStatus {
+            runtime: runtime.map(str::to_owned),
+            daemon,
+            image: DEFAULT_EXIT_IMAGE.to_owned(),
+            image_present,
+            exits: Vec::new(),
+            guidance: None,
+        };
+
+        let none = status(None, false, false);
+        assert!(none.advice().contains("zapret-ctr-doctor"));
+
+        let stopped = status(Some("docker"), false, false);
+        assert!(stopped.advice().contains("docker daemon is not answering"));
+
+        let unbuilt = status(Some("docker"), true, false);
+        assert!(unbuilt.advice().contains("is not built"));
+        assert!(unbuilt.advice().contains(DEFAULT_EXIT_IMAGE));
+
+        let ready = status(Some("docker"), true, true);
+        assert!(ready.ready());
+        assert!(ready.advice().contains("nekotui zapret exit up"));
+
+        // No two states share a message: collapsing any pair would send a user to the wrong fix.
+        let all = [&none, &stopped, &unbuilt, &ready];
+        for (index, left) in all.iter().enumerate() {
+            for right in all.iter().skip(index + 1) {
+                assert_ne!(left.advice(), right.advice());
+            }
+        }
+    }
+
+    /// The container hint names the product's own command, not the legacy engine.
+    ///
+    /// It is appended to the message a user sees when the host engine is missing, so a hint that
+    /// mentioned `zapretd` would undo the point of appending it.
+    #[test]
+    fn the_container_hint_points_at_the_exit_and_not_the_host_engine() {
+        let hint = container_tier_hint();
+        assert!(hint.contains("nekotui zapret exit status"));
+        assert!(!hint.contains("zapretd"));
+        assert!(!hint.contains("zapret-dev-setup"));
+    }
+
+    /// A missing host engine is reported with the container's failure beside it, not instead of it.
+    ///
+    /// Before the container track this message was the whole story, and a user on a machine whose
+    /// exit image was already built was told to fetch `zapretd`. Now the error is only reachable when
+    /// **both** placements failed, and the test pins that both halves survive the composition — the
+    /// container's because its fix is the one worth doing, the host engine's because "the deprecated
+    /// path could not run it either" is a fact about the machine.
+    #[test]
+    fn a_double_failure_reports_both_placements() {
+        let host = PublicError::new(
+            ErrorCode::ZapretEngineUnavailable,
+            "the zapretd raw-tier engine is unavailable",
+        )
+        .detail("zapretd is not installed at /x; fetch it with `just zapret-dev-setup`");
+        let exit = PublicError::new(
+            ErrorCode::UnsupportedEnvironment,
+            "no container runtime on this machine",
+        )
+        .detail("`just zapret-ctr-doctor` says what to install");
+
+        let out = explain_deprecated_fallback(host, &exit);
+
+        // The terminal failure stays the message, so the error's code still means what the rest of
+        // the tree reads it as: there is no engine available on this machine.
+        assert_eq!(out.code, ErrorCode::ZapretEngineUnavailable);
+        assert_eq!(out.message, "the zapretd raw-tier engine is unavailable");
+        // A one-line contract: the TUI footer is one clipped row, and a longer message is cut.
+        assert!(
+            out.message.chars().count() <= 80,
+            "message is {} chars",
+            out.message.chars().count()
+        );
+
+        let detail = out.detail.expect("both halves are kept");
+        assert!(detail.contains("no container runtime on this machine"));
+        assert!(detail.contains("`just zapret-ctr-doctor` says what to install"));
+        assert!(detail.contains("zapretd is not installed at /x"));
+        assert!(detail.contains("nekotui zapret exit status"));
+    }
+
+    /// Every arm of `advice` fits the one clipped footer row the TUI gives it.
+    #[test]
+    fn every_advice_line_fits_the_footer() {
+        let status = |runtime: Option<&str>, daemon: bool, image_present: bool| ZapretExitStatus {
+            runtime: runtime.map(str::to_owned),
+            daemon,
+            image: DEFAULT_EXIT_IMAGE.to_owned(),
+            image_present,
+            exits: Vec::new(),
+            guidance: None,
+        };
+        for state in [
+            status(None, false, false),
+            status(Some("docker"), false, false),
+            status(Some("docker"), true, false),
+            status(Some("docker"), true, true),
+        ] {
+            let advice = state.advice();
+            assert!(
+                advice.chars().count() <= 80,
+                "{advice:?} is {} chars and would be clipped",
+                advice.chars().count()
+            );
+        }
+    }
+
+    /// A row keeps the runtime's own vocabulary and adds only what it knows.
+    #[test]
+    fn a_row_carries_the_runtime_state_and_its_own_running_flag() {
+        let records = exit::parse_records(
+            "nekotui-zapret-exit-12081\t12081\tgeneral-alt9\t200\tExited (1) 3 seconds ago\n",
+        );
+        let row = ZapretExitRow::from_record(&records[0]);
+        assert_eq!(row.name, "nekotui-zapret-exit-12081");
+        assert_eq!(row.host_port, Some(12081));
+        assert_eq!(row.strategy.as_deref(), Some("general-alt9"));
+        assert!(!row.running);
+        assert_eq!(row.state, "Exited (1) 3 seconds ago");
     }
 
     /// Asset search directories follow the Flowseal release layout.

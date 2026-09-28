@@ -2,6 +2,102 @@
 
 ## Unreleased — iteration 12
 
+- **made the container exit the raw tier's main path, and demoted the per-platform engines to a
+  labelled deprecated fallback** (ADR-0044, narrowing ADR-0041 decision 2). The report was one line
+  long: on a machine where `just zapret-ctr-setup` had already built the whole ecosystem, pressing `z`
+  said *"the zapretd raw-tier engine is unavailable … fetch it with `just zapret-dev-setup`"*.
+  - **the defect was in the control flow, not the wording.** `ZapretService::enable` resolved the
+    **host** engine — `CompileTarget::host()` → `zapretd` on macOS, `nfqws` on Linux, `winws` on
+    Windows — and failed when that binary was absent, even though the placement the project had just
+    chosen was ready to run the same strategy. Rewording the error first was tried and was not enough:
+    it still returned an *error*, so the raw tier still did not come up on a machine that could run it;
+  - **`enable` now goes to the exit, and the host engine is only the fallback.** `enable` →
+    `enable_exit` → `exit_up`, so the strategy is compiled for `exit_target()` = `nfqws` on **every**
+    platform and the host needs no engine at all: no `zapretd`, no `launchd` job, no `pf` anchor, no
+    `nfnetlink_queue` on the host. On macOS this is a change of compile target — the host path would
+    have produced a `zapretd` TOML document — so a strategy only the Darwin daemon could express is
+    now refused on the main path. `enable` also **returns immediately** and prints the endpoint, since
+    a container outlives the command and the Ctrl-C wait only ever existed for a child process;
+  - **the fallback is real and it is not silent.** The host engine is still tried when the container
+    tier cannot serve, so a machine with no container runtime keeps a working product — but
+    `ZapretEnableOutcome::placement` says which one took the strategy (`Exit { container, endpoint,
+    strategy }` or `HostEngine { engine, reason }`), the CLI prints it, and the deprecated path also
+    prints why it was reached and what would move the user off it. When **both** fail — now the only
+    way a raw-tier error reaches a user — the detail carries both failures, so the message stops
+    under-reporting what was attempted;
+  - **`disable` tears down both placements**, and reads `UnsupportedEnvironment` from the exit half as
+    *success*: "there is no container runtime" is the proof that there are no exits, not a failure to
+    stop them, and treating it otherwise would make `z`-off fail on every machine without Docker. The
+    host half is best effort for the same reason — a service with no coordinator handle still has
+    exits to stop — and a genuine failure is reported *after* the host half ran, so a user who cannot
+    stop the exits still learns the host engine is down;
+  - **"deprecated" is now a label in the code, not only in the docs.** `host`, `capabilities`,
+    `engines`, `supervisor` and `capture` each carry a `Deprecated (ADR-0044)` notice in their own
+    header, and the runtime module table marks `exit`/`carrier` as the main path with the per-platform
+    rows beside them — because a doc-only demotion leaves the code looking like two equal options.
+    `capture` is deprecated **as a host rule only**: the renderer is the same function that produces
+    the batch the container's entrypoint applies. Nothing was deleted — ADR-0028's pins still resolve
+    and `just zapret-dev-*` still works — they are simply no longer on the way to a running strategy;
+  - **still open, and stated rather than inherited:** `zapret_plane_held()` is still true while an
+    exit runs, so starting TUN is still refused. That is conservative rather than wrong (ADR-0041: a
+    host TUN still carries the container's packets) but handbook §7.4 claims the rule-level conflict
+    disappears, so it needs re-examining. Handbook §7.2's fork — whether a reset stops the containers
+    — remains undecided, as does binding an AUX slot to an exit (handbook §7.1), which is what turns a
+    running exit into routed traffic.
+- **built the zapret container exit, and then moved its lifecycle out of the build tier into the
+  product where it belongs** (ADR-0041, handbook §3-§5; checklist
+  `docs/architecture/zapret-ctr-checklist.md`). Two halves, and the second is a correction of the
+  first: the exit was built and measured, and building it that way turned out to put the *strategy
+  choice* in a shell script.
+  - **the exit works, and the measurement is the point.** A container whose netns *is* the scope: a
+    TCP connection terminates at its SOCKS listener, `sing-box` exits directly inside it, `nfqws`
+    desynchronises that exit, and the host sees a SOCKS server on loopback. Through it, `youtube` and
+    `discord` return **200** while the same URLs fail directly from the host; the control — the same
+    image, the same resolver, SOCKS **without** `nfqws` or the rule — fails the same way the direct
+    path does, which holds everything constant except the desync. The capture rule lives inside the
+    container's netns; the host owns none;
+  - **the host half is in the product, not in a pipeline.** `neko-runtime::zapret::exit` renders a
+    strategy into exactly what the container mounts — `argv.txt` (one token per line, `--qnum`
+    first), `rule.nft` (`capture::ruleset`, so the batch the container installs is the batch the host
+    would), `singbox.json`, and the materialised assets — and `exit_target()` is spelled out as
+    `NfqwsArgv` rather than derived, because on macOS `CompileTarget::host()` is a `zapretd` document
+    that a Linux container can run *nothing* from. `--qnum` is added in **one** function shared with
+    the host engine, since the queue number is also rendered into the rule and a second spelling could
+    disagree with it — an engine bound to a queue nothing feeds, alive and desynchronising nothing.
+    A token containing whitespace is **refused** rather than written, because the entrypoint reads the
+    file with `$(cat …)`;
+  - **the correction: `just` and the script now build the ecosystem and nothing else.** The first
+    version had `up`/`down`/`export` in `scripts/zapret-ctr.sh`, which rendered a strategy, published
+    a port and started a container — so the build tier chose which strategy ran and where, and the
+    product could not answer "what is this AUX slot pointing at" at all. What gave it away was the
+    port: the container published `127.0.0.1:2081->2081/tcp`, i.e. **into the 208x range nekotui
+    allocates AUX listeners from**. There are now three ranges with three owners and a test that fails
+    if they overlap: **208x** the AUX listener (nekotui's `cfg.socks_port`), **12081+** the port the
+    exit is published on (nekotui's choice, `HOST_PORT_BASE`), **1080** the container's own listener
+    (the image's contract). `docker ps` now shows `12081->1080/tcp`;
+  - **the lifecycle is `nekotui zapret exit up|down|status`**, over `neko-runtime::zapret::carrier` —
+    a thin adapter across the runtime's own CLI, because Р8 says there is no protocol between host and
+    container. `up` resolves the strategy, **chooses the port** (the one an exit already running that
+    strategy publishes, else the first free above the base through the same collision-checked
+    `ports::allocate` the AUX slots use, which is what makes a repeat idempotent instead of piling up
+    containers), removes the previous container **before** rewriting the bundle it has mounted,
+    publishes `127.0.0.1:<host>:1080`, and then **verifies the bundle is visible inside the
+    container** — because a bind mount of a path the carrier does not share yields an empty directory
+    rather than an error, and the symptom is "the strategy is doing nothing". `down --all` filters on
+    the `nekotui.zapret.exit=1` **label**, not the name, so a container a user named by hand is
+    reported and never claimed; verified against a leftover container from the old recipe. With no
+    runtime at all, `exit status` prints the ecosystem commands to run instead of failing — and the
+    same guidance is in the error's detail, so the CLI, the TUI and the message say one thing;
+  - **the `just` recipes lost `zapret-ctr-up`/`zapret-ctr-down`** and gained three that are the
+    product's commands with `NEKOTUI_HOME` filled in; the script's removed subcommands answer with
+    where they went rather than "unknown command", since that is the message a user following an older
+    instruction will see. The script's state directory moved to `AppPaths::zapret_ctr_dir()`
+    (`<home>/data/zapret-ctr`) and is derived from `$home` rather than spelled out, so the two tiers
+    cannot disagree about where a bundle is;
+  - **still open, and named rather than implied:** binding an AUX slot to an exit. The mechanism
+    exists and works — an exit is a SOCKS server on loopback and `+` makes it AUX like any other
+    server — but the server has to be added by hand today; registering it from `exit up` is the next
+    step, along with Р9 (several exits at once), Р10 (a zapret exit is AUX-only) and the `l`-sweep.
 - **made `Enter` change only the Primary role, and gave "reset everything" its own confirmed key**
   (ADR-0043, reversing handbook §9.3 item 3's `sole active Primary -> stop SOCKS/TUN runtime` and
   narrowing §9.4's key list). One reported symptom — *"I pressed Enter and the AUX servers fell off"*
@@ -40,6 +136,41 @@
   `RESERVED_PASSTHROUGH_FLAGS` so an imported strategy cannot cancel the contract through
   `Technique::Unknown`'s escape hatch — such a flag is **reported in `dropped`** (the strategy still
   runs) rather than passed through or rejected wholesale.
+- **fixed a silent desync failure that made every `fake`-family strategy do nothing, and answered the
+  container track's gate** (Ф2 of `zapret-aux-scoping-implementation-plan.md`; record:
+  `docs/architecture/zapret-container-carrier-verdict.md`). The container spike found the bug, and then
+  the gate turned out to be a different question than the one written down.
+  - **the mode was never emitted.** `collect_fake`, `collect_host_fake_split` and `collect_faked_split`
+    built their knobs but never pushed the `--dpi-desync` mode, so `general-alt9` compiled to
+    `--dpi-desync-repeats=6 … --dpi-desync-hostfakesplit-mod=host=…` with **no `--dpi-desync=`**:
+    `nfqws` started, read its profiles, bound its queue and desynchronised nothing. Silent, and
+    indistinguishable from "this strategy does not work on this network". The mode is now derived in
+    one place (`desync_mode`, called from `collect_op`), which removes the class rather than the three
+    instances, and the new `zapret_argv_parity.rs` checks the invariant **per profile** over all 21
+    strategies of the parity corpus — a strategy-level "the argv contains a mode somewhere" would have
+    passed on a nine-profile strategy with eight of them broken;
+  - **the gate is carrier forwarding, not NFQUEUE.** `nfnetlink_queue` is present on *both* carriers
+    tested, so Р6's question was the wrong one. What decides the outcome is whether the carrier
+    forwards packets at L3 or terminates the container's TCP in userspace and re-opens it: Docker
+    Desktop does the latter (the host socket belongs to `com.docker.backend`), in **all three** network
+    modes, and there the desync does not exist — `split`/`disorder` are reassembled away, and
+    `hostfakesplit`'s fake is consumed as stream data, which is the `bad record mac` that was observed.
+    Colima with `--network-address --network-preferred-route` forwards (the VM's route goes out `col0`,
+    the vzNAT interface, and the host owns no socket), and there ALT9 opens YouTube **and** Discord,
+    with the ablation failing and passing as the engine is stopped and started. Default Colima is
+    `user-v2` — the same gvproxy as Docker Desktop — and fails identically, so the flags are
+    load-bearing, and `podman machine` uses the same proxy and does not help;
+  - **one diagnostic predicts it.** Holding a connection from a container and looking for a host socket
+    to the same address named the outcome correctly on all three carriers. That is the criterion
+    `zapret-ctr-doctor` should test (plan §4 item 11), and it needs neither a DPI nor a strategy;
+  - **the exit has a DNS obligation nobody had written down.** On this network `8.8.8.8` answers
+    `NXDOMAIN` for `www.youtube.com` while resolving `discord.com` normally, and `nfqws` has no DNS
+    handling at all — so a container that inherits a poisoned resolver cannot be fixed by any desync
+    mode. With a resolver that answers truthfully, the same engine and rule opened YouTube unchanged;
+  - **`just zapret-ref-check`** asks a known-good reference (a Windows host on this LAN running ALT9
+    over SOCKS) what the network is doing right now, so a failure of ours can be told apart from an
+    unwinnable link — the distinction whose absence is what made the compiler bug above look like a
+    network problem.
 - **made a strategy test reachable, as a sweep, and made `z` remember the strategy the user chose**
   (ADR-0040, extending ADR-0037 decision 3 and ADR-0036 decision 2, and superseding ADR-0035
   decision 4's interim rule as far as a bare `z` is concerned). Two asks from one session; the first

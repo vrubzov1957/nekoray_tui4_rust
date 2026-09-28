@@ -220,6 +220,46 @@ impl AppPaths {
     pub fn zapret_embed_socket(&self) -> PathBuf {
         self.zapret_run_dir().join("zapretd.sock")
     }
+
+    /// Where a **container exit** keeps its bundles, one subdirectory per exit
+    /// (`<exit dir>/exits/<host port>`), and where the ecosystem script writes its receipts
+    /// (handbook §4, §5).
+    ///
+    /// Under `data_dir`, next to the catalog and for the same reason: a bundle is not derived state
+    /// that can be rebuilt for free — it is the thing the container mounts, and the image it is
+    /// mounted into is built by a separate tier. Keeping the two under one root is also what makes
+    /// the two tiers agree without a shared configuration file: `NEKOTUI_HOME` moves both, and the
+    /// environment axis of ADR-0038 then keeps the container tier's state out of the developer's.
+    ///
+    /// Note that this is **not** where the ecosystem script's build receipts live by accident: the
+    /// script's `NEKOTUI_CTR_STATE` defaults to this same directory, so `nekotui zapret exit status`
+    /// and `zapret-ctr.sh status` describe one machine rather than two.
+    #[must_use]
+    pub fn zapret_ctr_dir(&self) -> PathBuf {
+        self.data_dir.join("zapret-ctr")
+    }
+
+    /// Where one bundle per exit lives, keyed by the exit's published host port.
+    ///
+    /// Keyed by the **host port** rather than by the strategy, because the port is the exit's
+    /// identity: it is what the runtime publishes, what nekotui registers as a server, and what
+    /// survives a strategy change on the same exit.
+    #[must_use]
+    pub fn zapret_ctr_exits_dir(&self) -> PathBuf {
+        self.zapret_ctr_dir().join("exits")
+    }
+
+    /// The bundle directory for the exit published on `host_port`.
+    #[must_use]
+    pub fn zapret_ctr_exit_dir(&self, host_port: u16) -> PathBuf {
+        self.zapret_ctr_exits_dir().join(host_port.to_string())
+    }
+
+    /// The image build context the ecosystem script assembles before `docker build`.
+    #[must_use]
+    pub fn zapret_ctr_image_dir(&self) -> PathBuf {
+        self.zapret_ctr_dir().join("image")
+    }
 }
 
 #[cfg(unix)]

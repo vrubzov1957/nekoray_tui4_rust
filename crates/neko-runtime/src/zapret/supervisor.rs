@@ -1,5 +1,10 @@
 //! The one supervisor contract the three raw-tier engines share (handbook §11.4).
 //!
+//! **Deprecated as the raw tier's contract (ADR-0044).** A container exit has no supervisor in this
+//! process: its lifecycle is the container runtime's own, driven through
+//! [`crate::zapret::carrier`], and it deliberately is not a coordinator slot (handbook §7.2). Kept
+//! because the per-platform engines are preserved (ADR-0041 decision 2) and this is their contract.
+//!
 //! An engine is a supervised process (or, on macOS, a system daemon driven over a socket). The
 //! contract is deliberately narrow — start, stop, observe — because everything platform-specific
 //! about *how* an engine is started already lives behind

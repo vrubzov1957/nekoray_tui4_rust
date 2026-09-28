@@ -18,6 +18,7 @@ pub mod zapret;
 
 pub use zapret::{
     ZapretBatchFailure, ZapretBatchOutcome, ZapretCaptureReport, ZapretCatalog,
-    ZapretEnableOutcome, ZapretGroup, ZapretImportDefaults, ZapretImportOutcome,
-    ZapretImportRequest, ZapretService,
+    ZapretEnableOutcome, ZapretEnablePlacement, ZapretExit, ZapretExitConfig, ZapretExitExport,
+    ZapretExitRow, ZapretExitStatus, ZapretExitTarget, ZapretGroup, ZapretImportDefaults,
+    ZapretImportOutcome, ZapretImportRequest, ZapretService, container_tier_hint, exit_target,
 };

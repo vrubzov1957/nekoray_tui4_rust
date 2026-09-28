@@ -32,7 +32,10 @@
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
-use neko_control::{ZapretImportDefaults, ZapretImportRequest, ZapretService};
+use neko_control::{
+    ZapretEnablePlacement, ZapretExitTarget, ZapretImportDefaults, ZapretImportRequest,
+    ZapretService,
+};
 use neko_domain::{
     ErrorCode, InstanceId, RawEngineKind, RuntimeOwner, ZapretEngineSnapshot, ZapretEngineStatus,
     ZapretStrategySummary,
@@ -82,13 +85,19 @@ pub(crate) enum ZapretAction {
     },
     /// List the zapret catalog: every group and its strategies.
     List,
-    /// Compile a strategy and bring the raw tier up. Stays in the foreground until interrupted,
-    /// unless `--no-wait` is given.
+    /// Bring a strategy up as a **container exit** — the main path (ADR-0041).
+    ///
+    /// The strategy is compiled for the container's engine and started as its own container, whose
+    /// netns is the scope, so this host needs no engine of its own. The exit outlives this command.
+    ///
+    /// When no container runtime can serve, this falls back to the **deprecated** per-platform engine
+    /// (ADR-0044) so that the feature is not lost outright, and says so.
     Enable {
         /// Strategy id, unique id prefix, or exact name.
         strategy: String,
-        /// Return as soon as the engine is up instead of waiting. Only meaningful where the engine
-        /// outlives this process (macOS `zapretd`); on Linux it leaves an orphaned `nfqws`.
+        /// Deprecated path only: leave the host engine running after this command exits instead of
+        /// waiting. Only meaningful where the engine outlives this process (macOS `zapretd`); on
+        /// Linux it leaves an orphaned `nfqws`. An exit always outlives this command.
         #[arg(long)]
         no_wait: bool,
     },
@@ -108,6 +117,68 @@ pub(crate) enum ZapretAction {
     },
     /// Report how this platform captures traffic, and whether it is capturing now.
     Capture,
+    /// Write a strategy out as a **container exit**: the command line, the capture rule and the
+    /// assets a container needs, so that `docker run` can start it.
+    ///
+    /// This is the host half of the container track (ADR-0041, handbook §5.2): the container runs
+    /// `nfqws` inside its own netns and executes what the host compiled, and the only things that
+    /// cross the boundary are this directory and the published loopback port. Nothing is started and
+    /// no runtime is needed — the recipe is what runs the container.
+    Export {
+        /// Strategy id, unique id prefix, or exact name. Omitted with `--all`.
+        strategy: Option<String>,
+        /// Export every strategy in the catalog, one directory each, named after the strategy.
+        #[arg(long)]
+        all: bool,
+        /// Directory to write into.
+        ///
+        /// Required rather than defaulted: the caller is a recipe that has to know the exact path it
+        /// mounts, and a default under the application directory would be a second place the two
+        /// could disagree about where the bundle is.
+        #[arg(long, value_name = "DIR")]
+        out: PathBuf,
+    },
+    /// Run and stop **container exits**: which strategy runs, and on which port.
+    ///
+    /// The lifecycle is here rather than in a `just` recipe, and that is a decision rather than a
+    /// preference. A recipe that starts a container has already chosen a strategy and a port, which
+    /// makes the build tier the thing that manages traffic; the ecosystem tier builds the image and
+    /// converts the corpus, and *this* chooses what runs where. The exit's published port is what
+    /// nekotui's own server list then points at, so the AUX slot and the exit are one machine's
+    /// decision from end to end.
+    Exit {
+        #[command(subcommand)]
+        action: ZapretExitAction,
+    },
+}
+
+/// What `nekotui zapret exit` can do.
+#[derive(Debug, Subcommand)]
+pub(crate) enum ZapretExitAction {
+    /// Start an exit for a strategy, or re-point the existing one at it.
+    ///
+    /// Idempotent: an exit running this strategy keeps its port, so repeating `up` re-points rather
+    /// than piling up containers. `--port` names one explicitly, for the case where a particular
+    /// number is already in someone's configuration.
+    Up {
+        /// Strategy id, unique id prefix, or exact name.
+        strategy: String,
+        /// Publish on this loopback port instead of the first free one.
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Stop and remove exits. The capture rule lives in the container's netns, so it dies with the
+    /// container and the host is left exactly as it was found.
+    Down {
+        /// The published port of the exit to remove. Omitted with `--all`.
+        port: Option<u16>,
+        /// Remove every exit this product started.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Report the exits, the image and the container runtime. Changes nothing, and says what to
+    /// install when there is no runtime rather than failing.
+    Status,
 }
 
 /// Run one `zapret` subcommand.
@@ -145,6 +216,8 @@ pub(crate) async fn run(
             enable(paths, &cfg, &root, &strategy, no_wait).await
         }
         ZapretAction::Stop => stop(paths, &cfg, &root).await,
+        ZapretAction::Export { strategy, all, out } => export(paths, strategy, all, &out).await,
+        ZapretAction::Exit { action } => exit(paths, action).await,
     }
 }
 
@@ -365,6 +438,284 @@ async fn capture(paths: &AppPaths) -> Result<()> {
     let report = service.capture().await.map_err(anyhow::Error::msg)?;
     print_capture(&report);
     Ok(())
+}
+
+/// Write one strategy — or every strategy — out as a container exit.
+///
+/// Runtime-free on purpose, for the reason the module docs give for `import`: writing a directory is
+/// not starting an engine, and requiring the proxy binaries to render a command line would make the
+/// container path unavailable on a machine that has a container runtime and no sing-box of its own.
+async fn export(paths: &AppPaths, strategy: Option<String>, all: bool, out: &Path) -> Result<()> {
+    let service = read_only(paths)?;
+    match (strategy, all) {
+        (Some(selector), false) => {
+            let export = service
+                .export_exit(&selector, out)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            print_export(&export);
+            Ok(())
+        }
+        (None, true) => {
+            let catalog = service.catalog().await.map_err(anyhow::Error::msg)?;
+            let strategies = catalog.strategies();
+            if strategies.is_empty() {
+                bail!(
+                    "the catalog is empty; import the corpus first \
+                     (`nekotui zapret import fixtures/zapret/bat --assets fixtures/zapret/assets`)"
+                );
+            }
+            let mut exported = 0_usize;
+            for summary in &strategies {
+                let dir = out.join(strategy_dir_name(&summary.name));
+                match service.export_exit(&summary.id.to_string(), &dir).await {
+                    Ok(export) => {
+                        print_export(&export);
+                        exported += 1;
+                    }
+                    // A strategy this target cannot express is reported and skipped rather than
+                    // aborting the batch: the point of `--all` is "what can a container run", and one
+                    // unsupported strategy would otherwise hide the other twenty.
+                    Err(error) => println!(
+                        "skipped  {} — {} ({:?})",
+                        summary.name, error.message, error.code
+                    ),
+                }
+            }
+            println!(
+                "exported {exported} of {} strateg{} into {}",
+                strategies.len(),
+                if strategies.len() == 1 { "y" } else { "ies" },
+                out.display()
+            );
+            Ok(())
+        }
+        (Some(_), true) => bail!("pass either a strategy or --all, not both"),
+        (None, false) => bail!("name a strategy, or pass --all to export the whole catalog"),
+    }
+}
+
+/// Run one `nekotui zapret exit` subcommand.
+///
+/// Runtime-free, like `export` and for the same reason: starting a container does not start
+/// nekotui's runtime, and taking the owner lock here would make an exit unavailable while a TUI was
+/// open — which is the only moment anyone would want one.
+async fn exit(paths: &AppPaths, action: ZapretExitAction) -> Result<()> {
+    let service = read_only(paths)?;
+    match action {
+        ZapretExitAction::Up { strategy, port } => {
+            let exit = service
+                .exit_up(&strategy, port)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            print_exit(&exit);
+            Ok(())
+        }
+        ZapretExitAction::Down { port, all } => {
+            let target = exit_down_target(port, all)?;
+            let removed = service
+                .exit_down(&target)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            if removed.is_empty() {
+                println!("no exits to remove");
+            } else {
+                for name in &removed {
+                    println!("removed  {name}");
+                }
+                println!(
+                    "         the netns died with the container, so no rule and no process is left \
+                     behind"
+                );
+            }
+            Ok(())
+        }
+        ZapretExitAction::Status => {
+            let status = service.exit_status().await.map_err(anyhow::Error::msg)?;
+            print_exit_status(&status);
+            Ok(())
+        }
+    }
+}
+
+/// Which exits `down` should remove, from the two flags.
+///
+/// Both ambiguous spellings have a plausible-looking wrong answer — `--all` with a port could ignore
+/// either one — so they are refused rather than resolved. A removal that quietly does more than the
+/// user asked is the one kind of mistake this subcommand must not make.
+fn exit_down_target(port: Option<u16>, all: bool) -> Result<ZapretExitTarget> {
+    match (port, all) {
+        (Some(port), false) => Ok(ZapretExitTarget::Port(port)),
+        (None, true) => Ok(ZapretExitTarget::All),
+        (Some(_), true) => bail!("pass either a port or --all, not both"),
+        (None, false) => bail!("name the exit's port, or pass --all"),
+    }
+}
+
+/// One started exit, and the line that wires it into the runtime.
+///
+/// The instruction is printed rather than acted on because the two halves are separately visible
+/// decisions: the exit is a SOCKS server on loopback, and making it AUX is the same `+` the user
+/// presses for any other server. Saying so also names the one thing that surprises people — a lone
+/// AUX connection is inert, because `compile_aux` returns `None` while there is no Primary.
+fn print_exit(exit: &neko_control::ZapretExit) {
+    println!(
+        "exit     {:<32} queue {} · {} tokens · {} asset{}",
+        truncate(&exit.strategy.name, 32),
+        exit.queue,
+        exit.tokens,
+        exit.assets,
+        if exit.assets == 1 { "" } else { "s" }
+    );
+    println!("         container {}", exit.container);
+    println!("         bundle    {}", exit.bundle.display());
+    for dropped in &exit.dropped {
+        // The same §25 report `enable` prints: the container's engine may be running something
+        // slightly different from what the strategy's text says, and that must be visible here too
+        // rather than only on the path that happens to call `export`.
+        println!("         dropped   {dropped}");
+    }
+    if !exit.logs.trim().is_empty() {
+        for line in exit.logs.lines().filter(|line| !line.trim().is_empty()) {
+            println!("         log  {line}");
+        }
+    }
+    println!();
+    println!(
+        "use it:  add {} as a SOCKS5 server in nekotui, then press '+' to make it AUX",
+        exit.endpoint()
+    );
+    println!(
+        "         a zapret exit is AUX-only: Enter will refuse to make it Primary (Р10), and a \
+         lone exit does nothing until some Primary exists"
+    );
+}
+
+/// The exits, the image and the runtime — or the commands that install one.
+fn print_exit_status(status: &neko_control::ZapretExitStatus) {
+    match &status.runtime {
+        Some(runtime) => {
+            // The daemon is printed beside the CLI because "docker is installed" and "docker can
+            // start a container" are different answers with different fixes, and this line is where
+            // a user finds out which one they have.
+            println!(
+                "runtime  {runtime} · daemon {} · image {} ({})",
+                if status.daemon {
+                    "answering"
+                } else {
+                    "not answering"
+                },
+                status.image,
+                if status.image_present {
+                    "built"
+                } else {
+                    "not built"
+                }
+            );
+            // Printed in the ready state too, where it is the sentence that says what to do next.
+            // It comes from the status rather than from here so that the CLI, the TUI's raw-tier
+            // screen and the error's detail cannot drift into three spellings of the same fix.
+            for (index, line) in wrap(&status.advice(), ADVICE_WIDTH).iter().enumerate() {
+                if index == 0 {
+                    println!("advice   {line}");
+                } else {
+                    println!("         {line}");
+                }
+            }
+        }
+        None => {
+            println!("runtime  none — this machine cannot start an exit yet");
+            // The block rather than `advice()` here: it is the same fix with the two commands spelled
+            // out, and printing both would say it twice.
+            if let Some(guidance) = &status.guidance {
+                for line in guidance.lines() {
+                    println!("         {line}");
+                }
+            }
+            return;
+        }
+    }
+    if status.exits.is_empty() {
+        println!("exits    none");
+        return;
+    }
+    println!("exits");
+    for row in &status.exits {
+        let state = if row.running {
+            "running"
+        } else {
+            "not running"
+        };
+        println!(
+            "  {:<28} {:<20} {:<12} {}",
+            truncate(&row.name, 28),
+            row.strategy.as_deref().unwrap_or("?"),
+            state,
+            row.state
+        );
+        match row.host_port {
+            Some(port) => println!("           endpoint 127.0.0.1:{port}"),
+            None => println!("           no published port: this container is not one of ours"),
+        }
+    }
+}
+
+/// One exported exit, in the same column layout as the rest of the module's output.
+fn print_export(export: &neko_control::ZapretExitExport) {
+    println!(
+        "exit     {:<32} queue {} · {} tokens · {} asset{}",
+        truncate(&export.strategy.name, 32),
+        export.queue,
+        export.tokens,
+        export.bundle.assets.len(),
+        if export.bundle.assets.len() == 1 {
+            ""
+        } else {
+            "s"
+        }
+    );
+    println!("         {}", export.bundle.dir.display());
+    match &export.bundle.rule {
+        Some(path) => println!("         rule   {}", path.display()),
+        // Said out loud rather than omitted: a strategy with no capture window produces an exit whose
+        // engine holds a queue nothing feeds, and the recipe needs to be able to see that here rather
+        // than infer it from "the container is up and nothing is desynchronised".
+        None => println!(
+            "         rule   none — this strategy declares no capture window, so the exit would \
+             hold a queue nothing feeds"
+        ),
+    }
+    for dropped in &export.dropped {
+        println!("         dropped {dropped}");
+    }
+}
+
+/// The directory one strategy's exit bundle goes into under `--all`.
+///
+/// Lower-case alphanumerics with single dashes, so `general (ALT9)` becomes `general-alt9` — the same
+/// spelling the committed corpus uses for its fixtures, which makes a directory name in the state
+/// directory recognisable to anyone who has looked at `fixtures/zapret/bat-parity/`. A name with
+/// nothing usable in it falls back to a fixed word rather than to an empty component, which would
+/// make the bundle land in the output root and overwrite the next strategy's.
+fn strategy_dir_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut pending_dash = false;
+    for character in name.chars() {
+        if character.is_ascii_alphanumeric() {
+            if pending_dash && !out.is_empty() {
+                out.push('-');
+            }
+            pending_dash = false;
+            out.push(character.to_ascii_lowercase());
+        } else {
+            pending_dash = true;
+        }
+    }
+    if out.is_empty() {
+        "strategy".to_owned()
+    } else {
+        out
+    }
 }
 
 /// Print the catalog, or the state a fresh install is in.
@@ -719,9 +1070,10 @@ async fn enable(
     strategy: &str,
     no_wait: bool,
 ) -> Result<()> {
-    // `--no-wait` means "leave the engine running after this command exits", and only the installed
-    // service can do that: an embedded daemon is this process's child and would die with it. So the
-    // flag selects the service placement; the default, like the TUI, is embed.
+    // The runtime placement is a **deprecated-path** concern now: it decides whether the host engine
+    // is a system service or this process's child. A container exit outlives this process either way,
+    // so the flag changes nothing for the main path — which is why it is set before the call and only
+    // reported when the fallback was actually taken.
     let placement = if no_wait {
         ZapretPlacement::Service
     } else {
@@ -732,11 +1084,6 @@ async fn enable(
     // tester. `test` and `retest_after` still need `&mut`, which is why this is the only command
     // that does not ask for one.
     let service = session.service;
-    if cfg!(target_os = "macos") {
-        println!(
-            "enabling on macOS installs a system LaunchDaemon; expect one authorization prompt"
-        );
-    }
     let outcome = service
         .enable(strategy)
         .await
@@ -745,11 +1092,40 @@ async fn enable(
     println!("enabled {:?}", outcome.strategy.name);
     println!("  strategy  {}", outcome.strategy.id);
     println!("  assets    {}", outcome.asset_count);
+    println!("  placement {}", outcome.placement.summary());
     print_snapshot("engine", &outcome.snapshot);
     for dropped in &outcome.dropped {
         // §25: a target that cannot express a field must say so rather than run something quietly
         // different from what the strategy says.
         println!("  dropped   {dropped}");
+    }
+
+    // The main path, and it ends here: an exit is a container, so it outlives this command. Waiting
+    // for Ctrl-C and tearing it down on the way out — what the host engine needs, because it is a
+    // child of this process — would make a one-shot `enable` start and immediately stop the exit.
+    if let ZapretEnablePlacement::Exit { endpoint, .. } = &outcome.placement {
+        println!("  endpoint  {endpoint}");
+        println!(
+            "the exit runs in a container and outlives this command; point an AUX slot at the \
+             endpoint above, and stop it with `nekotui zapret exit down --all`"
+        );
+        return Ok(());
+    }
+
+    // Everything below is the **deprecated** host-engine path (ADR-0044), reached only because no
+    // container runtime could serve. It says so, because the two placements need different
+    // follow-ups and a user who cannot tell them apart will maintain the wrong one.
+    if let ZapretEnablePlacement::HostEngine { reason, .. } = &outcome.placement {
+        println!(
+            "note      the container exit could not serve, so this ran on the deprecated host engine"
+        );
+        println!("          reason: {reason}");
+        println!("          run `just zapret-ctr-setup` to put the main path in place");
+    }
+    if cfg!(target_os = "macos") {
+        println!(
+            "enabling on macOS installs a system LaunchDaemon; expect one authorization prompt"
+        );
     }
     print_capture(&service.capture().await.map_err(anyhow::Error::msg)?);
     if no_wait {
@@ -937,6 +1313,40 @@ fn truncate(text: &str, width: usize) -> String {
     format!("{kept}…")
 }
 
+/// How wide the advice paragraph is wrapped.
+///
+/// Chosen so the widest label and the widest line together still fit an 80-column terminal: the
+/// `advice   ` label is 9 columns, leaving 71. Advice is also the one message a user reads at the
+/// moment the container tier has failed them, so it has to survive a split pane or a piped log.
+const ADVICE_WIDTH: usize = 71;
+
+/// Wrap `text` on whitespace to at most `width` characters per line.
+///
+/// Not [`truncate`]: advice names the fix, so cutting it short would leave the user with a command
+/// they cannot read. Words longer than the width are emitted whole rather than split, because the
+/// long tokens here are command names and a broken command is worse than a ragged margin.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let fits =
+            !current.is_empty() && current.chars().count() + 1 + word.chars().count() <= width;
+        if current.is_empty() || fits {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(word);
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current.push_str(word);
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
 /// The engine kind this build runs, named for a caller that needs it without resolving it.
 #[must_use]
 pub(crate) const fn host_engine() -> RawEngineKind {
@@ -956,6 +1366,27 @@ mod tests {
         // Multi-byte input must not split a character, which is what a byte slice would do.
         assert_eq!(truncate("общий (ALT)", 6), "общий…");
         assert_eq!(truncate("", 4), "");
+    }
+
+    /// Wrapping keeps every word, and a command longer than the width survives whole.
+    #[test]
+    fn wrapping_never_loses_a_word() {
+        assert_eq!(
+            wrap("start it, then run setup", 40),
+            ["start it, then run setup"]
+        );
+        assert_eq!(wrap("one two three four", 7), ["one two", "three", "four"]);
+        // A token wider than the line is emitted whole: splitting `zapret-ctr-setup` would hand the
+        // user a command that does not run.
+        assert_eq!(
+            wrap("run `just zapret-ctr-setup` now", 10),
+            ["run `just", "zapret-ctr-setup`", "now"]
+        );
+        assert!(wrap("", 10).is_empty());
+        // Every line is a re-joinable slice of the original, so no advice is silently dropped.
+        let advice =
+            "the docker daemon is not answering: start it, then run `just zapret-ctr-setup`";
+        assert_eq!(wrap(advice, 30).join(" "), advice);
     }
 
     /// Every platform name is reachable, and an empty mask says so rather than printing nothing.
@@ -978,12 +1409,47 @@ mod tests {
         );
     }
 
+    /// An exit bundle's directory name is the corpus's spelling of the strategy, and never empty.
+    ///
+    /// The fallback is the load-bearing half: an empty component would make `--all` write every
+    /// strategy into the output root and overwrite the previous one, which would look like `--all`
+    /// silently exporting a single exit.
+    #[test]
+    fn strategy_directory_names_are_slugs() {
+        assert_eq!(strategy_dir_name("general (ALT9)"), "general-alt9");
+        assert_eq!(strategy_dir_name("general (ALT11)"), "general-alt11");
+        assert_eq!(strategy_dir_name("  spaced  out  "), "spaced-out");
+        assert_eq!(strategy_dir_name("ALT9"), "alt9");
+        assert_eq!(strategy_dir_name("общий"), "strategy");
+        assert_eq!(strategy_dir_name(""), "strategy");
+        assert_eq!(strategy_dir_name("---"), "strategy");
+    }
+
     /// Probe outcomes have stable names, so the report can be grepped.
     #[test]
     fn probe_outcomes_are_named() {
         assert_eq!(ProbeOutcome::Answered.as_str(), "answered");
         assert_eq!(ProbeOutcome::Cut.as_str(), "cut");
         assert_eq!(ProbeOutcome::Failed.as_str(), "failed");
+    }
+
+    /// `exit down` refuses the two shapes that would silently do the wrong thing.
+    ///
+    /// The mapping from flags to [`ZapretExitTarget`] is the whole of the subcommand's logic, and
+    /// both ambiguous spellings have a plausible-looking wrong answer: `--all` with a port could
+    /// either ignore the port or ignore the `--all`, and neither is what the user typed.
+    #[test]
+    fn exit_down_needs_exactly_one_way_to_name_what_it_removes() {
+        assert_eq!(
+            exit_down_target(Some(12081), false).expect("a port"),
+            ZapretExitTarget::Port(12081)
+        );
+        assert_eq!(
+            exit_down_target(None, true).expect("--all"),
+            ZapretExitTarget::All
+        );
+        assert!(exit_down_target(Some(12081), true).is_err());
+        assert!(exit_down_target(None, false).is_err());
     }
 
     /// Every status and outcome has a printed name, so no branch of the report can fall through.

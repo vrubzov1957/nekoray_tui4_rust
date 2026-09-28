@@ -1,25 +1,37 @@
 //! zapret raw-tier engine backends.
 //!
 //! This module is the output half of the zapret track (handbook §11): it takes a
-//! [`neko_domain::ZapretStrategySpec`] and produces whatever the platform's engine has to be handed
-//! to run it. It knows nothing about importing, storage or the TUI.
+//! [`neko_domain::ZapretStrategySpec`] and produces whatever the engine has to be handed to run it.
+//! It knows nothing about importing, storage or the TUI.
+//!
+//! # The main path is the container; the per-platform engines are deprecated
+//!
+//! Since ADR-0041 the engine runs as `nfqws` **inside a container exit**, whose network namespace is
+//! the scope, and the host needs no engine of its own. Since ADR-0044 that is the path
+//! [`crate::coordinator`]'s caller takes by default. The per-platform engines below are therefore
+//! **deprecated**: they are kept, they still work, and ADR-0028's pins still resolve — but nothing
+//! new should be built on them, and a reader should assume [`exit`] and [`carrier`] are where a
+//! strategy goes unless they are deliberately working on the legacy path.
 //!
 //! ```text
 //! ZapretStrategySpec
+//!   -> compiler::compile(.., exit::target())             -> an nfqws command line for the container
 //!   -> compiler::compile(.., CompileTarget::ZapretdToml) -> a zapretd strategy document (macOS)
-//!   -> compiler::compile(.., CompileTarget::NfqwsArgv)  -> an nfqws command line      (Linux)
-//!   -> compiler::compile(.., CompileTarget::WinwsArgv)  -> a winws command line       (Windows)
+//!   -> compiler::compile(.., CompileTarget::NfqwsArgv)   -> an nfqws command line      (Linux)
+//!   -> compiler::compile(.., CompileTarget::WinwsArgv)   -> a winws command line       (Windows)
 //! ```
 //!
 //! | Module | Target | Status |
 //! |---|---|---|
-//! | [`compiler`] | `zapretd` TOML, `nfqws` argv, `winws` argv | implemented |
-//! | [`capabilities`] | engine discovery for all three kinds | implemented |
-//! | [`host`] | which of those engines *this* build runs | Linux implemented, macOS/Windows refuse |
-//! | [`supervisor`] | the one start/stop/observe contract, and the slot that owns it | implemented |
-//! | [`engines::nfqws`] | Linux process supervision | implemented |
-//! | [`assets`] | staging a strategy's files where the engine can open them | implemented |
-//! | [`capture`] | the Linux rule that feeds the queue the engine binds | implemented (Linux) |
+//! | [`exit`] | a compiled strategy as the bundle a container exit mounts | implemented — **main path** |
+//! | [`carrier`] | the container exit's lifecycle, through the runtime's own CLI | implemented — **main path** |
+//! | [`compiler`] | `zapretd` TOML, `nfqws` argv, `winws` argv | implemented (the three per-platform targets are deprecated) |
+//! | [`capabilities`] | engine discovery for all three kinds | implemented — deprecated with the engines |
+//! | [`host`] | which of those engines *this* build runs | deprecated (Linux implemented, macOS/Windows refuse) |
+//! | [`supervisor`] | the one start/stop/observe contract, and the slot that owns it | implemented — deprecated with the engines |
+//! | [`engines::nfqws`] | Linux process supervision | deprecated |
+//! | [`assets`] | staging a strategy's files where the engine can open them | implemented (used by both paths) |
+//! | [`capture`] | the Linux rule that feeds the queue the engine binds | deprecated as a host rule; the same renderer feeds the container's batch |
 //! | [`tester`] | connectivity probes, §9.4's rate-limit and jitter | implemented |
 //! | [`proxy`] | proxy-tier placeholder | compiles, never selected |
 //!
@@ -62,10 +74,12 @@ pub enum ZapretPlacement {
 pub mod assets;
 pub mod capabilities;
 pub mod capture;
+pub mod carrier;
 pub mod compiler;
 #[cfg(unix)]
 pub mod ctl;
 pub mod engines;
+pub mod exit;
 pub mod host;
 pub mod proxy;
 pub mod supervisor;
@@ -76,12 +90,27 @@ pub use capabilities::{ZapretEngineInfo, ZapretEngineResolver};
 pub use capture::{
     TABLE as CAPTURE_TABLE, ruleset as capture_ruleset, teardown as capture_teardown,
 };
+pub use carrier::{
+    Carrier, ExitRun, ExitStarted, GUIDANCE as CARRIER_GUIDANCE, LIST_FILTER as CARRIER_FILTER,
+    bundle_dir as exit_bundle_dir,
+};
 pub use compiler::{
     CompileError, CompileTarget, CompiledArgv, CompiledToml, CompiledZapretConfig,
     IncompatibleField, compile,
 };
 #[cfg(unix)]
 pub use ctl::{ZapretCtlClient, ZapretdCaps, ZapretdStatus, ZapretdUse, ZapretdVersion};
+pub use exit::{
+    ARGV_FILE as EXIT_ARGV_FILE, ASSETS_DIR as EXIT_ASSETS_DIR,
+    CONTAINER_SOCKS_PORT as EXIT_CONTAINER_PORT, ENGINE_CWD as EXIT_ENGINE_CWD, ExitBundle,
+    ExitNetwork, ExitPlan, ExitRecord, HOST_PORT_BASE as EXIT_HOST_PORT_BASE,
+    HOST_PORT_SPAN as EXIT_HOST_PORT_SPAN, LABEL_PORT as EXIT_LABEL_PORT,
+    LABEL_QUEUE as EXIT_LABEL_QUEUE, LABEL_STRATEGY as EXIT_LABEL_STRATEGY,
+    MOUNT_DIR as EXIT_MOUNT_DIR, QUEUE as EXIT_QUEUE, RULE_FILE as EXIT_RULE_FILE,
+    SINGBOX_FILE as EXIT_SINGBOX_FILE, argv_with_queue, container_name as exit_container_name,
+    parse_records as exit_parse_records, plan as exit_plan, reset as exit_reset,
+    write as exit_write,
+};
 pub use host::HostEngine;
 pub use proxy::ProxyEngineSupervisor;
 pub use supervisor::{ZapretEngineHealth, ZapretEngineSlot, ZapretEngineSupervisor};

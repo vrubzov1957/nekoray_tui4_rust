@@ -1584,17 +1584,27 @@ fn collect_op(
     report: &mut Report,
 ) {
     let op = op_at(index, technique);
+    // The mode goes out here, once, derived from the IR's own name for the technique — and only when
+    // the engine has a mode by that name. It used to be pushed inside the individual collectors, and
+    // three of them (`fake`, `fakedsplit`, `hostfakesplit`) never did: the argv then carried every
+    // knob *except* the mode (`--dpi-desync-repeats=6` with no `--dpi-desync=fake`), so `nfqws`
+    // started, reported its profiles, bound its queue and desynchronised **nothing at all**.
+    //
+    // That is the worst possible failure for this subsystem: it is silent, it looks exactly like
+    // "the strategy does not work on this network", and it is the user's original complaint ("we
+    // enabled a strategy and YouTube still does not work"). Deriving the mode in one place removes
+    // the class rather than the three instances — a new technique either has a name in
+    // [`DESYNC_MODES`] and is emitted, or has none and is deliberately not a mode.
+    if let Some(mode) = desync_mode(technique) {
+        flags.desync_modes.push(mode.to_owned());
+    }
     match technique {
         Technique::Fake { .. } => collect_fake(flags, technique, at, &op, report),
         Technique::FakeKnown { repeats } => {
-            flags.desync_modes.push("fakeknown".to_owned());
             set_repeats(flags, *repeats, at, &op, report);
         }
-        Technique::Rst { ack } => flags
-            .desync_modes
-            .push(if *ack { "rstack" } else { "rst" }.to_owned()),
+        Technique::Rst { .. } => {}
         Technique::SynData { any_protocol } => {
-            flags.desync_modes.push("syndata".to_owned());
             flags.any_protocol |= *any_protocol;
         }
         // `nfqws` has no block mode: blocking a connection is an nftables `drop`, not a desync
@@ -1614,29 +1624,24 @@ fn collect_op(
         ),
         Technique::FakedSplit { .. } => collect_faked_split(flags, technique, at, &op, report),
         Technique::FakedDisorder { repeats } => {
-            flags.desync_modes.push("fakeddisorder".to_owned());
             set_repeats(flags, *repeats, at, &op, report);
         }
         Technique::HostFakeSplit { .. } => {
             collect_host_fake_split(flags, technique, at, &op, report);
         }
         Technique::Multisplit { .. } => {
-            flags.desync_modes.push("multisplit".to_owned());
             collect_seqovl(flags, technique, at, &op, report);
         }
         Technique::Multidisorder { .. } => {
-            flags.desync_modes.push("multidisorder".to_owned());
             collect_seqovl(flags, technique, at, &op, report);
         }
-        // The mode name is the whole meaning.
+        // The mode name is the whole meaning, so there is nothing else to collect.
         Technique::Tamper
         | Technique::Udplen
         | Technique::IpFrag1
         | Technique::IpFrag2
         | Technique::HopByHop
-        | Technique::DestOpt => {
-            flags.desync_modes.push(op_label(technique).to_owned());
-        }
+        | Technique::DestOpt => {}
         // Not desync modes: `nfqws` reads these as their own flags, which is why `neko-import`
         // appends them after the modes.
         Technique::WsSize { size, shift } => {
@@ -1649,6 +1654,28 @@ fn collect_op(
         }
         Technique::Unknown { key, value } => collect_unknown(flags, key, value, at, &op, report),
     }
+}
+
+/// The `--dpi-desync` mode name for a technique, when the engine has a mode by that name.
+///
+/// The IR's op name and the engine's mode name are **not** the same vocabulary, and the difference is
+/// exactly the set this returns `None` for: `wssize`, `ip_id` and `block` are their own flags or no
+/// flag at all, and `tlsrec` is a `tpws` feature with no `nfq/desync.h` counterpart. Filtering
+/// through [`DESYNC_MODES`] rather than trusting `op_name` is what keeps that distinction in one
+/// place: a technique whose name the engine would not accept is not silently emitted.
+///
+/// `tamper` is spelled out because `op_name` deliberately has no arm for it — the TOML backend names
+/// that op by its own key, and only the argv backend needs the mode string. The reverse case exists
+/// too: `synack` is in [`DESYNC_MODES`] with no technique that names it, so it is reachable only
+/// through the `unknown` escape hatch. That is the point of filtering rather than matching exhaustively
+/// — the two vocabularies overlap without being equal, and only this direction is a silent bug.
+fn desync_mode(technique: &Technique) -> Option<&'static str> {
+    let name = match technique {
+        Technique::Tamper => "tamper",
+        Technique::Unknown { .. } => return None,
+        other => op_name(other)?,
+    };
+    DESYNC_MODES.contains(&name).then_some(name)
 }
 
 /// `fake`: the mode plus every knob that only means something beside it.
@@ -3325,6 +3352,138 @@ mod tests {
         assert!(
             argv.contains(&"--dpi-desync=fakeknown,multisplit,udplen".to_owned()),
             "{argv:?}"
+        );
+    }
+
+    #[test]
+    fn every_technique_that_has_an_engine_mode_emits_it() {
+        // Regression. `collect_fake`, `collect_host_fake_split` and `collect_faked_split` built their
+        // knobs but never pushed the mode name, so an ALT9 profile compiled to
+        // `--dpi-desync-repeats=6 … --dpi-desync-hostfakesplit-mod=host=…` with **no**
+        // `--dpi-desync=`. `nfqws` started, read its profiles, bound its queue and desynchronised
+        // nothing at all — indistinguishable from "this strategy does not work on this network",
+        // which is exactly how it was reported.
+        //
+        // The expectation is spelled out per variant instead of being derived from `desync_mode`,
+        // because a test that asks the code under test what to expect cannot notice the code
+        // changing its mind.
+        let cases: Vec<(Technique, Option<&str>)> = vec![
+            (
+                Technique::Fake {
+                    repeats: None,
+                    fooling: Vec::new(),
+                    any_protocol: false,
+                    tls_mod: None,
+                    badseq_increment: None,
+                    fake: FakePayloads::default(),
+                },
+                Some("fake"),
+            ),
+            (Technique::FakeKnown { repeats: None }, Some("fakeknown")),
+            (Technique::Rst { ack: false }, Some("rst")),
+            (Technique::Rst { ack: true }, Some("rstack")),
+            (
+                Technique::SynData {
+                    any_protocol: false,
+                },
+                Some("syndata"),
+            ),
+            (
+                Technique::FakedSplit {
+                    repeats: None,
+                    fooling: Vec::new(),
+                    any_protocol: false,
+                    badseq_increment: None,
+                    pattern: None,
+                    split_pos: Vec::new(),
+                },
+                Some("fakedsplit"),
+            ),
+            (
+                Technique::FakedDisorder { repeats: None },
+                Some("fakeddisorder"),
+            ),
+            (
+                Technique::HostFakeSplit {
+                    repeats: None,
+                    fooling: Vec::new(),
+                    any_protocol: false,
+                    host_mod: None,
+                },
+                Some("hostfakesplit"),
+            ),
+            (
+                Technique::Multisplit {
+                    split_pos: Vec::new(),
+                    seqovl: None,
+                    seqovl_pattern: None,
+                    any_protocol: false,
+                },
+                Some("multisplit"),
+            ),
+            (
+                Technique::Multidisorder {
+                    split_pos: Vec::new(),
+                    seqovl: None,
+                    seqovl_pattern: None,
+                    any_protocol: false,
+                },
+                Some("multidisorder"),
+            ),
+            (Technique::Tamper, Some("tamper")),
+            (Technique::Udplen, Some("udplen")),
+            (Technique::IpFrag1, Some("ipfrag1")),
+            (Technique::IpFrag2, Some("ipfrag2")),
+            (Technique::HopByHop, Some("hopbyhop")),
+            (Technique::DestOpt, Some("destopt")),
+            // Not modes: `nfqws` reads these as their own flags, or as no flag at all.
+            (
+                Technique::WsSize {
+                    size: 128,
+                    shift: None,
+                },
+                None,
+            ),
+            (
+                Technique::IpId {
+                    mode: IpIdMode::Seq,
+                },
+                None,
+            ),
+            // The escape hatch reaches a mode without an IR variant, and must still be emitted.
+            (
+                Technique::Unknown {
+                    key: "dpi-desync".to_owned(),
+                    value: "fake".to_owned(),
+                },
+                Some("fake"),
+            ),
+        ];
+
+        let mut covered: BTreeSet<&str> = BTreeSet::new();
+        for (technique, expected) in &cases {
+            let argv = argv_of(&spec_of(vec![technique.clone()]), CompileTarget::NfqwsArgv);
+            let emitted = argv
+                .iter()
+                .find_map(|arg| arg.as_str().strip_prefix("--dpi-desync="));
+            assert_eq!(emitted, *expected, "{technique:?} compiled to {argv:?}");
+            if let Some(mode) = expected {
+                covered.insert(mode);
+            }
+        }
+
+        // The vocabulary is closed in both directions: a mode the engine parses that no technique can
+        // reach is a dead entry. `synack` is the one deliberate exception — the IR has no variant for
+        // it, so it is reachable only through `Technique::Unknown { key: "dpi-desync" }`.
+        let unreachable: Vec<&str> = DESYNC_MODES
+            .iter()
+            .copied()
+            .filter(|mode| !covered.contains(mode))
+            .collect();
+        assert_eq!(
+            unreachable,
+            vec!["synack"],
+            "a mode in DESYNC_MODES has no technique and no escape-hatch case covering it"
         );
     }
 

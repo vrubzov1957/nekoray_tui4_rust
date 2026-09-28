@@ -37,12 +37,15 @@ upstreams: sing-box xray
 # `zapret_env` — and `zapret-pkg-*` acts on the staged release bundle `dist/<platform>` through
 # `scripts/run-package.sh`, which clears those overrides so the engine resolves from `<bundle>/bin/`
 # and the state lives in the platform's own application directory, exactly as an installed release.
+# `zapret-ctr-*` is the third: the **container exit**, whose state is `target/zapret-ctr`, whose
+# catalog is `target/ctr-home` and whose engines are the carrier's Linux builds in
+# `target/nekotui-ctr`. See the block above that family for why the three share nothing.
 #
 # The axis is in the NAME rather than in a trailing suffix, so `just --list | grep zapret-dev` and
 # `grep zapret-pkg` each print a complete surface and a reader never has to guess which environment a
-# recipe touches (ADR-0038). The `test-*` family and `zapret-check` are repository-level rather than
-# environment-scoped and stay unprefixed, as does `run-package`, which runs the bundle but prepares
-# nothing inside it.
+# recipe touches (ADR-0038). The `test-*` family, `zapret-check` and `zapret-ref-check` are
+# repository-level rather than environment-scoped and stay unprefixed, as does `run-package`, which
+# runs the bundle but prepares nothing inside it.
 #
 # The three layers of the raw tier are opt-in and independent of the VPN, and each is separated for a
 # different reason: the engine BYTES are fetched rather than bundled because they are not ours to
@@ -275,6 +278,108 @@ zapret-pkg-capture:
 zapret-pkg-teardown:
     sh scripts/stage-zapret-engine.sh --uninstall
 
+# ── The container exit's raw tier (`zapret-ctr-*`) ──────────────────────────────────────────────
+#
+# A third environment, and the reason ADR-0038 puts the environment in the name rather than in a
+# suffix: `zapret-dev-*` acts on the developer's sandbox and this host's engine, `zapret-pkg-*` on a
+# staged bundle, and `zapret-ctr-*` on a **container whose netns is the scope** (ADR-0041). The three
+# share no state at all — different engine, different state directory, different home — so a reader
+# who sees `zapret-ctr-` knows nothing of theirs is touched.
+#
+# **Every recipe here builds the ecosystem and none of them carries traffic.** That line is drawn on
+# purpose, and it was drawn after crossing it: this block used to have `zapret-ctr-up`/`zapret-ctr-down`,
+# which rendered a strategy, published a port and started a container — so the *build* tier chose
+# which strategy ran and where, and the product could not answer "what is this AUX slot pointing at"
+# at all. Starting, re-pointing and removing an exit is `nekotui zapret exit up|down|status`, which
+# owns the container lifecycle and therefore the traffic. The recipes below answer a different
+# question — *can this machine run an exit at all, and does the image exist* — and a capability that
+# lives only in a recipe is a gap rather than a feature.
+#
+# The tiers and the two things that cross between them (Р8: no protocol, only a directory of files
+# and a published loopback port):
+#
+#   ecosystem (here)      doctor · build · import · status        the image and the corpus
+#   the product           nekotui zapret exit up|down|status      which strategy, which port
+#   the container         packaging/zapret-ctr/entrypoint.sh      the rule, the resolver, nfqws
+#
+# `zapret-ctr-doctor` is the first one to run and it changes nothing: it answers the question the
+# whole track turned on — **does this carrier forward packets at L3, or does it terminate the
+# container's TCP in userspace** — because on the answer depends whether an exit can desynchronise
+# anything at all. Docker Desktop fails that test in all three of its network modes and Colima passes
+# it only with `--vm-type vz --network-address --network-preferred-route`; the full measurement is in
+# `docs/architecture/zapret-container-carrier-verdict.md`.
+
+# Whether this machine can run a zapret exit, and what to install if it cannot. Changes nothing and
+# needs no image, no catalog and no privileges.
+zapret-ctr-doctor:
+    sh scripts/zapret-ctr.sh doctor
+
+# Build the exit image from the **carrier's** Linux engines — or reuse it when the pinned binaries
+# have not moved.
+#
+# The engines are fetched into the container tier's own cache root (`target/nekotui-ctr`) rather than
+# `target/nekotui-tools`, because both tiers fetch a file called `sing-box` and the second fetch would
+# otherwise replace the first: the symptom would be `just zapret-dev-run` starting a Linux binary.
+zapret-ctr-build:
+    sh scripts/zapret-ctr.sh build
+
+# Convert the committed Flowseal corpus into the container tier's own catalog (`target/ctr-home`), so
+# every strategy an exit can run exists before one is started.
+#
+# A real Flowseal checkout can be passed instead: `sh scripts/zapret-ctr.sh import <dir>`. Needs no
+# engine, no image and no carrier — importing writes a database and a catalog, never an engine.
+zapret-ctr-import:
+    sh scripts/zapret-ctr.sh import
+
+# One command from a fresh checkout to a usable container exit: check the carrier, build the image,
+# convert the corpus, then report what the product makes of the result.
+#
+# Idempotent at every step — the carrier check changes nothing, the build reuses a cached image when
+# the binaries are unchanged, and a re-import replaces the rows it already owns — so running it again
+# is how a machine is brought back after the carrier was restarted with different flags.
+#
+# It stops at "the ecosystem is ready". What runs on top of it is the product's decision, and the next
+# command is `just zapret-ctr-exit-up <strategy>`.
+zapret-ctr-setup: zapret-ctr-doctor
+    sh scripts/zapret-ctr.sh build
+    sh scripts/zapret-ctr.sh import
+    sh scripts/zapret-ctr.sh status
+
+# The exits, the image and the carrier. Prints the digests the image was built from, because "the
+# container runs a different engine than the host compiled for" is otherwise undebuggable.
+zapret-ctr-status:
+    sh scripts/zapret-ctr.sh status
+
+# A shell inside a running exit, for debugging. Not part of the normal flow: the exit has no agent and
+# no protocol, so there is nothing to talk to in there — only a rule, a resolver and a process.
+zapret-ctr-shell name="":
+    sh scripts/zapret-ctr.sh shell {{name}}
+
+# ── The exits themselves: the product's commands, in the container tier's environment ────────────
+#
+# These three are **not** the ecosystem and are not a second implementation of it: each one runs
+# `nekotui zapret exit …` against the container tier's home, and exists only so that a developer does
+# not have to spell `NEKOTUI_HOME=target/ctr-home` to talk to the exits this checkout built. The
+# decisions — which strategy, which port, which container — are all in the product; deleting these
+# recipes would remove convenience and no capability.
+
+# Start an exit for `strategy`, or re-point the existing one at it.
+#
+# The port is the exit's identity and the product chooses it: the first free one above 12081, above
+# every AUX listener (208x) and the TUN bridge (2208), so a port listing shows which of the three
+# roles a socket has. `--port` names one explicitly.
+zapret-ctr-exit-up strategy port="":
+    NEKOTUI_HOME=target/ctr-home cargo run -p nekotui --locked -q -- zapret exit up "{{strategy}}" {{ if port == "" { "" } else { "--port " + port } }}
+
+# Stop and remove exits. Free cleanup by construction: the capture rule lives in the container's
+# netns, so it dies with the container and the host is left exactly as it was found.
+zapret-ctr-exit-down port="":
+    NEKOTUI_HOME=target/ctr-home cargo run -p nekotui --locked -q -- zapret exit down {{ if port == "" { "--all" } else { port } }}
+
+# The exits and the image, from the product's point of view.
+zapret-ctr-exit-status:
+    NEKOTUI_HOME=target/ctr-home cargo run -p nekotui --locked -q -- zapret exit status
+
 run: upstreams
     sh scripts/run-dev.sh
 
@@ -364,6 +469,27 @@ sing-box-check: upstream-check
 xray-check: upstream-check
 
 zapret-check: upstream-check
+
+# Ask a known-good reference what the network is doing *right now* — the one check that separates
+# "our strategy is broken" from "this network is not defeatable at all".
+#
+# A strategy test on our own machine cannot tell those two apart, and the container spike is what that
+# costs: a compiler that never emitted `--dpi-desync` looked exactly like an unwinnable link
+# (`docs/architecture/zapret-container-carrier-verdict.md` §2). A second machine on the same LAN
+# running a known-good strategy settles it in one command without touching our own datapath: if the
+# blocked targets open through it and not directly, the link is defeatable and the reference is the
+# behaviour our exit has to reproduce; if they do not open there either, a failing run of ours says
+# nothing and must not be interpreted.
+#
+# The reference defaults to `192.168.1.100:1080` — a Windows host on this LAN running ALT9 and exposing
+# SOCKS — and is overridden with `NEKOTUI_ZAPRET_REFERENCE=<host:port>`. It is one developer's LAN, so
+# nothing in the product depends on it. It is repository-level rather than environment-scoped, because
+# it touches no sandbox, no bundle and no state of ours.
+#
+# The exit status is what makes it usable in a pipeline: 0 = the network is defeatable, so a failure of
+# ours is our bug; 1 = it is not, so a failure of ours must not be interpreted; 2 = no reference.
+zapret-ref-check:
+    sh scripts/zapret-ref-check.sh
 
 generate-perf:
     cargo run -p xtask --locked -- generate-perf --count 100000

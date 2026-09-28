@@ -1,5 +1,11 @@
 //! The raw-tier engine *this* build runs (ADR-0027 decision 2).
 //!
+//! **Deprecated (ADR-0044).** This is the per-platform engine, and the engine now runs as `nfqws`
+//! inside a container exit instead (ADR-0041). `enable` reaches this module only when no container
+//! runtime can serve, so it is kept — ADR-0041 decision 2 preserves the native paths, and a machine
+//! without a container runtime must not lose the raw tier — but it is no longer where a strategy
+//! goes, and nothing new should be built on it. See [`crate::zapret::exit`].
+//!
 //! A build selects exactly one engine at compile time, so the engine is a concrete type and never a
 //! trait object. This module is the single place that choice is written down: [`HostEngine`] is the
 //! supervised `nfqws` process on Linux, the `zapretd` control-socket client on macOS, and an
