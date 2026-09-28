@@ -24,6 +24,19 @@ Companion documents:
 
 ---
 
+> **Where the strategy work lives now — read this before the CLI docs.** As of 2026-09-28 the primary
+> surface for working with strategies is the **TUI**: `z` at the top, the virtual `Zapret` group,
+> `Enter` to activate / switch / stop, `l` to sweep-test from the cursor down. `nekotui zapret …` and
+> the `just zapret-*` recipes are **no longer the product's strategy workflow**; they are the
+> **bootstrap and service tier** — they *initialise* the engine and the strategy set (import,
+> install, the first enable) and *service-check or stop* it (`status`, `list`, `capture`, `test`,
+> `stop`/teardown). A capability that exists only in the CLI and not in the TUI is a **gap, not a
+> feature**: `zapret-open-work.md` §4 is the spec the TUI is measured against, and the CLI is not.
+> When reading the Z-docs below, keep that split in mind — their exit criteria were written when the
+> CLI *was* the product's only reachable surface, and several of them still say so.
+
+---
+
 ## 1. The user's asks (verbatim, then restated)
 
 1. «Проблема в том что сейчас реализовали и мы не можем запустить tun, когда включаем tun то
@@ -561,6 +574,9 @@ existing 500 ms health tick that stops the engine when the datapath has stayed `
   **S8 closes the §13.3 strategy-row half** (`ZapretStrategyChanged` is now emitted by the sweep, and
   the TUI patches the row from it); the remaining readers that still poll are the ones that want a
   full catalog rather than a row, which is a different question.
+  **This paragraph is the S6/S7-era subset. §8.2 is the full, verified list** — the four real holes
+  and the six open questions, each checked against the tree, with the two audit claims that did not
+  survive the check marked **[corrected]**.
 
 - **2026-09-28 — S8 done.** Two asks from one session, one substantive.
   («в виртуальной группе при нажатии `l` должно последовательно от выбранной стратегии и ниже
@@ -691,6 +707,89 @@ existing 500 ms health tick that stops the engine when the datapath has stayed `
   **Built in S6** (ADR-0037 decision 2): the entry now leaves the order with the plane, so
   `reconcile_zapret_view()` *is* the handoff — the view never touched `status.current_group_id`, so
   the bar and the table return to the real group that was already selected.
+
+### 8.2 What is left — the residue, verified against the tree (2026-09-28)
+
+> **This is the authoritative "what is not done" list.** It exists because an audit of the whole
+> subsystem read the docs, not the code, and the docs are of three different ages — so its summary
+> was partly wrong in both directions. Every claim below was re-checked against the working tree
+> before being written here; the two that did **not** survive the check are marked **[corrected]**
+> rather than dropped, because a wrong list is worse than none and the correction is itself a
+> finding. Nothing here is a decision; it is the residue.
+
+**At a glance.** Four real holes, six open questions. Of the four holes, **one is the product's own
+surface** (the TUI tails, O5) and three are *bootstrap/service-tier* work — which is the right
+priority order now that the strategy workflow lives in the TUI (see the note above §1).
+
+#### The four real holes
+
+| # | Hole | Marker | Evidence (verified in the tree) |
+|---|---|---|---|
+| **H1** | **No `winws` supervisor.** Windows has a compile target and vendored pins but no engine that can start. | not done | `crates/neko-runtime/src/zapret/engines/` holds `mod.rs`, `nfqws.rs`, `zapretd.rs` — **no `winws.rs`**. `host.rs` exports `pending::HostEngine` for `#[cfg(not(any(target_os = "linux", target_os = "macos")))]`, and its test `the_host_engine_refuses_where_the_backend_is_a_later_step` asserts `ErrorCode::ZapretEngineUnavailable`. This is Z5 §1 item 2, still `partially`. |
+| **H2** | **The proxy tier (Mode A) is a compiling stub.** Reachable, does nothing. | not done | `crates/neko-runtime/src/zapret/proxy.rs`: `ProxyEngineSupervisor::start` returns `ErrorCode::ZapretEngineUnavailable` / `"proxy-tier engine is not implemented yet"`; `stop` is `Ok(())`, `health` is `Stopped`, `pid` is `None`, `privileged` is `false`, all under `#[allow(clippy::unused_async, clippy::unused_async_trait_impl)]`. Post-MVP by intent. |
+| **H3** | **Z6 is not started.** | not started | `docs/architecture/` has `zapret-bootstrap-z0…z5.md` and **no `z6`**. |
+| **H4** | **No exit criterion has been executed on a live machine** — and one record contradicts itself about it. | not executed | Z3 (`zapret-bootstrap-z3.md` §1) and Z5 (`…z5.md` §1) say so in their own status lines. **Z4 disagrees with itself:** `zapret-bootstrap-z4.md`'s status line still reads "the exit criterion is **not executed**", while `zapret-open-work.md` §1 records the demonstration — "a real `zapretd` (v0.2.0) was installed, bootstrapped, and activated `general-alt9`", YouTube unblocked, 2026-09-27. One of the two is stale; the z4 status line was not updated after the demonstration. **[corrected]** The audit's "Z4 executed 2026-09-27" comes from `zapret-open-work.md` §1, **not** from the Z4 record — the Z4 record claims the opposite, so treat "Z4's criterion is discharged" as *unreconciled* until the z4 status line is fixed. Z3 needs a Linux runner with `CAP_NET_ADMIN`; the macOS embed spawn/reap/install path (ADR-0033) is code-complete and unexecuted here. |
+
+#### The six further open questions
+
+- **O1 — the §5.2 capture-window exposure** (`zapret-open-work.md` §5.2). The test that pins it is
+  `crates/neko-runtime/src/zapret/capture.rs`, `a_window_that_reaches_the_ephemeral_range_steers_our_own_replies`
+  (~line 485) — it **pins the exposure, not a fix**, and says so in a comment. The corpus UDP window
+  `50000-50100` sits inside the ephemeral range on both targets, so a UDP reply this host sends to a
+  local client can be handed to `nfqws`; enabling the game filter widens the window to `1024-65535`
+  (every TCP packet this host sends). Five options are tabled in §5.2 and none is chosen; the
+  "obvious" one (`ct state new`) is wrong, because the desync acts on the ClientHello, not the SYN.
+  **Not unfinished work — an open question.**
+- **O2 — the §3.1 rustls divergence.** On the *desynced* path the probe (reqwest + rustls) times out
+  on YouTube hosts where `curl` (LibreSSL) and `python ssl` (OpenSSL) succeed; off the desynced path
+  all three agree. The probe measures the **rustls** path, not a browser's. This is now a caveat on
+  the TUI's `l` (ADR-0040): a row reading `6/9 Y+D` means six of nine endpoints answered **over the
+  rustls path**, so the three that did not may be three the strategy handles fine for a browser.
+  Not decided — measure another strategy, pin the probe to `native-tls`, or record and accept.
+  **An open question, not unfinished work.**
+- **O3 — the tester-vs-reference gaps** (`zapret-open-work.md` §3, seven concrete defects: the budget
+  spent twice, no connect budget, probes sequential, the DPI signature unreported, the stored
+  `detail` drops `source()`, the timeout longer than the reference's, the target list a subset).
+  None closed. **This is tester work, i.e. shared by both surfaces** — the sweep rides it.
+- **O4 — the D4 wedge watchdog** (this file §4 / D4). **Verified absent:** there is no `watchdog` or
+  `wedge` token anywhere under `crates/neko-runtime/src/`. The *embed* half of D4 is done
+  (ADR-0033); the watchdog — stop the engine when the datapath has stayed `!running`/`Degraded` for a
+  bounded number of consecutive 500 ms health ticks — is **not built**.
+- **O5 — the UI tails.** (a) the group-list **badge** — Z5's exit criterion names it ("the catalog
+  shows it in its own group **with a badge**"); (b) a strategy **details** modal; (c) **no Share
+  binding** — **verified:** `Share`/`share` does not appear in `input.rs`, `action.rs` or
+  `bins/nekotui/src/zapret.rs` at all, while the codec *does* exist (`neko-import/src/export.rs:260`,
+  `zapret_share_uri`, the `zapret://` link of handbook §14.5). So the **last clause of Z5's exit
+  criterion has no UI path** — the codec is done, the key is not bound. **This is the TUI-owned hole
+  and therefore the priority one.**
+- **O6 — stale metadata.** Two records still assert the TUI/API do not exist, which the code
+  contradicts. Neither is wrong about the *code*; each is wrong about its own age:
+  - `project.json.activeSlice` — its `title` and `exitCriterion` still say "the TUI is not written,
+    so the criterion's own precondition — 'reachable from the TUI' — is unmet by construction" (Z5,
+    `in-progress`). The S8 edit touched `done` / `remaining` / `record` / `exitCriterionEvidence` /
+    `touchedCrates` / `workingTree` / `headCommit` but **not** `activeSlice`.
+  - `zapret-bootstrap-z5.md` — status line "the TUI and API halves are unbuilt"; §1 item 4 "`neko-api`
+    contains no reference to zapret at all" (now **five** routes, named once as
+    `wire::ZAPRET_*_PATH`); §1 item 5 "`neko-tui` render, hotkeys, modals — not started" (now S4–S8);
+    §8.5 "`neko-api` `/v1/zapret/*` and the SSE event — untouched" and "the header control —
+    designed, not built".
+  Both should be synchronised. This is the cheapest item on the list and the one most likely to
+  mislead the next reader.
+
+#### Where the remaining work sits, given the shift of surface
+
+- **TUI-owned — the product's own surface, and therefore the priority:** **O5** (badge, details
+  modal, Share binding), the `l`-sweep caveat in **O2** once §3.1 is decided, and the macOS embed run
+  in **H4** — that run *is* what the TUI's `z` exercises.
+- **Bootstrap/service tier — kept for initialisation and service only:** **H1** (`winws` supervisor —
+  Windows bring-up), the **Z3** Linux exit criterion, and keeping
+  `nekotui zapret {status,list,capture,test}` runtime-free and lock-free. These are *how the engine
+  and the strategy set get initialised and checked*, not how a user works with strategies.
+- **Neither — blocked on a decision rather than on code:** **O1** (§5.2 window) and **O2** (§3.1
+  rustls). Both are open *questions*; closing them is a choice, not a build.
+- **Cheap and worth doing first:** **O6** — sync `project.json.activeSlice` and
+  `zapret-bootstrap-z5.md` (status line, §1 items 4–5, §8.5) so the next reader is not told the TUI
+  does not exist.
 
 ## 7. Orienting notes / traps
 
