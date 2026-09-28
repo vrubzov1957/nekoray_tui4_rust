@@ -742,6 +742,39 @@ fn refuse_while_switching(state: &mut UiState, pending: &PendingWork) -> bool {
     false
 }
 
+/// The body of the reset confirmation, or `None` when a reset would stop nothing.
+///
+/// The planes are read from the *held* predicates rather than from a fixed list, so the prompt names
+/// what is actually up at the moment the key is pressed. This matters more than it looks: the
+/// complaint this whole track answers was "we enabled something and could not tell what changed", and
+/// a confirmation that asks "reset everything?" without naming a subject is the same opacity one
+/// layer earlier. The AUX count is the effective connection count minus the Primary, because a
+/// connection whose slot is not ready is not something the reset is going to stop.
+fn reset_confirmation_body(state: &UiState) -> Option<String> {
+    let primary = state.primary_connection();
+    let mut stops: Vec<String> = Vec::new();
+    if let Some(connection) = primary {
+        stops.push(format!("Primary  {}", connection.server_id));
+    }
+    let aux = state.effective_connection_count() - usize::from(primary.is_some());
+    if aux > 0 {
+        stops.push(format!("AUX      × {aux}"));
+    }
+    if state.tun_active() {
+        stops.push("TUN".to_owned());
+    }
+    if state.zapret_active() {
+        stops.push("zapret   raw tier".to_owned());
+    }
+    if stops.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "This stops every plane and drops every connection:\n\n  {}\n\nThe system proxy is restored if this app turned it on, and the running processes are stopped. Servers, strategies and settings are kept — only the runtime is reset.\n\nEnter / F2  reset all\nEsc        cancel",
+        stops.join("\n  ")
+    ))
+}
+
 fn perform_action(
     client: &Client,
     rt: &tokio::runtime::Handle,
@@ -780,14 +813,22 @@ fn perform_action(
                 return Ok(());
             };
             if state.selected_id == Some(id) {
-                let active_primary = state
+                // Enter changes the Primary role and nothing else. It used to fall through to
+                // `stop_runtime` when the cursor server was the sole active Primary — which made the
+                // most-pressed key in the interface the one that tore down TUN, the zapret plane and
+                // every AUX connection. Resetting is now its own confirmed key (`shift+enter` / `\`,
+                // see `Action::ResetRuntime`), and pressing Enter on a server that is already Primary
+                // is a no-op with a notice rather than a silent rebuild of the same plan.
+                if state
                     .primary_connection()
-                    .is_some_and(|connection| connection.server_id == id);
-                let runtime = if active_primary && state.effective_connection_count() == 1 {
-                    rt.block_on(client.stop_runtime())?
-                } else {
-                    rt.block_on(client.connect_primary(id))?
-                };
+                    .is_some_and(|connection| connection.server_id == id)
+                {
+                    state.set_notice(
+                        "already the Primary connection · shift+enter resets everything".to_owned(),
+                    );
+                    return Ok(());
+                }
+                let runtime = rt.block_on(client.connect_primary(id))?;
                 state.replace_runtime(runtime);
             } else {
                 rt.block_on(client.select_server(id))?;
@@ -1002,6 +1043,19 @@ fn perform_action(
                 return Ok(());
             }
             request_plane(client, rt, state, pending, PlaneIntent::TunToggle);
+        }
+        Action::ResetRuntime => {
+            if refuse_while_switching(state, pending) {
+                return Ok(());
+            }
+            // Reset is the only action that stops every plane at once, and it is one keystroke away
+            // from Enter, so it is confirmed rather than immediate. When nothing is running there is
+            // nothing to confirm either — a modal that exists to say "this will do nothing" is noise.
+            let Some(body) = reset_confirmation_body(state) else {
+                state.set_notice("nothing is running · there is nothing to reset".to_owned());
+                return Ok(());
+            };
+            state.modal = Some(ModalState::ResetRuntimeConfirm { body });
         }
         Action::Zapret => {
             if refuse_while_switching(state, pending) {
@@ -1936,6 +1990,16 @@ fn handle_modal_key(
             state.exit_requested = true;
             return Ok(true);
         }
+        ModalState::ResetRuntimeConfirm { .. } if submit || key.code == KeyCode::Enter => {
+            // The confirmation is the only way this happens. `stop_runtime` restores the system proxy
+            // if we enabled it and stops every plane, including the zapret raw tier; cancelling (Esc,
+            // handled above) leaves everything exactly as it was, which is what makes the modal a
+            // real choice rather than a notification.
+            let runtime = rt.block_on(client.stop_runtime())?;
+            state.replace_runtime(runtime);
+            state.set_flash("runtime reset · every plane stopped".into());
+            return Ok(true);
+        }
         ModalState::QuitRuntime if submit || key.code == KeyCode::Enter => {
             let runtime = rt.block_on(client.stop_runtime())?;
             state.replace_runtime(runtime);
@@ -2699,6 +2763,156 @@ impl Drop for TerminalGuard {
 fn ioe(e: io::Error) -> neko_domain::PublicError {
     neko_domain::PublicError::new(ErrorCode::IoError, "terminal operation failed")
         .detail(e.to_string())
+}
+
+#[cfg(test)]
+mod reset_tests {
+    use super::reset_confirmation_body;
+    use crate::state::{UiState, test_state};
+    use neko_domain::{
+        AppliedConnection, AppliedRuntime, DesiredRuntime, GroupId, ObservedRuntime, ObservedSlot,
+        ProfileId, RuntimeConnection, RuntimeOwner, RuntimeSlot, RuntimeStatus, ServerId,
+        SlotStates,
+    };
+
+    fn addr(port: u16) -> std::net::SocketAddr {
+        format!("127.0.0.1:{port}")
+            .parse()
+            .expect("a loopback address")
+    }
+
+    fn connection(id: ServerId, port: Option<u16>, primary: bool) -> RuntimeConnection {
+        RuntimeConnection {
+            group_id: GroupId::new(),
+            server_id: id,
+            profile_id: ProfileId::new(),
+            socks_port: port,
+            primary,
+            share_lan: false,
+        }
+    }
+
+    fn applied_conn(id: ServerId, port: u16, primary: bool) -> AppliedConnection {
+        AppliedConnection {
+            server_id: id,
+            socks_addr: addr(port),
+            primary,
+            share_lan: false,
+        }
+    }
+
+    /// A state whose Primary slot is live, with `aux` live AUX connections behind it.
+    fn running(aux: usize) -> (UiState, ServerId) {
+        let mut state = test_state();
+        let primary_id = ServerId::new();
+        let mut desired = vec![connection(primary_id, Some(2080), true)];
+        let mut applied = vec![applied_conn(primary_id, 2080, true)];
+        for index in 0..aux {
+            let id = ServerId::new();
+            let port = 2081 + u16::try_from(index).expect("a small AUX index");
+            desired.push(connection(id, Some(port), false));
+            applied.push(applied_conn(id, port, false));
+        }
+        state.runtime = neko_domain::RuntimeSnapshot {
+            desired: Some(DesiredRuntime {
+                generation: 1,
+                profile_id: ProfileId::new(),
+                socks_enabled: true,
+                tun_enabled: false,
+                connections: desired,
+            }),
+            applied: AppliedRuntime {
+                generation: 1,
+                plan_hash: None,
+                status: RuntimeStatus::Running,
+                connections: applied,
+                slots: SlotStates {
+                    primary: RuntimeStatus::Running,
+                    aux: if aux > 0 {
+                        RuntimeStatus::Running
+                    } else {
+                        RuntimeStatus::Stopped
+                    },
+                    ..SlotStates::default()
+                },
+                last_error: None,
+            },
+            // A ready slot needs both halves: the applied status *and* a ready observation. Setting
+            // only the first is the state the "the UI must not claim a state it is not in" rule is
+            // about, so the fixture sets both.
+            observed: ObservedRuntime {
+                owner: RuntimeOwner::EmbeddedTui,
+                slots: vec![
+                    ObservedSlot {
+                        slot: RuntimeSlot::Primary,
+                        pid: Some(1),
+                        ready: true,
+                    },
+                    ObservedSlot {
+                        slot: RuntimeSlot::Aux,
+                        pid: Some(2),
+                        ready: true,
+                    },
+                ],
+                ports: Vec::new(),
+                foreign_process_detected: false,
+            },
+        };
+        (state, primary_id)
+    }
+
+    /// The prompt names what is about to stop, and counts the AUX connections rather than saying
+    /// "everything": a reset that cannot say what it will do is the same opacity one layer earlier.
+    #[test]
+    fn the_reset_prompt_names_every_plane_that_is_up() {
+        let (mut state, primary_id) = running(3);
+        state.runtime.desired.as_mut().expect("desired").tun_enabled = true;
+        state.runtime.applied.slots.tun = RuntimeStatus::Running;
+        state.runtime.observed.slots.push(ObservedSlot {
+            slot: RuntimeSlot::Tun,
+            pid: Some(3),
+            ready: true,
+        });
+        state.zapret.status = neko_domain::ZapretEngineStatus::Running;
+
+        let body = reset_confirmation_body(&state).expect("something is running");
+        assert!(body.contains(&primary_id.to_string()), "{body}");
+        assert!(body.contains("AUX      × 3"), "{body}");
+        assert!(body.contains("TUN"), "{body}");
+        assert!(body.contains("zapret"), "{body}");
+        // The keys, so the prompt doubles as the place the user learns them.
+        assert!(body.contains("Enter / F2"), "{body}");
+        assert!(body.contains("Esc"), "{body}");
+    }
+
+    /// The AUX line is the *count of live AUX connections*, not "the AUX plane": a plane that is
+    /// stopped is not something a reset stops, and a prompt that lists it anyway would be the
+    /// false-state claim the ADRs forbid.
+    #[test]
+    fn the_reset_prompt_counts_only_the_live_aux_connections() {
+        let (state, _) = running(0);
+        let body = reset_confirmation_body(&state).expect("the Primary is running");
+        assert!(body.contains("Primary"), "{body}");
+        assert!(!body.contains("AUX"), "{body}");
+
+        let (state, _) = running(2);
+        let body = reset_confirmation_body(&state).expect("the Primary is running");
+        assert!(body.contains("AUX      × 2"), "{body}");
+        assert!(!body.contains("AUX      × 3"), "{body}");
+    }
+
+    /// Nothing running → no modal at all. A confirmation whose only content is "this will do
+    /// nothing" is noise, and the caller turns `None` into a notice instead.
+    #[test]
+    fn there_is_nothing_to_confirm_when_nothing_is_running() {
+        assert!(reset_confirmation_body(&test_state()).is_none());
+
+        // A TUN flag with no live Primary is not a running plane either: `tun_active` requires both,
+        // so the prompt must not offer to stop a TUN that is not steering anything.
+        let (mut state, _) = running(0);
+        state.runtime.applied.slots.primary = RuntimeStatus::Stopped;
+        assert!(reset_confirmation_body(&state).is_none());
+    }
 }
 
 #[cfg(test)]

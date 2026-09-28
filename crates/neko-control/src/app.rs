@@ -1257,6 +1257,40 @@ impl AppService {
         Ok(())
     }
 
+    /// Make `server_id` the Primary connection, and change nothing else.
+    ///
+    /// The set is rebuilt from the current desired one, the way [`Self::toggle_aux`] does it, so the
+    /// AUX connections survive the call. This is the whole point of the method: the symptom it fixes
+    /// was `Enter` destroying every AUX server, and the cause was this function building
+    /// `vec![one]` — the incoming set was never read, so the coordinator was handed a plan with no
+    /// AUX connections in it and stopped the AUX slot as instructed.
+    ///
+    /// # The former Primary is released, not demoted
+    ///
+    /// It is dropped from the set, so the connection count never grows and no SOCKS port is
+    /// repurposed behind the user's back. A server the user still wants is put back with `+`. The
+    /// alternative — demoting it into an AUX slot — would grow the set on every switch, and the
+    /// port it lands on would be one nobody asked for.
+    ///
+    /// # The Primary port is a role, not an identity
+    ///
+    /// The incoming server takes over the outgoing Primary's port and its LAN exposure, so
+    /// applications pointed at that port keep working across a switch. That is the same rule
+    /// [`Self::toggle_aux`] applies when it promotes a member (`conns[0].socks_port = primary_port`),
+    /// and the one [`Self::toggle_lan`] implies by treating `share_lan` as a property of the port.
+    ///
+    /// # Already Primary is a no-op
+    ///
+    /// Asking for the state the runtime is already in returns the current snapshot **without
+    /// applying anything**: a generation bump for a no-op would rebuild the whole plan and restart
+    /// processes to arrive at the same place. Resetting everything is a separate, explicit action
+    /// (`Action::ResetRuntime` in the TUI), not a side effect of pressing the most common key.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::load_compatible_server`], plus whatever [`Self::apply_runtime`] returns. The
+    /// compatibility check still happens **before** the set is touched, so a refusal leaves the
+    /// running plan exactly as it was.
     pub async fn connect_primary(
         &self,
         server_id: ServerId,
@@ -1264,30 +1298,44 @@ impl AppService {
         let profile = self.active_profile().await?;
         let server = self.load_compatible_server(server_id).await?;
         let current = self.inner.runtime.snapshot();
-        let generation = current.applied.generation.saturating_add(1);
+        let conns = current
+            .desired
+            .clone()
+            .map_or_else(Vec::new, |desired| desired.connections);
+        // Read off the *applied* primary rather than the desired one: the port is only real once the
+        // coordinator has bound it, and a plan that never ran has no port to preserve.
+        let (primary_port, share_lan) = current
+            .applied
+            .connections
+            .iter()
+            .find(|conn| conn.primary)
+            .map_or((None, false), |conn| {
+                (Some(conn.socks_addr.port()), conn.share_lan)
+            });
+
+        let incoming = RuntimeConnection {
+            group_id: server.summary.group_id,
+            server_id,
+            profile_id: profile.id,
+            socks_port: primary_port,
+            primary: true,
+            share_lan,
+        };
+        // Asking for the state the runtime is already in applies nothing: a generation bump for a
+        // no-op would rebuild the whole plan and restart processes to arrive at the same place.
+        if conns
+            .first()
+            .is_some_and(|conn| conn.server_id == server_id)
+        {
+            return Ok(current);
+        }
+        let conns = with_primary(conns, incoming);
         let desired = DesiredRuntime {
-            generation,
+            generation: current.applied.generation.saturating_add(1),
             profile_id: profile.id,
             socks_enabled: true,
             tun_enabled: current.desired.as_ref().is_some_and(|d| d.tun_enabled),
-            connections: vec![RuntimeConnection {
-                group_id: server.summary.group_id,
-                server_id,
-                profile_id: profile.id,
-                socks_port: current
-                    .applied
-                    .connections
-                    .iter()
-                    .find(|c| c.primary)
-                    .map(|c| c.socks_addr.port()),
-                primary: true,
-                share_lan: current
-                    .applied
-                    .connections
-                    .iter()
-                    .find(|c| c.primary)
-                    .is_some_and(|c| c.share_lan),
-            }],
+            connections: conns,
         };
         self.apply_runtime(desired, profile).await
     }
@@ -4704,6 +4752,56 @@ fn revision_ms() -> u64 {
     u64::try_from(now_ms()).unwrap_or_default()
 }
 
+/// The connection set after making `incoming` the Primary, given the set that is running now.
+///
+/// Pure, and that is the point: "Enter changes the Primary role and nothing else" is an invariant
+/// over a set, and an invariant that can only be exercised through a store, a coordinator and a
+/// process spawn is an invariant nobody exercises. The three cases it encodes are the three the user
+/// reported:
+///
+/// * `incoming` is already at index 0 → the set comes back untouched;
+/// * `incoming` is an AUX member → it moves to index 0, the former Primary is **released**, and every
+///   other AUX connection keeps its slot **and its port**;
+/// * `incoming` is not connected at all → it is inserted at index 0 and the former Primary is
+///   released.
+///
+/// # Released, not demoted
+///
+/// The former Primary is dropped rather than moved into the AUX slot the incoming server vacated.
+/// That is decision `Р2 = B` in `zapret-aux-scoping-implementation-plan.md`, and it buys two things:
+/// the set never grows on a switch (so the 16-connection limit cannot be reached by switching
+/// servers), and no SOCKS port is handed to a server the user did not put there. A server that is
+/// still wanted goes back with `+`, which is an explicit action with a visible row.
+///
+/// The final loop restores the invariant [`DesiredRuntime::normalize`] enforces — index 0 is the
+/// Primary and nothing else is — so the set this returns is valid on its own rather than only after
+/// the coordinator has had a look at it.
+fn with_primary(
+    mut conns: Vec<RuntimeConnection>,
+    incoming: RuntimeConnection,
+) -> Vec<RuntimeConnection> {
+    if conns
+        .first()
+        .is_some_and(|conn| conn.server_id == incoming.server_id)
+    {
+        return conns;
+    }
+    if let Some(pos) = conns
+        .iter()
+        .position(|conn| conn.server_id == incoming.server_id)
+    {
+        conns.remove(pos);
+    }
+    if !conns.is_empty() {
+        conns.remove(0);
+    }
+    conns.insert(0, incoming);
+    for (index, conn) in conns.iter_mut().enumerate() {
+        conn.primary = index == 0;
+    }
+    conns
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5074,5 +5172,200 @@ mod tests {
             parsed.inbound.as_deref().and_then(parse_aux_runtime_index),
             Some(2)
         );
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // `with_primary`: Enter changes the Primary role and nothing else
+    // ---------------------------------------------------------------------------------------------
+
+    /// A connection in the shape `connect_primary` builds one.
+    fn conn(
+        server: ServerId,
+        port: Option<u16>,
+        primary: bool,
+        share_lan: bool,
+    ) -> RuntimeConnection {
+        RuntimeConnection {
+            group_id: GroupId::new(),
+            server_id: server,
+            profile_id: ProfileId::new(),
+            socks_port: port,
+            primary,
+            share_lan,
+        }
+    }
+
+    /// The server ids of a set, in order, so an assertion reads as the order the user sees.
+    fn order(conns: &[RuntimeConnection]) -> Vec<ServerId> {
+        conns.iter().map(|conn| conn.server_id).collect()
+    }
+
+    /// The ports of a set, in order. `None` is "the coordinator will allocate one".
+    fn ports_of(conns: &[RuntimeConnection]) -> Vec<Option<u16>> {
+        conns.iter().map(|conn| conn.socks_port).collect()
+    }
+
+    fn only_primary_is_first(conns: &[RuntimeConnection]) {
+        for (index, conn) in conns.iter().enumerate() {
+            assert_eq!(
+                conn.primary,
+                index == 0,
+                "index {index} of {conns:?} claims the wrong role"
+            );
+        }
+    }
+
+    #[test]
+    fn switching_the_primary_keeps_the_aux_set_and_its_ports() {
+        // The reported symptom, as an invariant: the AUX servers must still be there afterwards,
+        // on the ports they were on. The old body built `vec![one]`, so this failed by construction
+        // — the incoming set was never read.
+        let (a, b, c, incoming) = (
+            ServerId::new(),
+            ServerId::new(),
+            ServerId::new(),
+            ServerId::new(),
+        );
+        let before = vec![
+            conn(a, Some(2080), true, false),
+            conn(b, Some(2081), false, false),
+            conn(c, Some(2082), false, false),
+        ];
+        let after = with_primary(before, conn(incoming, Some(2080), true, false));
+
+        assert_eq!(order(&after), vec![incoming, b, c]);
+        assert_eq!(
+            ports_of(&after),
+            vec![Some(2080), Some(2081), Some(2082)],
+            "the AUX members keep their own ports; only the role port moves"
+        );
+        only_primary_is_first(&after);
+        // The former Primary is released, so the set does not grow on a switch — which is what keeps
+        // the 16-connection limit unreachable by pressing Enter repeatedly.
+        assert_eq!(after.len(), 3);
+    }
+
+    #[test]
+    fn promoting_an_aux_member_releases_the_former_primary() {
+        let (a, b, c) = (ServerId::new(), ServerId::new(), ServerId::new());
+        let before = vec![
+            conn(a, Some(2080), true, false),
+            conn(b, Some(2081), false, false),
+            conn(c, Some(2082), false, false),
+        ];
+        // `b` was an AUX member on 2081 and takes the role port; `a` is gone rather than demoted.
+        let after = with_primary(before, conn(b, Some(2080), true, false));
+
+        assert_eq!(order(&after), vec![b, c]);
+        assert_eq!(ports_of(&after), vec![Some(2080), Some(2082)]);
+        assert!(
+            !after.iter().any(|conn| conn.server_id == a),
+            "the former Primary must be released, not moved into an AUX slot: {after:?}"
+        );
+        assert_eq!(after.len(), 2, "promoting a member costs exactly one slot");
+        only_primary_is_first(&after);
+    }
+
+    #[test]
+    fn connecting_a_new_server_keeps_the_aux_set_and_the_size() {
+        let (a, b, c, incoming) = (
+            ServerId::new(),
+            ServerId::new(),
+            ServerId::new(),
+            ServerId::new(),
+        );
+        let before = vec![
+            conn(a, Some(2080), true, false),
+            conn(b, Some(2081), false, false),
+            conn(c, Some(2082), false, false),
+        ];
+        let after = with_primary(before, conn(incoming, Some(2080), true, false));
+
+        assert_eq!(order(&after), vec![incoming, b, c]);
+        assert_eq!(after.len(), 3, "one in, one out: the set never grows");
+        assert!(!after.iter().any(|conn| conn.server_id == a));
+        only_primary_is_first(&after);
+    }
+
+    #[test]
+    fn making_the_current_primary_primary_again_changes_nothing() {
+        let (a, b) = (ServerId::new(), ServerId::new());
+        let before = vec![
+            conn(a, Some(2080), true, true),
+            conn(b, Some(2081), false, false),
+        ];
+        let after = with_primary(before, conn(a, Some(2080), true, true));
+
+        assert_eq!(order(&after), vec![a, b]);
+        assert_eq!(ports_of(&after), vec![Some(2080), Some(2081)]);
+        only_primary_is_first(&after);
+    }
+
+    #[test]
+    fn the_role_port_and_lan_flag_travel_with_the_role() {
+        // `connect_primary` reads both off the applied Primary and puts them on the incoming
+        // connection, so the port applications are pointed at keeps working across a switch. This is
+        // the same rule `toggle_aux` applies when it promotes a member.
+        let (a, b, incoming) = (ServerId::new(), ServerId::new(), ServerId::new());
+        let before = vec![
+            conn(a, Some(2080), true, true),
+            conn(b, Some(2081), false, false),
+        ];
+        // `incoming` carries the role's attributes; `b` is untouched and keeps its own.
+        let after = with_primary(before, conn(incoming, Some(2080), true, true));
+
+        assert_eq!(after[0].socks_port, Some(2080));
+        assert!(after[0].share_lan, "the role's LAN exposure is inherited");
+        assert_eq!(after[1].socks_port, Some(2081));
+        assert!(
+            !after[1].share_lan,
+            "an AUX member's LAN setting is its own, not the Primary's"
+        );
+    }
+
+    #[test]
+    fn a_switch_never_grows_the_set_past_the_connection_limit() {
+        // The limit is 16 (`neko-domain/src/runtime.rs`). Under `Р2 = B` a switch is one-in-one-out,
+        // so the way to reach it is `+`, never Enter — which is what makes "press Enter a lot"
+        // harmless.
+        let servers: Vec<ServerId> = (0..16).map(|_| ServerId::new()).collect();
+        let before: Vec<RuntimeConnection> = servers
+            .iter()
+            .enumerate()
+            .map(|(index, id)| {
+                conn(
+                    *id,
+                    Some(2080 + u16::try_from(index).expect("small")),
+                    index == 0,
+                    false,
+                )
+            })
+            .collect();
+        assert_eq!(before.len(), 16);
+
+        let mut current = before;
+        for incoming in (0..8).map(|_| ServerId::new()) {
+            let len_before = current.len();
+            current = with_primary(current, conn(incoming, Some(2080), true, false));
+            assert!(
+                current.len() <= len_before,
+                "a switch grew the set: {len_before} -> {}",
+                current.len()
+            );
+            only_primary_is_first(&current);
+        }
+        assert_eq!(current.len(), 16);
+    }
+
+    #[test]
+    fn a_switch_from_an_empty_set_is_just_the_new_connection() {
+        // The first connection of a session has no former Primary to release, and the incoming set
+        // is empty rather than absent — the two must not be confused, which is why this is its own
+        // case rather than the degenerate branch of another one.
+        let incoming = ServerId::new();
+        let after = with_primary(Vec::new(), conn(incoming, None, true, false));
+        assert_eq!(order(&after), vec![incoming]);
+        assert_eq!(after[0].socks_port, None);
+        only_primary_is_first(&after);
     }
 }

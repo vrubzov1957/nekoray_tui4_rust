@@ -2,6 +2,44 @@
 
 ## Unreleased — iteration 12
 
+- **made `Enter` change only the Primary role, and gave "reset everything" its own confirmed key**
+  (ADR-0043, reversing handbook §9.3 item 3's `sole active Primary -> stop SOCKS/TUN runtime` and
+  narrowing §9.4's key list). One reported symptom — *"I pressed Enter and the AUX servers fell off"*
+  — turned out to be **two** defects in one branch, and the second was worse than the report.
+  - **the set was destroyed before the coordinator saw it.** `connect_primary` built `vec![one]`, so the
+    incoming connection set was never read and the coordinator was handed a plan with no AUX
+    connections in it — it then correctly stopped the AUX slot. The method now rebuilds the set from
+    `current.desired`, the way `toggle_aux` already did, through a **pure** `with_primary` helper, so
+    the invariant is testable without a store, a coordinator and a process spawn;
+  - **and in the common case the key was a full teardown.** The same branch fell through to
+    `stop_runtime()` when the cursor server was the sole active Primary, and that stops *everything* —
+    the system proxy, TUN, AUX, Xray and the zapret raw tier. `Enter` on the already-active Primary is
+    now a **no-op with a notice** naming the reset key, and `Enter` never stops a plane;
+  - **the former Primary is released, not demoted** (`Р2 = B` of the aux-scoping plan). One in, one
+    out: the set never grows on a switch, so the 16-connection limit cannot be reached by pressing
+    Enter repeatedly, and no SOCKS port is handed to a server the user did not put there. The Primary
+    **port is a role, not an identity** — the incoming server inherits the outgoing Primary's port and
+    LAN exposure, so applications pointed at that port keep working across a switch;
+  - **reset is `Shift+Enter`, with `\` as the half that always arrives.** `\` is not a fallback: the
+    module already documented that most terminals drop the modifier on Enter and deliver a plain
+    `Enter`, which would silently turn the reset key into "change the Primary role". Both keys are in
+    the footer, because `BINDINGS` is the single source for input, help and footer. The AUX toggle
+    loses nothing — `+` stays and `Alt+Enter` is kept — but it **gives up `Shift+Enter`**, or the
+    destructive and the additive action would share one keystroke;
+  - **the confirmation names what will stop.** Planes are read from the *held* predicates (ADR-0039),
+    and the AUX line is a count of live AUX connections rather than the word "everything". With
+    nothing running there is no modal at all, only a notice. Handbook §9.3, §9.4 and §15.12 are
+    amended in the same change, so code and contract cannot diverge;
+- **made the zapret capture rule exclude the engine's own desync mark** (Ф1 of
+  `zapret-aux-scoping-implementation-plan.md` §2.4; a prerequisite of the container track, not part of
+  it). `nfqws` marks the packets it injects with `0x40000000` (`--dpi-desync-fwmark`'s default) and
+  upstream's own rules exclude that mark — ours did not, so the engine's fakes could come back to the
+  queue that produced them. The clause now renders **before** the transport match, in the order
+  upstream uses, because a clause after the match would mean "handed to the engine, then decided
+  against". The value lives in one place, `zapret::capture::DESYNC_MARK`; the compiler gained
+  `RESERVED_PASSTHROUGH_FLAGS` so an imported strategy cannot cancel the contract through
+  `Technique::Unknown`'s escape hatch — such a flag is **reported in `dropped`** (the strategy still
+  runs) rather than passed through or rejected wholesale.
 - **made a strategy test reachable, as a sweep, and made `z` remember the strategy the user chose**
   (ADR-0040, extending ADR-0037 decision 3 and ADR-0036 decision 2, and superseding ADR-0035
   decision 4's interim rule as far as a bare `z` is concerned). Two asks from one session; the first

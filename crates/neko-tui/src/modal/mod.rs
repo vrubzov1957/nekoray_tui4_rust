@@ -260,6 +260,12 @@ pub fn render(frame: &mut Frame, state: &UiState) {
                 area,
             );
         }
+        ModalState::ResetRuntimeConfirm { body } => frame.render_widget(
+            Paragraph::new(body.as_str())
+                .block(block.title(" Reset the whole runtime "))
+                .wrap(Wrap { trim: false }),
+            area,
+        ),
         ModalState::QuitRuntime => frame.render_widget(Paragraph::new("Embedded mode owns every running plane: the sing-box processes and, when it is live, the zapret raw tier.\n\nEnter / Ctrl+S  stop runtime and quit safely\nEsc             cancel\n\nLeaving runtime behind is intentionally unavailable without a successful daemon handoff.").block(block.title(" Runtime is active ")).wrap(Wrap { trim: false }), area),
         ModalState::Error { message } => frame.render_widget(Paragraph::new(message.as_str()).block(block.title(" Error ")).wrap(Wrap { trim: false }), area),
     }

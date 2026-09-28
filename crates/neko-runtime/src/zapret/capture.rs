@@ -42,6 +42,26 @@
 //! — so an inbound window is not merely unimplemented here, it is **unrepresentable in the IR**.
 //! That is recorded as a gap in `docs/architecture/zapret-bootstrap-z3.md` rather than papered over
 //! with a rule nobody can author.
+//!
+//! # The engine's own injections are excluded, or the rule feeds itself
+//!
+//! `nfqws` builds its desynchronising packets itself and sends them with a raw socket, and it marks
+//! every one of them with [`DESYNC_MARK`] before it does (`--dpi-desync-fwmark`, default
+//! `0x40000000`). Those packets are locally generated and leave through the same `postrouting` hook
+//! as everything else, so a rule that matches only on `dport` hands the engine's own fakes back to
+//! the engine. zapret's own rules exclude the mark for exactly this reason —
+//! `nft add rule … meta mark and 0x40000000 == 0 tcp dport … queue num 200 bypass`
+//! (`docs/nftables.txt`, `common/nft.sh`'s `nft_mark_filter`), and the iptables equivalent is
+//! `-m mark ! --mark 0x40000000/0x40000000`.
+//!
+//! Our rule did **not**, which is a latent recursion: the first fake would re-enter the queue, be
+//! desynchronised again, and so on. It is fixed here rather than with the container work, because
+//! the rule is the same rule inside the container — the container does not make the clause
+//! unnecessary, it makes the blast radius smaller.
+//!
+//! The clause and the flag are one decision, so [`DESYNC_MARK`] is the single place the value lives
+//! and `the_engine_is_never_told_to_use_a_different_fwmark` in the compiler's tests fails if the
+//! argv ever starts overriding it.
 
 use neko_domain::{ErrorCode, PublicError, WindowSpec};
 use std::path::Path;
@@ -52,6 +72,18 @@ use std::path::PathBuf;
 ///
 /// Deliberately not `zapret`: see the module docs.
 pub const TABLE: &str = "nekotui-zapret";
+
+/// The fwmark bit `nfqws` sets on the packets it injects, and which every rule here must therefore
+/// exclude.
+///
+/// Transcribed from upstream, where it is a default rather than a constant we choose:
+/// `DPI_DESYNC_FWMARK_DEFAULT` in `nfq/desync.h` is `0x40000000`, and `config.default` sets
+/// `DESYNC_MARK=0x40000000`. `nfqws` refuses a zero `--dpi-desync-fwmark`, so the value is always
+/// set to *something*; the compiler never passes the flag, so in this project it is always this.
+///
+/// If that ever stops being true, the rule and the engine disagree and the recursion in the module
+/// docs comes back — which is what the compiler test named above is for.
+pub const DESYNC_MARK: u32 = 0x4000_0000;
 
 /// The chain the outbound rule is attached to. Named `output` rather than after the netfilter hook
 /// (`postrouting`) so that a reader of `nft list table inet nekotui-zapret` sees what it steers.
@@ -122,9 +154,13 @@ pub fn teardown() -> String {
 
 /// One steering rule: match the transport's destination ports, hand the packet to `queue`, and let it
 /// through untouched when nobody is listening. One line, no trailing newline — the caller joins.
+///
+/// The `meta mark` clause comes first, matching upstream's clause order
+/// (`nft add rule inet ztest post meta mark and 0x40000000 == 0 tcp dport …`), and it is what keeps
+/// the engine's own injected packets out of the queue. See the module docs.
 fn rule(queue: u16, transport: &str, ports: &str) -> String {
     format!(
-        "add rule inet {TABLE} {OUTPUT_CHAIN} {transport} dport {{ {ports} }} queue num {queue} bypass comment \"{COMMENT}\""
+        "add rule inet {TABLE} {OUTPUT_CHAIN} meta mark and {DESYNC_MARK:#010X} == 0 {transport} dport {{ {ports} }} queue num {queue} bypass comment \"{COMMENT}\""
     )
 }
 
@@ -347,8 +383,49 @@ mod tests {
             batch,
             "add table inet nekotui-zapret\n\
              add chain inet nekotui-zapret output { type filter hook postrouting priority 99; }\n\
-             add rule inet nekotui-zapret output tcp dport { 443 } queue num 200 bypass comment \"nekotui zapret capture\"\n\
-             add rule inet nekotui-zapret output udp dport { 50000-50100 } queue num 200 bypass comment \"nekotui zapret capture\"\n"
+             add rule inet nekotui-zapret output meta mark and 0x40000000 == 0 tcp dport { 443 } queue num 200 bypass comment \"nekotui zapret capture\"\n\
+             add rule inet nekotui-zapret output meta mark and 0x40000000 == 0 udp dport { 50000-50100 } queue num 200 bypass comment \"nekotui zapret capture\"\n"
+        );
+    }
+
+    #[test]
+    fn every_rule_excludes_the_engines_own_fwmark() {
+        // The rule matches on `dport` alone, so without this clause the engine's own injected
+        // packets — which it marks with `DESYNC_MARK` and sends from this same host — come back to
+        // it, get desynchronised again, and so on. Upstream excludes the mark in its own rules
+        // (`docs/nftables.txt`, `common/nft.sh`); we did not.
+        //
+        // Asserted per rule rather than once for the batch, because a clause that reached only the
+        // first of the two rules would leave the UDP half recursing.
+        let batch =
+            ruleset(200, &window(&["80", "443"], &["443", "50000-50100"])).expect("a window");
+        let rules: Vec<&str> = batch
+            .lines()
+            .filter(|line| line.starts_with("add rule"))
+            .collect();
+        assert_eq!(rules.len(), 2);
+        for rule in rules {
+            assert!(rule.contains("meta mark and 0x40000000 == 0"), "{rule}");
+            // The clause must precede the match, as it does upstream: a rule that steered the packet
+            // and then decided the mark was wrong would already have handed it to the engine.
+            let mark = rule.find("meta mark").expect("the mark clause");
+            let dport = rule.find("dport").expect("the port match");
+            assert!(mark < dport, "{rule}");
+        }
+    }
+
+    #[test]
+    fn the_excluded_mark_is_the_one_nfqws_sets_by_default() {
+        // The value is not ours to choose: `nfqws` marks its injections with
+        // `DPI_DESYNC_FWMARK_DEFAULT` (`nfq/desync.h`), which `config.default` also spells as
+        // `DESYNC_MARK=0x40000000`. A rule excluding any other bit would exclude nothing, and the
+        // batch would still read as if it were protecting something.
+        assert_eq!(DESYNC_MARK, 0x4000_0000);
+        assert_eq!(format!("{DESYNC_MARK:#010X}"), "0x40000000");
+        assert!(
+            ruleset(200, &window(&["443"], &[]))
+                .expect("a window")
+                .contains("0x40000000")
         );
     }
 

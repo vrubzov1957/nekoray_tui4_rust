@@ -62,6 +62,11 @@
 //! | [`Technique::TlsRec`] | `tlsrec`, a registered op | refused — `tlsrec` is a `tpws` feature, absent from `desync.c` |
 //! | multi-valued fake payloads | collapsed to one per kind, reported in `dropped` | all of them, as repeated flags |
 //!
+//! One escape-hatch key is the exception to "passed through", and it is not a technique: see
+//! [`RESERVED_PASSTHROUGH_FLAGS`]. It is *reported* rather than emitted, which is the same
+//! discipline as the table above — an option whose value means something to a different component
+//! must not be allowed to mean something else here.
+//!
 //! # Asset names are file names on purpose
 //!
 //! [`AssetRef::name`] goes into the configuration verbatim, because that is the only spelling the
@@ -1859,6 +1864,26 @@ fn set_badseq(
 /// honour the first option where TOML cannot: a `dpi-desync` escape hatch becomes a real desync mode
 /// (this is how `synack`, which IR v1 has no variant for, survives), and anything else is re-emitted
 /// as `--<key>[=<value>]`.
+/// Escape-hatch flags whose value is a **contract with another component** rather than a strategy
+/// knob, and which the IR is therefore not allowed to set.
+///
+/// An imported strategy can carry any `--dpi-desync-*` flag through [`Technique::Unknown`], which is
+/// what the escape hatch is for. `--dpi-desync-fwmark` is the one that must not: `nfqws` marks every
+/// packet it injects with this bit, and the packet-steering rule excludes exactly that bit
+/// ([`crate::zapret::capture::DESYNC_MARK`], and the module docs there for why). A strategy that
+/// chose a different value would put the engine's own injections back into its own queue — the
+/// recursion the exclusion exists to prevent — and a strategy that chose `0` would be rejected by
+/// `nfqws` itself. The value is fixed by the capture side, so a strategy has nothing to say about it.
+///
+/// Such a flag is *reported* through `dropped` rather than passed through (the strategy still runs,
+/// exactly as written except for a flag that is not its business) and rather than refused (which
+/// would make an otherwise usable strategy unusable over a flag it does not need).
+const RESERVED_PASSTHROUGH_FLAGS: &[(&str, &str)] = &[(
+    "dpi-desync-fwmark",
+    "the packet-steering rule excludes the mark the engine sets on its own injected packets, so the \
+     value belongs to the capture side and not to a strategy",
+)];
+
 fn collect_unknown(
     flags: &mut ProfileArgv,
     key: &str,
@@ -1881,6 +1906,16 @@ fn collect_unknown(
                 ),
             );
         }
+        return;
+    }
+
+    // Checked before the pass-through below, because this key's value is not the strategy's to
+    // choose. Reported rather than emitted: see `RESERVED_PASSTHROUGH_FLAGS`.
+    if let Some((_, reason)) = RESERVED_PASSTHROUGH_FLAGS
+        .iter()
+        .find(|(flag, _)| *flag == key)
+    {
+        at.drop_field(report, op, format!("--{key} was dropped: {reason}"));
         return;
     }
 
@@ -3511,6 +3546,74 @@ mod tests {
             CompileTarget::NfqwsArgv,
         );
         assert!(report_text(&error).contains("--wssize"), "{error}");
+    }
+
+    #[test]
+    fn the_engine_is_never_told_to_use_a_different_fwmark() {
+        // The capture rule excludes the bit `nfqws` sets on its own injected packets
+        // (`zapret::capture::DESYNC_MARK`), so the rule and the engine have to agree on the value.
+        // Nothing in the IR sets it, and the one route that could — the `Unknown` escape hatch — is
+        // reported instead of passed through. If this test ever fails, read `capture.rs` first: the
+        // exclusion clause and the engine's mark are one decision, not two.
+        let spec = spec_of(vec![
+            Technique::Multisplit {
+                split_pos: vec!["1".to_owned()],
+                seqovl: None,
+                seqovl_pattern: None,
+                any_protocol: false,
+            },
+            Technique::Unknown {
+                key: "--dpi-desync-fwmark".to_owned(),
+                value: "0x100".to_owned(),
+            },
+        ]);
+        let CompiledZapretConfig::Argv(compiled) =
+            compile(&spec, CompileTarget::NfqwsArgv).expect("compile")
+        else {
+            panic!("expected an argv");
+        };
+        assert!(
+            !compiled
+                .argv
+                .iter()
+                .any(|arg| arg.to_string_lossy().contains("fwmark")),
+            "{:?}",
+            compiled.argv
+        );
+        // And not silently: a strategy that asked for a different mark has to be visible, because
+        // the alternative is a strategy that quietly runs with ours and a user who cannot tell.
+        assert_eq!(compiled.dropped.len(), 1, "{:?}", compiled.dropped);
+        assert!(
+            compiled.dropped[0].reason.contains("dpi-desync-fwmark"),
+            "{:?}",
+            compiled.dropped
+        );
+        // The rest of the strategy still runs — the drop is a report, not a refusal.
+        assert!(
+            compiled
+                .argv
+                .iter()
+                .any(|arg| arg.to_string_lossy() == "--dpi-desync=multisplit"),
+            "{:?}",
+            compiled.argv
+        );
+    }
+
+    #[test]
+    fn no_compiled_argv_ever_carries_the_fwmark_flag() {
+        // The IR has no first-class knob for it, so this holds for every strategy the corpus can
+        // produce. Asserted over both argv targets because `winws` reads the same flag name, and a
+        // second spelling would otherwise be a place the contract could be broken.
+        let spec = spec_of(vec![Technique::IpId {
+            mode: IpIdMode::Zero,
+        }]);
+        for target in [CompileTarget::NfqwsArgv, CompileTarget::WinwsArgv] {
+            let argv = argv_of(&spec, target);
+            assert!(
+                !argv.iter().any(|arg| arg.contains("fwmark")),
+                "{target:?}: {argv:?}"
+            );
+        }
     }
 
     // -----------------------------------------------------------------------------------------

@@ -26,10 +26,25 @@ pub fn map_key(mut k: KeyEvent, modal_active: bool) -> Option<Action> {
     if modal_active && k.code == KeyCode::F(2) {
         return Some(Action::Submit);
     }
-    if matches!(k.code, KeyCode::Enter)
-        && (k.modifiers.contains(KeyModifiers::SHIFT) || k.modifiers.contains(KeyModifiers::ALT))
-    {
+    // Enter's modifiers are split, and the split is the point: Shift+Enter resets the whole runtime
+    // and Alt+Enter keeps the AUX toggle. The AUX toggle loses nothing — `+` is its primary key and
+    // stays — while the destructive action gets a key that is adjacent to Enter without being it.
+    //
+    // Shift+Enter is only the *primary* reset key where the terminal reports the modifier, which by
+    // the note above is not most of them. There, the modifier is dropped and a plain Enter arrives,
+    // which means "switch Primary" — not destructive, but also not the reset the user asked for.
+    // That is why `\` below is not a convenience fallback: it is the half of the binding that always
+    // arrives, and both keys are in the footer for exactly this reason.
+    if k.code == KeyCode::Enter && k.modifiers.contains(KeyModifiers::SHIFT) {
+        return Some(Action::ResetRuntime);
+    }
+    if k.code == KeyCode::Enter && k.modifiers.contains(KeyModifiers::ALT) {
         return Some(Action::ToggleAux);
+    }
+    // Checked here rather than in the `match` below so that no later arm can ever shadow it: this is
+    // the binding that has to work in every terminal.
+    if k.code == KeyCode::Char('\\') {
+        return Some(Action::ResetRuntime);
     }
     match k.code {
         KeyCode::Char('?') => Some(Action::Help),
@@ -178,5 +193,59 @@ mod tests {
         let key = KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE);
         assert_eq!(map_key(key, true), Some(Action::Submit));
         assert_ne!(map_key(key, false), Some(Action::Submit));
+    }
+
+    #[test]
+    fn enter_modifiers_split_between_reset_and_aux() {
+        // Р1 of `zapret-aux-scoping-implementation-plan.md`: `Shift+Enter` became the reset key, so
+        // the AUX toggle had to keep `+` and `Alt+Enter` — otherwise it would have lost both of its
+        // keys to one decision. This is the regression guard for that trade, and it exists because
+        // the failure it prevents is silent: an AUX toggle with no key left still compiles.
+        let shift_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
+        assert_eq!(map_key(shift_enter, false), Some(Action::ResetRuntime));
+
+        // `\` is the half of the binding that always arrives. Most terminals drop the modifier on
+        // Enter and deliver a bare `Enter` (the note above), so in such a terminal this is the only
+        // reset key the user has — it is not a convenience alias.
+        let backslash = KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::NONE);
+        assert_eq!(map_key(backslash, false), Some(Action::ResetRuntime));
+
+        // The AUX toggle's two remaining keys, checked together so that "it still has one" cannot
+        // pass as "it is fine".
+        let alt_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT);
+        assert_eq!(map_key(alt_enter, false), Some(Action::ToggleAux));
+        let plus = KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE);
+        assert_eq!(map_key(plus, false), Some(Action::ToggleAux));
+
+        // A bare Enter is still the two-step select/connect toggle and it is *not* a reset. That is
+        // the whole point of the split: the most-pressed key in the interface must not be able to
+        // stop a plane, whatever the cursor is on.
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(map_key(enter, false), Some(Action::SelectConnect));
+        let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE);
+        assert_eq!(map_key(space, false), Some(Action::SelectConnect));
+    }
+
+    #[test]
+    fn both_reset_keys_are_in_the_footer_registry() {
+        // Handbook §15.12: one registry is the source for input handling, help and the footer. A key
+        // that exists only in `map_key` is invisible in the interface — and that matters most for
+        // `\`, because the terminal that needs it is exactly the one where `Shift+Enter` never
+        // arrives, so the user has no other way to learn it exists.
+        for label in ["shift+enter", "\\"] {
+            let binding = crate::action::BINDINGS
+                .iter()
+                .find(|binding| binding.key == label)
+                .unwrap_or_else(|| panic!("{label} is not in BINDINGS"));
+            assert_eq!(
+                binding.action,
+                Action::ResetRuntime,
+                "{label} is registered against the wrong action"
+            );
+            assert!(
+                binding.footer,
+                "{label} is registered but hidden from the footer"
+            );
+        }
     }
 }

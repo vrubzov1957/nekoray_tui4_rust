@@ -319,6 +319,16 @@ pub enum ModalState {
         target: BackendMode,
         uninstall_service: bool,
     },
+    /// The confirmation shown before the whole runtime is reset (`shift+enter` / `\`).
+    ///
+    /// Reset tears down every plane at once — Primary, the AUX set, TUN and the zapret raw tier — and
+    /// it sits one keystroke away from Enter, so it is confirmed rather than immediate. The body
+    /// names *what* will stop, counted at the moment the modal was raised: a prompt that asks
+    /// "reset everything?" without a subject is not a question the user can answer, and telling the
+    /// user what is about to change is the whole complaint this track comes from.
+    ResetRuntimeConfirm {
+        body: String,
+    },
     QuitRuntime,
     Error {
         message: String,

@@ -1178,16 +1178,19 @@ Preserve current NekoTUI semantics exactly:
 
 1. cursor row and persisted selected row are different concepts;
 2. first `Enter`/`Space` on a cursor different from persisted selection saves profile selection only and **does not change a running connection**;
-3. second `Enter`/`Space` when cursor row is already selected toggles connection:
-   - if it is the sole active Primary -> stop SOCKS/TUN runtime;
-   - otherwise -> make it the only Primary SOCKS connection, replacing AUX set;
+3. second `Enter`/`Space` when cursor row is already selected changes the **Primary role only**:
+   - if the cursor row is already the active Primary -> **no-op** with a notice; nothing is stopped;
+   - otherwise -> make it the Primary SOCKS connection, **preserving the AUX set**; the former Primary is **released** (dropped from the set, not demoted into an AUX slot), so the set never grows on a switch and no SOCKS port is handed to a server the user did not put there;
+   - **stopping every plane is no longer part of `Enter`.** Reset is a separate, explicitly confirmed action (`Shift+Enter` / `\`, see §9.4). The fall-through this replaces — `sole active Primary -> stop SOCKS/TUN runtime` — made the most-pressed key in the interface the one that tore down TUN, the zapret raw tier and every AUX connection;
 4. during selection save, repeated Enter on the same row may queue one connect-after-selection intent; Enter on another row reports the pending transition and does not create concurrent selection writes.
 
 This is a UX contract, not an incidental Go behavior.
 
 ### 9.4 AUX semantics
 
-`+` / Shift+Enter / Alt+Enter acts on **cursor**, not persisted selection.
+`+` / Alt+Enter acts on **cursor**, not persisted selection.
+
+`Shift+Enter` is **not** an AUX key. It is the primary "reset the whole runtime" key, and the AUX toggle was moved off it for exactly that reason; `\` is its twin for terminals that never report the modifier (see the modifier note in `neko-tui/src/input.rs`). Reset stops every plane at once — Primary, the AUX set, TUN and the zapret raw tier — so it is confirmed by a modal that **names what will stop**, counted when the key was pressed. Neither key is destructive when nothing is running: there the action is a notice, not a modal. Both keys are in the footer, because a terminal that drops the modifier would otherwise have no visible path to reset.
 
 - stopped runtime: cursor server starts as Primary; persisted selection is unchanged;
 - connected server: removes that connection;
@@ -2311,8 +2314,9 @@ Core map:
 | Tab | switch Servers/Log focus |
 | Up/Down, `k/j` | navigate |
 | PgUp/PgDn, Home/End | page/start/end |
-| Enter, Space | two-step select/connect toggle |
-| `+`, Shift+Enter, Alt+Enter | AUX toggle on cursor |
+| Enter, Space | two-step select/connect toggle (the second press changes the **Primary role only**) |
+| `+`, Alt+Enter | AUX toggle on cursor |
+| Shift+Enter, `\` | reset the whole runtime — every plane, confirmed |
 | Shift+1..9 / shifted punctuation | fixed AUX port |
 | `_` | LAN sharing toggle |
 | `a` | add servers |

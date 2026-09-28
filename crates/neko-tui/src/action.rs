@@ -33,6 +33,14 @@ pub enum Action {
     Graph,
     SystemProxy,
     Tun,
+    /// Tear down every plane at once — Primary, the AUX set, TUN and the zapret raw tier.
+    ///
+    /// This is the action plain `Enter` used to perform *as a side effect* in one case (a sole
+    /// active Primary, which fell through to `stop_runtime`), and that side effect is exactly what
+    /// made the most-pressed key in the interface destructive: the user asked to switch a server and
+    /// lost the AUX servers, the TUN and the zapret plane with it. Reset is now its own key and it
+    /// asks first.
+    ResetRuntime,
     /// Toggle the zapret raw tier (the `z` control, §4 of `zapret-open-work.md`).
     Zapret,
     Service,
@@ -106,6 +114,24 @@ pub const BINDINGS: &[Binding] = &[
         "select/connect",
         Action::SelectConnect,
         HotkeyContext::Servers,
+        true
+    ),
+    // Both reset keys are in the footer, and that is not redundancy: `shift+enter` is the one the
+    // user asked for and the one a terminal that speaks the modifier will report, while `\` is the
+    // one that arrives everywhere (see the modifier note in `input.rs`). Showing only the first
+    // would hide the binding from the terminals that need the second.
+    bind!(
+        "shift+enter",
+        "reset all",
+        Action::ResetRuntime,
+        HotkeyContext::Runtime,
+        true
+    ),
+    bind!(
+        "\\",
+        "reset all",
+        Action::ResetRuntime,
+        HotkeyContext::Runtime,
         true
     ),
     bind!("+", "AUX", Action::ToggleAux, HotkeyContext::Servers, true),
