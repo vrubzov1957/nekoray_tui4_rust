@@ -215,6 +215,27 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             );
         }
         ModalState::TunAuthorization { message } => frame.render_widget(Paragraph::new(format!("{message}\n\nThe normal daemon stays unprivileged; only the TUN sidecar/helper may elevate.\nEsc closes this message.")).block(block.title(" TUN authorization ")).wrap(Wrap { trim: false }), area),
+        ModalState::PlaneSwitch { enable_zapret } => {
+            // Both planes capture packets, so the switch is destructive to the other one. Say so
+            // plainly and name the one being stopped, which is the whole point of asking.
+            let (title, body) = if *enable_zapret {
+                (
+                    " Switch to zapret ",
+                    "Enabling the zapret raw tier stops the TUN connection first: TUN and the raw tier cannot capture the same packets at once.\n\nTUN will be disconnected, then a zapret strategy will be activated.",
+                )
+            } else {
+                (
+                    " Switch to TUN ",
+                    "Enabling TUN stops the zapret raw tier first: TUN and the raw tier cannot capture the same packets at once.\n\nThe active zapret strategy will be deactivated, then TUN will be enabled.",
+                )
+            };
+            frame.render_widget(
+                Paragraph::new(format!("{body}\n\nEnter / Ctrl+S  confirm\nEsc             cancel"))
+                    .block(block.title(title))
+                    .wrap(Wrap { trim: false }),
+                area,
+            );
+        }
         ModalState::BackendTransition { target, uninstall_service } => {
             let target_name = match target {
                 neko_domain::BackendMode::Embedded => "Temporary (embedded)",

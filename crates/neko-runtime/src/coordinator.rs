@@ -8,7 +8,7 @@ use crate::{
     xray::{RunningXray, XrayInfo, synthetic_socks_spec},
     zapret::{
         CompiledZapretConfig, HostEngine, ZapretEngineHealth, ZapretEngineResolver,
-        ZapretEngineSlot,
+        ZapretEngineSlot, ZapretPlacement,
     },
 };
 use neko_domain::{
@@ -71,6 +71,16 @@ enum Command {
     ZapretStop {
         reply: oneshot::Sender<Result<ZapretEngineSnapshot, PublicError>>,
     },
+    /// Take the raw tier down **and remove the daemon's launchd jobs** (handbook §12.3).
+    ///
+    /// Deliberately distinct from [`Command::ZapretStop`], which only clears the datapath. A
+    /// `ZapretStop` leaves the system job in place, and the job's `RunAtLoad`/`KeepAlive` plus its
+    /// baked-in `--strategy` bring the very same datapath back at the next boot — which is exactly
+    /// what "the daemon is still running" meant. This is the operation that means "I am done with
+    /// this installation".
+    ZapretTeardown {
+        reply: oneshot::Sender<Result<ZapretEngineSnapshot, PublicError>>,
+    },
 }
 
 #[derive(Debug)]
@@ -89,6 +99,10 @@ impl RuntimeManager {
         sing_box: SingBoxInfo,
         xray: Option<XrayInfo>,
         zapret_engines: ZapretEngineResolver,
+        // Where the raw-tier engine lives on the one platform that has a choice (D1): an embedded
+        // runtime's daemon is its child, a daemon runtime's is the installed service. Ignored off
+        // macOS, where the engine is always a child.
+        zapret_placement: ZapretPlacement,
         owner: RuntimeOwner,
         instance_id: InstanceId,
         socks_port: u16,
@@ -192,6 +206,7 @@ impl RuntimeManager {
                                     &paths,
                                     &mut zapret,
                                     &tun,
+                                    zapret_placement,
                                     strategy_id,
                                     config,
                                 )
@@ -218,14 +233,36 @@ impl RuntimeManager {
                             Command::ZapretStop { reply } => {
                                 let outcome = match zapret.as_mut() {
                                     Some(slot) => slot.stop().await,
-                                    // Stopping an engine that was never started is a success: a
-                                    // `Disable` after a crash must not become an error.
-                                    None => Ok(()),
+                                    // No slot in *this* process — but the daemon may still be
+                                    // steering, because on macOS it is a system service that
+                                    // outlives the process that activated a strategy. Send `stop`
+                                    // anyway: that is the whole point of a `Disable` after a crash
+                                    // or after a restart, and skipping it here was the reason
+                                    // `just zapret-stop` did nothing (RC-1).
+                                    None => stop_orphan_daemon().await,
                                 };
                                 plane = plane_after(zapret.as_ref(), ZapretEngineHealth::Stopped);
                                 if let Err(error) = &outcome {
                                     // A stop that failed may have left the engine running, so saying
                                     // `Stopped` would hide exactly the thing the caller has to act on.
+                                    plane = plane_after(
+                                        zapret.as_ref(),
+                                        ZapretEngineHealth::Failed { error: error.clone() },
+                                    );
+                                }
+                                refresh_zapret(&mut current, &primary, &tun, &aux, &plane);
+                                let _ = zapret_wtx.send(plane.snapshot.clone());
+                                let _ = wtx.send(current.clone());
+                                let _ = journal_tx.send(runtime_journal(instance_id, &primary, &tun, &aux, zapret.as_ref()));
+                                let _ = reply.send(outcome.map(|()| plane.snapshot.clone()));
+                            }
+                            Command::ZapretTeardown { reply } => {
+                                let outcome = zapret_teardown(zapret.as_mut(), &paths).await;
+                                plane = plane_after(zapret.as_ref(), ZapretEngineHealth::Stopped);
+                                if let Err(error) = &outcome {
+                                    // A teardown that failed may have left the daemon (or its job)
+                                    // in place, so saying `Stopped` would hide the one thing the
+                                    // caller has to act on.
                                     plane = plane_after(
                                         zapret.as_ref(),
                                         ZapretEngineHealth::Failed { error: error.clone() },
@@ -377,6 +414,26 @@ impl RuntimeHandle {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(Command::ZapretStop { reply: tx })
+            .await
+            .map_err(|_| PublicError::new(ErrorCode::RuntimeBusy, "runtime coordinator stopped"))?;
+        rx.await.map_err(|_| {
+            PublicError::new(ErrorCode::RuntimeBusy, "runtime coordinator dropped reply")
+        })?
+    }
+
+    /// Take the raw tier down and remove the daemon's launchd jobs.
+    ///
+    /// Unlike [`Self::zapret_stop`], this removes the `RunAtLoad` job as well, so the datapath does
+    /// not come back at the next boot. Used by `nekotui zapret stop` (and therefore
+    /// `just zapret-stop`), not by the TUI toggle — the toggle means "pause", this means "uninstall".
+    ///
+    /// # Errors
+    ///
+    /// Only when a running engine cannot be reaped, or the privileged job removal fails.
+    pub async fn zapret_teardown(&self) -> Result<ZapretEngineSnapshot, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Command::ZapretTeardown { reply: tx })
             .await
             .map_err(|_| PublicError::new(ErrorCode::RuntimeBusy, "runtime coordinator stopped"))?;
         rx.await.map_err(|_| {
@@ -588,6 +645,142 @@ fn mutual_exclusion_error(exclusive: bool, tun_live: bool, raw_live: bool) -> Op
     )
 }
 
+/// Whether the raw-tier plane is occupying the packet path *right now*.
+///
+/// The in-memory [`ZapretPlane`] is per-process, but the macOS daemon is not: it is a system service
+/// that outlives the process which activated a strategy. A fresh process therefore has to ask the
+/// daemon rather than trust its own empty slot, or TUN starts on top of a datapath that is still
+/// steering — the state the user described as "включаем tun, а zapretd всё перехватывает" (RC-3).
+///
+/// On platforms whose engine is a child of this process the slot is the whole truth and no I/O
+/// happens: an engine we did not start cannot be running.
+async fn raw_tier_is_live(plane: &ZapretPlane) -> bool {
+    if plane.health.is_alive() {
+        return true;
+    }
+    daemon_datapath_running().await
+}
+
+/// Ask the macOS daemon whether its datapath is steering.
+///
+/// A `status` that cannot be read counts as *not* steering: an unreachable socket means there is
+/// nothing of ours on the packet path, and treating "I could not tell" as "it is live" would make
+/// an unanswered probe refuse every TUN start.
+#[cfg(target_os = "macos")]
+async fn daemon_datapath_running() -> bool {
+    let Ok(paths) = neko_platform::zapret_daemon::ZapretSystemPaths::resolve() else {
+        return false;
+    };
+    let client = crate::zapret::ZapretCtlClient::new(paths.socket_path);
+    client.status().await.is_ok_and(|status| status.running)
+}
+
+/// A platform whose engine is a child of this process has no daemon to ask.
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::unused_async)]
+async fn daemon_datapath_running() -> bool {
+    false
+}
+
+/// Send `stop` to a daemon this process has no in-memory slot for.
+///
+/// The daemon outlives the process, so every new CLI/TUI starts with `zapret == None` while the
+/// datapath may still be steering. Reading the slot was therefore exactly the wrong test for "is
+/// anything still running?": a fresh `nekotui zapret stop` saw `None`, returned success, and touched
+/// nothing (RC-1).
+///
+/// On platforms whose engine is a child process there is no orphan to talk to, so this is a no-op.
+#[cfg(target_os = "macos")]
+async fn stop_orphan_daemon() -> Result<(), PublicError> {
+    let paths = neko_platform::zapret_daemon::ZapretSystemPaths::resolve()?;
+    let client = crate::zapret::ZapretCtlClient::new(paths.socket_path);
+    match client.stop().await {
+        Ok(()) => Ok(()),
+        // Nothing is listening: there is no datapath to take down. The same success a `Disable`
+        // after a crash is.
+        Err(error) if error.code == ErrorCode::ZapretEngineUnavailable => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// A platform whose engine is a child of this process has no orphan daemon to stop.
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::unused_async)]
+async fn stop_orphan_daemon() -> Result<(), PublicError> {
+    Ok(())
+}
+
+/// Take the raw tier down *and* remove the daemon's launchd jobs, if any.
+async fn zapret_teardown(
+    slot: Option<&mut ZapretEngineSlot<HostEngine>>,
+    paths: &AppPaths,
+) -> Result<(), PublicError> {
+    if let Some(slot) = slot {
+        slot.stop().await?;
+    }
+    // Even with no slot, a daemon from a previous session may still be steering.
+    stop_orphan_daemon().await?;
+    remove_daemon_jobs(paths)
+}
+
+/// Remove our launchd jobs and their plists.
+///
+/// [`neko_platform::zapret_daemon::uninstall_steps`] was written for exactly this and, until now, was
+/// called by nothing outside its own tests — so `stop` left a `RunAtLoad` job and its 5-second guard
+/// behind, and the datapath came back at the next boot. Booting the job out sends `SIGTERM`, which
+/// makes the daemon run its own rollback and flush the anchor; removing the plist is what makes the
+/// state survive a reboot.
+#[cfg(target_os = "macos")]
+fn remove_daemon_jobs(paths: &AppPaths) -> Result<(), PublicError> {
+    let system = neko_platform::zapret_daemon::ZapretSystemPaths::resolve()?;
+    let steps = neko_platform::zapret_daemon::uninstall_steps(&system);
+    let commands = neko_platform::elevation::zapret_daemon_commands(
+        &steps,
+        &paths.runtime_dir,
+        "remove the zapret daemon",
+    )?;
+    for command in &commands {
+        run_privileged(command)?;
+    }
+    Ok(())
+}
+
+/// A platform with no system daemon has no job to remove.
+#[cfg(not(target_os = "macos"))]
+fn remove_daemon_jobs(_paths: &AppPaths) -> Result<(), PublicError> {
+    Ok(())
+}
+
+/// Run one privileged step to completion, reporting its own stderr on failure.
+#[cfg(target_os = "macos")]
+fn run_privileged(command: &neko_platform::elevation::ElevatedCommand) -> Result<(), PublicError> {
+    let output = std::process::Command::new(&command.program)
+        .args(&command.args)
+        .envs(&command.env)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| {
+            PublicError::new(
+                ErrorCode::ExternalProcessFailed,
+                "cannot run the privileged step that removes the zapret daemon",
+            )
+            .detail(format!("{}: {error}", command.program.display()))
+        })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(PublicError::new(
+        ErrorCode::ExternalProcessFailed,
+        "the privileged step that removes the zapret daemon failed",
+    )
+    .detail(format!(
+        "{} {}: {}",
+        command.program.display(),
+        command.args.join(" "),
+        String::from_utf8_lossy(&output.stderr).trim()
+    )))
+}
+
 /// Activate one compiled strategy on the raw-tier slot (handbook §9.3 steps 5-6).
 ///
 /// Steps 1-4 belong to the caller: it loaded the spec, resolved the platform tier and decided whether
@@ -605,6 +798,7 @@ async fn zapret_apply(
     paths: &AppPaths,
     slot: &mut Option<ZapretEngineSlot<HostEngine>>,
     tun: &Option<RunningSlot>,
+    placement: ZapretPlacement,
     strategy_id: ZapretStrategyId,
     config: CompiledZapretConfig,
 ) -> Result<ZapretEngineHealth, ZapretFailure> {
@@ -636,7 +830,7 @@ async fn zapret_apply(
         };
         let run_dir = paths.zapret_run_dir();
         let assets_dir = paths.zapret_assets_dir();
-        match HostEngine::new(&info, &paths.runtime_dir, run_dir, assets_dir) {
+        match HostEngine::new(&info, &paths.runtime_dir, run_dir, assets_dir, placement) {
             Ok(engine) => *slot = Some(ZapretEngineSlot::new(engine, info.kind)),
             Err(error) => return Err(ZapretFailure::from(error)),
         }
@@ -789,10 +983,18 @@ async fn apply(
     // plane is live by definition and the raw-tier engine is the question. Placed after `normalize`
     // so that a request which does not actually enable TUN (`socks_enabled == false` clears it) is
     // not refused for a conflict it never had.
+    // Asked only when TUN is actually being requested, so an ordinary SOCKS apply never opens the
+    // daemon's socket. The daemon's own state is the source of truth here, not `plane.health` — see
+    // [`raw_tier_is_live`].
+    let raw_tier_live = if desired.tun_enabled {
+        raw_tier_is_live(plane).await
+    } else {
+        false
+    };
     if let Some(error) = mutual_exclusion_error(
         tun_and_raw_tier_are_mutually_exclusive(),
         desired.tun_enabled,
-        plane.health.is_alive(),
+        raw_tier_live,
     ) {
         return Err(apply_failure(
             current, desired, error, primary, tun, aux, plane,
@@ -1547,6 +1749,22 @@ mod tests {
         // The permissive branch still exists in the predicate and must still behave, because a later
         // slice may take it again for a split-tunnel TUN (`--allow-vpn`/`--iface`).
         assert!(mutual_exclusion_error(false, true, true).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_live_plane_needs_no_daemon_probe_to_satisfy_the_exclusion() {
+        // When this process owns the engine there is nothing to ask over a socket: the in-memory
+        // plane short-circuits, and the answer must not depend on the daemon being installed. Only
+        // the `Stopped` case reaches the daemon, so only the live cases are asserted here (the
+        // stopped case would do real I/O on a machine that happens to have the daemon).
+        assert!(raw_tier_is_live(&plane(ZapretEngineHealth::Running)).await);
+        assert!(
+            raw_tier_is_live(&plane(ZapretEngineHealth::Degraded {
+                reason: "x".to_owned(),
+            }))
+            .await,
+            "a degraded engine still holds the packet path"
+        );
     }
 
     #[test]

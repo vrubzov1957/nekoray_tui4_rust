@@ -44,6 +44,21 @@
 //! [`engines::nfqws`] performs both steps as part of starting the process, so a strategy that
 //! activates successfully is one whose files are in place and whose packets are being steered.
 
+/// Where the raw-tier engine lives, on the one platform where that is a question.
+///
+/// Linux and Windows run `nfqws`/`winws` as children of whatever owns the runtime, so this changes
+/// nothing there and is accepted and ignored. Only macOS has a daemon, and only macOS distinguishes
+/// the two placements: see `docs/architecture/zapret-embed-tui-work-notes.md` §2.5 and D1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZapretPlacement {
+    /// The daemon is a **child of this process**: `zapretd --foreground`, app-owned paths, reaped on
+    /// stop and therefore gone when the TUI (or `nekotuid`) exits. The default.
+    Embed,
+    /// The daemon is the **installed system service**, driven over its control socket; installed only
+    /// by the explicit "Install service" action.
+    Service,
+}
+
 pub mod assets;
 pub mod capabilities;
 pub mod capture;

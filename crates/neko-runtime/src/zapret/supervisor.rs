@@ -804,6 +804,7 @@ mod tests {
             Path::new("/tmp"),
             PathBuf::from("/tmp/run"),
             PathBuf::from("/tmp/assets"),
+            crate::zapret::ZapretPlacement::Service,
         )
         .expect("this platform's own engine");
         assert_eq!(

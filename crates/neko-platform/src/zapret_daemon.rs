@@ -89,6 +89,14 @@ pub const GUARD_INTERVAL_SECS: u64 = 5;
 /// §9.5 says must not happen.
 pub const ANCHOR: &str = "nekotui-zapret";
 
+/// The pf anchor an **embedded** daemon owns (D1 / §2.5 of
+/// `docs/architecture/zapret-embed-tui-work-notes.md`).
+///
+/// Distinct from [`ANCHOR`] on purpose: the embed child is a short-lived, app-owned daemon, while
+/// [`ANCHOR`] belongs to the installed service. Two daemons sharing one anchor would flush each
+/// other's rules, and the flushes are exactly what the anchor is for.
+pub const EMBED_ANCHOR: &str = "nekotui-zapret-embed";
+
 /// Upstream's plist path. Its presence is a **foreign install marker** (§9.5) — informational, never
 /// a reason to refuse or to adopt.
 pub const UPSTREAM_PLIST: &str = "/Library/LaunchDaemons/io.zapretmac.zapretd.plist";
@@ -168,6 +176,38 @@ impl ZapretSystemPaths {
         })
     }
 
+    /// The app-owned locations an **embedded** daemon uses (D1 / §2.5).
+    ///
+    /// The embedded daemon is a child of the runtime owner (the TUI, or `nekotuid` on Linux and
+    /// Windows where there is no daemon at all), so it gets the caller's own writable directories and
+    /// [`EMBED_ANCHOR`] — never `/Library/Application Support` or `/var/run`, and no plist. Only
+    /// macOS reaches this constructor; on the other platforms the raw-tier engine is an ordinary
+    /// child process with no control socket.
+    #[must_use]
+    pub fn embedded(data_dir: PathBuf, socket_path: PathBuf) -> Self {
+        Self {
+            data_dir,
+            socket_path,
+            // Embeds install no job, so there is no plist. Empty rather than a plausible path so a
+            // caller that reads it by mistake fails loudly instead of touching a real file.
+            plist_path: PathBuf::new(),
+            label: LABEL,
+            anchor: EMBED_ANCHOR,
+        }
+    }
+
+    /// The app-owned locations an embedded daemon uses, derived from a raw runtime directory.
+    ///
+    /// This mirrors [`crate::AppPaths::zapret_embed_dir`]/[`crate::AppPaths::zapret_embed_socket`]
+    /// and exists so a caller that holds only the runtime directory (the engine constructor) can
+    /// build the same paths without threading `AppPaths` through. The two must agree; both derive
+    /// from `<runtime_dir>/zapret`.
+    #[must_use]
+    pub fn embedded_in(runtime_dir: &Path) -> Self {
+        let root = runtime_dir.join("zapret");
+        Self::embedded(root.join("daemon"), root.join("zapretd.sock"))
+    }
+
     /// The guard job's plist, next to ours and named after its label, which is what keeps
     /// `launchctl print` and the Login Items list readable.
     #[must_use]
@@ -233,6 +273,17 @@ impl DaemonStatus {
 #[must_use]
 pub fn status(paths: &ZapretSystemPaths) -> DaemonStatus {
     status_at(&paths.plist_path, &paths.socket_path)
+}
+
+/// Whether a listener is answering on `socket`, **independently of any plist**.
+///
+/// [`status`] cannot answer for an embedded daemon because there is no job definition to look at, so
+/// the embed path asks this directly. A refusal counts as alive (the socket is `0660 root:<group>`,
+/// so a caller outside the group is refused by the kernel before a byte is parsed); a stale or
+/// missing socket answers `false`.
+#[must_use]
+pub fn socket_is_listening(socket: &Path) -> bool {
+    socket_is_live(socket)
 }
 
 /// [`status`] over explicit paths, so the decision can be tested without touching the real system
@@ -973,6 +1024,43 @@ mod tests {
             DaemonStatus::Installed { running: true }
         );
         drop(listener);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_embedded_paths_set_owns_its_anchor_and_no_plist() {
+        // The embed child must not share the service's anchor (the two would flush each other's
+        // rules) and must carry no plist, because it installs no job.
+        let root = scratch("embed-paths");
+        let paths = ZapretSystemPaths::embedded(root.join("data"), root.join("zapretd.sock"));
+        assert_eq!(paths.anchor, EMBED_ANCHOR);
+        assert_ne!(
+            paths.anchor, ANCHOR,
+            "the embed anchor is not the service's"
+        );
+        assert!(
+            paths.plist_path.as_os_str().is_empty(),
+            "embeds install no job"
+        );
+        assert_eq!(paths.socket_path, root.join("zapretd.sock"));
+        assert_eq!(paths.data_dir, root.join("data"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn socket_liveness_is_independent_of_a_plist() {
+        // `status` cannot answer for an embedded daemon because it keys on the plist; this is the
+        // check the embed path uses instead.
+        let root = scratch("embed-listening");
+        let socket = root.join("zapretd.sock");
+        assert!(!socket_is_listening(&socket), "no socket file, no listener");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+        assert!(socket_is_listening(&socket));
+        drop(listener);
+        assert!(
+            !socket_is_listening(&socket),
+            "a stale socket file is not a listener"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

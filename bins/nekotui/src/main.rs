@@ -7,7 +7,9 @@ use neko_platform::{
     AppConfig, AppPaths, LogComponent, OwnerLock, ProcessIdentity, init_logging,
     owner_lock::OwnerKind,
 };
-use neko_runtime::{RuntimeManager, SingBoxResolver, XrayResolver, ZapretEngineResolver};
+use neko_runtime::{
+    RuntimeManager, SingBoxResolver, XrayResolver, ZapretEngineResolver, ZapretPlacement,
+};
 use neko_store::DbHandle;
 use serde::Deserialize;
 use std::{
@@ -282,13 +284,17 @@ async fn embedded(
         ZapretEngineResolver {
             install_root: install_root(),
             release_mode: false,
-        },
+        }, // An embedded runtime owns its raw tier: the daemon is this process's child and goes away
+        // with it (D1). A "background" engine would be exactly the always-on daemon the product is
+        // deliberately moving away from.
+        ZapretPlacement::Embed,
         RuntimeOwner::EmbeddedTui,
         instance,
         cfg.socks_port,
         cfg.controller_port,
         cfg.linux_tun_auto_redirect,
     );
+
     let app = AppService::new(
         AppServiceConfig {
             mode: BackendMode::Embedded,

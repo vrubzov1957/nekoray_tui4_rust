@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 neko-domain = { path = "../neko-domain" }
 neko-api = { path = "../neko-api" }
+neko-control = { path = "../neko-control" }
 neko-platform = { path = "../neko-platform" }
 crossterm.workspace = true
 ratatui.workspace = true

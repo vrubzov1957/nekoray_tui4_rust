@@ -33,6 +33,8 @@ pub enum Action {
     Graph,
     SystemProxy,
     Tun,
+    /// Toggle the zapret raw tier (the `z` control, §4 of `zapret-open-work.md`).
+    Zapret,
     Service,
     Engine,
     Autostart,
@@ -271,6 +273,13 @@ pub const BINDINGS: &[Binding] = &[
         true
     ),
     bind!("t", "TUN", Action::Tun, HotkeyContext::Runtime, true),
+    bind!(
+        "z",
+        "zapret raw tier",
+        Action::Zapret,
+        HotkeyContext::Runtime,
+        true
+    ),
     bind!(
         "d",
         "install/remove service",

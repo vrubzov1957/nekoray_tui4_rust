@@ -746,6 +746,128 @@ fn linux_tool(name: &str) -> Option<PathBuf> {
         })
 }
 
+/// The `sudo -n --` argv that runs `zapretd` in the **foreground** as an owned child.
+///
+/// This is the embed half of the macOS lifecycle (D1, and §2.5 of
+/// `docs/architecture/zapret-embed-tui-work-notes.md`): instead of installing a system
+/// `LaunchDaemon`, the runtime owner (the TUI, or `nekotuid`) spawns `zapretd --foreground` with
+/// **app-owned** `--data`/`--socket`/`--anchor` and reaps it on exit — exactly the shape the macOS
+/// TUN sidecar already uses.
+///
+/// Kept pure and separate from [`zapretd_foreground_command`] so the argv can be asserted without a
+/// password prompt, the same way [`wrap_daemon_step`] is split from [`zapret_daemon_commands`].
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::InvalidArgument`] when a path is relative, the anchor is not a bare name, or
+/// the strategy name looks like a path — all of which `zapretd` would refuse anyway, but after the
+/// password prompt rather than before it.
+#[cfg(target_os = "macos")]
+fn zapretd_foreground_args(
+    binary: &Path,
+    data_dir: &Path,
+    socket_path: &Path,
+    anchor: &str,
+    strategy: &str,
+) -> Result<Vec<String>, PublicError> {
+    if !binary.is_absolute() || !data_dir.is_absolute() || !socket_path.is_absolute() {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "the zapretd embed paths must be absolute",
+        ));
+    }
+    if anchor.is_empty() || anchor.contains(['/', '\\']) {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "the zapretd anchor must be a bare pf anchor name",
+        ));
+    }
+    crate::zapret_daemon::check_strategy_name(strategy)?;
+    Ok(vec![
+        "-n".to_owned(),
+        "--".to_owned(),
+        binary.display().to_string(),
+        "--foreground".to_owned(),
+        "--data".to_owned(),
+        data_dir.display().to_string(),
+        "--socket".to_owned(),
+        socket_path.display().to_string(),
+        "--anchor".to_owned(),
+        anchor.to_owned(),
+        "--strategy".to_owned(),
+        strategy.to_owned(),
+    ])
+}
+
+/// The privileged command that starts `zapretd` in the foreground (embed mode, macOS).
+///
+/// `zapretd` needs root for pf, the utun and `/dev/bpf`, so embed mode cannot avoid **one**
+/// authorization — it avoids the *service*: no plist, no `launchctl`, no `RunAtLoad`, nothing that
+/// survives the owning process. The caller spawns the returned command as a child and reaps it.
+///
+/// `readiness_timeout_secs` is `0`: readiness is the control socket coming up, which the engine
+/// waits for itself, not a TUN-style sidecar readiness the platform layer would poll.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::InvalidArgument`] for a relative `runtime_dir` or an unusable name, and
+/// [`ErrorCode::TunAuthorizationRequired`] when the authorization prompt is cancelled or denied.
+#[cfg(target_os = "macos")]
+pub fn zapretd_foreground_command(
+    binary: &Path,
+    data_dir: &Path,
+    socket_path: &Path,
+    anchor: &str,
+    strategy: &str,
+    runtime_dir: &Path,
+) -> Result<ElevatedCommand, PublicError> {
+    if !runtime_dir.is_absolute() {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "the runtime directory path must be absolute",
+        ));
+    }
+    let args = zapretd_foreground_args(binary, data_dir, socket_path, anchor, strategy)?;
+    let sudo = PathBuf::from("/usr/bin/sudo");
+    if !sudo.is_file() {
+        return Err(PublicError::new(
+            ErrorCode::TunAuthorizationRequired,
+            "starting the zapret raw tier in the foreground requires /usr/bin/sudo",
+        ));
+    }
+    authorize_macos_sudo(runtime_dir, "start the zapret raw tier")?;
+    Ok(ElevatedCommand {
+        program: sudo,
+        args,
+        env: BTreeMap::new(),
+        readiness_timeout_secs: 0,
+        process_privileged: true,
+    })
+}
+
+/// Off macOS the raw-tier engine is not a daemon, so there is no foreground daemon to start.
+///
+/// Defined on every platform so the engine supervisor compiles everywhere and the platform
+/// difference stays at the elevation boundary, the same way [`zapret_daemon_commands`] does.
+///
+/// # Errors
+///
+/// Always [`ErrorCode::UnsupportedEnvironment`].
+#[cfg(not(target_os = "macos"))]
+pub fn zapretd_foreground_command(
+    _binary: &Path,
+    _data_dir: &Path,
+    _socket_path: &Path,
+    _anchor: &str,
+    _strategy: &str,
+    _runtime_dir: &Path,
+) -> Result<ElevatedCommand, PublicError> {
+    Err(PublicError::new(
+        ErrorCode::UnsupportedEnvironment,
+        "the zapretd foreground daemon exists only on macOS; this platform runs its own raw-tier binary as a child",
+    ))
+}
+
 #[cfg(target_os = "macos")]
 fn start_macos_sudo_keepalive_once() {
     use std::sync::OnceLock;
@@ -1015,6 +1137,63 @@ mod macos_tests {
     fn a_relative_runtime_directory_is_refused_before_the_password_prompt() {
         let steps = vec![step("bootstrap", "/bin/launchctl", &["bootstrap"])];
         let error = zapret_daemon_commands(&steps, Path::new("relative"), "install the daemon")
+            .expect_err("must refuse");
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn the_foreground_argv_is_ours_and_carries_the_app_owned_locations() {
+        // The embed contract in one assertion: `--foreground` (not a launchd job), and `--data`,
+        // `--socket`, `--anchor` all pointing at our own directories rather than the system ones.
+        let args = zapretd_foreground_args(
+            Path::new("/opt/nekotui/bin/zapretd"),
+            Path::new("/home/u/.nekotui/zapretd-data"),
+            Path::new("/home/u/.nekotui/zapretd.sock"),
+            "nekotui-zapret-embed",
+            "nekotui-active",
+        )
+        .expect("a usable argv");
+        assert_eq!(
+            args[0], "-n",
+            "non-interactive: the caller has already authorized"
+        );
+        assert_eq!(args[1], "--");
+        assert_eq!(args[2], "/opt/nekotui/bin/zapretd");
+        assert!(args.iter().any(|a| a == "--foreground"));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--data", "/home/u/.nekotui/zapretd-data"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--socket", "/home/u/.nekotui/zapretd.sock"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--anchor", "nekotui-zapret-embed"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--strategy", "nekotui-active"])
+        );
+    }
+
+    #[test]
+    fn an_unusable_embed_name_is_refused_before_the_password_prompt() {
+        let binary = Path::new("/opt/nekotui/bin/zapretd");
+        let data = Path::new("/data");
+        let socket = Path::new("/data/zapretd.sock");
+        // A strategy that looks like a path is what `zapretd` itself refuses; catching it here means
+        // the user is not asked for a password for a command that cannot work.
+        for strategy in ["../evil", "/etc/passwd", "a/b", ""] {
+            let error = zapretd_foreground_args(binary, data, socket, "anchor", strategy)
+                .expect_err("must refuse");
+            assert_eq!(error.code, ErrorCode::InvalidArgument, "{strategy:?}");
+        }
+        let error =
+            zapretd_foreground_args(binary, data, socket, "a/b", "ok").expect_err("must refuse");
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        let error = zapretd_foreground_args(Path::new("zapretd"), data, socket, "anchor", "ok")
             .expect_err("must refuse");
         assert_eq!(error.code, ErrorCode::InvalidArgument);
     }

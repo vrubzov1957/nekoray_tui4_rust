@@ -73,6 +73,7 @@ pub fn map_key(mut k: KeyEvent, modal_active: bool) -> Option<Action> {
         KeyCode::Char('g') => Some(Action::Graph),
         KeyCode::Char('o') => Some(Action::SystemProxy),
         KeyCode::Char('t') => Some(Action::Tun),
+        KeyCode::Char('z') => Some(Action::Zapret),
         KeyCode::Char('d') => Some(Action::Service),
         KeyCode::Char('b') => Some(Action::Engine),
         KeyCode::Char('A') => Some(Action::Autostart),

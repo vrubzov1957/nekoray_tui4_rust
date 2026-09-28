@@ -260,6 +260,7 @@ fn is_backend_action(action: Action) -> bool {
             | Action::DropUnavailable
             | Action::SystemProxy
             | Action::Tun
+            | Action::Zapret
             | Action::Service
             | Action::Engine
             | Action::Autostart
@@ -270,6 +271,21 @@ fn is_backend_action(action: Action) -> bool {
             | Action::RefreshSubscription
             | Action::RefreshAll
     )
+}
+
+/// Load the zapret catalog and engine snapshot, best-effort.
+///
+/// Both reads are non-fatal: a machine with no engine, or a transient API failure, must not stop the
+/// `z` control from at least reporting what it can. The catalog is what supplies a strategy for the
+/// toggle (`z` has no selection of its own until the virtual group exists); the snapshot decides
+/// which way the toggle goes and what the flash says.
+fn refresh_zapret_state(client: &Client, rt: &tokio::runtime::Handle, state: &mut UiState) {
+    if let Ok(catalog) = rt.block_on(client.zapret_catalog()) {
+        state.zapret_catalog = catalog;
+    }
+    if let Ok(snapshot) = rt.block_on(client.zapret_engine()) {
+        state.zapret = snapshot;
+    }
 }
 
 fn perform_action(
@@ -486,6 +502,15 @@ fn perform_action(
             });
         }
         Action::Tun => {
+            // Enabling TUN while the zapret raw tier is live would start a second packet plane on
+            // top of one that is already steering (§1 п.11). Ask first: the modal stops zapret and
+            // then enables TUN, or does nothing on Esc.
+            if !state.tun_active() && state.zapret_active() {
+                state.modal = Some(ModalState::PlaneSwitch {
+                    enable_zapret: false,
+                });
+                return Ok(());
+            }
             let runtime = rt.block_on(client.toggle_tun())?;
             state.replace_runtime(runtime);
             state.set_flash(if state.tun_active() {
@@ -493,6 +518,30 @@ fn perform_action(
             } else {
                 "TUN disabled".into()
             });
+        }
+        Action::Zapret => {
+            refresh_zapret_state(client, rt, state);
+            if state.zapret_active() {
+                let snapshot = rt.block_on(client.zapret_disable())?;
+                state.zapret = snapshot;
+                state.set_flash("zapret disabled".into());
+            } else if state.tun_active() {
+                // The same conflict from the other side: TUN is steering, so confirm the switch.
+                state.modal = Some(ModalState::PlaneSwitch {
+                    enable_zapret: true,
+                });
+            } else {
+                let Some(selector) = state.active_zapret_selector() else {
+                    state.set_notice(
+                        "no zapret strategies installed; import one with `nekotui zapret import`"
+                            .to_owned(),
+                    );
+                    return Ok(());
+                };
+                let outcome = rt.block_on(client.zapret_enable(&selector))?;
+                state.zapret = outcome.snapshot;
+                state.set_flash("zapret enabled".into());
+            }
         }
         Action::Service => {
             let current = rt.block_on(client.service_status())?;
@@ -1270,6 +1319,36 @@ fn handle_modal_key(
             rt.block_on(client.delete_server(group, server, state.catalog.revision))?;
             reload_current(client, rt, state)?;
             state.set_flash("server deleted".into());
+        }
+        ModalState::PlaneSwitch { enable_zapret } if submit || key.code == KeyCode::Enter => {
+            if *enable_zapret {
+                // TUN is live (that is why this modal exists): stop it, then start the raw tier.
+                if state.tun_active() {
+                    let runtime = rt.block_on(client.toggle_tun())?;
+                    state.replace_runtime(runtime);
+                }
+                refresh_zapret_state(client, rt, state);
+                if let Some(selector) = state.active_zapret_selector() {
+                    let outcome = rt.block_on(client.zapret_enable(&selector))?;
+                    state.zapret = outcome.snapshot;
+                    state.set_flash("zapret enabled · TUN stopped".into());
+                } else {
+                    state.set_notice(
+                        "no zapret strategies installed; import one with `nekotui zapret import`"
+                            .to_owned(),
+                    );
+                }
+            } else {
+                // The raw tier is live: stop it, then bring TUN up.
+                if state.zapret_active() {
+                    let snapshot = rt.block_on(client.zapret_disable())?;
+                    state.zapret = snapshot;
+                }
+                let runtime = rt.block_on(client.toggle_tun())?;
+                state.replace_runtime(runtime);
+                state.set_flash("TUN enabled · zapret stopped".into());
+            }
+            return Ok(true);
         }
         ModalState::BackendTransition {
             target,

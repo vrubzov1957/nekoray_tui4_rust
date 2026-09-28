@@ -168,6 +168,10 @@ enum ControlKind {
     /// An installed-state readout (`Service`, `Engine`). Its text follows the header mode colour,
     /// because it describes how the mode is being served rather than which mode is selected.
     Status,
+    /// The zapret raw-tier toggle (`Zapret`). A toggle in every respect except colour: it is a
+    /// second packet plane rather than the proxy mode, so an active one is always purple instead of
+    /// borrowing the header's SOCKS/TUN/system-proxy accent (`zapret-open-work.md` §4).
+    Zapret,
 }
 
 impl HeaderMode {
@@ -180,18 +184,23 @@ impl HeaderMode {
                 let accent = self.active_accent(kind);
                 (accent, accent)
             }
-            (ControlKind::Toggle, false) => (theme::HEADER_MUTED, theme::HEADER_TEXT),
+            (ControlKind::Toggle | ControlKind::Zapret, false) => {
+                (theme::HEADER_MUTED, theme::HEADER_TEXT)
+            }
             (ControlKind::Status, false) => (theme::MUTED, theme::MUTED),
         }
     }
 
     /// Colour of an active control. `Service`/`Engine` read as "running" in green on the neutral
     /// gray header, where the header itself has no mode colour; a toggle can only be active while
-    /// its own mode owns the header, but keeps a white fallback rather than a gray accent.
+    /// its own mode owns the header, but keeps a white fallback rather than a gray accent. `Zapret`
+    /// is purple whatever the mode, because it is its own packet plane rather than a way of serving
+    /// the current one.
     fn active_accent(self, kind: ControlKind) -> Color {
         match (self.neutral, kind) {
             (true, ControlKind::Status) => theme::GREEN,
             (true, ControlKind::Toggle) => theme::HEADER_TEXT,
+            (_, ControlKind::Zapret) => theme::PURPLE,
             (false, _) => self.accent,
         }
     }
@@ -247,9 +256,14 @@ fn header_mode(state: &UiState) -> HeaderMode {
 /// row scans uniformly, and the colour is decided by `HeaderMode` rather than per button. The
 /// arguments are the owning `UiState` predicates rather than the state itself, which keeps the
 /// label/active contract unit-testable without a full bootstrap fixture.
+// The owning `UiState` predicates are passed as plain bools on purpose: it keeps the label/active
+// contract unit-testable without a full bootstrap fixture, and a bundle struct would only move the
+// same four fields one level down.
+#[allow(clippy::fn_params_excessive_bools)]
 fn runtime_buttons(
     system_proxy_active: bool,
     tun_active: bool,
+    zapret_active: bool,
     service_installed: bool,
     backend: neko_domain::BackendMode,
 ) -> Vec<(&'static str, String, bool, ControlKind)> {
@@ -261,6 +275,7 @@ fn runtime_buttons(
             ControlKind::Toggle,
         ),
         ("t", "TUN".to_owned(), tun_active, ControlKind::Toggle),
+        ("z", "Zapret".to_owned(), zapret_active, ControlKind::Zapret),
         (
             "d",
             if service_installed {
@@ -322,6 +337,7 @@ fn header_line(
     let runtime_buttons = runtime_buttons(
         state.system_proxy_active(),
         state.tun_active(),
+        state.zapret_active(),
         state.service.installed,
         state.mode,
     );
@@ -876,38 +892,42 @@ mod tests {
     /// labels are also asserted by `scripts/verify-static.py`, which greps this file.
     #[test]
     fn runtime_controls_share_one_bracketed_label_shape() {
-        let installed = runtime_buttons(false, false, true, BackendMode::Daemon);
+        let installed = runtime_buttons(false, false, false, true, BackendMode::Daemon);
         assert_eq!(
             labels(&installed),
             [
                 "System SOCKS",
                 "TUN",
+                "Zapret",
                 "Service: [installed]",
                 "Engine: [background]"
             ]
         );
 
-        let temporary = runtime_buttons(true, true, true, BackendMode::Embedded);
+        let temporary = runtime_buttons(true, true, true, true, BackendMode::Embedded);
         assert_eq!(
             labels(&temporary),
             [
                 "System SOCKS",
                 "TUN",
+                "Zapret",
                 "Service: [installed]",
                 "Engine: [temporary]"
             ]
         );
         assert!(temporary[0].2, "the system-proxy flag is passed through");
         assert!(temporary[1].2, "the TUN flag is passed through");
+        assert!(temporary[2].2, "the zapret flag is passed through");
+        assert_eq!(temporary[2].0, "z", "the zapret control is bound to z");
     }
 
     /// `Engine` is a property of an installed service: without one there is no engine to name.
     #[test]
     fn engine_control_only_exists_while_the_service_is_installed() {
-        let absent = runtime_buttons(false, false, false, BackendMode::Embedded);
+        let absent = runtime_buttons(false, false, false, false, BackendMode::Embedded);
         assert_eq!(
             labels(&absent),
-            ["System SOCKS", "TUN", "Service: [not installed]"]
+            ["System SOCKS", "TUN", "Zapret", "Service: [not installed]"]
         );
         assert!(absent.iter().all(|(key, _, _, _)| *key != "b"));
     }

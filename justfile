@@ -102,8 +102,9 @@ zapret-list:
 zapret-enable strategy:
     NEKOTUI_HOME=target/dev-home {{zapret_cli_env}} cargo run -p nekotui --locked -- zapret enable "{{strategy}}" --no-wait
 
-# Take the raw tier down. Safe when nothing was running, so it is the right first move when a previous
-# run left the engine up. Spawns the runtime, so it needs the proxy binaries too.
+# Take the raw tier down AND remove the macOS launchd daemon (both jobs + plists), so the datapath
+# cannot come back at the next boot. Safe when nothing was running, so it is the right first move
+# when a previous run left the engine up. Spawns the runtime, so it needs the proxy binaries too.
 zapret-stop:
     NEKOTUI_HOME=target/dev-home {{zapret_cli_env}} cargo run -p nekotui --locked -- zapret stop
 

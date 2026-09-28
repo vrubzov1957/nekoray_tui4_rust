@@ -95,6 +95,9 @@ mod linux {
             runtime_dir: &Path,
             run_dir: PathBuf,
             assets_dir: PathBuf,
+            // Linux has no daemon: `nfqws` is always a child of the runtime owner, so embed and
+            // service are the same thing here and the placement is accepted and ignored.
+            _placement: crate::zapret::ZapretPlacement,
         ) -> Result<Self, PublicError> {
             if let Some(error) = info.unavailable_error() {
                 return Err(error);
@@ -184,6 +187,7 @@ mod macos {
             runtime_dir: &Path,
             run_dir: PathBuf,
             assets_dir: PathBuf,
+            placement: crate::zapret::ZapretPlacement,
         ) -> Result<Self, PublicError> {
             if let Some(error) = info.unavailable_error() {
                 return Err(error);
@@ -197,9 +201,24 @@ mod macos {
                     ),
                 ));
             }
-            let paths = ZapretSystemPaths::resolve()?;
+            // Embed mode never touches the fixed system locations (D1): the daemon is this process's
+            // child, so its `--data`/`--socket` are app-owned, under the runtime directory this
+            // process already owns.
+            let paths = match placement {
+                crate::zapret::ZapretPlacement::Embed => {
+                    ZapretSystemPaths::embedded_in(runtime_dir)
+                }
+                crate::zapret::ZapretPlacement::Service => ZapretSystemPaths::resolve()?,
+            };
             Ok(Self {
-                inner: ZapretdEngine::new(&info.path, runtime_dir, run_dir, assets_dir, paths)?,
+                inner: ZapretdEngine::new(
+                    &info.path,
+                    runtime_dir,
+                    run_dir,
+                    assets_dir,
+                    paths,
+                    placement,
+                )?,
             })
         }
 
@@ -265,6 +284,7 @@ mod pending {
             _runtime_dir: &Path,
             _run_dir: PathBuf,
             _assets_dir: PathBuf,
+            _placement: crate::zapret::ZapretPlacement,
         ) -> Result<Self, PublicError> {
             let step = if cfg!(windows) {
                 "the Windows raw-tier engine (`winws.exe`) arrives in bootstrap step Z5"
@@ -335,6 +355,7 @@ mod pending {
                 &PathBuf::from("/tmp"),
                 PathBuf::from("/tmp/run"),
                 PathBuf::from("/tmp/assets"),
+                crate::zapret::ZapretPlacement::Service,
             )
             .expect_err("this platform has no engine yet");
             assert_eq!(error.code, ErrorCode::ZapretEngineUnavailable);
@@ -400,6 +421,7 @@ mod tests {
             std::path::Path::new("/tmp"),
             PathBuf::from("/tmp/run"),
             PathBuf::from("/tmp/assets"),
+            crate::zapret::ZapretPlacement::Service,
         )
     }
 
@@ -459,6 +481,26 @@ mod tests {
         assert_eq!(
             engine.socket_path(),
             std::path::Path::new("/var/run/nekotui-zapretd.sock")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_macos_embed_engine_drives_an_app_owned_socket_not_the_system_one() {
+        // D1: embed mode is a child with app-owned paths, so its socket must be under the runtime
+        // directory this process owns and must NOT be the service's `/var/run` socket. Sharing the
+        // socket would make an embedded daemon and an installed service talk to each other.
+        let engine = HostEngine::new(
+            &usable(RawEngineKind::Zapretd),
+            std::path::Path::new("/home/u/.nekotui"),
+            PathBuf::from("/home/u/.nekotui/run"),
+            PathBuf::from("/home/u/.nekotui/assets"),
+            crate::zapret::ZapretPlacement::Embed,
+        )
+        .expect("an embed engine");
+        assert_eq!(
+            engine.socket_path(),
+            std::path::Path::new("/home/u/.nekotui/zapret/zapretd.sock")
         );
     }
 

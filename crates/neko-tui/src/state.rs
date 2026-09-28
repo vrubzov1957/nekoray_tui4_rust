@@ -2,7 +2,8 @@ use neko_domain::{
     AppliedConnection, BackendMode, GroupId, GroupSummary, Profile, ProfileId, ProfileMode,
     PublicLogEntry, RuleAction, RuleId, RuleKind, RuntimeFlowSummary, RuntimeSlot, RuntimeSnapshot,
     RuntimeStatus, ServerId, ServerSummary, ServiceSnapshot, SourceKind, SplitRule, StatusSnapshot,
-    Subscription, SystemProxyStatus, TrafficPoint,
+    Subscription, SystemProxyStatus, TrafficPoint, ZapretEngineSnapshot, ZapretEngineStatus,
+    ZapretStrategySummary,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -294,6 +295,14 @@ pub enum ModalState {
     TunAuthorization {
         message: String,
     },
+    /// The confirmation shown before switching between the zapret raw tier and the TUN plane.
+    ///
+    /// Both planes steer packets and cannot run together (§1 п.11), so the switch is destructive
+    /// to the other plane: confirm means "stop the other one and start this one", `Esc` means
+    /// "do nothing". `enable_zapret` names which plane the user asked for.
+    PlaneSwitch {
+        enable_zapret: bool,
+    },
     BackendTransition {
         target: BackendMode,
         uninstall_service: bool,
@@ -325,6 +334,13 @@ pub struct UiState {
     pub sort: ServerSort,
     pub selected_id: Option<ServerId>,
     pub runtime: RuntimeSnapshot,
+    /// The zapret engine's own last report. Kept beside `runtime` because the button's lit state is
+    /// `runtime.applied.slots.zapret`, which a `zapret_engine` refresh augments with the strategy id
+    /// and last error.
+    pub zapret: ZapretEngineSnapshot,
+    /// The zapret catalog, loaded lazily. Needed to pick a strategy for the `z` toggle, because that
+    /// button has no selection of its own until the virtual group exists (§4.2).
+    pub zapret_catalog: neko_control::ZapretCatalog,
     pub logs: Vec<PublicLogEntry>,
     pub log_scroll: usize,
     pub log_follow: bool,
@@ -366,6 +382,8 @@ impl UiState {
             sort: ServerSort::Original,
             selected_id: b.status.selected_primary_server_id,
             runtime: b.status.runtime,
+            zapret: ZapretEngineSnapshot::default(),
+            zapret_catalog: neko_control::ZapretCatalog::default(),
             logs: b.log_tail,
             log_scroll: 0,
             log_follow: true,
@@ -493,6 +511,34 @@ impl UiState {
     #[must_use]
     pub fn tun_active(&self) -> bool {
         self.primary_active() && runtime_slot_ready(&self.runtime, RuntimeSlot::Tun)
+    }
+
+    /// Whether the zapret raw tier is live.
+    ///
+    /// Derived from the observed slot, like [`Self::tun_active`]: the raw tier owns no socket and no
+    /// proxy connection, so it is the slot and nothing else that says whether it is steering.
+    #[must_use]
+    pub fn zapret_active(&self) -> bool {
+        // Both sources are consulted because they answer different questions: the observed slot is
+        // "the runtime is steering traffic" and the snapshot is "the engine says it is running". A
+        // daemon left live by a previous session shows up in the snapshot before the runtime slot
+        // catches up, and the toggle must see it either way.
+        runtime_slot_ready(&self.runtime, RuntimeSlot::Zapret)
+            || self.zapret.status == ZapretEngineStatus::Running
+    }
+
+    /// The strategy the `z` toggle would activate: the persisted active one, else the first.
+    ///
+    /// `None` means the catalog is empty — a legitimate state (nothing imported yet) that the
+    /// toggle reports rather than guessing at.
+    #[must_use]
+    pub fn active_zapret_selector(&self) -> Option<String> {
+        let strategies = self.zapret_catalog.strategies();
+        strategies
+            .iter()
+            .find(|strategy| strategy.active)
+            .or_else(|| strategies.first())
+            .map(|strategy: &&ZapretStrategySummary| strategy.id.to_string())
     }
 
     #[must_use]

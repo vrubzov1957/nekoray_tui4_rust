@@ -200,6 +200,26 @@ impl AppPaths {
     pub fn zapret_run_dir(&self) -> PathBuf {
         self.runtime_dir.join("zapret")
     }
+
+    /// The **embedded** raw-tier daemon's data directory (D1 / §2.5 of the notes).
+    ///
+    /// App-owned and writable, unlike the installed service's root-owned
+    /// `/Library/Application Support/NekoTUI-Zapret`: the embedded daemon is an ordinary child of the
+    /// runtime owner, so its `--data` has to be somewhere this process can create.
+    #[must_use]
+    pub fn zapret_embed_dir(&self) -> PathBuf {
+        self.zapret_run_dir().join("daemon")
+    }
+
+    /// The embedded daemon's control socket, beside its data directory under [`Self::runtime_dir`].
+    ///
+    /// Under `runtime_dir` rather than `/var/run` because it is per-installation and derived: losing
+    /// it costs nothing, and the `0660` permissions the daemon applies to it are the daemon's
+    /// business, not this path's.
+    #[must_use]
+    pub fn zapret_embed_socket(&self) -> PathBuf {
+        self.zapret_run_dir().join("zapretd.sock")
+    }
 }
 
 #[cfg(unix)]

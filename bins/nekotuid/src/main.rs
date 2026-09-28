@@ -7,7 +7,9 @@ use neko_platform::{
     AppConfig, AppPaths, LogComponent, OwnerLock, ProcessIdentity, init_logging,
     owner_lock::OwnerKind,
 };
-use neko_runtime::{RuntimeManager, SingBoxResolver, XrayResolver, ZapretEngineResolver};
+use neko_runtime::{
+    RuntimeManager, SingBoxResolver, XrayResolver, ZapretEngineResolver, ZapretPlacement,
+};
 use neko_store::DbHandle;
 use serde::Serialize;
 use std::{
@@ -120,6 +122,10 @@ async fn run(addr: SocketAddr) -> Result<()> {
             install_root: install_root(),
             release_mode: false,
         },
+        // The daemon runtime is the one that must survive the UI, so on macOS its raw tier is the
+        // installed system service (D1); off macOS the placement is ignored and the engine is this
+        // process's child, which is already the whole lifecycle there.
+        ZapretPlacement::Service,
         RuntimeOwner::Daemon,
         instance,
         cfg.socks_port,

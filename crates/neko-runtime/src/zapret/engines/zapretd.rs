@@ -71,7 +71,8 @@
 
 use crate::zapret::{
     CompiledToml, CompiledZapretConfig, ZapretCtlClient, ZapretEngineHealth,
-    ZapretEngineSupervisor, ZapretdStatus, ZapretdUse, assets, compiler::rebase_assets,
+    ZapretEngineSupervisor, ZapretPlacement, ZapretdStatus, ZapretdUse, assets,
+    compiler::rebase_assets,
 };
 use neko_domain::{ErrorCode, PublicError};
 use neko_platform::{
@@ -106,6 +107,9 @@ const BOOTSTRAP_GRACE: Duration = Duration::from_secs(10);
 /// How often the socket is re-checked during [`BOOTSTRAP_GRACE`].
 const BOOTSTRAP_POLL: Duration = Duration::from_millis(250);
 
+/// How long an embedded `zapretd` gets to exit after `SIGTERM` before it is killed outright.
+const CHILD_REAP_WAIT: Duration = Duration::from_secs(3);
+
 /// A supervised `zapretd` daemon.
 #[derive(Debug)]
 pub struct ZapretdEngine {
@@ -123,10 +127,16 @@ pub struct ZapretdEngine {
     run_dir: PathBuf,
     /// The content-addressed store the assets are read from, `AppPaths::zapret_assets_dir()`.
     assets_dir: PathBuf,
-    /// The daemon's fixed system locations.
+    /// The daemon's locations: the fixed system paths in [`ZapretPlacement::Service`], or the
+    /// app-owned ones in [`ZapretPlacement::Embed`].
     paths: ZapretSystemPaths,
+    /// Whether the daemon is this process's child or the installed system service (D1).
+    placement: ZapretPlacement,
     /// The control socket.
     client: ZapretCtlClient,
+    /// The foreground child, in [`ZapretPlacement::Embed`] only. `None` in service mode, where there
+    /// is no child to hold — the daemon is launchd's.
+    child: Option<tokio::process::Child>,
     /// What we activated, if anything. `None` means this supervisor never got a strategy live.
     active: Option<Active>,
 }
@@ -161,6 +171,7 @@ impl ZapretdEngine {
         run_dir: impl Into<PathBuf>,
         assets_dir: impl Into<PathBuf>,
         paths: ZapretSystemPaths,
+        placement: ZapretPlacement,
     ) -> Result<Self, PublicError> {
         let binary = binary.into();
         if !binary.is_absolute() {
@@ -176,6 +187,8 @@ impl ZapretdEngine {
             run_dir: run_dir.into(),
             assets_dir: assets_dir.into(),
             paths,
+            placement,
+            child: None,
             client,
             active: None,
         })
@@ -207,7 +220,10 @@ impl ZapretdEngine {
         }
         let document = zapretd_document(&config)?;
         let staged = self.stage(document)?;
-        self.ensure_daemon(&staged).await?;
+        match self.placement {
+            ZapretPlacement::Service => self.ensure_daemon(&staged).await?,
+            ZapretPlacement::Embed => self.start_embedded(&staged).await?,
+        }
 
         // The authorization is spent. From here a failure leaves an installed document and a loaded
         // job, which is a state the next attempt can recover from without a second prompt.
@@ -241,6 +257,57 @@ impl ZapretdEngine {
             binary_matches,
         });
         Ok(())
+    }
+
+    /// Start the daemon as an owned foreground child (embed mode).
+    ///
+    /// Unlike [`Self::ensure_daemon`] nothing here crosses the privilege boundary for the
+    /// *document*: the data directory belongs to this process, so the strategy is written directly.
+    /// The only authorization is the one [`elevation::zapretd_foreground_command`] takes to run the
+    /// root `zapretd` itself.
+    async fn start_embedded(&mut self, staged: &Staged) -> Result<(), PublicError> {
+        let bytes = std::fs::read(&staged.staged).map_err(|error| {
+            PublicError::new(
+                ErrorCode::IoError,
+                "cannot read the staged strategy document",
+            )
+            .detail(format!("{}: {error}", staged.staged.display()))
+        })?;
+        write_file(&staged.installed, &bytes)?;
+        self.spawn_child().await
+    }
+
+    /// Spawn `zapretd --foreground` and wait for its control socket.
+    async fn spawn_child(&mut self) -> Result<(), PublicError> {
+        let command = elevation::zapretd_foreground_command(
+            &self.binary,
+            &self.paths.data_dir,
+            &self.paths.socket_path,
+            self.paths.anchor,
+            STRATEGY_NAME,
+            &self.runtime_dir,
+        )?;
+        tracing::info!(
+            target: "zapret_engine",
+            socket = %self.paths.socket_path.display(),
+            "starting the embedded zapret daemon"
+        );
+        let child = tokio::process::Command::new(&command.program)
+            .args(&command.args)
+            .envs(&command.env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| {
+                PublicError::new(
+                    ErrorCode::ExternalProcessFailed,
+                    "cannot start the embedded zapret daemon",
+                )
+                .detail(format!("{}: {error}", command.program.display()))
+            })?;
+        self.child = Some(child);
+        self.await_socket().await
     }
 
     /// Put the strategy's files where the document says they are, and render the document.
@@ -350,7 +417,8 @@ impl ZapretdEngine {
     async fn await_socket(&self) -> Result<(), PublicError> {
         let deadline = tokio::time::Instant::now() + BOOTSTRAP_GRACE;
         loop {
-            if zapret_daemon::status(&self.paths).is_running() {
+            // Socket liveness, not `status`: an embedded daemon has no plist for `status` to key on.
+            if zapret_daemon::socket_is_listening(&self.paths.socket_path) {
                 return Ok(());
             }
             if tokio::time::Instant::now() >= deadline {
@@ -359,10 +427,9 @@ impl ZapretdEngine {
                     "the zapret daemon was loaded but never bound its control socket",
                 )
                 .detail(format!(
-                    "nothing is listening on {} after {} s; see {}",
+                    "nothing is listening on {} after {} s; read the daemon's own log",
                     self.paths.socket_path.display(),
                     BOOTSTRAP_GRACE.as_secs(),
-                    self.paths.err_log_path().display()
                 )));
             }
             tokio::time::sleep(BOOTSTRAP_POLL).await;
@@ -383,6 +450,7 @@ impl ZapretdEngine {
 
     /// Stop the datapath and forget what we activated.
     async fn stop_inner(&mut self) -> Result<(), PublicError> {
+        let daemon_pid = self.active.as_ref().map(|active| active.pid);
         // Always sent, even when `active` is `None`: the daemon outlives this process, so a datapath
         // left steering by a previous session is the case a `Disable` exists to clear.
         match self.client.stop().await {
@@ -399,7 +467,31 @@ impl ZapretdEngine {
             Err(error) => return Err(error),
         }
         self.active = None;
+        if self.placement == ZapretPlacement::Embed {
+            self.reap_child(daemon_pid).await;
+        }
         Ok(())
+    }
+
+    /// Terminate the embedded child and wait for it to exit.
+    ///
+    /// The socket `stop` above already brought the datapath down; this is what removes the *process*,
+    /// which is the whole difference between embed and service. The **daemon's** pid is signalled,
+    /// not the `sudo` wrapper's: `zapretd` runs as root, and killing only the wrapper would leave an
+    /// orphan holding `/dev/pf`.
+    async fn reap_child(&mut self, daemon_pid: Option<u32>) {
+        if let Some(pid) = daemon_pid {
+            let _ = run_privileged_kill(pid, "-TERM").await;
+        }
+        if let Some(mut child) = self.child.take() {
+            if tokio::time::timeout(CHILD_REAP_WAIT, child.wait())
+                .await
+                .is_err()
+            {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+            }
+        }
     }
 
     /// Observe the daemon and turn its own report into a health.
@@ -550,6 +642,41 @@ fn document_is_installed(staged: &Path, installed: &Path) -> Result<bool, Public
         )
         .detail(format!("{}: {error}", installed.display()))),
     }
+}
+
+/// Signal the root daemon through the privilege boundary (`sudo -n /bin/kill`).
+///
+/// A signal that cannot be delivered is not an error the caller can act on — the datapath is already
+/// down and the caller is tearing the process down as best it can — so the result is reported and
+/// callers treat a failure as best-effort.
+#[cfg(target_os = "macos")]
+async fn run_privileged_kill(pid: u32, signal: &str) -> Result<(), PublicError> {
+    let status = tokio::process::Command::new("/usr/bin/sudo")
+        .args(["-n", "/bin/kill", signal, &pid.to_string()])
+        .status()
+        .await
+        .map_err(|error| {
+            PublicError::new(
+                ErrorCode::ExternalProcessFailed,
+                "cannot signal the embedded zapret daemon",
+            )
+            .detail(error.to_string())
+        })?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            format!("the embedded zapret daemon (pid {pid}) did not accept {signal}"),
+        ))
+    }
+}
+
+/// A platform whose raw tier is not a daemon has no child to signal.
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::unused_async)]
+async fn run_privileged_kill(_pid: u32, _signal: &str) -> Result<(), PublicError> {
+    Ok(())
 }
 
 /// Run one elevated step to completion, reporting its own stderr on failure.
@@ -1017,6 +1144,7 @@ mod tests {
             paths.data_dir.join("run"),
             paths.data_dir.join("assets"),
             paths.clone(),
+            ZapretPlacement::Service,
         )
         .expect("an absolute binary")
     }

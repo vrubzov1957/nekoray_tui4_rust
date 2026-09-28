@@ -20,4 +20,6 @@ pub use xray::{XrayInfo, XrayResolver};
 // The raw-tier track's public surface. `CompiledZapretConfig`/`CompileTarget` are re-exported
 // because they are the parameter types of `RuntimeHandle::zapret_apply`, and a public method whose
 // arguments can only be named through a module path is awkward to call from `neko-control`.
-pub use zapret::{CompileTarget, CompiledZapretConfig, ZapretEngineInfo, ZapretEngineResolver};
+pub use zapret::{
+    CompileTarget, CompiledZapretConfig, ZapretEngineInfo, ZapretEngineResolver, ZapretPlacement,
+};

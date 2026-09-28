@@ -861,6 +861,25 @@ impl ZapretService {
         Ok(snapshot)
     }
 
+    /// Take the raw tier down **and remove the macOS daemon's launchd jobs**.
+    ///
+    /// The stronger sibling of [`Self::disable`], and the one `nekotui zapret stop` uses: a plain
+    /// stop leaves a `RunAtLoad` job that brings the datapath back at the next boot, which is the
+    /// state a user who just ran `just zapret-stop` does not expect to be left in.
+    ///
+    /// On a platform whose engine is a child process this is the same as [`Self::disable`], because
+    /// there is no system job to remove.
+    ///
+    /// # Errors
+    ///
+    /// Only when a running engine cannot be reaped, or the privileged job removal fails.
+    pub async fn teardown(&self) -> Result<ZapretEngineSnapshot, PublicError> {
+        let snapshot = self.runtime()?.zapret_teardown().await?;
+        self.db.zapret_set_active(None).await?;
+        self.db.zapret_save_engine_state(snapshot.clone()).await?;
+        Ok(snapshot)
+    }
+
     /// Probe `selector`'s strategy against §9.4's endpoint set and record the outcome.
     ///
     /// `refresh` bypasses the rate-limit. Without it, a test inside

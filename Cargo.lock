@@ -1654,6 +1654,7 @@ version = "0.1.2"
 dependencies = [
  "crossterm",
  "neko-api",
+ "neko-control",
  "neko-domain",
  "neko-platform",
  "ratatui",

@@ -39,7 +39,7 @@ use neko_domain::{
 };
 use neko_platform::{AppConfig, AppPaths, OwnerLock, owner_lock::OwnerKind};
 use neko_runtime::{
-    RuntimeManager, SingBoxResolver, XrayResolver, ZapretEngineResolver,
+    RuntimeManager, SingBoxResolver, XrayResolver, ZapretEngineResolver, ZapretPlacement,
     zapret::tester::{HttpsProbe, ZapretTestConfig, ZapretTestReport},
 };
 use neko_store::DbHandle;
@@ -92,7 +92,11 @@ pub(crate) enum ZapretAction {
         #[arg(long)]
         no_wait: bool,
     },
-    /// Take the raw tier down.
+    /// Take the raw tier down **and remove the macOS daemon's launchd jobs**.
+    ///
+    /// Removing the job is what makes `stop` survive a reboot: the job's `RunAtLoad`/`KeepAlive`
+    /// and its baked-in `--strategy` would otherwise bring the same datapath back. Safe when
+    /// nothing was running.
     Stop,
     /// Probe the endpoints a strategy exists to unblock. Rate-limited per §9.4 unless `--refresh`.
     Test {
@@ -430,7 +434,12 @@ struct Session {
 /// Not `async` on purpose: every step is synchronous — the lock is a file, the resolvers shell out to
 /// `version`, and spawning the runtime actor hands back a handle. Awaiting anything here would be a
 /// hint that something long is happening, and nothing is.
-fn session(paths: &AppPaths, cfg: &AppConfig, root: &Path) -> Result<Session> {
+fn session(
+    paths: &AppPaths,
+    cfg: &AppConfig,
+    root: &Path,
+    placement: ZapretPlacement,
+) -> Result<Session> {
     let instance = InstanceId::new();
     let owner = OwnerLock::acquire(paths, OwnerKind::ZapretCli, instance).map_err(|error| {
         // Only one of the ways this can fail is "somebody else owns the runtime". A process probe
@@ -468,6 +477,7 @@ fn session(paths: &AppPaths, cfg: &AppConfig, root: &Path) -> Result<Session> {
             install_root: root.to_path_buf(),
             release_mode: false,
         },
+        placement,
         RuntimeOwner::EmbeddedTui,
         instance,
         cfg.socks_port,
@@ -656,7 +666,15 @@ async fn enable(
     strategy: &str,
     no_wait: bool,
 ) -> Result<()> {
-    let session = session(paths, cfg, root)?;
+    // `--no-wait` means "leave the engine running after this command exits", and only the installed
+    // service can do that: an embedded daemon is this process's child and would die with it. So the
+    // flag selects the service placement; the default, like the TUI, is embed.
+    let placement = if no_wait {
+        ZapretPlacement::Service
+    } else {
+        ZapretPlacement::Embed
+    };
+    let session = session(paths, cfg, root, placement)?;
     // Not `mut`: `enable` takes `&self`, because nothing on the activation path touches the §9.4
     // tester. `test` and `retest_after` still need `&mut`, which is why this is the only command
     // that does not ask for one.
@@ -697,9 +715,14 @@ async fn enable(
 }
 
 async fn stop(paths: &AppPaths, cfg: &AppConfig, root: &Path) -> Result<()> {
-    let session = session(paths, cfg, root)?;
+    // The placement does not matter for a teardown: `teardown` stops the datapath and removes the
+    // daemon job regardless of which one this session would have started.
+    let session = session(paths, cfg, root, ZapretPlacement::Service)?;
     let service = session.service;
-    let snapshot = service.disable().await.map_err(anyhow::Error::msg)?;
+    // `teardown`, not `disable`: a fresh process has no in-memory engine slot, and the daemon may
+    // still be steering from a previous session. `teardown` sends `stop` on the socket *and*
+    // removes the launchd job, so this command genuinely leaves nothing behind.
+    let snapshot = service.teardown().await.map_err(anyhow::Error::msg)?;
     print_snapshot("engine", &snapshot);
     Ok(())
 }
