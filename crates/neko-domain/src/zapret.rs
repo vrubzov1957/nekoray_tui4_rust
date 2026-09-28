@@ -922,10 +922,24 @@ pub enum TestOutcome {
 }
 
 /// Lifecycle of the single raw-tier engine slot.
+///
+/// [`Self::Armed`] exists because the container placement broke an assumption the other four were
+/// built on: that "the tier is on" and "an engine process is running" are the same fact. They are not,
+/// under ADR-0041/ADR-0044. There is no host-side engine process at all on the main path — each
+/// strategy runs in its own container exit — so a user who enables the tier before choosing a strategy
+/// is in a real, reachable state that none of the older variants names. Calling it [`Self::Running`]
+/// would be exactly the claim ADR-0037 forbids (the UI must not claim a state it is not in): nothing
+/// is steering, and a reader who saw `Running` would conclude that something was.
+///
+/// `Armed` is not a synonym for `Idle`. `Idle` means the tier is off and its strategies are
+/// unreachable; `Armed` means the container-router subsystem has been **verified available** and the
+/// strategies are reachable through it, with no exit started yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ZapretEngineStatus {
     Idle,
+    /// The tier is enabled and its placement was verified, but no strategy is steering yet.
+    Armed,
     Starting,
     Running,
     Stopping,

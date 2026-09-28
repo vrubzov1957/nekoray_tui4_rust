@@ -184,6 +184,24 @@ pub fn render(frame: &mut Frame, state: &UiState) {
                 .map(|c| format!(
                     "{} {} · {}{}", if c.primary { "PRIMARY" } else { "AUX" }, c.server_id, c.socks_addr, if c.share_lan { " · LAN" } else { "" }
                 )).collect::<Vec<_>>().join("\n");
+            // The zapret exits belong in this list because they *are* AUX channels: a strategy is a
+            // way out of the machine, and a way out of the machine that only some traffic takes is
+            // exactly what an AUX channel is. Each row names the **local** endpoint a client dials —
+            // `127.0.0.1:<published port>` — because that is the string a user pastes into a client,
+            // and it is the one address-shaped thing an exit legitimately has. It is not the *remote*
+            // address a server row carries: an exit's traffic leaves through its own container, so
+            // there is no remote endpoint to name and printing one would be the lie.
+            let exits = state.zapret_exits.as_ref().map(zapret_exit_rows);
+            // Three distinct states, kept distinct: not read yet, read and empty, and read with
+            // rows. Collapsing the first into the second would have this window claim "no exits" on
+            // a machine whose container daemon is simply stopped — which is the one reading a user
+            // would act on by rebuilding something that was never broken.
+            let exit_block = match (&exits, state.zapret_exits.as_ref().and_then(|status| status.guidance.as_deref())) {
+                (Some(rows), _) if !rows.is_empty() => format!("\n{rows}"),
+                (Some(_), Some(guidance)) => format!("\n(no exits) {guidance}"),
+                (Some(_), None) => "\n(no exits)".to_owned(),
+                (None, _) => "\n(exits not read — open this window again)".to_owned(),
+            };
             let live = flows.iter().take(80).map(|flow| {
                 let target = flow.host.as_deref().or(flow.destination.as_deref()).unwrap_or("-");
                 let process = flow.process.as_deref().map_or(String::new(), |value| format!(" · {value}"));
@@ -192,12 +210,29 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             }).collect::<Vec<_>>().join("\n");
             let error_line = error.as_deref().map_or(String::new(), |value| format!("\nController: {value}\n"));
             let body = format!(
-                "Runtime slots:\n{}\n{}\nLive sing-box flows (refresh 1s):\n{}\n\nr refresh · Esc close",
-                if slots.is_empty() { "(none)" } else { &slots }, error_line, if live.is_empty() { "(none)" } else { &live }
+                "Runtime slots / AUX channels:\n{}{}\n{}\nLive sing-box flows (refresh 1s):\n{}\n\nr refresh · Esc close",
+                if slots.is_empty() { "(none)" } else { &slots }, exit_block, error_line, if live.is_empty() { "(none)" } else { &live }
             );
             frame.render_widget(Paragraph::new(body).block(block.title(" Active connections / live flows ")).wrap(Wrap { trim: false }), area);
         }
         ModalState::Info { body } => frame.render_widget(Paragraph::new(body.as_str()).block(block.title(" Runtime / backend info ")).wrap(Wrap { trim: false }), area),
+        ModalState::ZapretAuxOnly { strategy } => {
+            // The two things a refusal owes the user: why, and what to press instead. Naming the
+            // strategy makes it clear the key landed on a row rather than nowhere.
+            //
+            // The hotkeys are named by *what they do* rather than as "the AUX hotkeys", because on a
+            // strategy row they do not fill a 208x slot — they start a container exit and publish it
+            // on a local port. A user who pressed Enter and is told to use a key they cannot find
+            // because the wording assumed the server view is worse off than before the modal.
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "{strategy} is a zapret strategy, and a zapret exit is AUX-only: it can never be the Primary connection.\n\nThe Primary is what everything points at, so making one depend on a container would take the whole machine down with it — and `Enter` promoting an AUX member is one keystroke away (ADR-0042 decision 1).\n\nTo start or stop it, use the AUX keys on this row:\n\n  +          start it, on the next free local port\n  shift+<n>  start it, pinned to the n-th exit port\n  +          again stops it\n\nThe exit is published on a loopback port — `127.0.0.1:<port>` — and that is the address a SOCKS client is pointed at. `m` lists the running exits with their endpoints.\n\nEsc closes this message."
+                ))
+                .block(block.title(" A zapret strategy cannot be Primary "))
+                .wrap(Wrap { trim: false }),
+                area,
+            );
+        }
         ModalState::ImportPreview { format, valid, invalid, duplicates, warnings, .. } => {
             let warning_text = if warnings.is_empty() { "none".into() } else { warnings.iter().take(12).map(|x| format!("• {x}")).collect::<Vec<_>>().join("\n") };
             frame.render_widget(Paragraph::new(format!(
@@ -215,7 +250,7 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             );
         }
         ModalState::TunAuthorization { message } => frame.render_widget(Paragraph::new(format!("{message}\n\nThe normal daemon stays unprivileged; only the TUN sidecar/helper may elevate.\nEsc closes this message.")).block(block.title(" TUN authorization ")).wrap(Wrap { trim: false }), area),
-        ModalState::PlaneSwitch { enable_zapret } => {
+        ModalState::PlaneSwitch { enable_zapret, .. } => {
             // Both planes capture packets, so the switch is destructive to the other one. Say so
             // plainly and name the one being stopped, which is the whole point of asking.
             let (title, body) = if *enable_zapret {
@@ -290,9 +325,100 @@ fn wrapped_line_count(text: &str, width: u16) -> u16 {
         .max(1)
 }
 
+/// The zapret exits, one row each, as the `m` window's AUX list shows them.
+///
+/// `AUX <local endpoint> → <strategy>`, where the endpoint is `127.0.0.1:<published port>` — the whole
+/// string a user pastes into a universal SOCKS client, which is the one thing this row has to answer.
+///
+/// # The address that is shown, and the address that is not
+///
+/// An exit has no **outbound** address: its traffic leaves through its own container, so the
+/// address-shaped column a *server* row carries — the remote host:port — would be a lie here. What it
+/// does have is a **local listener**, and that is what this row prints. The two were once conflated
+/// and the row showed only the bare port, on the reasoning that any address here would be invented;
+/// the user's answer was that a bare `12081` is not something a client can be pointed at, and they are
+/// right — `127.0.0.1` is not invented, it is the address the port is actually published on.
+///
+/// Two shapes are handled rather than assumed away. A container can carry no port label, in which
+/// case there is no local endpoint to name and the row says so instead of printing the container's own
+/// 1080, which is inside its netns and unreachable from the host. And a container can be stopped, in
+/// which case the runtime's own status word is appended — a row that looked identical whether or not
+/// the exit was running would make the list useless at exactly the moment it matters.
+fn zapret_exit_rows(status: &neko_control::ZapretExitStatus) -> String {
+    status
+        .exits
+        .iter()
+        .map(|row| {
+            let endpoint = row.endpoint().unwrap_or_else(|| "—".to_owned());
+            let strategy = row.strategy.clone().unwrap_or_else(|| row.name.clone());
+            let note = if row.running {
+                String::new()
+            } else {
+                format!(" · {}", row.state)
+            };
+            format!("AUX {endpoint} → {strategy}{note}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::wrapped_line_count;
+    use super::{wrapped_line_count, zapret_exit_rows};
+
+    /// The exit rows say the local endpoint and the strategy, and nothing else.
+    ///
+    /// The contract the user named, pinned twice over: the row must carry the **dialable** string —
+    /// `127.0.0.1:12081`, not a bare port, because a bare port is not something a client can be given —
+    /// and it must not grow a *remote* address, which is the thing this list was asked not to show and
+    /// the thing an exit genuinely does not have.
+    #[test]
+    fn an_exit_row_names_the_local_endpoint_and_the_strategy() {
+        let status = neko_control::ZapretExitStatus {
+            runtime: Some("docker".into()),
+            daemon: true,
+            image: "nekotui-zapret-exit:latest".into(),
+            image_present: true,
+            exits: vec![
+                neko_control::ZapretExitRow {
+                    name: "nekotui-zapret-exit-12081".into(),
+                    host_port: Some(12081),
+                    strategy: Some("alt9".into()),
+                    running: true,
+                    state: "running".into(),
+                },
+                neko_control::ZapretExitRow {
+                    name: "nekotui-zapret-exit-12082".into(),
+                    host_port: Some(12082),
+                    strategy: Some("alt11".into()),
+                    running: false,
+                    state: "exited".into(),
+                },
+                neko_control::ZapretExitRow {
+                    name: "nekotui-zapret-exit-12083".into(),
+                    host_port: None,
+                    strategy: Some("alt12".into()),
+                    running: true,
+                    state: "running".into(),
+                },
+            ],
+            guidance: None,
+        };
+        let rows = zapret_exit_rows(&status);
+        assert_eq!(
+            rows,
+            "AUX 127.0.0.1:12081 → alt9\nAUX 127.0.0.1:12082 → alt11 · exited\nAUX — → alt12"
+        );
+        assert!(
+            !rows.contains("1080"),
+            "the container's own port is unreachable from the host and must never be shown as the \
+             local one"
+        );
+        assert!(
+            !rows.contains(":443") && !rows.contains("://"),
+            "the row names a loopback listener, never a remote endpoint"
+        );
+    }
 
     #[test]
     fn wrapped_line_count_tracks_newlines_and_wrapping() {

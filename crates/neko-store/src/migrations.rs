@@ -12,7 +12,11 @@ const MIGRATION_4: &str = include_str!("../migrations/0004_zapret.sql");
 const MIGRATION_5: &str = include_str!("../migrations/0005_runtime_journal_zapret_slot.sql");
 const MIGRATION_6: &str = include_str!("../migrations/0006_zapret_test_degree.sql");
 const MIGRATION_7: &str = include_str!("../migrations/0007_zapret_last_strategy.sql");
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 7;
+const MIGRATION_8: &str = include_str!("../migrations/0008_zapret_armed_status.sql");
+/// A **repair**, not a schema step — see the block in [`migrate`] and the file's own header for why
+/// it lives outside `migrations/`.
+const REPAIR_9: &str = include_str!("../repairs/0009_zapret_last_strategy_restored.sql");
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 9;
 
 pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
@@ -180,8 +184,70 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         )?;
         tx.commit()?;
     }
+    if current < 8 {
+        // `0008` rebuilds `zapret_engine_state` to widen its `status` CHECK constraint, the way `0004`
+        // rebuilt `groups` to widen `kind` — but it needs none of `0004`'s care, and the difference is
+        // the reason enforcement stays on here. No table references `zapret_engine_state`, so the
+        // implicit `DELETE` that `DROP TABLE` performs has nothing to cascade into; it owns no
+        // indexes, so there is none to recreate; and the outgoing `REFERENCES zapret_strategies(id)`
+        // is carried onto the new table verbatim. It still runs in a transaction, so a failure leaves
+        // the table at version 7 rather than half-rebuilt.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_8)?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(8, ?1)",
+            [now_ms()],
+        )?;
+        tx.commit()?;
+    }
+    if current < 9 {
+        // `0009` restores a column that the **first** version of `0008` dropped. `0008` is a rebuild,
+        // and a rebuild restates the table in full: the first version was written from the schema as
+        // it stood before `0007`, so its `CREATE TABLE` omitted `last_strategy_id` and its copy did
+        // not carry it. Every read of the engine slot then failed with
+        // `no such column: last_strategy_id`, which took the `z` control down with it.
+        //
+        // `0008` is fixed, so a database upgrading from v7 in one go never loses the column and this
+        // batch has nothing to do. The guard is here rather than in the SQL because SQLite has no
+        // `ADD COLUMN IF NOT EXISTS` and a duplicate `ADD COLUMN` is a hard error — running it
+        // unguarded would break every *correct* database, which is the failure mode this migration
+        // exists to prevent. `PRAGMA table_info` is the check, and it is the same question a reader
+        // would ask by hand.
+        //
+        // The batch is not in `migrations/`, and that is a contract rather than a filing preference:
+        // the files there are the recipe for building the **current** schema, applied in order to an
+        // empty database — `scripts/verify-static.py` does exactly that — so an unconditional
+        // `ADD COLUMN` among them would fail on a fresh database, where `0008` already added the
+        // column. A batch that only makes sense against one *broken* shape belongs in `repairs/`.
+        let tx = conn.unchecked_transaction()?;
+        if !column_exists(&tx, "zapret_engine_state", "last_strategy_id")? {
+            tx.execute_batch(REPAIR_9)?;
+        }
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(9, ?1)",
+            [now_ms()],
+        )?;
+        tx.commit()?;
+    }
     ensure_seed_data(conn)?;
     Ok(())
+}
+
+/// Whether `table` has a column named `column`.
+///
+/// `PRAGMA table_info` rather than a `SELECT` of the column: a probe query would answer the same
+/// question but report a missing column as an error, and the caller here is asking a question whose
+/// answer is legitimately "no". The pragma's second field is the name.
+fn column_exists(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn apply_zapret_migration(conn: &Connection) -> rusqlite::Result<()> {
@@ -308,7 +374,7 @@ fn ensure_seed_data(conn: &Connection) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neko_domain::{ServerId, SubscriptionId};
+    use neko_domain::{ServerId, SubscriptionId, ZapretStrategyId};
 
     /// Build a database that is exactly at schema version 3 — the shape a released build left
     /// behind — so the v3 -> v4 upgrade can be exercised against real rows.
@@ -390,6 +456,98 @@ mod tests {
         )
         .expect("seed app state");
         group
+    }
+
+    /// Build a database that is exactly at schema version 7 — the shape the `0008` rebuild consumes
+    /// — so the rebuild can be exercised against a remembered strategy and a live engine row.
+    ///
+    /// `0005`..`0007` are applied with enforcement on, as `migrate` applies them: none of the three
+    /// drops a table, so there is no cascade to avoid.
+    fn open_v7(path: &Path) -> Connection {
+        let conn = open_v4(path);
+        conn.execute_batch(MIGRATION_5).expect("migration 5");
+        conn.execute_batch(MIGRATION_6).expect("migration 6");
+        conn.execute_batch(MIGRATION_7).expect("migration 7");
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(5, ?1), (6, ?1), (7, ?1)",
+            [now_ms()],
+        )
+        .expect("record applied versions 5-7");
+        conn
+    }
+
+    /// One strategy in `group`, so the engine row's two strategy columns have a row to reference.
+    ///
+    /// The columns the catalog reports on are filled with the cheapest valid values rather than with
+    /// realistic ones: nothing in this module reads them, and a fixture that looked like a real
+    /// strategy would invite a test that depends on it.
+    fn seed_zapret_strategy(conn: &Connection, group: GroupId) -> ZapretStrategyId {
+        let id = ZapretStrategyId::new();
+        let now = now_ms();
+        conn.execute(
+            "INSERT INTO zapret_strategies(id,group_id,name,tier,platform_mask,active,test_outcome,last_test_at,sort_order,search_key,update_rev,ir_schema_version,ir_json,provenance_json,created_at,updated_at) VALUES(?1,?2,'general','raw_required',0,0,'unknown',NULL,0,'general',1,1,'{}','{}',?3,?3)",
+            params![id.to_string(), group.to_string(), now],
+        )
+        .expect("seed a strategy");
+        id
+    }
+
+    /// A table's shape as `PRAGMA table_info` reports it, in column order.
+    ///
+    /// `cid` is dropped because it *is* the position and the positions are what is being compared; the
+    /// name, declared type, nullability, default and primary-key flag are kept, because those are what
+    /// a later `INSERT` or `SELECT` depends on.
+    fn table_shape(
+        conn: &Connection,
+        table: &str,
+    ) -> Vec<(String, String, i64, Option<String>, i64)> {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .expect("prepare table_info");
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .expect("query table_info");
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .expect("read table_info")
+    }
+
+    /// Reproduce the shape the **first** version of `0008` left behind: the widened `status` CHECK,
+    /// and no `last_strategy_id`, because its `CREATE TABLE` was written from the pre-`0007` schema and
+    /// the copy that followed did not carry the column.
+    ///
+    /// Spelled out rather than included from a file, because the file it reproduces no longer exists:
+    /// `0008` is fixed, and a fixture that kept pace with it would no longer be the bug. This is the
+    /// shape a released build left on a user's machine, which is the only input the repair has to
+    /// handle — so the fixture has to stay broken even as the migration it mimics is repaired.
+    fn rebuild_without_the_remembered_column(conn: &Connection) {
+        conn.execute_batch(
+            "CREATE TABLE zapret_engine_state_broken (
+                 id                  INTEGER PRIMARY KEY CHECK(id = 1),
+                 active_strategy_id  TEXT REFERENCES zapret_strategies(id) ON DELETE SET NULL,
+                 engine              TEXT CHECK(engine IN ('winws','nfqws','zapretd')),
+                 generation          INTEGER NOT NULL DEFAULT 0,
+                 pid                 INTEGER,
+                 status              TEXT NOT NULL DEFAULT 'idle'
+                                         CHECK(status IN ('idle','armed','starting','running','stopping','failed')),
+                 last_error          TEXT,
+                 updated_at          INTEGER NOT NULL
+             ) STRICT;
+             INSERT INTO zapret_engine_state_broken(
+                     id, active_strategy_id, engine, generation, pid, status, last_error, updated_at)
+                 SELECT id, active_strategy_id, engine, generation, pid, status, last_error, updated_at
+                 FROM zapret_engine_state;
+             DROP TABLE zapret_engine_state;
+             ALTER TABLE zapret_engine_state_broken RENAME TO zapret_engine_state;",
+        )
+        .expect("reproduce the broken rebuild");
     }
 
     fn count(conn: &Connection, sql: &str) -> i64 {
@@ -578,6 +736,181 @@ mod tests {
         );
 
         drop(conn);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// The `0008` rebuild must carry `last_strategy_id` through the table swap.
+    ///
+    /// A rebuild's `CREATE TABLE` is a **complete restatement** of the table, not a patch: a column
+    /// the old table has and the new one does not is silently deleted, and the copy cannot save it
+    /// either. The first version of `0008` was written from the pre-`0007` schema and did exactly
+    /// that, which made every read of the engine slot fail with `no such column: last_strategy_id` —
+    /// reported as an error on `z`, because that is the key that reads the row.
+    ///
+    /// This is the regression test for the rebuild half. The repair half has its own, below.
+    #[test]
+    fn the_armed_rebuild_carries_the_remembered_strategy_through_the_table_swap() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-migrate-v7-armed-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let conn = open_v7(&path);
+        let group = seed_v3_catalog(&conn);
+        let strategy = seed_zapret_strategy(&conn, group);
+        conn.execute(
+            "INSERT INTO zapret_engine_state(id,active_strategy_id,engine,generation,pid,status,last_error,updated_at,last_strategy_id) VALUES(1,NULL,NULL,3,NULL,'idle',NULL,?1,?2)",
+            params![now_ms(), strategy.to_string()],
+        )
+        .expect("seed the engine row with a remembered strategy");
+
+        migrate(&conn).expect("upgrade to the current schema");
+
+        assert_eq!(
+            count(&conn, "SELECT MAX(version) FROM schema_migrations"),
+            CURRENT_SCHEMA_VERSION
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT last_strategy_id FROM zapret_engine_state WHERE id=1",
+                [],
+                |row| row.get::<_, Option<String>>(0)
+            )
+            .expect("the column survived the rebuild"),
+            Some(strategy.to_string()),
+            "a rebuild that forgets a column deletes the user's remembered strategy"
+        );
+        // The CHECK the rebuild exists for is the widened one, and it is still a CHECK.
+        conn.execute(
+            "UPDATE zapret_engine_state SET status='armed' WHERE id=1",
+            [],
+        )
+        .expect("the widened CHECK admits `armed`");
+        assert!(
+            conn.execute(
+                "UPDATE zapret_engine_state SET status='bogus' WHERE id=1",
+                []
+            )
+            .is_err(),
+            "an unknown status must still be rejected"
+        );
+
+        drop(conn);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// The repair must put the column back on a database the broken `0008` left at v8 — and must do
+    /// nothing at all to a database that is already correct.
+    ///
+    /// Both halves are asserted because the failure modes are opposite and both silent-ish. Without
+    /// the repair, every already-upgraded installation stays broken forever, because a migration is
+    /// applied once and `0008` is never revisited. Without the *guard*, the unconditional
+    /// `ADD COLUMN` is a hard error on every fresh database — so the second half of this test, and
+    /// the fact that `migrate` is run twice, are not ceremony.
+    ///
+    /// The final assertion is the strongest one available: a repaired database and a freshly created
+    /// one must have the **same** table. Two schemas that differ only in how they were reached is how
+    /// a later migration comes to work on one of them.
+    #[test]
+    fn a_database_the_broken_armed_rebuild_left_at_v8_gets_the_remembered_column_back() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-migrate-v8-repair-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let conn = open_v7(&path);
+        let group = seed_v3_catalog(&conn);
+        let strategy = seed_zapret_strategy(&conn, group);
+        // No `last_strategy_id` here: the broken table has no such column. `running` rather than
+        // `armed`, because v7's CHECK is the narrow one — `armed` is what `0008` exists to admit.
+        conn.execute(
+            "INSERT INTO zapret_engine_state(id,active_strategy_id,engine,generation,pid,status,last_error,updated_at) VALUES(1,?1,NULL,5,NULL,'running',NULL,?2)",
+            params![strategy.to_string(), now_ms()],
+        )
+        .expect("seed the engine row");
+
+        rebuild_without_the_remembered_column(&conn);
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(8, ?1)",
+            [now_ms()],
+        )
+        .expect("record version 8");
+        // The fixture has to be the shape the broken build left, and that shape has *both* of the
+        // broken `0008`'s properties: the widened CHECK, and no `last_strategy_id`.
+        conn.execute(
+            "UPDATE zapret_engine_state SET status='armed' WHERE id=1",
+            [],
+        )
+        .expect("the fixture carries the widened CHECK");
+        assert!(
+            !column_exists(&conn, "zapret_engine_state", "last_strategy_id")
+                .expect("probe the fixture"),
+            "the fixture must reproduce the bug, or this test proves nothing"
+        );
+
+        migrate(&conn).expect("the repair runs");
+
+        assert_eq!(
+            count(&conn, "SELECT MAX(version) FROM schema_migrations"),
+            CURRENT_SCHEMA_VERSION
+        );
+        assert!(
+            column_exists(&conn, "zapret_engine_state", "last_strategy_id").expect("probe"),
+            "the repair must restore the column"
+        );
+        // The repair is additive: the row the broken build left is still there, holding what it held.
+        let (active, status): (Option<String>, String) = conn
+            .query_row(
+                "SELECT active_strategy_id, status FROM zapret_engine_state WHERE id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("the engine row survived the repair");
+        assert_eq!(active, Some(strategy.to_string()));
+        assert_eq!(status, "armed");
+        // Nothing is remembered on the databases this repairs — the value went with the column — so
+        // the restored column starts NULL rather than at some invented default.
+        assert_eq!(
+            conn.query_row(
+                "SELECT last_strategy_id FROM zapret_engine_state WHERE id=1",
+                [],
+                |row| row.get::<_, Option<String>>(0)
+            )
+            .expect("read the restored column"),
+            None
+        );
+        assert!(
+            conn.prepare("PRAGMA foreign_key_check")
+                .expect("prepare")
+                .query([])
+                .expect("query")
+                .next()
+                .expect("no error")
+                .is_none(),
+            "the repaired table must not have dangling references"
+        );
+
+        // A repaired database and a fresh one must be the same table — same columns, same order,
+        // same constraints. This is what makes the `ADD COLUMN` (rather than a second rebuild) the
+        // right shape for the repair.
+        let fresh_path = std::env::temp_dir().join(format!(
+            "nekotui-migrate-fresh-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let fresh = Connection::open(&fresh_path).expect("open a fresh database");
+        migrate(&fresh).expect("build the current schema from empty");
+        assert_eq!(
+            table_shape(&conn, "zapret_engine_state"),
+            table_shape(&fresh, "zapret_engine_state"),
+            "a repaired table must be indistinguishable from a freshly created one"
+        );
+
+        // And the guard: running `migrate` again on either database must not try to add the column
+        // a second time.
+        migrate(&conn).expect("a second migrate on the repaired database is idempotent");
+        migrate(&fresh).expect("a second migrate on the fresh database is idempotent");
+
+        drop(fresh);
+        drop(conn);
+        let _ = std::fs::remove_file(fresh_path);
         let _ = std::fs::remove_file(path);
     }
 }

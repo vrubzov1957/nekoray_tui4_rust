@@ -4,8 +4,9 @@ use crate::{
         ApplyImport, AuxAction, BulkGroupAction, BulkResult, CreateGroup, DeleteGroup, GroupUris,
         PreviewImport, ProfileAction, ProfileDraft, RenameGroup, ReorderAction, ReorderGroups,
         ReplaceRules, ServerAction, SetGroup, StartTest, SystemProxyAction, TestModeWire,
-        TestScopeWire, UpdateGroup, UpdateServerText, ZAPRET_CATALOG_PATH, ZAPRET_DISABLE_PATH,
-        ZAPRET_ENABLE_PATH, ZAPRET_ENGINE_PATH, ZAPRET_TEST_PATH, ZapretEnable, ZapretTestRequest,
+        TestScopeWire, UpdateGroup, UpdateServerText, ZAPRET_ARM_PATH, ZAPRET_CATALOG_PATH,
+        ZAPRET_DISABLE_PATH, ZAPRET_ENABLE_PATH, ZAPRET_ENGINE_PATH, ZAPRET_EXIT_DOWN_PATH,
+        ZAPRET_EXIT_PATH, ZAPRET_TEST_PATH, ZapretEnable, ZapretExitDown, ZapretTestRequest,
     },
 };
 use axum::{
@@ -134,12 +135,17 @@ impl ApiServer {
             .route("/v1/doctor/summary", get(diagnostics))
             .route("/v1/service", get(service_status))
             .route("/v1/service/action", post(service_action))
-            // The raw tier. Five routes rather than one "zapret action" verb because the two reads
-            // are what the TUI polls and the three writes are what it triggers; folding them together
-            // would make the read path carry a payload it never uses.
+            // The raw tier. Three reads and three writes rather than one "zapret action" verb because
+            // the reads are what the TUI polls and the writes are what it triggers; folding them
+            // together would make the read path carry a payload it never uses. The exit read is the
+            // one the `m` window needs, because an exit is not a runtime slot and the applied-runtime
+            // read cannot see it.
             .route(ZAPRET_CATALOG_PATH, get(zapret_catalog))
             .route(ZAPRET_ENGINE_PATH, get(zapret_engine))
+            .route(ZAPRET_EXIT_PATH, get(zapret_exit))
+            .route(ZAPRET_EXIT_DOWN_PATH, post(zapret_exit_down))
             .route(ZAPRET_ENABLE_PATH, post(zapret_enable))
+            .route(ZAPRET_ARM_PATH, post(zapret_arm))
             .route(ZAPRET_DISABLE_PATH, post(zapret_disable))
             .route(ZAPRET_TEST_PATH, post(zapret_test))
             .route("/v1/events", get(events))
@@ -593,7 +599,42 @@ async fn zapret_enable(
     State(s): State<ApiState>,
     Json(v): Json<ZapretEnable>,
 ) -> Result<Json<neko_control::ZapretEnableOutcome>, ApiErr> {
-    Ok(Json(s.app.zapret_enable(&v.selector).await?))
+    Ok(Json(s.app.zapret_enable_at(&v.selector, v.port).await?))
+}
+
+/// Enable the raw tier without choosing a strategy.
+///
+/// Answers with the snapshot it wrote and the readiness it verified, so a caller can report *what*
+/// was checked. Refuses with `UnsupportedEnvironment` when the container tier cannot serve, which is
+/// the one case where "enabled" would be a promise the machine cannot keep.
+async fn zapret_arm(
+    State(s): State<ApiState>,
+) -> Result<Json<neko_control::ZapretArmOutcome>, ApiErr> {
+    Ok(Json(s.app.zapret_arm().await?))
+}
+
+/// Which container exits exist, and whether this machine could start one.
+///
+/// A read that answers even when the answer is "none", because that is the normal state of a machine
+/// that has never used the raw tier: the payload carries the runtime, the daemon and the image as
+/// separate facts so the caller can tell "nothing is running" from "nothing can run" without a
+/// second call.
+async fn zapret_exit(
+    State(s): State<ApiState>,
+) -> Result<Json<neko_control::ZapretExitStatus>, ApiErr> {
+    Ok(Json(s.app.zapret_exits().await?))
+}
+
+/// Stop the exits the payload names.
+///
+/// Answers with the containers that were removed, not with `204`: "there was nothing to stop" and
+/// "it is stopped now" are the same state to the caller but different facts, and a toggle that
+/// reported the second when the first was true would claim to have done work it did not do.
+async fn zapret_exit_down(
+    State(s): State<ApiState>,
+    Json(v): Json<ZapretExitDown>,
+) -> Result<Json<Vec<String>>, ApiErr> {
+    Ok(Json(s.app.zapret_exit_down(&v.target).await?))
 }
 
 /// Take the raw tier down.

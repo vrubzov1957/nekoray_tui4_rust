@@ -138,9 +138,16 @@ pub struct OperationAction {
 /// `selector` is an id or a name, resolved by `ZapretService::resolve` — the same resolution the CLI
 /// performs, so a name that is ambiguous over the API is ambiguous over the CLI too and says so the
 /// same way. Switching strategies is this one call rather than a stop followed by a start.
+///
+/// `port` is the exit's published port, and it is `Option` rather than defaulted so that "let nekotui
+/// choose" and "put it on 12084" are different requests on the wire rather than the same one with a
+/// magic value. Absent means choose, which is what every caller before the TUI's pinned slots sent —
+/// hence `serde(default)`, which keeps an older client's payload valid.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ZapretEnable {
     pub selector: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
 }
 
 /// Start a connectivity sweep over the catalog, from `strategy` down.
@@ -170,8 +177,36 @@ pub struct ZapretTestRequest {
 pub const ZAPRET_CATALOG_PATH: &str = "/v1/zapret/catalog";
 pub const ZAPRET_ENGINE_PATH: &str = "/v1/zapret/engine";
 pub const ZAPRET_ENABLE_PATH: &str = "/v1/zapret/enable";
+/// Enable the raw tier without choosing a strategy.
+///
+/// A route of its own rather than `enable` with an empty selector, because the two are different
+/// acts with different outcomes: `enable` names a strategy and can report what the compiler dropped
+/// for it, this one names none and reports the placement it verified. An empty selector would have
+/// made "no strategy" spellable in a field documented as a strategy name, which is the kind of
+/// overloading a reader has to be told about and a caller will eventually get wrong.
+pub const ZAPRET_ARM_PATH: &str = "/v1/zapret/arm";
 pub const ZAPRET_DISABLE_PATH: &str = "/v1/zapret/disable";
 pub const ZAPRET_TEST_PATH: &str = "/v1/zapret/test";
+/// The container exits, and whether this machine could start one.
+///
+/// A read beside [`ZAPRET_ENGINE_PATH`] rather than folded into it, because the two answer different
+/// questions about different things: the engine snapshot is the single raw-tier plane the supervisor
+/// owns, and this is a list of per-strategy containers that outlive any one plane. A client that
+/// wants "is the raw tier up" must not have to count containers to find out.
+pub const ZAPRET_EXIT_PATH: &str = "/v1/zapret/exit";
+/// Stop the exits named by the payload.
+///
+/// A sibling of [`ZAPRET_EXIT_PATH`] rather than a `DELETE` on it, because the three ways to name an
+/// exit — all, a port, a strategy — do not fit a path segment, and because the response is the list
+/// of containers that actually went rather than the state that remains.
+pub const ZAPRET_EXIT_DOWN_PATH: &str = "/v1/zapret/exit/down";
+
+/// Which exits to stop. Carried as a request body rather than a query parameter so the three cases
+/// share one shape, exactly as [`neko_control::ZapretExitTarget`] does.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ZapretExitDown {
+    pub target: neko_control::ZapretExitTarget,
+}
 
 #[cfg(test)]
 mod tests {
@@ -185,8 +220,11 @@ mod tests {
             ZAPRET_CATALOG_PATH,
             ZAPRET_ENGINE_PATH,
             ZAPRET_ENABLE_PATH,
+            ZAPRET_ARM_PATH,
             ZAPRET_DISABLE_PATH,
             ZAPRET_TEST_PATH,
+            ZAPRET_EXIT_PATH,
+            ZAPRET_EXIT_DOWN_PATH,
         ];
         for path in paths {
             assert!(path.starts_with("/v1/zapret/"), "{path}");
@@ -216,6 +254,28 @@ mod tests {
             serde_json::to_string(&ZapretTestRequest { strategy: Some(id) }).expect("serialize");
         let back: ZapretTestRequest = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back.strategy, Some(id));
+    }
+
+    /// An enable request with no port is expressible on the wire and means "nekotui chooses".
+    ///
+    /// The same hazard as the sweep request below: the field is optional and skipped when absent, so
+    /// a client that sent `{"selector":"x"}` and a server that required the key would disagree only
+    /// at runtime — and here that runtime is the moment the user presses `z`.
+    #[test]
+    fn an_enable_request_round_trips_with_and_without_a_pinned_port() {
+        let chosen: ZapretEnable =
+            serde_json::from_str(r#"{"selector":"alt9"}"#).expect("deserialize");
+        assert_eq!(chosen.selector, "alt9");
+        assert_eq!(chosen.port, None, "an absent port means 'choose one'");
+
+        let pinned = ZapretEnable {
+            selector: "alt9".into(),
+            port: Some(12081),
+        };
+        let json = serde_json::to_string(&pinned).expect("serialize");
+        assert_eq!(json, r#"{"selector":"alt9","port":12081}"#);
+        let back: ZapretEnable = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back.port, Some(12081));
     }
 
     /// The catalog is the payload the TUI's strategy list is built from, so its round trip is the
@@ -268,6 +328,7 @@ mod tests {
     fn an_enable_request_carries_its_selector() {
         let json = serde_json::to_string(&ZapretEnable {
             selector: "general-alt9".to_owned(),
+            port: None,
         })
         .expect("serialize");
         let back: ZapretEnable = serde_json::from_str(&json).expect("deserialize");

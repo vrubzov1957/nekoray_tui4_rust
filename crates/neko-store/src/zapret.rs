@@ -159,6 +159,7 @@ pub(crate) fn engine_from_db(value: &str) -> Option<RawEngineKind> {
 pub(crate) fn engine_status_to_db(status: ZapretEngineStatus) -> &'static str {
     match status {
         ZapretEngineStatus::Idle => "idle",
+        ZapretEngineStatus::Armed => "armed",
         ZapretEngineStatus::Starting => "starting",
         ZapretEngineStatus::Running => "running",
         ZapretEngineStatus::Stopping => "stopping",
@@ -169,6 +170,7 @@ pub(crate) fn engine_status_to_db(status: ZapretEngineStatus) -> &'static str {
 pub(crate) fn engine_status_from_db(value: &str) -> Option<ZapretEngineStatus> {
     match value {
         "idle" => Some(ZapretEngineStatus::Idle),
+        "armed" => Some(ZapretEngineStatus::Armed),
         "starting" => Some(ZapretEngineStatus::Starting),
         "running" => Some(ZapretEngineStatus::Running),
         "stopping" => Some(ZapretEngineStatus::Stopping),
@@ -237,6 +239,7 @@ mod tests {
         }
         for status in [
             ZapretEngineStatus::Idle,
+            ZapretEngineStatus::Armed,
             ZapretEngineStatus::Starting,
             ZapretEngineStatus::Running,
             ZapretEngineStatus::Stopping,

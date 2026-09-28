@@ -1000,13 +1000,76 @@ impl Client {
         &self,
         selector: &str,
     ) -> Result<neko_control::ZapretEnableOutcome, PublicError> {
+        self.zapret_enable_at(selector, None).await
+    }
+
+    /// [`Self::zapret_enable`], with the exit published on `port` rather than on the first free one.
+    ///
+    /// `None` is not "no port" but "you choose": the two are different requests, and the pinned one
+    /// exists because the TUI's `shift+<n>` names a slot rather than accepting whatever is free.
+    pub async fn zapret_enable_at(
+        &self,
+        selector: &str,
+        port: Option<u16>,
+    ) -> Result<neko_control::ZapretEnableOutcome, PublicError> {
         match self {
-            Self::Embedded(a) => a.zapret_enable(selector).await,
+            Self::Embedded(a) => a.zapret_enable_at(selector, port).await,
             Self::Remote(r) => {
                 r.request(
                     Method::POST,
                     crate::wire::ZAPRET_ENABLE_PATH,
-                    Some(serde_json::json!({ "selector": selector })),
+                    Some(serde_json::json!({ "selector": selector, "port": port })),
+                )
+                .await
+            }
+        }
+    }
+
+    /// Enable the raw tier without choosing a strategy, after verifying its placement can serve.
+    ///
+    /// This is what "zapret mode" means under the container placement: the tier is on and no strategy
+    /// is steering until one is started. Refuses when the container tier cannot serve, because a lit
+    /// control whose placement is missing is worse than a refusal that names the missing piece.
+    pub async fn zapret_arm(&self) -> Result<neko_control::ZapretArmOutcome, PublicError> {
+        match self {
+            Self::Embedded(a) => a.zapret_arm().await,
+            Self::Remote(r) => {
+                r.request(Method::POST, crate::wire::ZAPRET_ARM_PATH, None)
+                    .await
+            }
+        }
+    }
+
+    /// The container exits, and whether this machine could start one.
+    ///
+    /// An empty list is a legitimate answer and not an error — it is the state of a machine that has
+    /// never used the raw tier, and [`neko_control::ZapretExitStatus::guidance`] says what to install
+    /// when the machine also cannot start one.
+    pub async fn zapret_exits(&self) -> Result<neko_control::ZapretExitStatus, PublicError> {
+        match self {
+            Self::Embedded(a) => a.zapret_exits().await,
+            Self::Remote(r) => {
+                r.request(Method::GET, crate::wire::ZAPRET_EXIT_PATH, None)
+                    .await
+            }
+        }
+    }
+
+    /// Stop the exits `target` names, and report which containers went.
+    ///
+    /// Separate from [`Self::zapret_disable`] on purpose: several exits can run at once, one per AUX
+    /// channel, so turning one strategy off must not turn the others off with it.
+    pub async fn zapret_exit_down(
+        &self,
+        target: &neko_control::ZapretExitTarget,
+    ) -> Result<Vec<String>, PublicError> {
+        match self {
+            Self::Embedded(a) => a.zapret_exit_down(target).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    crate::wire::ZAPRET_EXIT_DOWN_PATH,
+                    Some(serde_json::json!({ "target": target })),
                 )
                 .await
             }

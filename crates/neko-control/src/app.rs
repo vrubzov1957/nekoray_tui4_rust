@@ -8,7 +8,10 @@ use crate::{
     import_registry::ImportRegistry,
     operation_registry::OperationRegistry,
     subscription_service,
-    zapret::{ZapretCatalog, ZapretEnableOutcome, ZapretService, ZapretSweepStep},
+    zapret::{
+        ZapretArmOutcome, ZapretCatalog, ZapretEnableOutcome, ZapretExitStatus, ZapretExitTarget,
+        ZapretService, ZapretSweepStep,
+    },
 };
 use futures_util::{StreamExt, stream};
 use neko_domain::{
@@ -3718,6 +3721,72 @@ impl AppService {
     /// live, and [`ErrorCode::ZapretEngineUnavailable`] when the engine is not installed.
     pub async fn zapret_enable(&self, selector: &str) -> Result<ZapretEnableOutcome, PublicError> {
         self.zapret_service()?.enable(selector).await
+    }
+
+    /// Enable the raw tier without choosing a strategy, after verifying its placement can serve.
+    ///
+    /// The TUI's `z` reaches this. It is what "zapret mode" means under the container placement: the
+    /// tier is on, the container-router subsystem has been checked, and no strategy is steering until
+    /// the user starts one. The virtual group's presence follows this, so arming is also what makes
+    /// the strategies reachable.
+    ///
+    /// # Errors
+    ///
+    /// As [`ZapretService::arm`]: [`ErrorCode::UnsupportedEnvironment`] when the container tier cannot
+    /// serve, carrying [`ZapretExitStatus::advice`] as the message.
+    pub async fn zapret_arm(&self) -> Result<ZapretArmOutcome, PublicError> {
+        self.zapret_service()?.arm().await
+    }
+
+    /// [`Self::zapret_enable`] with the exit published on `port` rather than on the first free one.
+    ///
+    /// The TUI's `shift+<n>` reaches this: the digit names a slot, [`zapret::exit_slot_port`] turns it
+    /// into a port, and the port is passed through here so the caller never spells a port range out.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::zapret_enable`], plus [`ErrorCode::InvalidArgument`] when `port` is outside the exit
+    /// range — which is a real refusal rather than a formality, because the range abuts two others the
+    /// product also owns.
+    pub async fn zapret_enable_at(
+        &self,
+        selector: &str,
+        port: Option<u16>,
+    ) -> Result<ZapretEnableOutcome, PublicError> {
+        self.zapret_service()?.enable_at(selector, port).await
+    }
+
+    /// Which container exits exist, and whether this machine could start one.
+    ///
+    /// The `m` window's AUX list reads this to show a strategy beside the local port it is reachable
+    /// on. A machine with no container runtime is **not** an error: [`ZapretExitStatus::guidance`]
+    /// says what to install, and an empty list beside that guidance is the honest answer.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::ExternalProcessFailed`] when a runtime is present but its daemon refuses to list
+    /// containers.
+    pub async fn zapret_exits(&self) -> Result<ZapretExitStatus, PublicError> {
+        self.zapret_service()?.exit_status().await
+    }
+
+    /// Stop the exits `target` names, and report which containers went.
+    ///
+    /// The TUI's `+` reaches this to turn a strategy back off. It is deliberately *not*
+    /// [`Self::zapret_disable`]: several exits can run at once (Р9), one per AUX channel, so stopping
+    /// the one under the cursor must not stop the others — `disable` remains the "tear the whole raw
+    /// tier down" action it has always been.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::UnsupportedEnvironment`] when there is no container runtime — which a caller
+    /// turning a strategy off should read as success, because an exit that cannot exist is not
+    /// running — and [`ErrorCode::ExternalProcessFailed`] when the daemon refuses a removal.
+    pub async fn zapret_exit_down(
+        &self,
+        target: &ZapretExitTarget,
+    ) -> Result<Vec<String>, PublicError> {
+        self.zapret_service()?.exit_down(target).await
     }
 
     /// Take the raw tier down and clear the active marker with it.

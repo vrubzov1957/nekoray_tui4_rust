@@ -1293,6 +1293,11 @@ fn platform_name(platforms: neko_domain::PlatformMask) -> String {
 fn status_name(status: ZapretEngineStatus) -> &'static str {
     match status {
         ZapretEngineStatus::Idle => "idle",
+        // Printed as `armed` rather than as `running`: the tier is on and its placement was verified,
+        // but no strategy is steering. `nekotui zapret status` is the surface a script reads, so the
+        // word has to distinguish the two — a script that saw `running` would conclude a datapath was
+        // up and could act on it.
+        ZapretEngineStatus::Armed => "armed",
         ZapretEngineStatus::Starting => "starting",
         ZapretEngineStatus::Running => "running",
         ZapretEngineStatus::Stopping => "stopping",
@@ -1457,6 +1462,7 @@ mod tests {
     fn statuses_and_outcomes_are_named() {
         for status in [
             ZapretEngineStatus::Idle,
+            ZapretEngineStatus::Armed,
             ZapretEngineStatus::Starting,
             ZapretEngineStatus::Running,
             ZapretEngineStatus::Stopping,
@@ -1464,6 +1470,12 @@ mod tests {
         ] {
             assert!(!status_name(status).is_empty());
         }
+        assert_eq!(status_name(ZapretEngineStatus::Armed), "armed");
+        assert_ne!(
+            status_name(ZapretEngineStatus::Armed),
+            status_name(ZapretEngineStatus::Running),
+            "a script reads this word to decide whether a datapath is up"
+        );
         for outcome in [
             neko_domain::TestOutcome::Unknown,
             neko_domain::TestOutcome::Testing,

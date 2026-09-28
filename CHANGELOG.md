@@ -1,5 +1,102 @@
 # Changelog
 
+## Unreleased — iteration 13
+
+- **stopped the `Zapret` group from activating a strategy nobody named, made `Enter` refuse instead of
+  starting one, and gave the AUX keys something to start** (ADR-0045, superseding ADR-0040 decision 2).
+  Three reports from one session on the now-live virtual group, and the first one is a **reversal**
+  rather than a preference:
+  - **the remembered strategy is gone, and so is the first-row fallback.** ADR-0040 added the memory
+    because `disable` clears the catalog's `active` column and the chain ended at `strategies.first()`,
+    so a user with 74 strategies was always given the first. That reasoning stopped holding when
+    ADR-0044 changed what "activating a strategy" *is*: enabling one now starts a **container exit**, a
+    per-strategy traffic path on an AUX channel — so a plane that picks a strategy on the user's behalf
+    picks a **path** on their behalf, and the memory was strictly worse than the first-row default it
+    replaced because it re-armed the *previous session's* choice. `active_zapret_selector` is now
+    "the cursor's row, else the row the engine reports as active, else `None`", and `None` is an
+    answer rather than a failure: the caller turns it into a notice that distinguishes an **empty
+    catalog** (import one) from a **catalog nobody has chosen from** (choose one), because collapsing
+    those two sent a user who had already imported seventy strategies looking for a missing import;
+  - **`Enter` on a strategy row now refuses, with a modal that names the keys which work.** ADR-0042
+    decision 1 made a zapret exit AUX-only and said the refusal must be visible; what it did not settle
+    is *which key* it sits on, and `Enter` had been a working alias for "start this strategy". Keeping
+    it was the worse option — `Enter` means "make this the Primary", so the alias would have made **the
+    one key that must never promote a strategy the quickest way to start one**. The modal is dismissed
+    by `Enter` as well as `Esc`: nothing is being confirmed, and an `Esc`-only modal traps the user in
+    the one interaction where the obvious key does nothing;
+  - **`+` and `shift+<n>` in the view now start and stop a container exit.** They mean on a strategy row
+    exactly what they mean on a server row — "make this reachable as an AUX channel", pressed again to
+    take it away — so the two views do not teach different hands. `shift+<n>` names the n-th **published**
+    port (slot 1 is `HOST_PORT_BASE`, 12081, and the span is 15 ports, one per AUX slot the runtime can
+    hold). The mapping is `neko_control::exit_slot_port` rather than arithmetic at the call site, for the
+    same reason the other two ranges are allocated in the control layer — a caller that re-derives a port
+    range is a second source of truth for it and the failure is silent — and `exit_up` now **refuses** a
+    caller-supplied port outside the range, because the three ranges abut and this is the one door that
+    takes a number from a keystroke. The toggle re-reads the exit list before deciding, since starting a
+    *second* exit for one strategy is the one outcome it must not have, and a move between slots is a
+    stop-then-start because `exit_up` only removes the container at the target name;
+  - **the `m` window's AUX list now carries the exits**, as `AUX 127.0.0.1:<port> → <strategy>`. An exit
+    has **no outbound address** — its traffic leaves through its own container — so the remote
+    `host:port` a *server* row carries would be a lie here; what it does have is a **local listener**,
+    and that is the string a user pastes into a universal SOCKS client. The bare port was shown first
+    and the user corrected it: `12081` is not something a client can be pointed at, and `127.0.0.1` is
+    not invented — it is the address the port is actually published on. The string comes from
+    `ZapretExitRow::endpoint`, the sibling of `ZapretExit::endpoint`, so the CLI's `endpoint` line and
+    this row cannot drift apart. Three states are kept distinct rather than collapsed: *not read yet*,
+    *read and empty* (with the carrier's guidance when there is no runtime), and *rows* (with the
+    runtime's own state word when an exit is stopped). Collapsing the first into the second would have
+    the window claim "no exits" on a machine whose container daemon is simply stopped — the one reading
+    a user would act on by rebuilding something that was never broken;
+  - **`z`-on now arms the tier rather than activating a strategy, and `z`-off stops every exit.** The
+    container placement broke the assumption that "the tier is on" and "an engine is running" are the
+    same fact: there is no host-side engine process at all, so the tier can legitimately be on with
+    nothing steering. `ZapretEngineStatus::Armed` names that state (`0008` adds `armed` to the `status`
+    CHECK), and `zapret_enabled()` is the wide predicate that drives the group's presence and the
+    toggle, while `zapret_active()` stays the narrow "is a packet being touched" that the header and the
+    reset prompt ask — folding the two together would make the virtual group vanish the instant the user
+    armed it, taking the strategies with it. Arming **verifies the container-router subsystem** first
+    and refuses with `ZapretExitStatus::advice` when it cannot serve, so a lit control is never a
+    control with nothing behind it. It starts no exit and names no strategy: `armed_snapshot` clears
+    `active_strategy_id` and deliberately **keeps** `last_strategy_id`, because arming is not a choice
+    and forgetting the user's strategy there would be a `disable`'s job done by the wrong operation.
+    `z`-off is `disable`, which already tears down **both** placements and treats "no container runtime"
+    as the proof that there are no exits rather than as a failure;
+  - **fixed the AUX keys being unreachable inside the view they were written for.** `+` and `shift+<n>`
+    were given an arm in the view's dispatch and left on `is_server_row_action`, whose guard runs
+    *before* the dispatch — so the keys answered "that acts on a server row · ] to go back to a server
+    group first" and the handler was dead code. They are no longer server-row actions: on a strategy row
+    they mean what they mean on a server row, with a container exit as the channel. `shift+l` stays
+    refused — a strategy has no LAN to share — and `l` stays on the list but is spared by the caller,
+    because inside the view it is the sweep;
+  - **repaired a migration that deleted a column, and the version counter that was never bumped.**
+    `0008` rebuilds `zapret_engine_state` to widen its `status` CHECK, and a rebuild restates the table
+    in full — so its `CREATE TABLE`, written from the schema as it stood *before* `0007`, silently
+    dropped `last_strategy_id` and the copy could not save it. Every read of the engine slot then failed
+    with `no such column: last_strategy_id`, which took `z` down with it. `0008` is corrected, and
+    `CURRENT_SCHEMA_VERSION` goes from **7** to **9** — it had been left at 7 when `0008` was added,
+    which also meant the pre-migration backup was skipped. Because a migration is applied once and never
+    revisited, fixing the file cannot help a database that already ran it, so
+    `repairs/0009_zapret_last_strategy_restored.sql` adds the column back behind a `PRAGMA table_info`
+    probe: SQLite has no `ADD COLUMN IF NOT EXISTS`, and an unguarded one would break every *correct*
+    database. The batch lives in `repairs/` rather than `migrations/` because the files there are the
+    recipe for building the current schema from empty — which `scripts/verify-static.py` does as a gate
+    — and a repair for one broken shape is not part of it. A test asserts that a repaired table and a
+    freshly created one are `PRAGMA table_info`-identical;
+  - **new surface.** `ZapretService::enable_at(selector, port)` beside `enable`, and `ZapretService::arm`
+    beside them; `ZapretExitRow::endpoint`; `AppService::zapret_exits` / `zapret_exit_down` /
+    `zapret_arm`; `GET /v1/zapret/exit`, `POST /v1/zapret/exit/down` and `POST /v1/zapret/arm`; an
+    optional `port` on the wire's `ZapretEnable` (`serde(default)`, so an older payload stays valid).
+    The separate `exit/down` route exists because several exits run at once (ADR-0042 decision 2, Р9),
+    so turning one strategy off must not be `zapret_disable`, which stops the whole raw tier.
+    `ZapretExitStatus`/`ZapretExitRow` and `ZapretExitTarget` gained `Serialize`/`Deserialize`, without
+    which a TUI talking to a daemon would silently show an empty exit list — the worst outcome, because
+    it reads as "nothing is running";
+  - **recorded what is still open** in ADR-0045: the deprecated host engine ignores the pinned port; the
+    exit path still does not consult the TUN exclusion (`exit_up` never reaches the coordinator — the TUI
+    guards it, the backend does not); `stop_runtime` versus the containers is still undecided (§7.2); and
+    an exit is **not yet registered as a stored server**, so the `m` window lists the exits beside the
+    runtime slots rather than *as* them — that is the plan's Ф5 "binding the AUX slot".
+
 ## Unreleased — iteration 12
 
 - **made the container exit the raw tier's main path, and demoted the per-platform engines to a

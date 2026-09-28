@@ -183,6 +183,10 @@ fn zapret_engine_label(snapshot: &neko_domain::ZapretEngineSnapshot) -> &'static
     use neko_domain::ZapretEngineStatus;
     match snapshot.status {
         ZapretEngineStatus::Idle => "off",
+        // Not "running": an armed tier has been verified available and nothing is steering yet, and
+        // a label that said "running" here would be the claim ADR-0037 forbids. The word also has to
+        // differ from "off", because the group is present and `z` means "turn it off".
+        ZapretEngineStatus::Armed => "armed",
         ZapretEngineStatus::Starting => "starting",
         ZapretEngineStatus::Running if snapshot.last_error.is_some() => "degraded",
         ZapretEngineStatus::Running => "running",
@@ -1145,6 +1149,7 @@ mod zapret_group_bar_tests {
     fn the_engine_state_is_always_named() {
         for status in [
             ZapretEngineStatus::Idle,
+            ZapretEngineStatus::Armed,
             ZapretEngineStatus::Starting,
             ZapretEngineStatus::Running,
             ZapretEngineStatus::Stopping,
@@ -1155,6 +1160,12 @@ mod zapret_group_bar_tests {
         assert_eq!(
             zapret_engine_label(&running(ZapretEngineStatus::Running)),
             "running"
+        );
+        // An armed tier is on but not steering, and the label has to say both: "running" would claim
+        // a packet is being touched, and "off" would contradict the group being present.
+        assert_eq!(
+            zapret_engine_label(&running(ZapretEngineStatus::Armed)),
+            "armed"
         );
 
         let degraded = ZapretEngineSnapshot {

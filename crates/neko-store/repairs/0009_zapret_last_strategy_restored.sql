@@ -1,0 +1,41 @@
+-- Restore `zapret_engine_state.last_strategy_id` on the databases `0008` dropped it from.
+--
+-- # Why this is not in `migrations/`
+--
+-- The files in `migrations/` are the recipe for building the **current** schema: they are applied in
+-- order to an empty database, and `scripts/verify-static.py` does exactly that as a gate. This batch
+-- cannot be one of them, because it is only correct against one *broken* shape — it is an
+-- unconditional `ALTER TABLE … ADD COLUMN`, and on a fresh database, where the fixed `0008` has
+-- already added the column, it is a hard error (`duplicate column name`). So it lives here, where the
+-- directory itself says "not a schema step", and `migrate` runs it only after checking that the
+-- column is actually missing.
+--
+-- # What it repairs
+--
+-- `0008` rebuilds `zapret_engine_state` to widen its `status` CHECK, and the first version of it was
+-- written from the schema as it stood *before* `0007` — so the rebuild's `CREATE TABLE` omitted
+-- `last_strategy_id`, and the copy that followed did not carry it. The column is not decorative: it is
+-- the strategy the user last chose, and `row_engine_state` selects it by name, so the effect was that
+-- every read of the engine slot failed with `no such column: last_strategy_id` — the `z` control, the
+-- raw-tier screen and the CLI's `status` all at once.
+--
+-- `0008` is fixed, so a database that has not run it yet never loses the column. This file exists for
+-- the databases that already ran the broken one: a migration is applied once and never revisited, so
+-- repairing `0008` in place would leave every already-upgraded installation permanently broken. That
+-- is the whole reason this is a new numbered step rather than an edit.
+--
+-- # Why it is an `ADD COLUMN` and not another rebuild
+--
+-- The column is gone and its value with it, so there is nothing to copy and nothing to preserve — a
+-- rebuild would be a `DROP TABLE` on the one table that holds the engine's live state, taken to
+-- recreate what an `ALTER TABLE` adds in place. The `REFERENCES` clause is permitted here for the
+-- reason `0007`'s comment gives: SQLite allows it while the added column's default is NULL, and a
+-- database whose column was just recreated has nothing remembered.
+--
+-- The column is added **last**, which is where `0007`'s own `ADD COLUMN` put it and where the fixed
+-- `0008` declares it. Column order is not semantically load-bearing — every reader selects by name —
+-- but it means a repaired database and a freshly created one have the same table, which is the only
+-- way a `PRAGMA table_info` comparison is meaningful. `migrations.rs` has a test that asserts it.
+
+ALTER TABLE zapret_engine_state ADD COLUMN last_strategy_id TEXT
+    REFERENCES zapret_strategies(id) ON DELETE SET NULL;

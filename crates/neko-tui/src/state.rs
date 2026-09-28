@@ -291,6 +291,15 @@ pub enum ModalState {
     Info {
         body: String,
     },
+    /// A zapret strategy was asked to become the Primary connection, which it can never be.
+    ///
+    /// A modal rather than a notice because the refusal has to be *actionable*: the key that was
+    /// pressed does nothing here, and the keys that work are two keystrokes away on the same row.
+    /// ADR-0042 decision 1 makes this a likely action rather than a rare one — `Enter` is the most
+    /// pressed key in the interface, and a strategy row looks exactly like a server row.
+    ZapretAuxOnly {
+        strategy: String,
+    },
     ImportPreview {
         token: String,
         format: String,
@@ -314,6 +323,13 @@ pub enum ModalState {
     /// "do nothing". `enable_zapret` names which plane the user asked for.
     PlaneSwitch {
         enable_zapret: bool,
+        /// The exit's published port, carried from the keystroke that raised the modal.
+        ///
+        /// Carried rather than re-derived on confirm because the cursor can move while a modal is
+        /// up, and `shift+<n>` names a slot: re-deriving the selector from the cursor is correct
+        /// (the modal is about the row the user was on, and the row is what the cursor holds), but
+        /// the *slot* is not in the cursor at all, so it would be lost.
+        port: Option<u16>,
     },
     BackendTransition {
         target: BackendMode,
@@ -378,6 +394,14 @@ pub struct UiState {
     /// The zapret catalog, loaded lazily. Needed to pick a strategy for the `z` toggle, because that
     /// button has no selection of its own until the virtual group exists (§4.2).
     pub zapret_catalog: neko_control::ZapretCatalog,
+    /// The container exits, or `None` before anything has asked for them.
+    ///
+    /// `Option` rather than an empty list, because "we have not looked" and "there are none" are
+    /// different claims and the `m` window must not make the second one out of the first: a machine
+    /// with a stopped container daemon would otherwise show "no exits" as though it had checked.
+    /// Fetched when the `m` window opens and on `r` rather than on its one-second tick, because
+    /// listing containers spawns the runtime's CLI and the list changes only when the user acts.
+    pub zapret_exits: Option<neko_control::ZapretExitStatus>,
     pub logs: Vec<PublicLogEntry>,
     pub log_scroll: usize,
     pub log_follow: bool,
@@ -424,6 +448,7 @@ impl UiState {
             runtime: b.status.runtime,
             zapret: ZapretEngineSnapshot::default(),
             zapret_catalog: neko_control::ZapretCatalog::default(),
+            zapret_exits: None,
             logs: b.log_tail,
             log_scroll: 0,
             log_follow: true,
@@ -489,14 +514,18 @@ impl UiState {
 
     /// Whether the virtual `Zapret` entry is part of the navigation order.
     ///
-    /// The entry is present exactly while the raw tier is live, which is §4's own rule ("`z`
+    /// The entry is present exactly while the raw tier is **on**, which is §4's own rule ("`z`
     /// enables … a virtual group appear", "`z` again … the virtual group disappears") and the one
     /// the user asked for. ADR-0036 made it unconditional to keep `i/n` from moving under the
     /// reader; ADR-0037 reverses that, and the movement is bounded by the fact that the only thing
     /// which changes this flag is an explicit plane transition.
+    ///
+    /// It reads [`Self::zapret_enabled`] rather than [`Self::zapret_active`] because "on" now includes
+    /// an armed-but-idle tier, and the group is the only route to the strategies: deciding this on
+    /// "steering" would hide the group the instant the user armed it.
     #[must_use]
     pub fn zapret_entry_present(&self) -> bool {
-        self.zapret_active()
+        self.zapret_enabled()
     }
 
     /// One entry of the main table's navigation order — the virtual `Zapret` group first, when the
@@ -686,6 +715,10 @@ impl UiState {
     ///
     /// Derived from the observed slot, like [`Self::tun_active`]: the raw tier owns no socket and no
     /// proxy connection, so it is the slot and nothing else that says whether it is steering.
+    ///
+    /// "Steering" is the narrow question, and [`Self::zapret_enabled`] is the wide one. They were the
+    /// same question until the container placement made a strategy-less tier possible; see that
+    /// method for why the distinction is not pedantry.
     #[must_use]
     pub fn zapret_active(&self) -> bool {
         // Both sources are consulted because they answer different questions: the observed slot is
@@ -694,6 +727,27 @@ impl UiState {
         // catches up, and the toggle must see it either way.
         runtime_slot_ready(&self.runtime, RuntimeSlot::Zapret)
             || self.zapret.status == ZapretEngineStatus::Running
+    }
+
+    /// Whether the raw tier is **on** — armed, or actually steering.
+    ///
+    /// The wide predicate, and the one the virtual group's presence and the `z` toggle are decided
+    /// on. The narrow one is [`Self::zapret_active`], which answers "is a packet being touched".
+    ///
+    /// # Why the two are different
+    ///
+    /// On the main path there is no host-side engine process: each strategy runs in its own container
+    /// exit, so a user can legitimately enable the tier and start nothing. That state is
+    /// [`ZapretEngineStatus::Armed`], and folding it into `zapret_active` would be wrong in both
+    /// directions at once — the header and the reset prompt ask the narrow question (nothing is
+    /// steering, so nothing is at risk) while the group and the toggle ask the wide one (the tier is
+    /// on, so the strategies are reachable and `z` means "off").
+    ///
+    /// Treating an armed tier as *off* is the failure this prevents, and it is not cosmetic: the
+    /// group would vanish the moment the user armed it, taking the strategies with it.
+    #[must_use]
+    pub fn zapret_enabled(&self) -> bool {
+        self.zapret_active() || self.zapret.status == ZapretEngineStatus::Armed
     }
 
     /// Whether the **TUN plane** holds the packet path — the predicate the TUN ⇄ raw-tier exclusion
@@ -726,6 +780,11 @@ impl UiState {
     /// steering then — "the engine exists" is not the question. The engine's own snapshot is
     /// consulted alongside the applied slot for the reason [`Self::zapret_active`] gives: a daemon
     /// left live by a previous process is invisible in this process's slots.
+    ///
+    /// [`ZapretEngineStatus::Armed`] is deliberately **absent** from the set. An armed tier has no
+    /// packet filter loaded anywhere — that is what arming means — so it holds nothing, and counting
+    /// it here would refuse TUN on a machine where the two cannot actually collide. The conflict
+    /// appears when an exit starts, and that is the path that raises the confirmation.
     #[must_use]
     pub fn zapret_plane_held(&self) -> bool {
         self.runtime.applied.slots.zapret == RuntimeStatus::Running
@@ -753,6 +812,32 @@ impl UiState {
         self.zapret.active_strategy_id
     }
 
+    /// The local port the exit running `strategy` publishes on, when one is running.
+    ///
+    /// This is the whole of what the `m` window shows for a zapret row, and it is a *port* rather
+    /// than an address because an exit has no outbound address: it is a SOCKS listener on loopback
+    /// whose traffic leaves through the container's own netns. Printing the container's endpoint
+    /// there would answer a question nobody asked — what an application needs to know is which local
+    /// port reaches which strategy.
+    ///
+    /// # Matching is by name, and that is a real limit
+    ///
+    /// An exit carries its strategy's **name** in a container label, because a name is what a human
+    /// reads in `docker ps`, so two strategies sharing a name are indistinguishable here. The catalog
+    /// reports duplicates through `ZapretCatalog::duplicated_names` for exactly this reason, and
+    /// `resolve` refuses an ambiguous selector — but a lookup that has already been handed one row
+    /// cannot recover the distinction, so this returns the first match and the ambiguity stays
+    /// visible in the catalog rather than being hidden here.
+    #[must_use]
+    pub fn zapret_exit_port(&self, strategy: &str) -> Option<u16> {
+        self.zapret_exits
+            .as_ref()?
+            .exits
+            .iter()
+            .find(|row| row.strategy.as_deref() == Some(strategy) && row.host_port.is_some())
+            .and_then(|row| row.host_port)
+    }
+
     /// Whether the embedded runtime owns a plane that has to be torn down before the process exits.
     ///
     /// Wider than [`Self::effective_connection_count`]: that counts *proxy connections*, and the raw
@@ -765,22 +850,28 @@ impl UiState {
     }
 
     /// The strategy the `z` toggle would activate: the `Zapret` view's cursor when it is current,
-    /// else the one last chosen on this machine, else the persisted active row, else the first.
+    /// else the row the engine itself reports as active, else nothing.
     ///
-    /// The cursor wins while the virtual view is open because that is the view *being* a selection:
-    /// moving the cursor there and then pressing `z` would be a round trip through a different
-    /// strategy otherwise.
+    /// # Why nothing is a legitimate answer
     ///
-    /// Outside the view the **remembered** choice comes first — `last_strategy_id`, written when a
-    /// strategy is activated and deliberately *not* cleared when the raw tier is stopped. The
-    /// engines cannot start without a strategy, so `z`-on always activates one, and the user's
-    /// complaint was that it was always the first: stopping the plane and starting it again forgot
-    /// which strategy they had picked. The catalog's `active` flag is the rung below it rather than
-    /// the same one, because `disable` clears it — it survives only to carry an upgrade forward, from
-    /// a database written before the remembered column existed (ADR-0040 decision 2).
+    /// This used to fall back to `last_strategy_id` — the strategy the user last chose, persisted so
+    /// that stopping the plane and starting it again did not forget it (ADR-0040) — and then to the
+    /// catalog's first row. Both rungs are **gone**, and removing them is a deliberate reversal
+    /// rather than a simplification: with the engine in a container exit, enabling a strategy is
+    /// *starting an exit*, and an exit is a per-strategy object that occupies an AUX slot (ADR-0042).
+    /// A plane that silently picks a strategy on behalf of the user therefore picks a **traffic path**
+    /// on their behalf, and the remembered choice made that worse rather than better: it re-armed the
+    /// strategy from the previous session at the moment the user was least likely to be thinking about
+    /// which one it was.
     ///
-    /// `None` means the catalog is empty — a legitimate state (nothing imported yet) that the toggle
-    /// reports rather than guessing at.
+    /// So the rule is now: `z` activates a strategy only when the user has *named* one — by moving the
+    /// cursor in the `Zapret` view, which is that view being a selection — or when the engine itself
+    /// says one is already active. `None` is not a failure to be papered over; it is the answer, and
+    /// the caller turns it into a notice that names the keys that choose one.
+    ///
+    /// The catalog's `active` rung stays, and it is not a memory of a choice: it is what the machine
+    /// reports, and it survives only to carry an upgrade forward from a database written before the
+    /// remembered column existed (ADR-0040 decision 2).
     #[must_use]
     pub fn active_zapret_selector(&self) -> Option<String> {
         let strategies = self.zapret_catalog.strategies();
@@ -790,23 +881,10 @@ impl UiState {
         {
             return Some(cursor.to_string());
         }
-        // Validated against the catalog, not trusted: the row can be gone — the store nulls the
-        // column on delete, but this copy was read before that — and a selector naming a strategy
-        // that no longer exists is a refusal the user cannot act on.
-        let remembered = self
-            .zapret
-            .last_strategy_id
-            .as_ref()
-            .filter(|id| strategies.iter().any(|strategy| &strategy.id == *id));
-        remembered
-            .or_else(|| {
-                strategies
-                    .iter()
-                    .find(|strategy| strategy.active)
-                    .map(|strategy| &strategy.id)
-            })
-            .or_else(|| strategies.first().map(|strategy| &strategy.id))
-            .map(ToString::to_string)
+        strategies
+            .iter()
+            .find(|strategy| strategy.active)
+            .map(|strategy| strategy.id.to_string())
     }
 
     #[must_use]
@@ -1168,6 +1246,112 @@ mod plane_exclusion_tests {
     }
 }
 
+/// The armed tier: the state the container placement made possible, and the one `z`-on produces.
+///
+/// The property under test is a **split between two predicates**, and each half is the bug the other
+/// half would hide. Deciding "is the tier on" on [`UiState::zapret_active`] alone makes the virtual
+/// group vanish the instant the user arms it — taking the strategies with it, because the group is
+/// the only route to them. Deciding the plane exclusion on the wide predicate instead would refuse
+/// TUN on a machine where the two cannot collide, since an armed tier has no packet filter anywhere.
+#[cfg(test)]
+mod armed_tier_tests {
+    use super::*;
+    use neko_control::{ZapretExitRow, ZapretExitStatus};
+    use neko_domain::{ZapretEngineSnapshot, ZapretEngineStatus};
+
+    /// A state whose raw tier is armed: on, verified, and steering nothing.
+    fn armed(mut state: UiState) -> UiState {
+        state.zapret = ZapretEngineSnapshot {
+            status: ZapretEngineStatus::Armed,
+            ..ZapretEngineSnapshot::default()
+        };
+        state
+    }
+
+    /// An armed tier is **on** for the group and the toggle, and **off** for the header, the
+    /// exclusion and the quit path.
+    #[test]
+    fn an_armed_tier_shows_the_group_without_holding_the_path() {
+        let state = armed(test_state());
+
+        // On: the tier is enabled, so the virtual entry is in the navigation order — with no real
+        // group at all, which is the whole point of it being a view rather than a row.
+        assert!(state.zapret_enabled());
+        assert!(state.zapret_entry_present());
+        assert_eq!(
+            state.group_count(),
+            1,
+            "the virtual entry, and no real group"
+        );
+
+        // Off: nothing is steering, so the header paints nothing, the TUN exclusion is not raised,
+        // and a quit has no plane of this process's own to tear down. Counting an armed tier as
+        // "holding the path" would refuse TUN where the two cannot collide.
+        assert!(!state.zapret_active());
+        assert!(!state.zapret_plane_held());
+        assert!(!state.runtime_owns_live_plane());
+    }
+
+    /// Entering the armed view makes the virtual entry the *current* one — the state a user is in
+    /// immediately after `z`, which is the moment they are about to pick a strategy.
+    #[test]
+    fn the_armed_entry_is_the_current_one_once_the_view_is_entered() {
+        let mut state = armed(test_state());
+        assert_eq!(state.current_group_ref(), None, "nothing is selected yet");
+        state.zapret_view = true;
+        assert_eq!(state.current_group_ref(), Some(GroupRef::Zapret));
+    }
+
+    /// The `m` window's lookup: a strategy is found by the exit that **names** it, and only when
+    /// that exit publishes a port.
+    ///
+    /// The port-less and strategy-less rows are the two halves that are easy to get wrong. A
+    /// container carrying no port label is a real state (`ZapretExitRow::host_port` is an `Option`
+    /// for exactly this), and reporting it as a reachable port would send the user to a socket
+    /// nothing is listening on; a row with a port but no strategy belongs to no row in the table, so
+    /// no strategy may match it.
+    #[test]
+    fn a_strategy_is_located_by_the_exit_that_names_it() {
+        let row = |strategy: Option<&str>, port: Option<u16>| {
+            let number = port.unwrap_or(0);
+            ZapretExitRow {
+                name: format!("nekotui-zapret-exit-{number}"),
+                host_port: port,
+                strategy: strategy.map(str::to_owned),
+                running: port.is_some(),
+                state: "Up 2 minutes".to_owned(),
+            }
+        };
+        let mut state = test_state();
+        assert_eq!(
+            state.zapret_exit_port("general"),
+            None,
+            "nothing has been read yet, which is not the same as an empty list"
+        );
+
+        state.zapret_exits = Some(ZapretExitStatus {
+            runtime: Some("docker".to_owned()),
+            daemon: true,
+            image: "nekotui-zapret-exit".to_owned(),
+            image_present: true,
+            exits: vec![
+                row(Some("general"), Some(12081)),
+                row(Some("alt9"), None),
+                row(None, Some(12083)),
+            ],
+            guidance: None,
+        });
+
+        assert_eq!(state.zapret_exit_port("general"), Some(12081));
+        assert_eq!(
+            state.zapret_exit_port("alt9"),
+            None,
+            "an exit with no port label names no reachable port"
+        );
+        assert_eq!(state.zapret_exit_port("nothing"), None);
+    }
+}
+
 /// A `UiState` with nothing in it: no groups, no catalog, no runtime, embedded backend.
 ///
 /// Test-only, and shared with this crate's other test modules — the virtual-group work needs a state
@@ -1388,7 +1572,7 @@ mod group_view_tests {
         assert_eq!(
             state.active_zapret_selector().as_deref(),
             Some(ids[0].as_str()),
-            "outside the view the catalog's persisted active row wins"
+            "outside the view the row the engine reports as active is the only answer"
         );
 
         state.zapret_view = true;
@@ -1405,7 +1589,7 @@ mod group_view_tests {
         assert_eq!(
             state.active_zapret_selector().as_deref(),
             Some(ids[0].as_str()),
-            "a stale cursor falls back to the persisted row"
+            "a stale cursor falls back to the row the engine reports"
         );
 
         state.zapret_view = false;
@@ -1417,41 +1601,45 @@ mod group_view_tests {
         );
     }
 
-    /// `z`-on brings back the strategy the user last activated rather than the first row, and falls
-    /// back to the first only when nothing was ever chosen.
+    /// `z`-on no longer resurrects a strategy the user did not just name.
+    ///
+    /// This is a reversal of ADR-0040's remembering half, and the reason is the container exit: an
+    /// exit is a per-strategy traffic path, so a plane that picks a strategy on the user's behalf
+    /// picks a path on their behalf. The remembered rung was the worst case, because it re-armed the
+    /// previous session's choice at the moment the user was least likely to be thinking about it —
+    /// and the first-row fallback was worse still, since it is not a choice at all.
     #[test]
-    fn the_toggle_remembers_the_last_strategy_it_activated() {
+    fn the_toggle_no_longer_resurrects_a_strategy_nobody_named() {
         let mut state = test_state();
         // Neither row is `active`: this is the state `disable` leaves behind, which is exactly when
-        // the remembered choice is the only thing that can name the right strategy.
+        // the removed rungs used to supply an answer.
         state.zapret_catalog = test_zapret_catalog(&[("first", false), ("second", false)]);
         let ids: Vec<neko_domain::ZapretStrategyId> = state
             .zapret_strategies()
             .iter()
             .map(|strategy| strategy.id)
             .collect();
-        let first = ids[0].to_string();
-        let second = ids[1].to_string();
 
         assert_eq!(
-            state.active_zapret_selector().as_deref(),
-            Some(first.as_str()),
-            "nothing chosen yet: the first strategy is the default"
+            state.active_zapret_selector(),
+            None,
+            "nothing named and nothing active: no strategy is activated by default"
         );
 
         state.zapret.last_strategy_id = Some(ids[1]);
         assert_eq!(
-            state.active_zapret_selector().as_deref(),
-            Some(second.as_str()),
-            "the remembered strategy outranks the first row"
+            state.active_zapret_selector(),
+            None,
+            "the remembered strategy is no longer a rung, even when it still exists"
         );
 
-        // A remembered row that has since been deleted is ignored rather than handed to the engine.
-        state.zapret.last_strategy_id = Some(neko_domain::ZapretStrategyId::new());
+        // Naming one — which is what moving the cursor in the view does — is the whole mechanism.
+        state.zapret_view = true;
+        state.zapret_cursor = Some(ids[1]);
         assert_eq!(
             state.active_zapret_selector().as_deref(),
-            Some(first.as_str()),
-            "a remembered row that is gone falls back rather than refusing"
+            Some(ids[1].to_string().as_str()),
+            "an explicit selection is still honoured"
         );
     }
 
@@ -1462,6 +1650,57 @@ mod group_view_tests {
         state.zapret_view = true;
         assert_eq!(state.active_zapret_selector(), None);
         assert_eq!(state.zapret_cursor_pos(), None);
+    }
+
+    /// A row in the `m` window reads the local port out of the exit list, by strategy name.
+    ///
+    /// Three things are pinned here, and each is a way the row could lie. The name is what matches,
+    /// because that is what an exit carries in its label. A row with no published port is not a port
+    /// — `host_port` is optional in the carrier's own record, and returning `0` or the container's
+    /// internal 1080 would print a number an application cannot reach. And "not read yet" is not
+    /// "none": a session that never opened the window must not claim a strategy is off.
+    #[test]
+    fn a_strategy_is_located_by_the_exit_that_names_it() {
+        let mut state = test_state();
+        assert_eq!(
+            state.zapret_exit_port("alt9"),
+            None,
+            "nothing has been read, so nothing is claimed"
+        );
+
+        state.zapret_exits = Some(neko_control::ZapretExitStatus {
+            runtime: Some("docker".into()),
+            daemon: true,
+            image: "nekotui-zapret-exit:latest".into(),
+            image_present: true,
+            exits: vec![
+                neko_control::ZapretExitRow {
+                    name: "nekotui-zapret-exit-12081".into(),
+                    host_port: Some(12081),
+                    strategy: Some("alt9".into()),
+                    running: true,
+                    state: "running".into(),
+                },
+                // A container whose port label is missing: it exists, but it names no port, so it
+                // must not answer the question.
+                neko_control::ZapretExitRow {
+                    name: "nekotui-zapret-exit-12082".into(),
+                    host_port: None,
+                    strategy: Some("alt11".into()),
+                    running: false,
+                    state: "exited".into(),
+                },
+            ],
+            guidance: None,
+        });
+
+        assert_eq!(state.zapret_exit_port("alt9"), Some(12081));
+        assert_eq!(
+            state.zapret_exit_port("alt11"),
+            None,
+            "a row with no published port cannot be reached by an application"
+        );
+        assert_eq!(state.zapret_exit_port("never-imported"), None);
     }
 
     /// A sweep observation writes the verdict and the numbers in one go, and an observation that

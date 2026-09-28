@@ -316,6 +316,25 @@ impl ZapretCatalog {
     }
 }
 
+/// What an arm produced: the tier is enabled and its placement was verified, but no strategy is
+/// steering yet.
+///
+/// A separate type from [`ZapretEnableOutcome`] rather than an `Option` inside it, because the two
+/// describe different acts and an optional field would push the distinction onto every reader. An
+/// enable names **a strategy** and can report what the compiler dropped for it; an arm names none, so
+/// `dropped` and `asset_count` would be fields that are structurally always empty — and a reader who
+/// saw them would reasonably ask what they mean. What an arm does carry is the readiness it verified,
+/// so the caller can say what was checked rather than only that something succeeded.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ZapretArmOutcome {
+    /// The engine snapshot the arm wrote: `Armed`, no strategy, no engine, no pid.
+    pub snapshot: ZapretEngineSnapshot,
+    /// What the arm verified — the runtime, whether its daemon answers, the image, and the exits
+    /// already running. Carried rather than discarded so a UI can report *what* was checked, which is
+    /// the whole content of the user's request for this operation.
+    pub status: ZapretExitStatus,
+}
+
 /// What an enable produced.
 ///
 /// Serializable for the same reason the catalog is: it is the `neko-api` response the TUI's `Enter`
@@ -922,10 +941,75 @@ impl ZapretService {
     /// so requiring exclusive access would have made the service unusable from a shared handle —
     /// which is exactly the shape a TUI holds it in.
     pub async fn enable(&self, selector: &str) -> Result<ZapretEnableOutcome, PublicError> {
-        match self.enable_exit(selector).await {
+        self.enable_at(selector, None).await
+    }
+
+    /// [`Self::enable`], with the exit's published port chosen by the caller.
+    ///
+    /// A sibling rather than a wider `enable`, because the port is the **exit's identity** and not a
+    /// tuning knob: `Some(port)` is what `shift+<n>` in the TUI's `Zapret` view means, and it has to
+    /// be able to name a slot the automatic allocation would not have picked. Passing `None` is the
+    /// ordinary case and is spelled by [`Self::enable`], so the port never appears at a call site
+    /// that has no opinion about it.
+    ///
+    /// The fallback is unchanged: when the exit cannot be started at all, the deprecated host engine
+    /// is tried, and it ignores the port — a host engine owns no published port.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::enable`], plus [`ErrorCode::InvalidArgument`] when `port` is outside the exit range
+    /// [`exit_slot_port`] describes.
+    pub async fn enable_at(
+        &self,
+        selector: &str,
+        port: Option<u16>,
+    ) -> Result<ZapretEnableOutcome, PublicError> {
+        match self.enable_exit(selector, port).await {
             Ok(outcome) => Ok(outcome),
             Err(exit_error) => self.enable_host_engine(selector, exit_error).await,
         }
+    }
+
+    /// Enable the raw tier **without choosing a strategy**, after verifying that its placement can
+    /// serve at all.
+    ///
+    /// # Why this exists now and could not exist before
+    ///
+    /// Until ADR-0044 the raw tier *was* one host process configured **from** a strategy document
+    /// (`Daemon.Run` loads it before binding the socket, and the daemon's own default is not ours), so
+    /// a strategy-less "zapret mode" genuinely did not exist to enable. ADR-0040 recorded that and the
+    /// user accepted it («тогда приемлемо»). The container placement removes the premise: there is no
+    /// host-side engine process at all, each strategy runs in its own container exit, and the tier can
+    /// therefore be **on** while nothing is steering. That state is [`ZapretEngineStatus::Armed`], and
+    /// recording it as `Running` would be the claim ADR-0037 forbids — nothing is touching a packet.
+    ///
+    /// # What it verifies, and what it does not do
+    ///
+    /// It reads [`Self::exit_status`] and refuses when the container tier cannot serve, with
+    /// [`ZapretExitStatus::advice`] as the message: that is the one line naming the state and the
+    /// command, and arming a tier whose placement is missing would leave the user with a lit control
+    /// and no way to use it. It does **not** start an exit, does not touch `last_strategy_id` (arming
+    /// is not a choice, so it does not write the column that records one), and does not clear
+    /// `active_strategy_id` — an arm makes no claim about which strategy is chosen, and a caller that
+    /// wants that column cleared is asking for [`Self::disable`].
+    ///
+    /// # Errors
+    ///
+    /// * [`ErrorCode::UnsupportedEnvironment`] when the container tier cannot serve — no runtime, a
+    ///   stopped daemon, or a missing image. The detail carries [`ZapretExitStatus::guidance`], which
+    ///   is the block of commands, when there is one.
+    /// * [`ErrorCode::ExternalProcessFailed`] when a runtime is present but its daemon refuses to list
+    ///   containers, which [`Self::exit_status`] already reports as an error.
+    /// * Whatever the store reports.
+    pub async fn arm(&self) -> Result<ZapretArmOutcome, PublicError> {
+        let status = self.exit_status().await?;
+        if !status.ready() {
+            return Err(arm_refusal(&status));
+        }
+        let previous = self.db.zapret_engine_state().await?;
+        let snapshot = armed_snapshot(&previous, now_ms());
+        self.db.zapret_save_engine_state(snapshot.clone()).await?;
+        Ok(ZapretArmOutcome { snapshot, status })
     }
 
     /// The main path: start (or re-point) the exit that runs `selector`'s strategy, and record it.
@@ -937,8 +1021,12 @@ impl ZapretService {
     /// # Errors
     ///
     /// Everything [`Self::exit_up`] reports, plus the store's errors.
-    async fn enable_exit(&self, selector: &str) -> Result<ZapretEnableOutcome, PublicError> {
-        let exit = self.exit_up(selector, None).await?;
+    async fn enable_exit(
+        &self,
+        selector: &str,
+        port: Option<u16>,
+    ) -> Result<ZapretEnableOutcome, PublicError> {
+        let exit = self.exit_up(selector, port).await?;
         let snapshot = self.record_placement_running(exit.strategy.id).await?;
         Ok(ZapretEnableOutcome {
             strategy: exit.strategy.clone(),
@@ -1440,7 +1528,12 @@ impl ZapretExit {
 }
 
 /// Which exits [`ZapretService::exit_down`] should remove.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Serializable because the TUI's `+` toggle sends one: an exit is stopped by naming what it *is*
+/// rather than by naming a container, and the three names here are the three ways a user can point at
+/// one — "all of them", "the one on this port", "the one running this strategy".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ZapretExitTarget {
     /// Every exit this product started.
     All,
@@ -1451,7 +1544,12 @@ pub enum ZapretExitTarget {
 }
 
 /// One row of [`ZapretExitStatus`].
-#[derive(Debug, Clone)]
+///
+/// `Serialize`/`Deserialize` because the TUI reads this list over the API to render the exits
+/// beside the runtime's own AUX slots. Without it the `m` window could only show exits in the
+/// embedded case, and a TUI talking to a daemon would silently show an empty list — the worst
+/// outcome, because it reads as "nothing is running".
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ZapretExitRow {
     /// The container's name.
     pub name: String,
@@ -1475,10 +1573,26 @@ impl ZapretExitRow {
             state: record.state.clone(),
         }
     }
+
+    /// The local SOCKS endpoint a client dials, or `None` when the row carries no published port.
+    ///
+    /// The **loopback** endpoint, not an outbound address: an exit's traffic leaves through its own
+    /// container, so it has no server address to name, and the string a user actually needs is the one
+    /// they paste into a client. Those are different things and this is the second — the reason a row
+    /// without a port returns `None` rather than the container's own `1080`, which is inside the
+    /// container's netns and unreachable from the host.
+    ///
+    /// The same computation as [`ZapretExit::endpoint`], and deliberately so: the CLI prints this
+    /// string under its `endpoint` label and the TUI's `m` window shows it per row, so two `format!`s
+    /// that drifted apart would have the two surfaces disagree about where to connect.
+    #[must_use]
+    pub fn endpoint(&self) -> Option<String> {
+        self.host_port.map(|port| format!("127.0.0.1:{port}"))
+    }
 }
 
 /// What [`ZapretService::exit_status`] found.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ZapretExitStatus {
     /// The container runtime's CLI, or `None` when there is none — in which case [`Self::guidance`]
     /// says what to install and the rest of the struct is empty rather than an error.
@@ -1544,6 +1658,34 @@ impl ZapretExitStatus {
     }
 }
 
+/// The published port a pinned exit slot maps to, or `None` when there is no such slot.
+///
+/// `slot` is 1-based, because that is how the AUX hotkeys are numbered: `shift+1` is the first slot.
+/// Slot 1 is [`exit::HOST_PORT_BASE`] itself, and the span runs 15 ports — one per AUX slot the
+/// runtime can hold, which is not a coincidence but the reason [`exit::HOST_PORT_SPAN`] has the value
+/// it does.
+///
+/// # Why the mapping lives here and not in the caller
+///
+/// The published ports are one of three ranges this product owns, and the other two — the 208x AUX
+/// listeners and the image's own 1080 — are allocated in this crate for the same reason: a caller
+/// that re-derives a port range is a second source of truth for it, and the failure mode is silent
+/// (two ranges drift into each other and the product binds a port it did not mean to). The TUI
+/// therefore passes the digit and never the port.
+///
+/// Note that this is *not* the 208x range. A pinned exit slot chooses where the container is
+/// published; which local port an application connects to is a separate question, and for an exit
+/// that is the published port itself — an exit is a local SOCKS listener, not a member of a
+/// multiplexed AUX inbound.
+#[must_use]
+pub const fn exit_slot_port(slot: u8) -> Option<u16> {
+    let slot = slot as u16;
+    if slot == 0 || slot > exit::HOST_PORT_SPAN + 1 {
+        return None;
+    }
+    Some(exit::HOST_PORT_BASE + (slot - 1))
+}
+
 impl ZapretService {
     /// Start (or re-point) the exit that runs `selector`'s strategy.
     ///
@@ -1605,6 +1747,25 @@ impl ZapretService {
         }
 
         let strategy = self.resolve(selector).await?;
+        // A caller-supplied port is checked against the exit range before anything is started. The
+        // three ranges this product owns are adjacent, and publishing an exit on a 208x AUX listener
+        // or on the image's own 1080 would produce a container that binds a port another part of the
+        // product believes it owns — the failure the range split exists to prevent, arriving through
+        // the one door that takes a number from outside.
+        if let Some(port) = port
+            && !(exit::HOST_PORT_BASE..=exit::HOST_PORT_BASE + exit::HOST_PORT_SPAN).contains(&port)
+        {
+            return Err(PublicError::new(
+                ErrorCode::InvalidArgument,
+                format!("{port} is not a zapret exit port"),
+            )
+            .detail(format!(
+                "an exit publishes on {}..={}; pick one of those, or omit the port and let nekotui \
+                 choose the first free one",
+                exit::HOST_PORT_BASE,
+                exit::HOST_PORT_BASE + exit::HOST_PORT_SPAN
+            )));
+        }
         let existing = carrier.list().await.unwrap_or_default();
         let host_port = match port {
             Some(port) => port,
@@ -1719,6 +1880,58 @@ impl ZapretService {
             exits,
             guidance: None,
         })
+    }
+}
+
+/// The refusal [`ZapretService::arm`] raises when the container tier cannot serve.
+///
+/// Split out from `arm` so the *message* is testable without a container runtime, a daemon or an
+/// image: the three things that decide it are all fields of [`ZapretExitStatus`], which the tests
+/// build by hand, and the readiness probe itself is the only part that needs the machine.
+///
+/// The message is [`ZapretExitStatus::advice`] — the one line naming the state and the command —
+/// because arming is the moment a user finds out the placement is missing, and it is the same
+/// sentence the CLI prints under its `advice` label and the TUI shows as the modal heading. Three
+/// spellings of "what do I do now" is how a user ends up doing the wrong one. The spelling-out goes
+/// in the detail, and the fallback sentence is used exactly when there is no guidance block, which is
+/// the case for every state where a runtime *was* found.
+fn arm_refusal(status: &ZapretExitStatus) -> PublicError {
+    PublicError::new(ErrorCode::UnsupportedEnvironment, status.advice()).detail(
+        status.guidance.clone().unwrap_or_else(|| {
+            "the container-router subsystem is the raw tier's main path, so arming it is what \
+             this needs; `nekotui zapret exit status` reports the same facts, and the \
+             deprecated per-platform engine is reached by choosing a strategy, not by arming"
+                .to_owned()
+        }),
+    )
+}
+
+/// The snapshot an arm writes, given the row it replaces.
+///
+/// A free function rather than four lines inside `arm` so the transition can be asserted without a
+/// store: what an arm records is the whole of its contract, and every field of it is a decision.
+///
+/// * `Armed`, never `Running` — nothing is steering, and ADR-0037 forbids the claim.
+/// * `active_strategy_id: None`, `engine: None`, `pid: None` — an arm names no strategy and starts no
+///   process. A snapshot that kept the previous `active_strategy_id` would have the catalog paint a
+///   running row for a tier with no exit.
+/// * `generation` bumped, because this is a new transition and a subscriber that missed it must be
+///   able to tell the two apart.
+/// * `last_strategy_id` **carried over untouched**. Arming is not a choice, so it does not write the
+///   column that records one — and clearing it here would be a `disable`'s job done by the wrong
+///   operation, silently forgetting the user's strategy on a keystroke that only turned the tier on.
+/// * `last_error` cleared: whatever failed before, this transition succeeded, and a stale error left
+///   beside a fresh status is the state that reads as "degraded" in the header.
+fn armed_snapshot(previous: &ZapretEngineSnapshot, now_ms: i64) -> ZapretEngineSnapshot {
+    ZapretEngineSnapshot {
+        active_strategy_id: None,
+        engine: None,
+        generation: previous.generation.saturating_add(1),
+        pid: None,
+        status: ZapretEngineStatus::Armed,
+        last_error: None,
+        updated_at_ms: now_ms,
+        last_strategy_id: previous.last_strategy_id,
     }
 }
 
@@ -2065,6 +2278,81 @@ mod tests {
             "the published port must not be the container's own, or the two roles would collide"
         );
         assert_eq!(exit.container, "nekotui-zapret-exit-12081");
+    }
+
+    /// A status row computes the same endpoint as the exit it came from, and says nothing when it has
+    /// no port.
+    ///
+    /// The two surfaces this pins are the CLI's `endpoint` line and the TUI's `m` window, which read
+    /// the string from different structs — [`ZapretExit`] while the exit is being started, and
+    /// [`ZapretExitRow`] when it is listed later. A `format!` duplicated between them would drift, and
+    /// the failure would be a user pasting a port into a client with no host.
+    #[test]
+    fn a_listed_row_names_the_same_endpoint_as_the_exit_it_came_from() {
+        let row = |port: Option<u16>| ZapretExitRow {
+            name: "nekotui-zapret-exit".to_owned(),
+            host_port: port,
+            strategy: Some("general-alt9".to_owned()),
+            running: true,
+            state: "Up 1 minute".to_owned(),
+        };
+        assert_eq!(
+            row(Some(12081)).endpoint().as_deref(),
+            Some("127.0.0.1:12081")
+        );
+        assert_eq!(
+            row(Some(exit::HOST_PORT_BASE + exit::HOST_PORT_SPAN - 1))
+                .endpoint()
+                .as_deref(),
+            Some("127.0.0.1:12094"),
+            "the last port of the range is the last one a slot can name"
+        );
+        assert_eq!(
+            row(None).endpoint(),
+            None,
+            "a container with no published port has no endpoint — not the container's own 1080"
+        );
+    }
+
+    /// A pinned slot names a port inside the exit range, and every port in the range has a slot.
+    ///
+    /// Both halves matter and they fail differently. A slot that mapped outside the range would have
+    /// `shift+<n>` publish an exit onto a 208x AUX listener or onto the image's own port — the
+    /// collision the three-range split exists to prevent, arriving through the one door that takes a
+    /// number from a keystroke. A port with no slot would be one the user can only reach by letting
+    /// nekotui choose, which would make "pinned" mean "sometimes pinnable".
+    #[test]
+    fn every_exit_port_has_a_slot_and_no_slot_leaves_the_range() {
+        let first = exit::HOST_PORT_BASE;
+        let last = exit::HOST_PORT_BASE + exit::HOST_PORT_SPAN;
+        let last_slot = u8::try_from(exit::HOST_PORT_SPAN + 1).expect("the span fits in a slot");
+        assert_eq!(
+            exit_slot_port(1),
+            Some(first),
+            "slot 1 is the first exit port"
+        );
+        assert_eq!(
+            exit_slot_port(last_slot),
+            Some(last),
+            "the last slot is the last exit port"
+        );
+        assert_eq!(exit_slot_port(0), None, "slots are 1-based");
+        assert_eq!(
+            exit_slot_port(last_slot + 1),
+            None,
+            "there is no slot past the range"
+        );
+
+        // Every slot in the range maps to a distinct port inside it, and the set of them is the range
+        // itself — which is what makes the mapping a bijection rather than an injection.
+        let mut ports = (1..=last_slot)
+            .map(|slot| exit_slot_port(slot).expect("in range"))
+            .collect::<Vec<_>>();
+        ports.sort_unstable();
+        ports.dedup();
+        assert_eq!(ports.len(), usize::from(last_slot));
+        assert_eq!(ports.first(), Some(&first));
+        assert_eq!(ports.last(), Some(&last));
     }
 
     /// The configuration's environment variables are the ecosystem tier's own names.
@@ -2430,5 +2718,117 @@ mod tests {
         assert_eq!(batch.total(), 3);
         assert_eq!(batch.added(), 1);
         assert_eq!(batch.replaced(), 2);
+    }
+
+    /// Arming is refused, in the user's own words, whenever the container tier cannot serve.
+    ///
+    /// This is the "verify the container-router subsystem is available" half of the `z`-on gesture,
+    /// and the assertion that matters is not *that* it refuses but **what it says**: the message has
+    /// to be the same one-line advice the CLI prints and the TUI shows as a modal heading, because
+    /// arming is the moment a user learns their placement is missing and three spellings of "what do
+    /// I do now" is how they end up doing the wrong one.
+    #[test]
+    fn arming_refuses_with_the_advice_when_the_container_tier_cannot_serve() {
+        let status = |runtime: Option<&str>,
+                      daemon: bool,
+                      image_present: bool,
+                      guidance: Option<&str>| ZapretExitStatus {
+            runtime: runtime.map(str::to_owned),
+            daemon,
+            image: DEFAULT_EXIT_IMAGE.to_owned(),
+            image_present,
+            exits: Vec::new(),
+            guidance: guidance.map(str::to_owned),
+        };
+
+        // The three refusable states, each with a *different* fix — which is the reason `advice`
+        // distinguishes them rather than collapsing them into "unavailable".
+        for state in [
+            status(None, false, false, Some("install a container runtime")),
+            status(Some("docker"), false, false, None),
+            status(Some("docker"), true, false, None),
+        ] {
+            assert!(!state.ready(), "{} is not ready", state.advice());
+            let error = arm_refusal(&state);
+            assert_eq!(error.code, ErrorCode::UnsupportedEnvironment);
+            assert_eq!(
+                error.message,
+                state.advice(),
+                "the refusal must be the advice, verbatim"
+            );
+            assert!(
+                error.detail.is_some_and(|detail| !detail.is_empty()),
+                "every refusal explains itself in the detail"
+            );
+        }
+
+        // The guidance block is passed through when the machine has one — it is the list of commands
+        // a fresh install needs, and paraphrasing it would lose the commands.
+        let guided = status(
+            None,
+            false,
+            false,
+            Some("install docker, then `just zapret-ctr-setup`"),
+        );
+        assert_eq!(
+            arm_refusal(&guided).detail.as_deref(),
+            Some("install docker, then `just zapret-ctr-setup`")
+        );
+        // Without one there is still something to say, and it names the two commands that answer the
+        // question: the status report and the *strategy* path, which is the only way to the
+        // deprecated engine — arming never reaches it.
+        let bare = arm_refusal(&status(Some("docker"), false, false, None));
+        let detail = bare.detail.expect("the fallback detail");
+        assert!(detail.contains("`nekotui zapret exit status`"), "{detail}");
+        assert!(detail.contains("choosing a strategy"), "{detail}");
+    }
+
+    /// An arm records that the tier is on, and nothing about *which* strategy.
+    ///
+    /// Every field here is a decision, and the two that would be easy to get wrong are the pair
+    /// `active_strategy_id`/`last_strategy_id`: the first must be cleared, because an arm starts no
+    /// exit and a catalog painting a running row for it would be the claim ADR-0037 forbids; the
+    /// second must be **kept**, because arming is not a choice and forgetting the user's strategy on
+    /// a keystroke that only turned the tier on is a `disable`'s job done by the wrong operation.
+    #[test]
+    fn an_arm_records_no_strategy_and_keeps_the_remembered_one() {
+        let remembered = ZapretStrategyId::new();
+        let previous = ZapretEngineSnapshot {
+            active_strategy_id: Some(ZapretStrategyId::new()),
+            engine: Some(RawEngineKind::Zapretd),
+            generation: 4,
+            pid: Some(4242),
+            status: ZapretEngineStatus::Running,
+            last_error: Some("the daemon is up but its datapath is not active".to_owned()),
+            updated_at_ms: 1,
+            last_strategy_id: Some(remembered),
+        };
+
+        let snapshot = armed_snapshot(&previous, 9_000);
+
+        assert_eq!(snapshot.status, ZapretEngineStatus::Armed);
+        assert_ne!(
+            snapshot.status,
+            ZapretEngineStatus::Running,
+            "an arm steers nothing, and `Running` is a claim about packets"
+        );
+        assert_eq!(snapshot.active_strategy_id, None);
+        assert_eq!(snapshot.engine, None);
+        assert_eq!(snapshot.pid, None);
+        assert_eq!(
+            snapshot.last_error, None,
+            "the transition succeeded, so the previous failure is not the current state"
+        );
+        assert_eq!(
+            snapshot.generation, 5,
+            "a new transition is a new generation"
+        );
+        assert_eq!(snapshot.updated_at_ms, 9_000);
+        assert_eq!(snapshot.last_strategy_id, Some(remembered));
+
+        // A machine that never chose a strategy stays that way: an arm must not invent a memory.
+        let fresh = armed_snapshot(&ZapretEngineSnapshot::default(), 1);
+        assert_eq!(fresh.last_strategy_id, None);
+        assert_eq!(fresh.status, ZapretEngineStatus::Armed);
     }
 }

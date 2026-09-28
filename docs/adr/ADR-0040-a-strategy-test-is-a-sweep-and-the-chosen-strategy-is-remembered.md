@@ -3,6 +3,13 @@
 Status: Accepted
 Date: 2026-09-28
 
+> **Decision 2 is superseded — read ADR-0045 before touching it.** The remembered strategy was removed
+> on 2026-09-28, together with the first-row fallback, because ADR-0044 changed what "activating a
+> strategy" means: it now starts a per-strategy container exit, so a plane that picks a strategy on the
+> user's behalf picks a *traffic path* on their behalf. `last_strategy_id` is still written by
+> `zapret_set_active`; nothing reads it to choose a default any more. Decision 1 — the sweep — is
+> untouched and still current.
+
 Extends: ADR-0037 decision 3 (the engine's snapshot is the authority for "what is running"; here the
 authority gains a second, *remembered* field), ADR-0036 decision 2 (the virtual `Zapret` group is a
 view — `l` is the first binding whose meaning depends on being in it)

@@ -617,9 +617,17 @@ const fn engine_status_for_health(health: &ZapretEngineHealth) -> ZapretEngineSt
 /// stop are single request/response pairs, so the plane is only ever observed before or after them —
 /// but the mapping is total so that a future engine that does report a transition cannot silently
 /// fall through to `Stopped`.
+///
+/// `Armed` maps to `Stopped` and that is not a collapse: the slot answers "is this plane steering
+/// packets", and an armed tier steers nothing until a strategy's exit is up. Reading it as `Running`
+/// would light the plane in every reader that asks the slot — the header, the reset prompt, the TUN
+/// exclusion — for a machine where no packet is being touched. The tier's *enabled* fact lives in the
+/// engine snapshot's status, which is where a reader that wants it should look.
 const fn runtime_status_for(engine: ZapretEngineStatus) -> RuntimeStatus {
     match engine {
-        ZapretEngineStatus::Idle | ZapretEngineStatus::Stopping => RuntimeStatus::Stopped,
+        ZapretEngineStatus::Idle | ZapretEngineStatus::Armed | ZapretEngineStatus::Stopping => {
+            RuntimeStatus::Stopped
+        }
         ZapretEngineStatus::Starting => RuntimeStatus::Starting,
         ZapretEngineStatus::Running => RuntimeStatus::Running,
         ZapretEngineStatus::Failed => RuntimeStatus::Failed,
@@ -1905,6 +1913,13 @@ mod tests {
         );
         assert_eq!(
             runtime_status_for(ZapretEngineStatus::Idle),
+            RuntimeStatus::Stopped
+        );
+        // An armed tier is *enabled* but not *steering*, and the slot answers the second question.
+        // Reading it as `Running` would light the plane in every reader that asks the slot for a
+        // machine where no packet is being touched.
+        assert_eq!(
+            runtime_status_for(ZapretEngineStatus::Armed),
             RuntimeStatus::Stopped
         );
         assert_eq!(

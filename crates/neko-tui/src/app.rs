@@ -96,13 +96,30 @@ impl PendingWork {
 enum PlaneIntent {
     /// Take the raw tier down.
     ZapretOff,
+    /// Enable the raw tier **without choosing a strategy**, after verifying its placement can serve.
+    ///
+    /// This is what `z`-on means under the container placement, and it is deliberately *not* a
+    /// variant of [`Self::ZapretOn`]: that one names a strategy, and the whole point of arming is that
+    /// no strategy is named. The virtual group's presence follows the armed state, so this is also
+    /// what makes the strategies reachable in the first place.
+    ZapretArm,
     /// Bring the raw tier up on a strategy, replacing whatever was active.
-    ZapretOn { selector: String },
+    ZapretOn {
+        selector: String,
+        /// The exit's published port, when the user pinned one.
+        ///
+        /// Carried through the transition rather than applied afterwards, because the port is
+        /// chosen *while* the exit is started — `exit up <strategy> <port>` is one operation, and
+        /// re-pointing an exit that is already up would restart its container for nothing.
+        port: Option<u16>,
+    },
     /// Flip TUN. The caller has already established that there is no conflict.
     TunToggle,
     /// The confirmed exchange, TUN → raw tier.
     SwitchToZapret {
         selector: String,
+        /// The exit's published port, when the user pinned one. See [`PlaneIntent::ZapretOn`].
+        port: Option<u16>,
         /// Whether the TUN side still has to be stopped first.
         ///
         /// Carried rather than re-derived in the task because the client only offers `toggle_tun`:
@@ -123,7 +140,15 @@ enum PlaneIntent {
 /// produced, not about what was asked for.
 enum PlaneMessage {
     Tun,
-    Zapret { enabled: bool },
+    Zapret {
+        enabled: bool,
+    },
+    /// The tier was armed: on, placement verified, no strategy steering.
+    ///
+    /// Its own message rather than `Zapret { enabled: true }` because the flash has to say something
+    /// the user can act on, and "zapret enabled" would describe a state where nothing is steering —
+    /// which is the exact confusion this whole track exists to remove.
+    ZapretArmed,
     SwitchToZapret,
     SwitchToTun,
 }
@@ -138,6 +163,12 @@ struct PlaneOutcome {
     runtime: Option<neko_domain::RuntimeSnapshot>,
     zapret: Option<neko_domain::ZapretEngineSnapshot>,
     catalog: Option<neko_control::ZapretCatalog>,
+    /// The exits as they stand *after* the transition, when it could have changed them.
+    ///
+    /// Fetched in the task for the same reason the catalog is: the `m` window shows the exits, and an
+    /// enable that left the list stale would have the user open the window and read the state from
+    /// before their own keystroke.
+    exits: Option<neko_control::ZapretExitStatus>,
     message: PlaneMessage,
 }
 
@@ -390,6 +421,22 @@ fn is_backend_action(action: Action) -> bool {
     )
 }
 
+/// Why the toggle has no strategy to activate, said in terms of what the user can do about it.
+///
+/// The two reasons are different states of the world with different fixes: an empty catalog is
+/// answered by importing, and a catalog nobody has chosen from is answered by choosing. Collapsing
+/// them — which is what `no zapret strategies installed` did once the default was removed — sends a
+/// user who has already imported seventy strategies looking for a missing import.
+fn zapret_no_selector_notice(state: &UiState) -> String {
+    if state.zapret_catalog.strategies().is_empty() {
+        "no zapret strategies installed; import one with `nekotui zapret import`".to_owned()
+    } else {
+        "no strategy chosen: open the Zapret group, put the cursor on one and press `+`, or \
+         `shift+<n>` for a specific AUX slot"
+            .to_owned()
+    }
+}
+
 /// Load the zapret catalog and engine snapshot, best-effort.
 ///
 /// Both reads are non-fatal: a machine with no engine, or a transient API failure, must not stop the
@@ -428,12 +475,31 @@ fn refresh_zapret_catalog(client: &Client, rt: &tokio::runtime::Handle, state: &
 
 /// Actions that act on the **server** row under the cursor, and therefore mean nothing while the
 /// `Zapret` view is current.
+///
+/// # The two keys that are deliberately absent
+///
+/// `ToggleAux` and `ToggleAuxPinned` were on this list until the `Zapret` view grew its own arm for
+/// them, and leaving them there made that arm dead code: the guard below runs *before* the dispatch,
+/// so `+` and `shift+<n>` inside the view produced "that acts on a server row · ] to go back to a
+/// server group first" — the key telling the user to leave the one view where it was supposed to
+/// work. They are not server-row actions any more: on a strategy row they mean the same thing they
+/// mean on a server row ("make this reachable as an AUX channel"), and the *channel* is a container
+/// exit instead of a runtime slot.
+///
+/// `Action::Latency` stays on the list and is still never refused in this view, because it is
+/// special-cased *above* the guard: in the `Zapret` view `l` is the strategy sweep, and it needs the
+/// `UiState` as well as the action to decide that. The rule the two cases share is the one worth
+/// stating — a key that has a zapret-shaped meaning must not be refused by a rule written for keys
+/// that do not — but only the AUX pair can be expressed by this function, so only they are removed.
+/// Latency stays as the record that it *is* a server-row action everywhere else.
+///
+/// What stays: every action that genuinely has no meaning for a strategy. A strategy has no LAN to
+/// share, no address to copy, no latency of its own to probe and no dedupe key, so those keys are
+/// refused out loud rather than silently dropped.
 fn is_server_row_action(action: Action) -> bool {
     matches!(
         action,
-        Action::ToggleAux
-            | Action::ToggleAuxPinned(_)
-            | Action::ToggleLan
+        Action::ToggleLan
             | Action::Details
             | Action::Edit
             | Action::CopyServerUri
@@ -459,6 +525,7 @@ fn request_plane(
 ) {
     let notice = match &intent {
         PlaneIntent::ZapretOff => "stopping the zapret raw tier…",
+        PlaneIntent::ZapretArm => "checking the container-router subsystem…",
         PlaneIntent::ZapretOn { .. } => "starting the zapret raw tier…",
         PlaneIntent::TunToggle => "switching TUN…",
         PlaneIntent::SwitchToZapret { .. } => "switching to zapret · stopping TUN first…",
@@ -488,15 +555,33 @@ async fn run_plane_intent(
                 runtime: None,
                 zapret: Some(zapret),
                 catalog: client.zapret_catalog().await.ok(),
+                // `disable` tears the exits down too (ADR-0044), so the list this window shows has
+                // just changed and re-reading it is part of finishing the transition.
+                exits: client.zapret_exits().await.ok(),
                 message: PlaneMessage::Zapret { enabled: false },
             })
         }
-        PlaneIntent::ZapretOn { selector } => {
-            let outcome = client.zapret_enable(&selector).await?;
+        PlaneIntent::ZapretArm => {
+            let outcome = client.zapret_arm().await?;
+            Ok(PlaneOutcome {
+                runtime: None,
+                zapret: Some(outcome.snapshot),
+                // Arming does not touch the catalog's `active` row — it records no choice — so unlike
+                // the enable arms below there is nothing to re-read for the strategy rows. The exit
+                // list *is* re-read: the readiness report the arm just produced is the same data the
+                // `m` window shows, and throwing it away would have the window read it again.
+                catalog: None,
+                exits: Some(outcome.status),
+                message: PlaneMessage::ZapretArmed,
+            })
+        }
+        PlaneIntent::ZapretOn { selector, port } => {
+            let outcome = client.zapret_enable_at(&selector, port).await?;
             Ok(PlaneOutcome {
                 runtime: None,
                 zapret: Some(outcome.snapshot),
                 catalog: client.zapret_catalog().await.ok(),
+                exits: client.zapret_exits().await.ok(),
                 message: PlaneMessage::Zapret { enabled: true },
             })
         }
@@ -504,9 +589,14 @@ async fn run_plane_intent(
             runtime: Some(client.toggle_tun().await?),
             zapret: None,
             catalog: None,
+            exits: None,
             message: PlaneMessage::Tun,
         }),
-        PlaneIntent::SwitchToZapret { selector, stop_tun } => {
+        PlaneIntent::SwitchToZapret {
+            selector,
+            port,
+            stop_tun,
+        } => {
             // Ordered stop-then-start. The runtime must never hold both planes, which is the
             // property the backend's own refusal exists to guarantee (ADR-0034 decision 2); the
             // modal is what lets the client perform the ordered exchange instead of being refused.
@@ -518,11 +608,12 @@ async fn run_plane_intent(
             } else {
                 None
             };
-            let outcome = client.zapret_enable(&selector).await?;
+            let outcome = client.zapret_enable_at(&selector, port).await?;
             Ok(PlaneOutcome {
                 runtime,
                 zapret: Some(outcome.snapshot),
                 catalog: client.zapret_catalog().await.ok(),
+                exits: client.zapret_exits().await.ok(),
                 message: PlaneMessage::SwitchToZapret,
             })
         }
@@ -533,6 +624,7 @@ async fn run_plane_intent(
                 runtime: Some(runtime),
                 zapret: Some(zapret),
                 catalog: client.zapret_catalog().await.ok(),
+                exits: client.zapret_exits().await.ok(),
                 message: PlaneMessage::SwitchToTun,
             })
         }
@@ -574,6 +666,9 @@ fn apply_pending_plane(
     if let Some(catalog) = outcome.catalog {
         state.zapret_catalog = catalog;
     }
+    if let Some(exits) = outcome.exits {
+        state.zapret_exits = Some(exits);
+    }
     // "TUN enabled" versus "TUN disabled" is a question about the runtime that just landed, not
     // about the intent, so it is answered here rather than in the task.
     let flash = match outcome.message {
@@ -586,31 +681,45 @@ fn apply_pending_plane(
         }
         PlaneMessage::Zapret { enabled: true } => "zapret enabled",
         PlaneMessage::Zapret { enabled: false } => "zapret disabled",
+        // The armed flash names the next action rather than the state, because "armed" is not a word
+        // the user has been taught and the thing they will want to do next is start a strategy.
+        PlaneMessage::ZapretArmed => {
+            "zapret armed · container router ready · `+` on a strategy starts its exit"
+        }
         PlaneMessage::SwitchToZapret => "zapret enabled · TUN stopped",
         PlaneMessage::SwitchToTun => "TUN enabled · zapret stopped",
     };
     state.set_flash(flash.to_owned());
 }
 
-/// Enter on a row of the `Zapret` view: activate the strategy under the cursor, switch to it when a
-/// different one is running, stop the plane when it is the one already running.
+/// Whether `z` means **stop** the raw tier rather than arm it.
 ///
-/// Infallible on purpose: everything that can fail here is the *transition*, which
-/// [`request_plane`] hands to the runtime and [`apply_pending_plane`] reports. An `Ok` this
-/// function cannot turn into an `Err` would be a signature claiming a failure mode it does not
-/// have — and the readers of this file are the ones who would have to re-derive that it has none.
-fn zapret_row_select(
-    client: &Client,
-    rt: &tokio::runtime::Handle,
-    state: &mut UiState,
-    pending: &mut PendingWork,
-) {
-    if refuse_while_switching(state, pending) {
-        return;
-    }
-    // The engine's own snapshot is what the "is this row the one running?" question is answered
-    // from, and it is read here because that question is about the machine.
-    refresh_zapret_engine(client, rt, state);
+/// The decision is a pair of predicates rather than one, and each half earns its place:
+///
+/// * [`UiState::zapret_enabled`] is the wide "is the tier on" — which under the container placement
+///   includes an **armed** tier, so the second `z` after an arm stops instead of arming again.
+/// * [`UiState::zapret_plane_held`] catches the transitions. A tier in `Starting` or `Stopping` is
+///   neither enabled nor armed by the snapshot's own account of itself, and arming on top of a start
+///   already in flight would be a second start stacked on the first.
+///
+/// A named function rather than an inline `if` because this is the *whole* of the gesture's
+/// semantics, and the semantics changed: until ADR-0045 `z`-on meant "activate the strategy the user
+/// last chose", so a user pressing it after an arm would have started an exit on a strategy they
+/// never named. A test on the four states is the cheapest way to keep that from coming back.
+fn zapret_toggle_stops(state: &UiState) -> bool {
+    state.zapret_enabled() || state.zapret_plane_held()
+}
+
+/// `Enter` on a row of the `Zapret` view: refuse, and name the keys that do work.
+///
+/// The refusal is a check that exists for one server kind, which ADR-0042 accepted as the price of
+/// the AUX-only rule. It is raised as a **modal** rather than a notice because the user pressed a key
+/// that did nothing and needs to be told what to press instead, in the same place their attention
+/// already is.
+///
+/// Infallible on purpose: it performs no I/O. Everything that can fail is the *transition*, which
+/// [`request_plane`] hands to the runtime and [`apply_pending_plane`] reports.
+fn zapret_row_refuse_primary(state: &mut UiState) {
     let Some(strategy) = state
         .zapret_cursor_pos()
         .and_then(|position| state.zapret_row_at(position))
@@ -618,35 +727,127 @@ fn zapret_row_select(
         state.set_notice("no strategies here; import one with `nekotui zapret import`".to_owned());
         return;
     };
-    let selected = strategy.id.to_string();
-    // The engine's own answer, not the catalog's `active` row: "this row is the one running" is a
-    // question about the machine, and answering it from a flag the TUI may not have re-read is what
-    // let Enter stop a plane the user believed was starting (ADR-0037 decision 3).
-    let running = state
-        .zapret_running_strategy()
-        .is_some_and(|active| active.to_string() == selected);
-    // Off only when this very strategy is the one steering; otherwise this is an activation (or a
-    // switch to it), which `ZapretEngineSlot::start` handles by replacing the running configuration.
-    // `zapret_plane_held()` rather than `zapret_active()`: an engine that is starting or stopping is
-    // between two states, and asking it to start again on top of itself is not a switch.
-    if state.zapret_plane_held() && running {
-        request_plane(client, rt, state, pending, PlaneIntent::ZapretOff);
-    } else if state.tun_plane_held() {
-        // Switching *to* a strategy while TUN holds the path is the same conflict as enabling one,
-        // so it takes the same confirmation. The modal carries only the direction: the strategy is
-        // re-derived from the cursor when it is confirmed, which is the row the user is on.
+    state.modal = Some(ModalState::ZapretAuxOnly {
+        strategy: strategy.name.clone(),
+    });
+}
+
+/// `+` / `shift+<n>` on a row of the `Zapret` view: put the strategy's exit on a local port, or take
+/// it off again.
+///
+/// # Why this key carries over and `Enter` does not
+///
+/// `+` means on a strategy row exactly what it means on a server row — "make this reachable as an AUX
+/// channel", pressed again to take it away — so the two views do not teach different hands. `Enter` is
+/// the one that cannot carry over, because it means "make this the Primary" and a zapret exit can
+/// never be one (ADR-0042 decision 1). Leaving `Enter` as an alias for this key was the worse of the
+/// two options: it would make the single key that must never promote a strategy the quickest way to
+/// start one.
+///
+/// # What actually goes up
+///
+/// A container exit, not a runtime slot. The strategy is compiled, a container is published on a
+/// loopback port, and that port is what an application points at — so it is also the exit's identity,
+/// which is why `shift+<n>` can name one and `+` accepts the first free one.
+///
+/// # The list is re-read before deciding
+///
+/// Whether this keystroke starts or stops depends on whether an exit already runs the strategy, and
+/// the cached list can be from before the user's last action — or absent entirely, on a session that
+/// never opened the `m` window. Deciding from a stale list would start a *second* exit for a strategy
+/// that already had one, which is the one outcome this toggle must not have. One container listing per
+/// keystroke is the price, and it is a keystroke.
+fn zapret_aux_toggle(
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+    state: &mut UiState,
+    pending: &mut PendingWork,
+    pinned_slot: Option<u8>,
+) {
+    if refuse_while_switching(state, pending) {
+        return;
+    }
+    let Some((selector, name)) = state
+        .zapret_cursor_pos()
+        .and_then(|position| state.zapret_row_at(position))
+        .map(|strategy| (strategy.id.to_string(), strategy.name.clone()))
+    else {
+        state.set_notice("no strategies here; import one with `nekotui zapret import`".to_owned());
+        return;
+    };
+
+    // A slot the product cannot express is refused rather than quietly demoted to "choose one": the
+    // user named a slot, and starting the exit somewhere else would leave them reading a port number
+    // they did not ask for.
+    let target = match pinned_slot {
+        Some(slot) => match neko_control::exit_slot_port(slot) {
+            Some(port) => Some(port),
+            None => {
+                state.set_notice(format!("shift+{slot} is not a zapret exit slot"));
+                return;
+            }
+        },
+        None => None,
+    };
+
+    if let Ok(exits) = rt.block_on(client.zapret_exits()) {
+        state.zapret_exits = Some(exits);
+    }
+    let existing = state.zapret_exit_port(&name);
+
+    // Pressing the key that put it up takes it down. `+` with an exit anywhere on the row is that
+    // key; `shift+<n>` only is when the exit is already on that very slot.
+    let stop = match (target, existing) {
+        (None, Some(_)) => true,
+        (Some(port), Some(current)) => port == current,
+        (_, None) => false,
+    };
+    if stop {
+        match rt.block_on(
+            client.zapret_exit_down(&neko_control::ZapretExitTarget::Strategy(name.clone())),
+        ) {
+            Ok(removed) => {
+                state.set_flash(format!("{name} stopped · {} container(s)", removed.len()));
+                if let Ok(exits) = rt.block_on(client.zapret_exits()) {
+                    state.zapret_exits = Some(exits);
+                }
+            }
+            Err(error) => show_error(state, error),
+        }
+        return;
+    }
+
+    // A *different* slot is a move, not a second exit: the old container has to go before the new one
+    // is published, or the strategy would answer on two ports and the `m` window would show it twice.
+    if existing.is_some()
+        && let Err(error) = rt.block_on(
+            client.zapret_exit_down(&neko_control::ZapretExitTarget::Strategy(name.clone())),
+        )
+    {
+        show_error(state, error);
+        return;
+    }
+
+    if state.tun_plane_held() {
+        // TUN holds the path, so the raw tier cannot simply start on top of it. The same
+        // confirmation `z` raises, because it is the same conflict — and the slot travels with it,
+        // since it is not recoverable from the cursor.
         state.modal = Some(ModalState::PlaneSwitch {
             enable_zapret: true,
+            port: target,
         });
-    } else {
-        request_plane(
-            client,
-            rt,
-            state,
-            pending,
-            PlaneIntent::ZapretOn { selector: selected },
-        );
+        return;
     }
+    request_plane(
+        client,
+        rt,
+        state,
+        pending,
+        PlaneIntent::ZapretOn {
+            selector,
+            port: target,
+        },
+    );
 }
 
 /// `l` on the `Zapret` view: walk the strategies from the cursor down, activating and probing each.
@@ -657,9 +858,9 @@ fn zapret_row_select(
 /// is what makes the number mean what the row says it means, and it is why a sweep is minutes long
 /// and gets an operation of its own instead of a spinner.
 ///
-/// Infallible for the same reason as [`zapret_row_select`]: the walk runs on the backend and reports
-/// through events, so the only outcomes reachable here are the two refusals and the start itself, and
-/// each is said out loud rather than returned.
+/// Infallible for the same reason as [`zapret_row_refuse_primary`]: the walk runs on the backend and
+/// reports through events, so the only outcomes reachable here are the two refusals and the start
+/// itself, and each is said out loud rather than returned.
 fn zapret_sweep(
     client: &Client,
     rt: &tokio::runtime::Handle,
@@ -802,11 +1003,13 @@ fn perform_action(
     }
     match action {
         Action::SelectConnect => {
-            // Enter in the `Zapret` view activates the strategy under the cursor (or stops it when
-            // it is the one already running) — the same operation the `z` control performs, one row
-            // further along.
+            // `Enter` in the `Zapret` view used to activate the strategy under the cursor. It does
+            // not any more, and the refusal is the feature: a zapret exit is AUX-only (ADR-0042
+            // decision 1), so the key that means "make this the Primary" has no meaning here — and
+            // leaving it as an alias for the AUX toggle was worse than removing it, because it made
+            // the one key that must never promote a strategy the quickest way to start one.
             if state.zapret_view {
-                zapret_row_select(client, rt, state, pending);
+                zapret_row_refuse_primary(state);
                 return Ok(());
             }
             let Some(id) = state.cursor_id else {
@@ -837,12 +1040,23 @@ fn perform_action(
             }
         }
         Action::ToggleAux => {
+            // In the `Zapret` view the key has no server to act on, and the row under the cursor is a
+            // strategy: the AUX channel it can be given is a container exit. Same key, same meaning —
+            // see `zapret_aux_toggle` for why it is this key rather than `Enter`.
+            if state.zapret_view {
+                zapret_aux_toggle(client, rt, state, pending, None);
+                return Ok(());
+            }
             if let Some(id) = state.cursor_id {
                 let runtime = rt.block_on(client.toggle_aux(id, None))?;
                 state.replace_runtime(runtime);
             }
         }
         Action::ToggleAuxPinned(digit) => {
+            if state.zapret_view {
+                zapret_aux_toggle(client, rt, state, pending, Some(digit));
+                return Ok(());
+            }
             if let Some(id) = state.cursor_id {
                 let base = state
                     .primary_connection()
@@ -1039,6 +1253,7 @@ fn perform_action(
             if !state.tun_plane_held() && state.zapret_plane_held() {
                 state.modal = Some(ModalState::PlaneSwitch {
                     enable_zapret: false,
+                    port: None,
                 });
                 return Ok(());
             }
@@ -1062,31 +1277,23 @@ fn perform_action(
                 return Ok(());
             }
             refresh_zapret_engine(client, rt, state);
-            // "Held", not "active": pressing `z` while the engine is starting or stopping means
-            // "stop it", and asking a plane that is already between states to start again would be
-            // a second start on top of the first.
-            if state.zapret_plane_held() {
+            // "On" is the wide predicate, so an armed tier is turned **off** by the next `z` rather
+            // than armed again. `zapret_plane_held` is consulted alongside it because a plane that is
+            // starting or stopping still has to be told to stop: asking it to arm again on top of a
+            // transition in flight would be a second start on top of the first.
+            if zapret_toggle_stops(state) {
                 request_plane(client, rt, state, pending, PlaneIntent::ZapretOff);
-            } else if state.tun_plane_held() {
-                // The same conflict from the other side: TUN holds the path, so confirm the switch.
-                state.modal = Some(ModalState::PlaneSwitch {
-                    enable_zapret: true,
-                });
             } else {
-                let Some(selector) = state.active_zapret_selector() else {
-                    state.set_notice(
-                        "no zapret strategies installed; import one with `nekotui zapret import`"
-                            .to_owned(),
-                    );
-                    return Ok(());
-                };
-                request_plane(
-                    client,
-                    rt,
-                    state,
-                    pending,
-                    PlaneIntent::ZapretOn { selector },
-                );
+                // Arming starts no process, so there is no TUN conflict to confirm here: the
+                // exclusion is about two planes steering packets, and an armed tier steers none. The
+                // conflict appears when an exit is started, and `zapret_aux_toggle` raises the
+                // confirmation on that path.
+                //
+                // No selector is read, and that is the change rather than a simplification: under the
+                // container placement there is no host-side engine to configure *from* a strategy, so
+                // the tier can be on with nothing chosen — and picking one on the user's behalf would
+                // pick a traffic path on their behalf (ADR-0045).
+                request_plane(client, rt, state, pending, PlaneIntent::ZapretArm);
             }
         }
         Action::Service => {
@@ -1159,15 +1366,23 @@ fn perform_action(
                 "service autostart disabled".into()
             });
         }
-        Action::Connections => match rt.block_on(client.runtime_flows()) {
-            Ok(flows) => state.modal = Some(ModalState::Connections { flows, error: None }),
-            Err(err) => {
-                state.modal = Some(ModalState::Connections {
-                    flows: Vec::new(),
-                    error: Some(err.message),
-                });
+        Action::Connections => {
+            // The exits are read here as well as the flows, because the window's AUX list is made of
+            // both and they come from two different places: the flows are sing-box's view of the
+            // runtime, the exits are containers this product started. A failure to read the exits is
+            // not a failure to open the window — the flows are still worth showing — so it only
+            // clears the cached list, which renders as "not looked at yet" rather than as "none".
+            state.zapret_exits = rt.block_on(client.zapret_exits()).ok();
+            match rt.block_on(client.runtime_flows()) {
+                Ok(flows) => state.modal = Some(ModalState::Connections { flows, error: None }),
+                Err(err) => {
+                    state.modal = Some(ModalState::Connections {
+                        flows: Vec::new(),
+                        error: Some(err.message),
+                    });
+                }
             }
-        },
+        }
         Action::Info => {
             let info = rt.block_on(client.info())?;
             let diag = rt.block_on(client.diagnostics())?;
@@ -1919,12 +2134,16 @@ fn handle_modal_key(
             reload_current(client, rt, state)?;
             state.set_flash("server deleted".into());
         }
-        ModalState::PlaneSwitch { enable_zapret } if submit || key.code == KeyCode::Enter => {
+        ModalState::PlaneSwitch {
+            enable_zapret,
+            port,
+        } if submit || key.code == KeyCode::Enter => {
             // The confirmation is the *only* way this exchange happens, and it happens on the
             // runtime: the ordered stop-then-start is exactly the part that used to freeze the
             // interface, because bringing a plane up means a privileged process and a control
             // socket. Cancelling (Esc, handled above) leaves both planes exactly as they were —
             // which is what makes the modal a real choice rather than a notification.
+            let port = *port;
             if *enable_zapret {
                 // TUN holds the path (that is why this modal exists). The task stops it before
                 // starting the raw tier, so the runtime never holds both. Whether it still has to
@@ -1932,10 +2151,8 @@ fn handle_modal_key(
                 // flips the request, so calling it on a TUN that is already going down would bring
                 // it back up (see `PlaneIntent::SwitchToZapret`).
                 let Some(selector) = state.active_zapret_selector() else {
-                    state.set_notice(
-                        "no zapret strategies installed; import one with `nekotui zapret import`"
-                            .to_owned(),
-                    );
+                    let notice = zapret_no_selector_notice(state);
+                    state.set_notice(notice);
                     return Ok(true);
                 };
                 let stop_tun = state
@@ -1948,7 +2165,11 @@ fn handle_modal_key(
                     rt,
                     state,
                     pending,
-                    PlaneIntent::SwitchToZapret { selector, stop_tun },
+                    PlaneIntent::SwitchToZapret {
+                        selector,
+                        port,
+                        stop_tun,
+                    },
                 );
             } else {
                 request_plane(client, rt, state, pending, PlaneIntent::SwitchToTun);
@@ -2005,6 +2226,12 @@ fn handle_modal_key(
             state.replace_runtime(runtime);
             state.exit_requested = true;
             state.set_flash("runtime stopped safely".into());
+            return Ok(true);
+        }
+        // A refusal is dismissed by the key that raised it as well as by Esc. Nothing is confirmed
+        // here — there is nothing to confirm — so `Enter` closing it is what stops the modal from
+        // trapping the user in the one interaction where the obvious key does nothing.
+        ModalState::ZapretAuxOnly { .. } if submit || key.code == KeyCode::Enter => {
             return Ok(true);
         }
         ModalState::GroupDeleteConfirm {
@@ -2248,6 +2475,10 @@ fn handle_modal_key(
         }
         ModalState::Connections { flows, error } => {
             if key.code == KeyCode::Char('r') {
+                // `r` refreshes both halves of what the window shows, for the same reason opening it
+                // reads both: a refresh that updated the flows and left the exit list alone would be
+                // a stale half inside a screen the user just asked to be made current.
+                state.zapret_exits = rt.block_on(client.zapret_exits()).ok();
                 match rt.block_on(client.runtime_flows()) {
                     Ok(updated) => {
                         *flows = updated;
@@ -2994,5 +3225,124 @@ mod zapret_sweep_tests {
             !operation_matches_action(&state, &sweep, Action::Latency),
             "the sweep must not be cancellable through the server-row `l`"
         );
+    }
+}
+
+/// The `z` gesture's own semantics: what the key asks for, given the state it is pressed in.
+///
+/// This is the corrected behaviour the user described — "`z`-on shows the group after verifying the
+/// container-router subsystem, `z`-off disables every zapret AUX" — and the interesting cases are the
+/// two that a single-predicate implementation gets wrong: an **armed** tier must be stopped by the
+/// next `z` rather than armed again, and a tier mid-transition must be stopped rather than armed on
+/// top of a start already in flight.
+#[cfg(test)]
+mod zapret_toggle_tests {
+    use super::zapret_toggle_stops;
+    use crate::state::{UiState, test_state};
+    use neko_domain::{ZapretEngineSnapshot, ZapretEngineStatus};
+
+    fn with_status(mut state: UiState, status: ZapretEngineStatus) -> UiState {
+        state.zapret = ZapretEngineSnapshot {
+            status,
+            ..ZapretEngineSnapshot::default()
+        };
+        state
+    }
+
+    /// `Idle` and `Failed` are the two states where `z` **arms**: the tier is off, so the gesture is
+    /// the one that turns it on. `Failed` is a negative rather than an omission — a failed engine has
+    /// no packet filter loaded, so it is not a plane to stop, and the retry is what a user wants.
+    #[test]
+    fn a_tier_that_is_off_is_armed_and_a_dead_one_is_armed_again() {
+        for status in [ZapretEngineStatus::Idle, ZapretEngineStatus::Failed] {
+            assert!(
+                !zapret_toggle_stops(&with_status(test_state(), status)),
+                "{status:?}: `z` must arm, not stop"
+            );
+        }
+    }
+
+    /// An armed tier is **on**: the next `z` stops it, and stopping it is `disable`, which is what
+    /// tears every exit down. Arming again would be a no-op the user reads as a broken key.
+    #[test]
+    fn an_armed_tier_is_stopped_by_the_next_z() {
+        assert!(zapret_toggle_stops(&with_status(
+            test_state(),
+            ZapretEngineStatus::Armed
+        )));
+    }
+
+    /// A tier mid-transition stops, because `z` pressed twice in a row must not stack a second start
+    /// on the first. `Running` stops for the ordinary reason: it is on.
+    #[test]
+    fn a_tier_between_two_states_stops_rather_than_being_armed_over() {
+        for status in [
+            ZapretEngineStatus::Starting,
+            ZapretEngineStatus::Running,
+            ZapretEngineStatus::Stopping,
+        ] {
+            assert!(
+                zapret_toggle_stops(&with_status(test_state(), status)),
+                "{status:?}: `z` must stop, not arm"
+            );
+        }
+    }
+}
+
+/// Which keys the `Zapret` view refuses as "that acts on a server row".
+///
+/// The list is a *refusal*, so getting it wrong in either direction is a bug the user meets head-on.
+/// Too wide, and a key that has a zapret meaning is swallowed before it can act — reported as "`+`
+/// says it only works on a server row, switch to a server group", said inside the very group the key
+/// was supposed to work in. Too narrow, and a key acts on a server row the user cannot see, which is
+/// the class of lie the rest of this view exists to prevent.
+///
+/// A test on the predicate rather than on a keypress because the predicate is what the guard reads;
+/// the dispatch arms behind it are exercised by the handlers' own tests.
+#[cfg(test)]
+mod zapret_view_refusal_tests {
+    use super::is_server_row_action;
+    use crate::action::Action;
+
+    /// The AUX pair is **not** refused in the view: on a strategy row these keys mean what they mean
+    /// on a server row — "make this reachable as an AUX channel" — and the channel is a container
+    /// exit. They sat on the refusal list after the view grew its own arm for them, which made that
+    /// arm unreachable and turned the key into an instruction to leave the view.
+    #[test]
+    fn the_aux_keys_reach_the_zapret_handler_instead_of_a_refusal() {
+        assert!(!is_server_row_action(Action::ToggleAux));
+        assert!(!is_server_row_action(Action::ToggleAuxPinned(1)));
+        assert!(!is_server_row_action(Action::ToggleAuxPinned(9)));
+    }
+
+    /// The keys a strategy genuinely has no meaning for stay refused. `shift+l` is the interesting
+    /// one: it looks like it belongs with the AUX pair, and it does not — a strategy has no LAN to
+    /// share, and quietly starting an exit for it would be the wrong answer to a key that never asked
+    /// about exits.
+    #[test]
+    fn the_keys_a_strategy_has_no_meaning_for_are_still_refused() {
+        for action in [
+            Action::ToggleLan,
+            Action::Details,
+            Action::Edit,
+            Action::CopyServerUri,
+            Action::Speed,
+            Action::DropUnavailable,
+            Action::Dedupe,
+        ] {
+            assert!(
+                is_server_row_action(action),
+                "{action:?} must stay refused in the Zapret view"
+            );
+        }
+    }
+
+    /// `l` is a server-row action everywhere else and the sweep inside the view, so the predicate
+    /// answers "yes, it acts on a server row" and the *caller* is what keeps it from being refused.
+    /// Asserting both halves is what keeps the two mechanisms from being collapsed into one by a
+    /// later reader who only sees this list.
+    #[test]
+    fn latency_stays_a_server_row_action_and_is_spared_by_the_caller() {
+        assert!(is_server_row_action(Action::Latency));
     }
 }
