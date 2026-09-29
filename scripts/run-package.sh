@@ -40,8 +40,17 @@ done
 
 # No raw-tier engine check here any more. The bundle never carries a host engine (ADR-0031) and the
 # `just zapret-pkg-*` recipes that used to stage one for a local preflight are gone: the raw tier runs
-# in a container exit, whose ecosystem is prepared by `just zapret-ctr-setup` and whose lifecycle the
-# product owns (`nekotui zapret exit up|down|status`). A packaged run is complete as staged.
+# in a container exit and its lifecycle belongs to the product (`nekotui zapret exit up|down|status`).
+# A packaged run is complete as staged.
+#
+# The **catalog** is the one thing that is not staged, and cannot be: this script unsets
+# `NEKOTUI_HOME` below so the app resolves the platform's own application directories, which is where
+# an installed release keeps its database. `just zapret-ctr-setup` prepares the *container tier's own
+# sandbox* (`target/ctr-home`) and therefore does **not** populate them, so a packaged run that only
+# ran `setup` starts with an empty strategy list — the raw tier toggles over nothing and it reads as
+# "zapret is broken" rather than as a missing import. `just zapret-ctr-import-app` is the recipe that
+# writes into this home. The image needs no such step: a docker image is global to the daemon, and the
+# product probes it with `image inspect` rather than looking for a receipt in the app's home.
 
 # A packaged run stores its catalog, configuration and logs in the platform's own application
 # directories, exactly like an installed release: `~/Library/Application Support/NekoTUI` and

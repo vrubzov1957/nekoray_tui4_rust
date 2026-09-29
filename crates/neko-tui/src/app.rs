@@ -114,9 +114,12 @@ impl PendingWork {
 
 /// What a plane transition is for.
 ///
-/// The two `Switch*` arms are a *sequence*, not one call: the intermediate state — neither plane
-/// up — is not a state the user asked for, and running the steps on the runtime keeps it off the
-/// render thread and out of the interface.
+/// Every arm moves **one** plane. There is no arm that moves two, and that is the change rather than
+/// a simplification: until the container placement the raw tier and TUN could not steer at once, so
+/// the interesting transition was the ordered exchange between them. An exit lives in its own network
+/// namespace and TUN lives on the host, so the two are now independent — `t` flips TUN and leaves
+/// zapret alone, `z` flips the tier and leaves TUN alone, and neither has an opinion about the other
+/// (ADR-0048).
 enum PlaneIntent {
     /// Take the raw tier down.
     ZapretOff,
@@ -137,24 +140,8 @@ enum PlaneIntent {
         /// re-pointing an exit that is already up would restart its container for nothing.
         port: Option<u16>,
     },
-    /// Flip TUN. The caller has already established that there is no conflict.
+    /// Flip TUN.
     TunToggle,
-    /// The confirmed exchange, TUN → raw tier.
-    SwitchToZapret {
-        selector: String,
-        /// The exit's published port, when the user pinned one. See [`PlaneIntent::ZapretOn`].
-        port: Option<u16>,
-        /// Whether the TUN side still has to be stopped first.
-        ///
-        /// Carried rather than re-derived in the task because the client only offers `toggle_tun`:
-        /// "stop TUN" and "flip TUN" are the same call only while TUN is *wanted*. A TUN that is
-        /// already on its way down (`applied` running, `desired` off) still holds the path — so it
-        /// still blocks the raw tier and still has to be waited out — but flipping it would turn it
-        /// back on. The caller decides once, from the state it decided the modal on.
-        stop_tun: bool,
-    },
-    /// The confirmed exchange, raw tier → TUN.
-    SwitchToTun,
 }
 
 /// What to say once a transition lands.
@@ -173,8 +160,6 @@ enum PlaneMessage {
     /// the user can act on, and "zapret enabled" would describe a state where nothing is steering —
     /// which is the exact confusion this whole track exists to remove.
     ZapretArmed,
-    SwitchToZapret,
-    SwitchToTun,
 }
 
 /// What a finished plane transition hands back to the render thread.
@@ -573,8 +558,6 @@ fn request_plane(
         PlaneIntent::ZapretArm => "checking the container-router subsystem…",
         PlaneIntent::ZapretOn { .. } => "starting the zapret raw tier…",
         PlaneIntent::TunToggle => "switching TUN…",
-        PlaneIntent::SwitchToZapret { .. } => "switching to zapret · stopping TUN first…",
-        PlaneIntent::SwitchToTun => "switching to TUN · stopping zapret first…",
     };
     let client = client.clone();
     let handle = rt.spawn(async move { run_plane_intent(&client, intent).await });
@@ -637,42 +620,6 @@ async fn run_plane_intent(
             exits: None,
             message: PlaneMessage::Tun,
         }),
-        PlaneIntent::SwitchToZapret {
-            selector,
-            port,
-            stop_tun,
-        } => {
-            // Ordered stop-then-start. The runtime must never hold both planes, which is the
-            // property the backend's own refusal exists to guarantee (ADR-0034 decision 2); the
-            // modal is what lets the client perform the ordered exchange instead of being refused.
-            //
-            // `None` when there was nothing to stop: the snapshot that came back would be the one
-            // the TUI already holds, and applying it would only overwrite a newer push.
-            let runtime = if stop_tun {
-                Some(client.toggle_tun().await?)
-            } else {
-                None
-            };
-            let outcome = client.zapret_enable_at(&selector, port).await?;
-            Ok(PlaneOutcome {
-                runtime,
-                zapret: Some(outcome.snapshot),
-                catalog: client.zapret_catalog().await.ok(),
-                exits: client.zapret_exits().await.ok(),
-                message: PlaneMessage::SwitchToZapret,
-            })
-        }
-        PlaneIntent::SwitchToTun => {
-            let zapret = client.zapret_disable().await?;
-            let runtime = client.toggle_tun().await?;
-            Ok(PlaneOutcome {
-                runtime: Some(runtime),
-                zapret: Some(zapret),
-                catalog: client.zapret_catalog().await.ok(),
-                exits: client.zapret_exits().await.ok(),
-                message: PlaneMessage::SwitchToTun,
-            })
-        }
     }
 }
 
@@ -731,8 +678,6 @@ fn apply_pending_plane(
         PlaneMessage::ZapretArmed => {
             "zapret armed · container router ready · `+` on a strategy starts its exit"
         }
-        PlaneMessage::SwitchToZapret => "zapret enabled · TUN stopped",
-        PlaneMessage::SwitchToTun => "TUN enabled · zapret stopped",
     };
     state.set_flash(flash.to_owned());
 }
@@ -872,7 +817,7 @@ fn zapret_row_refuse_primary(state: &mut UiState) {
         .zapret_cursor_pos()
         .and_then(|position| state.zapret_row_at(position))
     else {
-        state.set_notice("no strategies here; import one with `nekotui zapret import`".to_owned());
+        state.set_notice(zapret_no_selector_notice(state));
         return;
     };
     state.modal = Some(ModalState::ZapretAuxOnly {
@@ -920,7 +865,7 @@ fn zapret_aux_toggle(
         .and_then(|position| state.zapret_row_at(position))
         .map(|strategy| (strategy.id.to_string(), strategy.name.clone()))
     else {
-        state.set_notice("no strategies here; import one with `nekotui zapret import`".to_owned());
+        state.set_notice(zapret_no_selector_notice(state));
         return;
     };
 
@@ -976,16 +921,10 @@ fn zapret_aux_toggle(
         return;
     }
 
-    if state.tun_plane_held() {
-        // TUN holds the path, so the raw tier cannot simply start on top of it. The same
-        // confirmation `z` raises, because it is the same conflict — and the slot travels with it,
-        // since it is not recoverable from the cursor.
-        state.modal = Some(ModalState::PlaneSwitch {
-            enable_zapret: true,
-            port: target,
-        });
-        return;
-    }
+    // No TUN question here any more. An exit's packets enter through its own published SOCKS port
+    // and leave through the container's network namespace, so a TUN route on the host does not touch
+    // them — the two planes never contend, and asking would be a prompt about a conflict that cannot
+    // happen (ADR-0048). The slot travels straight into the transition.
     request_plane(
         client,
         rt,
@@ -1034,7 +973,7 @@ fn zapret_lan_toggle(
         .and_then(|position| state.zapret_row_at(position))
         .map(|strategy| (strategy.id.to_string(), strategy.name.clone()))
     else {
-        state.set_notice("no strategies here; import one with `nekotui zapret import`".to_owned());
+        state.set_notice(zapret_no_selector_notice(state));
         return;
     };
     // Re-read before deciding, for the same reason the AUX toggle does: "is it shared" is about the
@@ -1108,20 +1047,17 @@ fn zapret_sweep(
     if refuse_while_switching(state, pending) {
         return;
     }
-    // The engine's own snapshot, because the conflict below is a question about the machine.
+    // The engine's own snapshot is refreshed because the refusal below is a question about the
+    // machine, and a snapshot this session did not just read is how the check went stale before.
     refresh_zapret_engine(client, rt, state);
-    // TUN holds the packet path, so every step would be measuring TUN — and the backend refuses the
-    // activation for exactly that reason. Refused here instead of started and failed on step one:
-    // an operation the user watches fail is worse than a sentence that explains why it did not run.
-    if state.tun_plane_held() {
-        state.set_notice(
-            "TUN is holding the packet path · press t to stop it before testing strategies"
-                .to_owned(),
-        );
-        return;
-    }
+    // TUN is *not* consulted, and its absence is the point. The sweep's probe travels through the
+    // strategy's own exit (ADR-0046), so it measures the exit's datapath rather than the host's —
+    // and a TUN route on the host cannot reach inside the container's namespace to distort it. Until
+    // the probe entered the exit this had to refuse while TUN was up, because every step would have
+    // measured TUN instead; with the route fixed, refusing would be a lock on a door that is open
+    // (ADR-0048).
     if state.zapret_catalog.is_empty() {
-        state.set_notice("no strategies here; import one with `nekotui zapret import`".to_owned());
+        state.set_notice(zapret_no_selector_notice(state));
         return;
     }
     // The cursor's **id**, not its name: the catalog can legitimately hold two strategies under one
@@ -1475,24 +1411,13 @@ fn perform_action(
             if refuse_while_switching(state, pending) {
                 return Ok(());
             }
-            // Enabling TUN while the zapret raw tier holds the packet path would start a second
-            // plane on top of one that is already steering (§1 п.11). Ask first: the modal stops
-            // zapret and then enables TUN, or does nothing on Esc.
-            //
-            // The predicate is the *held* one, not `tun_active()`/`zapret_active()`: those require
-            // an observed-ready slot and so read "not live" for the whole of a transition — which
-            // is when the user presses this key. A plane that is starting or stopping still holds
-            // the path, and the backend refuses on exactly that. Deciding from the narrow predicate
-            // is what made the modal skip the one case it exists for. The engine's own snapshot is
-            // re-read first because it is the only reader that survives a process boundary.
-            refresh_zapret_engine(client, rt, state);
-            if !state.tun_plane_held() && state.zapret_plane_held() {
-                state.modal = Some(ModalState::PlaneSwitch {
-                    enable_zapret: false,
-                    port: None,
-                });
-                return Ok(());
-            }
+            // TUN is its own plane and this key only ever moves it. It used to ask first, because
+            // enabling it meant stopping the zapret raw tier: both planes steered the same packets
+            // and the combination was refused (§1 п.11, ADR-0030). Under the container placement
+            // that premise is gone — an exit's `nfqws` sees only its own network namespace, so the
+            // host's TUN route is irrelevant to it — and the confirmation was the *only* thing
+            // stopping zapret. Deleting it is therefore the whole of "the two now coexist": no
+            // modal, no auto-disable, and no predicate to consult (ADR-0048).
             request_plane(client, rt, state, pending, PlaneIntent::TunToggle);
         }
         Action::ResetRuntime => {
@@ -1520,10 +1445,10 @@ fn perform_action(
             if zapret_toggle_stops(state) {
                 request_plane(client, rt, state, pending, PlaneIntent::ZapretOff);
             } else {
-                // Arming starts no process, so there is no TUN conflict to confirm here: the
-                // exclusion is about two planes steering packets, and an armed tier steers none. The
-                // conflict appears when an exit is started, and `zapret_aux_toggle` raises the
-                // confirmation on that path.
+                // Arming asks nothing about TUN, and that is now true of the whole gesture rather
+                // than only of this arm: an exit steers inside its own namespace, so the tier and
+                // the host's TUN route never contend (ADR-0048). The only refusal left on the arming
+                // path is the container router's own readiness, which `arm` reports.
                 //
                 // No selector is read, and that is the change rather than a simplification: under the
                 // container placement there is no host-side engine to configure *from* a strategy, so
@@ -1814,7 +1739,11 @@ fn switch_group(
     // group — so the count includes the virtual one even when `groups` is empty.
     let next = match state.current_group_ref() {
         Some(reference) => {
-            let i = state.group_ref_position(reference);
+            // `None` only for a stored group the walk order does not hold, which cannot happen while
+            // the order is a permutation of `groups`. Doing nothing beats stepping to row 0.
+            let Some(i) = state.group_ref_position(reference) else {
+                return Ok(());
+            };
             if delta < 0 {
                 i.saturating_sub(delta.unsigned_abs())
             } else {
@@ -1993,6 +1922,29 @@ fn move_group_transactional(
     Ok(true)
 }
 
+/// The `G` modal's cursor position for a stored group.
+///
+/// The modal's cursor is a **position in the walk order**, and a `groups` index is not one: the group
+/// sort permutes the two, and the virtual `Zapret` entry shifts every position by one while it is
+/// present. Every place that reopens the modal after acting on a group holds an index, so the
+/// conversion lives here rather than being spelled out at each of them — the failure it prevents is a
+/// cursor that opens on a group the user did not act on, which is the row `Enter` would then switch to.
+fn group_manager_position(state: &UiState, group_index: usize) -> usize {
+    state
+        .group_ref_position(crate::state::GroupRef::Real(group_index))
+        .unwrap_or_else(|| group_index.saturating_add(usize::from(state.zapret_entry_present())))
+        .min(state.group_count().saturating_sub(1))
+}
+
+/// Keep a modal cursor position inside the row list, which can shrink under it.
+///
+/// `group_count()` is the walk order's length — the stored groups plus the virtual entry when it is
+/// present — so its last index is the last row the modal renders. Clamping against `groups.len()`
+/// instead would pull the cursor off the virtual row by one, which is where it lands right after `z`.
+fn clamp_group_position(state: &UiState, position: usize) -> usize {
+    position.min(state.group_count().saturating_sub(1))
+}
+
 fn public_error_text(error: &neko_domain::PublicError) -> String {
     error.detail.as_deref().map_or_else(
         || error.message.clone(),
@@ -2022,13 +1974,13 @@ fn handle_modal_key(
                 ..
             } => {
                 state.modal = Some(ModalState::GroupManager {
-                    index: (*index).min(state.groups.len().saturating_sub(1)),
+                    index: clamp_group_position(state, *index),
                     error: None,
                 });
             }
             ModalState::GroupDeleteConfirm { manager_index, .. } => {
                 state.modal = Some(ModalState::GroupManager {
-                    index: (*manager_index).min(state.groups.len().saturating_sub(1)),
+                    index: clamp_group_position(state, *manager_index),
                     error: None,
                 });
             }
@@ -2143,7 +2095,7 @@ fn handle_modal_key(
                         state.set_flash(format!("group created: {}", group.name));
                         if manager_index.is_some() {
                             state.modal = Some(ModalState::GroupManager {
-                                index: new_index,
+                                index: group_manager_position(state, new_index),
                                 error: refresh_error,
                             });
                         } else if let Some(message) = refresh_error {
@@ -2224,7 +2176,7 @@ fn handle_modal_key(
                         state.set_flash(format!("group updated: {}", updated.name));
                         if manager_index.is_some() {
                             state.modal = Some(ModalState::GroupManager {
-                                index: updated_index,
+                                index: group_manager_position(state, updated_index),
                                 error: refresh_error,
                             });
                         } else if let Some(message) = refresh_error {
@@ -2383,48 +2335,6 @@ fn handle_modal_key(
             reload_current(client, rt, state)?;
             state.set_flash("server deleted".into());
         }
-        ModalState::PlaneSwitch {
-            enable_zapret,
-            port,
-        } if submit || key.code == KeyCode::Enter => {
-            // The confirmation is the *only* way this exchange happens, and it happens on the
-            // runtime: the ordered stop-then-start is exactly the part that used to freeze the
-            // interface, because bringing a plane up means a privileged process and a control
-            // socket. Cancelling (Esc, handled above) leaves both planes exactly as they were —
-            // which is what makes the modal a real choice rather than a notification.
-            let port = *port;
-            if *enable_zapret {
-                // TUN holds the path (that is why this modal exists). The task stops it before
-                // starting the raw tier, so the runtime never holds both. Whether it still has to
-                // be *stopped* is decided here, from the state the modal was raised on: `toggle_tun`
-                // flips the request, so calling it on a TUN that is already going down would bring
-                // it back up (see `PlaneIntent::SwitchToZapret`).
-                let Some(selector) = state.active_zapret_selector() else {
-                    let notice = zapret_no_selector_notice(state);
-                    state.set_notice(notice);
-                    return Ok(true);
-                };
-                let stop_tun = state
-                    .runtime
-                    .desired
-                    .as_ref()
-                    .is_some_and(|desired| desired.tun_enabled);
-                request_plane(
-                    client,
-                    rt,
-                    state,
-                    pending,
-                    PlaneIntent::SwitchToZapret {
-                        selector,
-                        port,
-                        stop_tun,
-                    },
-                );
-            } else {
-                request_plane(client, rt, state, pending, PlaneIntent::SwitchToTun);
-            }
-            return Ok(true);
-        }
         ModalState::BackendTransition {
             target,
             uninstall_service,
@@ -2501,7 +2411,7 @@ fn handle_modal_key(
                         let refresh_error = refresh_group_context(client, rt, state)
                             .err()
                             .map(|err| public_error_text(&err));
-                        let next_index = (*manager_index).min(state.groups.len().saturating_sub(1));
+                        let next_index = clamp_group_position(state, *manager_index);
                         state.set_flash(format!("group deleted: {name}"));
                         state.modal = Some(ModalState::GroupManager {
                             index: next_index,
@@ -2518,10 +2428,11 @@ fn handle_modal_key(
         }
         ModalState::GroupManager { index, error } => {
             // The row order is `group_manager_rows`'s — the virtual `Zapret` entry first while the
-            // raw tier is enabled — so `index` is a POSITION in that order, exactly what it is for
-            // `[`/`]` (`group_ref_position`). Everything below that acts on a stored group subtracts
-            // `offset` first; position 0 below the offset has no stored group to act on, and says so
-            // rather than acting on the wrong one.
+            // raw tier is enabled, then the stored groups in `state.group_order()`'s order — so
+            // `index` is a POSITION in that order, exactly what it is for `[`/`]`
+            // (`group_ref_position`). Everything below that acts on a stored group maps the position
+            // through the walk order first; position 0 below the offset has no stored group to act
+            // on, and says so rather than acting on the wrong one.
             let offset = usize::from(state.zapret_entry_present());
             let positions = state.groups.len() + offset;
             let reorder_delta = match key.code {
@@ -2536,14 +2447,25 @@ fn handle_modal_key(
                     // The virtual entry is a view over strategies, not a stored row: reordering it
                     // would mean rewriting `groups` around something that is not in the list.
                     *error = Some("the Zapret entry is virtual and cannot be reordered".into());
-                } else {
+                } else if state.group_sort.is_sorted() {
+                    // A manual move writes the *database* order, and a non-`added` view is not showing
+                    // it: the row would land somewhere the user did not ask for, or appear not to move
+                    // at all because the sort puts it straight back. Refused with the key that clears
+                    // the sort, because "nothing happened" is the one answer that teaches nothing.
+                    *error = Some(format!(
+                        "the list is sorted by {} · press s until the title says 'added' to move \
+                         groups by hand",
+                        state.group_sort.label()
+                    ));
+                } else if let Some(mut stored) = state.group_order().get(*index - offset).copied() {
                     // The helper writes back the index it moved *within `groups`*, so it is handed a
-                    // local and the position is re-offset on the way back — the modal's cursor is a
-                    // position, the helper's is a stored row.
-                    let mut stored = *index - offset;
+                    // stored row and the cursor is re-derived from the walk order on the way back —
+                    // the modal's cursor is a position, the helper's is a stored row.
                     match move_group_transactional(client, rt, state, &mut stored, delta) {
                         Ok(true) => {
-                            *index = stored + offset;
+                            *index = state
+                                .group_ref_position(crate::state::GroupRef::Real(stored))
+                                .unwrap_or(*index);
                             *error = None;
                             state.set_flash(if delta < 0 {
                                 "group moved up".into()
@@ -2574,6 +2496,26 @@ fn handle_modal_key(
                         *index = (*index + 1) % positions;
                     }
                     *error = None;
+                }
+                // `s` cycles the view order. The Ctrl guard is not decoration: `Ctrl+S` is the modal
+                // submit key (`input.rs`), and without it a save inside this modal would silently
+                // re-sort the list instead.
+                KeyCode::Char('s') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    // The cursor follows the **group**, not the position. A sort that left the cursor
+                    // on row 4 would leave it pointing at a different group than the one the user had
+                    // selected — the row under their eyes is the thing they are pointing at. The
+                    // virtual entry is position 0 in every mode, so it has nothing to follow.
+                    let followed = (*index >= offset)
+                        .then(|| state.group_order().get(*index - offset).copied())
+                        .flatten();
+                    state.group_sort = state.group_sort.cycle();
+                    if let Some(row) = followed {
+                        *index = state
+                            .group_ref_position(crate::state::GroupRef::Real(row))
+                            .unwrap_or(*index);
+                    }
+                    *error = None;
+                    state.set_flash(format!("groups sorted by {}", state.group_sort.label()));
                 }
                 KeyCode::Enter => {
                     // One function for both kinds of position: it enters the virtual view (no API
@@ -2644,9 +2586,7 @@ fn handle_modal_key(
                     } else {
                         // Re-derived rather than clamped against the pre-refresh count: the reload can
                         // change `groups`, and the virtual entry's presence is its own predicate.
-                        let positions =
-                            state.groups.len() + usize::from(state.zapret_entry_present());
-                        *index = (*index).min(positions.saturating_sub(1));
+                        *index = clamp_group_position(state, *index);
                         *error = None;
                     }
                 }

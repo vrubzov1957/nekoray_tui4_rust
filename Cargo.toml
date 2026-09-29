@@ -39,7 +39,13 @@ http = "1.3.1"
 percent-encoding = "2.3.2"
 rand = "0.9.2"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "underline-color"] }
-reqwest = { version = "0.13.4", default-features = false, features = ["json", "rustls", "stream", "gzip", "brotli", "deflate", "socks"] }
+# `native-tls` and **not** `rustls`, and the difference is measured rather than stylistic: the zapret
+# connectivity probe is an HTTPS request through a desync engine, and the engine's `hostfakesplit`
+# behaves differently for different `ClientHello`s. With `rustls` the probe reported 6/9 for a strategy
+# that answers 9/9 through the same exit with any platform client, on exactly the SNIs whose desync
+# matters (`www.youtube.com`, `youtu.be`, `redirector.googlevideo.com` cut on every run); with the
+# platform stack it reports 9/9 in twelve runs out of thirteen. See `ADR-0050`.
+reqwest = { version = "0.13.4", default-features = false, features = ["json", "native-tls", "stream", "gzip", "brotli", "deflate", "socks"] }
 rusqlite = { version = "0.40.1", features = ["bundled"] }
 serde = { version = "1.0.219", features = ["derive", "rc"] }
 serde_json = "1.0.143"

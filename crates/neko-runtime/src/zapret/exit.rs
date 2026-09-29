@@ -175,6 +175,72 @@ pub const LABEL_PORT: &str = "nekotui.zapret.port";
 /// own, and the publish mapping and the reported fact cannot drift apart.
 pub const LABEL_LAN: &str = "nekotui.zapret.lan";
 
+/// The label carrying why the exit exists — see [`ZapretExitRole`].
+///
+/// The one label that is not about *what* the exit is but about *whose* it is, and it exists because
+/// the two roles are indistinguishable from the outside: both are containers running a strategy,
+/// published on a loopback port, carrying the same labels. Without it the UI cannot tell a channel
+/// the user established from one a measurement started, and it presented the second as the first —
+/// a strategy row drawn as connected, and painted green, because a test had briefly run it.
+pub const LABEL_ROLE: &str = "nekotui.zapret.role";
+
+/// Why an exit exists, which is the one thing about it that a container label cannot otherwise say.
+///
+/// # The two roles, and why a role is not a detail
+///
+/// An exit is an AUX channel (ADR-0042), and a channel the user can route traffic through is the
+/// point of the whole subsystem. A **probe** exit is not that: it is the same mechanism used as an
+/// instrument, alive for the few seconds a measurement needs and then gone. Both are `Running`
+/// containers with a strategy and a published port, so every reader of the exit list sees two
+/// identical rows — and the UI read the probe as a channel, which drew a tested strategy as
+/// connected and turned its row green. A test must not be able to claim a state the user did not
+/// establish (ADR-0037), and the fix is to record the difference where the fact lives.
+///
+/// The role is a container label rather than a host-side field for the same reason
+/// [`LABEL_LAN`] is: the container **is** the state, so the fact survives a restart and cannot drift
+/// from the container it describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ZapretExitRole {
+    /// A channel: what the user asked for, and what the UI may present as connected.
+    ///
+    /// The default, so a container started before this label existed — by an older build — keeps the
+    /// meaning it was started with rather than silently becoming a probe.
+    #[default]
+    Transport,
+    /// An instrument: started by a measurement, and never a channel.
+    Probe,
+}
+
+impl ZapretExitRole {
+    /// The value the label carries.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Transport => "transport",
+            Self::Probe => "probe",
+        }
+    }
+
+    /// The role a label value names, defaulting to [`Self::Transport`].
+    ///
+    /// Anything unrecognised reads as `Transport`, which is the conservative direction: a role this
+    /// build does not know is one it cannot claim is a probe, and calling a channel a probe would
+    /// hide a connection the user established.
+    #[must_use]
+    pub fn from_label(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("probe") => Self::Probe,
+            _ => Self::Transport,
+        }
+    }
+
+    /// Whether this is an instrument rather than a channel.
+    #[must_use]
+    pub const fn is_probe(self) -> bool {
+        matches!(self, Self::Probe)
+    }
+}
+
 /// The label carrying the queue the exit's rule feeds.
 pub const LABEL_QUEUE: &str = "nekotui.zapret.queue";
 
@@ -293,6 +359,12 @@ pub struct ExitRecord {
     /// seconds ago` are the runtime's vocabulary and re-spelling it here would be a second
     /// implementation of `docker ps`.
     pub state: String,
+    /// Whether the exit is a channel or an instrument. See [`ZapretExitRole`].
+    ///
+    /// Read from [`LABEL_ROLE`], so it is the fact the container was started with. A container
+    /// started before the label existed reads as [`ZapretExitRole::Transport`], which is what it in
+    /// fact is — that is the whole reason the default is the channel and not the instrument.
+    pub role: ZapretExitRole,
 }
 
 impl ExitRecord {
@@ -304,6 +376,15 @@ impl ExitRecord {
     #[must_use]
     pub fn is_running(&self) -> bool {
         self.state.starts_with("Up")
+    }
+
+    /// Whether this exit is a channel a user can route traffic through.
+    ///
+    /// The question every UI reader of the exit list actually has, asked once here rather than
+    /// spelled as `!record.role.is_probe()` at each site.
+    #[must_use]
+    pub const fn is_transport(&self) -> bool {
+        !self.role.is_probe()
     }
 }
 
@@ -335,6 +416,9 @@ pub fn parse_records(output: &str) -> Vec<ExitRecord> {
             // started before the label existed — is loopback-only, which is the conservative reading
             // and the one that matches how such a container was actually published.
             let share_lan = label(fields.next()).is_some_and(|value| value == "1");
+            // Read from the label rather than defaulted at the call site, and read *before* the
+            // status so a field this build does not know cannot shift the one after it.
+            let role = ZapretExitRole::from_label(fields.next().map(str::trim));
             let state = fields.next().unwrap_or_default().trim().to_owned();
             Some(ExitRecord {
                 name: name.to_owned(),
@@ -343,6 +427,7 @@ pub fn parse_records(output: &str) -> Vec<ExitRecord> {
                 queue,
                 share_lan,
                 state,
+                role,
             })
         })
         .collect()
@@ -976,8 +1061,8 @@ mod tests {
     #[test]
     fn records_are_parsed_from_the_listing_and_unknown_rows_are_skipped() {
         let listing = "\
-nekotui-zapret-exit-2081\t2081\tgeneral-alt9\t200\t1\tUp 2 minutes
-nekotui-zapret-exit-2082\t2082\tgeneral-alt11\t200\t0\tExited (1) 3 seconds ago
+nekotui-zapret-exit-2081\t2081\tgeneral-alt9\t200\t1\ttransport\tUp 2 minutes
+nekotui-zapret-exit-2082\t2082\tgeneral-alt11\t200\t0\tprobe\tExited (1) 3 seconds ago
 ";
         let records = parse_records(listing);
         assert_eq!(records.len(), 2);
@@ -989,10 +1074,21 @@ nekotui-zapret-exit-2082\t2082\tgeneral-alt11\t200\t0\tExited (1) 3 seconds ago
             records[0].share_lan,
             "the `1` label means published on the LAN"
         );
+        assert!(
+            records[0].is_transport(),
+            "a `transport` label is a channel a user can route through"
+        );
         assert!(records[0].is_running());
         // `Exited (1)` is not `Up`, and the exit that is not up is not steering anything.
         assert!(!records[1].is_running());
         assert!(!records[1].share_lan, "`0` is loopback-only");
+        // The role survives the round trip even for a container that is not up: a test's instrument
+        // is a probe whether or not it happens to be running, and the list has to say so.
+        assert!(
+            records[1].role.is_probe(),
+            "a `probe` label is a test's instrument"
+        );
+        assert!(!records[1].is_transport());
     }
 
     #[test]
@@ -1000,12 +1096,15 @@ nekotui-zapret-exit-2082\t2082\tgeneral-alt11\t200\t0\tExited (1) 3 seconds ago
         // A container this product did not start must not acquire a port or a strategy by being
         // parsed: `None` is the honest answer, and it is what keeps `exit down --all` from claiming
         // it.
-        let records = parse_records("nekotui-zapret-exit-2081\t\t\t\t\tUp 1 second\n");
+        let records = parse_records("nekotui-zapret-exit-2081\t\t\t\t\t\tUp 1 second\n");
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].host_port, None);
         assert_eq!(records[0].strategy, None);
         assert_eq!(records[0].queue, None);
         assert!(!records[0].share_lan, "no label is loopback-only");
+        // A missing role reads as the channel, which is the conservative direction: an older
+        // container is one a user started, not one a measurement started.
+        assert!(records[0].is_transport(), "no role label is a channel");
         assert!(records[0].is_running());
     }
 

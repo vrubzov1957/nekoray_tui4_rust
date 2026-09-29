@@ -651,6 +651,16 @@ const fn runtime_status_for(engine: ZapretEngineStatus) -> RuntimeStatus {
 /// Kept as a function rather than inlined because the *policy* is still a platform question: a later
 /// slice may make macOS permissive again by passing `--allow-vpn`/`--iface` for a split-tunnel TUN,
 /// and that decision belongs here. See ADR-0030 for the measurement and the deferred refinement.
+///
+/// # What it is a policy *about* since ADR-0048
+///
+/// Only the **deprecated host engine**. The measurement above is about `zapret-for-mac`'s daemon
+/// sharing the host's packet path with a TUN interface, and that is exactly what it still governs:
+/// `enable_host_engine` is the only path that starts an engine this coordinator can see, so it is the
+/// only path this refusal can fire for. A container exit runs `nfqws` inside its own network
+/// namespace — the host's TUN route is not on its path at all — so the combination is *not* refused
+/// there and the two planes coexist by construction. That is why the TUI's `t` and `z` no longer ask
+/// about each other: the premise the prompt was built on does not hold for the placement in use.
 const fn tun_and_raw_tier_are_mutually_exclusive() -> bool {
     true
 }
@@ -1352,6 +1362,13 @@ async fn apply(
             // independent (§11.1) and the only link between them is the §1 п.11 refusal above, which
             // happens *before* any slot is touched. So this carries the plane's current status
             // forward rather than resetting it.
+            //
+            // That refusal cannot fire for the container placement, and it is not supposed to: an
+            // exit's `nfqws` runs inside its own network namespace, is started by the control layer
+            // rather than by this coordinator, and never touches `plane.health` — so `raw_tier_is_live`
+            // is false for it and a TUN apply is admitted alongside it (ADR-0048). What the refusal
+            // still covers is the **deprecated host engine** (`enable_host_engine`), where the two
+            // really do contend for the host's packet path.
             zapret: runtime_status_for(engine_status_for_health(&plane.health)),
         },
         last_error: tun_error.clone(),

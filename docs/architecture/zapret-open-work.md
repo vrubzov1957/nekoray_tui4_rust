@@ -123,7 +123,7 @@ Concrete defects, in the order they matter:
    `cdnjs.cloudflare.com` are in `targets.txt` and not in `MVP_TARGETS`; the four `PING:` entries are
    ICMP-only and are a separate mechanism.
 
-### 3.1 Open question — rustls and the desynced path
+### 3.1 Resolved — the probe was measuring `rustls`, and `rustls` is not what the desync is tuned for
 
 Measured with the datapath **up**, same moment, both direct (no proxy):
 
@@ -138,20 +138,37 @@ python ssl (OpenSSL)           all five hosts          OK in <0.2s
 
 With the datapath **down**, all three agree: YouTube and Discord are blocked, Google and Cloudflare
 are not. So the probe is not broken in general — it diverges **only on the desynced path**, and only
-for some hosts. The likely reason is that the desync (`fake`, `tlsrec`, `segment`) is tuned against a
-browser/curl ClientHello, and rustls's ClientHello — different ciphers, extensions and length — is
-split at a different offset. `general-alt9` is `raw-required`, so this is the path that matters.
+for some hosts. The reason is the one this section guessed: the desync (`fake`, `tlsrec`, `segment`)
+is tuned against a browser/`curl` ClientHello, and rustls's ClientHello — different ciphers, extensions
+and length — is split at a different offset. `general-alt9` is `raw-required`, so this is the path that
+matters.
 
-**Not yet decided.** Options: measure another strategy (does `general` behave the same?), pin the
-probe to the platform TLS stack (`native-tls`) so it fingerprints like curl, or record the divergence
-and accept that the probe measures the rustls path. Until it is decided, a `cut`/`unreachable`
-verdict on a Google host should not be taken as proof that the strategy failed — the runbook says so.
+**Decided, and decided by measurement — see ADR-0050.** The options listed here were: measure another
+strategy, pin the probe to the platform TLS stack, or record the divergence and accept the rustls
+path. The second was taken, on evidence that arrived later and from a different direction: a user's
+Windows box running `general-alt9` served all nine endpoints to a `curl` probe and to our own exit
+(`127.0.0.1:2081`), while the product's probe through that same exit reported 6/9 with exactly the
+three YouTube SNIs cut. `sing-box`'s debug log from inside the exit showed the SOCKS inbound and the
+outbound connection to `www.youtube.com:443` starting, and then only `connection upload finished` — no
+server bytes. A `ClientHello` the engine cannot split is indistinguishable, from the probe's side,
+from a blocked endpoint, which is why the divergence read as a strategy failure.
 
-**This is now a caveat on the TUI's `l` too, and a sharper one**, because `l` presents the numbers as
-a row's *result*: a sweep row reading `6/9 Y+D` means "six of nine endpoints answered **over the
-rustls path**", so the three that did not may be three the strategy handles fine for a browser. The
-degree does not make the verdict less ambiguous here — it makes the ambiguity countable, which is the
-most it can do until §3.1 is decided (ADR-0040).
+`reqwest` is now built with `native-tls` (SecureTransport / SChannel / OpenSSL — what `curl` uses),
+and the same exit scores **9/9 in twelve runs out of thirteen**. The probe's description in a report
+names the stack it is linked against, so the limit is stated rather than hidden: a verdict is a verdict
+about *this client through this exit*.
+
+**The `l` caveat is closed with it.** The sharper version of the concern recorded here — that a sweep
+row reading `6/9 Y+D` meant "six of nine endpoints answered **over the rustls path**" — no longer
+holds. The other defects §3 lists were closed separately and are recorded in
+`docs/architecture/zapret-tester-ctl-ref.md`: the budget is spent once (the body is drained inside
+what is left of it), the probes run in parallel, the DPI signature is reported through
+`ProbeFailureKind`, the stored `detail` carries `source()` via `error_chain`, and the budget is the
+reference's 5 s rather than 8 s. Two of the seven are deliberate divergences rather than open items:
+`--connect-timeout` is **not** mirrored, because `reqwest`'s `connect_timeout` also bounds the TLS
+handshake and a 3 s budget there killed a healthy `gateway.discord.gg` handshake (the reasoning is on
+`PROBE_TIMEOUT`), and the endpoint set is still the nine-endpoint MVP rather than everything in
+`targets.txt`.
 
 ---
 

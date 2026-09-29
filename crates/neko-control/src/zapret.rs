@@ -407,14 +407,14 @@ impl ZapretEnablePlacement {
     }
 }
 
-/// One strategy's line in a sweep: what was put up, and what the probe then observed.
+/// One strategy's line in a sweep: the strategy that was measured, and what the probe observed.
 ///
-/// The activation is part of the step rather than something the caller does first, because the two
-/// are not separable in fact. The probe issues an ordinary HTTPS request through the operating
-/// system's network stack, so what it measures is **whatever datapath is currently steering** — a
-/// probe of a strategy that is not running measures the one that is, and reports it under the
-/// candidate's name. `sweep_step` is therefore the smallest honest unit: activate, then measure, and
-/// the caller that wants to compare strategies has to walk it.
+/// The measurement is the whole of the step, because the probe reaches the strategy **through the
+/// exit that runs it** ([`ZapretService::plan_test_route`]) — so putting the strategy in the path is
+/// part of probing it rather than something the caller does first. That was not always true: while
+/// the engine was a host process, a probe of a strategy that was not running measured the incumbent
+/// and reported it under the candidate's name, which is why this type used to describe an
+/// activation. See [`ZapretService::sweep_step`] for why the activation is now internal.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ZapretSweepStep {
     /// The strategy as the catalog holds it *after* the observation was recorded, so the degree on
@@ -1368,39 +1368,69 @@ impl ZapretService {
         }
         // By id, so the exit runs exactly the row this test resolved rather than whatever a
         // re-resolution of the user's spelling would pick if the catalog changed in between.
-        let exit = self.exit_up(&strategy.id.to_string(), None).await?;
+        //
+        // The exit is started as a [`exit::ZapretExitRole::Probe`] and not as a channel: it is an
+        // instrument this measurement owns, it is torn down by [`Self::test`] when the measurement
+        // ends, and while it lives it must not be reported as a channel a user can route through —
+        // which is exactly what the TUI's `-` marker and its green row would otherwise claim about a
+        // strategy that is merely *being measured*. The role is a container label, so it is the one
+        // fact about the exit that survives the round trip through the runtime.
+        let exit = self
+            .exit_up_with(
+                &strategy.id.to_string(),
+                None,
+                None,
+                exit::ZapretExitRole::Probe,
+            )
+            .await?;
         Ok(PlannedTestRoute {
             route: ProbeRoute::socks(exit.host_port),
             started: Some(exit.strategy.name),
         })
     }
 
-    /// Put `selector`'s strategy up and probe it, as one step of a sweep.
+    /// Measure `selector`'s strategy, as one step of a sweep.
     ///
-    /// This is the only honest way to test a strategy that is not already running, and the reason is
-    /// physical rather than stylistic: the probe is an ordinary HTTPS request, so it traverses the
-    /// operating system's network stack and is desynced — or not — by whichever engine holds the
-    /// datapath at that moment. Probing without activating would measure the *incumbent* strategy and
-    /// file the result under the candidate's name, which is exactly the class of lie ADR-0037 exists
-    /// to keep out of this subsystem.
+    /// # What a step is now, and why it stopped calling `enable`
     ///
-    /// The cost is honest too: a sweep restarts the engine once per strategy. A caller that wants
-    /// the machine left as it found it has to put the original back — see
-    /// `AppService::start_zapret_test_from`, which does.
+    /// This used to be `enable` then `test`, and that pair was correct for exactly as long as the
+    /// engine was a **host process**: `winws` and a host `nfqws` desynchronise the machine's own
+    /// traffic, so putting a strategy up meant installing a host rule, and a probe without that rule
+    /// measured the incumbent and filed the result under the candidate's name. `enable` was the only
+    /// way to put the engine in the path.
+    ///
+    /// The container placement (ADR-0044) moved the activation **into the test**. An exit's netns is
+    /// the scope, the probe enters it through the exit's published SOCKS listener, and
+    /// [`Self::plan_test_route`] therefore starts the exit the strategy needs — which is precisely
+    /// what `enable` was being called for. Keeping the `enable` on top of it was not a harmless
+    /// duplicate:
+    ///
+    /// * **It leaked exits.** `enable` starts an exit on the first free pool port for *that*
+    ///   strategy, and nothing tore it down, so a sweep of twenty-two strategies left one container
+    ///   per strategy until the pool's fifteen slots ran out and the sweep died with `PortBusy`.
+    /// * **It overwrote the engine row.** `enable` records the strategy as *the* active one, so a
+    ///   sweep rewrote the machine's reported state once per step — and `z` reads that row.
+    /// * **It turned the tier off at the end.** The sweep's caller put the engine back by calling
+    ///   `disable` when nothing had been active before it, and `disable` stops **every** exit and the
+    ///   host engine. A user who had armed the tier and then swept lost the tier: the virtual group
+    ///   vanished and the header control went dark, with no keystroke behind it. That is the
+    ///   complaint this method's change closes.
+    ///
+    /// A step is now only what the handbook says a test is: put the strategy in the path, measure,
+    /// record. The exit a step starts belongs to the test and [`Self::test`] tears it down.
     ///
     /// # Errors
     ///
-    /// * As [`Self::enable`]: the platform tier, the TUN exclusion, a missing engine.
-    /// * As [`Self::test`]: selector resolution and the recording write.
+    /// * As [`Self::resolve`]: an unknown or ambiguous selector.
+    /// * As [`Self::test`]: planning the route, and the recording write.
     pub async fn sweep_step(
         &mut self,
         selector: &str,
         cancellation: &CancellationToken,
     ) -> Result<ZapretSweepStep, PublicError> {
-        let enabled = self.enable(selector).await?;
-        // By id rather than by the caller's spelling: `enable` has already resolved the selector, and
-        // re-resolving a name could pick a different row if the catalog changed in between.
-        let id = enabled.strategy.id.to_string();
+        // Resolved once and then addressed by id, because re-resolving a name could pick a different
+        // row if the catalog changed between the two calls.
+        let id = self.resolve(selector).await?.id.to_string();
         // `refresh = false` on purpose. §9.4's rate-limit is not a UI hint that a sweep may bypass —
         // handbook §9.4 says the opposite in as many words ("rate-limit **не** обходится повторным
         // нажатием") — and a persisted observation from the last minute is a legitimate answer. A
@@ -1712,6 +1742,19 @@ pub struct ZapretExitRow {
     pub share_lan: bool,
     /// Whether the runtime calls it running.
     pub running: bool,
+    /// Whether a *measurement* started it rather than the user.
+    ///
+    /// Read from the container's role label, so it is the fact the container was started with. A
+    /// probe exit is a `Running` container with a strategy and a published port — indistinguishable
+    /// from a channel in every other field — and a UI that could not tell them apart presented a
+    /// strategy that was merely *being measured* as connected, which is the claim ADR-0037 exists to
+    /// keep out of this subsystem.
+    ///
+    /// `#[serde(default)]` because the field is new: a payload from a build without it deserializes
+    /// to `false`, which reads as the channel — the conservative direction, since calling a channel a
+    /// probe would hide a connection the user established.
+    #[serde(default)]
+    pub probe: bool,
     /// The runtime's own status line, verbatim.
     pub state: String,
 }
@@ -1724,8 +1767,28 @@ impl ZapretExitRow {
             strategy: record.strategy.clone(),
             share_lan: record.share_lan,
             running: record.is_running(),
+            probe: record.role.is_probe(),
             state: record.state.clone(),
         }
+    }
+
+    /// Whether this row is a channel a user can route traffic through.
+    ///
+    /// The positive spelling of [`Self::probe`], so a reader that is asking "is this a channel" does
+    /// not have to negate a field name to say so.
+    #[must_use]
+    pub const fn is_transport(&self) -> bool {
+        !self.probe
+    }
+
+    /// Whether this row is a channel that is up and reachable right now.
+    ///
+    /// The conjunction every per-strategy reader actually wants — the `C` column, the green row, the
+    /// `m` window's port — asked once here rather than spelled out at each site, where one of the
+    /// three terms is the one that gets forgotten.
+    #[must_use]
+    pub fn is_connected_channel(&self) -> bool {
+        self.is_transport() && self.running && self.host_port.is_some()
     }
 
     /// The local SOCKS endpoint a client dials, or `None` when the row carries no published port.
@@ -1933,7 +1996,8 @@ impl ZapretService {
         selector: &str,
         port: Option<u16>,
     ) -> Result<ZapretExit, PublicError> {
-        self.exit_up_with(selector, port, None).await
+        self.exit_up_with(selector, port, None, exit::ZapretExitRole::Transport)
+            .await
     }
 
     /// Re-point the exit `selector`'s strategy runs on, turning LAN sharing on or off.
@@ -1958,9 +2022,16 @@ impl ZapretService {
         let carrier = Carrier::detect(&config.image).await?;
         let strategy = self.resolve(selector).await?;
         let running = carrier.list().await.unwrap_or_default();
+        // Only a **channel** counts, and the role is what says so: a probe exit left over from a
+        // measurement runs the same strategy on the same kind of port, and turning *it* into a
+        // channel would answer a share key by silently re-pointing an instrument the user never
+        // established — the same substitution the TUI refuses one layer up, which is why the two
+        // agree on what "connected" means.
         let Some(port) = running
             .iter()
-            .find(|record| record.strategy.as_deref() == Some(strategy.name.as_str()))
+            .find(|record| {
+                record.is_transport() && record.strategy.as_deref() == Some(strategy.name.as_str())
+            })
             .and_then(|record| record.host_port)
         else {
             return Err(PublicError::new(
@@ -1972,19 +2043,30 @@ impl ZapretService {
                  strategy that is not connected would have to start one, which is what `+` is for",
             ));
         };
-        self.exit_up_with(selector, Some(port), Some(share_lan))
-            .await
+        self.exit_up_with(
+            selector,
+            Some(port),
+            Some(share_lan),
+            exit::ZapretExitRole::Transport,
+        )
+        .await
     }
 
     /// [`Self::exit_up`] with every choice explicit.
     ///
     /// `share_lan` is tri-state on purpose: `None` means "keep whatever the current exit has" (the
     /// ordinary `exit up`), `Some(_)` means the caller decided (which is only [`Self::exit_share`]).
+    ///
+    /// `role` is not tri-state and has no default, because it is the one choice the caller always
+    /// knows and the container is the only place it can be recorded: `exit up` is the user's channel
+    /// and a measurement's route is an instrument, and a reader of the exit list can tell them apart
+    /// only from the label this writes. See [`exit::ZapretExitRole`].
     async fn exit_up_with(
         &self,
         selector: &str,
         port: Option<u16>,
         share_lan: Option<bool>,
+        role: exit::ZapretExitRole,
     ) -> Result<ZapretExit, PublicError> {
         let config = ZapretExitConfig::from_env();
         let carrier = Carrier::detect(&config.image).await?;
@@ -2069,6 +2151,7 @@ impl ZapretService {
                 assets_dir: &exported.bundle.assets_dir,
                 resolver: &config.network.resolver,
                 share_lan,
+                role,
             })
             .await?;
 
@@ -2591,6 +2674,7 @@ mod tests {
             strategy: Some("general-alt9".to_owned()),
             share_lan: false,
             running: true,
+            probe: false,
             state: "Up 1 minute".to_owned(),
         };
         assert_eq!(
@@ -2832,7 +2916,8 @@ mod tests {
     #[test]
     fn a_row_carries_the_runtime_state_and_its_own_running_flag() {
         let records = exit::parse_records(
-            "nekotui-zapret-exit-2081\t2081\tgeneral-alt9\t200\t0\tExited (1) 3 seconds ago\n",
+            "nekotui-zapret-exit-2081\t2081\tgeneral-alt9\t200\t0\ttransport\tExited (1) 3 seconds \
+             ago\n",
         );
         let row = ZapretExitRow::from_record(&records[0]);
         assert_eq!(row.name, "nekotui-zapret-exit-2081");
@@ -2841,6 +2926,33 @@ mod tests {
         assert!(!row.share_lan);
         assert!(!row.running);
         assert_eq!(row.state, "Exited (1) 3 seconds ago");
+    }
+
+    /// The role reaches the row, and it is the difference between a channel and an instrument.
+    ///
+    /// The row is what the TUI's `C` column, its green paint and its header colour all read, so this
+    /// is the point where "a measurement started this" has to survive: `probe` is the only field that
+    /// distinguishes a test's transient exit from a connection the user established, and the two are
+    /// identical in every other one.
+    #[test]
+    fn a_probe_exit_is_not_a_connected_channel_and_a_transport_exit_is() {
+        let records = exit::parse_records(
+            "nekotui-zapret-exit-2081\t2081\tgeneral-alt9\t200\t0\tprobe\tUp 3 seconds\n\
+             nekotui-zapret-exit-2082\t2082\tgeneral-alt11\t200\t0\ttransport\tUp 4 minutes\n\
+             nekotui-zapret-exit-2083\t2083\tgeneral-alt12\t200\t0\ttransport\tExited (0)\n",
+        );
+        let probe = ZapretExitRow::from_record(&records[0]);
+        assert!(probe.probe);
+        assert!(!probe.is_transport());
+        assert!(
+            !probe.is_connected_channel(),
+            "a running probe is not a channel a user can route through"
+        );
+        assert!(ZapretExitRow::from_record(&records[1]).is_connected_channel());
+        assert!(
+            !ZapretExitRow::from_record(&records[2]).is_connected_channel(),
+            "a channel that is not running is not connected"
+        );
     }
 
     /// Asset search directories follow the Flowseal release layout.

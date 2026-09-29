@@ -331,7 +331,7 @@ Two properties are worth knowing before you read the output:
   time is a column — so `just zapret-dev-test` twice in a row is one probe and one cache hit, and the
   output says `(cached; …)`.
 
-### A `cut` on a Google host is not yet proof the strategy failed
+### A `cut` on a Google host — the divergence was real, and it is fixed
 
 Measured on this host with the datapath **up**, at the same moment, all direct (no proxy):
 
@@ -341,16 +341,24 @@ Measured on this host with the datapath **up**, at the same moment, all direct (
 | `curl` (LibreSSL) | ok < 0.6 s | ok | ok | ok |
 | `python ssl` (OpenSSL) | ok < 0.2 s | ok | ok | ok |
 
-With the datapath **down** all three agree. So the probe is not broken in general — it diverges *only
-on the desynced path*, and only for some hosts. The likely cause is that the desync (`fake`, `tlsrec`,
-`segment`) is tuned against a browser/`curl` ClientHello and rustls's differs in cipher list, extension
-set and length, so it is split at a different offset. `general-alt9` is `raw-required`, which makes this
-the path that matters.
+With the datapath **down** all three agree. So the probe was not broken in general — it diverged *only
+on the desynced path*, and only for some hosts. The cause was the one the table suggests: the desync
+(`fake`, `tlsrec`, `segment`) is tuned against a browser/`curl` ClientHello and rustls's differs in
+cipher list, extension set and length, so it was split at a different offset. `general-alt9` is
+`raw-required`, which made this the path that mattered.
 
-Until that is resolved, read a `cut`/`unreachable` verdict on a Google host as *"the rustls path is
-cut"*, not as *"the strategy does not work"* — cross-check with `curl` before believing it. The three
-options (probe another strategy, pin the probe to the platform TLS stack, or accept and document the
-divergence) are recorded in `docs/architecture/zapret-open-work.md` §3.1.
+**Resolved: the probe now uses the platform TLS stack (ADR-0050).** `reqwest` is built with
+`native-tls` — SecureTransport on macOS, SChannel on Windows, OpenSSL on Linux, which is what `curl`
+uses — and the same exit scores 9/9 in twelve runs out of thirteen. A `cut`/`unreachable` verdict on a
+Google host is now a verdict about the strategy. The probe's description line names the stack it was
+linked against, so a report can still be argued with; the history of the divergence is in
+`docs/architecture/zapret-open-work.md` §3.1.
+
+Two accuracy mechanisms came out of the same comparison and are now in the probe (ADR-0051): each
+endpoint that does **not** answer is retried (up to `ATTEMPTS_PER_TARGET`, because one handshake is not
+a measurement), and redirects are **not** followed (so `youtu.be`'s `303` no longer reports
+`www.youtube.com`'s answer under `youtu.be`'s name). The report's per-probe note shows `attempt N` only
+when there was more than one.
 
 ## Step 6 — how the machine's traffic is being captured
 

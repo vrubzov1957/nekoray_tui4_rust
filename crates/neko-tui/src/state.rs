@@ -6,12 +6,26 @@ use neko_domain::{
     ZapretEngineStatus, ZapretStrategySummary, ZapretTestDegree,
 };
 use std::{
+    cmp::Ordering,
     collections::{HashMap, VecDeque},
     time::{Duration, Instant},
 };
 
 pub const TRAFFIC_HISTORY_LIMIT: usize = 600;
 pub const FOOTER_EVENT_TTL: Duration = Duration::from_secs(10);
+
+/// Compare two group names the way a reader sorts them: case-insensitively, and per character so a
+/// non-ASCII name is not split mid-codepoint.
+///
+/// `str::cmp` is a byte comparison, which puts every uppercase name above every lowercase one —
+/// `"Zeta" < "alpha"` — and that reads as a bug to anyone scanning a list. Lowercasing into a
+/// temporary would fix the order and allocate twice per comparison, which over a few hundred rows is
+/// thousands of short-lived strings for no reason; `flat_map(char::to_lowercase)` compares in place.
+fn group_name_cmp(left: &str, right: &str) -> Ordering {
+    left.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(right.chars().flat_map(char::to_lowercase))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusPanel {
@@ -46,6 +60,98 @@ pub enum ServerSort {
     Traffic,
 }
 
+/// The order the **groups** are shown in: the `G` modal, the `[`/`]` walk and the group bar.
+///
+/// # A view order, never a stored one
+///
+/// Nothing here writes `groups.sort_order`. That is a deliberate choice rather than an unfinished
+/// one, and it is what the "how heavy is this on the database" question comes down to:
+///
+/// * The whole group list is already in memory — `UiState::groups` is a `Vec<GroupSummary>` fetched
+///   once per reload — and each row already carries the two keys a sort needs (`name`,
+///   `server_count`). So sorting is `O(n log n)` over a few hundred rows, with no I/O at all.
+/// * The alternative — writing the order back through `reorder_groups` — would send one UPDATE per
+///   group inside a transaction, invalidate every `updated_at`, and *destroy* the order the user
+///   arranged by hand, because `reorder_groups` numbers rows `0,10,20…` from the list it is handed.
+///   A user who sorts by name and then clears the sort would not get their arrangement back.
+/// * Server counts live in the `groups` table only as a `COUNT` computed by `GROUP_SELECT`, so a
+///   sort by size is not even expressible as a stored column without a second write path.
+///
+/// `Original` is therefore "the order the database returned", which is insertion order until the
+/// user drags a group — and dragging is remembered, because it is the only thing that writes.
+///
+/// # The two entries that are never sorted
+///
+/// The virtual `Zapret` entry is first whenever it is present, and that is not this enum's business:
+/// it is not a row in `groups` at all, and `group_ref_at` places it ahead of position 0. The stored
+/// `Default` group is pinned first *within* the sorted part, because it is where a new user's
+/// servers land and where an import goes unless a group is named — a sort that buried it would hide
+/// the one group that always has something in it. `Original` does not pin it: there the user's own
+/// arrangement is the answer, and moving a group by hand is a statement about where they want it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupSort {
+    /// The database's own order — insertion order until the user drags a group.
+    Original,
+    /// By name, A→Z.
+    NameAsc,
+    /// By name, Z→A.
+    NameDesc,
+    /// By server count, fewest first.
+    ServersAsc,
+    /// By server count, most first.
+    ServersDesc,
+}
+
+impl GroupSort {
+    /// The next mode in the cycle, which is what one press of the sort key does.
+    ///
+    /// Ascending before descending for each key, so the pair reads as one control pressed twice
+    /// rather than two unrelated modes: a user who wants "the biggest group at the top" presses the
+    /// key twice and watches the list flip, instead of hunting for the direction they meant.
+    #[must_use]
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Original => Self::NameAsc,
+            Self::NameAsc => Self::NameDesc,
+            Self::NameDesc => Self::ServersAsc,
+            Self::ServersAsc => Self::ServersDesc,
+            Self::ServersDesc => Self::Original,
+        }
+    }
+
+    /// How the mode is named in the modal's hint line and in the flash after a press.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Original => "added",
+            Self::NameAsc => "name ↑",
+            Self::NameDesc => "name ↓",
+            Self::ServersAsc => "servers ↑",
+            Self::ServersDesc => "servers ↓",
+        }
+    }
+
+    /// Whether the mode reorders anything at all.
+    ///
+    /// The one place the difference matters: a manual move (`K`/`J`) writes the database order, which
+    /// is exactly what a non-`Original` view is not showing. Moving a row the user cannot see move is
+    /// worse than refusing, so the modal refuses and says which key clears the sort.
+    #[must_use]
+    pub fn is_sorted(self) -> bool {
+        self != Self::Original
+    }
+}
+
+/// The stored group that is pinned to the top of every sorted view.
+///
+/// Named rather than flagged because the schema has no "this is the default group" column: the row
+/// is created by the initial migration as `'Default'`, and nothing since has needed to tell it apart
+/// from any other manual group. Matching on the name is the only signal the tree has, and it is
+/// matched case-insensitively so a user who retyped the name is not silently un-pinned. A rename
+/// therefore un-pins the group — which is the honest outcome of a rule this shallow, and it degrades
+/// to "sorted like any other group" rather than to a wrong row.
+const PINNED_GROUP_NAME: &str = "Default";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlashSeverity {
     Neutral,
@@ -55,19 +161,31 @@ pub enum FlashSeverity {
 
 /// What the header's `Zapret` control says about the raw tier, which decides its colour.
 ///
-/// Three states rather than the `bool` it used to be, because the container placement separated
-/// "on" from "serving". Before ADR-0044 the tier *was* one host process, so "enabled" and "an engine
-/// is running" were the same fact and a lit control told the truth. Now the tier can be enabled while
-/// the container router it needs has gone away — the user quit Docker between two sessions, or its
-/// daemon stopped — and that is a state the user has to act on: the strategies are listed and none of
-/// them can start. Painting it the same purple as a working tier would be the claim ADR-0037 forbids.
+/// Four states, and each one answers a question the user actually asks of the header:
+///
+/// * `Off` — the tier is off, so there is nothing to say.
+/// * `Armed` — the tier is **on and serving**, but no strategy is steering. Blue, because the tier is
+///   usable and waiting: the strategies are listed and `+` starts one.
+/// * `Active` — the tier is on and at least one strategy's exit is up. Purple, the "lit" colour the
+///   control has always used for a working tier.
+/// * `Lost` — the tier is on but the container router it needs is gone. Red, because a lit control
+///   that cannot do anything is the failure the user reported.
+///
+/// # Why `Armed` and `Active` had to split
+///
+/// Before the container placement the tier *was* one host process, so "enabled" and "an engine is
+/// running" were the same fact and a lit control told the truth. Arming changed that: the tier can
+/// be on with nothing chosen, which is a real state a user needs to read at a glance — "zapret is on
+/// but nothing is going through it" is precisely the confusion this track exists to remove. Painting
+/// it the same purple as a steering tier would be the claim ADR-0037 forbids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZapretControl {
     /// The tier is off. The control keeps its ordinary inactive colour.
     Off,
-    /// The tier is on and the container router is available — or its availability is not yet known
-    /// this session, in which case purple is the honest default rather than a red that would cry wolf.
-    On,
+    /// The tier is on, its placement can serve, and **nothing is steering**. Blue.
+    Armed,
+    /// The tier is on and at least one strategy's exit is running. Purple.
+    Active,
     /// The tier is on but the container router is **known** unavailable. Red, because a lit control
     /// that cannot do anything is the failure the user reported.
     Lost,
@@ -345,21 +463,6 @@ pub enum ModalState {
     TunAuthorization {
         message: String,
     },
-    /// The confirmation shown before switching between the zapret raw tier and the TUN plane.
-    ///
-    /// Both planes steer packets and cannot run together (§1 п.11), so the switch is destructive
-    /// to the other plane: confirm means "stop the other one and start this one", `Esc` means
-    /// "do nothing". `enable_zapret` names which plane the user asked for.
-    PlaneSwitch {
-        enable_zapret: bool,
-        /// The exit's published port, carried from the keystroke that raised the modal.
-        ///
-        /// Carried rather than re-derived on confirm because the cursor can move while a modal is
-        /// up, and `shift+<n>` names a slot: re-deriving the selector from the cursor is correct
-        /// (the modal is about the row the user was on, and the row is what the cursor holds), but
-        /// the *slot* is not in the cursor at all, so it would be lost.
-        port: Option<u16>,
-    },
     BackendTransition {
         target: BackendMode,
         uninstall_service: bool,
@@ -414,6 +517,8 @@ pub struct UiState {
     /// The window into the `Zapret` view's rows — [`Self::viewport_start`]'s counterpart.
     pub zapret_viewport_start: usize,
     pub sort: ServerSort,
+    /// The order the group list is shown in. A view order — see [`GroupSort`].
+    pub group_sort: GroupSort,
     pub selected_id: Option<ServerId>,
     pub runtime: RuntimeSnapshot,
     /// The zapret engine's own last report. Kept beside `runtime` because the button's lit state is
@@ -473,6 +578,7 @@ impl UiState {
             zapret_cursor: None,
             zapret_viewport_start: 0,
             sort: ServerSort::Original,
+            group_sort: GroupSort::Original,
             selected_id: b.status.selected_primary_server_id,
             runtime: b.status.runtime,
             zapret: ZapretEngineSnapshot::default(),
@@ -541,6 +647,84 @@ impl UiState {
         self.groups.iter().position(|g| g.id == id)
     }
 
+    /// The stored groups in the order the table walks them: `groups` indices, permuted by
+    /// [`Self::group_sort`].
+    ///
+    /// # Computed, not cached
+    ///
+    /// There is deliberately no `group_order: Vec<usize>` field. `groups` is assigned from six
+    /// different places (the bootstrap, a reload, a reorder, a delete, a refresh, an import), and a
+    /// cached permutation would have to be invalidated at every one of them — the failure mode being
+    /// a cursor that points at one row while `Enter` acts on another, which is the exact class of bug
+    /// the virtual entry's offset already had to be written out of the code once. The sort is
+    /// `O(n log n)` over a few hundred in-memory rows, which is microseconds, and it is called at
+    /// most a handful of times per keystroke and per frame. Correctness over a cache that cannot be
+    /// wrong is the right trade here.
+    ///
+    /// # Stability is load-bearing
+    ///
+    /// `sort_by` is stable, so rows that compare equal keep the database's order. Without that, two
+    /// groups with the same server count would shuffle on every keystroke — and `Original` returns
+    /// the identity permutation untouched, which is what makes clearing the sort restore the order
+    /// the user arranged by hand.
+    #[must_use]
+    pub fn group_order(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.groups.len()).collect();
+        if !self.group_sort.is_sorted() {
+            return order;
+        }
+        // Partition first, then sort only the tail: `Default` is pinned, and pinning it by sorting it
+        // into place would need a key no other row can have.
+        let (mut pinned, mut rest): (Vec<usize>, Vec<usize>) =
+            order.drain(..).partition(|&index| {
+                self.groups[index]
+                    .name
+                    .eq_ignore_ascii_case(PINNED_GROUP_NAME)
+            });
+        let sort = self.group_sort;
+        rest.sort_by(|&left, &right| {
+            let (left, right) = (&self.groups[left], &self.groups[right]);
+            match sort {
+                GroupSort::Original => Ordering::Equal,
+                GroupSort::NameAsc => group_name_cmp(&left.name, &right.name),
+                GroupSort::NameDesc => group_name_cmp(&right.name, &left.name),
+                GroupSort::ServersAsc => left.server_count.cmp(&right.server_count),
+                GroupSort::ServersDesc => right.server_count.cmp(&left.server_count),
+            }
+        });
+        pinned.extend(rest);
+        pinned
+    }
+
+    /// The 0-based position of the current entry in that order — the `G` modal's cursor.
+    ///
+    /// The modal's cursor is a **position**, so opening it on [`Self::current_group_index`] put the
+    /// cursor on whichever group happened to sit at that slot in the walk order: identical while the
+    /// order is the database's own, and wrong the moment a sort or the virtual entry shifts it. One
+    /// conversion, here, for every caller that opens the modal on "the group the table is showing".
+    #[must_use]
+    pub fn current_group_position(&self) -> Option<usize> {
+        self.current_group_ref()
+            .and_then(|reference| self.group_ref_position(reference))
+    }
+
+    /// The 1-based position of the current **stored** group in the walk order, or `None` when the
+    /// virtual entry is current or nothing is selected.
+    ///
+    /// The group bar's `i/n` reads this rather than [`Self::current_group_index`], and it has to:
+    /// `]` steps through the sorted order, so a bar numbering the database's order would count
+    /// `3/40` and then `37/40` on the next press. The two numbers must come from the same walk.
+    ///
+    /// It is counted over the *stored* groups only, which is what keeps the denominator honest: the
+    /// virtual entry is named `Z` in the bar rather than numbered, so numbering a real group with the
+    /// offset folded in would print `2/1` on a machine with one group and the tier armed.
+    #[must_use]
+    pub fn current_stored_group_position(&self) -> Option<usize> {
+        let index = self.current_group_index()?;
+        let position = self.group_order().iter().position(|&row| row == index)?;
+        Some(position.saturating_add(1))
+    }
+
     /// Whether the virtual `Zapret` entry is part of the navigation order.
     ///
     /// The entry is present exactly while the raw tier is **on**, which is §4's own rule ("`z`
@@ -584,22 +768,38 @@ impl UiState {
     }
 
     /// The entry at a position in that order, the virtual one first when it is present.
+    ///
+    /// The stored half goes through [`Self::group_order`], so a position means the row the user is
+    /// looking at rather than the row the database happens to hold there: `[`/`]`, the `G` modal's
+    /// cursor and the group bar all walk this one function, which is what keeps a sorted view from
+    /// being a view the navigation disagrees with.
     #[must_use]
     pub fn group_ref_at(&self, position: usize) -> Option<GroupRef> {
         let offset = usize::from(self.zapret_entry_present());
         if offset == 1 && position == 0 {
             return Some(GroupRef::Zapret);
         }
-        let index = position.saturating_sub(offset);
-        self.groups.get(index).map(|_| GroupRef::Real(index))
+        let index = self
+            .group_order()
+            .get(position.saturating_sub(offset))
+            .copied()?;
+        Some(GroupRef::Real(index))
     }
 
     /// The position of an entry in that order — the inverse of [`Self::group_ref_at`].
+    ///
+    /// `None` for a stored group the order does not hold, which cannot happen while `group_order` is
+    /// a permutation of `groups` — but the callers would rather skip a step than move the cursor to
+    /// row 0 on a group they cannot find.
     #[must_use]
-    pub fn group_ref_position(&self, reference: GroupRef) -> usize {
+    pub fn group_ref_position(&self, reference: GroupRef) -> Option<usize> {
         match reference {
-            GroupRef::Zapret => 0,
-            GroupRef::Real(index) => index.saturating_add(usize::from(self.zapret_entry_present())),
+            GroupRef::Zapret => Some(0),
+            GroupRef::Real(index) => self
+                .group_order()
+                .iter()
+                .position(|&row| row == index)
+                .map(|position| position.saturating_add(usize::from(self.zapret_entry_present()))),
         }
     }
 
@@ -779,29 +979,7 @@ impl UiState {
         self.zapret_active() || self.zapret.status == ZapretEngineStatus::Armed
     }
 
-    /// Whether the **TUN plane** holds the packet path — the predicate the TUN ⇄ raw-tier exclusion
-    /// is decided on, as opposed to the one the header paints.
-    ///
-    /// Deliberately wider than [`Self::tun_active`], which answers a different question ("is TUN
-    /// steering *this session's* traffic") and therefore requires a ready primary connection **and**
-    /// an *observed-ready* TUN slot. The exclusion asks which plane holds the packet path, and a
-    /// plane that is starting, stopping or degraded still holds it. The backend refuses coexistence
-    /// on the coordinator's *held* slot rather than on a health observation, so a TUI that decided
-    /// from `tun_active()` skipped the confirmation modal for the whole transition window — which
-    /// is exactly the window a user acts in — and the modal was then missing precisely where
-    /// ADR-0034 requires it. `desired` is consulted as well because it flips the moment the toggle
-    /// is issued, before any apply has reported back.
-    #[must_use]
-    pub fn tun_plane_held(&self) -> bool {
-        self.runtime.applied.slots.tun == RuntimeStatus::Running
-            || self
-                .runtime
-                .desired
-                .as_ref()
-                .is_some_and(|desired| desired.tun_enabled)
-    }
-
-    /// Whether the **raw tier** holds the packet path — the other half of the same exclusion.
+    /// Whether the **raw tier** holds the packet path.
     ///
     /// Wider than [`Self::zapret_active`] in one direction and narrower in another. Wider: an engine
     /// in `Starting` or `Stopping` is between two states with its packet filter loaded for part of
@@ -810,10 +988,17 @@ impl UiState {
     /// consulted alongside the applied slot for the reason [`Self::zapret_active`] gives: a daemon
     /// left live by a previous process is invisible in this process's slots.
     ///
-    /// [`ZapretEngineStatus::Armed`] is deliberately **absent** from the set. An armed tier has no
-    /// packet filter loaded anywhere — that is what arming means — so it holds nothing, and counting
-    /// it here would refuse TUN on a machine where the two cannot actually collide. The conflict
-    /// appears when an exit starts, and that is the path that raises the confirmation.
+    /// # What it is for now
+    ///
+    /// It is **not** a TUN gate any more. Until ADR-0048 it existed as one half of the TUN ⇄ raw-tier
+    /// exclusion, and the TUN half has been deleted with the exclusion itself: an exit steers inside
+    /// its own network namespace, so a host TUN route cannot contend with it and there is nothing to
+    /// refuse. What remains is the one question it still answers correctly — "is the tier between two
+    /// states" — and its only caller is [`crate::app`]'s `zapret_toggle_stops`, which needs to know
+    /// that a tier in `Starting`/`Stopping` must still be told to stop rather than armed again.
+    ///
+    /// [`ZapretEngineStatus::Armed`] is deliberately **absent** from the set: an armed tier has no
+    /// packet filter loaded anywhere, which is what arming means.
     #[must_use]
     pub fn zapret_plane_held(&self) -> bool {
         self.runtime.applied.slots.zapret == RuntimeStatus::Running
@@ -863,7 +1048,7 @@ impl UiState {
             .as_ref()?
             .exits
             .iter()
-            .find(|row| row.strategy.as_deref() == Some(strategy) && row.host_port.is_some())
+            .find(|row| row.strategy.as_deref() == Some(strategy) && row.is_connected_channel())
             .and_then(|row| row.host_port)
     }
 
@@ -872,13 +1057,22 @@ impl UiState {
     /// The same name-matching limit [`Self::zapret_exit_port`] documents, and the same reason: an
     /// exit carries its strategy's **name** in a container label. Split out so the `C` column and the
     /// LAN state read one lookup rather than two copies of the same `find`.
+    ///
+    /// # Only a channel, never a measurement's instrument
+    ///
+    /// A probe exit is a `Running` container with a strategy and a published port — identical to a
+    /// channel in every field a reader could otherwise check — so it is excluded here rather than at
+    /// each caller. This is the fix for a real report: a sweep's transient exit was read as a
+    /// connection, which drew a strategy that was merely *being measured* as connected and turned its
+    /// row green. A test must not be able to claim a state the user did not establish (ADR-0037), and
+    /// the one place that distinction can be enforced for every reader at once is here.
     #[must_use]
     pub fn zapret_exit_row(&self, strategy: &str) -> Option<&neko_control::ZapretExitRow> {
         self.zapret_exits
             .as_ref()?
             .exits
             .iter()
-            .find(|row| row.strategy.as_deref() == Some(strategy))
+            .find(|row| row.strategy.as_deref() == Some(strategy) && row.is_transport())
     }
 
     /// Whether `strategy` is connected as an AUX channel right now.
@@ -888,10 +1082,13 @@ impl UiState {
     /// listener. The distinction matters because the marker is the only per-row statement the table
     /// makes about the machine, and drawing it from "a container exists" is the claim ADR-0037's rule
     /// is about.
+    ///
+    /// The transport half of the test lives in [`Self::zapret_exit_row`], so it is applied to every
+    /// reader of the row rather than being restated here.
     #[must_use]
     pub fn zapret_exit_connected(&self, strategy: &str) -> bool {
         self.zapret_exit_row(strategy)
-            .is_some_and(|row| row.running && row.host_port.is_some())
+            .is_some_and(neko_control::ZapretExitRow::is_connected_channel)
     }
 
     /// The `C` column's marker for `strategy`: `=` shared to the LAN, `-` connected, blank otherwise.
@@ -902,8 +1099,8 @@ impl UiState {
     #[must_use]
     pub fn zapret_exit_marker(&self, strategy: &str) -> &'static str {
         match self.zapret_exit_row(strategy) {
-            Some(row) if row.running && row.host_port.is_some() && row.share_lan => "=",
-            Some(row) if row.running && row.host_port.is_some() => "-",
+            Some(row) if row.is_connected_channel() && row.share_lan => "=",
+            Some(row) if row.is_connected_channel() => "-",
             _ => " ",
         }
     }
@@ -912,7 +1109,7 @@ impl UiState {
     #[must_use]
     pub fn zapret_exit_shared(&self, strategy: &str) -> bool {
         self.zapret_exit_row(strategy)
-            .is_some_and(|row| row.running && row.host_port.is_some() && row.share_lan)
+            .is_some_and(|row| row.is_connected_channel() && row.share_lan)
     }
 
     /// Whether the container-router subsystem can serve, as far as the last check knows.
@@ -939,12 +1136,53 @@ impl UiState {
         self.effective_connection_count() > 0 || self.tun_active() || self.zapret_active()
     }
 
+    /// Whether at least one strategy is actually steering — an exit is up and published.
+    ///
+    /// # Why this is not `zapret_active()`
+    ///
+    /// `zapret_active` reads the persisted engine row and this process's runtime slot. Under the
+    /// container placement neither is per-strategy: several exits can run at once (Р9), each is a
+    /// container the runtime journal knows nothing about, and the engine row is a **last write**
+    /// rather than a live report — `exit_down` does not rewrite it, so stopping the last exit leaves
+    /// the row saying `Running` with an `active_strategy_id` that no container is serving. A colour
+    /// derived from that would stay purple over a tier that is steering nothing, which is exactly
+    /// the lie this control exists to stop telling.
+    ///
+    /// The live exit list is the honest source, and it is the same list the `C` column and the `m`
+    /// window read — one reader, so the header cannot disagree with the table. `None` (never read
+    /// this session) is *not* "nothing is running": it is "not known", and the caller paints the
+    /// armed colour rather than claiming a purple it cannot back up.
+    ///
+    /// The legacy host placement is folded in because it has no exit to report: there the engine
+    /// itself is the steering thing, and this process's own slot is the only witness.
+    ///
+    /// A **probe** exit does not count, and that is the point of the role: a measurement's instrument
+    /// is alive for a few seconds and steers nothing a user asked for, so a sweep must not be able to
+    /// paint the header purple. That is the same complaint the `C` column's fix addresses, one level
+    /// up — the header would have gone purple over a tier that was only being measured.
+    #[must_use]
+    pub fn zapret_strategy_steering(&self) -> bool {
+        let exit_up = self.zapret_exits.as_ref().is_some_and(|status| {
+            status
+                .exits
+                .iter()
+                .any(|row| row.is_connected_channel() && row.strategy.is_some())
+        });
+        exit_up || runtime_slot_ready(&self.runtime, RuntimeSlot::Zapret)
+    }
+
     /// What the header's `Zapret` control should say, and therefore what colour it is.
     ///
-    /// `Off` when the tier is off; `Lost` only when it is on *and* the last check found the container
-    /// router unable to serve. Availability that has never been checked is `On`, deliberately: a
-    /// session that has not asked must not paint a false alarm, and the check is what turns it red
-    /// (see `enter_zapret_view`'s asynchronous probe, and the periodic one behind it).
+    /// `Off` when the tier is off. Then `Lost` when it is on *and* the last check found the container
+    /// router unable to serve — that is the most urgent of the three "on" states, because a lit
+    /// control that cannot act is the failure the user reported, and it outranks the other two: a
+    /// router that has gone away takes any running exit with it. Availability that has never been
+    /// checked is deliberately **not** `Lost`: a session that has not asked must not paint a false
+    /// alarm, and the check is what turns it red (see `enter_zapret_view`'s asynchronous probe, and
+    /// the periodic one behind it).
+    ///
+    /// Between the two healthy states the question is whether anything is steering: `Active` when a
+    /// strategy's exit is up, `Armed` when the tier is on and waiting.
     #[must_use]
     pub fn zapret_control(&self) -> ZapretControl {
         if !self.zapret_enabled() {
@@ -953,7 +1191,10 @@ impl UiState {
         if self.zapret_router_available() == Some(false) {
             return ZapretControl::Lost;
         }
-        ZapretControl::On
+        if self.zapret_strategy_steering() {
+            return ZapretControl::Active;
+        }
+        ZapretControl::Armed
     }
 
     /// The strategy the `z` toggle would activate: the `Zapret` view's cursor when it is current,
@@ -1255,15 +1496,18 @@ mod runtime_truth_tests {
     }
 }
 
-/// The exclusion's two predicates, which are deliberately not the header's.
+/// The raw tier's "holds the packet path" predicate, which is deliberately wider than the header's.
 ///
 /// The property under test is a *width*, so each case is written as a pair: the state where the
 /// narrow predicate is still false and the wide one is already true. Those are the states the user
-/// acts in — a plane coming up or going down — and a decision made from the narrow one skips the
-/// confirmation modal there, which is what let TUN and the raw tier swap without being asked
-/// (ADR-0034 decision 2, ADR-0039 decision 1).
+/// acts in — a plane coming up or going down — and `zapret_toggle_stops` decides "stop" from the wide
+/// one for exactly that reason: a tier in `Starting` must be told to stop rather than armed again.
+///
+/// The TUN half of this module was deleted with the exclusion itself (ADR-0048). The predicates are
+/// no longer a gate between two planes; only the raw tier's half survives, and only as the question
+/// `z` asks about its own tier.
 #[cfg(test)]
-mod plane_exclusion_tests {
+mod raw_tier_held_tests {
     use super::*;
     use neko_domain::{ZapretEngineSnapshot, ZapretEngineStatus};
 
@@ -1282,39 +1526,13 @@ mod plane_exclusion_tests {
     }
 
     #[test]
-    fn a_tun_plane_that_is_not_yet_observed_still_holds_the_path() {
-        let mut state = test_state();
-        state.runtime = applied(|slots| &mut slots.tun);
-        // No primary connection, so the header's predicate has nothing to paint — and it is
-        // exactly this disagreement that used to skip the modal.
-        assert!(!state.tun_active(), "the header has nothing to paint yet");
-        assert!(state.tun_plane_held(), "but the plane has the path");
-    }
-
-    #[test]
-    fn a_tun_plane_that_was_only_requested_already_counts_as_held() {
-        let mut state = test_state();
-        assert!(!state.tun_plane_held());
-        // The toggle flips `desired` before any apply has reported back. Reading only `applied`
-        // would call this "off" for the whole round trip and let the raw tier start on top of it.
-        state.runtime.desired = Some(neko_domain::DesiredRuntime {
-            generation: 1,
-            profile_id: ProfileId::new(),
-            socks_enabled: true,
-            tun_enabled: true,
-            connections: Vec::new(),
-        });
-        assert!(state.tun_plane_held());
-    }
-
-    #[test]
     fn a_raw_tier_between_two_states_holds_the_path_and_a_dead_one_does_not() {
         let mut state = test_state();
         assert!(!state.zapret_plane_held(), "idle: nothing is steering");
 
-        // `Starting`/`Stopping` have the packet filter loaded for part of the window, so a TUN
-        // start must not slip through them. `Failed` and `Idle` are the honest negatives: the
-        // question is not "does the engine exist" but "does it have the path".
+        // `Starting`/`Stopping` have the packet filter loaded for part of the window, so `z` must
+        // not arm on top of them. `Failed` and `Idle` are the honest negatives: the question is not
+        // "does the engine exist" but "does it have the path".
         for status in [
             ZapretEngineStatus::Starting,
             ZapretEngineStatus::Running,
@@ -1333,7 +1551,7 @@ mod plane_exclusion_tests {
     fn a_running_slot_alone_is_enough_for_the_raw_tier() {
         let mut state = test_state();
         // The engine snapshot can be idle while this process's own runtime reports the slot up —
-        // the two are written at different moments, and the exclusion must not be blind to either.
+        // the two are written at different moments, and `z` must not be blind to either.
         state.runtime = applied(|slots| &mut slots.zapret);
         state.zapret = engine(ZapretEngineStatus::Idle);
         assert!(state.zapret_plane_held());
@@ -1342,7 +1560,7 @@ mod plane_exclusion_tests {
     #[test]
     fn a_degraded_engine_keeps_its_hold() {
         // `Running` *with* an error is upstream's degraded case: alive, holding the path, and not
-        // desynchronising. It must not read as "free to start TUN over".
+        // desynchronising. It must not read as "there is nothing to stop".
         let mut state = test_state();
         state.zapret = ZapretEngineSnapshot {
             status: ZapretEngineStatus::Running,
@@ -1358,8 +1576,9 @@ mod plane_exclusion_tests {
 /// The property under test is a **split between two predicates**, and each half is the bug the other
 /// half would hide. Deciding "is the tier on" on [`UiState::zapret_active`] alone makes the virtual
 /// group vanish the instant the user arms it — taking the strategies with it, because the group is
-/// the only route to them. Deciding the plane exclusion on the wide predicate instead would refuse
-/// TUN on a machine where the two cannot collide, since an armed tier has no packet filter anywhere.
+/// the only route to them. The header's question is a third one again, and it splits once more: an
+/// armed tier and a steering tier are both "on" but only one of them is carrying traffic, which is
+/// the difference between the control's blue and its purple (ADR-0048).
 #[cfg(test)]
 mod armed_tier_tests {
     use super::*;
@@ -1375,8 +1594,31 @@ mod armed_tier_tests {
         state
     }
 
-    /// An armed tier is **on** for the group and the toggle, and **off** for the header, the
-    /// exclusion and the quit path.
+    /// A TUN connection up — both halves of `tun_active()`: the primary slot running with a
+    /// connection marked primary, and the TUN slot observed ready. A slot counts as ready only when
+    /// it is both `applied` and `observed` (see `runtime_slot_ready`), so both are set.
+    fn tun_up() -> RuntimeSnapshot {
+        let mut runtime = RuntimeSnapshot::default();
+        runtime.applied.slots.primary = RuntimeStatus::Running;
+        runtime.applied.slots.tun = RuntimeStatus::Running;
+        runtime.applied.connections.push(AppliedConnection {
+            server_id: ServerId::new(),
+            socks_addr: "127.0.0.1:2080".parse().expect("a literal address"),
+            primary: true,
+            share_lan: false,
+        });
+        for slot in [RuntimeSlot::Primary, RuntimeSlot::Tun] {
+            runtime.observed.slots.push(neko_domain::ObservedSlot {
+                slot,
+                pid: Some(42),
+                ready: true,
+            });
+        }
+        runtime
+    }
+
+    /// An armed tier is **on** for the group and the toggle, and **off** for the header's "is
+    /// anything steering" question, the toggle's stop predicate and the quit path.
     #[test]
     fn an_armed_tier_shows_the_group_without_holding_the_path() {
         let state = armed(test_state());
@@ -1391,12 +1633,43 @@ mod armed_tier_tests {
             "the virtual entry, and no real group"
         );
 
-        // Off: nothing is steering, so the header paints nothing, the TUN exclusion is not raised,
-        // and a quit has no plane of this process's own to tear down. Counting an armed tier as
-        // "holding the path" would refuse TUN where the two cannot collide.
+        // Off: nothing is steering, so the header does not claim traffic, `z` arms rather than
+        // stops, and a quit has no plane of this process's own to tear down.
         assert!(!state.zapret_active());
         assert!(!state.zapret_plane_held());
+        assert!(!state.zapret_strategy_steering());
         assert!(!state.runtime_owns_live_plane());
+    }
+
+    /// A TUN connection and an armed raw tier, up at the same time.
+    ///
+    /// This is the coexistence the container placement made possible, and it is the state the user
+    /// reported as "the strategies disappeared from the virtual group": before this iteration `t`
+    /// stopped the raw tier on its way up, so the virtual group left the navigation order and took
+    /// the strategies with it. The two planes are independent now, and the property under test is
+    /// that **nothing about TUN changes any of the tier's answers**.
+    #[test]
+    fn a_tun_connection_and_an_armed_tier_coexist() {
+        let mut state = armed(test_state());
+        state.runtime = tun_up();
+        assert!(state.tun_active(), "the premise: TUN really is up");
+
+        assert!(state.zapret_enabled());
+        assert!(
+            state.zapret_entry_present(),
+            "the virtual group survives TUN coming up"
+        );
+        assert_eq!(
+            state.group_count(),
+            1,
+            "the virtual entry, and no real group"
+        );
+
+        // On but steering nothing: the header paints blue rather than purple, and `z` would arm
+        // rather than stop. A tier that TUN had switched off could not answer either way.
+        assert_eq!(state.zapret_control(), ZapretControl::Armed);
+        assert!(!state.zapret_strategy_steering());
+        assert!(!state.zapret_plane_held());
     }
 
     /// Entering the armed view makes the virtual entry the *current* one — the state a user is in
@@ -1427,6 +1700,7 @@ mod armed_tier_tests {
                 strategy: strategy.map(str::to_owned),
                 share_lan: false,
                 running: port.is_some(),
+                probe: false,
                 state: "Up 2 minutes".to_owned(),
             }
         };
@@ -1457,6 +1731,141 @@ mod armed_tier_tests {
             "an exit with no port label names no reachable port"
         );
         assert_eq!(state.zapret_exit_port("nothing"), None);
+    }
+
+    /// An exit list that reports `exits`, with the router either able to serve or not.
+    fn exits(ready: bool, rows: Vec<ZapretExitRow>) -> ZapretExitStatus {
+        ZapretExitStatus {
+            runtime: ready.then(|| "docker".to_owned()),
+            daemon: ready,
+            image: "nekotui-zapret-exit".to_owned(),
+            image_present: ready,
+            exits: rows,
+            guidance: (!ready).then(|| "install a container runtime".to_owned()),
+        }
+    }
+
+    fn exit_row(strategy: Option<&str>, port: Option<u16>, running: bool) -> ZapretExitRow {
+        ZapretExitRow {
+            name: format!("nekotui-zapret-exit-{}", port.unwrap_or(0)),
+            host_port: port,
+            strategy: strategy.map(str::to_owned),
+            share_lan: false,
+            running,
+            probe: false,
+            state: if running {
+                "Up 2 minutes".to_owned()
+            } else {
+                "Exited (0)".to_owned()
+            },
+        }
+    }
+
+    /// A **running probe** exit: the instrument a measurement starts, which is not a channel.
+    ///
+    /// Built by flipping the one field [`exit_row`] leaves at `false`, so a test that compares the
+    /// two is comparing nothing else.
+    fn probe_row(strategy: &str, port: u16) -> ZapretExitRow {
+        ZapretExitRow {
+            probe: true,
+            ..exit_row(Some(strategy), Some(port), true)
+        }
+    }
+
+    /// A measurement's instrument claims nothing the user did not establish.
+    ///
+    /// This is the report that opened the fix. A sweep's exit is a `Running` container running a
+    /// strategy and publishing a port — identical to a channel in every field a reader could
+    /// otherwise check — so the `C` column drew `-` on a strategy that was merely *being measured*,
+    /// the row was painted green, and the header went purple over a tier that was steering nothing.
+    /// The role label is the only thing that distinguishes the two containers, and these five readers
+    /// are every place it has to be honoured.
+    #[test]
+    fn a_probe_exit_claims_nothing_the_user_did_not_establish() {
+        let mut state = armed(test_state());
+        state.zapret_exits = Some(exits(true, vec![probe_row("general", 2081)]));
+        assert_eq!(state.zapret_exit_marker("general"), " ");
+        assert!(!state.zapret_exit_connected("general"));
+        assert!(!state.zapret_exit_shared("general"));
+        assert_eq!(state.zapret_exit_port("general"), None);
+        assert!(
+            !state.zapret_strategy_steering(),
+            "a measurement must not be reported as traffic"
+        );
+        assert_eq!(state.zapret_control(), ZapretControl::Armed);
+
+        // The same container carrying the user's role is a channel, in every one of those readers.
+        // Without this half the test would pass for a predicate that had simply stopped working.
+        state.zapret_exits = Some(exits(
+            true,
+            vec![exit_row(Some("general"), Some(2081), true)],
+        ));
+        assert_eq!(state.zapret_exit_marker("general"), "-");
+        assert!(state.zapret_exit_connected("general"));
+        assert_eq!(state.zapret_exit_port("general"), Some(2081));
+        assert!(state.zapret_strategy_steering());
+        assert_eq!(state.zapret_control(), ZapretControl::Active);
+    }
+
+    /// The header's four states, which is the whole of what the `z` control's colour means.
+    ///
+    /// The case that motivated the split is the last one: a tier whose **engine row still says
+    /// `Running`** while every exit has been stopped. The row is a last write rather than a live
+    /// report — `exit_down` does not rewrite it — so a colour derived from it would stay purple over
+    /// a tier that is steering nothing, which is exactly the claim this control exists to stop
+    /// telling. The live exit list is what the header reads instead.
+    #[test]
+    fn the_zapret_control_separates_the_tier_from_the_traffic() {
+        let mut state = test_state();
+        assert_eq!(
+            state.zapret_control(),
+            ZapretControl::Off,
+            "the tier is off"
+        );
+
+        // Armed, and the router has not been asked yet: blue. Availability that is unknown must not
+        // paint a red alarm — the check is what turns it red.
+        state.zapret = armed(test_state()).zapret;
+        assert_eq!(state.zapret_control(), ZapretControl::Armed);
+
+        // The router answered "no". Red, and it outranks the other two on-states: a router that has
+        // gone away takes any running exit with it, so this is the fact the user has to act on.
+        state.zapret_exits = Some(exits(false, Vec::new()));
+        assert_eq!(state.zapret_control(), ZapretControl::Lost);
+
+        // The router is back and still nothing is steering: blue again, not purple.
+        state.zapret_exits = Some(exits(true, Vec::new()));
+        assert_eq!(state.zapret_control(), ZapretControl::Armed);
+
+        // One exit up and publishing: purple.
+        state.zapret_exits = Some(exits(
+            true,
+            vec![exit_row(Some("general"), Some(2081), true)],
+        ));
+        assert_eq!(state.zapret_control(), ZapretControl::Active);
+
+        // A container that exists but is not running is not a channel, so it is not traffic: blue.
+        state.zapret_exits = Some(exits(true, vec![exit_row(Some("general"), None, false)]));
+        assert_eq!(state.zapret_control(), ZapretControl::Armed);
+
+        // The reported lie: the engine row still says `Running` with a strategy id, and no exit is
+        // serving it. The tier is on, so the group stays — but the control is blue, not purple.
+        state.zapret = ZapretEngineSnapshot {
+            status: ZapretEngineStatus::Running,
+            active_strategy_id: Some(neko_domain::ZapretStrategyId::new()),
+            ..ZapretEngineSnapshot::default()
+        };
+        state.zapret_exits = Some(exits(true, Vec::new()));
+        assert!(state.zapret_enabled(), "the tier is still on");
+        assert!(
+            state.zapret_active(),
+            "the stale row is what `active` reads"
+        );
+        assert_eq!(
+            state.zapret_control(),
+            ZapretControl::Armed,
+            "and the header must not repeat the row's claim"
+        );
     }
 }
 
@@ -1530,6 +1939,179 @@ pub(crate) fn test_zapret_catalog(names: &[(&str, bool)]) -> neko_control::Zapre
 }
 
 #[cfg(test)]
+mod group_sort_tests {
+    use super::*;
+    use neko_domain::GroupKind;
+
+    /// A group with a name and a size, in the order the database returns it.
+    fn group(name: &str, server_count: u32) -> GroupSummary {
+        GroupSummary {
+            id: GroupId::new(),
+            name: name.to_owned(),
+            kind: GroupKind::Manual,
+            revision: 0,
+            server_count,
+            zapret_strategy_count: 0,
+            traffic_up_total: 0,
+            traffic_down_total: 0,
+            last_update_at_ms: None,
+            last_error: None,
+        }
+    }
+
+    /// The names the walk order visits, which is what every surface that numbers the list reads.
+    fn names(state: &UiState) -> Vec<String> {
+        state
+            .group_order()
+            .into_iter()
+            .map(|index| state.groups[index].name.clone())
+            .collect()
+    }
+
+    /// Deliberately not alphabetical and deliberately not in size order, so a mode that does nothing
+    /// cannot pass: `Zeta`/`alpha` also pins the case-insensitive comparison, and `Default` sits in
+    /// the middle so the pin is visible wherever it is applied.
+    fn state() -> UiState {
+        let mut state = test_state();
+        state.groups = vec![
+            group("Zeta", 3),
+            group("alpha", 10),
+            group("Default", 1),
+            group("beta", 3),
+        ];
+        state.status.current_group_id = Some(state.groups[2].id);
+        state
+    }
+
+    /// The cycle is a ring, and it visits each mode once: a sort control that cannot be turned off
+    /// leaves the user with a list they cannot get back to their own arrangement.
+    #[test]
+    fn the_sort_cycles_through_every_mode_and_comes_home() {
+        let mut sort = GroupSort::Original;
+        let mut seen = vec![sort];
+        for _ in 0..4 {
+            sort = sort.cycle();
+            seen.push(sort);
+        }
+        assert_eq!(
+            seen,
+            vec![
+                GroupSort::Original,
+                GroupSort::NameAsc,
+                GroupSort::NameDesc,
+                GroupSort::ServersAsc,
+                GroupSort::ServersDesc,
+            ],
+            "ascending before descending for each key, so one press flips the direction"
+        );
+        assert_eq!(sort.cycle(), GroupSort::Original, "and the ring closes");
+        assert!(!GroupSort::Original.is_sorted());
+        for mode in seen.into_iter().skip(1) {
+            assert!(mode.is_sorted(), "{mode:?} reorders the list");
+        }
+    }
+
+    /// `Original` is the database's order, untouched — which is what makes clearing the sort restore
+    /// the arrangement the user dragged into place rather than an approximation of it.
+    #[test]
+    fn the_original_order_is_the_database_order_exactly() {
+        let state = state();
+        assert_eq!(state.group_sort, GroupSort::Original);
+        assert_eq!(state.group_order(), vec![0, 1, 2, 3]);
+        assert_eq!(
+            names(&state),
+            ["Zeta", "alpha", "Default", "beta"],
+            "including a `Default` that is not first: nothing is pinned here"
+        );
+    }
+
+    /// Sorting by name is case-insensitive, so `Zeta` does not sort above `alpha`.
+    #[test]
+    fn name_sorting_is_case_insensitive_and_pins_the_default_group() {
+        let mut state = state();
+        state.group_sort = GroupSort::NameAsc;
+        assert_eq!(
+            names(&state),
+            ["Default", "alpha", "beta", "Zeta"],
+            "`Default` first whatever the sort, then A→Z ignoring case"
+        );
+
+        state.group_sort = GroupSort::NameDesc;
+        assert_eq!(names(&state), ["Default", "Zeta", "beta", "alpha"]);
+    }
+
+    /// Size sorting is stable, so two groups with the same count keep the database's relative order —
+    /// without that, every keystroke would reshuffle them and the cursor would appear to wander.
+    #[test]
+    fn server_count_sorting_is_stable_and_pins_the_default_group() {
+        let mut state = state();
+        state.group_sort = GroupSort::ServersAsc;
+        assert_eq!(
+            names(&state),
+            ["Default", "Zeta", "beta", "alpha"],
+            "1, then the two 3s in database order, then 10"
+        );
+
+        state.group_sort = GroupSort::ServersDesc;
+        assert_eq!(names(&state), ["Default", "alpha", "Zeta", "beta"]);
+    }
+
+    /// The navigation walks the sorted order, and the two directions still agree about it. This is
+    /// the property that makes the sort a *view*: `[`/`]`, the modal's cursor and `group_ref_at` all
+    /// read one permutation, so a sorted list cannot be one the navigation disagrees with.
+    #[test]
+    fn navigation_follows_the_sorted_order() {
+        let mut state = state();
+        state.group_sort = GroupSort::NameAsc;
+        assert_eq!(
+            state.group_ref_at(0),
+            Some(GroupRef::Real(2)),
+            "`Default` is the pinned first row, whatever index it has in `groups`"
+        );
+        assert_eq!(state.group_ref_at(1), Some(GroupRef::Real(1)), "alpha");
+        assert_eq!(state.group_ref_at(3), Some(GroupRef::Real(0)), "Zeta");
+        assert_eq!(state.group_ref_at(4), None, "past the end");
+        for position in 0..state.group_count() {
+            let reference = state.group_ref_at(position).expect("in range");
+            assert_eq!(
+                state.group_ref_position(reference),
+                Some(position),
+                "the inverse holds at {position}"
+            );
+        }
+
+        // The group bar's numerator is a position in this order, not an index in `groups`: the
+        // current group is `Default`, which is index 2 in the database and position 1 here.
+        assert_eq!(state.current_stored_group_position(), Some(1));
+    }
+
+    /// The virtual entry is first in *every* mode, because it is not a row in `groups` at all — the
+    /// sort permutes the stored half and the entry is placed ahead of position 0.
+    #[test]
+    fn the_virtual_entry_stays_first_in_every_sort_mode() {
+        let mut state = state();
+        state.zapret.status = ZapretEngineStatus::Armed;
+        state.group_sort = GroupSort::ServersDesc;
+        assert_eq!(state.group_ref_at(0), Some(GroupRef::Zapret));
+        assert_eq!(
+            state.group_ref_at(1),
+            Some(GroupRef::Real(2)),
+            "position 1 is the first *stored* row — the pinned `Default`, at index 2 in `groups`"
+        );
+        assert_eq!(state.group_ref_at(2), Some(GroupRef::Real(1)), "then alpha");
+        assert_eq!(
+            state.group_ref_at(4),
+            Some(GroupRef::Real(3)),
+            "then the last 3-server group"
+        );
+        assert_eq!(state.group_count(), 5, "four stored groups plus the entry");
+        // The bar's numerator counts *stored* groups only, so a real group is numbered 1..4 and not
+        // 2..5 — the virtual entry is named `Z` there rather than numbered.
+        assert_eq!(state.current_stored_group_position(), Some(1));
+    }
+}
+
+#[cfg(test)]
 mod group_view_tests {
     use super::*;
     use neko_domain::GroupKind;
@@ -1576,7 +2158,7 @@ mod group_view_tests {
         assert_eq!(state.group_ref_at(4), None, "past the end");
         for position in 0..state.group_count() {
             let reference = state.group_ref_at(position).expect("in range");
-            assert_eq!(state.group_ref_position(reference), position);
+            assert_eq!(state.group_ref_position(reference), Some(position));
         }
     }
 
@@ -1592,7 +2174,7 @@ mod group_view_tests {
         assert_eq!(state.group_ref_at(3), None, "past the end");
         for position in 0..state.group_count() {
             let reference = state.group_ref_at(position).expect("in range");
-            assert_eq!(state.group_ref_position(reference), position);
+            assert_eq!(state.group_ref_position(reference), Some(position));
         }
     }
 
@@ -1615,7 +2197,7 @@ mod group_view_tests {
         assert_eq!(state.current_group_ref(), Some(GroupRef::Real(0)));
         state.zapret_view = true;
         assert_eq!(state.current_group_ref(), Some(GroupRef::Zapret));
-        assert_eq!(state.group_ref_position(GroupRef::Zapret), 0);
+        assert_eq!(state.group_ref_position(GroupRef::Zapret), Some(0));
 
         state.zapret.status = ZapretEngineStatus::Idle;
         assert_eq!(
@@ -1788,6 +2370,7 @@ mod group_view_tests {
                     strategy: Some("alt9".into()),
                     share_lan: false,
                     running: true,
+                    probe: false,
                     state: "running".into(),
                 },
                 // A container whose port label is missing: it exists, but it names no port, so it
@@ -1798,7 +2381,20 @@ mod group_view_tests {
                     strategy: Some("alt11".into()),
                     share_lan: false,
                     running: false,
+                    probe: false,
                     state: "exited".into(),
+                },
+                // A running probe on a third port. It has a strategy name and a published port and
+                // is the *only* row that would otherwise answer for `alt12`, so the reader must skip
+                // it rather than hand the `m` window a port that stops existing in a few seconds.
+                neko_control::ZapretExitRow {
+                    name: "nekotui-zapret-exit-2083".into(),
+                    host_port: Some(2083),
+                    strategy: Some("alt12".into()),
+                    share_lan: false,
+                    running: true,
+                    probe: true,
+                    state: "running".into(),
                 },
             ],
             guidance: None,
@@ -1809,6 +2405,11 @@ mod group_view_tests {
             state.zapret_exit_port("alt11"),
             None,
             "a row with no published port cannot be reached by an application"
+        );
+        assert_eq!(
+            state.zapret_exit_port("alt12"),
+            None,
+            "a probe's port is not a port the user can be pointed at"
         );
         assert_eq!(state.zapret_exit_port("never-imported"), None);
     }
@@ -1854,5 +2455,49 @@ mod group_view_tests {
             None,
             None
         ));
+    }
+
+    /// A patch carrying the row's **own** revision is accepted — the mechanism the sweep's in-flight
+    /// announcement is built on.
+    ///
+    /// The guard exists to drop a patch older than the row it lands on, and it is `>=` rather than
+    /// `>`: the announcement is a statement about what this process is doing rather than an
+    /// observation, so it carries no new revision, and a guard tightened to `>` would pass every
+    /// other case in this module while silently killing `testing…`. The degree has to go with it —
+    /// the previous run's numbers beside `testing…` is the disagreement the degree exists to remove.
+    #[test]
+    fn an_announcement_at_the_rows_own_revision_is_accepted_and_clears_the_numbers() {
+        let mut state = test_state();
+        state.zapret_catalog = test_zapret_catalog(&[("first", false)]);
+        let id = state.zapret_strategies()[0].id;
+        assert!(state.apply_zapret_strategy_patch(
+            &id,
+            4,
+            Some(TestOutcome::Unreachable),
+            Some(ZapretTestDegree {
+                answered: 7,
+                total: 9,
+                clear_groups: Vec::new(),
+            })
+        ));
+
+        assert!(
+            state.apply_zapret_strategy_patch(&id, 4, Some(TestOutcome::Testing), None),
+            "the announcement carries the row's current revision, so it must be applied"
+        );
+        let row = state.zapret_strategies()[0];
+        assert_eq!(row.last_test, Some(TestOutcome::Testing));
+        assert!(
+            row.last_test_degree.is_none(),
+            "the previous numbers are gone"
+        );
+        assert_eq!(row.update_rev, 4, "and the revision did not move");
+
+        // The step's own patch then replaces it, on the bumped revision.
+        assert!(state.apply_zapret_strategy_patch(&id, 5, Some(TestOutcome::Reachable), None));
+        assert_eq!(
+            state.zapret_strategies()[0].last_test,
+            Some(TestOutcome::Reachable)
+        );
     }
 }

@@ -1215,9 +1215,11 @@ async fn active_selector(service: &ZapretService) -> Result<String> {
 /// Print a test report.
 ///
 /// The `probes` line is not decoration. A verdict is only as good as the client that produced it —
-/// the strategy's desync is tuned against a browser's handshake, and this probe's is not a
-/// browser's — so the report says what it measured with rather than leaving the user to infer that
-/// a `cut` on a host their browser reaches means the strategy is broken.
+/// the desync a strategy applies is tuned against a browser's handshake, and a client whose
+/// `ClientHello` differs can be blocked where a browser is not — so the report says what it measured
+/// with rather than leaving the user to infer that a `cut` on a host their browser reaches means the
+/// strategy is broken. `ADR-0050` is that inference having been made for real, and the line naming
+/// the client is what makes the next one detectable instead of mysterious.
 fn print_report(report: &ZapretTestReport, config: &ZapretTestConfig) {
     let outcome = outcome_name(report.outcome);
     if report.from_cache {
@@ -1234,17 +1236,28 @@ fn print_report(report: &ZapretTestReport, config: &ZapretTestConfig) {
         report.cut()
     );
     println!(
-        "probes   {} endpoints, {} KiB ranged GET, {}s budget, up to {} at once, {}",
+        "probes   {} endpoints, {} KiB ranged GET, {}s budget, up to {} at once, up to {} \
+         attempt(s) each, {}",
         config.targets.len(),
         config.range_bytes / 1024,
         config.timeout.as_secs(),
         config.max_parallel,
+        config.attempts_per_target.max(1),
         HttpsProbe::DESCRIPTION,
     );
     for probe in &report.probes {
         let status = probe
             .status
             .map_or_else(|| "-".to_owned(), |status| status.to_string());
+        // The attempt count is only worth a reader's attention when it is not one: "answered on
+        // attempt 2" is a fact about the path that a single `answered` would hide, and a line that
+        // said `attempt 1` on every healthy endpoint would be noise.
+        let note = match (probe.attempts, probe.detail.as_deref()) {
+            (1, Some(detail)) => detail.to_owned(),
+            (1, None) => String::new(),
+            (attempts, Some(detail)) => format!("attempt {attempts}: {detail}"),
+            (attempts, None) => format!("attempt {attempts}"),
+        };
         println!(
             "  {:<8} {:<12} {:<24} {:<6} {:>6}ms {:>7}B  {}",
             probe.outcome.as_str(),
@@ -1253,7 +1266,7 @@ fn print_report(report: &ZapretTestReport, config: &ZapretTestConfig) {
             status,
             probe.elapsed_ms,
             probe.bytes,
-            probe.detail.as_deref().unwrap_or(""),
+            note,
         );
     }
 }

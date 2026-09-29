@@ -38,7 +38,7 @@
 | Async | Tokio `1.53.1` multi-thread runtime |
 | DB | SQLite через `rusqlite 0.40.1`, feature `bundled`, WAL, STRICT |
 | DB access | один dedicated `DbActor` thread; никаких SQLite calls на UI thread |
-| HTTP | Axum `0.8.9` server + Reqwest `0.13.4` client, rustls TLS |
+| HTTP | Axum `0.8.9` server + Reqwest `0.13.4` client, `native-tls` (platform stack; see ADR-0050) |
 | Daemon transport | loopback HTTP/1.1 JSON commands/snapshots + SSE event stream |
 | Data plane | внешний pinned sing-box; proxy protocols на Rust не реализуем |
 | Runtime topology | Primary + privileged TUN sidecar + AUX process |
@@ -3335,7 +3335,7 @@ tokio 1.53.1
 tokio-util
 rusqlite 0.40.1 + bundled
 axum 0.8.9
-reqwest 0.13.4 with rustls, no native-tls default
+reqwest 0.13.4 with native-tls (the platform stack), default-features off
 serde
 serde_json
 yaml_serde 0.10.7

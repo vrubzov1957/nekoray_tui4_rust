@@ -85,7 +85,10 @@ fn render_server_panel(frame: &mut Frame, state: &mut UiState, area: Rect) {
                     format!(
                         " G:{}  {}/{} · {} srv · P:{} · {} · ↑{} ↓{} ",
                         g.name,
-                        state.current_group_index().unwrap_or(0) + 1,
+                        // The position in the *walk* order, not the index in `groups`: the list can
+                        // be sorted, and `]` steps through the sorted order, so a bar numbering the
+                        // database's order would jump `3/40` → `37/40` between two presses.
+                        state.current_stored_group_position().unwrap_or(1),
                         state.groups.len(),
                         g.server_count,
                         profile,
@@ -231,12 +234,15 @@ impl HeaderMode {
     /// while an uninstalled service is not.
     fn control_style(self, kind: ControlKind, active: bool) -> (Color, Color) {
         match kind {
-            // The zapret control decides its own colour from its own three states, and never borrows
+            // The zapret control decides its own colour from its own four states, and never borrows
             // the header's mode accent: it is a second packet plane, not a way of serving the current
-            // mode. `On` is purple, and `Lost` is red — the lit-but-useless state the user reported.
+            // mode. The colours are a progress readout of the tier's own life: blue while it is armed
+            // and waiting, purple once a strategy's exit is steering, red when the container router
+            // it needs is gone. Off keeps the ordinary inactive pair.
             ControlKind::Zapret(control) => match control {
                 ZapretControl::Off => (theme::HEADER_MUTED, theme::HEADER_TEXT),
-                ZapretControl::On => (theme::PURPLE, theme::PURPLE),
+                ZapretControl::Armed => (theme::BLUE, theme::BLUE),
+                ZapretControl::Active => (theme::PURPLE, theme::PURPLE),
                 ZapretControl::Lost => (theme::RED, theme::RED),
             },
             ControlKind::Toggle | ControlKind::Status if active => {
@@ -251,14 +257,14 @@ impl HeaderMode {
     /// Colour of an active control. `Service`/`Engine` read as "running" in green on the neutral
     /// gray header, where the header itself has no mode colour; a toggle can only be active while
     /// its own mode owns the header, but keeps a white fallback rather than a gray accent. `Zapret`
-    /// is purple whatever the mode, because it is its own packet plane rather than a way of serving
-    /// the current one.
+    /// never reaches this: its four states each carry their own pair from `control_style`, because
+    /// it is its own packet plane rather than a way of serving the current one.
     fn active_accent(self, kind: ControlKind) -> Color {
         match (self.neutral, kind) {
             (true, ControlKind::Status) => theme::GREEN,
             (true, ControlKind::Toggle) => theme::HEADER_TEXT,
             // Unreachable from `control_style`, which answers the zapret arm first; kept so this
-            // match stays exhaustive, and purple because that is the colour it would have.
+            // match stays exhaustive, and purple because that is the "a strategy is steering" colour.
             (_, ControlKind::Zapret(_)) => theme::PURPLE,
             (false, _) => self.accent,
         }
@@ -1013,7 +1019,13 @@ mod tests {
             ]
         );
 
-        let temporary = runtime_buttons(true, true, ZapretControl::On, true, BackendMode::Embedded);
+        let temporary = runtime_buttons(
+            true,
+            true,
+            ZapretControl::Active,
+            true,
+            BackendMode::Embedded,
+        );
         assert_eq!(
             labels(&temporary),
             [
@@ -1030,23 +1042,30 @@ mod tests {
         assert_eq!(temporary[2].0, "z", "the zapret control is bound to z");
     }
 
-    /// The zapret control is purple when on, red when on but the container router is gone, and an
-    /// ordinary inactive toggle when off.
+    /// The zapret control's four colours: blue while armed, purple once a strategy is steering, red
+    /// when the container router is gone, and the ordinary inactive pair when off.
     ///
-    /// The red state is the user's report: before this, a lit control looked identical whether the
-    /// tier could serve or not, so a user who had closed Docker saw a working-looking `zapret` and
-    /// strategies that would not start.
+    /// Two of these are the user's report. The red state is the older one: before it, a lit control
+    /// looked identical whether the tier could serve or not, so a user who had closed Docker saw a
+    /// working-looking `zapret` and strategies that would not start. The blue/purple split is the
+    /// newer one: arming made "the tier is on" and "something is going through it" different facts,
+    /// and a single lit colour for both read as "a strategy is running" over a tier steering nothing.
     #[test]
-    fn the_zapret_control_is_purple_when_on_and_red_when_the_router_is_lost() {
+    fn the_zapret_control_paints_its_four_states_distinctly() {
         let header = mode(theme::RED, false);
         assert_eq!(
             header.control_style(ControlKind::Zapret(ZapretControl::Off), false),
             (theme::HEADER_MUTED, theme::HEADER_TEXT)
         );
         assert_eq!(
-            header.control_style(ControlKind::Zapret(ZapretControl::On), true),
+            header.control_style(ControlKind::Zapret(ZapretControl::Armed), true),
+            (theme::BLUE, theme::BLUE),
+            "an armed tier steers nothing, so it is blue and not the lit purple"
+        );
+        assert_eq!(
+            header.control_style(ControlKind::Zapret(ZapretControl::Active), true),
             (theme::PURPLE, theme::PURPLE),
-            "an on tier is purple whatever mode owns the header"
+            "a steering tier is purple whatever mode owns the header"
         );
         assert_eq!(
             header.control_style(ControlKind::Zapret(ZapretControl::Lost), true),
@@ -1054,10 +1073,16 @@ mod tests {
             "a tier whose container router is gone is red, not purple"
         );
         // Red here is the *control's* meaning, not the TUN mode's: the same `RED` constant, chosen
-        // for the same reason — something the user has to act on.
+        // for the same reason — something the user has to act on. Blue likewise is the control's,
+        // not the `SYSTEM` mode's.
         assert_eq!(
             mode(theme::GREEN, false).control_style(ControlKind::Zapret(ZapretControl::Lost), true),
             (theme::RED, theme::RED)
+        );
+        assert_eq!(
+            mode(theme::GREEN, false)
+                .control_style(ControlKind::Zapret(ZapretControl::Armed), true),
+            (theme::BLUE, theme::BLUE)
         );
     }
 

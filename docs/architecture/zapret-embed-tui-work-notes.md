@@ -717,7 +717,8 @@ existing 500 ms health tick that stops the engine when the datapath has stayed `
 > rather than dropped, because a wrong list is worse than none and the correction is itself a
 > finding. Nothing here is a decision; it is the residue.
 
-**At a glance.** Four real holes, six open questions. Of the four holes, **one is the product's own
+**At a glance.** Four real holes, six open questions — of which **O2 and O3 are now closed** (ADR-0050,
+ADR-0051; see the entries below), leaving four. Of the four holes, **one is the product's own
 surface** (the TUI tails, O5) and three are *bootstrap/service-tier* work — which is the right
 priority order now that the strategy workflow lives in the TUI (see the note above §1).
 
@@ -740,17 +741,25 @@ priority order now that the strategy workflow lives in the TUI (see the note abo
   (every TCP packet this host sends). Five options are tabled in §5.2 and none is chosen; the
   "obvious" one (`ct state new`) is wrong, because the desync acts on the ClientHello, not the SYN.
   **Not unfinished work — an open question.**
-- **O2 — the §3.1 rustls divergence.** On the *desynced* path the probe (reqwest + rustls) times out
-  on YouTube hosts where `curl` (LibreSSL) and `python ssl` (OpenSSL) succeed; off the desynced path
-  all three agree. The probe measures the **rustls** path, not a browser's. This is now a caveat on
-  the TUI's `l` (ADR-0040): a row reading `6/9 Y+D` means six of nine endpoints answered **over the
-  rustls path**, so the three that did not may be three the strategy handles fine for a browser.
-  Not decided — measure another strategy, pin the probe to `native-tls`, or record and accept.
-  **An open question, not unfinished work.**
-- **O3 — the tester-vs-reference gaps** (`zapret-open-work.md` §3, seven concrete defects: the budget
-  spent twice, no connect budget, probes sequential, the DPI signature unreported, the stored
-  `detail` drops `source()`, the timeout longer than the reference's, the target list a subset).
-  None closed. **This is tester work, i.e. shared by both surfaces** — the sweep rides it.
+- **O2 — the §3.1 rustls divergence. CLOSED (ADR-0050).** On the *desynced* path the probe
+  (reqwest + rustls) timed out on YouTube hosts where `curl` (LibreSSL) and `python ssl` (OpenSSL)
+  succeeded; off the desynced path all three agreed. The probe was measuring the **rustls** path, not a
+  browser's. A user's report supplied the second observation that made the choice for us: their Windows
+  box running `general-alt9` answered all nine endpoints to `curl` *and* to our own exit, while the
+  product's probe through that exit reported 6/9 with exactly the three YouTube SNIs cut, and
+  `sing-box`'s log showed the connection starting and no server bytes coming back. `reqwest` is now
+  built with `native-tls` (SecureTransport / SChannel / OpenSSL — what `curl` uses); the same exit
+  scores 9/9 in twelve runs out of thirteen. The `l` caveat below is closed with it. The companion
+  change is **ADR-0051** (retry an endpoint that did not answer; do not follow redirects), and the
+  row-level half of the same "do not claim a state you are not in" principle is **ADR-0052**.
+- **O3 — the tester-vs-reference gaps** (`zapret-open-work.md` §3, seven concrete defects). **Five
+  closed:** the budget is spent once (the body drains inside what is left of it), there is no separate
+  connect budget (deliberate — see `PROBE_TIMEOUT`), the probes run in parallel
+  (`default_max_parallel`), the DPI signature is reported (`ProbeFailureKind`, and the stored `detail`
+  carries `source()` through `error_chain`), and the budget is the reference's 5 s. **Two are
+  deliberate divergences rather than open work:** `--connect-timeout` is not mirrored, and the endpoint
+  set is the nine-endpoint MVP rather than all of `targets.txt`. The reference's ranged POST is still
+  not mirrored — `docs/architecture/zapret-tester-ctl-ref.md` records why.
 - **O4 — the D4 wedge watchdog** (this file §4 / D4). **Verified absent:** there is no `watchdog` or
   `wedge` token anywhere under `crates/neko-runtime/src/`. The *embed* half of D4 is done
   (ADR-0033); the watchdog — stop the engine when the datapath has stayed `!running`/`Degraded` for a
@@ -779,14 +788,15 @@ priority order now that the strategy workflow lives in the TUI (see the note abo
 #### Where the remaining work sits, given the shift of surface
 
 - **TUI-owned — the product's own surface, and therefore the priority:** **O5** (badge, details
-  modal, Share binding), the `l`-sweep caveat in **O2** once §3.1 is decided, and the macOS embed run
-  in **H4** — that run *is* what the TUI's `z` exercises.
+  modal, Share binding) and the macOS embed run in **H4** — that run *is* what the TUI's `z`
+  exercises. (O2's `l`-sweep caveat was the third item here and is closed by ADR-0050.)
 - **Bootstrap/service tier — kept for initialisation and service only:** **H1** (`winws` supervisor —
   Windows bring-up), the **Z3** Linux exit criterion, and keeping
   `nekotui zapret {status,list,capture,test}` runtime-free and lock-free. These are *how the engine
   and the strategy set get initialised and checked*, not how a user works with strategies.
-- **Neither — blocked on a decision rather than on code:** **O1** (§5.2 window) and **O2** (§3.1
-  rustls). Both are open *questions*; closing them is a choice, not a build.
+- **Neither — blocked on a decision rather than on code:** **O1** (§5.2 window). **O2** (§3.1
+  rustls) used to sit here and is now closed by ADR-0050 — the decision was made on measurement, which
+  is what "a choice, not a build" was waiting for.
 - **Cheap and worth doing first:** **O6** — sync `project.json.activeSlice` and
   `zapret-bootstrap-z5.md` (status line, §1 items 4–5, §8.5) so the next reader is not told the TUI
   does not exist.

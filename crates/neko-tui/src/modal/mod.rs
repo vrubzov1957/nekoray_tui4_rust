@@ -14,13 +14,17 @@ use ratatui::{
 use std::net::Ipv4Addr;
 
 /// The rows of the `Groups` modal, in the order `[`/`]` walks: the virtual `Zapret` entry first,
-/// while the raw tier is enabled, then every stored group.
+/// while the raw tier is enabled, then every stored group in the order `state.group_sort` asks for.
 ///
 /// One function rather than an inline `map`, because the offset it introduces is a contract shared
 /// with the input handler (`app.rs`, `ModalState::GroupManager`): that handler moves `index` over the
 /// SAME range this renders, so position 0 means one thing in both files — the virtual entry when it
 /// is present, the first stored group otherwise. A row list computed here and a cursor computed
 /// there is exactly the kind of drift that makes `>` point at one row while Enter acts on another.
+///
+/// The order is `state.group_order()`'s, which is also `group_ref_at`'s and the group bar's: the
+/// sort is a property of the *view*, so every surface that numbers or walks the list has to read the
+/// same permutation or the modal would list rows the `]` key does not visit.
 ///
 /// Two markers per row: `>` is the cursor, `*` is what the main table is showing right now —
 /// `status.current_group_id` for a stored group, `zapret_view` for the virtual one. The virtual row
@@ -39,8 +43,9 @@ pub(crate) fn group_manager_rows(state: &UiState, index: usize) -> Vec<String> {
         ));
     }
     let current_id = state.status.current_group_id;
-    rows.extend(state.groups.iter().enumerate().map(|(i, g)| {
+    rows.extend(state.group_order().iter().enumerate().map(|(i, &group)| {
         let position = i + offset;
+        let g = &state.groups[group];
         let selected = if position == index { ">" } else { " " };
         let current = if Some(g.id) == current_id { "*" } else { " " };
         format!(
@@ -148,7 +153,7 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             let rows = group_manager_rows(state, *index);
             let body = if rows.is_empty() { "(no groups)".to_string() } else { rows.join("\n") };
             let error_line = error.as_deref().map_or(String::new(), |value| format!("\n\nError: {value}"));
-            let hint = format!("* current · ↑↓ select (wraps) · Shift+↑↓ / KJ reorder · Enter switch · N new · e edit · D delete · r reload · Esc close{error_line}");
+            let hint = format!("* current · ↑↓ select (wraps) · s sort · Shift+↑↓ / KJ reorder · Enter switch · N new · e edit · D delete · r reload · Esc close{error_line}");
             // The hotkey hint has to stay pinned to the bottom of the modal. Folding it into the
             // same scrolling paragraph let it ride along with the row list and disappear off the
             // bottom edge as soon as the cursor moved down a list taller than the viewport — the
@@ -175,7 +180,14 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             let max_offset = total_lines.saturating_sub(list.height);
             let cursor_end = cursor_start.saturating_add(cursor_height);
             let offset = cursor_end.saturating_sub(list.height).min(max_offset);
-            frame.render_widget(block.title(" Groups "), area);
+            // The active sort is in the *title* rather than only in the flash: the flash expires, and
+            // a list that is visibly in an order the user did not arrange needs to keep saying so.
+            // `added` is the name for `GroupSort::Original` — "the order they were added in", which
+            // is what it is until a group is dragged.
+            frame.render_widget(
+                block.title(format!(" Groups · sort: {} ", state.group_sort.label())),
+                area,
+            );
             frame.render_widget(
                 Paragraph::new(body).wrap(Wrap { trim: false }).scroll((offset, 0)),
                 list,
@@ -313,27 +325,6 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             );
         }
         ModalState::TunAuthorization { message } => frame.render_widget(Paragraph::new(format!("{message}\n\nThe normal daemon stays unprivileged; only the TUN sidecar/helper may elevate.\nEsc closes this message.")).block(block.title(" TUN authorization ")).wrap(Wrap { trim: false }), area),
-        ModalState::PlaneSwitch { enable_zapret, .. } => {
-            // Both planes capture packets, so the switch is destructive to the other one. Say so
-            // plainly and name the one being stopped, which is the whole point of asking.
-            let (title, body) = if *enable_zapret {
-                (
-                    " Switch to zapret ",
-                    "Enabling the zapret raw tier stops the TUN connection first: TUN and the raw tier cannot capture the same packets at once.\n\nTUN will be disconnected, then a zapret strategy will be activated.",
-                )
-            } else {
-                (
-                    " Switch to TUN ",
-                    "Enabling TUN stops the zapret raw tier first: TUN and the raw tier cannot capture the same packets at once.\n\nThe active zapret strategy will be deactivated, then TUN will be enabled.",
-                )
-            };
-            frame.render_widget(
-                Paragraph::new(format!("{body}\n\nEnter / Ctrl+S  confirm\nEsc             cancel"))
-                    .block(block.title(title))
-                    .wrap(Wrap { trim: false }),
-                area,
-            );
-        }
         ModalState::BackendTransition { target, uninstall_service } => {
             let target_name = match target {
                 neko_domain::BackendMode::Embedded => "Temporary (embedded)",
@@ -407,6 +398,11 @@ fn wrapped_line_count(text: &str, width: u16) -> u16 {
 /// 1080, which is inside its netns and unreachable from the host. And a container can be stopped, in
 /// which case the runtime's own status word is appended — a row that looked identical whether or not
 /// the exit was running would make the list useless at exactly the moment it matters.
+///
+/// A third shape is *labelled* rather than hidden: an exit a measurement started is a real container
+/// and belongs in a list of what is running, but it is not a channel the user established, and a row
+/// that did not say so would read as one. The word is the user's, not the field's — "probe" is what
+/// this code calls it internally.
 fn zapret_exit_rows(status: &neko_control::ZapretExitStatus, lan_ip: Option<Ipv4Addr>) -> String {
     status
         .exits
@@ -419,7 +415,8 @@ fn zapret_exit_rows(status: &neko_control::ZapretExitStatus, lan_ip: Option<Ipv4
             } else {
                 format!(" · {}", row.state)
             };
-            format!("AUX {endpoint} → {strategy}{note}")
+            let role = if row.probe { " · test probe" } else { "" };
+            format!("AUX {endpoint} → {strategy}{note}{role}")
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -466,6 +463,7 @@ mod tests {
                     strategy: Some("alt9".into()),
                     share_lan: false,
                     running: true,
+                    probe: false,
                     state: "running".into(),
                 },
                 neko_control::ZapretExitRow {
@@ -474,6 +472,7 @@ mod tests {
                     strategy: Some("alt11".into()),
                     share_lan: false,
                     running: false,
+                    probe: false,
                     state: "exited".into(),
                 },
                 neko_control::ZapretExitRow {
@@ -482,6 +481,18 @@ mod tests {
                     strategy: Some("alt12".into()),
                     share_lan: false,
                     running: true,
+                    probe: false,
+                    state: "running".into(),
+                },
+                // A measurement's instrument. It is a real container, so it is listed — but it is
+                // not a channel the user established, and the row has to say so.
+                neko_control::ZapretExitRow {
+                    name: "nekotui-zapret-exit-2084".into(),
+                    host_port: Some(2084),
+                    strategy: Some("alt13".into()),
+                    share_lan: false,
+                    running: true,
+                    probe: true,
                     state: "running".into(),
                 },
             ],
@@ -490,7 +501,8 @@ mod tests {
         let rows = zapret_exit_rows(&status, None);
         assert_eq!(
             rows,
-            "AUX 127.0.0.1:2081 → alt9\nAUX 127.0.0.1:2082 → alt11 · exited\nAUX — → alt12"
+            "AUX 127.0.0.1:2081 → alt9\nAUX 127.0.0.1:2082 → alt11 · exited\nAUX — → alt12\n\
+             AUX 127.0.0.1:2084 → alt13 · test probe"
         );
         assert!(
             !rows.contains("1080"),
@@ -521,6 +533,7 @@ mod tests {
                 strategy: Some("alt9".into()),
                 share_lan: true,
                 running: true,
+                probe: false,
                 state: "running".into(),
             }],
             guidance: None,
@@ -605,6 +618,50 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert!(rows[0].contains(" 1. g0 · Manual"), "{}", rows[0]);
         assert!(!rows[0].contains("virtual"));
+    }
+
+    /// A stored group with a name and a size, in the order the database returns it.
+    fn named(name: &str, server_count: u32) -> neko_domain::GroupSummary {
+        neko_domain::GroupSummary {
+            id: neko_domain::GroupId::new(),
+            name: name.to_owned(),
+            kind: neko_domain::GroupKind::Manual,
+            revision: 0,
+            server_count,
+            zapret_strategy_count: 0,
+            traffic_up_total: 0,
+            traffic_down_total: 0,
+            last_update_at_ms: None,
+            last_error: None,
+        }
+    }
+
+    /// The modal lists the **walk** order, not the database's: the sort permutes the stored half, the
+    /// pinned `Default` group leads it, and the virtual entry stays ahead of both.
+    ///
+    /// The point is the numbering: the modal prints a row's *position*, and `[`/`]` and Enter act on
+    /// positions. A modal that rendered the database order would list rows the `]` key does not
+    /// visit, which is the drift the shared row order exists to prevent.
+    #[test]
+    fn the_modal_lists_the_stored_groups_in_the_sorted_walk_order() {
+        let mut state = armed(with_group());
+        state.groups = vec![named("Zeta", 3), named("alpha", 10), named("Default", 1)];
+        state.status.current_group_id = Some(state.groups[2].id);
+        state.group_sort = crate::state::GroupSort::NameAsc;
+
+        let rows = group_manager_rows(&state, 1);
+        assert_eq!(rows.len(), 4, "the virtual row plus three stored ones");
+        assert!(rows[0].contains("1. Zapret · Zapret"), "{}", rows[0]);
+        // The pinned group is the first *stored* row, whatever index it holds in `groups`.
+        assert!(rows[1].contains(" 2. Default · Manual"), "{}", rows[1]);
+        assert!(rows[1].contains("*"), "and it is the group the table shows");
+        assert!(rows[2].contains(" 3. alpha · Manual"), "{}", rows[2]);
+        assert!(rows[3].contains(" 4. Zeta · Manual"), "{}", rows[3]);
+
+        // The cursor addresses position 1, which is the second row — the numbering and the `>`
+        // marker come from one list, so they cannot disagree.
+        assert!(rows[0].starts_with(' '), "{}", rows[0]);
+        assert!(rows[1].starts_with('>'), "{}", rows[1]);
     }
 
     /// The `*` marker is one question with two answers: the virtual row is current while the table

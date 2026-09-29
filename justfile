@@ -85,6 +85,23 @@ zapret-ctr-build:
 zapret-ctr-import:
     sh scripts/zapret-ctr.sh import
 
+# Convert the corpus into the **installed app's own** catalog, so a packaged run (`just run-package`)
+# or an installed build sees the strategies.
+#
+# `zapret-ctr-import` writes to the container tier's sandbox (`target/ctr-home`), which is the right
+# home for the product's own `exit up|down|status` commands and the wrong one for anything a user
+# runs: a packaged run resolves the platform's application directories (`~/Library/Application
+# Support/NekoTUI` on macOS), and no `NEKOTUI_HOME` can name those, because the variable always
+# inserts a `data/` segment (`AppPaths::under`). Hence the separate recipe: `NEKOTUI_CTR_HOME=platform`
+# tells the script to leave `NEKOTUI_HOME` unset so the product resolves them itself.
+#
+# Additive by construction — importing writes the strategy rows, the `zapret` group and the asset
+# catalog and touches no other table — so it is safe against an installation that already holds
+# servers. The **image** is a docker image and therefore global: `just zapret-ctr-build` (default
+# mode) is what provides it, and nothing about it needs to live in the app's home.
+zapret-ctr-import-app:
+    NEKOTUI_CTR_HOME=platform sh scripts/zapret-ctr.sh import
+
 # One command from a fresh checkout to a usable container exit: check the carrier, build the image,
 # convert the corpus, then report what the product makes of the result.
 #

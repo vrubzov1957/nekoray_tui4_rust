@@ -23,7 +23,7 @@ use neko_domain::{
     ServerDetails, ServerId, ServerPatch, ServiceAction, ServiceSnapshot, SourceKind, SourceMeta,
     SplitRule, StatusSnapshot, SystemProxySnapshot, SystemProxyStatus, TestOrder,
     TestProgressSummary, TestStatus, TrafficPoint, TrafficScope, ZapretEngineSnapshot,
-    ZapretStrategyId,
+    ZapretStrategyId, ZapretStrategySummary,
 };
 use neko_import::{preview_text, source::SourceLimits};
 use neko_platform::{AppConfig, AppPaths, NativeSystemProxy, ProxySnapshot, SystemProxyBackend};
@@ -97,6 +97,29 @@ fn zapret_sweep_selectors(
         .iter()
         .map(|strategy| strategy.id.to_string())
         .collect())
+}
+
+/// The patch that marks `strategy` as being measured *right now*, before it is measured.
+///
+/// The strategy-row half of what the latency test does with `TestStatus::Running`, and a free
+/// function for the same reason [`zapret_sweep_selectors`] is one: the two things about it that are
+/// load-bearing are invisible when they are wrong, and pinning them needs no `AppService`.
+///
+/// * **The revision is the row's own, not a new one.** Nothing is written here — this is a statement
+///   about what this process is doing, not an observation — so moving the revision would make the
+///   row claim a change no store made. It also has to be the *current* revision rather than any
+///   older one, because `apply_zapret_strategy_patch` refuses a patch older than the row it lands on;
+///   an equal revision is accepted, which is what lets an announcement through at all.
+/// * **The degree is cleared.** The degree is the numbers a verdict was judged from, and a row
+///   showing the previous run's `9/9` next to `testing…` is the disagreement between a verdict and
+///   its numbers that the degree exists to remove — arriving through the one event that has none.
+fn zapret_testing_patch(strategy: &ZapretStrategySummary) -> Event {
+    Event::ZapretStrategyChanged {
+        id: strategy.id,
+        update_rev: strategy.update_rev,
+        outcome: Some(neko_domain::TestOutcome::Testing),
+        degree: None,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -3824,19 +3847,21 @@ impl AppService {
     ///
     /// # Why this is a sweep and not a loop of reads
     ///
-    /// The probe is an ordinary HTTPS request through the operating system's stack, so it measures
-    /// whatever datapath is currently steering — which is why a test of a strategy that is *not*
-    /// running would report the incumbent's result under the candidate's name. Comparing strategies
-    /// therefore means putting each one up, measuring, and moving on; `ZapretService::sweep_step` is
-    /// that pair and this is the walk over it.
+    /// A verdict is only about a strategy if the request met the engine running it. Since the engine
+    /// moved into a container exit (ADR-0044) that means entering the exit that runs the strategy,
+    /// which `ZapretService::sweep_step` does — so a sweep is a walk over measurements that each
+    /// establish their own path, not a loop of reads over a shared one. The history matters here: the
+    /// sweep used to *arm* each strategy through `enable` because the engine was a host process and
+    /// arming it was the only way to get it into the path. That is no longer what arming means, and
+    /// doing both was how a sweep came to leak a container per strategy and turn the tier off on its
+    /// way out.
     ///
     /// # What it leaves behind
     ///
-    /// The engine is put back where the sweep found it — the strategy that was running, or down when
-    /// none was. A measurement that silently leaves the machine on the last strategy it happened to
-    /// try is the kind of surprise this subsystem's ADRs keep refusing, and the results are persisted
-    /// per strategy (migration `0006`) precisely so that acting on them is a separate, deliberate
-    /// act. A cancelled sweep restores too: the side effect is meant to be transient whatever ends it.
+    /// Nothing. A step measures through an exit it starts and tears down, so the tier, the exits that
+    /// were already running and the engine's own record are exactly as the sweep found them — the
+    /// results are persisted per strategy (migration `0006`) precisely so that acting on them is a
+    /// separate, deliberate act. A cancelled sweep leaves the same nothing.
     ///
     /// # Why an operation rather than a spawned task in the caller
     ///
@@ -3844,7 +3869,7 @@ impl AppService {
     /// through `OperationProgress`, and the shape earns its keep here: the sweep is minutes long, it
     /// must be cancellable, and its progress belongs on the footer that already renders latency and
     /// speed tests. It also gets the mutual exclusion for free — `begin_test` refuses a second sweep
-    /// on the same scope — which matters because each step restarts the engine.
+    /// on the same scope — which matters because each step occupies an exit and a published port.
     ///
     /// # Errors
     ///
@@ -3857,14 +3882,6 @@ impl AppService {
         let catalog = self.zapret_service()?.catalog().await?;
         let selectors = zapret_sweep_selectors(&catalog, start_strategy)?;
         let total = u64::try_from(selectors.len()).unwrap_or(u64::MAX);
-        // Read *before* the first step, because the first step replaces whatever is running. The
-        // engine's own record is the authority on what that is (ADR-0037 decision 3).
-        let restore = self
-            .zapret_service()?
-            .engine_snapshot()
-            .await
-            .ok()
-            .and_then(|snapshot| snapshot.active_strategy_id);
         let (snapshot, cancellation) = self
             .inner
             .operations
@@ -3887,22 +3904,24 @@ impl AppService {
         let this = self.clone();
         let id = snapshot.id;
         tokio::spawn(async move {
-            this.run_zapret_sweep(id, selectors, restore, cancellation)
-                .await;
+            this.run_zapret_sweep(id, selectors, cancellation).await;
         });
         Ok(snapshot)
     }
 
-    /// Walk a sweep to the end, reporting each step and restoring the datapath on the way out.
+    /// Walk a sweep to the end, reporting each step.
     ///
     /// Split from [`Self::start_zapret_test_from`] because the two have different lifetimes: the
     /// start returns to the caller as soon as the operation exists, and everything below happens
     /// after the response has already been sent.
+    ///
+    /// Each step is announced before it is measured and reported after, so the table shows the row
+    /// the sweep is on rather than only the rows it has finished. See
+    /// [`Self::announce_zapret_test`].
     async fn run_zapret_sweep(
         &self,
         id: OperationId,
         selectors: Vec<String>,
-        restore: Option<ZapretStrategyId>,
         cancellation: CancellationToken,
     ) {
         let mut service = match self.zapret_service() {
@@ -3917,15 +3936,25 @@ impl AppService {
         let mut whole = 0usize;
         let mut partial = 0usize;
         let mut errored = 0usize;
-        let mut activated = false;
         let mut failure: Option<PublicError> = None;
         for selector in &selectors {
             if cancellation.is_cancelled() {
                 break;
             }
+            // Resolved here as well as inside `sweep_step`, and the duplication is the price of the
+            // announcement below: the row has to be named *before* it is measured, and `sweep_step`
+            // can only report on a measurement it has already finished. One extra catalog read per
+            // strategy, against a step that costs seconds of network I/O.
+            let strategy = match service.resolve(selector).await {
+                Ok(strategy) => strategy,
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            };
+            self.announce_zapret_test(&strategy).await;
             match service.sweep_step(selector, &cancellation).await {
                 Ok(step) => {
-                    activated = true;
                     completed = completed.saturating_add(1);
                     match step.outcome {
                         neko_domain::TestOutcome::Reachable => whole = whole.saturating_add(1),
@@ -3946,66 +3975,32 @@ impl AppService {
                 // against a datapath the failed step never established, and reporting those as their
                 // own results is the same lie a probe-without-activation would tell.
                 Err(error) => {
+                    // The row was announced in flight and nothing replaced the announcement, so it
+                    // goes back to the observation it had. Without this a step that failed after the
+                    // announcement would leave its row reading `testing…` for a measurement that is
+                    // not running — and a stale `testing…` never clears, because the only writer
+                    // that could clear it is the step that just failed.
+                    self.restore_zapret_row(&strategy).await;
                     failure = Some(error);
                     break;
                 }
             }
         }
-        // Whatever ended the walk, the datapath goes back first: a failure that left the engine on a
-        // half-tested strategy would be a worse outcome than the failure itself.
-        let restored = self
-            .restore_after_sweep(&mut service, restore, activated)
-            .await;
+        // There is nothing to put back. A step measures through an exit it starts and tears down, so
+        // the tier, the exits that were already running and the engine's own record are exactly as
+        // the sweep found them — which is what a measurement is supposed to leave behind, and what
+        // the sweep used to get wrong by arming strategies and then calling `disable` at the end.
         if let Some(error) = failure {
-            let error = match &restored {
-                Ok(note) => {
-                    error.detail(format!("the sweep stopped early; the raw tier was {note}"))
-                }
-                Err(restore_error) => error.detail(format!(
-                    "the sweep stopped early and the raw tier could not be put back: {}",
-                    restore_error.message
-                )),
-            };
             self.fail_zapret_sweep(id, error).await;
             return;
         }
-        let restore_note = match &restored {
-            Ok(note) => (*note).to_owned(),
-            Err(error) => format!("could not be put back ({})", error.message),
-        };
         let cancelled = cancellation.is_cancelled();
         let message = format!(
             "zapret sweep {} · {completed}/{total} · {whole} ok · {partial} partial · \
-             {errored} error · raw tier {restore_note}",
+             {errored} error · raw tier untouched",
             if cancelled { "cancelled" } else { "complete" }
         );
         self.finish_operation(id, message).await;
-    }
-
-    /// Put the raw tier back where the sweep found it.
-    ///
-    /// Returns a phrase for the closing message rather than only a result, because the caller has to
-    /// say *what* it left behind either way — "restored general-alt9" and "left stopped" are
-    /// different facts about the machine and a caller that reported only success would leave the user
-    /// to guess which one happened.
-    async fn restore_after_sweep(
-        &self,
-        service: &mut ZapretService,
-        restore: Option<ZapretStrategyId>,
-        activated: bool,
-    ) -> Result<&'static str, PublicError> {
-        if !activated {
-            return Ok("untouched");
-        }
-        let Some(id) = restore else {
-            // Nothing was running when the sweep started, so nothing should be running when it ends.
-            // Leaving the last-tested strategy up would turn a measurement into a configuration
-            // change the user never asked for.
-            service.disable().await?;
-            return Ok("left stopped");
-        };
-        service.enable(&id.to_string()).await?;
-        Ok("restored")
     }
 
     /// Push one sweep step's observation to every reader of the strategy rows.
@@ -4026,6 +4021,55 @@ impl AppService {
             .await;
     }
 
+    /// Tell every reader of the strategy rows that the sweep is now measuring `strategy`.
+    ///
+    /// # The analogue, and why it was missing
+    ///
+    /// The latency test patches the server it is about to probe to `TestStatus::Running` before it
+    /// touches the network, which is what draws `testing…` beside that server for the seconds the
+    /// handshake takes. A strategy row had no equivalent: `TestOutcome::Testing`, its `testing…`
+    /// rendering and the store's round trip of it have all existed since the domain types landed,
+    /// and **nothing has ever set it** — so a sweep was silent for its whole duration and only the
+    /// finished verdicts appeared, one per step, with no way to tell a sweep that was working through
+    /// a slow row from one that had wedged.
+    ///
+    /// # Why the revision does not move
+    ///
+    /// `update_rev` is the row's **current** revision, not a new one. Nothing is written here — this
+    /// is a statement about what this process is doing, not an observation — so moving the revision
+    /// would make the row claim a change no store made. `apply_zapret_strategy_patch` accepts an
+    /// *equal* revision (its guard is `update_rev < row.update_rev`), which is what lets the
+    /// announcement through at all, and the step's own patch then arrives with the bumped revision
+    /// and replaces it.
+    ///
+    /// # A row the rate-limit answers is announced too
+    ///
+    /// Deliberately. Whether §9.4's window will answer a given step is a decision only the service
+    /// makes, and asking it in advance here would be a second implementation of that rule in the
+    /// event layer — the drift `cached_outcome`'s own doc warns against. The announcement names the
+    /// row the sweep is *on*; for a step the window answers, the announcement and the result land in
+    /// the same tick and the row settles immediately on the observation it already had.
+    async fn announce_zapret_test(&self, strategy: &ZapretStrategySummary) {
+        self.inner.events.emit(zapret_testing_patch(strategy)).await;
+    }
+
+    /// Put an announced row back to the observation it had, when no measurement replaced it.
+    ///
+    /// The cancellation path does not need this: a cancelled probe returns [`TestOutcome::Unknown`]
+    /// and `probe_and_record` writes nothing, so the step's own patch re-emits the row unchanged and
+    /// the announcement is undone by the event that follows it. A step that *fails* has no such
+    /// patch, and a `testing…` left behind by it would never clear.
+    async fn restore_zapret_row(&self, strategy: &ZapretStrategySummary) {
+        self.inner
+            .events
+            .emit(Event::ZapretStrategyChanged {
+                id: strategy.id,
+                update_rev: strategy.update_rev,
+                outcome: strategy.last_test,
+                degree: strategy.last_test_degree.clone(),
+            })
+            .await;
+    }
     async fn publish_operation_progress(
         &self,
         id: OperationId,
@@ -5029,6 +5073,48 @@ mod tests {
         let error = zapret_sweep_selectors(&catalog, Some(ZapretStrategyId::new()))
             .expect_err("a strategy that is not in the catalog");
         assert_eq!(error.code, ErrorCode::NotFound);
+    }
+
+    /// The in-flight announcement moves nothing and clears the numbers.
+    ///
+    /// Both halves are silent when they are wrong, which is why they are pinned here rather than
+    /// left to the renderer: a revision of its own would make the row claim a change no store made
+    /// and would let a stale observation from a concurrent writer through the guard the patch
+    /// applies, and a degree left in place would draw the previous run's `x/y` beside `testing…`.
+    #[test]
+    fn the_in_flight_announcement_moves_nothing_and_clears_the_numbers() {
+        let strategy = ZapretStrategySummary {
+            id: ZapretStrategyId::new(),
+            group_id: GroupId::new(),
+            name: "general-alt9".to_owned(),
+            tier: neko_domain::CapabilityTier::RawRequired,
+            platforms: neko_domain::PlatformMask::ALL,
+            active: false,
+            last_test: Some(neko_domain::TestOutcome::Reachable),
+            last_test_at_ms: Some(1_700_000_000_000),
+            last_test_degree: Some(neko_domain::ZapretTestDegree {
+                answered: 9,
+                total: 9,
+                clear_groups: Vec::new(),
+            }),
+            update_rev: 7,
+        };
+        let Event::ZapretStrategyChanged {
+            id,
+            update_rev,
+            outcome,
+            degree,
+        } = zapret_testing_patch(&strategy)
+        else {
+            panic!("the announcement is a strategy-row patch, not a whole-catalog invalidation");
+        };
+        assert_eq!(id, strategy.id);
+        assert_eq!(update_rev, 7, "the announcement must not invent a revision");
+        assert_eq!(outcome, Some(neko_domain::TestOutcome::Testing));
+        assert!(
+            degree.is_none(),
+            "the previous run's numbers must not survive into `testing…`"
+        );
     }
 
     #[test]

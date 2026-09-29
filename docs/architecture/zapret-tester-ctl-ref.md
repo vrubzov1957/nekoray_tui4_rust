@@ -1,6 +1,15 @@
 ## The reference
 
-`Flowseal/zapret-discord-youtube`, `utils/test zapret.ps1` + `utils/targets.txt` (local clone at `/Users/user/Dev/zapret-discord-youtube`). Our own record of it is `docs/architecture/zapret-open-work.md` §3 ("Defect B — the tester does not test the way the reference tester does"), which has the side-by-side table; §3.1 is the rustls-divergence question.
+`Flowseal/zapret-discord-youtube`, `utils/test zapret.ps1` + `utils/targets.txt` (local clone at `/Users/user/Dev/zapret-discord-youtube`). Our own record of it is `docs/architecture/zapret-open-work.md` §3 ("Defect B — the tester does not test the way the reference tester does"), which has the side-by-side table; §3.1 is the rustls divergence, now resolved by ADR-0050.
+
+> **Status: this document is the *analysis* that produced the fix, and both of its findings are closed.**
+> The "stable 2/9" below was real and was fixed by ADR-0046 — the probe now enters the exit's published
+> SOCKS listener, so it measures the strategy rather than the direct path. The TLS half of the same
+> problem (a verdict that was about `rustls` rather than about the strategy) was found later and fixed
+> by **ADR-0050**; the two accuracy mechanisms borrowed from the reference — retry an endpoint that did
+> not answer, do not follow redirects — are **ADR-0051**. What is left of this file that is still live
+> is the description of what the reference does, and the reasoning about *why* `curl`-direct works on
+> Windows and did not work here.
 
 What Flowseal actually does, per target:
 
@@ -23,3 +32,20 @@ That is the same class of lie ADR-0037 exists to prevent, and ADR-0040 already s
 ## The fix
 
 The probe has to enter the exit at its **published port** — the second hop of the documented path (`app → 127.0.0.1:<208x> → nfqws → out`; the published port now comes from the same 208x AUX pool, ADR-0047). Then the request terminates at the container's SOCKS listener and `sing-box` opens a new connection inside the netns, where the rule and `nfqws` are — the scope, exactly as designed.
+
+## What the fix turned out to be, in three parts
+
+1. **The route** — ADR-0046. `ProbeRoute::{Socks(port), Host}`, `socks5h://127.0.0.1:<port>` so the exit
+   resolves the name inside its own namespace, and the route carried on the report so a verdict can
+   name its path.
+2. **The client** — ADR-0050. `native-tls` instead of `rustls`, because the desync is a manipulation of
+   a specific byte string at a specific offset in the `ClientHello`, and `rustls` does not send the one
+   `curl` sends. Measured: 6/9 before, 9/9 in twelve runs out of thirteen after.
+3. **The measurement** — ADR-0051. Each endpoint that does not answer is retried, and redirects are not
+   followed. The reference gets the first property from its three per-host variants (which `reqwest`
+   cannot express — it builds one client, and version negotiation belongs to the TLS stack) and the
+   second by simply not passing `-L`.
+
+The reference's remaining divergences are deliberate and recorded rather than chased: it sends a
+ranged **POST** of 64 KiB where this tester sends a ranged GET, and it reaches `up`/`down` byte counts
+that `reqwest` does not expose. Neither changes which path is measured, which was the defect.

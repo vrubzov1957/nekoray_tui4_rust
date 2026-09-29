@@ -1,5 +1,221 @@
 # Changelog
 
+## Unreleased — iteration 16
+
+- **made the strategy tester agree with reality, made a sweep stop turning the tier off, and made a
+  strategy row say `testing…` while it is being measured** (ADR-0050, ADR-0051, ADR-0052). Four reports
+  from one session, and the first two turned out to be the same defect seen from two ends: the tester
+  was measuring `rustls` rather than the strategy, and a sweep was arming strategies it was only
+  supposed to measure.
+  - **the probe now uses the platform TLS stack** (ADR-0050). The user's report was a direct
+    contradiction — a Windows box running `general-alt9` served `YouTube` through a SOCKS proxy, and
+    the tester called `general-alt9` broken at `6/9` with `d+g+c`. Resolved by measurement, not
+    inference: the same nine endpoints issued as a `curl` script answered **all nine** through that
+    proxy *and* through our own exit on `127.0.0.1:2081`, while the product's probe through that same
+    exit cut `youtube-web`, `youtube-short` and `youtube-video-redirect` at the 5.0 s budget, and
+    `sing-box`'s debug log from inside the exit showed the SOCKS inbound and the outbound connection to
+    `www.youtube.com:443` starting and then only `connection upload finished` — **no server bytes**.
+    `hostfakesplit` finds the hostname in the `ClientHello` and cuts at it, so it is a manipulation of a
+    specific byte string at a specific offset, and `rustls` does not send the string `curl` sends. The
+    three endpoints that failed were exactly the SNIs whose desync mattered, which is why a probe
+    problem read as a strategy failure. `reqwest` is now built with `native-tls` — SecureTransport on
+    macOS, SChannel on Windows, OpenSSL on Linux, the family `curl` uses — and the same exit scores
+    **9/9 in twelve runs out of thirteen** (one 7/9 and one 8/9 are recorded in the ADR rather than
+    rounded away). `craftls` was considered and rejected: it is a git-only fork and `deny.toml` sets
+    `unknown-git = "deny"`, and it would be the wrong compatibility target anyway, because the corpus
+    is tuned against what real clients send. `HttpsProbe::DESCRIPTION` names the stack that is actually
+    linked on the running platform, so the report states the limit instead of hiding it;
+  - **an endpoint that does not answer is retried, and redirects are not followed** (ADR-0051). Both
+    are accuracy mechanisms borrowed from the reference tester, which issues three variants per host
+    (`--http1.1`, `--tlsv1.2`, `--tlsv1.3`) and passes no `-L`. `reqwest` builds one client and cannot
+    pin a TLS or HTTP version per request, so the reference's *variants* are not expressible; what is
+    expressible is the mechanism they implement — **do not decide an endpoint's fate on one
+    handshake**. `ATTEMPTS_PER_TARGET = 2` retries each target while it has not answered, inside that
+    target's own future so a retry costs one endpoint's budget and never delays the endpoints that
+    answered, and it stops at the first attempt that answered. A machine-level failure (`Dns`,
+    `Connect`) is retried too, deliberately: the rule is "an endpoint that did not answer is tried
+    again", and carving out exceptions would make the retry a judgement about *why*. `build_client` now
+    sets `redirect::Policy::none()`: `youtu.be` answers `303 → www.youtube.com`, so following it made
+    one endpoint's row a claim about another host. `TargetProbe` carries `attempts` and the CLI shows
+    `attempt N` only when `N != 1` — "answered on the second try" is a fact about the path that a bare
+    `answered` hides, and `attempt 1` on every healthy line would be noise;
+  - **a sweep measures and no longer arms, so it cannot turn the tier off** (ADR-0052, amending
+    ADR-0040 decision 1 and enforcing ADR-0045). `sweep_step` was `enable` then `test`, and that pair
+    was correct only while the engine was a **host process**, where arming was the only way to put it
+    in the path. The container placement moved the activation *into* the test, and keeping the `enable`
+    on top was three defects at once: it **leaked a container per strategy** (`enable` starts an exit
+    on the first free pool port and nothing tore it down, so a sweep of twenty-two strategies exhausted
+    the fifteen-slot pool and died with `PortBusy`); it **overwrote the engine row** once per step, and
+    `z` reads that row; and it **turned the tier off at the end**, because the sweep's caller restored
+    the engine by calling `disable` when nothing had been active before it, and `disable` stops every
+    exit. That is the reported *"zapret режим сам отключается и группа виртуальная пропадает"* with no
+    keystroke behind it. `sweep_step` now resolves, calls `test`, and re-reads the row; `restore_after_sweep`
+    and the `activated`/`restored` bookkeeping are deleted. A sweep leaves the tier, the exits that were
+    already running and the engine's record exactly as it found them;
+  - **an exit records *whose* it is, and a probe is not a channel.** A new container label,
+    `nekotui.zapret.role` (`transport` / `probe`), written by `ExitRun::labels` and asked for by
+    `LIST_FORMAT`, is the one fact that distinguishes a test's instrument from a connection the user
+    established — a probe exit is a `Running` container running a strategy and publishing a port, which
+    is *every* field the `C` column's reader could check. That is why the report read *"тестовые
+    прошедшие помечаются как `-` (подключены) … прошедшие зелёным помечены"*: `zapret_exit_connected`,
+    `zapret_exit_marker`, `zapret_exit_shared` and `zapret_exit_port` matched on the strategy's name and
+    then on `running && host_port.is_some()`, so a strategy that was merely **being measured** was drawn
+    as connected and its row painted green — the claim ADR-0037 exists to keep out. Every per-strategy
+    reader in the TUI is now transport-only, `ZapretExitRow::is_connected_channel()` is the conjunction
+    asked once rather than restated at each site, `zapret_strategy_steering()` no longer counts a probe
+    (so a sweep cannot paint the header purple), and `ZapretService::exit_share` skips probe rows so the
+    service and the UI agree on what "connected" means. The default is `Transport`: an absent or
+    unrecognised label is one this build cannot claim is a probe, and calling a channel a probe would
+    hide a connection the user established. `parse_records` reads the role **before** `.Status` so a
+    field this build does not know cannot shift the one after it, and the row's `probe` field is
+    `#[serde(default)]` for the same reason. The `m` window still lists a probe — it is a real container
+    and that window is a list of what is running — labelled `· test probe`;
+  - **and the row says `testing…` in the present tense while it is being measured.** The latency test
+    has always patched the server it is about to probe to `TestStatus::Running`;
+    `TestOutcome::Testing`, its `testing…` rendering and the store's round trip of it have existed since
+    the domain types landed and **nothing has ever set it**, so a sweep was silent for its whole
+    duration and only finished verdicts appeared. `AppService::announce_zapret_test` emits
+    `Event::ZapretStrategyChanged` with `outcome: Some(Testing)` **before** the step measures, and
+    `restore_zapret_row` puts the row back if the step fails before any observation replaced the
+    announcement — the cancellation path needs no restore, because a cancelled probe returns `Unknown`
+    and `probe_and_record` writes nothing, so the step's own patch re-emits the row unchanged. The
+    announcement carries the row's **own** revision, not a new one: nothing is written, so moving it
+    would make the row claim a change no store made, and `apply_zapret_strategy_patch`'s `>=` guard is
+    what lets an equal revision through at all. It clears the degree, because the previous run's `x/y`
+    beside `testing…` is the disagreement the degree exists to remove. A row §9.4's window answers from
+    cache is announced too — whether the window will answer a step is a decision only the service
+    makes, and asking it in advance in the event layer would be a second implementation of that rule;
+  - **documentation.** ADR-0050, ADR-0051 and ADR-0052 are new. `docs/architecture/zapret-open-work.md`
+    §3.1 is rewritten from "open question" to the measured resolution, and §3's seven defects are
+    re-stated as five closed and two deliberate divergences. `docs/zapret-dev-runbook.md`'s "a `cut` on
+    a Google host is not yet proof" section becomes the history of a fixed divergence.
+    `docs/architecture/zapret-tester-ctl-ref.md` gains a status block saying both of its findings are
+    closed, and a closing section naming the three parts of the fix. `zapret-embed-tui-work-notes.md`
+    §8.2 closes **O2** and **O3** and updates the at-a-glance count.
+    `implementation-foundation-handbook-v1.md`'s two dependency lines stop saying `rustls`;
+  - **tests.** `neko-runtime`: `a_probe_exit_writes_the_probe_role_and_a_channel_the_transport_one`,
+    and `records_are_parsed_from_the_listing_and_unknown_rows_are_skipped` /
+    `a_container_without_the_labels_is_reported_without_them` extended for the role. `neko-control`:
+    `a_probe_exit_is_not_a_connected_channel_and_a_transport_exit_is`,
+    `the_in_flight_announcement_moves_nothing_and_clears_the_numbers`. `neko-tui`:
+    `a_probe_exit_claims_nothing_the_user_did_not_establish` (both halves — the probe claims nothing,
+    and the same container carrying the user's role is a channel in every one of those readers),
+    `an_announcement_at_the_rows_own_revision_is_accepted_and_clears_the_numbers`, the `m` window's
+    probe row, and `a_strategy_is_located_by_the_exit_that_names_it` extended with a probe row on the
+    only port that would otherwise answer;
+  - **gates, in order**: `cargo fmt --all -- --check` clean; `cargo check --workspace --all-targets
+    --all-features --locked` clean; `cargo test --workspace --locked --no-fail-fast` — **586 passed,
+    0 failed, 1 ignored** (`neko-tui` lib 96, `neko-control` lib 64, `neko-runtime` lib 203); the count
+    in the stage above is that stage's, and this one adds eight (three retry tests and five
+    role/announcement tests). `python3 scripts/verify-static.py` 79 pass / 1 known fail ("no generated
+    build caches"). Clippy is unchanged: `neko-tui` 28 lib warnings, `neko-control` 9, `neko-runtime`
+    28 — the same as the baseline the stage above recorded, and no warning lands in any line this stage
+    added.
+- **the TUN plane and the zapret raw tier now coexist — the `PlaneSwitch` confirmation and the
+  auto-disable behind it are gone, and the `z` control distinguishes the two states "on" can mean**
+  (ADR-0048, superseding ADR-0034 decision 2 / ADR-0039 decision 1 / ADR-0035 decision 2 and the
+  client half of ADR-0030). The premise those records were built on was a measurement about a **host**
+  engine sharing the host's packet path with a TUN interface; the container placement (ADR-0041/0044)
+  puts `nfqws` inside a network namespace the host's route is not on, so the conflict cannot happen and
+  every prompt about it was a prompt about nothing. The user's report — *"после включения tun пропали
+  все zapret стратегии из виртуальной группы"* — is the same fact seen from the other side: `t` →
+  confirm → `SwitchToTun` → `zapret_disable` → engine `Idle` → the virtual group left the navigation
+  order, taking the strategies with it. Nothing was deleted; the group is a view over a plane the TUN
+  toggle was switching off. What changed:
+  - **one key moves one plane.** `ModalState::PlaneSwitch`, `PlaneIntent::{SwitchToZapret,
+    SwitchToTun}` and `PlaneMessage::{SwitchToZapret, SwitchToTun}` are deleted, and `PlaneIntent` is
+    left with four arms — there is deliberately **no arm that moves two planes**, because the ordered
+    stop-then-start exchange was the only reason such an arm existed and an interface that can express
+    it invites the next reader to believe the two are coupled. `Action::Tun` issues `TunToggle`
+    directly, `zapret_aux_toggle` (`+`/`shift+<n>`) issues `ZapretOn` directly, and `zapret_sweep` no
+    longer refuses while TUN holds the path — ADR-0046 had already moved the probe *into* the exit, so
+    that refusal was a lock on an open door;
+  - **`UiState::tun_plane_held()` is deleted with the rule it served**, rather than left as an unused
+    public method: a live-looking predicate is how a deleted rule gets reinstated. It existed only to
+    raise the confirmation in the window the user acts in (ADR-0039 decision 1), and nothing asks
+    "which plane holds the path" any more. `UiState::zapret_plane_held()` **stays** with its doc
+    rewritten — its one remaining caller is `zapret_toggle_stops`, which needs "a tier in
+    `Starting`/`Stopping` must still be told to stop rather than armed again", a question about the
+    tier alone. Its test module is renamed `raw_tier_held_tests` and the TUN half removed;
+  - **the backend refusal is narrowed, not deleted.** `mutual_exclusion_error` and
+    `tun_and_raw_tier_are_mutually_exclusive()` keep their behaviour; what changed is what they can
+    reach. `enable_host_engine` — the deprecated macOS/Windows path (ADR-0044 decision 2) — is the only
+    code that starts an engine the coordinator can see, so it is the only code the refusal fires for. A
+    container exit is started by the control layer, never touches `ZapretPlane::health`, and leaves
+    `raw_tier_is_live` false, so a TUN apply is admitted alongside it by construction. Making the
+    policy `false` would have broken the no-Docker fallback, where the two really do contend; the
+    asymmetry is recorded in the ADR rather than left to be rediscovered;
+  - **`ZapretControl` gains a state and loses one: `{Off, Armed, Active, Lost}`.** `Off` keeps the
+    inactive pair, `Armed` is **blue** (tier on, placement can serve, nothing steering), `Active` is
+    **purple** (tier on and at least one strategy's exit up), `Lost` stays **red** (tier on but the
+    container router is known unavailable). Arming (ADR-0045 decision 5) made "the tier is enabled" and
+    "an engine is running" different facts, and one lit colour for both read as "a strategy is running"
+    over a tier steering nothing — the claim ADR-0037 forbids. `Lost` keeps priority: a router that has
+    gone away takes any running exit with it;
+  - **"is anything steering" is read from the live exit list, not the engine row.**
+    `UiState::zapret_strategy_steering()` reads `zapret_exits` plus this process's own runtime slot for
+    the deprecated host placement (which has no exit to report). The engine row cannot answer it:
+    several exits run at once (Р9), each is a container the runtime journal knows nothing about, and
+    the row is a **last write** rather than a live report — `exit_down` does not rewrite it, so stopping
+    the last exit leaves `status = Running` with an `active_strategy_id` that no container is serving,
+    and a colour derived from it would stay purple over a tier doing nothing. Reading the exit list is
+    also what keeps the header agreeing with the table: the `C` column and the `m` window read the same
+    list. `None` (never read this session) is *not* "nothing is running" — it is "not known", and the
+    control paints `Armed` rather than a purple it cannot back up;
+  - **the `G` groups modal grew a sort control, and the order is a view rather than a stored fact**
+    (ADR-0049, extending ADR-0002). `s` cycles `GroupSort` through `added → name ↑ → name ↓ → servers ↑
+    → servers ↓ → added`; the mode is in the modal's **title** (` Groups · sort: name ↑ `) and not only
+    in the expiring flash. Nothing is written to the database, which is what makes "стандартное …
+    запомнить порядок до применения сортировки" cost nothing: `Original` **is** the database's order,
+    untouched, so clearing the sort restores the hand-arranged order by never having disturbed it. The
+    rejected alternative — writing through `reorder_groups` — would have sent one UPDATE per group,
+    invalidated every `updated_at`, and *destroyed* the user's arrangement, because `reorder_groups`
+    renumbers rows from the list it is handed;
+  - **the order is computed, never cached.** `UiState::group_order()` returns the permutation on demand;
+    there is deliberately no `group_order: Vec<usize>` field, because `groups` is assigned from six
+    places (bootstrap, reload, reorder, delete, refresh, import) and a cached permutation would have to
+    be invalidated at every one of them — the failure mode being a cursor that points at one row while
+    `Enter` acts on another, the class of bug the virtual entry's offset already had to be written out
+    of the code once. `sort_by` is stable so equal keys keep the database's order, and name comparison
+    is case-insensitive and allocation-free (`flat_map(char::to_lowercase)`) because `str::cmp` is a
+    byte comparison that would put every uppercase name above every lowercase one;
+  - **`Default` is pinned first inside the sorted part, and only there.** It is where a new user's
+    servers land and where an import goes unless a group is named, so a sort that buried it would hide
+    the one group that always has something in it; `Original` does not pin it, because there the user's
+    own arrangement is the answer. Matched by name, case-insensitively — the schema has no "this is the
+    default group" column, and a rename un-pins it, which degrades to "sorted like any other group"
+    rather than to a wrong row. The virtual `Zapret` entry needs no rule: it is not a row in `groups` at
+    all, and `group_ref_at` places it ahead of position 0 in every mode;
+  - **every surface that numbers or walks the list reads one permutation.** `group_ref_at`,
+    `group_ref_position`, `group_manager_rows` and the group bar all go through `group_order()`; the bar
+    reads `current_stored_group_position()` rather than `current_group_index()`, because `]` steps
+    through the sorted order and a bar numbering the database's order would count `3/40` then `37/40` on
+    the next press. Three call sites had to stop treating a `groups` index as a modal position — the
+    `G` modal's opening cursor and the three places that reopen it after creating, editing or deleting a
+    group — which is a bug this change surfaces rather than creates; they now convert through
+    `group_manager_position` / `clamp_group_position`, and the clamp is against `group_count()` (the walk
+    order's length) rather than `groups.len()`, so the cursor is no longer pulled off the virtual row by
+    one. A manual move (`K`/`J`) is **refused** while a sort is active, with the message naming the key
+    that clears it: `reorder_groups` writes the database order, which is exactly what the view is not
+    showing;
+  - **tests.** `group_sort_tests` pins the cycle (a ring that visits each mode once), `Original` as the
+    database order *including* an unpinned `Default`, case-insensitive name sort with the pin, stable
+    size sort with the pin, the `[`/`]` walk following the sorted order with the inverse holding at every
+    position, and the virtual entry staying first in every mode;
+    `the_zapret_control_separates_the_tier_from_the_traffic` walks all four header states and ends on the
+    reported lie — an engine row still saying `Running` over zero running exits, which must read
+    `Armed`;     `the_zapret_control_paints_its_four_states_distinctly` pins the four colour pairs; and
+    `the_modal_lists_the_stored_groups_in_the_sorted_walk_order` pins the modal's numbering against the
+    walk order with the pinned group leading; `a_tun_connection_and_an_armed_tier_coexist` is the
+    regression guard for the reported symptom — with TUN up, the virtual entry is still present, the
+    walk still counts it, and the header still reads `Armed` rather than claiming traffic;
+  - **gates, in order**: `cargo fmt --all -- --check` clean; `cargo check --workspace --all-targets
+    --all-features --locked` clean; `cargo test --workspace --locked --no-fail-fast` — 578 passed,
+    0 failed, 1 ignored (`neko-tui` lib 94); `python3 scripts/verify-static.py` 79 pass / 1 known fail
+    ("no generated build caches"). Clippy is unchanged (measured by `git stash push -- crates/`,
+    counting, `git stash pop`): `neko-tui` 28 lib warnings and `neko-control` 9, both equal to the
+    baseline at `08123cc`, so this stage adds none.
+
 ## Unreleased — iteration 15
 
 - **cut the direct host-engine track out of the tree — the recipes, the scripts, the macOS `zapretd`

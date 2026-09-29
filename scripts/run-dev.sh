@@ -48,7 +48,8 @@ case "$(uname -s)" in
 #!/bin/sh
 set -eu
 root="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
-export NEKOTUI_HOME="$root/target/dev-home"
+: "${NEKOTUI_HOME:=$root/target/dev-home}"
+export NEKOTUI_HOME
 export NEKOTUI_SING_BOX="$root/target/nekotui-tools/bin/sing-box"
 export NEKOTUI_XRAY="$root/target/nekotui-tools/bin/xray"
 exec "$root/target/debug/nekotuid" "$@"
@@ -57,7 +58,14 @@ LAUNCHER
         ;;
 esac
 
-export NEKOTUI_HOME="$root/target/dev-home"
+# `NEKOTUI_HOME` is **defaulted**, not forced. Forcing it overwrote whatever the caller had set, which
+# made the container tier's catalog unreachable from a dev run: that catalog lives in
+# `target/ctr-home` (the home the product's `zapret exit up|down|status` commands read), while this
+# launcher pinned every run to the disposable `target/dev-home` sandbox. Defaulting keeps the sandbox
+# the behaviour for anyone who does not ask for something else, and
+# `NEKOTUI_HOME=target/ctr-home just dev` now works.
+: "${NEKOTUI_HOME:=$root/target/dev-home}"
+export NEKOTUI_HOME
 export NEKOTUI_SING_BOX="$sing_box"
 export NEKOTUI_XRAY="$xray"
 export NEKOTUI_DAEMON_EXE="$launcher"

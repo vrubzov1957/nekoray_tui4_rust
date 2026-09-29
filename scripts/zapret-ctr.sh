@@ -61,6 +61,9 @@
 # Environment (all optional): NEKOTUI_CTR_RUNTIME, NEKOTUI_CTR_IMAGE, NEKOTUI_CTR_STATE,
 # NEKOTUI_CTR_TOOLS, NEKOTUI_CTR_HOME, NEKOTUI_CTR_TAG, NEKOTUI_CTR_RESOLVER,
 # NEKOTUI_CTR_RESOLVER_PORT, NEKOTUI_CTR_PROBE_IMAGE, NEKOTUI_CTR_PROBE_PEER.
+#
+# `NEKOTUI_CTR_HOME=platform` is a value rather than a path: it makes `import` write into the
+# platform's own application directories, which is the catalog an installed or packaged run reads.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -69,6 +72,25 @@ cd "$root"
 runtime=${NEKOTUI_CTR_RUNTIME:-}
 image=${NEKOTUI_CTR_IMAGE:-nekotui-zapret-exit:latest}
 home=${NEKOTUI_CTR_HOME:-target/ctr-home}
+# `platform` is the one `NEKOTUI_CTR_HOME` value that is **not** a directory: it means "the platform's
+# own application directories", i.e. run the product with `NEKOTUI_HOME` *unset* and let it resolve
+# them. It is the only way to reach the home an **installed or packaged** run reads, and it is not a
+# convenience: on macOS that home is `~/Library/Application Support/NekoTUI`, which no `NEKOTUI_HOME`
+# can name, because the variable always inserts a `data/` segment (`AppPaths::under`) while the
+# platform layout puts the catalog, the config and the state in one directory.
+#
+# The symptom of not having this was reported as "no strategies, and turning zapret on or off changes
+# nothing": `setup` wrote the catalog into `target/ctr-home`, which no run reads — not `just dev`
+# (`target/dev-home`) and not `just run-package` (the platform directories) — so the raw tier was
+# installed, armed, and empty.
+#
+# Only `import` accepts it. A build writes receipts into a state directory, and that path is the
+# product's to resolve rather than a shell script's to guess, which is the drift this file exists to
+# avoid.
+case "$home" in
+    platform) platform_paths=1 ;;
+    *) platform_paths=0 ;;
+esac
 # The state directory is the **product's** `AppPaths::zapret_ctr_dir()` — `<data dir>/zapret-ctr`,
 # which under `NEKOTUI_HOME` is `<home>/data/zapret-ctr`. It is derived from `$home` rather than
 # spelled out so that the two tiers cannot disagree about where the bundles are: a script that wrote
@@ -88,6 +110,31 @@ say() { printf '%s\n' "$*"; }
 ok() { printf 'ok       %s\n' "$*"; }
 warn() { printf 'warning  %s\n' "$*"; }
 die() { printf 'error    %s\n' "$*" >&2; exit 1; }
+
+# Refuse a command that needs a state directory while `NEKOTUI_CTR_HOME=platform` is in force.
+#
+# `build` stages a context and writes `image.stamp` under the state directory, and `doctor`/`status`
+# read that receipt; none of those paths is the script's to invent for the platform layout. Said once
+# here rather than inline in four commands.
+require_state_dir() {
+    [ "$platform_paths" = 0 ] || die "'$command' needs a state directory and NEKOTUI_CTR_HOME=platform \
+has none: pass a directory instead, or use platform mode for 'import' alone — the catalog is the one \
+thing an installed app reads out of its own home"
+}
+
+# Run a product command against this environment's home.
+#
+# In `platform` mode `NEKOTUI_HOME` is **unset** rather than set to something empty: an empty value is
+# a path, not "no home", and the product would resolve it instead of falling back to the platform's
+# application directories.
+in_home() {
+    if [ "$platform_paths" = 1 ]; then
+        unset NEKOTUI_HOME
+        cargo run -p nekotui --locked -q -- "$@"
+    else
+        NEKOTUI_HOME="$home" cargo run -p nekotui --locked -q -- "$@"
+    fi
+}
 
 # The state directory as an absolute path, which is what a bind mount needs.
 abs_state() {
@@ -243,6 +290,7 @@ probe_sharing() {
 # ---------------------------------------------------------------------------------------------
 
 cmd_doctor() {
+    require_state_dir
     say "zapret container exit — what this machine can do"
     say ""
 
@@ -380,6 +428,7 @@ digest_of() {
 }
 
 cmd_build() {
+    require_state_dir
     find_runtime
     daemon_answers || die "the $runtime daemon is not answering; run 'zapret-ctr-doctor'"
 
@@ -431,16 +480,24 @@ cmd_build() {
 # sandbox that happens to hold an active strategy should not be a precondition for starting an exit.
 # `export` and `up` read the same home, so the two cannot disagree about which catalog counts.
 #
+# `NEKOTUI_CTR_HOME=platform` writes into the **installed** app's own directories instead, which is
+# what a packaged run reads. That is the mode an end user needs: a packaged run resolves the
+# platform's application directories, so a catalog under `target/` is invisible to it — see the note
+# on `platform_paths` above for the report that produced this.
+#
 # Needs no engine and no proxy binary — importing writes the database and the asset catalog and never
 # starts a runtime — which is why this is the one command that works on a machine with no carrier.
 cmd_import() {
     source=${1:-fixtures/zapret/bat}
     tag=${NEKOTUI_CTR_TAG:-1.10.3}
-    say "converting $source into $home"
-    NEKOTUI_HOME="$home" cargo run -p nekotui --locked -q -- \
-        zapret import "$source" --assets fixtures/zapret/assets --tag "$tag"
+    if [ "$platform_paths" = 1 ]; then
+        say "converting $source into the platform's own application directories"
+    else
+        say "converting $source into $home"
+    fi
+    in_home zapret import "$source" --assets fixtures/zapret/assets --tag "$tag"
     say ""
-    NEKOTUI_HOME="$home" cargo run -p nekotui --locked -q -- zapret list
+    in_home zapret list
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -481,6 +538,7 @@ cmd_status_exits() {
 }
 
 cmd_status() {
+    require_state_dir
     find_runtime
     daemon_answers || die "the $runtime daemon is not answering"
 
@@ -504,6 +562,7 @@ cmd_status() {
 }
 
 cmd_shell() {
+    require_state_dir
     find_runtime
     name=$1
     if [ -z "$name" ]; then

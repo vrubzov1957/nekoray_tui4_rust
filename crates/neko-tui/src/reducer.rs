@@ -103,8 +103,12 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
             });
         }
         Action::GroupManager => {
+            // The modal's cursor is a position in the walk order, not a `groups` index: the sort
+            // permutes the two, and the virtual entry shifts every position by one while it is
+            // present. Opening on the index would put the cursor on a different group than the one
+            // the table is showing, which is the first thing the user would press Enter on.
             state.modal = Some(ModalState::GroupManager {
-                index: state.current_group_index().unwrap_or(0),
+                index: state.current_group_position().unwrap_or(0),
                 error: None,
             });
         }

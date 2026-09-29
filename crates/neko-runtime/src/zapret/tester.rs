@@ -166,6 +166,34 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// connection are not a problem.
 pub const PROBE_RANGE_BYTES: u32 = 64 * 1024;
 
+/// How many times an endpoint that did not answer is tried again, including the first attempt.
+///
+/// **This is the reference tester's accuracy mechanism, expressed with the tools this crate has.**
+/// `Flowseal/zapret-discord-youtube` probes every host **three times** — `--http1.1`, `--tlsv1.2` and
+/// `--tlsv1.3` — and treats a host as `OK` when **any** variant answered; its own README counts a
+/// configuration as working on that basis. The variants are not three measurements of three
+/// questions: they are three independent handshakes, and the reason there are three is that a single
+/// handshake through a desync engine is a coin flip. `--dpi-desync-fake` and `hostfakesplit` insert
+/// packets whose acceptance depends on a race with the DPI's own reassembly, so a working strategy
+/// still loses an endpoint now and then — measured here, a strategy that answered 9 of 9 in twelve
+/// consecutive runs answered 7 of 9 in the thirteenth.
+///
+/// One sample therefore answers the wrong question about one run in ten, which is exactly the class
+/// of wrong answer the user reported (`alt9` marked broken while `YouTube` loaded through it). A
+/// second attempt on the endpoints that did not answer removes most of it: an endpoint is reported
+/// `cut` only when **every** attempt was cut.
+///
+/// `reqwest` cannot pin a TLS version or an HTTP version per request, so the reference's three
+/// variants are not expressible here and a repeat of the same request is what stands in for them.
+/// That is a real divergence and it is recorded in `ADR-0051`; the statistical effect is the same,
+/// because what defeats the flakiness is the number of independent handshakes, not their variety.
+///
+/// Two rather than three because the second attempt already answers the question the first one got
+/// wrong: at a measured per-attempt failure rate near 0.1 the residual is about 1%, and a third
+/// attempt costs another full [`PROBE_TIMEOUT`] on every endpoint a blocked strategy has — which is
+/// the common case for the strategies a sweep exists to rank.
+pub const ATTEMPTS_PER_TARGET: u32 = 2;
+
 /// How many probes may be in flight at once, when the caller does not say.
 ///
 /// The reference runs every target through a runspace pool sized
@@ -197,6 +225,9 @@ pub struct ZapretTestConfig {
     pub timeout: Duration,
     /// Body bytes to request, as `Range: bytes=0-<this - 1>`.
     pub range_bytes: u32,
+    /// How many times an endpoint that did not answer is tried again, first attempt included. Zero
+    /// and one both mean "one attempt". See [`ATTEMPTS_PER_TARGET`].
+    pub attempts_per_target: u32,
     /// How many probes may be in flight at once. Zero is treated as one.
     pub max_parallel: usize,
 }
@@ -209,6 +240,7 @@ impl Default for ZapretTestConfig {
             jitter: JITTER,
             timeout: PROBE_TIMEOUT,
             range_bytes: PROBE_RANGE_BYTES,
+            attempts_per_target: ATTEMPTS_PER_TARGET,
             max_parallel: default_max_parallel(),
         }
     }
@@ -450,6 +482,18 @@ pub struct TargetProbe {
     pub status: Option<u16>,
     pub bytes: u64,
     pub elapsed_ms: u64,
+    /// How many attempts this endpoint took, first one included.
+    ///
+    /// Carried rather than left implicit because it is part of what the verdict *is*: `answered` on
+    /// the second attempt and `answered` on the first are different observations about the path, and
+    /// an endpoint reported `cut` only after every attempt failed is a stronger claim than one that
+    /// failed once. A report that showed the numbers without the attempt count would make the two
+    /// indistinguishable — see [`ATTEMPTS_PER_TARGET`].
+    ///
+    /// The `status`, `bytes` and `elapsed_ms` beside it describe the attempt that **produced the
+    /// verdict**, which is the answering one when there is one. A retried endpoint therefore reports
+    /// the time of the attempt that worked, not the time the endpoint cost.
+    pub attempts: u32,
     pub detail: Option<String>,
 }
 
@@ -726,6 +770,11 @@ impl<P: ZapretProbe> ZapretTester<P> {
     }
 
     /// Run every target's probe through `route`, at most `max_parallel` at a time, in target order.
+    ///
+    /// Each target is retried while it has not answered, up to `attempts_per_target` — see
+    /// [`ATTEMPTS_PER_TARGET`] for why a single handshake is not a measurement. The retry lives
+    /// inside one target's future rather than around the whole set, so a retry costs one endpoint's
+    /// budget and never delays the endpoints that answered.
     async fn probe_all(
         &self,
         route: ProbeRoute,
@@ -738,7 +787,43 @@ impl<P: ZapretProbe> ZapretTester<P> {
         // be able to cause.
         let parallel = self.config.max_parallel.max(1);
         let targets = self.config.targets.clone();
-        let mut stream = futures_util::stream::iter(targets.into_iter().map(|target| async move {
+        let mut stream = futures_util::stream::iter(
+            targets
+                .into_iter()
+                .map(|target| async move { self.probe_target(target, route, cancellation).await }),
+        )
+        .buffered(parallel);
+        let mut probes = Vec::with_capacity(self.config.targets.len());
+        while let Some(probe) = stream.next().await {
+            if let Some(probe) = probe {
+                probes.push(probe);
+            }
+        }
+        probes
+    }
+
+    /// Probe one target, retrying while it has not answered.
+    ///
+    /// `None` means the run was cancelled before an attempt was issued, which is the same answer
+    /// [`Self::probe_all`] gave before retries existed: a probe that never ran is not a probe that
+    /// failed, and the caller drops it from the report rather than inventing a verdict for it.
+    ///
+    /// The loop stops at the **first** attempt that answered, so a healthy endpoint costs exactly one
+    /// request and the extra budget is spent only where a verdict was at risk. A machine-level
+    /// failure (`Dns`, `Connect`) is retried too, and that is deliberate: the rule is "an endpoint
+    /// that did not answer is tried again", and carving out exceptions would make the retry a
+    /// judgement about *why* it did not answer — a judgement the classification deliberately refuses
+    /// to make where it cannot (see [`classify_transport_error`]). Retrying costs one budget; it
+    /// cannot turn a failure into a success, because only an answered response is an answer.
+    async fn probe_target(
+        &self,
+        target: TestTarget,
+        route: ProbeRoute,
+        cancellation: &CancellationToken,
+    ) -> Option<TargetProbe> {
+        let attempts = self.config.attempts_per_target.max(1);
+        let mut line = None;
+        for attempt in 1..=attempts {
             if cancellation.is_cancelled() {
                 return None;
             }
@@ -751,16 +836,13 @@ impl<P: ZapretProbe> ZapretTester<P> {
                     self.config.timeout,
                 )
                 .await;
-            Some(into_target_probe(target, &response))
-        }))
-        .buffered(parallel);
-        let mut probes = Vec::with_capacity(self.config.targets.len());
-        while let Some(probe) = stream.next().await {
-            if let Some(probe) = probe {
-                probes.push(probe);
+            let answered = classify(&response) == ProbeOutcome::Answered;
+            line = Some(into_target_probe(target, &response, attempt));
+            if answered {
+                break;
             }
         }
-        probes
+        line
     }
 
     /// Sleep for the jitter delay. `false` means the run was cancelled while waiting.
@@ -790,13 +872,14 @@ fn cancelled(id: ZapretStrategyId) -> ZapretTestReport {
 }
 
 /// Turn a raw response into a report line.
-fn into_target_probe(target: TestTarget, response: &ProbeResponse) -> TargetProbe {
+fn into_target_probe(target: TestTarget, response: &ProbeResponse, attempts: u32) -> TargetProbe {
     TargetProbe {
         target,
         outcome: classify(response),
         status: response.status,
         bytes: response.bytes,
         elapsed_ms: u64::try_from(response.elapsed.as_millis()).unwrap_or(u64::MAX),
+        attempts,
         detail: response
             .failure
             .as_ref()
@@ -832,6 +915,22 @@ fn jitter_delay(jitter: Duration) -> Duration {
 // The real probe
 // =============================================================================================
 
+/// The TLS stack this build's probe uses, named for a report.
+///
+/// Three constants rather than one string because the name is a fact about the *build*, and a report
+/// that named the wrong stack would be the kind of claim ADR-0037 keeps out of this subsystem: a user
+/// comparing two strategies is entitled to know which client produced the numbers, and the whole
+/// reason `ADR-0050` swapped the backend is that the client decides the answer on the desynced path.
+/// `reqwest` is configured with `native-tls` (`Cargo.toml`), so the stack is the platform's — the
+/// same family `curl` uses on each platform.
+const PLATFORM_TLS_DESCRIPTION: &str = if cfg!(target_os = "macos") {
+    "platform TLS client (SecureTransport), HTTP/1.1"
+} else if cfg!(target_os = "windows") {
+    "platform TLS client (SChannel), HTTP/1.1"
+} else {
+    "platform TLS client (OpenSSL), HTTP/1.1"
+};
+
 /// The HTTPS probe a real run uses.
 #[derive(Debug, Clone)]
 pub struct HttpsProbe {
@@ -843,12 +942,21 @@ pub struct HttpsProbe {
 impl HttpsProbe {
     /// What a real probe is, in one line, for a report that has to be read honestly.
     ///
-    /// The TLS stack is named because it is load-bearing and not visible from a report: the desync
-    /// a raw-tier strategy applies is tuned against a browser's `ClientHello`, and a client whose
-    /// handshake differs can be blocked where a browser is not. A verdict from this probe is a
-    /// verdict about *this* client, and saying so is cheaper than letting a user conclude that the
-    /// strategy is broken. See `docs/architecture/zapret-open-work.md` §3.1.
-    pub const DESCRIPTION: &'static str = "rustls TLS client, HTTP/1.1";
+    /// The TLS stack is named because it is load-bearing and not visible from a report: the desync a
+    /// raw-tier strategy applies is tuned against a browser's `ClientHello`, and a client whose
+    /// handshake differs can be blocked where a browser is not. That is not a theoretical concern —
+    /// it is the defect `ADR-0050` closes, and it was measured twice on this machine. A probe built
+    /// on `rustls` reported `www.youtube.com`, `youtu.be` and `redirector.googlevideo.com` as `cut`
+    /// on **every** run of a strategy that answers all nine endpoints through the same exit with
+    /// `curl`, with `python ssl` and with the platform stack; the desync (`hostfakesplit`) finds the
+    /// hostname in the `ClientHello` and cuts at it, and the cut it makes is not the cut a `rustls`
+    /// `ClientHello` needs.
+    ///
+    /// A verdict from this probe is therefore a verdict about *this* client as well as about the
+    /// path, and naming the client is cheaper than letting a user conclude that the strategy is
+    /// broken. See `docs/architecture/zapret-open-work.md` §3.1 (now resolved) and
+    /// `docs/zapret-dev-runbook.md`.
+    pub const DESCRIPTION: &'static str = PLATFORM_TLS_DESCRIPTION;
 
     /// Build the probe.
     ///
@@ -900,15 +1008,21 @@ impl HttpsProbe {
 ///   exit carries both halves of the probe's traffic — the name resolution and the connection — and
 ///   a route that proxied only `https` would leave the DNS query on the host. See
 ///   [`ProbeRoute::proxy_url`] for why the scheme is `socks5h`.
-/// * a bounded redirect policy. Following redirects is fine (a target may legitimately answer
-///   `301`), but an unbounded chain would turn one probe into an unbounded number of requests.
+/// * a **refusal to follow redirects**. A `3xx` is a complete response, so it already proves the
+///   thing this tester exists to establish, and following it would make one endpoint's verdict a
+///   claim about *another* host's path. That is not hypothetical: `https://youtu.be` answers `303`
+///   with `location: https://www.youtube.com/?feature=youtu.be`, so a following probe reported the
+///   `youtube-short` row from `www.youtube.com`'s path — the same path `youtube-web` already
+///   measures, counted twice, and reported as `cut` whenever the redirect target was cut even though
+///   `youtu.be` itself had answered. The reference tester does not follow redirects either: it runs
+///   `curl` without `-L`. The `Location` header is still reachable from the report through `status`.
 ///
 /// There is deliberately **no `connect_timeout`**; see [`PROBE_TIMEOUT`] for the measurement that
 /// decided it.
 fn build_client(proxy: Option<String>) -> Result<reqwest::Client, PublicError> {
     let mut builder = reqwest::Client::builder()
         .no_proxy()
-        .redirect(reqwest::redirect::Policy::limited(3));
+        .redirect(reqwest::redirect::Policy::none());
     if let Some(proxy) = proxy {
         let configured = reqwest::Proxy::all(&proxy).map_err(|error| {
             PublicError::new(
@@ -1217,7 +1331,57 @@ mod tests {
         }
     }
 
+    /// A probe that cuts its first `failures` attempts and answers every attempt after them.
+    ///
+    /// Global rather than per-URL because every retry test runs one target at a time
+    /// (`max_parallel: 1`), which makes the call count the attempt index and keeps the tests free of
+    /// a second source of ordering to reason about.
+    struct FlakyProbe {
+        failures: usize,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FlakyProbe {
+        fn new(failures: usize) -> Self {
+            Self {
+                failures,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    // The same silence, for the same reason, as `ScriptedProbe`'s impl.
+    #[allow(clippy::unused_async_trait_impl)]
+    impl ZapretProbe for FlakyProbe {
+        async fn probe(
+            &self,
+            _route: ProbeRoute,
+            _url: &str,
+            _range_bytes: u32,
+            _timeout: Duration,
+        ) -> ProbeResponse {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if call <= self.failures {
+                ProbeResponse::failed(
+                    ProbeFailureKind::Cut,
+                    "the middlebox won this handshake",
+                    Duration::from_millis(1),
+                )
+            } else {
+                answered()
+            }
+        }
+    }
+
     fn config(targets: usize) -> ZapretTestConfig {
+        config_with_attempts(targets, 1)
+    }
+
+    fn config_with_attempts(targets: usize, attempts: u32) -> ZapretTestConfig {
         ZapretTestConfig {
             targets: MVP_TARGETS.iter().take(targets).copied().collect(),
             min_interval_per_strategy: MIN_INTERVAL_PER_STRATEGY,
@@ -1226,6 +1390,10 @@ mod tests {
             jitter: Duration::ZERO,
             timeout: Duration::from_millis(50),
             range_bytes: 1024,
+            // One attempt unless a test says otherwise. Retrying is real behaviour and it changes
+            // how many times a scripted probe is consulted, so the tests that are not about retries
+            // opt out of it and the retry has its own tests below.
+            attempts_per_target: attempts,
             // One at a time unless a test says otherwise, so a scripted probe's scripted order is
             // the order the probes are issued in. Concurrency is exercised deliberately by
             // `probes_run_concurrently_up_to_the_configured_limit`.
@@ -1270,6 +1438,7 @@ mod tests {
             status: None,
             bytes: 0,
             elapsed_ms: 1,
+            attempts: 1,
             detail: None,
         };
         assert_eq!(
@@ -1374,6 +1543,81 @@ mod tests {
                 .await
                 .from_cache
         );
+        assert_eq!(tester.probe.calls(), 1);
+    }
+
+    /// The retry: an endpoint that did not answer is tried again, and the report says how many
+    /// attempts the verdict took.
+    ///
+    /// This is the defect the retry exists for. A desync engine wins a handshake by a race, so a
+    /// strategy that works can lose an endpoint once; reporting that single loss as `cut` is how a
+    /// working strategy came to be marked broken. The attempt count is on the line because
+    /// `answered` on the second attempt is a different observation from `answered` on the first.
+    #[tokio::test]
+    async fn an_endpoint_that_failed_once_is_retried_and_the_report_counts_the_attempts() {
+        let probe = FlakyProbe::new(1);
+        let mut tester = ZapretTester::new(probe, config_with_attempts(1, 2));
+
+        let report = tester
+            .test(
+                ZapretStrategyId::new(),
+                ProbeRoute::Host,
+                &CancellationToken::new(),
+            )
+            .await;
+
+        assert_eq!(
+            report.outcome,
+            TestOutcome::Reachable,
+            "the second attempt answered, so the strategy works"
+        );
+        assert_eq!(report.probes[0].outcome, ProbeOutcome::Answered);
+        assert_eq!(report.probes[0].attempts, 2);
+        assert_eq!(tester.probe.calls(), 2);
+    }
+
+    /// An endpoint that fails **every** attempt is still a `cut`, and the attempt count is the
+    /// configured bound — the retry is a bound, not a loop that runs until something answers.
+    #[tokio::test]
+    async fn an_endpoint_that_fails_every_attempt_is_cut_at_the_configured_bound() {
+        let probe = FlakyProbe::new(usize::MAX);
+        let mut tester = ZapretTester::new(probe, config_with_attempts(1, 3));
+
+        let report = tester
+            .test(
+                ZapretStrategyId::new(),
+                ProbeRoute::Host,
+                &CancellationToken::new(),
+            )
+            .await;
+
+        assert_eq!(report.outcome, TestOutcome::Unreachable);
+        assert_eq!(report.probes[0].outcome, ProbeOutcome::Cut);
+        assert_eq!(report.probes[0].attempts, 3);
+        assert_eq!(
+            tester.probe.calls(),
+            3,
+            "the bound is the bound: not one attempt more"
+        );
+    }
+
+    /// A healthy endpoint costs exactly one attempt, so the retry adds no load to a working path —
+    /// which is the whole reason it is spent only where a verdict was at risk.
+    #[tokio::test]
+    async fn an_endpoint_that_answered_is_not_retried() {
+        let probe = FlakyProbe::new(0);
+        let mut tester = ZapretTester::new(probe, config_with_attempts(1, 3));
+
+        let report = tester
+            .test(
+                ZapretStrategyId::new(),
+                ProbeRoute::Host,
+                &CancellationToken::new(),
+            )
+            .await;
+
+        assert_eq!(report.probes[0].outcome, ProbeOutcome::Answered);
+        assert_eq!(report.probes[0].attempts, 1);
         assert_eq!(tester.probe.calls(), 1);
     }
 
@@ -1545,6 +1789,7 @@ mod tests {
                 status: None,
                 bytes: 0,
                 elapsed_ms: 5000,
+                attempts: 1,
                 detail: None,
             })
             .collect();
@@ -1575,6 +1820,7 @@ mod tests {
                     status: None,
                     bytes: 0,
                     elapsed_ms: 1,
+                    attempts: 1,
                     detail: None,
                 })
                 .collect(),
@@ -1743,6 +1989,10 @@ mod tests {
         assert_eq!(config.jitter, Duration::from_secs(5));
         assert_eq!(config.range_bytes, 64 * 1024);
         assert_eq!(config.timeout, Duration::from_secs(5));
+        // The retry is part of the measurement's definition, not a tuning knob with no default: a
+        // configuration that quietly went back to one attempt would put the single-handshake
+        // misreport back, which is the defect `ADR-0051` closes.
+        assert_eq!(config.attempts_per_target, 2);
         let groups: Vec<&str> = config.targets.iter().map(|target| target.group).collect();
         assert!(groups.contains(&"YouTube"));
         assert!(groups.contains(&"Discord"));

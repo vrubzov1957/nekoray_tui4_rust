@@ -107,11 +107,27 @@ packaged non-interactive self-check.
 
 A staged bundle starts with an **empty catalog**: `just zapret-ctr-import` writes the container
 tier's own home (`target/ctr-home`), which a packaged run deliberately does not read, so a first
-`just run-package` reports `catalog empty` and `z` shows no strategies. Filling the catalog a
-packaged run reads is the product's own import:
+`just run-package` reports `catalog empty` and `z` shows no strategies. `just zapret-ctr-setup` does
+**not** change that either — it prepares the container tier's sandbox, not the app's home — so the
+flow `package-macos` → `zapret-ctr-setup` → `run-package` is complete except for the strategies, and
+the empty list reads as "zapret is broken" rather than as a missing import.
+
+Filling the catalog a packaged run reads is `just zapret-ctr-import-app`, which runs the product's
+import with `NEKOTUI_HOME` **unset** so it lands in the platform's own application directories:
 
 ```sh
 just package                    # stage the bundle (no raw-tier engine — ADR-0031)
+just zapret-ctr-import-app      # import the corpus into the app's own home
+```
+
+The import is additive — it writes the strategy rows, the `zapret` group and the asset catalog and
+touches no other table — so it is safe against an installation that already holds servers. The image
+needs no equivalent step, because a docker image is global to the daemon and the product probes it
+with `image inspect` rather than looking for a receipt in the app's home. For an installed release
+with no checkout, the same thing by hand is the product command with no `NEKOTUI_HOME` in the
+environment:
+
+```sh
 nekotui zapret import fixtures/zapret/bat --assets fixtures/zapret/assets --tag 1.10.3
 ```
 

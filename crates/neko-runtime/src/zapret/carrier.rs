@@ -58,6 +58,10 @@ pub const LIST_FORMAT: &str = concat!(
     r#"\t{{.Label "nekotui.zapret.strategy"}}"#,
     r#"\t{{.Label "nekotui.zapret.queue"}}"#,
     r#"\t{{.Label "nekotui.zapret.lan"}}"#,
+    // Before `.Status`, because [`exit::parse_records`] reads positionally and `.Status` is the one
+    // field it takes as a trailing remainder: anything appended after it would be swallowed into the
+    // status string rather than parsed.
+    r#"\t{{.Label "nekotui.zapret.role"}}"#,
     r#"\t{{.Status}}"#,
 );
 
@@ -150,6 +154,12 @@ pub struct ExitRun<'a> {
     /// this machine can reach. Turning it on is an explicit act the user performs (`shift+-`), and the
     /// label records it so `exit status` can report it back.
     pub share_lan: bool,
+    /// Why this exit exists — a channel, or an instrument a measurement started.
+    ///
+    /// A field of the run rather than of the container, because only the caller knows: `exit up` is
+    /// the user's channel and a test's route is the tester's instrument, and they are the same
+    /// `docker run` otherwise. See [`exit::ZapretExitRole`].
+    pub role: exit::ZapretExitRole,
 }
 
 impl ExitRun<'_> {
@@ -174,6 +184,9 @@ impl ExitRun<'_> {
             // Written as `1`/`0` rather than only when on, so the fact is explicit on every exit and
             // a reader never has to infer "no label" as "loopback".
             format!("{}={}", exit::LABEL_LAN, u8::from(self.share_lan)),
+            // Always written, including for a channel, so that "no label" stays a fact about an
+            // older container rather than a value this build might mean anything by.
+            format!("{}={}", exit::LABEL_ROLE, self.role.as_str()),
         ]
     }
 }
@@ -477,6 +490,7 @@ mod tests {
             exit::LABEL_STRATEGY,
             exit::LABEL_QUEUE,
             exit::LABEL_LAN,
+            exit::LABEL_ROLE,
         ] {
             assert!(
                 LIST_FORMAT.contains(label),
@@ -485,9 +499,9 @@ mod tests {
         }
         assert!(LIST_FORMAT.contains("{{.Names}}"));
         assert!(LIST_FORMAT.contains("{{.Status}}"));
-        // Five tabs, so six fields: the parser reads positionally and a missing separator would
+        // Six tabs, so seven fields: the parser reads positionally and a missing separator would
         // silently shift every column.
-        assert_eq!(LIST_FORMAT.matches(r"\t").count(), 5);
+        assert_eq!(LIST_FORMAT.matches(r"\t").count(), 6);
     }
 
     #[test]
@@ -511,6 +525,7 @@ mod tests {
             assets_dir: Path::new("/tmp/bundle/assets"),
             resolver: "1.1.1.1",
             share_lan: false,
+            role: exit::ZapretExitRole::Transport,
         };
         let labels = spec.labels();
         assert!(labels.contains(&format!("{}=1", exit::LABEL_MARK)));
@@ -518,6 +533,35 @@ mod tests {
         assert!(labels.contains(&format!("{}={}", exit::LABEL_PORT, 2081)));
         assert!(labels.contains(&format!("{}={}", exit::LABEL_QUEUE, exit::QUEUE)));
         assert!(labels.contains(&format!("{}=0", exit::LABEL_LAN)));
+        assert!(labels.contains(&format!("{}=transport", exit::LABEL_ROLE)));
+    }
+
+    #[test]
+    fn a_probe_exit_writes_the_probe_role_and_a_channel_the_transport_one() {
+        // The label is the only thing that survives the container: a probe exit and a channel are the
+        // same `docker run`, so if the role were not written here the list would report a test's
+        // instrument as a channel a user can route through.
+        let mut spec = ExitRun {
+            name: exit::container_name(2081),
+            host_port: 2081,
+            container_port: exit::CONTAINER_SOCKS_PORT,
+            strategy: "general-alt9",
+            queue: exit::QUEUE,
+            bundle_dir: Path::new("/tmp/bundle"),
+            assets_dir: Path::new("/tmp/bundle/assets"),
+            resolver: "1.1.1.1",
+            share_lan: false,
+            role: exit::ZapretExitRole::Transport,
+        };
+        assert!(
+            spec.labels()
+                .contains(&format!("{}=transport", exit::LABEL_ROLE))
+        );
+        spec.role = exit::ZapretExitRole::Probe;
+        assert!(
+            spec.labels()
+                .contains(&format!("{}=probe", exit::LABEL_ROLE))
+        );
     }
 
     #[test]
