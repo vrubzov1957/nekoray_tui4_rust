@@ -199,6 +199,7 @@ impl RuntimeManager {
                                         &mut aux,
                                         &mut zapret,
                                         &current,
+                                        &paths,
                                     )
                                     .await;
                                 if let Ok(snapshot) = &result {
@@ -338,6 +339,13 @@ impl RuntimeManager {
                                 tracing::warn!(code=?error.code, message=%error.message, "runtime health poll failed");
                             }
                         }
+                        // The TUN can leave through this path as well — `detect_runtime_exit` stops it
+                        // when the connection it bridges is gone — so the bypass is reconciled after
+                        // it, not only where the plan is applied. The call is a no-op until something
+                        // it watches has changed; see `sync_container_bypass`.
+                        if let Err(error) = sync_container_bypass(tun.is_some(), &paths) {
+                            tracing::warn!(code=?error.code, message=%error.message, "the container-router bypass is not in force");
+                        }
                     }
                 }
             }
@@ -349,6 +357,7 @@ impl RuntimeManager {
                 &mut aux,
                 &mut zapret,
                 &current,
+                &paths,
             )
             .await;
             let _ = journal_tx.send(Vec::new());
@@ -1309,6 +1318,16 @@ async fn apply(
     .await
     .err();
 
+    // The container-router bypass is reconciled here, on the fast path, so the rule is in the kernel
+    // before the snapshot that reports the TUN as ready goes out. A failure is logged and not
+    // returned: the TUN the user asked for is up and working, and the cost of a missing rule is an
+    // exit whose traffic takes the tunnel — the behaviour before `ADR-0055` — not a broken tunnel.
+    if tun_error.is_none()
+        && let Err(error) = sync_container_bypass(tun.is_some(), &paths)
+    {
+        tracing::warn!(code=?error.code, message=%error.message, "the container-router bypass is not in force");
+    }
+
     let connections = desired
         .connections
         .iter()
@@ -1631,6 +1650,139 @@ async fn apply_slot(
     }
 }
 
+/// What the last container-router reconcile saw.
+///
+/// Process-wide rather than threaded through the loop, because the thing being watched is: there is
+/// one packet-filter anchor per host, one TUN slot per process, and the question "has anything that
+/// could change the answer changed?" is the same question wherever it is asked. Keeping it here is
+/// also what lets [`apply`] reconcile on the fast path — before the TUN is published as ready —
+/// without [`apply`] growing a parameter it would otherwise not need.
+#[derive(Debug)]
+struct BypassWatch {
+    tun_up: bool,
+    /// The container routers as `interface=network` pairs, joined. A string rather than a set because
+    /// the only question asked of it is equality.
+    routers: String,
+}
+
+static BYPASS_WATCH: std::sync::Mutex<BypassWatch> = std::sync::Mutex::new(BypassWatch {
+    tun_up: false,
+    routers: String::new(),
+});
+
+/// Bring the container-router bypass into line with the machine and the TUN plane (`ADR-0055`).
+///
+/// # Why a reconcile rather than a start/stop pair
+///
+/// The TUN slot is stopped from four places — a plan that no longer has one, a replacement, a
+/// detected process exit, and the shutdown path — and a rule whose removal is wired into only some of
+/// them is a rule that outlives the plane it was written for. So the question asked here is the
+/// *state*, and every caller may ask it as often as it likes.
+///
+/// # Why it is cheap to ask often
+///
+/// Two things can change the answer: whether the TUN is up, and which container routers exist. A TUN
+/// started before the container runtime has no bridge to name, so the rule cannot be built yet — and
+/// the machine that fixes that is the one where the runtime appears later, which no transition of the
+/// TUN's own would notice. Watching both is what makes the retry unnecessary to schedule: the health
+/// tick asks, the answer is "nothing changed" until something has, and the moment the bridge appears
+/// the rule is written. Without that guard a TUN whose runtime never starts would run `pfctl` twice a
+/// second for as long as it was up.
+///
+/// # Errors
+///
+/// Whatever the packet filter reports. The caller logs it and carries on: a rule that could not be
+/// installed means a tunnel-captured exit, which is the behaviour this product had before any of this
+/// and is strictly better than refusing to run the TUN the user asked for.
+fn sync_container_bypass(tun_running: bool, paths: &AppPaths) -> Result<(), PublicError> {
+    use crate::singbox::bypass;
+    if bypass::mechanism() != bypass::BypassMechanism::PacketFilterRoute {
+        return Ok(());
+    }
+    let routers = neko_platform::net::container_router_networks()
+        .iter()
+        .map(|router| format!("{}={}", router.interface, router.network()))
+        .collect::<Vec<_>>()
+        .join(",");
+    {
+        let watch = BYPASS_WATCH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if watch.tun_up == tun_running && watch.routers == routers {
+            return Ok(());
+        }
+    }
+
+    let commands =
+        neko_platform::elevation::tun_bypass_commands(bypass::ANCHOR, &paths.runtime_dir)?;
+    if !tun_running {
+        // Nothing to route: the anchor is cleared even if this process does not believe it installed
+        // one, because the belief is about *this* run and the anchor outlives it. A rule left behind
+        // would keep the machine's container traffic off its own TUN after the TUN is gone, which is
+        // invisible until someone notices their containers are not using the tunnel they started.
+        run_step(&commands.flush, "clear the container-router bypass")?;
+        bypass::set_packet_filter_installed(false);
+    } else {
+        let Some(document) = bypass::packet_filter_document() else {
+            // A TUN with no container router to keep out of it. Not an error and deliberately not
+            // recorded in the watch: the answer is "nothing to do *yet*", and the retry that matters
+            // is the one that runs when the runtime appears — which the router set in the watch is
+            // exactly what detects.
+            return Ok(());
+        };
+        std::fs::write(&commands.document, &document).map_err(|error| {
+            PublicError::new(
+                ErrorCode::IoError,
+                "cannot write the container-router bypass rules",
+            )
+            .detail(error.to_string())
+        })?;
+        // Flush before load. A rule from a previous run names a gateway and a subnet set that were
+        // true then, and loading over it would leave whichever lines the new document does not happen
+        // to repeat.
+        run_step(&commands.flush, "clear the container-router bypass")?;
+        run_step(&commands.load, "install the container-router bypass")?;
+        bypass::set_packet_filter_installed(true);
+    }
+
+    // Recorded only after the work succeeded, so a step that failed is asked again by the next caller
+    // rather than being remembered as done. `stop_all` relies on this: it reconciles after the TUN is
+    // down, and it must still try if the health tick's attempt is the one that failed.
+    let mut watch = BYPASS_WATCH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    watch.tun_up = tun_running;
+    watch.routers = routers;
+    Ok(())
+}
+
+/// Run one privileged step to completion, reporting the step's own stderr when it fails.
+///
+/// Blocking on purpose: both callers are already on paths that wait for a subprocess (the TUN's own
+/// authorization is blocking too), the commands are `pfctl` and a `chown`, and making them async
+/// would buy nothing but a spawn per call.
+fn run_step(
+    command: &neko_platform::elevation::ElevatedCommand,
+    what: &str,
+) -> Result<(), PublicError> {
+    let output = std::process::Command::new(&command.program)
+        .args(&command.args)
+        .envs(&command.env)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| {
+            PublicError::new(ErrorCode::ExternalProcessFailed, format!("cannot {what}"))
+                .detail(error.to_string())
+        })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(
+        PublicError::new(ErrorCode::ExternalProcessFailed, format!("{what} failed"))
+            .detail(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn detect_runtime_exit(
     owner: RuntimeOwner,
@@ -1779,6 +1931,7 @@ async fn stop_all(
     aux: &mut Option<RunningSlot>,
     zapret: &mut Option<ZapretEngineSlot<HostEngine>>,
     current: &RuntimeSnapshot,
+    paths: &AppPaths,
 ) -> Result<RuntimeSnapshot, PublicError> {
     // The raw-tier engine is stopped first: it is the only plane that keeps capturing packets after
     // everything else is down, so leaving it for last would keep the packet path diverted for as long
@@ -1788,6 +1941,13 @@ async fn stop_all(
     }
     if let Some(slot) = tun.take() {
         slot.stop().await?;
+    }
+    // After the TUN is down and before the process can end: the anchor outlives this process, so a
+    // rule left in it would keep the machine's container traffic off a TUN that is no longer there.
+    // A failure is not fatal to the shutdown — the rule is harmless without the tunnel, and refusing
+    // to stop because a packet filter said no would be the worse outcome.
+    if let Err(error) = sync_container_bypass(false, paths) {
+        tracing::warn!(code=?error.code, message=%error.message, "the container-router bypass was not cleared");
     }
     if let Some(slot) = aux.take() {
         slot.stop().await?;

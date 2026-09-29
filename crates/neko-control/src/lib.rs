@@ -13,10 +13,11 @@ pub mod subscription_service;
 pub use app::{AppService, AppServiceConfig};
 pub use event_hub::EventSubscription;
 
-// The one runtime fact the interface has to be able to state for itself. A TUN that captures the
+// The runtime facts the interface has to be able to state for itself. A TUN that captures the
 // container's traffic makes an exit a tunnel path rather than a strategy path, and the surface that
-// reports exits is the `m` window — so it needs the answer without depending on `neko-runtime`.
-pub use neko_runtime::singbox::edge_bypass_is_effective;
+// reports exits is the `m` window — so it needs both the answer (`is_in_force`) and, when the answer
+// is no, which mechanism this platform has, without depending on `neko-runtime` itself.
+pub use neko_runtime::singbox::{BypassMechanism, is_in_force, mechanism};
 
 pub mod runtime_recovery;
 pub mod zapret;

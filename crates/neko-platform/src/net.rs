@@ -238,6 +238,160 @@ pub fn container_router_interfaces() -> Vec<String> {
     names
 }
 
+/// A container runtime's host-side network, as the host itself is numbered on it.
+///
+/// The name is not enough for a packet filter. A rule that keeps the container router's traffic out of
+/// a tunnel has to say **whose** traffic, and on the host that is the *virtual machine's* address
+/// arriving on this interface — not the container's, which the runtime has already translated away by
+/// the time the host sees a packet. So the address and the prefix travel with the name, and
+/// [`Self::network`] renders the one form a `from` clause takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerRouter {
+    /// The interface's name, as the operating system spells it (`bridge100`, `docker0`).
+    pub interface: String,
+    /// The host's own IPv4 address on that network.
+    pub address: Ipv4Addr,
+    /// The length of the interface's prefix.
+    pub prefix_len: u8,
+}
+
+impl ContainerRouter {
+    /// The network in CIDR form, which is what a packet filter's `from` clause wants.
+    ///
+    /// The host's own address rather than the masked network address, deliberately: a packet filter
+    /// normalises a host/prefix pair itself, and masking here would be this module inventing a second
+    /// opinion about what the interface's network is.
+    #[must_use]
+    pub fn network(&self) -> String {
+        format!("{}/{}", self.address, self.prefix_len)
+    }
+}
+
+/// The host-side container-runtime networks, each with the host's own address on it.
+///
+/// The address-carrying counterpart of [`container_router_interfaces`], and the same enumeration and
+/// the same name rule — a second list here would be a second answer to "which interfaces are a
+/// container runtime's", and the two would drift. An interface with no IPv4 address is skipped
+/// rather than reported with a placeholder: a rule naming `0.0.0.0/0` as a *source* would redirect
+/// the whole internet.
+#[must_use]
+pub fn container_router_networks() -> Vec<ContainerRouter> {
+    let mut networks = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|interface| match &interface.addr {
+            IfAddr::V4(v4) if is_container_router(&interface.name) && !v4.ip.is_unspecified() => {
+                Some(ContainerRouter {
+                    interface: interface.name.clone(),
+                    address: v4.ip,
+                    prefix_len: v4.prefixlen,
+                })
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    networks.sort_by(|left, right| left.interface.cmp(&right.interface));
+    networks.dedup_by(|left, right| left.interface == right.interface);
+    networks
+}
+
+/// Every network this machine holds an IPv4 address on, in CIDR form, sorted and deduplicated.
+///
+/// The destinations reachable without a router — and therefore the ones a rule that redirects traffic
+/// to a *gateway* has to leave alone. It is the whole interface list rather than a selection on
+/// purpose: the question is "is this destination already on a network this machine is on", and any
+/// selection would be a second opinion about that. A rule that answered it wrongly would send a
+/// machine's traffic for its own local networks out to its router and back, or worse, into a tunnel.
+#[must_use]
+pub fn host_networks() -> Vec<String> {
+    let mut networks = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|interface| match &interface.addr {
+            IfAddr::V4(v4) if !v4.ip.is_unspecified() => {
+                Some(format!("{}/{}", v4.ip, v4.prefixlen))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    networks.sort_unstable();
+    networks.dedup();
+    networks
+}
+
+/// The next hop of the machine's IPv4 default route, if the platform will say.
+///
+/// `None` is a normal answer and callers must treat it as one: a machine with no default route has no
+/// gateway, and a platform this module has no reader for has no answer. It is deliberately not an
+/// error — the caller decides whether the mechanism it is building can do without the value.
+///
+/// # Why the platform's own table rather than a socket
+///
+/// There is no socket option that returns a gateway: a connected datagram socket reports the local
+/// *address* the kernel would use, not the next hop it would use to get there. So the answer is read
+/// from the routing table, and the reading is a pure function of its text — [`gateway_from_netstat`]
+/// and [`gateway_from_proc_net_route`] — so the parsing is a test rather than a comment.
+#[must_use]
+pub fn default_gateway_v4() -> Option<Ipv4Addr> {
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("/usr/sbin/netstat")
+            .args(["-rn", "-f", "inet"])
+            .output()
+            .ok()?;
+        gateway_from_netstat(&String::from_utf8_lossy(&output.stdout))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/net/route").ok()?;
+        gateway_from_proc_net_route(&text)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        // Windows: the next hop lives in the routing table behind `Get-NetRoute`, and the product has
+        // no reader for it. Said as `None` rather than guessed, because a wrong gateway in a
+        // `route-to` rule sends a machine's container traffic to a host that is not its router.
+        None
+    }
+}
+
+/// The IPv4 default route's gateway, read out of `netstat -rn -f inet` (macOS).
+///
+/// The first `default` row whose second column is an address. The second column is *not* always one:
+/// a virtual machine's bridge contributes `default link#22 …`, and a `link#` spelling is a route
+/// bound to an interface rather than a next hop, so it is skipped rather than parsed into a wrong
+/// answer.
+#[must_use]
+pub fn gateway_from_netstat(output: &str) -> Option<Ipv4Addr> {
+    output.lines().find_map(|line| {
+        let mut columns = line.split_whitespace();
+        if columns.next() != Some("default") {
+            return None;
+        }
+        columns.next()?.parse().ok()
+    })
+}
+
+/// The IPv4 default route's gateway, read out of `/proc/net/route` (Linux).
+///
+/// The kernel writes the gateway in hexadecimal, little-endian, so `0103A8C0` is `192.168.3.1`. A row
+/// whose destination is `00000000` is the default route. A gateway of `00000000` is a link-scope
+/// route with no next hop — an interface route, not a gateway — and is skipped for the same reason
+/// macOS's `link#` rows are.
+#[must_use]
+pub fn gateway_from_proc_net_route(text: &str) -> Option<Ipv4Addr> {
+    text.lines().skip(1).find_map(|line| {
+        let mut columns = line.split_whitespace();
+        let _interface = columns.next()?;
+        if columns.next()? != "00000000" {
+            return None;
+        }
+        let raw = u32::from_str_radix(columns.next()?, 16).ok()?;
+        let address = Ipv4Addr::from(raw.to_le_bytes());
+        (address != Ipv4Addr::UNSPECIFIED).then_some(address)
+    })
+}
+
 /// The ranking key, smallest wins. Documented as a tuple because the order *is* the policy.
 ///
 /// 1. The interface the default route leaves through, when that interface survived the filter — the
@@ -468,5 +622,104 @@ mod tests {
             "sorted and deduplicated: {interfaces:?}"
         );
         assert!(interfaces.iter().all(|name| is_container_router(name)));
+    }
+
+    /// The gateway reading, against the table this machine actually printed.
+    ///
+    /// The `default link#22 …` row is not decoration: it is what a Colima virtual machine's bridge
+    /// contributes, it comes **first** in the table, and a reader that took the first `default` row
+    /// without checking that its second column is an address would answer `None` on the machine this
+    /// rule exists for.
+    #[test]
+    fn the_gateway_is_read_past_a_link_scoped_default() {
+        let table = "\
+Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            192.168.3.1        UGScg                 en0
+default            link#22            UCSIg           bridge100      !
+1                  172.19.0.1         UGSc                utun4
+";
+        assert_eq!(
+            gateway_from_netstat(table),
+            Some("192.168.3.1".parse().unwrap())
+        );
+    }
+
+    /// A table with only link-scoped defaults has no gateway, and says so rather than inventing one.
+    ///
+    /// This is the state a machine is in when its only `default` row belongs to a virtual machine's
+    /// bridge. `None` is what makes the caller refuse to build the rule, which is the safe half of the
+    /// pair: a `route-to` naming the wrong next hop sends a machine's container traffic nowhere.
+    #[test]
+    fn a_table_of_link_scoped_defaults_has_no_gateway() {
+        let table = "\
+default            link#22            UCSIg           bridge100      !
+default            link#11            UCSIg           bridge0
+";
+        assert_eq!(gateway_from_netstat(table), None);
+        assert_eq!(gateway_from_netstat(""), None);
+        assert_eq!(gateway_from_netstat("Destination Gateway Flags\n"), None);
+    }
+
+    /// The Linux reading, including the byte order the kernel writes.
+    ///
+    /// `0103A8C0` little-endian is `192.168.3.1`. The row order is the kernel's, and the second row
+    /// carries the `00000000` destination that makes it the default.
+    #[test]
+    fn the_gateway_is_read_from_the_linux_route_table() {
+        let table = "\
+Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
+eth0\t00000000\t0103A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0
+eth0\t0003A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
+";
+        assert_eq!(
+            gateway_from_proc_net_route(table),
+            Some("192.168.3.1".parse().unwrap())
+        );
+    }
+
+    /// A default route with no next hop is an interface route, not a gateway.
+    ///
+    /// The kernel writes `00000000` for both the destination and the gateway on a link-scope default,
+    /// and returning `0.0.0.0` as a next hop would produce a rule that routes to nowhere.
+    #[test]
+    fn a_link_scoped_default_is_not_a_gateway_on_linux() {
+        let table = "\
+Iface\tDestination\tGateway \tFlags
+tun0\t00000000\t00000000\t0001
+";
+        assert_eq!(gateway_from_proc_net_route(table), None);
+        assert_eq!(gateway_from_proc_net_route("Iface\tDestination\n"), None);
+    }
+
+    /// The CIDR form keeps the host's own address, because a packet filter normalises it itself.
+    ///
+    /// Asserted as a literal so that a future edit which masks the address fails here: the interface
+    /// this rule is built for is `192.168.64.1/24`, and `192.168.64.0/24` would be this module
+    /// deciding what the interface's network is rather than reporting what it is numbered on.
+    #[test]
+    fn the_container_router_network_is_a_host_prefix_pair() {
+        let router = ContainerRouter {
+            interface: "bridge100".to_owned(),
+            address: "192.168.64.1".parse().unwrap(),
+            prefix_len: 24,
+        };
+        assert_eq!(router.network(), "192.168.64.1/24");
+    }
+
+    /// The enumeration is infallible and never reports an unspecified address as a source.
+    #[test]
+    fn asking_for_the_container_router_networks_is_infallible() {
+        let networks = container_router_networks();
+        assert!(
+            networks
+                .windows(2)
+                .all(|pair| pair[0].interface < pair[1].interface)
+        );
+        assert!(networks.iter().all(
+            |router| !router.address.is_unspecified() && is_container_router(&router.interface)
+        ));
     }
 }

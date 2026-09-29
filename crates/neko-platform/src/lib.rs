@@ -12,6 +12,7 @@ pub mod process;
 pub mod service;
 pub mod system_proxy;
 pub mod transfer;
+pub mod tun_bypass;
 // DEPRECATED (ADR-0044, removed from the tree's active path): the macOS `zapretd` launchd daemon.
 // The raw tier's engine is a Linux container exit now, so nothing on a strategy's path needs the
 // daemon's system paths, its job steps or its status. The module file is kept beside this as

@@ -1,0 +1,18 @@
+[package]
+name = "nekotui-helper"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+# Deliberately two dependencies and no `neko-platform`. This binary is installed root-owned and
+# setuid (ADR-0056), so every crate linked into it is code that runs as root on someone else's
+# machine. `neko-platform` reads configuration, opens databases and resolves user directories — none
+# of which this helper does — and the validation it would contribute is thirty lines that are
+# written out below instead.
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true

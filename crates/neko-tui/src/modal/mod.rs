@@ -255,15 +255,19 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             // A TUN that captures the container's traffic turns an exit into a tunnel path: the host's
             // TUN terminates the connection, so the desync the container applied to it stops at the
             // tunnel and the traffic is carried by the connection instead of by the strategy
-            // (`neko_runtime::singbox::bypass`). Where the platform cannot keep the container out of
-            // the capture, the rows say so — a running exit that is steering nothing is exactly the
-            // claim `ADR-0037` and `ADR-0052` forbid this interface to make.
-            let exits_captured = !neko_control::edge_bypass_is_effective()
-                && crate::state::runtime_slot_ready(&state.runtime, neko_domain::RuntimeSlot::Tun);
+            // (`neko_runtime::singbox::bypass`). Where the mechanism that would keep the container out
+            // of the capture is not in force, the rows say so — a running exit that is steering nothing
+            // is exactly the claim `ADR-0037` and `ADR-0052` forbid this interface to make. The reason
+            // is named rather than reduced to a boolean, because "this platform has no mechanism" and
+            // "the mechanism is there and did not take effect" are different things to go and fix.
+            let capture_reason = exit_capture_reason(crate::state::runtime_slot_ready(
+                &state.runtime,
+                neko_domain::RuntimeSlot::Tun,
+            ));
             let exits = state
                 .zapret_exits
                 .as_ref()
-                .map(|status| zapret_exit_rows(status, lan_ip, exits_captured));
+                .map(|status| zapret_exit_rows(status, lan_ip, capture_reason.is_some()));
             // Three distinct states, kept distinct: not read yet, read and empty, and read with
             // rows. Collapsing the first into the second would have this window claim "no exits" on
             // a machine whose container daemon is simply stopped — which is the one reading a user
@@ -271,10 +275,11 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             let exit_block = match (&exits, state.zapret_exits.as_ref().and_then(|status| status.guidance.as_deref())) {
                 (Some(rows), _) if !rows.is_empty() => format!(
                     "\n{rows}{}",
-                    if exits_captured {
-                        "\nthe TUN captures these exits: the desync stops at the tunnel, so what leaves is the connection's traffic"
-                    } else {
-                        ""
+                    match capture_reason {
+                        Some(reason) => format!(
+                            "\nthe TUN captures these exits ({reason}): the desync stops at the tunnel, so what leaves is the connection's traffic"
+                        ),
+                        None => String::new(),
                     }
                 ),
                 (Some(_), Some(guidance)) => format!("\n(no exits) {guidance}"),
@@ -517,6 +522,39 @@ fn slot_designation(state: &UiState, server_id: neko_domain::ServerId) -> Option
 /// applied stops there. The strategy is running and steering nothing, which is a claim this interface
 /// must not make by omission (`ADR-0037`, `ADR-0052`). It is passed in rather than derived here
 /// because the answer is a property of the platform and the TUN plane, not of the exit.
+/// Why a running exit's traffic is entering the TUN, or `None` when it is not.
+///
+/// The question is asked in two halves and both are needed. The **TUN plane** must be up: with no
+/// tunnel there is nothing to capture an exit, and an exit is direct for the trivial reason that
+/// nothing is in its way. And the **mechanism** must be in force: `neko_control::is_in_force` is the
+/// datapath's own answer, and it is `false` on a platform that has no mechanism and on a machine whose
+/// mechanism exists but did not take effect this run.
+///
+/// # Why the reason is a string and not a `bool`
+///
+/// The two ways to be captured call for different actions, and a boolean throws that away. A platform
+/// with no mechanism is a fact about the machine — nothing the user can press will change it, and the
+/// honest thing is to say so and let them decide what the exit is for. A mechanism that is present and
+/// not in force is a fact about **this run** — the rule is installed by the TUN slot, so the answer is
+/// "start the TUN again and watch it", which is a thing the user can act on. Printing one sentence for
+/// both would tell half the users to go and look for something that is not there.
+fn exit_capture_reason(tun_ready: bool) -> Option<&'static str> {
+    if !tun_ready || neko_control::is_in_force() {
+        return None;
+    }
+    Some(match neko_control::mechanism() {
+        neko_control::BypassMechanism::Unsupported => {
+            "this platform has no way to keep the container's traffic out of the TUN"
+        }
+        neko_control::BypassMechanism::PacketFilterRoute => {
+            "the packet-filter rule is not installed for this run"
+        }
+        neko_control::BypassMechanism::TunInterfaceRules => {
+            "the TUN was started without the container's interfaces excluded"
+        }
+    })
+}
+
 fn zapret_exit_rows(
     status: &neko_control::ZapretExitStatus,
     lan_ip: Option<Ipv4Addr>,

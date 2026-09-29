@@ -29,12 +29,12 @@ pub struct CompileInput {
     ///
     /// Resolved by the caller from [`super::bypass`] and passed in rather than read here, because this
     /// module is a pure function: it never enumerates interfaces and never asks what platform it is
-    /// on. **Empty is a normal value** — it is what the flag being off produces, and what a platform
-    /// that cannot express the exclusion produces — so an empty list must never be read as an error.
+    /// on. **Empty is a normal value** — it is what every platform whose mechanism is not the TUN's own
+    /// configuration produces — so an empty list must never be read as an error.
     ///
     /// The list is only ever non-empty on Linux: `sing-box` documents interface rules as Linux-only
     /// and refuses a configuration that uses them elsewhere, which is why the gate lives in
-    /// `bypass::edge_bypass_is_effective` and not here.
+    /// `bypass::tun_exclude_interfaces` and not here.
     pub tun_exclude_interfaces: Vec<String>,
 }
 

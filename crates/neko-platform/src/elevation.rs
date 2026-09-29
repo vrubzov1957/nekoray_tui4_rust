@@ -189,11 +189,37 @@ pub fn tun_command(
 
     #[cfg(target_os = "macos")]
     {
+        // The setuid helper, when it is installed, is the whole point of ADR-0056: it is root without
+        // a prompt, because the one prompt that mattered was spent installing it. This is the branch
+        // that makes "the user types a password once" true rather than "once per application run".
+        //
+        // `process_privileged` is false, and that is not an oversight. The helper *replaces itself*
+        // with the sidecar (`exec`, see `nekotui-helper`'s `run_sidecar`), so the slot's pid is a
+        // process whose **real** uid is this user's — a signal is allowed when the sender's uid
+        // matches the target's real uid, so the supervisor's ordinary `/bin/kill` reaches it. The
+        // `sudo` branch below needs `true` because there the child really is owned by another user.
+        if helper_is_privileged()
+            && let Some(helper) = helper_path()
+        {
+            return Ok(ElevatedCommand {
+                program: helper,
+                args: vec![
+                    "tun".into(),
+                    "--runtime".into(),
+                    runtime_dir.display().to_string(),
+                    "--config".into(),
+                    config.display().to_string(),
+                ],
+                env: BTreeMap::new(),
+                readiness_timeout_secs: 30,
+                process_privileged: false,
+            });
+        }
         let sudo = PathBuf::from("/usr/bin/sudo");
         if !sudo.is_file() {
             return Err(PublicError::new(
                 ErrorCode::TunAuthorizationRequired,
-                "TUN requires /usr/bin/sudo",
+                "TUN requires /usr/bin/sudo or an installed privileged helper",
             ));
         }
         // Validation/prompt is done before spawning the sidecar. The helper is fixed text and is
@@ -228,6 +254,344 @@ pub fn tun_command(
     Err(PublicError::new(
         ErrorCode::UnsupportedEnvironment,
         "TUN elevation is unsupported on this platform",
+    ))
+}
+
+/// The file name of the privileged helper, installed beside the application binary.
+///
+/// A sibling of the application rather than something found through `PATH`, for the same reason
+/// [`crate::service`] resolves the daemon that way: the product ships as a directory, and a helper
+/// taken from `PATH` would be whichever copy happens to be first there — which for a *root-owned
+/// setuid* binary is the one thing an attacker would like to choose.
+pub const HELPER_EXE: &str = "nekotui-helper";
+
+/// The privileged helper, if it is installed beside this application.
+///
+/// `None` is a normal answer — a development build, an unpacked tree, or a platform where the helper
+/// has no role — and every caller falls back to the `sudo` path it used before. The helper is an
+/// optimisation of the *prompting*, never a requirement for the operation.
+#[must_use]
+pub fn helper_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let name = if cfg!(windows) {
+        format!("{HELPER_EXE}.exe")
+    } else {
+        HELPER_EXE.to_owned()
+    };
+    let sibling = exe.with_file_name(name);
+    sibling.is_file().then_some(sibling)
+}
+
+/// Whether the helper is installed with the privilege that makes it promptless.
+///
+/// Three things, and the third is the one that is easy to forget: the file exists beside the
+/// application, it is owned by `root`, and its setuid bit is set. A helper that is root-owned but not
+/// setuid is worse than no helper at all — it looks installed, and every operation through it would
+/// run as the calling user and fail somewhere deep with an `EPERM`.
+///
+/// The bit is also what makes the answer *self-correcting across updates*: writing a new helper over
+/// the old one clears it (the kernel clears setuid on write), so a replaced binary answers `false`
+/// here and the caller offers the one-time authorization again rather than failing obscurely.
+#[cfg(unix)]
+#[must_use]
+pub fn helper_is_privileged() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    helper_path()
+        .and_then(|path| std::fs::metadata(path).ok())
+        .is_some_and(|metadata| metadata.uid() == 0 && metadata.mode() & 0o4000 != 0)
+}
+
+#[cfg(not(unix))]
+#[must_use]
+pub fn helper_is_privileged() -> bool {
+    false
+}
+
+/// The one-time commands that make the helper promptless — the only password this product asks for
+/// that it does not ask for again.
+///
+/// # What it does
+///
+/// `chown` the helper to `root` and set its setuid bit. After that the kernel, not a password cache,
+/// is what grants the helper its privilege: every later run is root without a prompt, and the lease
+/// survives the application exiting, rebooting and being replaced — until the helper binary itself is
+/// written over, at which point [`helper_is_privileged`] notices and the caller asks again.
+///
+/// # What it is not
+///
+/// It is not a privilege boundary, and `ADR-0056` says so at length. A setuid binary is only as
+/// trustworthy as the directory holding it, because replacing a root-owned file needs write access to
+/// the *directory*, not the file. In a user-writable install this makes the helper's own rules the
+/// only thing standing between a local process and root — which is why those rules are a closed verb
+/// set, a self-resolved sidecar and validated paths, and why a distribution that wants a real
+/// boundary installs to a root-owned location.
+///
+/// # An empty answer
+///
+/// `Ok(vec![])` — not an error — on a platform with no helper mechanism, and on a helper that is
+/// already installed. Both mean "there is nothing to authorize", which is the same thing to a caller
+/// that is about to run the commands.
+///
+/// # Errors
+///
+/// [`ErrorCode::NotFound`] when there is no helper beside the application,
+/// [`ErrorCode::TunAuthorizationRequired`] when there is no `sudo` or the authorization is refused.
+#[cfg(target_os = "macos")]
+pub fn helper_install_commands(runtime_dir: &Path) -> Result<Vec<ElevatedCommand>, PublicError> {
+    let helper = helper_path().ok_or_else(|| {
+        PublicError::new(
+            ErrorCode::NotFound,
+            "the privileged helper is not installed beside the application",
+        )
+    })?;
+    if helper_is_privileged() {
+        return Ok(Vec::new());
+    }
+    let commands = helper_install_commands_for(&helper)?;
+    // The prompt, after the argv is known to be buildable: asking for a password and *then*
+    // discovering that `chmod` is missing would spend the authorization on nothing.
+    authorize_macos_sudo(runtime_dir, "install the privileged helper once")?;
+    Ok(commands)
+}
+
+/// The `chown`/`chmod` pair for one helper path, with no prompt and no filesystem access.
+///
+/// Split out from [`helper_install_commands`] so that the shape of the two commands — which is the
+/// part that can be wrong in a way nobody notices — is a test rather than something only a prompted
+/// authorization could reach. A test cannot call the public function: on a machine whose `sudo`
+/// timestamp has expired it would put a password dialog on screen.
+#[cfg(target_os = "macos")]
+fn helper_install_commands_for(helper: &Path) -> Result<Vec<ElevatedCommand>, PublicError> {
+    let sudo = PathBuf::from("/usr/bin/sudo");
+    if !sudo.is_file() {
+        return Err(PublicError::new(
+            ErrorCode::TunAuthorizationRequired,
+            "the one-time authorization needs /usr/bin/sudo",
+        ));
+    }
+    // The two tools are named by absolute path rather than by name: this argv is run by `sudo`, whose
+    // `secure_path` would otherwise decide which `chmod` it means, and the point of the command is
+    // that it changes exactly one file.
+    let chown = PathBuf::from("/usr/sbin/chown");
+    let chmod = PathBuf::from("/bin/chmod");
+    for tool in [&chown, &chmod] {
+        if !tool.is_file() {
+            return Err(PublicError::new(
+                ErrorCode::UnsupportedEnvironment,
+                format!("the one-time authorization needs {}", tool.display()),
+            ));
+        }
+    }
+    let path = helper.display().to_string();
+    let make = |program: &PathBuf, args: Vec<String>| ElevatedCommand {
+        program: program.clone(),
+        args,
+        env: BTreeMap::new(),
+        readiness_timeout_secs: 15,
+        process_privileged: false,
+    };
+    Ok(vec![
+        make(
+            &sudo,
+            vec![
+                "-n".into(),
+                "--".into(),
+                chown.display().to_string(),
+                "root:wheel".into(),
+                path.clone(),
+            ],
+        ),
+        // `4755`, not `u+s`: the leading digit is the part that matters. `u+s` on a file that is
+        // already `0755` happens to give the same result, but it also *keeps* whatever the mode
+        // happened to be — so a helper that arrived `0777` would become `4777`, setuid and writable
+        // by everyone. The absolute form cannot inherit a permission it should not have.
+        make(
+            &sudo,
+            vec![
+                "-n".into(),
+                "--".into(),
+                chmod.display().to_string(),
+                "4755".into(),
+                path,
+            ],
+        ),
+    ])
+}
+
+/// A platform whose privilege model is not a setuid helper has nothing to authorize here.
+///
+/// `Ok(vec![])` rather than an error, so a caller does not have to know which platform it is on to
+/// ask the question. Linux grants the TUN its capabilities to a private copy of the sidecar — the
+/// same "authorize once" shape, reached a different way — and Windows crosses its own boundary
+/// through the per-session helper. Neither has a `chown` step to run.
+#[cfg(not(target_os = "macos"))]
+pub fn helper_install_commands(_runtime_dir: &Path) -> Result<Vec<ElevatedCommand>, PublicError> {
+    Ok(Vec::new())
+}
+
+/// The packet-filter commands that install and remove the container-router bypass rule (`ADR-0055`).
+///
+/// Three commands rather than two because **installing is two steps**: whatever the anchor holds is
+/// cleared first, so a rule left by a previous run cannot survive the one replacing it. The caller
+/// runs `flush` then `load` to install, and `flush` alone to remove.
+///
+/// The rule *text* is not here — it is built by [`crate::tun_bypass`], which knows the network stack,
+/// and written by the caller into [`Self::document`]. This type carries only the part that needs
+/// privilege, which is the same split as `net` (facts about the machine) versus this module (the
+/// right to act on them).
+#[derive(Debug, Clone)]
+pub struct TunBypassCommands {
+    /// The file the caller must write the rule document into before running [`Self::load`].
+    ///
+    /// Under the instance's own runtime directory, which is `0700` and already the home of the
+    /// private TUN configuration: a rule file is read by root, and putting it anywhere else would mean
+    /// a world-writable path root loads from.
+    pub document: PathBuf,
+    /// Clear the anchor. Safe on an anchor that does not exist, and safe to run twice.
+    pub flush: ElevatedCommand,
+    /// Load [`Self::document`] into the anchor.
+    pub load: ElevatedCommand,
+}
+
+/// Builds the packet-filter commands for the container-router bypass (`ADR-0055`).
+///
+/// # Why the anchor name is checked rather than trusted
+///
+/// It is a constant in [`crate::tun_bypass`] and a constant is not a boundary — this function is. An
+/// anchor with a space in it would become two argv entries and `pfctl` would read the second as the
+/// anchor it was told to load, so the check is here, at the point the name becomes a command, rather
+/// than in a comment asking callers to be careful.
+///
+/// # Two ways to reach the same privilege
+///
+/// When the setuid helper is installed it is used, and **no password is asked for at all** — that is
+/// the whole point of `ADR-0056`, and it is why this function does not call
+/// [`authorize_macos_sudo`] on that path. When it is not, the `sudo` path below is what runs, and the
+/// authorization is requested here rather than at the `pfctl` call because a `sudo -n` that fails
+/// would leave the rule unloaded with nothing but a log line to show for it.
+///
+/// # Errors
+///
+/// [`ErrorCode::TunAuthorizationRequired`] when there is no `sudo` and no helper, or the
+/// authorization is refused; [`ErrorCode::UnsupportedEnvironment`] when there is no `pfctl`;
+/// [`ErrorCode::InvalidArgument`] for an anchor or a directory that cannot be turned into argv.
+#[cfg(target_os = "macos")]
+pub fn tun_bypass_commands(
+    anchor: &str,
+    runtime_dir: &Path,
+) -> Result<TunBypassCommands, PublicError> {
+    let pfctl = PathBuf::from("/sbin/pfctl");
+    if !pfctl.is_file() {
+        return Err(PublicError::new(
+            ErrorCode::UnsupportedEnvironment,
+            "the container-router bypass needs /sbin/pfctl",
+        ));
+    }
+    if anchor.is_empty() || anchor.contains([' ', '\t', '\n', '\'']) {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "the packet-filter anchor name must be a single bare word",
+        ));
+    }
+    if !runtime_dir.is_absolute() {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "the runtime directory must be absolute",
+        ));
+    }
+    let document = runtime_dir.join("tun-bypass.pf.conf");
+    let command = |program: &Path, args: Vec<String>| ElevatedCommand {
+        program: program.to_path_buf(),
+        args,
+        env: BTreeMap::new(),
+        // Not a daemon: `pfctl` writes the anchor and exits. The budget is the caller's wait for a
+        // run-to-completion command, not a readiness deadline, and the anchor is written or it is not.
+        readiness_timeout_secs: 15,
+        // Neither `pfctl` nor the helper stays alive, so nothing is left to terminate through the
+        // privilege boundary.
+        process_privileged: false,
+    };
+
+    if helper_is_privileged()
+        && let Some(helper) = helper_path()
+    {
+        return Ok(TunBypassCommands {
+            flush: command(
+                &helper,
+                vec!["pf-flush".into(), "--anchor".into(), anchor.to_owned()],
+            ),
+            load: command(
+                &helper,
+                vec![
+                    "pf-load".into(),
+                    "--runtime".into(),
+                    runtime_dir.display().to_string(),
+                    "--anchor".into(),
+                    anchor.to_owned(),
+                    "--file".into(),
+                    document.display().to_string(),
+                ],
+            ),
+            document,
+        });
+    }
+
+    let sudo = PathBuf::from("/usr/bin/sudo");
+    if !sudo.is_file() {
+        return Err(PublicError::new(
+            ErrorCode::TunAuthorizationRequired,
+            "the container-router bypass needs /usr/bin/sudo or an installed privileged helper",
+        ));
+    }
+    authorize_macos_sudo(runtime_dir, "route the container traffic directly")?;
+    let pfctl = pfctl.display().to_string();
+    Ok(TunBypassCommands {
+        flush: command(
+            &sudo,
+            vec![
+                "-n".into(),
+                "--".into(),
+                pfctl.clone(),
+                "-a".into(),
+                anchor.to_owned(),
+                "-F".into(),
+                "all".into(),
+            ],
+        ),
+        load: command(
+            &sudo,
+            vec![
+                "-n".into(),
+                "--".into(),
+                pfctl,
+                "-a".into(),
+                anchor.to_owned(),
+                "-f".into(),
+                document.display().to_string(),
+            ],
+        ),
+        document,
+    })
+}
+
+/// A platform whose bypass is not the host's firewall has no packet-filter commands to build.
+///
+/// Not `cfg`-gated at the call site, for the same reason the retired daemon commands were not: the
+/// operation exists everywhere and answers here, so the caller reads the mechanism
+/// ([`crate::tun_bypass::mechanism`]) rather than the platform.
+///
+/// # Errors
+///
+/// Always [`ErrorCode::UnsupportedEnvironment`].
+#[cfg(not(target_os = "macos"))]
+pub fn tun_bypass_commands(
+    _anchor: &str,
+    _runtime_dir: &Path,
+) -> Result<TunBypassCommands, PublicError> {
+    Err(PublicError::new(
+        ErrorCode::UnsupportedEnvironment,
+        "the container-router bypass is a packet-filter mechanism, which only macOS offers; \
+         this platform keeps the traffic out of the TUN by other means",
     ))
 }
 
@@ -1020,12 +1384,17 @@ fn authorize_macos_sudo(runtime_dir: &Path, purpose: &str) -> Result<(), PublicE
     );
     fs::write(&askpass, script).map_err(io_error)?;
     fs::set_permissions(&askpass, fs::Permissions::from_mode(0o700)).map_err(io_error)?;
+    // The askpass script is removed whatever the outcome, including a failure to spawn `sudo` at all.
+    // It used to be removed only after a successful spawn, so a machine where `sudo` could not be
+    // executed — a sandbox, a hardened profile, a broken install — accumulated a copy of the script on
+    // every attempt. It is a `0700` file in a `0700` directory, so this was never a hole, but a
+    // directory that grows a file per failed run is a directory whose contents stop meaning anything.
     let status = Command::new(sudo)
         .args(["-A", "-v"])
         .env("SUDO_ASKPASS", &askpass)
-        .status()
-        .map_err(io_error)?;
+        .status();
     let _ = fs::remove_file(&askpass);
+    let status = status.map_err(io_error)?;
     if status.success() {
         start_macos_sudo_keepalive_once();
         Ok(())
@@ -1362,3 +1731,126 @@ mod macos_tests {
         }
     }
 */
+
+#[cfg(all(test, target_os = "macos"))]
+mod helper_tests {
+    use super::*;
+
+    /// The one-time authorization is `chown` **then** `chmod`, and the order is load-bearing.
+    ///
+    /// `chown` clears the setuid bit on every Unix — it is the kernel refusing to let a file's
+    /// privilege outlive a change of ownership. So a plan that set the bit first and handed the file
+    /// to root second would produce a helper that is root-owned, not setuid, and therefore refuses to
+    /// do anything: [`helper_is_privileged`] would keep saying `false` and the user would be asked for
+    /// a password on every single run, which is the exact failure this whole mechanism exists to
+    /// remove. The test pins the order rather than the individual commands for that reason.
+    #[test]
+    fn the_one_time_authorization_hands_the_file_to_root_before_it_sets_the_bit() {
+        let commands = helper_install_commands_for(Path::new("/opt/nekotui/nekotui-helper"))
+            .expect("the install commands are buildable on macOS");
+        assert_eq!(commands.len(), 2, "{commands:#?}");
+        // The tool is argv[2]: `sudo -n -- <tool> …`. It is an absolute path rather than a bare name
+        // so that `sudo`'s `secure_path` cannot decide which `chmod` this means.
+        assert_eq!(
+            commands[0].args.get(2).map(String::as_str),
+            Some("/usr/sbin/chown"),
+            "the first command must be the chown: {:#?}",
+            commands[0]
+        );
+        assert_eq!(
+            commands[1].args.get(2).map(String::as_str),
+            Some("/bin/chmod"),
+            "the second command must be the chmod: {:#?}",
+            commands[1]
+        );
+    }
+
+    /// The mode is absolute (`4755`), not relative (`u+s`), so it cannot inherit a permission the
+    /// binary should not have. A helper that arrived world-writable must not become a world-writable
+    /// setuid binary, which is what `chmod u+s` on a `0777` file would produce.
+    #[test]
+    fn the_bit_is_set_by_an_absolute_mode_not_by_u_plus_s() {
+        let commands = helper_install_commands_for(Path::new("/opt/nekotui/nekotui-helper"))
+            .expect("the install commands are buildable on macOS");
+        let chmod = &commands[1];
+        assert!(
+            chmod.args.iter().any(|arg| arg == "4755"),
+            "the mode must be absolute: {:#?}",
+            chmod.args
+        );
+        assert!(
+            !chmod.args.iter().any(|arg| arg == "u+s"),
+            "a relative mode keeps whatever the file already had: {:#?}",
+            chmod.args
+        );
+    }
+
+    /// One authorization covers both steps: `-n` on each, so the second cannot raise a second dialog.
+    /// `--` is there too, so a path that begins with a dash is still a path.
+    #[test]
+    fn the_second_step_cannot_prompt_again() {
+        let commands = helper_install_commands_for(Path::new("/opt/nekotui/nekotui-helper"))
+            .expect("the install commands are buildable on macOS");
+        for command in &commands {
+            assert_eq!(command.program, Path::new("/usr/bin/sudo"));
+            assert_eq!(command.args.first().map(String::as_str), Some("-n"));
+            assert_eq!(command.args.get(1).map(String::as_str), Some("--"));
+            // Neither step is a long-running process, so nothing is left to terminate through the
+            // privilege boundary.
+            assert!(!command.process_privileged);
+            assert!(command.env.is_empty());
+        }
+    }
+
+    /// Both commands name the helper by the path they were given, so the file that is authorized is
+    /// the file that will be run.
+    #[test]
+    fn both_steps_name_the_same_helper_path() {
+        let commands = helper_install_commands_for(Path::new("/opt/nekotui/nekotui-helper"))
+            .expect("the install commands are buildable on macOS");
+        for command in &commands {
+            assert!(
+                command
+                    .args
+                    .iter()
+                    .any(|arg| arg == "/opt/nekotui/nekotui-helper"),
+                "the helper path is missing from {:#?}",
+                command.args
+            );
+        }
+    }
+
+    /// A build with no helper beside it answers `NotFound` rather than an empty list.
+    ///
+    /// The difference matters to the caller: an empty list means "already authorized, nothing to do",
+    /// and returning that for a missing binary would have the caller report success for an
+    /// authorization that never happened — leaving the user to wonder why the prompt keeps coming back.
+    #[test]
+    fn a_missing_helper_is_a_not_found_and_not_an_empty_list() {
+        if helper_path().is_some() {
+            return;
+        }
+        let error = helper_install_commands(Path::new("/tmp")).expect_err("must refuse");
+        assert_eq!(error.code, ErrorCode::NotFound, "{error:?}");
+    }
+
+    /// The test binary is not a setuid root helper, so the answer is `false` — which is the answer
+    /// that keeps every caller on the `sudo` path until the authorization has actually been run.
+    #[test]
+    fn an_ordinary_binary_is_not_a_privileged_helper() {
+        assert!(!helper_is_privileged());
+    }
+
+    /// The sibling is looked for under the constant's own name, so a rename in one place cannot
+    /// silently stop the other from finding it.
+    #[test]
+    fn the_sibling_is_looked_for_under_the_published_name() {
+        assert_eq!(HELPER_EXE, "nekotui-helper");
+        if let Some(path) = helper_path() {
+            assert_eq!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some(HELPER_EXE)
+            );
+        }
+    }
+}

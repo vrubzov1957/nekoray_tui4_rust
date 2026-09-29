@@ -222,6 +222,24 @@ run-remote: upstreams
 
 dev: run
 
+# Ask for the password ONCE and never again: authorize the privileged helper (ADR-0056).
+#
+# The helper is the binary that runs as root so the application never has to. Without this the TUN
+# asks for a password on every launch, because `sudo`'s timestamp is the only lease it offers and
+# refreshing it is itself privileged. With it, the kernel — not a password cache — is what grants the
+# privilege, so the authorization survives quitting, rebooting and updating.
+#
+# Run it against the same installation you launch: `just helper-install` authorizes the dev build's
+# helper, and a staged bundle has its own (`dist/<platform>/nekotui helper install`).
+helper-install:
+    cargo build --locked -p nekotui-helper
+    cargo run -p nekotui --locked -- helper install
+
+# Where the helper is, and whether it is authorized — read-only, asks for nothing.
+helper-status:
+    cargo build --locked -p nekotui-helper
+    cargo run -p nekotui --locked -- helper status
+
 test:
     cargo test --workspace --locked
 

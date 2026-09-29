@@ -1591,6 +1591,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nekotui-helper"
+version = "0.1.2"
+dependencies = [
+ "anyhow",
+ "clap",
+]
+
+[[package]]
 name = "nekotui-win-helper"
 version = "0.1.2"
 dependencies = [

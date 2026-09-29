@@ -60,6 +60,17 @@ enum Command {
     /// values are paths: a path may contain a space, and `sed -n "s/^key=//p"` in `sh` reads a line
     /// like that correctly.
     Paths,
+    /// Inspect and authorize the privileged helper (`ADR-0056`).
+    ///
+    /// The helper is the binary that runs as root so this one never has to. `status` is read-only and
+    /// answers where it is and whether it is authorized; `install` is the **one-time** authorization —
+    /// it asks for the password once, spends it on `chown root` and the setuid bit, and every later
+    /// run is root without a prompt. Without it, the TUN asks for a password on every launch, because
+    /// `sudo`'s timestamp is the only lease it offers and refreshing it is itself privileged.
+    Helper {
+        #[command(subcommand)]
+        action: HelperAction,
+    },
     Migrate {
         #[arg(long)]
         from: PathBuf,
@@ -81,6 +92,14 @@ enum Command {
 }
 
 mod zapret;
+
+#[derive(Debug, Subcommand)]
+enum HelperAction {
+    /// Report where the helper is and whether it is authorized.
+    Status,
+    /// Run the one-time authorization. Asks for the password once and never again.
+    Install,
+}
 
 #[derive(Debug, Deserialize)]
 struct DaemonRecord {
@@ -118,6 +137,7 @@ async fn main() -> Result<()> {
             paths_report(&paths);
             return Ok(());
         }
+        Some(Command::Helper { action }) => return helper_command(&action, &paths),
         Some(Command::Migrate { from, dry_run }) => return migrate(&paths, &from, dry_run),
         Some(Command::Zapret { action }) => {
             return zapret::run(&paths, cfg, install_root(), action).await;
@@ -468,6 +488,77 @@ fn paths_report(paths: &AppPaths) {
     ] {
         println!("{key}={}", value.display());
     }
+}
+
+/// Report on, or perform, the one-time authorization that makes the helper promptless.
+///
+/// The command exists on every platform and answers on every platform, so a script or a user does not
+/// have to know which one they are on to ask — the same shape `install_zapret_jobs` has. Where the
+/// platform has no such mechanism the answer is `privileged=no` and an install that has nothing to
+/// run, rather than an error about a platform the caller did not choose.
+///
+/// # Why this one runs the commands itself
+///
+/// Everywhere else a privileged step is run by the coordinator, which has to keep going when one
+/// fails. Here the opposite is true: this is the one operation the user typed a password for, so a
+/// failure has to reach them as a sentence and a non-zero exit rather than a log line. It is also why
+/// the success line is re-*read* rather than assumed — `helper_is_privileged` is the same check the
+/// TUN path makes, so "it worked" here means the thing that will actually be consulted later.
+fn helper_command(action: &HelperAction, paths: &AppPaths) -> Result<()> {
+    match action {
+        HelperAction::Status => {
+            match neko_platform::elevation::helper_path() {
+                Some(path) => println!("helper={}", path.display()),
+                None => println!(
+                    "helper=missing (expected {} beside this binary)",
+                    neko_platform::elevation::HELPER_EXE
+                ),
+            }
+            println!(
+                "privileged={}",
+                yes_no(neko_platform::elevation::helper_is_privileged())
+            );
+            Ok(())
+        }
+        HelperAction::Install => {
+            let commands = neko_platform::elevation::helper_install_commands(&paths.runtime_dir)
+                .map_err(anyhow::Error::msg)?;
+            if commands.is_empty() {
+                // Either it is already authorized or this platform has no helper. Both mean the same
+                // thing to the user: there is nothing to type a password for.
+                println!(
+                    "nothing to authorize; privileged={}",
+                    yes_no(neko_platform::elevation::helper_is_privileged())
+                );
+                return Ok(());
+            }
+            for command in &commands {
+                let status = std::process::Command::new(&command.program)
+                    .args(&command.args)
+                    .envs(&command.env)
+                    .status()
+                    .with_context(|| format!("run {}", command.program.display()))?;
+                if !status.success() {
+                    return Err(anyhow::anyhow!(
+                        "{} exited with {status}",
+                        command.program.display()
+                    ));
+                }
+            }
+            let privileged = neko_platform::elevation::helper_is_privileged();
+            println!("privileged={}", yes_no(privileged));
+            if !privileged {
+                return Err(anyhow::anyhow!(
+                    "the authorization did not take effect: the helper is still not root-owned with its setuid bit"
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+const fn yes_no(value: bool) -> &'static str {
+    if value { "yes" } else { "no" }
 }
 
 fn migrate(_paths: &AppPaths, from: &Path, dry_run: bool) -> Result<()> {

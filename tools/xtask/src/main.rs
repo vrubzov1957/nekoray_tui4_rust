@@ -588,7 +588,11 @@ async fn package(target: Option<&str>) -> Result<()> {
     } else {
         ""
     };
-    for name in ["nekotui", "nekotuid"] {
+    // `nekotui-helper` is staged on every platform even though only macOS gives it work to do
+    // (ADR-0056): the bundle keeps one shape, the product resolves it as a sibling without asking
+    // which platform it is on, and a missing binary would be a failure mode that only appears on the
+    // one platform where the helper matters.
+    for name in ["nekotui", "nekotuid", "nekotui-helper"] {
         let target_build = PathBuf::from(format!("target/{target}/release/{name}{exe}"));
         let host_build = PathBuf::from(format!("target/release/{name}{exe}"));
         let actual = if target_build.exists() {

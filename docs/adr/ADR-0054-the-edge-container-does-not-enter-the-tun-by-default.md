@@ -1,7 +1,16 @@
 # ADR-0054: The edge container's traffic does not enter the TUN by default
 
-Status: Accepted
+Status: Accepted — **Decision 3 superseded by ADR-0055**, the rest stands
 Date: 2026-09-29
+
+Superseded by: **ADR-0055**. Decision 3 concluded from a measurement that macOS could not express the
+bypass. The measurement was correct; the conclusion was not, because the rule was loaded into a `pf`
+anchor that `/etc/pf.conf` never evaluates — `pfctl -a nekotui-test -s rules` prints rules back without
+proving anything reads them. The same rule under `com.apple/nekotui-tunbypass` changes the exit's egress,
+so macOS is no longer the "cannot express it" case. Decisions 1 and 2 are superseded *in form* by
+ADR-0055 (the flag is gone; the compiler's half is unchanged) and Decision 3's intent — a platform that
+cannot honour the bypass says so — is kept and generalised into `BypassMechanism`. **Read Decision 3
+below as the record of a measurement and a mistaken reading of it, not as a statement about macOS.**
 
 Amends: **ADR-0048**'s Context and one sentence of its Consequences. Its factual premise — *"The host's
 TUN route is not on that path"* — is true of the leg ADR-0048 examined and false of the other one; the

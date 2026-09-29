@@ -11,10 +11,11 @@ members = [
   "crates/neko-tui",
   "bins/nekotui",
   "bins/nekotuid",
+  "bins/nekotui-helper",
   "bins/nekotui-win-helper",
   "tools/xtask",
 ]
-default-members = ["bins/nekotui", "bins/nekotuid"]
+default-members = ["bins/nekotui", "bins/nekotuid", "bins/nekotui-helper"]
 
 [workspace.package]
 version = "0.1.2"
