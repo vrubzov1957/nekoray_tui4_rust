@@ -115,6 +115,6 @@ pub use host::HostEngine;
 pub use proxy::ProxyEngineSupervisor;
 pub use supervisor::{ZapretEngineHealth, ZapretEngineSlot, ZapretEngineSupervisor};
 pub use tester::{
-    HttpsProbe, MVP_TARGETS, ProbeOutcome, ProbeResponse, TargetProbe, TestTarget, ZapretProbe,
-    ZapretTestConfig, ZapretTestReport, ZapretTester,
+    HttpsProbe, MVP_TARGETS, ProbeOutcome, ProbeResponse, ProbeRoute, TargetProbe, TestTarget,
+    ZapretProbe, ZapretTestConfig, ZapretTestReport, ZapretTester,
 };

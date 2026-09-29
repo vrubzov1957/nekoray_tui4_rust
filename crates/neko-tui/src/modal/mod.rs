@@ -11,6 +11,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
+use std::net::Ipv4Addr;
 
 pub fn render(frame: &mut Frame, state: &UiState) {
     let Some(modal) = &state.modal else {
@@ -179,10 +180,19 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             )).block(block.title(title)).wrap(Wrap { trim: false }), area);
         }
         ModalState::Connections { flows, error } => {
+            // The machine's own LAN address, shown once at the top and substituted into every
+            // LAN-shared row below. A listener published on `0.0.0.0` has no dialable address of its
+            // own, so `0.0.0.0:2081` is what the listener carries and never what a user should type;
+            // this is the fact that turns the former into the latter.
+            let lan_ip = neko_platform::net::local_ipv4();
+            let lan_line = match lan_ip {
+                Some(ip) => format!("This machine on the LAN: {ip}  (another device points here)"),
+                None => "This machine's LAN address could not be determined; LAN-shared rows show a local endpoint".to_owned(),
+            };
             let slots = state.runtime.applied.connections.iter()
                 .filter(|connection| state.effective_connection(connection.server_id).is_some())
                 .map(|c| format!(
-                    "{} {} · {}{}", if c.primary { "PRIMARY" } else { "AUX" }, c.server_id, c.socks_addr, if c.share_lan { " · LAN" } else { "" }
+                    "{} {} · {}{}", if c.primary { "PRIMARY" } else { "AUX" }, c.server_id, dialable(&c.socks_addr, lan_ip), if c.share_lan { " · LAN" } else { "" }
                 )).collect::<Vec<_>>().join("\n");
             // The zapret exits belong in this list because they *are* AUX channels: a strategy is a
             // way out of the machine, and a way out of the machine that only some traffic takes is
@@ -191,7 +201,10 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             // and it is the one address-shaped thing an exit legitimately has. It is not the *remote*
             // address a server row carries: an exit's traffic leaves through its own container, so
             // there is no remote endpoint to name and printing one would be the lie.
-            let exits = state.zapret_exits.as_ref().map(zapret_exit_rows);
+            let exits = state
+                .zapret_exits
+                .as_ref()
+                .map(|status| zapret_exit_rows(status, lan_ip));
             // Three distinct states, kept distinct: not read yet, read and empty, and read with
             // rows. Collapsing the first into the second would have this window claim "no exits" on
             // a machine whose container daemon is simply stopped — which is the one reading a user
@@ -210,7 +223,7 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             }).collect::<Vec<_>>().join("\n");
             let error_line = error.as_deref().map_or(String::new(), |value| format!("\nController: {value}\n"));
             let body = format!(
-                "Runtime slots / AUX channels:\n{}{}\n{}\nLive sing-box flows (refresh 1s):\n{}\n\nr refresh · Esc close",
+                "{lan_line}\n\nRuntime slots / AUX channels:\n{}{}\n{}\nLive sing-box flows (refresh 1s):\n{}\n\nr refresh · Esc close",
                 if slots.is_empty() { "(none)" } else { &slots }, exit_block, error_line, if live.is_empty() { "(none)" } else { &live }
             );
             frame.render_widget(Paragraph::new(body).block(block.title(" Active connections / live flows ")).wrap(Wrap { trim: false }), area);
@@ -229,6 +242,19 @@ pub fn render(frame: &mut Frame, state: &UiState) {
                     "{strategy} is a zapret strategy, and a zapret exit is AUX-only: it can never be the Primary connection.\n\nThe Primary is what everything points at, so making one depend on a container would take the whole machine down with it — and `Enter` promoting an AUX member is one keystroke away (ADR-0042 decision 1).\n\nTo start or stop it, use the AUX keys on this row:\n\n  +          start it, on the next free local port\n  shift+<n>  start it, pinned to the n-th exit port\n  +          again stops it\n\nThe exit is published on a loopback port — `127.0.0.1:<port>` — and that is the address a SOCKS client is pointed at. `m` lists the running exits with their endpoints.\n\nEsc closes this message."
                 ))
                 .block(block.title(" A zapret strategy cannot be Primary "))
+                .wrap(Wrap { trim: false }),
+                area,
+            );
+        }
+        ModalState::ZapretEngineUnavailable { message } => {
+            // The one message this subsystem owes at the moment it cannot do anything: what is wrong
+            // and which commands bring the ecosystem back. A table of strategies is not the place to
+            // say "none of these can start", because every row looks startable.
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "{message}\n\nThe strategies are listed, but none can start until the container router is back.\n\nEnter / Esc closes this message; `z` turns the raw tier off."
+                ))
+                .block(block.title(" The container router is unavailable "))
                 .wrap(Wrap { trim: false }),
                 area,
             );
@@ -336,7 +362,7 @@ fn wrapped_line_count(text: &str, width: u16) -> u16 {
 /// address-shaped column a *server* row carries — the remote host:port — would be a lie here. What it
 /// does have is a **local listener**, and that is what this row prints. The two were once conflated
 /// and the row showed only the bare port, on the reasoning that any address here would be invented;
-/// the user's answer was that a bare `12081` is not something a client can be pointed at, and they are
+/// the user's answer was that a bare `2081` is not something a client can be pointed at, and they are
 /// right — `127.0.0.1` is not invented, it is the address the port is actually published on.
 ///
 /// Two shapes are handled rather than assumed away. A container can carry no port label, in which
@@ -344,12 +370,12 @@ fn wrapped_line_count(text: &str, width: u16) -> u16 {
 /// 1080, which is inside its netns and unreachable from the host. And a container can be stopped, in
 /// which case the runtime's own status word is appended — a row that looked identical whether or not
 /// the exit was running would make the list useless at exactly the moment it matters.
-fn zapret_exit_rows(status: &neko_control::ZapretExitStatus) -> String {
+fn zapret_exit_rows(status: &neko_control::ZapretExitStatus, lan_ip: Option<Ipv4Addr>) -> String {
     status
         .exits
         .iter()
         .map(|row| {
-            let endpoint = row.endpoint().unwrap_or_else(|| "—".to_owned());
+            let endpoint = row.dial_endpoint(lan_ip).unwrap_or_else(|| "—".to_owned());
             let strategy = row.strategy.clone().unwrap_or_else(|| row.name.clone());
             let note = if row.running {
                 String::new()
@@ -362,14 +388,30 @@ fn zapret_exit_rows(status: &neko_control::ZapretExitStatus) -> String {
         .join("\n")
 }
 
+/// The address to print for a connection, substituting the machine's LAN address for the wildcard.
+///
+/// A LAN-shared runtime listener is bound on `0.0.0.0`, and `0.0.0.0:<port>` is a bind address, not
+/// something a user can dial from another machine. When the LAN address is known it takes the
+/// wildcard's place; when it is not, the wildcard is printed as-is rather than fabricated, because a
+/// wrong address is worse than an obviously-unresolved one.
+fn dialable(addr: &std::net::SocketAddr, lan_ip: Option<Ipv4Addr>) -> String {
+    if addr.ip().is_unspecified()
+        && let Some(ip) = lan_ip
+    {
+        return format!("{ip}:{}", addr.port());
+    }
+    addr.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{wrapped_line_count, zapret_exit_rows};
+    use std::net::Ipv4Addr;
 
     /// The exit rows say the local endpoint and the strategy, and nothing else.
     ///
     /// The contract the user named, pinned twice over: the row must carry the **dialable** string —
-    /// `127.0.0.1:12081`, not a bare port, because a bare port is not something a client can be given —
+    /// `127.0.0.1:2081`, not a bare port, because a bare port is not something a client can be given —
     /// and it must not grow a *remote* address, which is the thing this list was asked not to show and
     /// the thing an exit genuinely does not have.
     #[test]
@@ -381,33 +423,36 @@ mod tests {
             image_present: true,
             exits: vec![
                 neko_control::ZapretExitRow {
-                    name: "nekotui-zapret-exit-12081".into(),
-                    host_port: Some(12081),
+                    name: "nekotui-zapret-exit-2081".into(),
+                    host_port: Some(2081),
                     strategy: Some("alt9".into()),
+                    share_lan: false,
                     running: true,
                     state: "running".into(),
                 },
                 neko_control::ZapretExitRow {
-                    name: "nekotui-zapret-exit-12082".into(),
-                    host_port: Some(12082),
+                    name: "nekotui-zapret-exit-2082".into(),
+                    host_port: Some(2082),
                     strategy: Some("alt11".into()),
+                    share_lan: false,
                     running: false,
                     state: "exited".into(),
                 },
                 neko_control::ZapretExitRow {
-                    name: "nekotui-zapret-exit-12083".into(),
+                    name: "nekotui-zapret-exit-2083".into(),
                     host_port: None,
                     strategy: Some("alt12".into()),
+                    share_lan: false,
                     running: true,
                     state: "running".into(),
                 },
             ],
             guidance: None,
         };
-        let rows = zapret_exit_rows(&status);
+        let rows = zapret_exit_rows(&status, None);
         assert_eq!(
             rows,
-            "AUX 127.0.0.1:12081 → alt9\nAUX 127.0.0.1:12082 → alt11 · exited\nAUX — → alt12"
+            "AUX 127.0.0.1:2081 → alt9\nAUX 127.0.0.1:2082 → alt11 · exited\nAUX — → alt12"
         );
         assert!(
             !rows.contains("1080"),
@@ -418,6 +463,35 @@ mod tests {
             !rows.contains(":443") && !rows.contains("://"),
             "the row names a loopback listener, never a remote endpoint"
         );
+    }
+
+    /// A LAN-shared exit prints the machine's real address, not the wildcard it is bound on.
+    ///
+    /// The container's `-p 0.0.0.0:<port>:1080` is a bind address; the string a user pastes into a
+    /// client on another machine is `<lan_ip>:<port>`. This is the substitution the `m` window makes,
+    /// and it is the whole reason the LAN address is displayed at the top of that window.
+    #[test]
+    fn a_lan_shared_exit_names_the_machines_address() {
+        let status = neko_control::ZapretExitStatus {
+            runtime: Some("docker".into()),
+            daemon: true,
+            image: "nekotui-zapret-exit:latest".into(),
+            image_present: true,
+            exits: vec![neko_control::ZapretExitRow {
+                name: "nekotui-zapret-exit-2081".into(),
+                host_port: Some(2081),
+                strategy: Some("alt9".into()),
+                share_lan: true,
+                running: true,
+                state: "running".into(),
+            }],
+            guidance: None,
+        };
+        let rows = zapret_exit_rows(&status, Some(Ipv4Addr::new(192, 168, 1, 44)));
+        assert_eq!(rows, "AUX 192.168.1.44:2081 → alt9");
+        // Without a discovered address the loopback endpoint is printed rather than the wildcard.
+        let rows = zapret_exit_rows(&status, None);
+        assert_eq!(rows, "AUX 127.0.0.1:2081 → alt9");
     }
 
     #[test]

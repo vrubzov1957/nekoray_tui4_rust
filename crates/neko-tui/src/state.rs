@@ -53,6 +53,26 @@ pub enum FlashSeverity {
     Error,
 }
 
+/// What the header's `Zapret` control says about the raw tier, which decides its colour.
+///
+/// Three states rather than the `bool` it used to be, because the container placement separated
+/// "on" from "serving". Before ADR-0044 the tier *was* one host process, so "enabled" and "an engine
+/// is running" were the same fact and a lit control told the truth. Now the tier can be enabled while
+/// the container router it needs has gone away — the user quit Docker between two sessions, or its
+/// daemon stopped — and that is a state the user has to act on: the strategies are listed and none of
+/// them can start. Painting it the same purple as a working tier would be the claim ADR-0037 forbids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZapretControl {
+    /// The tier is off. The control keeps its ordinary inactive colour.
+    Off,
+    /// The tier is on and the container router is available — or its availability is not yet known
+    /// this session, in which case purple is the honest default rather than a red that would cry wolf.
+    On,
+    /// The tier is on but the container router is **known** unavailable. Red, because a lit control
+    /// that cannot do anything is the failure the user reported.
+    Lost,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrafficConnectionMeta {
     pub server_id: ServerId,
@@ -299,6 +319,15 @@ pub enum ModalState {
     /// pressed key in the interface, and a strategy row looks exactly like a server row.
     ZapretAuxOnly {
         strategy: String,
+    },
+    /// Opening the `Zapret` view found the container router unable to serve.
+    ///
+    /// The strategy list is a view over a placement, and a placement that has gone away is not
+    /// something a table of rows can say: the rows would look startable and none of them would start.
+    /// The modal names the state and the commands that bring the ecosystem back, which is what the
+    /// user has to do next — the one moment this subsystem owes an instruction rather than a status.
+    ZapretEngineUnavailable {
+        message: String,
     },
     ImportPreview {
         token: String,
@@ -838,6 +867,67 @@ impl UiState {
             .and_then(|row| row.host_port)
     }
 
+    /// The exit row a strategy's name matches, when the list has been read.
+    ///
+    /// The same name-matching limit [`Self::zapret_exit_port`] documents, and the same reason: an
+    /// exit carries its strategy's **name** in a container label. Split out so the `C` column and the
+    /// LAN state read one lookup rather than two copies of the same `find`.
+    #[must_use]
+    pub fn zapret_exit_row(&self, strategy: &str) -> Option<&neko_control::ZapretExitRow> {
+        self.zapret_exits
+            .as_ref()?
+            .exits
+            .iter()
+            .find(|row| row.strategy.as_deref() == Some(strategy))
+    }
+
+    /// Whether `strategy` is connected as an AUX channel right now.
+    ///
+    /// "Connected" means an exit is *running* and publishing a port: a stopped container the runtime
+    /// still lists is not a channel anything can reach, and a row with no port label names no
+    /// listener. The distinction matters because the marker is the only per-row statement the table
+    /// makes about the machine, and drawing it from "a container exists" is the claim ADR-0037's rule
+    /// is about.
+    #[must_use]
+    pub fn zapret_exit_connected(&self, strategy: &str) -> bool {
+        self.zapret_exit_row(strategy)
+            .is_some_and(|row| row.running && row.host_port.is_some())
+    }
+
+    /// The `C` column's marker for `strategy`: `=` shared to the LAN, `-` connected, blank otherwise.
+    ///
+    /// The server table's convention, applied to strategies: `-` is an AUX channel that only this
+    /// machine can reach, `=` is the same channel opened to the network. A strategy has no `*` state
+    /// because it can never be the Primary (ADR-0042 decision 1).
+    #[must_use]
+    pub fn zapret_exit_marker(&self, strategy: &str) -> &'static str {
+        match self.zapret_exit_row(strategy) {
+            Some(row) if row.running && row.host_port.is_some() && row.share_lan => "=",
+            Some(row) if row.running && row.host_port.is_some() => "-",
+            _ => " ",
+        }
+    }
+
+    /// Whether `strategy` is connected *and* shared to the LAN — `shift+-`'s current state.
+    #[must_use]
+    pub fn zapret_exit_shared(&self, strategy: &str) -> bool {
+        self.zapret_exit_row(strategy)
+            .is_some_and(|row| row.running && row.host_port.is_some() && row.share_lan)
+    }
+
+    /// Whether the container-router subsystem can serve, as far as the last check knows.
+    ///
+    /// `None` means "not checked yet this session", which is deliberately distinct from `Some(false)`:
+    /// a session that has not asked must not paint the raw tier's control red (task 5), and a session
+    /// that asked and got a refusal must. The sources are the same readiness the arming path verifies,
+    /// so the control and the arming refusal cannot disagree.
+    #[must_use]
+    pub fn zapret_router_available(&self) -> Option<bool> {
+        self.zapret_exits
+            .as_ref()
+            .map(neko_control::ZapretExitStatus::ready)
+    }
+
     /// Whether the embedded runtime owns a plane that has to be torn down before the process exits.
     ///
     /// Wider than [`Self::effective_connection_count`]: that counts *proxy connections*, and the raw
@@ -847,6 +937,23 @@ impl UiState {
     #[must_use]
     pub fn runtime_owns_live_plane(&self) -> bool {
         self.effective_connection_count() > 0 || self.tun_active() || self.zapret_active()
+    }
+
+    /// What the header's `Zapret` control should say, and therefore what colour it is.
+    ///
+    /// `Off` when the tier is off; `Lost` only when it is on *and* the last check found the container
+    /// router unable to serve. Availability that has never been checked is `On`, deliberately: a
+    /// session that has not asked must not paint a false alarm, and the check is what turns it red
+    /// (see `enter_zapret_view`'s asynchronous probe, and the periodic one behind it).
+    #[must_use]
+    pub fn zapret_control(&self) -> ZapretControl {
+        if !self.zapret_enabled() {
+            return ZapretControl::Off;
+        }
+        if self.zapret_router_available() == Some(false) {
+            return ZapretControl::Lost;
+        }
+        ZapretControl::On
     }
 
     /// The strategy the `z` toggle would activate: the `Zapret` view's cursor when it is current,
@@ -1318,6 +1425,7 @@ mod armed_tier_tests {
                 name: format!("nekotui-zapret-exit-{number}"),
                 host_port: port,
                 strategy: strategy.map(str::to_owned),
+                share_lan: false,
                 running: port.is_some(),
                 state: "Up 2 minutes".to_owned(),
             }
@@ -1335,14 +1443,14 @@ mod armed_tier_tests {
             image: "nekotui-zapret-exit".to_owned(),
             image_present: true,
             exits: vec![
-                row(Some("general"), Some(12081)),
+                row(Some("general"), Some(2081)),
                 row(Some("alt9"), None),
-                row(None, Some(12083)),
+                row(None, Some(2083)),
             ],
             guidance: None,
         });
 
-        assert_eq!(state.zapret_exit_port("general"), Some(12081));
+        assert_eq!(state.zapret_exit_port("general"), Some(2081));
         assert_eq!(
             state.zapret_exit_port("alt9"),
             None,
@@ -1675,18 +1783,20 @@ mod group_view_tests {
             image_present: true,
             exits: vec![
                 neko_control::ZapretExitRow {
-                    name: "nekotui-zapret-exit-12081".into(),
-                    host_port: Some(12081),
+                    name: "nekotui-zapret-exit-2081".into(),
+                    host_port: Some(2081),
                     strategy: Some("alt9".into()),
+                    share_lan: false,
                     running: true,
                     state: "running".into(),
                 },
                 // A container whose port label is missing: it exists, but it names no port, so it
                 // must not answer the question.
                 neko_control::ZapretExitRow {
-                    name: "nekotui-zapret-exit-12082".into(),
+                    name: "nekotui-zapret-exit-2082".into(),
                     host_port: None,
                     strategy: Some("alt11".into()),
+                    share_lan: false,
                     running: false,
                     state: "exited".into(),
                 },
@@ -1694,7 +1804,7 @@ mod group_view_tests {
             guidance: None,
         });
 
-        assert_eq!(state.zapret_exit_port("alt9"), Some(12081));
+        assert_eq!(state.zapret_exit_port("alt9"), Some(2081));
         assert_eq!(
             state.zapret_exit_port("alt11"),
             None,

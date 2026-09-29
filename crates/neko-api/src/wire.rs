@@ -140,7 +140,7 @@ pub struct OperationAction {
 /// same way. Switching strategies is this one call rather than a stop followed by a start.
 ///
 /// `port` is the exit's published port, and it is `Option` rather than defaulted so that "let nekotui
-/// choose" and "put it on 12084" are different requests on the wire rather than the same one with a
+/// choose" and "put it on 2082" are different requests on the wire rather than the same one with a
 /// magic value. Absent means choose, which is what every caller before the TUI's pinned slots sent —
 /// hence `serde(default)`, which keeps an older client's payload valid.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -200,12 +200,31 @@ pub const ZAPRET_EXIT_PATH: &str = "/v1/zapret/exit";
 /// exit — all, a port, a strategy — do not fit a path segment, and because the response is the list
 /// of containers that actually went rather than the state that remains.
 pub const ZAPRET_EXIT_DOWN_PATH: &str = "/v1/zapret/exit/down";
+/// Turn an exit's LAN sharing on or off.
+///
+/// Its own route rather than a field on [`ZAPRET_ENABLE_PATH`] because it is not an activation: the
+/// exit has to be running already, and the only thing that changes is which interface its published
+/// port is reachable on. The container is re-created on the same port to change a publish mapping, so
+/// it is a write, but it is not a *choice of strategy* — folding it into `enable` would make an
+/// older client's payload mean two things.
+pub const ZAPRET_EXIT_LAN_PATH: &str = "/v1/zapret/exit/lan";
 
 /// Which exits to stop. Carried as a request body rather than a query parameter so the three cases
 /// share one shape, exactly as [`neko_control::ZapretExitTarget`] does.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ZapretExitDown {
     pub target: neko_control::ZapretExitTarget,
+}
+
+/// The payload for [`ZAPRET_EXIT_LAN_PATH`]: which strategy's exit, and the state it should be in.
+///
+/// The state is explicit rather than a toggle, because the TUI knows which way a `shift+-` press
+/// should go from the exit list it just read: a server that *toggled* would invert whatever the
+/// backend remembered, which can differ from what the user is looking at if the list is stale.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ZapretExitLan {
+    pub selector: String,
+    pub lan: bool,
 }
 
 #[cfg(test)]
@@ -270,12 +289,12 @@ mod tests {
 
         let pinned = ZapretEnable {
             selector: "alt9".into(),
-            port: Some(12081),
+            port: Some(2081),
         };
         let json = serde_json::to_string(&pinned).expect("serialize");
-        assert_eq!(json, r#"{"selector":"alt9","port":12081}"#);
+        assert_eq!(json, r#"{"selector":"alt9","port":2081}"#);
         let back: ZapretEnable = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(back.port, Some(12081));
+        assert_eq!(back.port, Some(2081));
     }
 
     /// The catalog is the payload the TUI's strategy list is built from, so its round trip is the

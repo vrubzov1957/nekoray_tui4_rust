@@ -1,7 +1,7 @@
 use crate::{
     action::{Action, BINDINGS},
     effects, layout, modal,
-    state::{FlashSeverity, FocusPanel, GraphMode, UiState},
+    state::{FlashSeverity, FocusPanel, GraphMode, UiState, ZapretControl},
     table, theme, traffic,
 };
 use neko_domain::{OperationKind, OperationState};
@@ -218,10 +218,11 @@ enum ControlKind {
     /// An installed-state readout (`Service`, `Engine`). Its text follows the header mode colour,
     /// because it describes how the mode is being served rather than which mode is selected.
     Status,
-    /// The zapret raw-tier toggle (`Zapret`). A toggle in every respect except colour: it is a
-    /// second packet plane rather than the proxy mode, so an active one is always purple instead of
-    /// borrowing the header's SOCKS/TUN/system-proxy accent (`zapret-open-work.md` §4).
-    Zapret,
+    /// The zapret raw-tier toggle (`Zapret`). A toggle in every respect except colour, and it carries
+    /// its own state rather than a `bool`: a zapret tier is a second packet plane rather than the
+    /// proxy mode, and it has a third state the others cannot express — on, with the container router
+    /// it needs gone. See [`ZapretControl`].
+    Zapret(ZapretControl),
 }
 
 impl HeaderMode {
@@ -229,15 +230,21 @@ impl HeaderMode {
     /// mode accent; inactive controls differ by kind, because an off toggle is still a usable option
     /// while an uninstalled service is not.
     fn control_style(self, kind: ControlKind, active: bool) -> (Color, Color) {
-        match (kind, active) {
-            (_, true) => {
+        match kind {
+            // The zapret control decides its own colour from its own three states, and never borrows
+            // the header's mode accent: it is a second packet plane, not a way of serving the current
+            // mode. `On` is purple, and `Lost` is red — the lit-but-useless state the user reported.
+            ControlKind::Zapret(control) => match control {
+                ZapretControl::Off => (theme::HEADER_MUTED, theme::HEADER_TEXT),
+                ZapretControl::On => (theme::PURPLE, theme::PURPLE),
+                ZapretControl::Lost => (theme::RED, theme::RED),
+            },
+            ControlKind::Toggle | ControlKind::Status if active => {
                 let accent = self.active_accent(kind);
                 (accent, accent)
             }
-            (ControlKind::Toggle | ControlKind::Zapret, false) => {
-                (theme::HEADER_MUTED, theme::HEADER_TEXT)
-            }
-            (ControlKind::Status, false) => (theme::MUTED, theme::MUTED),
+            ControlKind::Toggle => (theme::HEADER_MUTED, theme::HEADER_TEXT),
+            ControlKind::Status => (theme::MUTED, theme::MUTED),
         }
     }
 
@@ -250,7 +257,9 @@ impl HeaderMode {
         match (self.neutral, kind) {
             (true, ControlKind::Status) => theme::GREEN,
             (true, ControlKind::Toggle) => theme::HEADER_TEXT,
-            (_, ControlKind::Zapret) => theme::PURPLE,
+            // Unreachable from `control_style`, which answers the zapret arm first; kept so this
+            // match stays exhaustive, and purple because that is the colour it would have.
+            (_, ControlKind::Zapret(_)) => theme::PURPLE,
             (false, _) => self.accent,
         }
     }
@@ -313,7 +322,7 @@ fn header_mode(state: &UiState) -> HeaderMode {
 fn runtime_buttons(
     system_proxy_active: bool,
     tun_active: bool,
-    zapret_active: bool,
+    zapret: ZapretControl,
     service_installed: bool,
     backend: neko_domain::BackendMode,
 ) -> Vec<(&'static str, String, bool, ControlKind)> {
@@ -325,7 +334,12 @@ fn runtime_buttons(
             ControlKind::Toggle,
         ),
         ("t", "TUN".to_owned(), tun_active, ControlKind::Toggle),
-        ("z", "Zapret".to_owned(), zapret_active, ControlKind::Zapret),
+        (
+            "z",
+            "Zapret".to_owned(),
+            !matches!(zapret, ZapretControl::Off),
+            ControlKind::Zapret(zapret),
+        ),
         (
             "d",
             if service_installed {
@@ -402,7 +416,7 @@ fn header_line(width: u16, state: &UiState) -> (Line<'static>, Color) {
     let runtime_buttons = runtime_buttons(
         state.system_proxy_active(),
         state.tun_active(),
-        state.zapret_active(),
+        state.zapret_control(),
         state.service.installed,
         state.mode,
     );
@@ -986,7 +1000,8 @@ mod tests {
     /// labels are also asserted by `scripts/verify-static.py`, which greps this file.
     #[test]
     fn runtime_controls_share_one_bracketed_label_shape() {
-        let installed = runtime_buttons(false, false, false, true, BackendMode::Daemon);
+        let installed =
+            runtime_buttons(false, false, ZapretControl::Off, true, BackendMode::Daemon);
         assert_eq!(
             labels(&installed),
             [
@@ -998,7 +1013,7 @@ mod tests {
             ]
         );
 
-        let temporary = runtime_buttons(true, true, true, true, BackendMode::Embedded);
+        let temporary = runtime_buttons(true, true, ZapretControl::On, true, BackendMode::Embedded);
         assert_eq!(
             labels(&temporary),
             [
@@ -1011,14 +1026,51 @@ mod tests {
         );
         assert!(temporary[0].2, "the system-proxy flag is passed through");
         assert!(temporary[1].2, "the TUN flag is passed through");
-        assert!(temporary[2].2, "the zapret flag is passed through");
+        assert!(temporary[2].2, "an on zapret control is active");
         assert_eq!(temporary[2].0, "z", "the zapret control is bound to z");
+    }
+
+    /// The zapret control is purple when on, red when on but the container router is gone, and an
+    /// ordinary inactive toggle when off.
+    ///
+    /// The red state is the user's report: before this, a lit control looked identical whether the
+    /// tier could serve or not, so a user who had closed Docker saw a working-looking `zapret` and
+    /// strategies that would not start.
+    #[test]
+    fn the_zapret_control_is_purple_when_on_and_red_when_the_router_is_lost() {
+        let header = mode(theme::RED, false);
+        assert_eq!(
+            header.control_style(ControlKind::Zapret(ZapretControl::Off), false),
+            (theme::HEADER_MUTED, theme::HEADER_TEXT)
+        );
+        assert_eq!(
+            header.control_style(ControlKind::Zapret(ZapretControl::On), true),
+            (theme::PURPLE, theme::PURPLE),
+            "an on tier is purple whatever mode owns the header"
+        );
+        assert_eq!(
+            header.control_style(ControlKind::Zapret(ZapretControl::Lost), true),
+            (theme::RED, theme::RED),
+            "a tier whose container router is gone is red, not purple"
+        );
+        // Red here is the *control's* meaning, not the TUN mode's: the same `RED` constant, chosen
+        // for the same reason — something the user has to act on.
+        assert_eq!(
+            mode(theme::GREEN, false).control_style(ControlKind::Zapret(ZapretControl::Lost), true),
+            (theme::RED, theme::RED)
+        );
     }
 
     /// `Engine` is a property of an installed service: without one there is no engine to name.
     #[test]
     fn engine_control_only_exists_while_the_service_is_installed() {
-        let absent = runtime_buttons(false, false, false, false, BackendMode::Embedded);
+        let absent = runtime_buttons(
+            false,
+            false,
+            ZapretControl::Off,
+            false,
+            BackendMode::Embedded,
+        );
         assert_eq!(
             labels(&absent),
             ["System SOCKS", "TUN", "Zapret", "Service: [not installed]"]

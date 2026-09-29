@@ -6,7 +6,8 @@ use crate::{
         ReplaceRules, ServerAction, SetGroup, StartTest, SystemProxyAction, TestModeWire,
         TestScopeWire, UpdateGroup, UpdateServerText, ZAPRET_ARM_PATH, ZAPRET_CATALOG_PATH,
         ZAPRET_DISABLE_PATH, ZAPRET_ENABLE_PATH, ZAPRET_ENGINE_PATH, ZAPRET_EXIT_DOWN_PATH,
-        ZAPRET_EXIT_PATH, ZAPRET_TEST_PATH, ZapretEnable, ZapretExitDown, ZapretTestRequest,
+        ZAPRET_EXIT_LAN_PATH, ZAPRET_EXIT_PATH, ZAPRET_TEST_PATH, ZapretEnable, ZapretExitDown,
+        ZapretExitLan, ZapretTestRequest,
     },
 };
 use axum::{
@@ -144,6 +145,7 @@ impl ApiServer {
             .route(ZAPRET_ENGINE_PATH, get(zapret_engine))
             .route(ZAPRET_EXIT_PATH, get(zapret_exit))
             .route(ZAPRET_EXIT_DOWN_PATH, post(zapret_exit_down))
+            .route(ZAPRET_EXIT_LAN_PATH, post(zapret_exit_lan))
             .route(ZAPRET_ENABLE_PATH, post(zapret_enable))
             .route(ZAPRET_ARM_PATH, post(zapret_arm))
             .route(ZAPRET_DISABLE_PATH, post(zapret_disable))
@@ -635,6 +637,17 @@ async fn zapret_exit_down(
     Json(v): Json<ZapretExitDown>,
 ) -> Result<Json<Vec<String>>, ApiErr> {
     Ok(Json(s.app.zapret_exit_down(&v.target).await?))
+}
+
+/// Turn an exit's LAN sharing on or off, re-creating its container on the same port.
+///
+/// Refuses when no exit runs that strategy, rather than starting one: `shift+-` is a share key, and
+/// a state change it performs by *starting* a datapath is not one the user asked for.
+async fn zapret_exit_lan(
+    State(s): State<ApiState>,
+    Json(v): Json<ZapretExitLan>,
+) -> Result<Json<neko_control::ZapretExit>, ApiErr> {
+    Ok(Json(s.app.zapret_exit_lan(&v.selector, v.lan).await?))
 }
 
 /// Take the raw tier down.

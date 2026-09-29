@@ -5,6 +5,7 @@ pub mod config;
 pub mod elevation;
 pub mod identity;
 pub mod logging;
+pub mod net;
 pub mod owner_lock;
 pub mod paths;
 pub mod process;

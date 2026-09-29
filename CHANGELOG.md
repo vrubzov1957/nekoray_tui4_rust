@@ -1,5 +1,94 @@
 # Changelog
 
+## Unreleased — iteration 14
+
+- **made the strategy tester measure the strategy again, moved an exit's published port into the shared
+  AUX pool, and gave the virtual group a `C` column, a graded verdict colour and a router check of its
+  own** (ADR-0046 and ADR-0047; ADR-0047 supersedes ADR-0045 decision 3). Seven reports from one session
+  on the container exit, and the first is the one that explains the other six.
+  - **the tester was judging every strategy on the host's direct path.** The probe was an ordinary HTTPS
+    GET through this process's stack, and its whole value rested on an assumption inherited from the
+    reference: the request is direct *and* the engine under test is in the same stack. `Flowseal` can
+    assume that because `winws` desyncs the machine's own traffic through WinDivert, and our deprecated
+    host engine worked the same way. ADR-0041/0044 ended it — a container exit's netns **is** the scope,
+    so a request issued from here never meets an engine. The probe kept answering: it measured the
+    direct path under every strategy's name, a stable **2/9** ("two of the nine endpoints answer from
+    this machine unproxied"), stable because nothing the sweep did could change it. The variation the
+    user remembered — including 9/9 — came from the host engine actually being in the path;
+  - **a probe is now routed, and the route is part of the claim.** `ZapretProbe::probe` takes a
+    `ProbeRoute::{Host, Socks(u16)}`, `HttpsProbe` builds the client per route, and the route rides on
+    `ZapretTestReport::route` — "this strategy scores 2 of 9" and "…measured through the exit at
+    `127.0.0.1:2081`" are different claims. The SOCKS route is `socks5h://` and the `h` is load-bearing:
+    it makes the exit resolve the name, so the DNS query travels the path the connection does; `socks5`
+    would resolve on the host and hand the exit an address, leaking the query onto the very path this
+    subsystem exists to repair. The client is built per probe, because an exit's published port is an
+    identity that gets re-pointed between strategies. `plan_test_route` uses a running exit when one
+    exists, starts one when the tier can serve, and falls back to `Host` only when it genuinely
+    cannot — and `test` consults §9.4's rate-limit window **before** planning, so a cached answer costs
+    no container. The reference sends a ranged **POST** of 64 KiB where we send a ranged GET; the route
+    is the load-bearing fix and the method is orthogonal, recorded in ADR-0046 so it is not
+    rediscovered;
+  - **an exit publishes from the pool the AUX listeners use.** `HOST_PORT_BASE` goes **12081 → 2081**.
+    The user's report is that the separate range cost more than it bought — a strategy reachable only on
+    `12081` is a second class of foot-out, and a client is configured with the ports it already uses for
+    AUX. The `exit.rs` "three disjoint ranges" contract is **replaced, not amended**: one pool, two
+    writers, and the safety is `ports::allocate_reserved(preferred, span, reserved)` whose reserved set
+    is the runtime's applied **and planned** AUX ports ∪ the ports other exits publish on. The planned
+    half is the one a bind probe cannot see — between "the runtime decided on 2083" and "sing-box is
+    listening on 2083" the port is free to bind and must still be reserved. The runtime's side needs no
+    change: `find_available_port` already binds, and a LAN-shared exit binds `0.0.0.0`, which fails the
+    loopback probe as well. The honest cost, recorded in ADR-0047, is that exits and VPN AUX servers now
+    compete for the same fifteen slots, and a full pool is a `PortBusy` rather than a silently chosen
+    port;
+  - **an exit can be shared to the LAN like any other AUX.** `shift+-` on a strategy row re-points the
+    container's publish mapping from `127.0.0.1:<port>` to `0.0.0.0:<port>` on the **same** port, so
+    every client already pointing at it keeps working. The fact is the container label
+    `nekotui.zapret.lan` (`1`/`0`) rather than a host-side field, because the container **is** the state:
+    `exit status` reads it back from the runtime, so a restart preserves it and the reported fact cannot
+    drift from the mapping. `exit_share` refuses a strategy that is not connected — a share key does not
+    connect, and starting one there would be a second, hidden way to bring a datapath up;
+  - **the `m` window names the address a user can actually dial.** A LAN-shared listener carries
+    `0.0.0.0:<port>`, which is a bind address and not something anyone pastes into a client on another
+    machine, so the window shows the machine's real LAN address at the top
+    (`neko_platform::net::local_ipv4`, the UDP-connect trick, no new dependency) and prints
+    `<lan_ip>:<port>` in place of the wildcard on every shared row. When the address cannot be
+    discovered the loopback endpoint is printed rather than a fabricated one, because a wrong address is
+    worse than an obviously-unresolved one;
+  - **the virtual group's table is about the channel, not the platform.** The `S` column with `*` marks
+    becomes **`C` (connected)**: `-` while the exit is connected, `=` while it is also shared to the
+    network, blank otherwise — the same flag the `m` window and the carrier read, so the three surfaces
+    cannot disagree. The `platforms` column is **removed**: every host now runs the same Linux container,
+    so a per-row platform list was a claim about a distinction the product had stopped making;
+  - **the verdict colour became a gradient over the numbers** (the user's rule): `≤2` of 9 is grey, a
+    full house is green, anything between is blue. It is computed from the **answered count** rather than
+    the outcome and from `total` rather than a hard-coded nine, so a changed target set does not silently
+    change the meaning;
+  - **the `z` button distinguishes "on" from "the router is there".** `ZapretControl::{Off, On, Lost}`:
+    purple when the tier is enabled **and** the container router is available, red when it is enabled but
+    the router is known-unavailable, header-muted otherwise. *Unknown* counts as `On`, deliberately — a
+    control that flashes red because a read has not landed yet would teach the user to ignore the colour;
+  - **entering the group checks the engine asynchronously**, because the edge case is "the subsystem was
+    enabled and then the user closed Docker". The switch requests a router check instead of blocking a
+    render, a **2 s** timeout counts as unavailable, and the result is a modal naming the engine state
+    and the ecosystem commands to start it (`container_router_guidance`, the same guidance the CLI and
+    the carrier print). The check is re-requested every 5 s while the tier is enabled, so the red state is
+    reachable without reopening the window, and nothing here ever `block_on`s a container CLI;
+  - **new surface.** `ports::allocate_reserved` (with `allocate` delegating to it);
+    `ZapretService::exit_share`, `exit_up_with(selector, port, share_lan)` and `exit_port_reservations`;
+    `ZapretExitRow::dial_endpoint(lan_ip)`; `neko_platform::net::local_ipv4`; `POST /v1/zapret/exit/lan`
+    with `ZapretExitLan`, and `Client::zapret_exit_lan` / `AppService::zapret_exit_lan`. `ToggleLan` in the
+    zapret view now reaches `zapret_lan_toggle` rather than being swallowed by `is_server_row_action` —
+    exactly the guard-order bug ADR-0045 documents for `ToggleAux`;
+  - **still open, and unchanged here.** ADR-0045's list stands: the deprecated host engine ignores the
+    pinned port; `exit_up` still does not reach the coordinator, so the TUN exclusion is enforced by the
+    UI and not by the backend; `stop_runtime` versus the containers is undecided; and an exit is still not
+    registered as a stored server, so the `C` column and the `m` window read the container labels rather
+    than a database row.
+
+  Verified: `cargo fmt --all -- --check` clean; `cargo check --workspace --all-targets --all-features
+  --locked` warning-free; `cargo test --workspace --locked --no-fail-fast` green; `scripts/verify-static.py`
+  79 passed with its one pre-existing build-cache failure.
+
 ## Unreleased — iteration 13
 
 - **stopped the `Zapret` group from activating a strategy nobody named, made `Enter` refuse instead of

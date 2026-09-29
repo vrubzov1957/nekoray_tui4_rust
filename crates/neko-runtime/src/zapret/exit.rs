@@ -49,29 +49,28 @@
 //! one: `AssetRef::has_safe_name` forbids path traversal but not spaces, so a `.bat` that references
 //! `list general.txt` is representable in the catalog and not representable here.
 //!
-//! # Three port ranges, three owners, and why conflating them is the bug
+//! # Two ports and one shared pool, which is what makes an exit an AUX
 //!
-//! An exit involves **three** ports and they are not interchangeable. The distinction is written
-//! down here because the first version of this track collapsed two of them into one, and the result
-//! looked like a working design while actually making `just` the thing that chose a strategy.
+//! An exit involves two ports that cross a boundary, and one that does not:
 //!
 //! | Port | Owner | Range | What it is |
 //! |---|---|---|---|
-//! | the **AUX listener** | nekotui | 208x (`cfg.socks_port`) | what an application connects to |
-//! | the **published port** | nekotui, per exit | [`HOST_PORT_BASE`]+ | where the container's SOCKS appears on the host |
+//! | the **published port** | nekotui, per exit | 208x, from [`HOST_PORT_BASE`] | where the container's SOCKS appears on the host — the address a client dials |
 //! | [`CONTAINER_SOCKS_PORT`] | the image, fixed | 1080 | inside the netns, the traffic `nfqws` desynchronises |
+//! | `cfg.socks_port` | nekotui | 2080 | the **Primary** listener, which an exit must never take |
 //!
-//! nekotui owns the first and the second, and the image owns the third. The data path is therefore
-//! `app -> 127.0.0.1:<208x> (nekotui's sing-box) -> 127.0.0.1:<12xxx> (the container) -> nfqws ->
-//! out`, and **nekotui chooses which exit a slot points at** by choosing which published port the
-//! AUX outbound names. Nothing about that choice belongs to a build script: a script that publishes
-//! a port has chosen a strategy, which is exactly the inversion this module's port contract exists
-//! to make impossible.
+//! The published port is drawn from the **same pool** as nekotui's auxiliary SOCKS listeners, because
+//! an exit *is* an auxiliary channel (ADR-0042): a client points at `127.0.0.1:2083` whether 2083 is a
+//! VPN AUX or a zapret exit. That makes the pool one namespace with two writers — the runtime's
+//! listener allocator and this one — so allocation is [`crate::ports::allocate_reserved`] with the
+//! runtime's ports and the running exits' ports in the reserved set. The alternative, which this
+//! track's first version took, was a range of its own (`12081+`); it made an exit a second class of
+//! foot-out with a number no client configuration could be reused for. See `ADR-0047`.
 //!
-//! The published port is deliberately **not** in the 208x range. A published port and an AUX
-//! listener are both "a SOCKS server on loopback", so a shared range would make them
-//! indistinguishable in a port listing, in a log line, and in `ports::allocate`'s collision search —
-//! and the collision would be real, because nekotui binds the AUX listener itself.
+//! The data path is therefore `app -> 127.0.0.1:<208x> (the container's published SOCKS) -> nfqws ->
+//! out`. **nekotui chooses which exit a slot points at** by choosing which port is published, and
+//! nothing about that choice belongs to a build script: a script that publishes a port has chosen a
+//! strategy, which is exactly the inversion this module's port contract exists to make impossible.
 //!
 //! # The container's own resolver
 //!
@@ -140,23 +139,26 @@ pub const CONTAINER_SOCKS_PORT: u16 = 1080;
 
 /// The first port an exit publishes on the host, when nekotui has to choose one.
 ///
-/// The third range in the module's table, and the one nekotui allocates. It starts above both 208x
-/// (nekotui's AUX listeners) and 2208 (`TUN_BRIDGE_PORT`), so a port listing shows which of the
-/// three roles a socket has without consulting a configuration file. Allocation walks upward from
-/// here with [`crate::ports::allocate`], which is the same collision-checked search the AUX slots
-/// use.
-pub const HOST_PORT_BASE: u16 = 12081;
+/// It is the **first auxiliary port of the shared AUX pool** — one above `cfg.socks_port`'s default
+/// `2080`. An exit is an AUX channel (ADR-0042), so it takes an AUX slot's number rather than a range
+/// of its own: a client points at `127.0.0.1:2083` whether 2083 is a VPN AUX or a zapret exit.
+///
+/// That makes the pool a **single namespace with two writers**, which is why allocation is
+/// [`crate::ports::allocate_reserved`] with the runtime's ports and the running exits' ports in the
+/// reserved set, and why the container's own fixed [`CONTAINER_SOCKS_PORT`] stays far below it. See
+/// `ADR-0047`.
+pub const HOST_PORT_BASE: u16 = 2081;
 
 /// How far [`HOST_PORT_BASE`] is searched before an exit is refused.
 ///
-/// Fifteen, because that is the AUX limit the runtime model already imposes
+/// Fourteen, so the pool holds fifteen auxiliary ports — one per AUX slot the runtime model can hold
 /// ([`neko_domain::DesiredRuntime::normalize`] refuses more than sixteen connections, one of which is
-/// the Primary): an exit is AUX-only (Р10), so an installation can never need more than fifteen and
+/// the Primary): an exit is AUX-only (Р10), so an installation can never need more than fifteen, and
 /// a wider search would only hide a leak of abandoned exits.
 pub const HOST_PORT_SPAN: u16 = 14;
 
 /// The prefix of a container exit's name, so one is recognisable in `docker ps` without a label
-/// query. The port follows, which is what makes `down 12081` and `down <strategy>` both expressible.
+/// query. The port follows, which is what makes `down 2081` and `down <strategy>` both expressible.
 pub const NAME_PREFIX: &str = "nekotui-zapret-exit-";
 
 /// The label carrying the strategy an exit runs, and the one nekotui reads to answer "which exit is
@@ -166,6 +168,13 @@ pub const LABEL_STRATEGY: &str = "nekotui.zapret.strategy";
 /// The label carrying the exit's published host port.
 pub const LABEL_PORT: &str = "nekotui.zapret.port";
 
+/// The label carrying whether the exit is published to the LAN (`1`) or to loopback (`0`).
+///
+/// A container label rather than a host-side field because the container **is** the state: `exit up`
+/// and `exit status` read it back from the runtime, so a restart preserves it without a store of its
+/// own, and the publish mapping and the reported fact cannot drift apart.
+pub const LABEL_LAN: &str = "nekotui.zapret.lan";
+
 /// The label carrying the queue the exit's rule feeds.
 pub const LABEL_QUEUE: &str = "nekotui.zapret.queue";
 
@@ -173,7 +182,7 @@ pub const LABEL_QUEUE: &str = "nekotui.zapret.queue";
 ///
 /// Set to `1` on every exit and used as the *listing filter* rather than [`NAME_PREFIX`], because a
 /// name is something a user can reproduce by hand: a container called
-/// `nekotui-zapret-exit-12081` that this product did not start must not be reported as an exit, let
+/// `nekotui-zapret-exit-2081` that this product did not start must not be reported as an exit, let
 /// alone removed by `exit down --all`.
 pub const LABEL_MARK: &str = "nekotui.zapret.exit";
 
@@ -274,6 +283,12 @@ pub struct ExitRecord {
     pub strategy: Option<String>,
     /// The queue the exit's rule feeds.
     pub queue: Option<u16>,
+    /// Whether the exit is published to the LAN (`0.0.0.0`) rather than to loopback.
+    ///
+    /// Read from [`LABEL_LAN`], so it is the fact the container was started with rather than a
+    /// cache. A container started before the label existed carries no value and is reported as
+    /// loopback-only, which is what it in fact is.
+    pub share_lan: bool,
     /// The runtime's own status line, verbatim. Not parsed: `Up 2 minutes` and `Exited (1) 3
     /// seconds ago` are the runtime's vocabulary and re-spelling it here would be a second
     /// implementation of `docker ps`.
@@ -316,12 +331,17 @@ pub fn parse_records(output: &str) -> Vec<ExitRecord> {
             let host_port = label(fields.next()).and_then(|value| value.parse::<u16>().ok());
             let strategy = label(fields.next());
             let queue = label(fields.next()).and_then(|value| value.parse::<u16>().ok());
+            // `1` is the only value that means LAN; anything else — `0`, an empty label, a container
+            // started before the label existed — is loopback-only, which is the conservative reading
+            // and the one that matches how such a container was actually published.
+            let share_lan = label(fields.next()).is_some_and(|value| value == "1");
             let state = fields.next().unwrap_or_default().trim().to_owned();
             Some(ExitRecord {
                 name: name.to_owned(),
                 host_port,
                 strategy,
                 queue,
+                share_lan,
                 state,
             })
         })
@@ -862,37 +882,37 @@ mod tests {
     }
 
     #[test]
-    fn the_three_port_ranges_do_not_overlap() {
-        // The whole point of the contract. A published port that landed in the AUX range would make
-        // the two indistinguishable in a port listing, and the collision would be real because
-        // nekotui binds the AUX listener itself; a container port that matched either would be the
-        // first version of this track, where one number meant three things.
-        const AUX_BASE: u16 = 2080;
-        const AUX_LIMIT: u16 = AUX_BASE + 16;
-        assert!(
-            CONTAINER_SOCKS_PORT < AUX_BASE,
-            "the container's own listener must sit below the AUX range"
+    fn the_pool_starts_at_the_first_aux_slot_and_stays_below_the_primary_ceiling() {
+        // The new contract (ADR-0047): an exit publishes on an *auxiliary* port, not on a range of
+        // its own. The pool starts one above `cfg.socks_port`'s default, so it never takes the
+        // Primary's 2080, and it is 15 ports — the model's auxiliary ceiling, because an exit is
+        // AUX-only and a wider search could only hide abandoned exits.
+        const DEFAULT_SOCKS_PORT: u16 = 2080;
+        assert_eq!(
+            HOST_PORT_BASE,
+            DEFAULT_SOCKS_PORT + 1,
+            "slot 1 is the first AUX port, not the Primary's"
         );
+        assert_eq!(HOST_PORT_BASE + HOST_PORT_SPAN, DEFAULT_SOCKS_PORT + 15);
+        assert_eq!(HOST_PORT_SPAN + 1, 15);
+        // The container's own listener stays far below the pool: it is inside the netns and must
+        // never be mistaken for a port a client can dial.
         assert!(
-            HOST_PORT_BASE > AUX_LIMIT,
-            "a published port must sit above every AUX listener and the TUN bridge"
+            CONTAINER_SOCKS_PORT < HOST_PORT_BASE,
+            "the container's own listener must sit below every AUX slot"
         );
-        assert!(HOST_PORT_BASE > crate::singbox::compiler::TUN_BRIDGE_PORT);
         assert!(
             HOST_PORT_BASE + HOST_PORT_SPAN < u16::MAX,
             "the search must not be able to wrap"
         );
-        // Fifteen, which is the model's own AUX ceiling minus the Primary: an exit is AUX-only, so a
-        // wider search could only hide abandoned exits.
-        assert_eq!(HOST_PORT_SPAN + 1, 15);
     }
 
     #[test]
     fn the_container_name_is_the_prefix_and_the_published_port() {
-        // The port in the name is what makes `exit down 12081` expressible at all, and the prefix is
+        // The port in the name is what makes `exit down 2081` expressible at all, and the prefix is
         // what makes an exit recognisable in a `docker ps` a user ran themselves.
-        assert_eq!(container_name(12081), "nekotui-zapret-exit-12081");
-        assert!(container_name(12081).starts_with(NAME_PREFIX));
+        assert_eq!(container_name(2081), "nekotui-zapret-exit-2081");
+        assert!(container_name(2081).starts_with(NAME_PREFIX));
     }
 
     #[test]
@@ -956,18 +976,23 @@ mod tests {
     #[test]
     fn records_are_parsed_from_the_listing_and_unknown_rows_are_skipped() {
         let listing = "\
-nekotui-zapret-exit-12081\t12081\tgeneral-alt9\t200\tUp 2 minutes
-nekotui-zapret-exit-12082\t12082\tgeneral-alt11\t200\tExited (1) 3 seconds ago
+nekotui-zapret-exit-2081\t2081\tgeneral-alt9\t200\t1\tUp 2 minutes
+nekotui-zapret-exit-2082\t2082\tgeneral-alt11\t200\t0\tExited (1) 3 seconds ago
 ";
         let records = parse_records(listing);
         assert_eq!(records.len(), 2);
-        assert_eq!(records[0].name, "nekotui-zapret-exit-12081");
-        assert_eq!(records[0].host_port, Some(12081));
+        assert_eq!(records[0].name, "nekotui-zapret-exit-2081");
+        assert_eq!(records[0].host_port, Some(2081));
         assert_eq!(records[0].strategy.as_deref(), Some("general-alt9"));
         assert_eq!(records[0].queue, Some(200));
+        assert!(
+            records[0].share_lan,
+            "the `1` label means published on the LAN"
+        );
         assert!(records[0].is_running());
         // `Exited (1)` is not `Up`, and the exit that is not up is not steering anything.
         assert!(!records[1].is_running());
+        assert!(!records[1].share_lan, "`0` is loopback-only");
     }
 
     #[test]
@@ -975,11 +1000,12 @@ nekotui-zapret-exit-12082\t12082\tgeneral-alt11\t200\tExited (1) 3 seconds ago
         // A container this product did not start must not acquire a port or a strategy by being
         // parsed: `None` is the honest answer, and it is what keeps `exit down --all` from claiming
         // it.
-        let records = parse_records("nekotui-zapret-exit-12081\t\t\t\tUp 1 second\n");
+        let records = parse_records("nekotui-zapret-exit-2081\t\t\t\t\tUp 1 second\n");
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].host_port, None);
         assert_eq!(records[0].strategy, None);
         assert_eq!(records[0].queue, None);
+        assert!(!records[0].share_lan, "no label is loopback-only");
         assert!(records[0].is_running());
     }
 

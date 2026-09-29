@@ -1076,6 +1076,29 @@ impl Client {
         }
     }
 
+    /// Turn an exit's LAN sharing on or off.
+    ///
+    /// Answers with the re-created exit, so a caller can read back the direction it now has without a
+    /// second list call. Refuses when no exit runs the strategy — `shift+-` shares a running channel,
+    /// it does not create one.
+    pub async fn zapret_exit_lan(
+        &self,
+        selector: &str,
+        lan: bool,
+    ) -> Result<neko_control::ZapretExit, PublicError> {
+        match self {
+            Self::Embedded(a) => a.zapret_exit_lan(selector, lan).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    crate::wire::ZAPRET_EXIT_LAN_PATH,
+                    Some(serde_json::json!({ "selector": selector, "lan": lan })),
+                )
+                .await
+            }
+        }
+    }
+
     /// Take the raw tier down. Succeeds when nothing was running.
     pub async fn zapret_disable(&self) -> Result<ZapretEngineSnapshot, PublicError> {
         match self {

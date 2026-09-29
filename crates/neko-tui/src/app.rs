@@ -65,6 +65,29 @@ struct PendingPlane {
     handle: tokio::task::JoinHandle<Result<PlaneOutcome, neko_domain::PublicError>>,
 }
 
+/// A container-router availability check running on the Tokio runtime.
+///
+/// The same reason as [`PendingPlane`], with a strict time budget: the check shells out to the
+/// container runtime's CLI, which can hang for as long as its own timeout when a daemon is wedged.
+/// Opening the `Zapret` view must not wait for that, so the answer is collected from here with a
+/// couple of seconds' grace and anything later is reported as "did not answer".
+struct PendingRouter {
+    handle: tokio::task::JoinHandle<RouterCheck>,
+    /// Whether an unavailable result should raise the warning modal. Set when the check was caused by
+    /// the user opening the view; the periodic check updates the control's colour silently rather
+    /// than interrupting whatever the user is doing.
+    notify: bool,
+}
+
+/// What a finished router check found.
+struct RouterCheck {
+    /// The exit list, when the call answered at all. `None` on a timeout or a refusal.
+    status: Option<neko_control::ZapretExitStatus>,
+    /// The modal body when the router cannot serve, composed in the task so the render thread does
+    /// no formatting and no second call.
+    unavailable: Option<String>,
+}
+
 /// Work the render thread has handed to the Tokio runtime and not yet collected.
 ///
 /// One struct rather than a second `&mut Option<…>` parameter threaded through every function: the
@@ -74,6 +97,7 @@ struct PendingPlane {
 struct PendingWork {
     import: Option<PendingImport>,
     plane: Option<PendingPlane>,
+    router: Option<PendingRouter>,
 }
 
 impl PendingWork {
@@ -232,6 +256,11 @@ fn run_blocking(
     let effects_started = Instant::now();
     let mut last_effect = Instant::now();
     let mut last_flow_refresh = Instant::now();
+    // How often the container router is re-checked while the raw tier is on. Slow on purpose: the
+    // check shells out to the runtime's CLI, and the fact it watches (does Docker still answer) changes
+    // on human timescales, not on frame timescales. It is what turns the `zapret` control red after a
+    // user quits Docker, without them having to reopen the view.
+    let mut last_router_check = Instant::now();
     loop {
         while let Ok(env) = backend_rx.try_recv() {
             match apply_backend_event(&mut state, env, &client, &rt) {
@@ -259,6 +288,23 @@ fn run_blocking(
             let finished = pending.plane.take().expect("checked finished above");
             apply_pending_plane(&mut state, rt.block_on(finished.handle));
             dirty = true;
+        }
+        let router_finished = pending
+            .router
+            .as_ref()
+            .is_some_and(|router| router.handle.is_finished());
+        if router_finished {
+            let finished = pending.router.take().expect("checked finished above");
+            apply_pending_router(&mut state, rt.block_on(finished.handle), finished.notify);
+            dirty = true;
+        }
+        // Keep the router's availability fresh while the tier is on, so the control's colour can
+        // follow reality. `request_router_check` is a no-op while one is already in flight, so a
+        // wedged daemon cannot pile up tasks — and the timer resets either way, leaving the next
+        // attempt a full interval away rather than a spin.
+        if state.zapret_enabled() && last_router_check.elapsed() >= Duration::from_secs(5) {
+            request_router_check(&client, &rt, &mut pending, false);
+            last_router_check = Instant::now();
         }
         if traffic_dirty && last_graph_draw.elapsed() >= GRAPH_FRAME_INTERVAL {
             dirty = true;
@@ -476,31 +522,30 @@ fn refresh_zapret_catalog(client: &Client, rt: &tokio::runtime::Handle, state: &
 /// Actions that act on the **server** row under the cursor, and therefore mean nothing while the
 /// `Zapret` view is current.
 ///
-/// # The two keys that are deliberately absent
+/// # The three keys that are deliberately absent
 ///
-/// `ToggleAux` and `ToggleAuxPinned` were on this list until the `Zapret` view grew its own arm for
-/// them, and leaving them there made that arm dead code: the guard below runs *before* the dispatch,
-/// so `+` and `shift+<n>` inside the view produced "that acts on a server row · ] to go back to a
-/// server group first" — the key telling the user to leave the one view where it was supposed to
-/// work. They are not server-row actions any more: on a strategy row they mean the same thing they
-/// mean on a server row ("make this reachable as an AUX channel"), and the *channel* is a container
-/// exit instead of a runtime slot.
+/// `ToggleAux`, `ToggleAuxPinned` and — since ADR-0047 — `ToggleLan` were on this list until the
+/// `Zapret` view grew its own arm for them, and leaving them there made that arm dead code: the guard
+/// below runs *before* the dispatch, so the key inside the view produced "that acts on a server row ·
+/// ] to go back to a server group first" — the key telling the user to leave the one view where it
+/// was supposed to work. They are not server-row actions any more: on a strategy row they mean what
+/// they mean on a server row (`+`/`shift+<n>` make the strategy reachable as an AUX channel, `shift+-`
+/// opens that channel to the network), and the *channel* is a container exit instead of a runtime
+/// slot.
 ///
 /// `Action::Latency` stays on the list and is still never refused in this view, because it is
 /// special-cased *above* the guard: in the `Zapret` view `l` is the strategy sweep, and it needs the
-/// `UiState` as well as the action to decide that. The rule the two cases share is the one worth
-/// stating — a key that has a zapret-shaped meaning must not be refused by a rule written for keys
-/// that do not — but only the AUX pair can be expressed by this function, so only they are removed.
-/// Latency stays as the record that it *is* a server-row action everywhere else.
+/// `UiState` as well as the action to decide that. The rule the cases share is the one worth stating
+/// — a key that has a zapret-shaped meaning must not be refused by a rule written for keys that do
+/// not — and this function names the keys that have no zapret meaning at all.
 ///
-/// What stays: every action that genuinely has no meaning for a strategy. A strategy has no LAN to
-/// share, no address to copy, no latency of its own to probe and no dedupe key, so those keys are
-/// refused out loud rather than silently dropped.
+/// What stays: every action that genuinely has no meaning for a strategy. A strategy has no address
+/// to copy, no latency of its own to probe and no dedupe key, so those keys are refused out loud
+/// rather than silently dropped.
 fn is_server_row_action(action: Action) -> bool {
     matches!(
         action,
-        Action::ToggleLan
-            | Action::Details
+        Action::Details
             | Action::Edit
             | Action::CopyServerUri
             | Action::Latency
@@ -692,6 +737,109 @@ fn apply_pending_plane(
     state.set_flash(flash.to_owned());
 }
 
+/// Start a container-router availability check, unless one is already in flight.
+///
+/// Off the render thread, always: the check runs the container runtime's CLI, and a wedged daemon
+/// must not freeze the interface. `notify` decides whether an unavailable result raises the modal —
+/// true when the user opened the view (they are looking at the strategies and need to know none will
+/// start), false for the periodic refresh behind the control's colour.
+fn request_router_check(
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+    pending: &mut PendingWork,
+    notify: bool,
+) {
+    if pending.router.is_some() {
+        return;
+    }
+    let client = client.clone();
+    let handle = rt.spawn(async move { check_router(client).await });
+    pending.router = Some(PendingRouter { handle, notify });
+}
+
+/// The check itself: read the exit list within a couple of seconds and compose the refusal, if any.
+///
+/// A timeout is treated as "unavailable" rather than as "unknown", on purpose. A daemon that does not
+/// answer inside the budget is one the user cannot start a strategy with either — the next thing
+/// `exit up` would do is ask the very same daemon — so reporting it as available would be the lie.
+/// The three failure shapes are folded into one message because they have one fix between them: start
+/// or install the container runtime, then run the ecosystem setup.
+async fn check_router(client: Client) -> RouterCheck {
+    const ROUTER_CHECK_BUDGET: Duration = Duration::from_secs(2);
+    match tokio::time::timeout(ROUTER_CHECK_BUDGET, client.zapret_exits()).await {
+        Ok(Ok(status)) => {
+            let unavailable =
+                (!status.ready()).then(|| router_unavailable_message(Some(&status), None));
+            RouterCheck {
+                status: Some(status),
+                unavailable,
+            }
+        }
+        Ok(Err(error)) => RouterCheck {
+            status: None,
+            unavailable: Some(router_unavailable_message(
+                None,
+                Some(&public_error_text(&error)),
+            )),
+        },
+        Err(_) => RouterCheck {
+            status: None,
+            unavailable: Some(router_unavailable_message(
+                None,
+                Some("the container runtime did not answer within a couple of seconds"),
+            )),
+        },
+    }
+}
+
+/// The modal body for a router that cannot serve: what the state is, then what to run.
+///
+/// The advice line comes from [`neko_control::ZapretExitStatus::advice`] when there is a status — it
+/// names the exact missing piece (no runtime, a stopped daemon, a missing image) — and the cause
+/// otherwise. The commands are [`neko_control::container_router_guidance`] when there is no status to
+/// carry its own block, so the two halves are always present: what is wrong and what to do.
+fn router_unavailable_message(
+    status: Option<&neko_control::ZapretExitStatus>,
+    cause: Option<&str>,
+) -> String {
+    let advice = status.map_or_else(
+        || {
+            cause
+                .unwrap_or("the container router is not available")
+                .to_owned()
+        },
+        neko_control::ZapretExitStatus::advice,
+    );
+    let guidance = status
+        .and_then(|status| status.guidance.clone())
+        .unwrap_or_else(|| neko_control::container_router_guidance().to_owned());
+    format!("{advice}\n\n{guidance}")
+}
+
+/// Apply a finished [`PendingRouter`].
+///
+/// The exit list is always adopted when one came back, so the `C` column and the `m` window read the
+/// freshest facts. The modal is raised only when the caller asked to be told and nothing else is on
+/// screen: a warning that replaced a confirmation the user was reading would lose their input.
+fn apply_pending_router(
+    state: &mut UiState,
+    joined: Result<RouterCheck, tokio::task::JoinError>,
+    notify: bool,
+) {
+    let Ok(check) = joined else {
+        return;
+    };
+    if let Some(status) = check.status {
+        state.zapret_exits = Some(status);
+    }
+    if notify
+        && let Some(message) = check.unavailable
+        && state.modal.is_none()
+    {
+        state.modal = Some(ModalState::ZapretEngineUnavailable { message });
+    }
+}
+
 /// Whether `z` means **stop** the raw tier rather than arm it.
 ///
 /// The decision is a pair of predicates rather than one, and each half earns its place:
@@ -848,6 +996,86 @@ fn zapret_aux_toggle(
             port: target,
         },
     );
+}
+
+/// `shift+-` on a row of the `Zapret` view: share the strategy's exit to the LAN, or take it back.
+///
+/// # Why this key now carries over
+///
+/// Exactly [`zapret_aux_toggle`]'s argument, one keystroke further: `shift+-` means on a strategy row
+/// what it means on a server row — "let other devices on this network use this channel" — so the two
+/// views keep teaching one hand. The exit is a SOCKS listener published on a host port, and LAN
+/// sharing is the same decision for it as for a sing-box inbound: bind the wildcard instead of
+/// loopback. `ADR-0047`.
+///
+/// # It shares, it does not connect
+///
+/// The exit has to be running first. A share key that started an exit would be a second, hidden way
+/// to connect a strategy, and a user pressing `shift+-` on a row with no exit would get a datapath
+/// they did not ask for. So a not-connected row is told to press `+` instead.
+///
+/// # The state is read before it is flipped
+///
+/// `shift+-` toggles the way the exit is *now*, and the cached exit list can be from before the
+/// user's last action — or absent entirely, on a session that never opened the `m` window. So the
+/// list is re-read before deciding, and again after the write, because the marker in the `C` column
+/// is the only feedback the key gets.
+fn zapret_lan_toggle(
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+    state: &mut UiState,
+    pending: &mut PendingWork,
+) {
+    if refuse_while_switching(state, pending) {
+        return;
+    }
+    let Some((selector, name)) = state
+        .zapret_cursor_pos()
+        .and_then(|position| state.zapret_row_at(position))
+        .map(|strategy| (strategy.id.to_string(), strategy.name.clone()))
+    else {
+        state.set_notice("no strategies here; import one with `nekotui zapret import`".to_owned());
+        return;
+    };
+    // Re-read before deciding, for the same reason the AUX toggle does: "is it shared" is about the
+    // machine, and a stale answer would invert the wrong way.
+    if let Ok(exits) = rt.block_on(client.zapret_exits()) {
+        state.zapret_exits = Some(exits);
+    }
+    if !state.zapret_exit_connected(&name) {
+        state.set_notice(format!(
+            "{name} is not connected · press `+` (or shift+<n>) to start its exit first"
+        ));
+        return;
+    }
+    let share = !state.zapret_exit_shared(&name);
+    match rt.block_on(client.zapret_exit_lan(&selector, share)) {
+        Ok(exit) => {
+            if let Ok(exits) = rt.block_on(client.zapret_exits()) {
+                state.zapret_exits = Some(exits);
+            }
+            // The flash is the one place the reachable address is written down, so it is the real
+            // LAN address when there is one: `0.0.0.0:<port>` is a bind address, not a string
+            // anyone can paste into a client on another machine.
+            let endpoint = if share {
+                neko_platform::net::local_ipv4().map_or_else(
+                    || format!("127.0.0.1:{}", exit.host_port),
+                    |ip| format!("{}:{}", ip, exit.host_port),
+                )
+            } else {
+                format!("127.0.0.1:{}", exit.host_port)
+            };
+            state.set_flash(format!(
+                "{name} {} · {endpoint}",
+                if share {
+                    "shared to the network"
+                } else {
+                    "is loopback-only again"
+                }
+            ));
+        }
+        Err(error) => show_error(state, error),
+    }
 }
 
 /// `l` on the `Zapret` view: walk the strategies from the cursor down, activating and probing each.
@@ -1072,6 +1300,14 @@ fn perform_action(
             }
         }
         Action::ToggleLan => {
+            // In the `Zapret` view the key shares the strategy's exit with the LAN — the same key,
+            // the same meaning as on a server row, and it is the only way to open an exit to another
+            // machine (ADR-0047). It was refused by `is_server_row_action` until the exit grew a
+            // publish mapping to open; see that function's doc for why the guard had to lose it.
+            if state.zapret_view {
+                zapret_lan_toggle(client, rt, state, pending);
+                return Ok(());
+            }
             if let Some(id) = state.cursor_id {
                 let runtime = rt.block_on(client.toggle_lan(id))?;
                 state.replace_runtime(runtime);
@@ -1425,8 +1661,8 @@ fn perform_action(
                 ),
             });
         }
-        Action::PrevGroup => switch_group(client, rt, state, -1)?,
-        Action::NextGroup => switch_group(client, rt, state, 1)?,
+        Action::PrevGroup => switch_group(client, rt, state, pending, -1)?,
+        Action::NextGroup => switch_group(client, rt, state, pending, 1)?,
         Action::RefreshSubscription => {
             if let Some(id) = state.status.current_group_id {
                 let operation = rt.block_on(client.start_refresh_subscription(id))?;
@@ -1570,6 +1806,7 @@ fn switch_group(
     client: &Client,
     rt: &tokio::runtime::Handle,
     state: &mut UiState,
+    pending: &mut PendingWork,
     delta: isize,
 ) -> Result<(), neko_domain::PublicError> {
     let total = state.group_count();
@@ -1589,7 +1826,7 @@ fn switch_group(
         None if delta < 0 => total.saturating_sub(1),
         None => 0,
     };
-    switch_group_position(client, rt, state, next)
+    switch_group_position(client, rt, state, pending, next)
 }
 /// Move to a position in the [`crate::state::GroupRef`] order: `0` enters the virtual `Zapret` view
 /// (no API call — it is a view, not a selection), anything else selects that real group.
@@ -1597,6 +1834,7 @@ fn switch_group_position(
     client: &Client,
     rt: &tokio::runtime::Handle,
     state: &mut UiState,
+    pending: &mut PendingWork,
     position: usize,
 ) -> Result<(), neko_domain::PublicError> {
     // The `GroupRef` carries the real group's *index*, so the caller must not re-derive it from the
@@ -1604,7 +1842,7 @@ fn switch_group_position(
     // a constant here would select the wrong group the moment the plane stops (ADR-0037 decision 2).
     match state.group_ref_at(position) {
         Some(crate::state::GroupRef::Zapret) => {
-            enter_zapret_view(client, rt, state);
+            enter_zapret_view(client, rt, state, pending);
             Ok(())
         }
         Some(crate::state::GroupRef::Real(index)) => switch_group_index(client, rt, state, index),
@@ -1616,8 +1854,19 @@ fn switch_group_position(
 /// Deliberately *not* a `set_current_group` call: the virtual group has no `GroupId`, must not be
 /// written to `groups`, and must not disturb `status.current_group_id` — leaving the view therefore
 /// restores the server catalog with no round trip (`zapret-open-work.md` §4.2).
-fn enter_zapret_view(client: &Client, rt: &tokio::runtime::Handle, state: &mut UiState) {
+fn enter_zapret_view(
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+    state: &mut UiState,
+    pending: &mut PendingWork,
+) {
     refresh_zapret_state(client, rt, state);
+    // The strategy list is a view over a placement, and the placement can be gone — the user closed
+    // Docker between two sessions, or its daemon stopped. Ask *asynchronously* whether it can serve:
+    // the check runs the runtime's CLI, and a wedged daemon would freeze the interface for as long as
+    // its own timeout. When the answer is "no" the user is told here, in the view whose rows are
+    // about to look startable and would not be.
+    request_router_check(client, rt, pending, true);
     if !state.zapret_view {
         state.zapret_view = true;
         state.focus = crate::state::FocusPanel::Servers;
@@ -2232,6 +2481,11 @@ fn handle_modal_key(
         // here — there is nothing to confirm — so `Enter` closing it is what stops the modal from
         // trapping the user in the one interaction where the obvious key does nothing.
         ModalState::ZapretAuxOnly { .. } if submit || key.code == KeyCode::Enter => {
+            return Ok(true);
+        }
+        // A warning is dismissed by Enter as well as Esc: there is nothing to confirm, and the user
+        // has read it. Same rule as the AUX-only refusal above.
+        ModalState::ZapretEngineUnavailable { .. } if submit || key.code == KeyCode::Enter => {
             return Ok(true);
         }
         ModalState::GroupDeleteConfirm {
@@ -3304,25 +3558,25 @@ mod zapret_view_refusal_tests {
     use super::is_server_row_action;
     use crate::action::Action;
 
-    /// The AUX pair is **not** refused in the view: on a strategy row these keys mean what they mean
-    /// on a server row — "make this reachable as an AUX channel" — and the channel is a container
-    /// exit. They sat on the refusal list after the view grew its own arm for them, which made that
-    /// arm unreachable and turned the key into an instruction to leave the view.
+    /// The AUX pair **and** the LAN key are not refused in the view: on a strategy row they mean what
+    /// they mean on a server row — "make this reachable as an AUX channel" and "open that channel to
+    /// the network" — and the channel is a container exit. Each sat on the refusal list after the view
+    /// grew its own arm for it, which made that arm unreachable and turned the key into an instruction
+    /// to leave the view. `ToggleLan` joined them with ADR-0047, when an exit gained a publish mapping
+    /// that can be opened.
     #[test]
-    fn the_aux_keys_reach_the_zapret_handler_instead_of_a_refusal() {
+    fn the_channel_keys_reach_the_zapret_handler_instead_of_a_refusal() {
         assert!(!is_server_row_action(Action::ToggleAux));
         assert!(!is_server_row_action(Action::ToggleAuxPinned(1)));
         assert!(!is_server_row_action(Action::ToggleAuxPinned(9)));
+        assert!(!is_server_row_action(Action::ToggleLan));
     }
 
-    /// The keys a strategy genuinely has no meaning for stay refused. `shift+l` is the interesting
-    /// one: it looks like it belongs with the AUX pair, and it does not — a strategy has no LAN to
-    /// share, and quietly starting an exit for it would be the wrong answer to a key that never asked
-    /// about exits.
+    /// The keys a strategy genuinely has no meaning for stay refused: no address to copy, no latency
+    /// of its own to probe, no dedupe key.
     #[test]
     fn the_keys_a_strategy_has_no_meaning_for_are_still_refused() {
         for action in [
-            Action::ToggleLan,
             Action::Details,
             Action::Edit,
             Action::CopyServerUri,

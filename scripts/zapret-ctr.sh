@@ -450,7 +450,7 @@ cmd_import() {
 #
 # This is reporting, not ownership. The script cannot start or stop an exit any more; it can only say
 # what it finds, and it says who started it. The label rather than the name prefix, because a name is
-# something a user can reproduce by hand: a container called `nekotui-zapret-exit-12081` that nekotui
+# something a user can reproduce by hand: a container called `nekotui-zapret-exit-2081` that nekotui
 # did not start is not an exit, and reporting it as one would be the script inventing a fact.
 cmd_status_exits() {
     names=$("$runtime" ps -a --filter "label=nekotui.zapret.exit=1" --format '{{.Names}}' 2>/dev/null || true)

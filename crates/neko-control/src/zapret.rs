@@ -46,7 +46,7 @@ use neko_runtime::{
     RuntimeHandle, ports,
     zapret::{
         Carrier, CompileTarget, ExitNetwork, ExitRun, compile, exit, referenced_assets,
-        tester::{HttpsProbe, ZapretTestConfig, ZapretTestReport, ZapretTester},
+        tester::{HttpsProbe, ProbeRoute, ZapretTestConfig, ZapretTestReport, ZapretTester},
     },
 };
 use neko_store::DbHandle;
@@ -1217,9 +1217,19 @@ impl ZapretService {
     /// including across processes, because the persisted observation is seeded into the tester
     /// before the call.
     ///
+    /// # Where the probes go, which is the whole point of the route
+    ///
+    /// A verdict is only about a strategy if the request met the engine running it, and since
+    /// ADR-0044 that engine lives inside a container's network namespace. A plain HTTPS request from
+    /// this process never gets there, so this method sends the probes **through the exit that runs
+    /// the strategy** — starting one when none is running — and reports the route it used. See
+    /// [`Self::plan_test_route`] for the three cases and
+    /// [`neko_runtime::zapret::ProbeRoute`] for why a route exists at all.
+    ///
     /// # Errors
     ///
     /// * [`ErrorCode::NotFound`] / [`ErrorCode::InvalidArgument`] from [`Self::resolve`].
+    /// * As [`Self::plan_test_route`], when no placement could be established.
     /// * Whatever the store reports when recording the outcome.
     pub async fn test(
         &mut self,
@@ -1228,25 +1238,141 @@ impl ZapretService {
         cancellation: &CancellationToken,
     ) -> Result<ZapretTestReport, PublicError> {
         let strategy = self.resolve(selector).await?;
+        // §9.4's window is consulted *before* the route is planned, because planning a route can
+        // start a container. A rate-limited test performs no I/O at all, and starting an engine in
+        // order to measure nothing is the opposite of that promise — as well as being the one way a
+        // "cheap" repeat press could cost a container.
+        if let Some(outcome) = self.cached_outcome(&strategy, refresh) {
+            return Ok(self.tester.cached_report(strategy.id, outcome));
+        }
+        let planned = self.plan_test_route(&strategy).await?;
+        let report = self
+            .probe_and_record(&strategy, planned.route, cancellation)
+            .await?;
+        // The exit this test started goes away again, best effort and **after** the measurement: the
+        // report is already true and already recorded, and failing the test because a container
+        // would not stop would throw away a real observation. A leftover exit is not silent either —
+        // it is exactly what `nekotui zapret exit status` and the TUI's `m` window list.
+        if let Some(name) = planned.started {
+            let _ = self.exit_down(&ZapretExitTarget::Strategy(name)).await;
+        }
+        Ok(report)
+    }
+
+    /// The outcome §9.4's window already holds for `strategy`, after seeding it from the row.
+    ///
+    /// One method rather than the seeding and the lookup at each call site, because the two are one
+    /// rule and the callers that need them — [`Self::test`] and [`Self::sweep_step`] — both have to
+    /// ask *before* they do anything with a side effect. A caller that asked afterwards would have
+    /// started an engine to answer a question the database had already answered.
+    ///
+    /// `refresh` is the caller's bypass, and it forgets the in-memory observation rather than
+    /// skipping the seeding: a refresh must override what this process remembers *and* what the row
+    /// remembers, or a `--refresh` inside the window would still be answered from the database.
+    fn cached_outcome(
+        &mut self,
+        strategy: &ZapretStrategySummary,
+        refresh: bool,
+    ) -> Option<TestOutcome> {
         if refresh {
             self.tester.forget(strategy.id);
-        } else if let (Some(outcome), Some(at_ms)) = (strategy.last_test, strategy.last_test_at_ms)
-        {
-            // §9.4's rate-limit has to hold across processes, and the row is the only place the
-            // observation time survives one. A negative age means the clock moved backwards, which
-            // is not a reason to skip the probe.
-            if let Ok(age_ms) = u64::try_from(now_ms().saturating_sub(at_ms)) {
-                self.tester
-                    .seed(strategy.id, outcome, Duration::from_millis(age_ms));
-            }
+            return None;
         }
-        let report = self.tester.test(strategy.id, cancellation).await;
+        // §9.4's rate-limit has to hold across processes, and the row is the only place the
+        // observation time survives one. A negative age means the clock moved backwards, which is
+        // not a reason to skip the probe.
+        if let (Some(outcome), Some(at_ms)) = (strategy.last_test, strategy.last_test_at_ms)
+            && let Ok(age_ms) = u64::try_from(now_ms().saturating_sub(at_ms))
+        {
+            self.tester
+                .seed(strategy.id, outcome, Duration::from_millis(age_ms));
+        }
+        self.tester.cached(strategy.id)
+    }
+
+    /// Probe `strategy` through `route` and persist what ran.
+    ///
+    /// The caller has already established that §9.4's window does not cover `strategy`. The tester
+    /// checks again anyway — it owns the rule — and a run that lands on the window's boundary between
+    /// the two checks is answered from the cache rather than by a second probe, which is the safe
+    /// direction for a guarantee that exists to bound how often this product touches the network.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the store reports when recording the outcome.
+    async fn probe_and_record(
+        &mut self,
+        strategy: &ZapretStrategySummary,
+        route: ProbeRoute,
+        cancellation: &CancellationToken,
+    ) -> Result<ZapretTestReport, PublicError> {
+        let report = self.tester.test(strategy.id, route, cancellation).await;
         if !report.from_cache && report.outcome != TestOutcome::Unknown {
             self.db
                 .zapret_record_test(strategy.id, report.outcome, report.degree())
                 .await?;
         }
         Ok(report)
+    }
+
+    /// Decide where a test of `strategy` must send its probes, starting an exit when it has to.
+    ///
+    /// # The three cases, in the order they are tried
+    ///
+    /// 1. **An exit already runs this strategy.** Use it and leave it alone. Its lifetime belongs to
+    ///    whoever started it — a sweep's `enable`, or the user's `Enter` — and a test that tore it
+    ///    down would take the datapath away from the caller that put it there.
+    /// 2. **The container tier can serve.** Start an exit for the strategy and record that this plan
+    ///    started it, so the caller can put the machine back. This is what makes a bare
+    ///    `nekotui zapret test` honest on a machine where nothing is steering: without it the probe
+    ///    would measure the direct path and file that answer under the strategy's name, which is the
+    ///    lie the route exists to remove.
+    /// 3. **It cannot.** Fall back to [`ProbeRoute::Host`] — the route of the deprecated
+    ///    per-platform engine, and the only placement such a machine has.
+    ///
+    /// # Why the decision is one method
+    ///
+    /// "Is one already running" and "start one" are the same decision, and the second half needs the
+    /// port-allocation rule. A caller that asked the first question and acted on it itself would be a
+    /// second place for both to drift.
+    ///
+    /// # Errors
+    ///
+    /// * [`ErrorCode::ExternalProcessFailed`] when a container runtime is present but its daemon
+    ///   refuses to list containers. There is deliberately **no** fallback to the host route in that
+    ///   case: it is a state in which this method cannot know which path it would be measuring, and
+    ///   reporting a verdict about the wrong one is the class of claim ADR-0037 exists to keep out
+    ///   of this subsystem.
+    /// * Everything [`Self::exit_up`] reports, when the tier can serve but the exit will not start.
+    async fn plan_test_route(
+        &self,
+        strategy: &ZapretStrategySummary,
+    ) -> Result<PlannedTestRoute, PublicError> {
+        let status = self.exit_status().await?;
+        let running = status
+            .exits
+            .iter()
+            .find(|row| row.running && row.strategy.as_deref() == Some(strategy.name.as_str()))
+            .and_then(|row| row.host_port);
+        if let Some(port) = running {
+            return Ok(PlannedTestRoute {
+                route: ProbeRoute::socks(port),
+                started: None,
+            });
+        }
+        if !status.ready() {
+            return Ok(PlannedTestRoute {
+                route: ProbeRoute::Host,
+                started: None,
+            });
+        }
+        // By id, so the exit runs exactly the row this test resolved rather than whatever a
+        // re-resolution of the user's spelling would pick if the catalog changed in between.
+        let exit = self.exit_up(&strategy.id.to_string(), None).await?;
+        Ok(PlannedTestRoute {
+            route: ProbeRoute::socks(exit.host_port),
+            started: Some(exit.strategy.name),
+        })
     }
 
     /// Put `selector`'s strategy up and probe it, as one step of a sweep.
@@ -1488,12 +1614,20 @@ impl ZapretExitConfig {
 }
 
 /// One exit, as [`ZapretService::exit_up`] left it.
-#[derive(Debug, Clone)]
+///
+/// `Serialize`/`Deserialize` because the LAN toggle answers over the API with the exit it re-created,
+/// so a remote TUI gets the new direction without a second list call.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ZapretExit {
     /// The strategy the exit runs.
     pub strategy: ZapretStrategySummary,
-    /// The loopback port the exit is published on: nekotui's choice, and the exit's identity.
+    /// The host port the exit is published on: nekotui's choice, and the exit's identity.
     pub host_port: u16,
+    /// Whether the exit is published on the LAN (`0.0.0.0`) rather than on loopback.
+    ///
+    /// Carried here so a caller that has just started an exit can say which direction it opens
+    /// without re-reading the container list, exactly as the port is carried.
+    pub share_lan: bool,
     /// The container's name.
     pub container: String,
     /// The queue the exit's rule feeds and its engine binds.
@@ -1543,6 +1677,23 @@ pub enum ZapretExitTarget {
     Strategy(String),
 }
 
+/// Where a test will send its probes, and what it had to start in order to do it.
+///
+/// The pair travels together because they are one decision with two halves: a caller that knew only
+/// the route could not put the machine back, and a caller that knew only what was started could not
+/// issue the probe. See [`ZapretService::plan_test_route`].
+#[derive(Debug, Clone)]
+struct PlannedTestRoute {
+    /// The path the probes are issued through.
+    route: ProbeRoute,
+    /// The strategy whose exit this plan started, when it started one.
+    ///
+    /// The **strategy**, not the container name: every other caller names an exit by what it runs
+    /// ([`ZapretExitTarget::Strategy`]), and a container name captured at start time could have been
+    /// replaced by the time the teardown runs.
+    started: Option<String>,
+}
+
 /// One row of [`ZapretExitStatus`].
 ///
 /// `Serialize`/`Deserialize` because the TUI reads this list over the API to render the exits
@@ -1557,6 +1708,8 @@ pub struct ZapretExitRow {
     pub host_port: Option<u16>,
     /// The strategy it runs, or `None`.
     pub strategy: Option<String>,
+    /// Whether it is published to the LAN (`0.0.0.0`) rather than to loopback.
+    pub share_lan: bool,
     /// Whether the runtime calls it running.
     pub running: bool,
     /// The runtime's own status line, verbatim.
@@ -1569,6 +1722,7 @@ impl ZapretExitRow {
             name: record.name.clone(),
             host_port: record.host_port,
             strategy: record.strategy.clone(),
+            share_lan: record.share_lan,
             running: record.is_running(),
             state: record.state.clone(),
         }
@@ -1588,6 +1742,25 @@ impl ZapretExitRow {
     #[must_use]
     pub fn endpoint(&self) -> Option<String> {
         self.host_port.map(|port| format!("127.0.0.1:{port}"))
+    }
+
+    /// The string a user pastes into a universal SOCKS client, given the machine's LAN address.
+    ///
+    /// [`Self::endpoint`] is always `127.0.0.1` because that is where the port is published for
+    /// local use. A **LAN-shared** exit is also reachable from another machine, and there the
+    /// address-shaped string a user needs is `<lan_ip>:<port>` — printing `0.0.0.0` would name the
+    /// wildcard bind, which no client can dial. `lan_ip` is `None` when the machine's address could
+    /// not be discovered, in which case the loopback endpoint is returned rather than a wildcard: a
+    /// dialable string is better than a technically-precise unusable one.
+    #[must_use]
+    pub fn dial_endpoint(&self, lan_ip: Option<std::net::Ipv4Addr>) -> Option<String> {
+        let port = self.host_port?;
+        if self.share_lan
+            && let Some(ip) = lan_ip
+        {
+            return Some(format!("{ip}:{port}"));
+        }
+        Some(format!("127.0.0.1:{port}"))
     }
 }
 
@@ -1661,22 +1834,19 @@ impl ZapretExitStatus {
 /// The published port a pinned exit slot maps to, or `None` when there is no such slot.
 ///
 /// `slot` is 1-based, because that is how the AUX hotkeys are numbered: `shift+1` is the first slot.
-/// Slot 1 is [`exit::HOST_PORT_BASE`] itself, and the span runs 15 ports — one per AUX slot the
-/// runtime can hold, which is not a coincidence but the reason [`exit::HOST_PORT_SPAN`] has the value
-/// it does.
+/// Slot 1 is [`exit::HOST_PORT_BASE`] itself (2081 by default), and the span runs 15 ports — one per
+/// AUX slot the runtime can hold, which is not a coincidence but the reason
+/// [`exit::HOST_PORT_SPAN`] has the value it does.
 ///
 /// # Why the mapping lives here and not in the caller
 ///
-/// The published ports are one of three ranges this product owns, and the other two — the 208x AUX
-/// listeners and the image's own 1080 — are allocated in this crate for the same reason: a caller
-/// that re-derives a port range is a second source of truth for it, and the failure mode is silent
-/// (two ranges drift into each other and the product binds a port it did not mean to). The TUI
-/// therefore passes the digit and never the port.
+/// The AUX pool is allocated in this crate, and a caller that re-derives a port range is a second
+/// source of truth for it whose failure mode is silent: two ranges drift into each other and the
+/// product binds a port it did not mean to. The TUI therefore passes the digit and never the port.
 ///
-/// Note that this is *not* the 208x range. A pinned exit slot chooses where the container is
-/// published; which local port an application connects to is a separate question, and for an exit
-/// that is the published port itself — an exit is a local SOCKS listener, not a member of a
-/// multiplexed AUX inbound.
+/// This *is* the 208x range since `ADR-0047`: a zapret exit is an AUX channel, so its published port
+/// is an AUX slot's number rather than a range of its own. A pinned exit slot therefore chooses the
+/// same number `shift+<n>` chooses for a server row.
 #[must_use]
 pub const fn exit_slot_port(slot: u8) -> Option<u16> {
     let slot = slot as u16;
@@ -1684,6 +1854,46 @@ pub const fn exit_slot_port(slot: u8) -> Option<u16> {
         return None;
     }
     Some(exit::HOST_PORT_BASE + (slot - 1))
+}
+
+/// The ports an exit must not take: the runtime's own, held or planned, plus the exits already up.
+///
+/// This is the whole of the "one pool, two writers, no loose ends" argument (ADR-0047). The runtime's
+/// own allocator already skips ports it can *bind*, but a port it has assigned to an AUX and not yet
+/// bound is invisible to a bind probe — so the planned ports are unioned in explicitly. `desired` is
+/// consulted as well as `applied` because that gap is exactly the window between "the runtime decided"
+/// and "sing-box is listening".
+///
+/// A free function rather than four lines inside the service so the union is unit-testable without a
+/// container runtime: it is the part with a contract, and the `snapshot()` call is the only part that
+/// needs the machine.
+fn exit_port_reservations(
+    runtime: Option<&RuntimeHandle>,
+    existing: &[exit::ExitRecord],
+) -> Vec<u16> {
+    let mut reserved: Vec<u16> = existing
+        .iter()
+        .filter_map(|record| record.host_port)
+        .collect();
+    if let Some(runtime) = runtime {
+        let snapshot = runtime.snapshot();
+        reserved.extend(
+            snapshot
+                .applied
+                .connections
+                .iter()
+                .map(|connection| connection.socks_addr.port()),
+        );
+        if let Some(desired) = &snapshot.desired {
+            reserved.extend(
+                desired
+                    .connections
+                    .iter()
+                    .filter_map(|conn| conn.socks_port),
+            );
+        }
+    }
+    reserved
 }
 
 impl ZapretService {
@@ -1722,6 +1932,59 @@ impl ZapretService {
         &self,
         selector: &str,
         port: Option<u16>,
+    ) -> Result<ZapretExit, PublicError> {
+        self.exit_up_with(selector, port, None).await
+    }
+
+    /// Re-point the exit `selector`'s strategy runs on, turning LAN sharing on or off.
+    ///
+    /// A start rather than a live change, because a container's publish mapping is fixed when it is
+    /// created: the container is removed and started again on the same port with the new binding. The
+    /// port does not move, so a client already pointed at it keeps working — only the interface the
+    /// port is reachable on changes.
+    ///
+    /// # Errors
+    ///
+    /// * [`ErrorCode::NotFound`] when no exit is running that strategy. Sharing an exit to the
+    ///   network is a property of a running exit; starting one here would turn a share key into a
+    ///   connect key, which is not a meaning `shift+-` has ever had.
+    /// * Otherwise as [`Self::exit_up`].
+    pub async fn exit_share(
+        &self,
+        selector: &str,
+        share_lan: bool,
+    ) -> Result<ZapretExit, PublicError> {
+        let config = ZapretExitConfig::from_env();
+        let carrier = Carrier::detect(&config.image).await?;
+        let strategy = self.resolve(selector).await?;
+        let running = carrier.list().await.unwrap_or_default();
+        let Some(port) = running
+            .iter()
+            .find(|record| record.strategy.as_deref() == Some(strategy.name.as_str()))
+            .and_then(|record| record.host_port)
+        else {
+            return Err(PublicError::new(
+                ErrorCode::NotFound,
+                format!("{:?} is not connected", strategy.name),
+            )
+            .detail(
+                "start its exit first with `+` (or `shift+<n>` for a named slot); sharing a \
+                 strategy that is not connected would have to start one, which is what `+` is for",
+            ));
+        };
+        self.exit_up_with(selector, Some(port), Some(share_lan))
+            .await
+    }
+
+    /// [`Self::exit_up`] with every choice explicit.
+    ///
+    /// `share_lan` is tri-state on purpose: `None` means "keep whatever the current exit has" (the
+    /// ordinary `exit up`), `Some(_)` means the caller decided (which is only [`Self::exit_share`]).
+    async fn exit_up_with(
+        &self,
+        selector: &str,
+        port: Option<u16>,
+        share_lan: Option<bool>,
     ) -> Result<ZapretExit, PublicError> {
         let config = ZapretExitConfig::from_env();
         let carrier = Carrier::detect(&config.image).await?;
@@ -1773,11 +2036,17 @@ impl ZapretService {
                 .iter()
                 .find(|record| record.strategy.as_deref() == Some(strategy.name.as_str()))
                 .and_then(|record| record.host_port)
-                .map_or_else(
-                    || ports::allocate(exit::HOST_PORT_BASE, exit::HOST_PORT_SPAN),
-                    Ok,
-                )?,
+                .map_or_else(|| self.allocate_exit_port(&existing), Ok)?,
         };
+        // The slot's LAN state survives a strategy change unless the caller decided otherwise. It is
+        // a property of the *port* the user chose (`shift+-`), not of the strategy that happens to
+        // be on it, so re-pointing at another strategy must not silently close the port to the LAN.
+        let share_lan = share_lan.unwrap_or_else(|| {
+            existing
+                .iter()
+                .find(|record| record.host_port == Some(host_port))
+                .is_some_and(|record| record.share_lan)
+        });
         let name = exit::container_name(host_port);
 
         // Best effort, and before the bundle is rewritten: see the order note above.
@@ -1799,12 +2068,14 @@ impl ZapretService {
                 bundle_dir: &exported.bundle.dir,
                 assets_dir: &exported.bundle.assets_dir,
                 resolver: &config.network.resolver,
+                share_lan,
             })
             .await?;
 
         Ok(ZapretExit {
             strategy,
             host_port,
+            share_lan,
             container: name,
             queue: exported.queue,
             tokens: exported.tokens,
@@ -1813,6 +2084,21 @@ impl ZapretService {
             bundle: exported.bundle.dir.clone(),
             logs: started.logs,
         })
+    }
+
+    /// The next free port of the shared AUX pool, skipping the ports the runtime holds or has
+    /// planned and the ports other exits publish on.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::PortBusy`] when every port in the pool is taken — which is also the honest
+    /// signal that the 15-channel ceiling has been reached (ADR-0042 decision 2).
+    fn allocate_exit_port(&self, existing: &[exit::ExitRecord]) -> Result<u16, PublicError> {
+        ports::allocate_reserved(
+            exit::HOST_PORT_BASE,
+            exit::HOST_PORT_SPAN,
+            &exit_port_reservations(self.runtime().ok(), existing),
+        )
     }
 
     /// Stop and remove exits, returning the containers that were removed.
@@ -1952,6 +2238,17 @@ fn env_non_empty(name: &str) -> Option<String> {
 #[must_use]
 pub fn container_tier_hint() -> &'static str {
     "a zapret exit is a container, so it needs no engine on this host — see `nekotui zapret exit status`"
+}
+
+/// The ecosystem commands that bring the container router up, for a surface that could not reach it.
+///
+/// The same block [`ZapretExitStatus::guidance`] carries, exposed without a status because a surface
+/// can fail to *read* the status — a daemon that does not answer, or a check that timed out — and
+/// still has to tell the user what to run. One spelling, so the TUI's modal and the error's detail
+/// cannot disagree about which commands start the ecosystem.
+#[must_use]
+pub fn container_router_guidance() -> &'static str {
+    neko_runtime::zapret::CARRIER_GUIDANCE
 }
 
 /// Recompose the two failures — the container exit's and the deprecated host engine's — into one.
@@ -2233,13 +2530,13 @@ mod tests {
     #[test]
     fn only_the_host_engine_placement_is_deprecated() {
         let exit = ZapretEnablePlacement::Exit {
-            container: exit::container_name(12081),
-            endpoint: "127.0.0.1:12081".to_owned(),
+            container: exit::container_name(2081),
+            endpoint: "127.0.0.1:2081".to_owned(),
             strategy: "general-alt9".to_owned(),
         };
         // The summary names the endpoint an application connects to — the published port — and
         // never the container's own, which is a number nothing outside the container can use.
-        assert_eq!(exit.summary(), "exit at 127.0.0.1:12081");
+        assert_eq!(exit.summary(), "exit at 127.0.0.1:2081");
         assert!(!exit.is_deprecated());
 
         let host = ZapretEnablePlacement::HostEngine {
@@ -2262,22 +2559,23 @@ mod tests {
     fn the_exit_endpoint_is_the_published_port() {
         let exit = ZapretExit {
             strategy: summary("general-alt9"),
-            host_port: 12081,
-            container: exit::container_name(12081),
+            host_port: 2081,
+            share_lan: false,
+            container: exit::container_name(2081),
             queue: exit::QUEUE,
             tokens: 87,
             dropped: Vec::new(),
             assets: 2,
-            bundle: PathBuf::from("/state/exits/12081"),
+            bundle: PathBuf::from("/state/exits/2081"),
             logs: String::new(),
         };
-        assert_eq!(exit.endpoint(), "127.0.0.1:12081");
+        assert_eq!(exit.endpoint(), "127.0.0.1:2081");
         assert_ne!(
             exit.host_port,
             exit::CONTAINER_SOCKS_PORT,
             "the published port must not be the container's own, or the two roles would collide"
         );
-        assert_eq!(exit.container, "nekotui-zapret-exit-12081");
+        assert_eq!(exit.container, "nekotui-zapret-exit-2081");
     }
 
     /// A status row computes the same endpoint as the exit it came from, and says nothing when it has
@@ -2293,19 +2591,20 @@ mod tests {
             name: "nekotui-zapret-exit".to_owned(),
             host_port: port,
             strategy: Some("general-alt9".to_owned()),
+            share_lan: false,
             running: true,
             state: "Up 1 minute".to_owned(),
         };
         assert_eq!(
-            row(Some(12081)).endpoint().as_deref(),
-            Some("127.0.0.1:12081")
+            row(Some(2081)).endpoint().as_deref(),
+            Some("127.0.0.1:2081")
         );
         assert_eq!(
             row(Some(exit::HOST_PORT_BASE + exit::HOST_PORT_SPAN - 1))
                 .endpoint()
                 .as_deref(),
-            Some("127.0.0.1:12094"),
-            "the last port of the range is the last one a slot can name"
+            Some("127.0.0.1:2094"),
+            "the last port of the pool is the last one a slot can name"
         );
         assert_eq!(
             row(None).endpoint(),
@@ -2317,8 +2616,8 @@ mod tests {
     /// A pinned slot names a port inside the exit range, and every port in the range has a slot.
     ///
     /// Both halves matter and they fail differently. A slot that mapped outside the range would have
-    /// `shift+<n>` publish an exit onto a 208x AUX listener or onto the image's own port — the
-    /// collision the three-range split exists to prevent, arriving through the one door that takes a
+    /// `shift+<n>` publish an exit onto a server AUX listener or onto the image's own port — the
+    /// collision the shared pool exists to prevent, arriving through the one door that takes a
     /// number from a keystroke. A port with no slot would be one the user can only reach by letting
     /// nekotui choose, which would make "pinned" mean "sometimes pinnable".
     #[test]
@@ -2535,12 +2834,13 @@ mod tests {
     #[test]
     fn a_row_carries_the_runtime_state_and_its_own_running_flag() {
         let records = exit::parse_records(
-            "nekotui-zapret-exit-12081\t12081\tgeneral-alt9\t200\tExited (1) 3 seconds ago\n",
+            "nekotui-zapret-exit-2081\t2081\tgeneral-alt9\t200\t0\tExited (1) 3 seconds ago\n",
         );
         let row = ZapretExitRow::from_record(&records[0]);
-        assert_eq!(row.name, "nekotui-zapret-exit-12081");
-        assert_eq!(row.host_port, Some(12081));
+        assert_eq!(row.name, "nekotui-zapret-exit-2081");
+        assert_eq!(row.host_port, Some(2081));
         assert_eq!(row.strategy.as_deref(), Some("general-alt9"));
+        assert!(!row.share_lan);
         assert!(!row.running);
         assert_eq!(row.state, "Exited (1) 3 seconds ago");
     }

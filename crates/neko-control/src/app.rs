@@ -9,8 +9,8 @@ use crate::{
     operation_registry::OperationRegistry,
     subscription_service,
     zapret::{
-        ZapretArmOutcome, ZapretCatalog, ZapretEnableOutcome, ZapretExitStatus, ZapretExitTarget,
-        ZapretService, ZapretSweepStep,
+        ZapretArmOutcome, ZapretCatalog, ZapretEnableOutcome, ZapretExit, ZapretExitStatus,
+        ZapretExitTarget, ZapretService, ZapretSweepStep,
     },
 };
 use futures_util::{StreamExt, stream};
@@ -3787,6 +3787,24 @@ impl AppService {
         target: &ZapretExitTarget,
     ) -> Result<Vec<String>, PublicError> {
         self.zapret_service()?.exit_down(target).await
+    }
+
+    /// Turn an exit's LAN sharing on or off, re-creating its container on the same port.
+    ///
+    /// The TUI's `shift+-` reaches this. It is *not* [`Self::zapret_exit_down`] and not
+    /// [`Self::zapret_enable_at`]: the exit must already be running (a share key does not connect),
+    /// and the port must not move (a client already pointed at it keeps working).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::NotFound`] when no exit runs `selector`'s strategy, and otherwise as
+    /// [`ZapretService::exit_share`].
+    pub async fn zapret_exit_lan(
+        &self,
+        selector: &str,
+        lan: bool,
+    ) -> Result<ZapretExit, PublicError> {
+        self.zapret_service()?.exit_share(selector, lan).await
     }
 
     /// Take the raw tier down and clear the active marker with it.

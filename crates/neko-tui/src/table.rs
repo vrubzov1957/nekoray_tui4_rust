@@ -1,7 +1,7 @@
 use crate::{state::UiState, theme};
 use ratatui::{
     layout::{Constraint, Rect},
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Cell, Row, Table},
 };
@@ -132,19 +132,18 @@ pub fn zapret_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
             continue;
         };
         let on_cursor = cursor == Some(position);
-        // `*` is the server table's "applied" marker, reused for "this is the strategy the engine
-        // is running" — the one row that differs from the rest in a way the user acts on.
-        //
-        // The authority is the **engine**, not the catalog's `active` flag. That flag is written by
-        // `ZapretService::enable`/`disable` and read back only on request, so after a toggle — or
-        // after a crash — it can still name a strategy that is not steering. Drawing the star from
-        // it is what made a stopped plane look enabled (ADR-0037 decision 3).
-        let running = is_running_strategy(state, &strategy.id);
-        let marker = if running { "*" } else { " " };
+        // The `C` column is the server table's `c` column, for strategies: `-` is an AUX channel
+        // this machine can reach, `=` is the same channel opened to the LAN. It is read from the
+        // **exit list**, not from the engine snapshot or the catalog's `active` flag: several exits
+        // can run at once (ADR-0042 decision 2), so per-strategy connectivity is a question only the
+        // container list can answer, and the `*` this column replaced was a single value trying to
+        // describe a plural world. A strategy has no `*` state at all — it can never be Primary.
+        let marker = state.zapret_exit_marker(&strategy.name);
+        let connected = state.zapret_exit_connected(&strategy.name);
         let (test, test_style) = zapret_test_display(strategy);
         let style = if on_cursor {
             Style::default().bg(theme::SELECTION).fg(theme::TEXT)
-        } else if running {
+        } else if connected {
             Style::default().fg(theme::GREEN)
         } else {
             Style::default().fg(theme::TEXT)
@@ -155,7 +154,10 @@ pub fn zapret_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
                 Cell::from(marker),
                 Cell::from(format!("{:>4}", position + 1)),
                 Cell::from(strategy.name.clone()),
-                Cell::from(platform_list(strategy.platforms)),
+                // No `platforms` column: since ADR-0044 the strategy runs in a Linux container on
+                // **every** host, so the mask is no longer a fact about where this row can run — it
+                // would be a column of constants, and a reader would infer a choice that no longer
+                // exists.
                 Cell::from(tier_label(strategy.tier)),
                 Cell::from(Line::from(Span::styled(test, test_style))),
             ])
@@ -163,7 +165,7 @@ pub fn zapret_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
         );
     }
     let formatted = rows.len();
-    let header = Row::new(vec!["", "s", "#", "strategy", "platforms", "tier", "test"]).style(
+    let header = Row::new(vec!["", "c", "#", "strategy", "tier", "test"]).style(
         Style::default()
             .fg(theme::MUTED)
             .add_modifier(Modifier::BOLD),
@@ -176,16 +178,11 @@ pub fn zapret_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
     )
 }
 
-/// Whether a strategy row is the one the engine is running — the `*` marker and the green style.
-///
-/// Split out so the "the engine is the authority, not the catalog's `active` flag" rule is
-/// unit-testable without a terminal: the table widget itself exposes nothing to assert on.
-fn is_running_strategy(state: &UiState, id: &neko_domain::ZapretStrategyId) -> bool {
-    state.zapret_running_strategy().as_ref() == Some(id)
-}
-
 /// Column widths for [`zapret_table`], responsive the same way [`responsive_widths`] is: the name is
 /// the column that gets the leftover, and everything but the marks is dropped when narrow.
+///
+/// Six columns, matching the header: cursor, `c`, `#`, strategy, tier, test. The `platforms` column is
+/// gone (ADR-0044), which is what returns the width to the strategy name at every breakpoint.
 fn zapret_widths(width: u16) -> Vec<Constraint> {
     if width < 78 {
         vec![
@@ -193,7 +190,6 @@ fn zapret_widths(width: u16) -> Vec<Constraint> {
             Constraint::Length(1),
             Constraint::Length(4),
             Constraint::Min(6),
-            Constraint::Length(0),
             Constraint::Length(0),
             Constraint::Length(0),
         ]
@@ -204,7 +200,6 @@ fn zapret_widths(width: u16) -> Vec<Constraint> {
             Constraint::Length(4),
             Constraint::Min(10),
             Constraint::Length(0),
-            Constraint::Length(0),
             Constraint::Length(12),
         ]
     } else {
@@ -213,31 +208,10 @@ fn zapret_widths(width: u16) -> Vec<Constraint> {
             Constraint::Length(1),
             Constraint::Length(4),
             Constraint::Min(16),
-            Constraint::Length(22),
             Constraint::Length(7),
             Constraint::Length(14),
         ]
     }
-}
-
-/// The platforms a strategy can run on, in the CLI's own vocabulary (`nekotui zapret status` prints
-/// the same names) so the two surfaces can be compared line for line.
-fn platform_list(platforms: neko_domain::PlatformMask) -> String {
-    let mut names = Vec::new();
-    for (bit, name) in [
-        (neko_domain::PlatformMask::WINDOWS, "windows"),
-        (neko_domain::PlatformMask::LINUX, "linux"),
-        (neko_domain::PlatformMask::MACOS_DIVERT, "macos-divert"),
-        (neko_domain::PlatformMask::MACOS_PROXY, "macos-proxy"),
-    ] {
-        if platforms.contains(bit) {
-            names.push(name);
-        }
-    }
-    if names.is_empty() {
-        return "none".to_owned();
-    }
-    names.join(",")
 }
 
 /// What a capability tier means for the engine, in four characters.
@@ -249,7 +223,6 @@ fn tier_label(tier: neko_domain::CapabilityTier) -> &'static str {
     }
 }
 
-/// The last probe of a strategy, painted like the server table's result column.
 /// The `test` cell of one strategy row: the degree (`x/y` endpoints answered) and a badge naming the
 /// services that answered **in full**.
 ///
@@ -283,21 +256,31 @@ fn zapret_test_display(strategy: &neko_domain::ZapretStrategySummary) -> (String
         label.push(' ');
         label.push_str(&clear_group_badge(&degree.clear_groups));
     }
-    // The colour follows the **verdict**, not the ratio. A strategy the engine calls unreachable while
-    // some endpoints answered is still a strategy that does not work, and painting it green on the
-    // strength of `7/9` would be the row arguing with its own verdict.
-    let style = match outcome {
-        neko_domain::TestOutcome::Reachable => Style::default().fg(theme::GREEN),
-        neko_domain::TestOutcome::Unreachable | neko_domain::TestOutcome::Error => {
-            Style::default().fg(theme::RED)
-        }
-        // `Unknown` next to numbers is a state the store cannot produce — the two columns are written
-        // by one statement — but the cell must still render something rather than guess a verdict.
-        neko_domain::TestOutcome::Unknown | neko_domain::TestOutcome::Testing => {
-            Style::default().fg(theme::MUTED)
-        }
-    };
+    // The colour is a **gradient over the numbers**, not a verdict. A binary green/red on `9/9`
+    // reported `8/9` and `0/9` identically, which is the wrong end of the scale: a strategy that
+    // answers eight of nine is one tweak away from working, and one the user should reach for before
+    // the grey ones. So `≤2` is grey (it does not work), a full house is green (it works), and
+    // everything between is blue (it works partially — try it). The thresholds are on the observed
+    // counts rather than a hard-coded 9, because the target set can grow and the rule is about the
+    // proportion, not about the number nine.
+    let style = Style::default().fg(zapret_degree_color(degree.answered, degree.total));
     (label, style)
+}
+
+/// The colour of a strategy's `x/y` cell, from the numbers alone.
+///
+/// `≤2` answered is grey, a full house is green, and everything between is blue. The `total` guard
+/// keeps a degenerate one- or two-endpoint set from painting everything green: a set that small has
+/// no "partial" band to distinguish, so it follows the same rule as any other — only a full house is
+/// green.
+fn zapret_degree_color(answered: u32, total: u32) -> Color {
+    if answered <= 2 {
+        theme::MUTED
+    } else if answered >= total && total > 2 {
+        theme::GREEN
+    } else {
+        theme::BLUE
+    }
 }
 
 /// The initials of the services that answered in full, in the order the runtime listed them.
@@ -633,14 +616,11 @@ mod tests {
 #[cfg(test)]
 mod zapret_table_tests {
     use super::{
-        clear_group_badge, is_running_strategy, platform_list, test_outcome_display, tier_label,
+        clear_group_badge, test_outcome_display, tier_label, zapret_degree_color,
         zapret_test_display, zapret_widths,
     };
-    use crate::state::{test_state, test_zapret_catalog};
     use crate::theme;
-    use neko_domain::{
-        CapabilityTier, PlatformMask, TestOutcome, ZapretEngineStatus, ZapretTestDegree,
-    };
+    use neko_domain::{CapabilityTier, PlatformMask, TestOutcome, ZapretTestDegree};
 
     /// One strategy row, with the two probe fields the `test` cell reads.
     fn strategy(
@@ -659,17 +639,6 @@ mod zapret_table_tests {
             last_test_degree: degree,
             update_rev: 1,
         }
-    }
-
-    /// The same words the CLI prints, so the two surfaces can be compared line for line.
-    #[test]
-    fn platform_lists_use_the_cli_vocabulary() {
-        assert_eq!(
-            platform_list(PlatformMask::ALL),
-            "windows,linux,macos-divert,macos-proxy"
-        );
-        assert_eq!(platform_list(PlatformMask::LINUX), "linux");
-        assert_eq!(platform_list(PlatformMask::NONE), "none");
     }
 
     #[test]
@@ -698,39 +667,16 @@ mod zapret_table_tests {
     /// server table follows.
     #[test]
     fn the_name_survives_a_narrow_terminal() {
+        // Six columns now that `platforms` is gone (ADR-0044): cursor, `c`, `#`, strategy, tier,
+        // test. The name still gets the leftover, and the columns after it still collapse first.
         let narrow = zapret_widths(60);
-        assert_eq!(narrow.len(), 7);
+        assert_eq!(narrow.len(), 6);
         assert_eq!(narrow[0], ratatui::layout::Constraint::Length(1));
         assert_eq!(narrow[3], ratatui::layout::Constraint::Min(6));
         assert_eq!(narrow[4], ratatui::layout::Constraint::Length(0));
+        assert_eq!(narrow[5], ratatui::layout::Constraint::Length(0));
         let wide = zapret_widths(140);
         assert_eq!(wide[3], ratatui::layout::Constraint::Min(16));
-    }
-
-    /// The star follows the engine, not the catalog row. A catalog that still says `active` while
-    /// nothing is running — the state after a toggle the TUI has not re-read — must mark nothing.
-    #[test]
-    fn the_star_marks_what_the_engine_runs_not_what_the_catalog_persisted() {
-        let mut state = test_state();
-        state.zapret_catalog = test_zapret_catalog(&[("first", true), ("second", false)]);
-        let first = state.zapret_strategies()[0].id;
-        let second = state.zapret_strategies()[1].id;
-
-        assert!(
-            !is_running_strategy(&state, &first),
-            "the catalog's `active` flag is not proof that anything is steering"
-        );
-
-        state.zapret.status = ZapretEngineStatus::Running;
-        state.zapret.active_strategy_id = Some(second);
-        assert!(is_running_strategy(&state, &second));
-        assert!(
-            !is_running_strategy(&state, &first),
-            "the strategy the catalog marked active is not the one running"
-        );
-
-        state.zapret.status = ZapretEngineStatus::Idle;
-        assert!(!is_running_strategy(&state, &second));
     }
 
     /// The cell says how much of the endpoint set answered, and names only the services that came
@@ -747,8 +693,8 @@ mod zapret_table_tests {
         assert_eq!(label, "7/9 D+G");
         assert_eq!(
             style.fg,
-            Some(theme::RED),
-            "the verdict decides the colour, not the ratio"
+            Some(theme::BLUE),
+            "7 of 9 is the partial band, whatever the verdict says"
         );
 
         // A service that lost one endpoint is not named at all: `D` alone means Discord answered in
@@ -778,6 +724,38 @@ mod zapret_table_tests {
             zapret_test_display(&strategy(Some(TestOutcome::Reachable), Some(clean)));
         assert_eq!(label, "9/9 D+Y+G+C");
         assert_eq!(style.fg, Some(theme::GREEN));
+    }
+
+    /// The colour is a gradient over the numbers: `≤2` grey, a full house green, in between blue.
+    ///
+    /// The bands are the user's rule, and the boundaries are the part worth pinning: a binary
+    /// green/red made `8/9` and `0/9` look the same, which hides the strategy most worth trying.
+    #[test]
+    fn the_colour_is_a_gradient_over_the_numbers() {
+        assert_eq!(zapret_degree_color(0, 9), theme::MUTED);
+        assert_eq!(zapret_degree_color(1, 9), theme::MUTED);
+        assert_eq!(zapret_degree_color(2, 9), theme::MUTED);
+        assert_eq!(zapret_degree_color(3, 9), theme::BLUE);
+        assert_eq!(zapret_degree_color(8, 9), theme::BLUE);
+        assert_eq!(zapret_degree_color(9, 9), theme::GREEN);
+        // A degenerate set has no partial band, so only a full house is green and the floor is grey.
+        assert_eq!(zapret_degree_color(1, 1), theme::MUTED);
+        assert_eq!(zapret_degree_color(2, 2), theme::MUTED);
+    }
+
+    /// A `≤2` result is grey in the cell, not red: two endpoints answering is the "does not work"
+    /// floor, and grey says "ignore this row" rather than "this row is broken".
+    #[test]
+    fn a_two_of_nine_row_is_grey() {
+        let degree = ZapretTestDegree {
+            answered: 2,
+            total: 9,
+            clear_groups: Vec::new(),
+        };
+        let (label, style) =
+            zapret_test_display(&strategy(Some(TestOutcome::Unreachable), Some(degree)));
+        assert_eq!(label, "2/9");
+        assert_eq!(style.fg, Some(theme::MUTED));
     }
 
     /// A row the sweep has not reached renders exactly as it did before the degree existed — the

@@ -365,9 +365,9 @@ zapret-ctr-shell name="":
 
 # Start an exit for `strategy`, or re-point the existing one at it.
 #
-# The port is the exit's identity and the product chooses it: the first free one above 12081, above
-# every AUX listener (208x) and the TUN bridge (2208), so a port listing shows which of the three
-# roles a socket has. `--port` names one explicitly.
+# The port is the exit's identity and the product chooses it: the first free one above 2081, in the
+# same pool the AUX listeners use (above the Primary 2080 and the TUN bridge 2208 is reserved
+# separately), so a port listing shows which role a socket has. `--port` names one explicitly.
 zapret-ctr-exit-up strategy port="":
     NEKOTUI_HOME=target/ctr-home cargo run -p nekotui --locked -q -- zapret exit up "{{strategy}}" {{ if port == "" { "" } else { "--port " + port } }}
 

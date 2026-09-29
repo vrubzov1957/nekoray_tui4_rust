@@ -1446,14 +1446,14 @@ mod tests {
     #[test]
     fn exit_down_needs_exactly_one_way_to_name_what_it_removes() {
         assert_eq!(
-            exit_down_target(Some(12081), false).expect("a port"),
-            ZapretExitTarget::Port(12081)
+            exit_down_target(Some(2081), false).expect("a port"),
+            ZapretExitTarget::Port(2081)
         );
         assert_eq!(
             exit_down_target(None, true).expect("--all"),
             ZapretExitTarget::All
         );
-        assert!(exit_down_target(Some(12081), true).is_err());
+        assert!(exit_down_target(Some(2081), true).is_err());
         assert!(exit_down_target(None, false).is_err());
     }
 

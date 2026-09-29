@@ -32,6 +32,21 @@
 //! load a *persisted* observation (from `ZapretStrategySummary::last_test_at_ms`) into the same
 //! cache. Both halves are needed and neither is sufficient.
 //!
+//! # Where a probe's bytes have to go, and why that changed
+//!
+//! A verdict is only about a strategy if the request actually met the engine running it, and for as
+//! long as the engine was a host process that was free: `winws` and a host `nfqws` intercept the
+//! machine's own traffic, so an ordinary HTTPS request from this process traversed the strategy
+//! under test. The container placement (ADR-0044) removed that, silently. An exit's `nfqws` and its
+//! nftables rule live inside the container's network namespace, so nothing on the host steers, and a
+//! plain request never meets an engine whatever the caller believes is running — every strategy then
+//! scores the *direct* path's result under its own name.
+//!
+//! [`ProbeRoute`] is that fact made explicit: a probe is told where to send its bytes, and the
+//! SOCKS route sends them into the exit's namespace, where the rule and the engine are. The route is
+//! a parameter of the run rather than a property of the probe because the same probe measures both
+//! placements.
+//!
 //! # Why the network call is behind a trait
 //!
 //! Every gate in this repository runs without a network, and a test that needs `YouTube` to pass is
@@ -291,11 +306,94 @@ impl ProbeResponse {
     }
 }
 
+// =============================================================================================
+// How a probe reaches the engine
+// =============================================================================================
+
+/// Where a probe's bytes are sent — the fact that decides whether they meet an engine at all.
+///
+/// See the module documentation for why this exists. In one line: the container placement moved the
+/// engine into a network namespace, so a probe has to be *routed* into that namespace rather than
+/// hoping to share a stack with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeRoute {
+    /// The host's own network stack — where the deprecated per-platform engine steers.
+    ///
+    /// Still a real route rather than a legacy afterthought. It is the placement the raw tier falls
+    /// back to on a machine with no container runtime, and its whole mechanism is intercepting this
+    /// process's traffic, so this is the route that measures it. It is also the route a machine with
+    /// nothing steering takes, which reports the direct path: an honest answer to "what does this
+    /// machine do right now", and one the outcome vocabulary already separates from "a strategy
+    /// failed" (`Error` rather than `Unreachable`).
+    Host,
+    /// The SOCKS5 listener a container exit publishes on `127.0.0.1:<port>`.
+    ///
+    /// The **port** rather than a formatted address, because the published port is the exit's
+    /// identity everywhere else in this subsystem and a route carrying a string would be a second
+    /// place for the `127.0.0.1` spelling to drift out of step with `ZapretExit::endpoint`.
+    Socks(u16),
+}
+
+impl ProbeRoute {
+    /// The route through the exit published on `port`.
+    #[must_use]
+    pub const fn socks(port: u16) -> Self {
+        Self::Socks(port)
+    }
+
+    /// The loopback address a client dials, or `None` on the host route.
+    #[must_use]
+    pub fn endpoint(self) -> Option<String> {
+        match self {
+            Self::Host => None,
+            Self::Socks(port) => Some(format!("127.0.0.1:{port}")),
+        }
+    }
+
+    /// The proxy URL this route configures a client with, or `None` on the host route.
+    ///
+    /// `socks5h` and not `socks5`, and the `h` is load-bearing: it makes the **proxy** resolve the
+    /// name, so the DNS query is issued inside the container's namespace and travels the path the
+    /// connection does. `socks5` would resolve the name here, on the host, and hand the exit an
+    /// address — leaking the query onto exactly the path this subsystem exists to repair, and
+    /// possibly resolving to an address the exit would not have chosen. The exit is given a resolver
+    /// of its own (`exit::ExitRun::resolver`) for the same reason.
+    #[must_use]
+    pub fn proxy_url(self) -> Option<String> {
+        self.endpoint()
+            .map(|endpoint| format!("socks5h://{endpoint}"))
+    }
+
+    /// One line naming where a verdict was measured, for a report that has to be read honestly.
+    ///
+    /// The same argument [`HttpsProbe::DESCRIPTION`] makes about the TLS stack: a verdict is a
+    /// verdict about a path as well as a client, and a user comparing two strategies needs to know
+    /// which path produced the numbers. This is what a caller puts on the report.
+    #[must_use]
+    pub fn describe(self) -> String {
+        match self {
+            Self::Host => "the host's own stack".to_owned(),
+            Self::Socks(port) => format!("the exit at 127.0.0.1:{port}"),
+        }
+    }
+}
+
 /// Performs one probe. See the module documentation for why this is a seam.
 #[allow(async_fn_in_trait)]
 pub trait ZapretProbe: Send + Sync {
-    /// Request `url` with `Range: bytes=0-<range_bytes - 1>` and report what happened.
-    async fn probe(&self, url: &str, range_bytes: u32, timeout: Duration) -> ProbeResponse;
+    /// Request `url` with `Range: bytes=0-<range_bytes - 1>` **through `route`**, and report what
+    /// happened.
+    ///
+    /// The route is a parameter rather than a property of the implementation because it is a
+    /// property of the *run*: one probe measures a container exit and a host engine, and which of
+    /// the two is in play is a decision the caller makes per test. See [`ProbeRoute`].
+    async fn probe(
+        &self,
+        route: ProbeRoute,
+        url: &str,
+        range_bytes: u32,
+        timeout: Duration,
+    ) -> ProbeResponse;
 }
 
 // =============================================================================================
@@ -363,6 +461,14 @@ pub struct ZapretTestReport {
     pub outcome: TestOutcome,
     /// `true` when the rate-limit returned a cached observation and no probe ran.
     pub from_cache: bool,
+    /// Where the probes were sent, or `None` when none ran.
+    ///
+    /// Carried on the report rather than left to the caller because it is half of what a verdict
+    /// *means*: "this strategy scores 2 of 9" and "this strategy scores 2 of 9 measured through the
+    /// exit at `127.0.0.1:2081`" are different claims, and the second is the one a user comparing
+    /// strategies needs. `None` exactly when `from_cache` is set or the run was cancelled — the
+    /// states in which no probe was issued and naming a path would be inventing one.
+    pub route: Option<ProbeRoute>,
     /// Per-endpoint detail, in `config.targets` order. Empty when `from_cache` is set.
     pub probes: Vec<TargetProbe>,
 }
@@ -547,10 +653,33 @@ impl<P: ZapretProbe> ZapretTester<P> {
         self.cache.remove(&id);
     }
 
-    /// Test one strategy, honouring §9.4's rate-limit.
+    /// The report §9.4's rate-limit produces: the remembered outcome, no probes, no I/O.
+    ///
+    /// Public, and separate from [`Self::test`], because a caller may have **side effects it must
+    /// not incur for a cached answer**. The service that drives this tester starts a container exit
+    /// before a real probe — that is where the engine is — and starting one to measure nothing is
+    /// the opposite of what §9.4's window means. Such a caller asks [`Self::cached`] first and
+    /// builds the report with this, which keeps the shape of a cached report in one place instead of
+    /// letting each caller assemble one and drift.
+    #[must_use]
+    pub fn cached_report(&self, id: ZapretStrategyId, outcome: TestOutcome) -> ZapretTestReport {
+        ZapretTestReport {
+            strategy_id: id,
+            outcome,
+            from_cache: true,
+            // No probe ran, so there is no path to name. `from_cache` already says why.
+            route: None,
+            probes: Vec::new(),
+        }
+    }
+
+    /// Test one strategy through `route`, honouring §9.4's rate-limit.
     ///
     /// A test inside the window returns the cached outcome with an empty probe list and no network
     /// I/O at all — §9.4 requires the cached *outcome*, not a suppressed-but-still-probing request.
+    /// `route` is therefore not consulted on that path; it decides where the probes go when they do
+    /// run, and appears on the report as the path the verdict is about.
+    ///
     /// The first probe of a real run is delayed by a random `0..=config.jitter`; the delay is
     /// cancellable, and a cancelled run returns an empty report classified as
     /// [`TestOutcome::Unknown`] rather than inventing a verdict.
@@ -563,20 +692,16 @@ impl<P: ZapretProbe> ZapretTester<P> {
     pub async fn test(
         &mut self,
         id: ZapretStrategyId,
+        route: ProbeRoute,
         cancellation: &CancellationToken,
     ) -> ZapretTestReport {
         if let Some(outcome) = self.cached(id) {
-            return ZapretTestReport {
-                strategy_id: id,
-                outcome,
-                from_cache: true,
-                probes: Vec::new(),
-            };
+            return self.cached_report(id, outcome);
         }
         if !self.settle(cancellation).await {
             return cancelled(id);
         }
-        let probes = self.probe_all(cancellation).await;
+        let probes = self.probe_all(route, cancellation).await;
         // A run cancelled part-way reports no verdict. The probes already in flight are allowed to
         // finish rather than being dropped mid-request: dropping them would leave their connections
         // half-closed, and one budget is the whole cost of waiting.
@@ -595,12 +720,17 @@ impl<P: ZapretProbe> ZapretTester<P> {
             strategy_id: id,
             outcome,
             from_cache: false,
+            route: Some(route),
             probes,
         }
     }
 
-    /// Run every target's probe, at most `max_parallel` at a time, in target order.
-    async fn probe_all(&self, cancellation: &CancellationToken) -> Vec<TargetProbe> {
+    /// Run every target's probe through `route`, at most `max_parallel` at a time, in target order.
+    async fn probe_all(
+        &self,
+        route: ProbeRoute,
+        cancellation: &CancellationToken,
+    ) -> Vec<TargetProbe> {
         use futures_util::StreamExt;
 
         // `max(1)`: a configuration asking for zero concurrency means "one at a time", not "never
@@ -614,7 +744,12 @@ impl<P: ZapretProbe> ZapretTester<P> {
             }
             let response = self
                 .probe
-                .probe(target.url, self.config.range_bytes, self.config.timeout)
+                .probe(
+                    route,
+                    target.url,
+                    self.config.range_bytes,
+                    self.config.timeout,
+                )
                 .await;
             Some(into_target_probe(target, &response))
         }))
@@ -647,6 +782,9 @@ fn cancelled(id: ZapretStrategyId) -> ZapretTestReport {
         strategy_id: id,
         outcome: TestOutcome::Unknown,
         from_cache: false,
+        // A cancelled run may have issued some probes before the token was set, but it reports no
+        // verdict at all, so naming the route would attach a path to an answer that does not exist.
+        route: None,
         probes: Vec::new(),
     }
 }
@@ -697,7 +835,9 @@ fn jitter_delay(jitter: Duration) -> Duration {
 /// The HTTPS probe a real run uses.
 #[derive(Debug, Clone)]
 pub struct HttpsProbe {
-    client: reqwest::Client,
+    /// The client for [`ProbeRoute::Host`], built once: that route is the default and nothing about
+    /// it can vary between runs.
+    host: reqwest::Client,
 }
 
 impl HttpsProbe {
@@ -710,47 +850,107 @@ impl HttpsProbe {
     /// strategy is broken. See `docs/architecture/zapret-open-work.md` §3.1.
     pub const DESCRIPTION: &'static str = "rustls TLS client, HTTP/1.1";
 
-    /// Build the probe's HTTP client.
-    ///
-    /// Two settings are load-bearing and neither is the default:
-    ///
-    /// * `no_proxy()`. `reqwest` honours `HTTP_PROXY`/`HTTPS_PROXY` from the environment, and this
-    ///   tester measures the *machine's* datapath — the one a raw-tier strategy rewrites. A probe
-    ///   that quietly travelled through a proxy would report the proxy's health and call it the
-    ///   strategy's. This is not hypothetical: a developer shell routinely has `HTTPS_PROXY` set,
-    ///   and every `curl` run from it then reports a fully blocked machine as healthy.
-    /// * a bounded redirect policy. Following redirects is fine (a target may legitimately answer
-    ///   `301`), but an unbounded chain would turn one probe into an unbounded number of requests.
-    ///
-    /// There is deliberately **no `connect_timeout`**; see [`PROBE_TIMEOUT`] for the measurement
-    /// that decided it.
+    /// Build the probe.
     ///
     /// # Errors
     ///
     /// Returns [`neko_domain::ErrorCode::Internal`] when the TLS backend cannot be initialised,
     /// which is a defect in the build rather than anything about the network.
     pub fn new() -> Result<Self, PublicError> {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::limited(3))
-            .build()
-            .map_err(|error| {
-                PublicError::new(
-                    neko_domain::ErrorCode::Internal,
-                    "the zapret tester could not build its HTTP client",
-                )
-                .detail(error.to_string())
-            })?;
-        Ok(Self { client })
+        Ok(Self {
+            host: build_client(None)?,
+        })
+    }
+
+    /// The client a probe through `route` is issued with.
+    ///
+    /// A SOCKS client is built **per probe rather than memoised**, and the reason is not laziness.
+    /// An exit's published port is an identity that gets *re-pointed*: a sweep walks strategies
+    /// through the same port, replacing the container behind it each step. A cached `reqwest::Client`
+    /// keyed by port would hold a keep-alive pool pointing at a container that no longer exists, and
+    /// a pooled connection handed out just as its container dies is a spurious failure filed against
+    /// a strategy that may be fine. Nine client constructions per run, against a rate-limit of one
+    /// run per minute, is not worth that hazard — and a fresh client also means a fresh TLS session,
+    /// which is what a test of a `ClientHello`-tuned desync actually wants.
+    ///
+    /// # Errors
+    ///
+    /// [`neko_domain::ErrorCode::Internal`] when the client cannot be built, which is a defect in
+    /// the build or in the route string rather than a fact about the network.
+    fn client_for(&self, route: ProbeRoute) -> Result<reqwest::Client, PublicError> {
+        match route.proxy_url() {
+            None => Ok(self.host.clone()),
+            Some(proxy) => build_client(Some(proxy)),
+        }
     }
 }
 
+/// Build a probe client, optionally through an explicit proxy.
+///
+/// Three settings are load-bearing and none is the default:
+///
+/// * `no_proxy()`. `reqwest` honours `HTTP_PROXY`/`HTTPS_PROXY` from the environment, and this
+///   tester measures the *machine's* datapath — the one a raw-tier strategy rewrites. A probe that
+///   quietly travelled through a proxy would report the proxy's health and call it the strategy's.
+///   This is not hypothetical: a developer shell routinely has `HTTPS_PROXY` set, and every `curl`
+///   run from it then reports a fully blocked machine as healthy. In `reqwest` 0.13 this call
+///   *clears* the list rather than vetoing it, so it is the right thing to do before adding the one
+///   proxy this tester does want: the environment stays ignored on both routes.
+/// * the explicit proxy, when the route has one. `Proxy::all` and not a per-scheme proxy, because an
+///   exit carries both halves of the probe's traffic — the name resolution and the connection — and
+///   a route that proxied only `https` would leave the DNS query on the host. See
+///   [`ProbeRoute::proxy_url`] for why the scheme is `socks5h`.
+/// * a bounded redirect policy. Following redirects is fine (a target may legitimately answer
+///   `301`), but an unbounded chain would turn one probe into an unbounded number of requests.
+///
+/// There is deliberately **no `connect_timeout`**; see [`PROBE_TIMEOUT`] for the measurement that
+/// decided it.
+fn build_client(proxy: Option<String>) -> Result<reqwest::Client, PublicError> {
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::limited(3));
+    if let Some(proxy) = proxy {
+        let configured = reqwest::Proxy::all(&proxy).map_err(|error| {
+            PublicError::new(
+                neko_domain::ErrorCode::Internal,
+                "the zapret tester could not configure its exit route",
+            )
+            .detail(format!("{proxy}: {error}"))
+        })?;
+        builder = builder.proxy(configured);
+    }
+    builder.build().map_err(|error| {
+        PublicError::new(
+            neko_domain::ErrorCode::Internal,
+            "the zapret tester could not build its HTTP client",
+        )
+        .detail(error.to_string())
+    })
+}
+
 impl ZapretProbe for HttpsProbe {
-    async fn probe(&self, url: &str, range_bytes: u32, timeout: Duration) -> ProbeResponse {
+    async fn probe(
+        &self,
+        route: ProbeRoute,
+        url: &str,
+        range_bytes: u32,
+        timeout: Duration,
+    ) -> ProbeResponse {
         let started = Instant::now();
+        let client = match self.client_for(route) {
+            Ok(client) => client,
+            // `Other`, never `Cut`: a client that cannot be built says nothing about the path, and
+            // reporting it as the DPI signature would blame a strategy for a configuration defect.
+            Err(error) => {
+                return ProbeResponse::failed(
+                    ProbeFailureKind::Other,
+                    error.to_string(),
+                    started.elapsed(),
+                );
+            }
+        };
         let range = format!("bytes=0-{}", range_bytes.saturating_sub(1));
-        let request = self
-            .client
+        let request = client
             .get(url)
             .header(reqwest::header::RANGE, range)
             .timeout(timeout)
@@ -924,6 +1124,9 @@ mod tests {
     struct ScriptedProbe {
         responses: Mutex<Vec<ProbeResponse>>,
         calls: Mutex<Vec<String>>,
+        /// The route each call was made through, so a test can assert the tester *forwards* the
+        /// route rather than only accepting it.
+        routes: Mutex<Vec<ProbeRoute>>,
     }
 
     impl ScriptedProbe {
@@ -931,11 +1134,19 @@ mod tests {
             Self {
                 responses: Mutex::new(responses),
                 calls: Mutex::new(Vec::new()),
+                routes: Mutex::new(Vec::new()),
             }
         }
 
         fn calls(&self) -> usize {
             self.calls.lock().map_or(0, |calls| calls.len())
+        }
+
+        fn routes(&self) -> Vec<ProbeRoute> {
+            self.routes
+                .lock()
+                .map(|routes| routes.clone())
+                .unwrap_or_default()
         }
     }
 
@@ -944,9 +1155,18 @@ mod tests {
     // that makes it true — the same treatment `host.rs`'s refusing arm gives this lint.
     #[allow(clippy::unused_async_trait_impl)]
     impl ZapretProbe for ScriptedProbe {
-        async fn probe(&self, url: &str, _range_bytes: u32, _timeout: Duration) -> ProbeResponse {
+        async fn probe(
+            &self,
+            route: ProbeRoute,
+            url: &str,
+            _range_bytes: u32,
+            _timeout: Duration,
+        ) -> ProbeResponse {
             if let Ok(mut calls) = self.calls.lock() {
                 calls.push(url.to_owned());
+            }
+            if let Ok(mut routes) = self.routes.lock() {
+                routes.push(route);
             }
             self.responses
                 .lock()
@@ -980,7 +1200,13 @@ mod tests {
     }
 
     impl ZapretProbe for ConcurrencyProbe {
-        async fn probe(&self, _url: &str, _range_bytes: u32, _timeout: Duration) -> ProbeResponse {
+        async fn probe(
+            &self,
+            _route: ProbeRoute,
+            _url: &str,
+            _range_bytes: u32,
+            _timeout: Duration,
+        ) -> ProbeResponse {
             use std::sync::atomic::Ordering;
 
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1076,13 +1302,13 @@ mod tests {
         let id = ZapretStrategyId::new();
         let token = CancellationToken::new();
 
-        let first = tester.test(id, &token).await;
+        let first = tester.test(id, ProbeRoute::Host, &token).await;
         assert!(!first.from_cache);
         assert_eq!(first.outcome, TestOutcome::Reachable);
         assert_eq!(first.probes.len(), 2);
         assert_eq!(tester.probe.calls(), 2);
 
-        let second = tester.test(id, &token).await;
+        let second = tester.test(id, ProbeRoute::Host, &token).await;
         assert!(
             second.from_cache,
             "the second test must come from the cache"
@@ -1105,9 +1331,17 @@ mod tests {
         let first = ZapretStrategyId::new();
         let second = ZapretStrategyId::new();
 
-        assert!(!tester.test(first, &token).await.from_cache);
         assert!(
-            !tester.test(second, &token).await.from_cache,
+            !tester
+                .test(first, ProbeRoute::Host, &token)
+                .await
+                .from_cache
+        );
+        assert!(
+            !tester
+                .test(second, ProbeRoute::Host, &token)
+                .await
+                .from_cache,
             "a different strategy has its own window"
         );
     }
@@ -1122,7 +1356,7 @@ mod tests {
         let token = CancellationToken::new();
 
         tester.seed(id, TestOutcome::Reachable, Duration::from_secs(5));
-        let report = tester.test(id, &token).await;
+        let report = tester.test(id, ProbeRoute::Host, &token).await;
         assert!(report.from_cache);
         assert_eq!(tester.probe.calls(), 0);
         assert!(tester.retest_after(id).is_some());
@@ -1134,7 +1368,12 @@ mod tests {
             TestOutcome::Reachable,
             MIN_INTERVAL_PER_STRATEGY + Duration::from_secs(1),
         );
-        assert!(!tester.test(stale, &token).await.from_cache);
+        assert!(
+            !tester
+                .test(stale, ProbeRoute::Host, &token)
+                .await
+                .from_cache
+        );
         assert_eq!(tester.probe.calls(), 1);
     }
 
@@ -1145,10 +1384,75 @@ mod tests {
         let mut tester = ZapretTester::new(probe, config(1));
         let token = CancellationToken::new();
         token.cancel();
-        let report = tester.test(ZapretStrategyId::new(), &token).await;
+        let report = tester
+            .test(ZapretStrategyId::new(), ProbeRoute::Host, &token)
+            .await;
         assert_eq!(report.outcome, TestOutcome::Unknown);
         assert!(report.probes.is_empty());
         assert_eq!(tester.probe.calls(), 0);
+    }
+
+    /// A route names where its bytes go, and the SOCKS one names the proxy scheme whose `h` is
+    /// load-bearing.
+    #[test]
+    fn a_socks_route_names_the_exit_and_resolves_names_at_the_proxy() {
+        assert_eq!(ProbeRoute::Host.endpoint(), None);
+        assert_eq!(ProbeRoute::Host.proxy_url(), None);
+        assert_eq!(ProbeRoute::Host.describe(), "the host's own stack");
+
+        let route = ProbeRoute::socks(2081);
+        assert_eq!(route.endpoint().as_deref(), Some("127.0.0.1:2081"));
+        // `socks5h` and not `socks5`: the name must be resolved inside the exit's namespace, or the
+        // DNS query travels the very path the strategy exists to repair.
+        assert_eq!(
+            route.proxy_url().as_deref(),
+            Some("socks5h://127.0.0.1:2081")
+        );
+        assert_eq!(route.describe(), "the exit at 127.0.0.1:2081");
+    }
+
+    /// The route reaches every probe and comes back on the report. The tester is a conduit for it
+    /// and must not swallow it: a verdict is a verdict about a path, and a caller that could not
+    /// name the path could not tell a measurement from the direct-path number the container
+    /// placement used to produce under every strategy's name.
+    #[tokio::test]
+    async fn the_route_reaches_every_probe_and_comes_back_on_the_report() {
+        let probe = ScriptedProbe::new(vec![answered(), answered()]);
+        let mut tester = ZapretTester::new(probe, config(2));
+        let route = ProbeRoute::socks(2081);
+
+        let report = tester
+            .test(ZapretStrategyId::new(), route, &CancellationToken::new())
+            .await;
+        assert_eq!(report.route, Some(route));
+        // `max_parallel: 1`, so both probes are issued and both carry the route.
+        assert_eq!(tester.probe.routes(), vec![route, route]);
+    }
+
+    /// A report that issued no probe names no route: there is no path to describe, and naming one
+    /// would attach a claim to an answer nobody measured.
+    #[tokio::test]
+    async fn a_report_with_no_probes_names_no_route() {
+        let probe = ScriptedProbe::new(vec![answered()]);
+        let mut tester = ZapretTester::new(probe, config(1));
+        let id = ZapretStrategyId::new();
+
+        // Cached: the rate-limit answered, so nothing was probed and nothing is claimed.
+        tester.seed(id, TestOutcome::Reachable, Duration::from_secs(5));
+        let cached = tester
+            .test(id, ProbeRoute::socks(2081), &CancellationToken::new())
+            .await;
+        assert!(cached.from_cache);
+        assert_eq!(cached.route, None);
+
+        // Cancelled: a verdict was refused, so the route is refused with it.
+        let token = CancellationToken::new();
+        token.cancel();
+        let aborted = tester
+            .test(ZapretStrategyId::new(), ProbeRoute::socks(2081), &token)
+            .await;
+        assert_eq!(aborted.outcome, TestOutcome::Unknown);
+        assert_eq!(aborted.route, None);
     }
 
     /// The classifier's rule, against the strings real runs actually produce.
@@ -1262,6 +1566,7 @@ mod tests {
             strategy_id: ZapretStrategyId::new(),
             outcome: TestOutcome::Reachable,
             from_cache: false,
+            route: Some(ProbeRoute::Host),
             probes: outcomes
                 .iter()
                 .map(|(index, outcome)| TargetProbe {
@@ -1386,7 +1691,11 @@ mod tests {
         config.max_parallel = 3;
         let mut tester = ZapretTester::new(probe, config);
         let report = tester
-            .test(ZapretStrategyId::new(), &CancellationToken::new())
+            .test(
+                ZapretStrategyId::new(),
+                ProbeRoute::Host,
+                &CancellationToken::new(),
+            )
             .await;
 
         assert_eq!(report.probes.len(), MVP_TARGETS.len());
@@ -1405,7 +1714,11 @@ mod tests {
         config.max_parallel = 0;
         let mut tester = ZapretTester::new(ConcurrencyProbe::default(), config);
         let report = tester
-            .test(ZapretStrategyId::new(), &CancellationToken::new())
+            .test(
+                ZapretStrategyId::new(),
+                ProbeRoute::Host,
+                &CancellationToken::new(),
+            )
             .await;
         assert_eq!(report.probes.len(), 3);
         assert_eq!(tester.probe.peak(), 1);

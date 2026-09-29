@@ -19,8 +19,8 @@
 //! * **It does not choose a strategy.** [`ExitRun::strategy`] is a parameter. A carrier that could
 //!   pick one would be the script again, one layer down.
 //! * **It does not choose a port.** [`ExitRun::host_port`] is a parameter, allocated by the caller
-//!   with [`crate::ports::allocate`] so that the same collision-checked search the AUX slots use
-//!   decides it.
+//!   with [`crate::ports::allocate_reserved`] so that the same collision-checked search the AUX
+//!   slots use decides it, and the runtime's own ports are excluded.
 //! * **It does not judge the carrier.** Whether the carrier forwards packets at L3 is the one thing
 //!   that decides whether an exit can desynchronise anything at all
 //!   (`zapret-container-carrier-verdict.md` §3), and answering it needs a probe rather than a
@@ -57,13 +57,14 @@ pub const LIST_FORMAT: &str = concat!(
     r#"{{.Names}}\t{{.Label "nekotui.zapret.port"}}"#,
     r#"\t{{.Label "nekotui.zapret.strategy"}}"#,
     r#"\t{{.Label "nekotui.zapret.queue"}}"#,
+    r#"\t{{.Label "nekotui.zapret.lan"}}"#,
     r#"\t{{.Status}}"#,
 );
 
 /// The filter [`Carrier::list`] uses: the marker label, not the name prefix.
 ///
 /// A name is something a user can reproduce by hand, and a container called
-/// `nekotui-zapret-exit-12081` that this product did not start must not be reported as an exit, let
+/// `nekotui-zapret-exit-2081` that this product did not start must not be reported as an exit, let
 /// alone removed by `exit down --all`. The label is set by [`ExitRun::labels`] and by nothing else.
 pub const LIST_FILTER: &str = "label=nekotui.zapret.exit=1";
 
@@ -143,6 +144,23 @@ pub struct ExitRun<'a> {
     /// carrier hands out, which on the measured network answered `NXDOMAIN` for the names an exit
     /// exists to unblock.
     pub resolver: &'a str,
+    /// Whether to publish the port on the LAN (`0.0.0.0`) rather than on loopback.
+    ///
+    /// Off by default and off unless a caller asks, because the safe direction is the one that only
+    /// this machine can reach. Turning it on is an explicit act the user performs (`shift+-`), and the
+    /// label records it so `exit status` can report it back.
+    pub share_lan: bool,
+}
+
+impl ExitRun<'_> {
+    /// The host address the port is published on: loopback, or every interface when LAN-shared.
+    fn publish_host(&self) -> &'static str {
+        if self.share_lan {
+            "0.0.0.0"
+        } else {
+            "127.0.0.1"
+        }
+    }
 }
 
 impl ExitRun<'_> {
@@ -153,6 +171,9 @@ impl ExitRun<'_> {
             format!("{}={}", exit::LABEL_STRATEGY, self.strategy),
             format!("{}={}", exit::LABEL_PORT, self.host_port),
             format!("{}={}", exit::LABEL_QUEUE, self.queue),
+            // Written as `1`/`0` rather than only when on, so the fact is explicit on every exit and
+            // a reader never has to infer "no label" as "loopback".
+            format!("{}={}", exit::LABEL_LAN, u8::from(self.share_lan)),
         ]
     }
 }
@@ -279,15 +300,18 @@ impl Carrier {
             "NET_RAW".to_owned(),
             "--dns".to_owned(),
             spec.resolver.to_owned(),
-            // `127.0.0.1:` and not a bare `-p`: the exit is a local foot-out, not something the LAN
-            // should be able to reach. LAN sharing would be a separate, explicit decision
-            // (handbook §5.3).
-            //
-            // The two ports differ, and that is the contract: the container listens on its own fixed
-            // port and the host publishes it somewhere nekotui chose. Writing `-p <p>:<p>` would tie
-            // the exit's identity to a number the image owns.
+            // A bare `-p <p>:<p>` would publish on every interface *and* tie the exit's identity to
+            // a number the image owns. The host is bound explicitly: loopback unless the user asked
+            // for LAN sharing (`shift+-`), so the default is the direction only this machine can
+            // reach. The two ports differ because the container listens on its own fixed port and the
+            // host publishes it somewhere nekotui chose.
             "-p".to_owned(),
-            format!("127.0.0.1:{}:{}", spec.host_port, spec.container_port),
+            format!(
+                "{}:{}:{}",
+                spec.publish_host(),
+                spec.host_port,
+                spec.container_port
+            ),
             "-v".to_owned(),
             format!("{}:{}:ro", spec.bundle_dir.display(), exit::MOUNT_DIR),
             "-v".to_owned(),
@@ -448,7 +472,12 @@ mod tests {
         // A rename that reached the constants and not the format string would make every exit look
         // label-less, and a label-less exit reads exactly like "no exits are running" — the failure
         // mode where the product reports the opposite of the truth.
-        for label in [exit::LABEL_PORT, exit::LABEL_STRATEGY, exit::LABEL_QUEUE] {
+        for label in [
+            exit::LABEL_PORT,
+            exit::LABEL_STRATEGY,
+            exit::LABEL_QUEUE,
+            exit::LABEL_LAN,
+        ] {
             assert!(
                 LIST_FORMAT.contains(label),
                 "{label} is missing from the listing format"
@@ -456,9 +485,9 @@ mod tests {
         }
         assert!(LIST_FORMAT.contains("{{.Names}}"));
         assert!(LIST_FORMAT.contains("{{.Status}}"));
-        // Four tabs, so five fields: the parser reads positionally and a missing separator would
+        // Five tabs, so six fields: the parser reads positionally and a missing separator would
         // silently shift every column.
-        assert_eq!(LIST_FORMAT.matches(r"\t").count(), 4);
+        assert_eq!(LIST_FORMAT.matches(r"\t").count(), 5);
     }
 
     #[test]
@@ -473,20 +502,22 @@ mod tests {
     #[test]
     fn the_labels_carry_every_choice_the_caller_made() {
         let spec = ExitRun {
-            name: exit::container_name(12081),
-            host_port: 12081,
+            name: exit::container_name(2081),
+            host_port: 2081,
             container_port: exit::CONTAINER_SOCKS_PORT,
             strategy: "general-alt9",
             queue: exit::QUEUE,
             bundle_dir: Path::new("/tmp/bundle"),
             assets_dir: Path::new("/tmp/bundle/assets"),
             resolver: "1.1.1.1",
+            share_lan: false,
         };
         let labels = spec.labels();
         assert!(labels.contains(&format!("{}=1", exit::LABEL_MARK)));
         assert!(labels.contains(&format!("{}={}", exit::LABEL_STRATEGY, "general-alt9")));
-        assert!(labels.contains(&format!("{}={}", exit::LABEL_PORT, 12081)));
+        assert!(labels.contains(&format!("{}={}", exit::LABEL_PORT, 2081)));
         assert!(labels.contains(&format!("{}={}", exit::LABEL_QUEUE, exit::QUEUE)));
+        assert!(labels.contains(&format!("{}=0", exit::LABEL_LAN)));
     }
 
     #[test]
@@ -503,6 +534,6 @@ mod tests {
         // The port is the exit's identity, so the directory is too — and this is the one place the
         // layout is written down for callers that only have the root.
         let root = Path::new("/state/exits");
-        assert_eq!(bundle_dir(root, 12081), root.join("12081"));
+        assert_eq!(bundle_dir(root, 2081), root.join("2081"));
     }
 }
