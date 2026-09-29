@@ -81,8 +81,8 @@ struct PendingRouter {
 
 /// What a finished router check found.
 struct RouterCheck {
-    /// The exit list, when the call answered at all. `None` on a timeout or a refusal.
-    status: Option<neko_control::ZapretExitStatus>,
+    /// The probe, for the state to record. `Silent` on a timeout or a refusal.
+    probe: crate::state::RouterProbe,
     /// The modal body when the router cannot serve, composed in the task so the render thread does
     /// no formatting and no second call.
     unavailable: Option<String>,
@@ -283,12 +283,30 @@ fn run_blocking(
             apply_pending_router(&mut state, rt.block_on(finished.handle), finished.notify);
             dirty = true;
         }
-        // Keep the router's availability fresh while the tier is on, so the control's colour can
-        // follow reality. `request_router_check` is a no-op while one is already in flight, so a
-        // wedged daemon cannot pile up tasks — and the timer resets either way, leaving the next
-        // attempt a full interval away rather than a spin.
-        if state.zapret_enabled() && last_router_check.elapsed() >= Duration::from_secs(5) {
-            request_router_check(&client, &rt, &mut pending, false);
+        // Keep the router's availability fresh while the tier is on — or while the strategy list is
+        // open, because that view is the one whose rows would look startable on a router that is gone.
+        // `request_router_check` is a no-op while one is already in flight, so a wedged daemon cannot
+        // pile up tasks — and the timer resets either way, leaving the next attempt a full interval
+        // away rather than a spin.
+        //
+        // The cadence is **faster while a doubt is open**, which is the opposite of a backoff and is
+        // deliberate. A backoff is right when the cost of asking is the problem; here the problem is
+        // how long a wrong screen stays wrong, and the two halves pull opposite ways: a doubt has to
+        // be resolved by two more probes, so waiting five seconds between them would hold a false
+        // reading — or a true one — for a quarter of a minute. Shortening the interval *only* while
+        // `strikes > 0` keeps the steady-state cost where it was, which matters because the probe
+        // spawns the runtime's CLI.
+        let router_interval = if state.zapret_router_strikes > 0 {
+            ROUTER_CONFIRM_INTERVAL
+        } else {
+            ROUTER_CHECK_INTERVAL
+        };
+        if (state.zapret_enabled() || state.zapret_view)
+            && last_router_check.elapsed() >= router_interval
+        {
+            // Told only while the user is looking at the strategies. The header's colour follows the
+            // verdict either way; a modal is for the screen whose rows are about to look startable.
+            request_router_check(&client, &rt, &mut pending, state.zapret_view);
             last_router_check = Instant::now();
         }
         if traffic_dirty && last_graph_draw.elapsed() >= GRAPH_FRAME_INTERVAL {
@@ -659,7 +677,10 @@ fn apply_pending_plane(
         state.zapret_catalog = catalog;
     }
     if let Some(exits) = outcome.exits {
-        state.zapret_exits = Some(exits);
+        // Recorded rather than adopted, so a transition that re-read the list cannot be the moment an
+        // uncorroborated refusal reaches the screen. A transition that *succeeded* answered `ready`,
+        // so this is also what clears the strikes after a router that came back.
+        state.record_router_probe(crate::state::RouterProbe::Answered(exits));
     }
     // "TUN enabled" versus "TUN disabled" is a question about the runtime that just landed, not
     // about the intent, so it is answered here rather than in the task.
@@ -682,12 +703,28 @@ fn apply_pending_plane(
     state.set_flash(flash.to_owned());
 }
 
+/// How often the container router is probed while the tier is on or the strategy list is open.
+///
+/// Five seconds is about how long it takes a user to act on a screen they just opened, so a change
+/// that happens while they are looking is reflected before they finish deciding — and it is long
+/// enough that the probe (three or four runtime CLI spawns) is not the machine's main load.
+const ROUTER_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How often the container router is probed **while a doubt is open**.
+///
+/// Shorter than [`ROUTER_CHECK_INTERVAL`] because the doubt has to be resolved, and it can only be
+/// resolved by probing: at five seconds the three strikes [`crate::state::ROUTER_UNAVAILABLE_STRIKES`]
+/// requires would take a quarter of a minute, and a window that is either falsely alarming or falsely
+/// reassuring for that long is the defect this whole mechanism exists to remove. It is only ever used
+/// while `strikes > 0`, so the steady-state cadence is unchanged.
+const ROUTER_CONFIRM_INTERVAL: Duration = Duration::from_secs(2);
+
 /// Start a container-router availability check, unless one is already in flight.
 ///
 /// Off the render thread, always: the check runs the container runtime's CLI, and a wedged daemon
-/// must not freeze the interface. `notify` decides whether an unavailable result raises the modal —
-/// true when the user opened the view (they are looking at the strategies and need to know none will
-/// start), false for the periodic refresh behind the control's colour.
+/// must not freeze the interface. `notify` decides whether a *corroborated* unavailable result raises
+/// the modal — true while the user is looking at the strategy list, where every row is about to look
+/// startable, false otherwise, where the header's colour is the whole of the notice owed.
 fn request_router_check(
     client: &Client,
     rt: &tokio::runtime::Handle,
@@ -702,36 +739,47 @@ fn request_router_check(
     pending.router = Some(PendingRouter { handle, notify });
 }
 
-/// The check itself: read the exit list within a couple of seconds and compose the refusal, if any.
+/// The check itself: read the exit list within a few seconds and compose the refusal, if any.
 ///
-/// A timeout is treated as "unavailable" rather than as "unknown", on purpose. A daemon that does not
-/// answer inside the budget is one the user cannot start a strategy with either — the next thing
-/// `exit up` would do is ask the very same daemon — so reporting it as available would be the lie.
+/// # Why a timeout is a silence and not an answer
+///
+/// The budget bounds *how long this session waits before it records a failed probe*, not what the
+/// machine is. It used to be the second thing, and that was the bug behind the intermittent red: a
+/// probe spawns the container runtime's CLI three or four times, a busy daemon can take longer than a
+/// couple of seconds for the set, and the timeout was read as "the router is gone" — a claim about the
+/// machine made from one reading of it, on a machine where nothing had changed. It is now recorded as
+/// [`RouterProbe::Silent`], which is one strike, and `ROUTER_UNAVAILABLE_STRIKES` of those are needed
+/// before anything is said at all.
+///
+/// The budget is generous rather than tight for the same reason: a probe that is *systematically*
+/// slower than the budget would strike out on every read and turn a working router permanently red,
+/// which is the same false alarm arriving by a different route.
+///
 /// The three failure shapes are folded into one message because they have one fix between them: start
 /// or install the container runtime, then run the ecosystem setup.
 async fn check_router(client: Client) -> RouterCheck {
-    const ROUTER_CHECK_BUDGET: Duration = Duration::from_secs(2);
+    const ROUTER_CHECK_BUDGET: Duration = Duration::from_secs(5);
     match tokio::time::timeout(ROUTER_CHECK_BUDGET, client.zapret_exits()).await {
         Ok(Ok(status)) => {
             let unavailable =
                 (!status.ready()).then(|| router_unavailable_message(Some(&status), None));
             RouterCheck {
-                status: Some(status),
+                probe: crate::state::RouterProbe::Answered(status),
                 unavailable,
             }
         }
         Ok(Err(error)) => RouterCheck {
-            status: None,
+            probe: crate::state::RouterProbe::Silent,
             unavailable: Some(router_unavailable_message(
                 None,
                 Some(&public_error_text(&error)),
             )),
         },
         Err(_) => RouterCheck {
-            status: None,
+            probe: crate::state::RouterProbe::Silent,
             unavailable: Some(router_unavailable_message(
                 None,
-                Some("the container runtime did not answer within a couple of seconds"),
+                Some("the container runtime did not answer within a few seconds"),
             )),
         },
     }
@@ -763,9 +811,14 @@ fn router_unavailable_message(
 
 /// Apply a finished [`PendingRouter`].
 ///
-/// The exit list is always adopted when one came back, so the `C` column and the `m` window read the
-/// freshest facts. The modal is raised only when the caller asked to be told and nothing else is on
-/// screen: a warning that replaced a confirmation the user was reading would lose their input.
+/// The probe is recorded rather than adopted, which is the whole of the damping: [`UiState::record_router_probe`]
+/// keeps the last corroborated answer while a failure is still uncorroborated, so neither the `m`
+/// window's rows nor the header's colour move on one bad reading.
+///
+/// The modal is raised only on the probe that **turns** the router unavailable, only when the caller
+/// asked to be told, and only when nothing else is on screen: a warning that replaced a confirmation
+/// the user was reading would lose their input, and a warning that re-raised itself every few seconds
+/// over a router that stayed down would be a permanent interruption rather than a notice.
 fn apply_pending_router(
     state: &mut UiState,
     joined: Result<RouterCheck, tokio::task::JoinError>,
@@ -774,10 +827,9 @@ fn apply_pending_router(
     let Ok(check) = joined else {
         return;
     };
-    if let Some(status) = check.status {
-        state.zapret_exits = Some(status);
-    }
+    let verdict = state.record_router_probe(check.probe);
     if notify
+        && verdict.turned_unavailable()
         && let Some(message) = check.unavailable
         && state.modal.is_none()
     {
@@ -884,7 +936,7 @@ fn zapret_aux_toggle(
     };
 
     if let Ok(exits) = rt.block_on(client.zapret_exits()) {
-        state.zapret_exits = Some(exits);
+        state.record_router_probe(crate::state::RouterProbe::Answered(exits));
     }
     let existing = state.zapret_exit_port(&name);
 
@@ -902,7 +954,7 @@ fn zapret_aux_toggle(
             Ok(removed) => {
                 state.set_flash(format!("{name} stopped · {} container(s)", removed.len()));
                 if let Ok(exits) = rt.block_on(client.zapret_exits()) {
-                    state.zapret_exits = Some(exits);
+                    state.record_router_probe(crate::state::RouterProbe::Answered(exits));
                 }
             }
             Err(error) => show_error(state, error),
@@ -979,7 +1031,7 @@ fn zapret_lan_toggle(
     // Re-read before deciding, for the same reason the AUX toggle does: "is it shared" is about the
     // machine, and a stale answer would invert the wrong way.
     if let Ok(exits) = rt.block_on(client.zapret_exits()) {
-        state.zapret_exits = Some(exits);
+        state.record_router_probe(crate::state::RouterProbe::Answered(exits));
     }
     if !state.zapret_exit_connected(&name) {
         state.set_notice(format!(
@@ -991,7 +1043,7 @@ fn zapret_lan_toggle(
     match rt.block_on(client.zapret_exit_lan(&selector, share)) {
         Ok(exit) => {
             if let Ok(exits) = rt.block_on(client.zapret_exits()) {
-                state.zapret_exits = Some(exits);
+                state.record_router_probe(crate::state::RouterProbe::Answered(exits));
             }
             // The flash is the one place the reachable address is written down, so it is the real
             // LAN address when there is one: `0.0.0.0:<port>` is a bind address, not a string
@@ -1531,9 +1583,12 @@ fn perform_action(
             // The exits are read here as well as the flows, because the window's AUX list is made of
             // both and they come from two different places: the flows are sing-box's view of the
             // runtime, the exits are containers this product started. A failure to read the exits is
-            // not a failure to open the window — the flows are still worth showing — so it only
-            // clears the cached list, which renders as "not looked at yet" rather than as "none".
-            state.zapret_exits = rt.block_on(client.zapret_exits()).ok();
+            // not a failure to open the window — the flows are still worth showing — and it is now
+            // also not a claim about the machine: the read is recorded as a probe, so an unanswered
+            // one leaves the last corroborated list in place instead of blanking it.
+            if let Ok(exits) = rt.block_on(client.zapret_exits()) {
+                state.record_router_probe(crate::state::RouterProbe::Answered(exits));
+            }
             match rt.block_on(client.runtime_flows()) {
                 Ok(flows) => state.modal = Some(ModalState::Connections { flows, error: None }),
                 Err(err) => {
@@ -2706,7 +2761,9 @@ fn handle_modal_key(
                 // `r` refreshes both halves of what the window shows, for the same reason opening it
                 // reads both: a refresh that updated the flows and left the exit list alone would be
                 // a stale half inside a screen the user just asked to be made current.
-                state.zapret_exits = rt.block_on(client.zapret_exits()).ok();
+                if let Ok(exits) = rt.block_on(client.zapret_exits()) {
+                    state.record_router_probe(crate::state::RouterProbe::Answered(exits));
+                }
                 match rt.block_on(client.runtime_flows()) {
                     Ok(updated) => {
                         *flows = updated;
@@ -3572,5 +3629,103 @@ mod zapret_view_refusal_tests {
     #[test]
     fn latency_stays_a_server_row_action_and_is_spared_by_the_caller() {
         assert!(is_server_row_action(Action::Latency));
+    }
+}
+
+/// The router check's damping, at the seam where a probe becomes something on screen.
+///
+/// The predicate the two callers read is `notify`, and what it gates changed with the strike rule: a
+/// check that came back "no" is no longer a warning, it is a doubt, and only the probe that crosses
+/// `ROUTER_UNAVAILABLE_STRIKES` is worth interrupting anyone for. These tests pin both halves — the
+/// modal appears on the transition, and it appears only when the user is looking at the screen whose
+/// rows would otherwise all look startable.
+#[cfg(test)]
+mod router_probe_tests {
+    use super::{RouterCheck, apply_pending_router};
+    use crate::state::{ROUTER_UNAVAILABLE_STRIKES, RouterProbe, test_state};
+
+    /// A refusal, as the task composes it: the probe's answer plus the body the modal would show.
+    fn refusal() -> RouterCheck {
+        RouterCheck {
+            probe: RouterProbe::Answered(neko_control::ZapretExitStatus {
+                runtime: None,
+                daemon: false,
+                image: "nekotui-zapret-exit:latest".to_owned(),
+                image_present: false,
+                exits: Vec::new(),
+                guidance: Some("install a container runtime".to_owned()),
+            }),
+            unavailable: Some("no container runtime".to_owned()),
+        }
+    }
+
+    /// The reported defect end to end: three refusals in a row are what it takes to raise the warning.
+    ///
+    /// The first two probes leave the screen exactly as it was — no modal, no adopted status — which is
+    /// the whole of the fix for a window that used to print the install recipes for a couple of seconds
+    /// on a machine whose router never moved.
+    #[test]
+    fn the_warning_is_raised_by_the_third_refusal_and_not_before() {
+        let mut state = test_state();
+        for strike in 1..ROUTER_UNAVAILABLE_STRIKES {
+            apply_pending_router(&mut state, Ok(refusal()), true);
+            assert!(
+                state.modal.is_none(),
+                "probe {strike} is a doubt, not a warning"
+            );
+            assert!(state.zapret_exits.is_none(), "and it adopts nothing");
+        }
+
+        apply_pending_router(&mut state, Ok(refusal()), true);
+        assert!(
+            matches!(
+                state.modal,
+                Some(crate::state::ModalState::ZapretEngineUnavailable { .. })
+            ),
+            "the third refusal is the verdict"
+        );
+    }
+
+    /// A silent probe — the timeout and the refusal that never came back — is a strike like any other.
+    ///
+    /// This is the half a `bool` could not express, and it is the one the reported machine hit: the
+    /// probe spawns the runtime's CLI, so the shape of the failure is "nothing answered in time", not
+    /// "the runtime said no". A check that returned no status at all used to be indistinguishable from
+    /// one that was never run.
+    #[test]
+    fn a_probe_that_never_answered_still_counts() {
+        let mut state = test_state();
+        let silent = || RouterCheck {
+            probe: RouterProbe::Silent,
+            unavailable: Some("the container runtime did not answer".to_owned()),
+        };
+        for _ in 1..ROUTER_UNAVAILABLE_STRIKES {
+            apply_pending_router(&mut state, Ok(silent()), true);
+            assert!(state.modal.is_none());
+        }
+        apply_pending_router(&mut state, Ok(silent()), true);
+        assert!(state.modal.is_some());
+    }
+
+    /// The periodic check follows the colour, and never interrupts.
+    ///
+    /// `notify` is false for it by design: the header's control is the whole of the notice owed to a
+    /// user who is not looking at the strategy list, and a modal that appeared while they were reading
+    /// something else would be the product taking the screen rather than using it.
+    #[test]
+    fn a_check_the_user_did_not_ask_for_raises_no_modal() {
+        let mut state = test_state();
+        for _ in 0..=ROUTER_UNAVAILABLE_STRIKES {
+            apply_pending_router(&mut state, Ok(refusal()), false);
+        }
+        assert!(
+            state.modal.is_none(),
+            "the colour is the notice; the modal is for the view that is open"
+        );
+        assert_eq!(
+            state.zapret_router_available(),
+            Some(false),
+            "and the colour still follows the verdict"
+        );
     }
 }

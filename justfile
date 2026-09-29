@@ -55,17 +55,47 @@ upstreams: sing-box xray
 #   the product           nekotui zapret exit up|down|status      which strategy, which port
 #   the container         packaging/zapret-ctr/entrypoint.sh      the rule, the resolver, nfqws
 #
+# **Every recipe that writes or reads a catalog takes `home` (`package`, the default · `dev` · `ctr`),
+# and the three names are the three homes this repository has**: the platform's own application
+# directories, which is what a packaged or installed run reads; `target/dev-home`, the sandbox
+# `just dev` runs in; and `target/ctr-home`, the container's own sandbox. The image is not part of
+# this: a docker image is global to the daemon, so `zapret-ctr-build` and `zapret-ctr-status` have no
+# `home` and the ecosystem is prepared once. The table of homes lives in `scripts/zapret-ctr.sh`
+# ("Where the catalog goes") and nowhere else — the recipes only pass the name through.
+#
 # `zapret-ctr-doctor` is the first one to run and it changes nothing: it answers the question the
 # whole track turned on — **does this carrier forward packets at L3, or does it terminate the
 # container's TCP in userspace** — because on the answer depends whether an exit can desynchronise
 # anything at all. Docker Desktop fails that test in all three of its network modes and Colima passes
 # it only with `--vm-type vz --network-address --network-preferred-route`; the full measurement is in
 # `docs/architecture/zapret-container-carrier-verdict.md`.
+#
+# **On Windows** these recipes are `scripts/zapret-ctr.ps1` with the same commands: the container
+# runtime is not the same machine on the two platforms — Colima is a Lima VM this repository's shell
+# scripts can `ssh` into, Docker Desktop's daemon is not reachable that way — so the platform's own
+# script does the platform's own probing. `pwsh -File scripts/zapret-ctr.ps1 doctor` and so on.
 
-# Whether this machine can run a zapret exit, and what to install if it cannot. Changes nothing and
-# needs no image, no catalog and no privileges.
+# Whether this machine can run a zapret exit, and what to install if it cannot.
+#
+# Changes nothing on the host, and needs no catalog and no privileges. It does ask the daemon to fetch
+# the exit image's base image, which is the one network request the build makes: that is the check the
+# whole track was missing, because the daemon is not a host process and a host that can reach the
+# registry is not evidence that the daemon can. The request is a manifest check when the image is
+# already local and a download the build needs anyway when it is not.
 zapret-ctr-doctor:
     sh scripts/zapret-ctr.sh doctor
+
+# Fix the daemon's own proxy and resolver, and verify it can fetch the base image.
+#
+# For the failure this command exists to answer: a container runtime whose daemon cannot reach the
+# registry while the host can. The two faults are described in `scripts/zapret-ctr.sh` under "The
+# carrier's own network"; both live inside the VM, both are repairable, and `zapret-ctr-build` runs this
+# itself when it needs to — so this is for running it deliberately, and for reading what it found.
+#
+# It never touches the VM's network mode, a route, or the container's netns: the L3 path an exit needs
+# is decided when the VM is started, and that mechanism is not this command's to change.
+zapret-ctr-repair:
+    sh scripts/zapret-ctr.sh repair
 
 # Build the exit image from the **carrier's** Linux engines — or reuse it when the pinned binaries
 # have not moved.
@@ -77,33 +107,54 @@ zapret-ctr-doctor:
 zapret-ctr-build:
     sh scripts/zapret-ctr.sh build
 
-# Convert the committed Flowseal corpus into the container tier's own catalog (`target/ctr-home`), so
-# every strategy an exit can run exists before one is started.
+# Convert the committed Flowseal corpus into a **home's** catalog, so every strategy an exit can run
+# exists before one is started.
+#
+# `home` names which run's catalog to write, and it defaults to `package` because that is the run a
+# user has:
+#
+#   package   the platform's own application directories — what `just run-package` and an installed
+#             build read. `~/Library/Application Support/NekoTUI` on macOS, the `$XDG_*` triple on
+#             Linux, `%APPDATA%`/`%LOCALAPPDATA%` on Windows. The database and the strategy assets
+#             live in the same directory there (`catalog-v1.sqlite3` and `zapret-catalog/`), so there
+#             is one directory to back up and no way for the two to be separated.
+#   dev       `target/dev-home`, the sandbox `just dev` runs in.
+#   ctr       `target/ctr-home`, the container's own sandbox — the one `zapret-ctr-exit-*` talks to.
+#
+# **`package` is not a path and is not spelled as one here.** A packaged run resolves the platform's
+# application directories itself, and no `NEKOTUI_HOME` can name them, because the variable always
+# inserts a `data/` segment (`AppPaths::under`) while the platform layout puts the database, the
+# configuration and the state in one directory. So the script is told the home's *name* and asks the
+# product where the catalog went — and prints it, because the report this fixes was "no strategies in
+# the virtual group" with nothing saying where they had been written.
 #
 # A real Flowseal checkout can be passed instead: `sh scripts/zapret-ctr.sh import <dir>`. Needs no
 # engine, no image and no carrier — importing writes a database and a catalog, never an engine.
-zapret-ctr-import:
-    sh scripts/zapret-ctr.sh import
+zapret-ctr-import home="package":
+    NEKOTUI_CTR_HOME={{home}} sh scripts/zapret-ctr.sh import
 
-# Convert the corpus into the **installed app's own** catalog, so a packaged run (`just run-package`)
-# or an installed build sees the strategies.
+# The old name for the default home: exactly `zapret-ctr-import package`.
 #
-# `zapret-ctr-import` writes to the container tier's sandbox (`target/ctr-home`), which is the right
-# home for the product's own `exit up|down|status` commands and the wrong one for anything a user
-# runs: a packaged run resolves the platform's application directories (`~/Library/Application
-# Support/NekoTUI` on macOS), and no `NEKOTUI_HOME` can name those, because the variable always
-# inserts a `data/` segment (`AppPaths::under`). Hence the separate recipe: `NEKOTUI_CTR_HOME=platform`
-# tells the script to leave `NEKOTUI_HOME` unset so the product resolves them itself.
-#
-# Additive by construction — importing writes the strategy rows, the `zapret` group and the asset
-# catalog and touches no other table — so it is safe against an installation that already holds
-# servers. The **image** is a docker image and therefore global: `just zapret-ctr-build` (default
-# mode) is what provides it, and nothing about it needs to live in the app's home.
+# Kept because it is referenced by name in `scripts/run-package.sh`, in the architecture checklist and
+# in older instructions, and because a rename would turn "the strategies are missing" into "the recipe
+# does not exist". Additive by construction — importing writes the strategy rows, the `zapret` group
+# and the asset catalog and touches no other table — so it is safe against an installation that
+# already holds servers. The **image** is a docker image and therefore global: `just zapret-ctr-build`
+# is what provides it, and nothing about it needs to live in the app's home.
 zapret-ctr-import-app:
-    NEKOTUI_CTR_HOME=platform sh scripts/zapret-ctr.sh import
+    NEKOTUI_CTR_HOME=package sh scripts/zapret-ctr.sh import
 
 # One command from a fresh checkout to a usable container exit: check the carrier, build the image,
-# convert the corpus, then report what the product makes of the result.
+# convert the corpus into a home's catalog, then report what the product makes of the result.
+#
+# `home` is the same one `zapret-ctr-import` takes and defaults to the same `package`, so the two
+# recipes that prepare a machine agree about which run they are preparing: `just zapret-ctr-setup`
+# followed by `just run-package` is the packaged flow, and `just zapret-ctr-setup dev` followed by
+# `just dev` is the development one.
+#
+# Only the **import** step has a home. The carrier check, the build and the status report are about
+# the ecosystem, and a docker image is global to the daemon — so they run in the script's own default
+# home and are not repeated per home.
 #
 # Idempotent at every step — the carrier check changes nothing, the build reuses a cached image when
 # the binaries are unchanged, and a re-import replaces the rows it already owns — so running it again
@@ -111,9 +162,9 @@ zapret-ctr-import-app:
 #
 # It stops at "the ecosystem is ready". What runs on top of it is the product's decision, and the next
 # command is `just zapret-ctr-exit-up <strategy>`.
-zapret-ctr-setup: zapret-ctr-doctor
+zapret-ctr-setup home="package": zapret-ctr-doctor
     sh scripts/zapret-ctr.sh build
-    sh scripts/zapret-ctr.sh import
+    NEKOTUI_CTR_HOME={{home}} sh scripts/zapret-ctr.sh import
     sh scripts/zapret-ctr.sh status
 
 # The exits, the image and the carrier. Prints the digests the image was built from, because "the
@@ -126,30 +177,36 @@ zapret-ctr-status:
 zapret-ctr-shell name="":
     sh scripts/zapret-ctr.sh shell {{name}}
 
-# ── The exits themselves: the product's commands, in the container tier's environment ────────────
+# ── The exits themselves: the product's commands, in a home's environment ────────────────────────
 #
-# These three are **not** the ecosystem and are not a second implementation of it: each one runs
-# `nekotui zapret exit …` against the container tier's home, and exists only so that a developer does
-# not have to spell `NEKOTUI_HOME=target/ctr-home` to talk to the exits this checkout built. The
-# decisions — which strategy, which port, which container — are all in the product; deleting these
-# recipes would remove convenience and no capability.
+# These three are **not** the ecosystem and are not a second implementation of it: each one runs the
+# product's own `zapret exit …` command against a home, and exists only so that a developer does not
+# have to spell the home to talk to the exits this checkout built. The decisions — which strategy,
+# which port, which container — are all in the product; deleting these recipes would remove
+# convenience and no capability.
+#
+# `home` is the same one `zapret-ctr-import` and `zapret-ctr-setup` take, defaults to the same
+# `package`, and is passed **last** so that the existing calls keep their meaning: `… general-alt9
+# 2081` is still a strategy and a port, not a strategy and a home. It goes to the script rather than
+# being turned into an environment prefix here, because the script is the one place that holds the
+# table of homes — a second copy in this file would be the copy that drifts.
 
 # Start an exit for `strategy`, or re-point the existing one at it.
 #
 # The port is the exit's identity and the product chooses it: the first free one above 2081, in the
 # same pool the AUX listeners use (above the Primary 2080 and the TUN bridge 2208 is reserved
 # separately), so a port listing shows which role a socket has. `--port` names one explicitly.
-zapret-ctr-exit-up strategy port="":
-    NEKOTUI_HOME=target/ctr-home cargo run -p nekotui --locked -q -- zapret exit up "{{strategy}}" {{ if port == "" { "" } else { "--port " + port } }}
+zapret-ctr-exit-up strategy port="" home="package":
+    NEKOTUI_CTR_HOME={{home}} sh scripts/zapret-ctr.sh nekotui zapret exit up "{{strategy}}" {{ if port == "" { "" } else { "--port " + port } }}
 
 # Stop and remove exits. Free cleanup by construction: the capture rule lives in the container's
 # netns, so it dies with the container and the host is left exactly as it was found.
-zapret-ctr-exit-down port="":
-    NEKOTUI_HOME=target/ctr-home cargo run -p nekotui --locked -q -- zapret exit down {{ if port == "" { "--all" } else { port } }}
+zapret-ctr-exit-down port="" home="package":
+    NEKOTUI_CTR_HOME={{home}} sh scripts/zapret-ctr.sh nekotui zapret exit down {{ if port == "" { "--all" } else { port } }}
 
 # The exits and the image, from the product's point of view.
-zapret-ctr-exit-status:
-    NEKOTUI_HOME=target/ctr-home cargo run -p nekotui --locked -q -- zapret exit status
+zapret-ctr-exit-status home="package":
+    NEKOTUI_CTR_HOME={{home}} sh scripts/zapret-ctr.sh nekotui zapret exit status
 
 run: upstreams
     sh scripts/run-dev.sh

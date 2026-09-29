@@ -200,18 +200,47 @@ fn compose_label_line(left: String, right: &str, width: usize, style: Style) -> 
     ])
 }
 
-/// Fit endpoint + geo + group into the graph header using the same preference order as the Go
-/// reference. Group names are compacted to seven display cells before parentheses are added.
-fn fit_connection_label(parts: ConnectionLabel<'_>, width: usize) -> String {
-    if width == 0 {
+/// How many display cells the graph header allows a group name before it is truncated.
+///
+/// The header shares its line with the rate label, so the group is compacted to seven cells and the
+/// reference's `(All Co…)` shape is what a user sees. Callers with a line to themselves pass `None`
+/// to [`connection_designation`] and get the whole name: the compaction is a function of the space
+/// available, not part of the designation.
+const GROUP_CELLS: usize = 7;
+
+/// The pieces of a connection designation, before they are joined.
+#[derive(Debug)]
+struct DesignationParts {
+    endpoint: String,
+    country: String,
+    geo: String,
+    group: String,
+}
+
+/// The designation a connection is named by: `endpoint [country, city] (group)`.
+///
+/// **One composer for every surface that names a connection.** The traffic graph's header and the `m`
+/// window's `PRIMARY`/`AUX` rows answer the same question — *which server is this* — and a user
+/// comparing the two must not have to work out that they are the same server under two spellings.
+/// The `m` window used to print the server's UUID, which is stable and unique and names nothing a
+/// user recognises.
+///
+/// `group_cells` bounds the group name; `None` keeps it whole. An empty endpoint yields an empty
+/// designation, because a designation with no subject is not a shorter designation.
+#[must_use]
+pub fn connection_designation(parts: ConnectionLabel<'_>, group_cells: Option<usize>) -> String {
+    let parts = designation_parts(parts, group_cells);
+    // A designation with no subject is not a shorter designation: `[PL, Warsaw] (All Config)` names
+    // nothing, and a caller that has no endpoint for a server must fall back to something else rather
+    // than print the server's *geo* as though it were the server.
+    if parts.endpoint.is_empty() {
         return String::new();
     }
+    join_parts(&[&parts.endpoint, &parts.geo, &parts.group])
+}
 
-    let endpoint = parts.endpoint.trim();
-    if endpoint.is_empty() {
-        return String::new();
-    }
-
+/// Split a label into the pieces both the designation and the width-fitting ladder need.
+fn designation_parts(parts: ConnectionLabel<'_>, group_cells: Option<usize>) -> DesignationParts {
     let country = parts
         .country
         .map(str::trim)
@@ -229,10 +258,38 @@ fn fit_connection_label(parts: ConnectionLabel<'_>, width: usize) -> String {
         .group
         .map(|value| value.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|value| !value.is_empty())
-        .map(|value| format!("({})", truncate_display(&value, 7)))
+        .map(|value| match group_cells {
+            Some(cells) => format!("({})", truncate_display(&value, cells)),
+            None => format!("({value})"),
+        })
         .unwrap_or_default();
 
-    let all = join_parts(&[endpoint, &geo, &group]);
+    DesignationParts {
+        endpoint: parts.endpoint.trim().to_owned(),
+        country,
+        geo,
+        group,
+    }
+}
+
+/// Fit endpoint + geo + group into the graph header using the same preference order as the Go
+/// reference. Group names are compacted to seven display cells before parentheses are added.
+fn fit_connection_label(parts: ConnectionLabel<'_>, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+
+    let DesignationParts {
+        endpoint,
+        country,
+        geo,
+        group,
+    } = designation_parts(parts, Some(GROUP_CELLS));
+    if endpoint.is_empty() {
+        return String::new();
+    }
+
+    let all = join_parts(&[&endpoint, &geo, &group]);
     if display_width(&all) <= width {
         return all;
     }
@@ -241,7 +298,7 @@ fn fit_connection_label(parts: ConnectionLabel<'_>, width: usize) -> String {
     let suffix_width = display_width(&suffix);
     if !suffix.is_empty() && width.saturating_sub(suffix_width).saturating_sub(1) >= 8 {
         let endpoint_width = width.saturating_sub(suffix_width).saturating_sub(1);
-        return format!("{} {suffix}", truncate_display(endpoint, endpoint_width));
+        return format!("{} {suffix}", truncate_display(&endpoint, endpoint_width));
     }
 
     if !country.is_empty() {
@@ -252,7 +309,7 @@ fn fit_connection_label(parts: ConnectionLabel<'_>, width: usize) -> String {
             let endpoint_width = width.saturating_sub(compact_width).saturating_sub(1);
             return format!(
                 "{} {compact_suffix}",
-                truncate_display(endpoint, endpoint_width)
+                truncate_display(&endpoint, endpoint_width)
             );
         }
     }
@@ -261,11 +318,11 @@ fn fit_connection_label(parts: ConnectionLabel<'_>, width: usize) -> String {
         let geo_width = display_width(&geo);
         if width.saturating_sub(geo_width).saturating_sub(1) >= 8 {
             let endpoint_width = width.saturating_sub(geo_width).saturating_sub(1);
-            return format!("{} {geo}", truncate_display(endpoint, endpoint_width));
+            return format!("{} {geo}", truncate_display(&endpoint, endpoint_width));
         }
     }
 
-    truncate_display(endpoint, width)
+    truncate_display(&endpoint, width)
 }
 
 fn join_parts(parts: &[&str]) -> String {
@@ -329,6 +386,41 @@ mod tests {
     fn braille_width_is_catalog_independent() {
         let values = vec![0.0, 1024.0, 4096.0, 2048.0];
         assert_eq!(braille(&values, 2, 4096.0, true).chars().count(), 2);
+    }
+
+    /// The designation is what the graph header and the `m` window share, so both shapes are pinned.
+    ///
+    /// The header compacts the group to seven cells because it shares its line with the rate label;
+    /// the `m` window has a line to itself and must get the whole name. The *shape* — endpoint, then
+    /// geo in brackets, then the group in parentheses — is the same in both, which is the point.
+    #[test]
+    fn the_designation_keeps_the_headers_shape_and_drops_only_its_width_budget() {
+        let label = ConnectionLabel {
+            endpoint: "edge.example.com",
+            country: Some("pl"),
+            city: Some("Warsaw"),
+            group: Some("All Config Premium"),
+        };
+        assert_eq!(
+            connection_designation(label, None),
+            "edge.example.com [PL, Warsaw] (All Config Premium)"
+        );
+        assert_eq!(
+            connection_designation(label, Some(7)),
+            "edge.example.com [PL, Warsaw] (All Co…)"
+        );
+    }
+
+    /// A designation with no subject is empty, not a bare `[PL] (Group)`.
+    #[test]
+    fn a_designation_without_an_endpoint_is_empty() {
+        let label = ConnectionLabel {
+            endpoint: "   ",
+            country: Some("PL"),
+            city: None,
+            group: Some("All Config"),
+        };
+        assert!(connection_designation(label, None).is_empty());
     }
 
     #[test]

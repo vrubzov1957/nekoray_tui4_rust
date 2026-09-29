@@ -47,6 +47,19 @@ enum Command {
         #[arg(long)]
         bundle: Option<PathBuf>,
     },
+    /// Print the directories this installation resolves, one `key=value` per line.
+    ///
+    /// The platform layout is not something a script can reconstruct: on macOS the configuration,
+    /// the data and the state are one directory, on Linux they are three, on Windows two, and under
+    /// `NEKOTUI_HOME` they are subdirectories of it. `scripts/zapret-ctr.sh` has to *report* where a
+    /// strategy catalog went and *probe* that the container runtime can see it, and a script that
+    /// worked the path out for itself would be a second opinion about a decision this binary already
+    /// makes — the two would agree until one of them was changed. So the script asks.
+    ///
+    /// `key=value` rather than padded columns, and tab-free rather than tab-separated, because the
+    /// values are paths: a path may contain a space, and `sed -n "s/^key=//p"` in `sh` reads a line
+    /// like that correctly.
+    Paths,
     Migrate {
         #[arg(long)]
         from: PathBuf,
@@ -101,6 +114,10 @@ async fn main() -> Result<()> {
     }
     match cli.command {
         Some(Command::Doctor { bundle }) => return doctor(&paths, bundle).await,
+        Some(Command::Paths) => {
+            paths_report(&paths);
+            return Ok(());
+        }
         Some(Command::Migrate { from, dry_run }) => return migrate(&paths, &from, dry_run),
         Some(Command::Zapret { action }) => {
             return zapret::run(&paths, cfg, install_root(), action).await;
@@ -425,6 +442,32 @@ async fn doctor(paths: &AppPaths, bundle: Option<PathBuf>) -> Result<()> {
         println!("diagnostic summary written: {}", path.display());
     }
     Ok(())
+}
+
+/// The resolved directories, in the shape a shell script can read: one `key=value` per line.
+///
+/// The keys are the names a caller asks for — `db` and `zapret-catalog` are what
+/// `scripts/zapret-ctr.sh` needs to say *where* a catalog went, and `zapret-ctr` is where the
+/// container exits' bundles live. Everything the process resolves is printed rather than a selection,
+/// so that adding a directory is not a change to this function's contract.
+///
+/// It cannot fail: printing a `PathBuf` is infallible, and a path that does not exist yet is a fact
+/// worth reporting rather than an error — this command's whole purpose is to be asked *before* the
+/// directories are used.
+fn paths_report(paths: &AppPaths) {
+    for (key, value) in [
+        ("config", paths.config_dir.clone()),
+        ("data", paths.data_dir.clone()),
+        ("state", paths.state_dir.clone()),
+        ("runtime", paths.runtime_dir.clone()),
+        ("logs", paths.log_dir.clone()),
+        ("config-file", paths.config_file()),
+        ("db", paths.db_file()),
+        ("zapret-catalog", paths.zapret_catalog_dir()),
+        ("zapret-ctr", paths.zapret_ctr_dir()),
+    ] {
+        println!("{key}={}", value.display());
+    }
 }
 
 fn migrate(_paths: &AppPaths, from: &Path, dry_run: bool) -> Result<()> {

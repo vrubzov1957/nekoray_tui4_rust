@@ -2,7 +2,7 @@ use crate::{
     action::{BINDINGS, HotkeyContext},
     layout::centered,
     state::{ModalState, UiState},
-    theme,
+    theme, traffic,
 };
 use ratatui::{
     Frame,
@@ -230,19 +230,21 @@ pub fn render(frame: &mut Frame, state: &UiState) {
         }
         ModalState::Connections { flows, error } => {
             // The machine's own LAN address, shown once at the top and substituted into every
-            // LAN-shared row below. A listener published on `0.0.0.0` has no dialable address of its
-            // own, so `0.0.0.0:2081` is what the listener carries and never what a user should type;
-            // this is the fact that turns the former into the latter.
-            let lan_ip = neko_platform::net::local_ipv4();
-            let lan_line = match lan_ip {
-                Some(ip) => format!("This machine on the LAN: {ip}  (another device points here)"),
+            // LAN-shared row below — **with the interface it was found on**. The address alone is not
+            // auditable: `192.168.3.202` on `en0` is the LAN, the same address on a bridge would be a
+            // virtual machine's network, and on a machine running this product's TUN plane the
+            // address a route lookup returns is the tunnel's (`neko_platform::net` documents why).
+            // Printing the name is what lets a user check the answer against `ifconfig`.
+            let lan = neko_platform::net::lan_interface();
+            let lan_ip = lan.as_ref().map(|interface| interface.address);
+            let lan_line = match &lan {
+                Some(interface) => format!(
+                    "This machine on the LAN: {} ({})  (another device points here)",
+                    interface.address, interface.name
+                ),
                 None => "This machine's LAN address could not be determined; LAN-shared rows show a local endpoint".to_owned(),
             };
-            let slots = state.runtime.applied.connections.iter()
-                .filter(|connection| state.effective_connection(connection.server_id).is_some())
-                .map(|c| format!(
-                    "{} {} · {}{}", if c.primary { "PRIMARY" } else { "AUX" }, c.server_id, dialable(&c.socks_addr, lan_ip), if c.share_lan { " · LAN" } else { "" }
-                )).collect::<Vec<_>>().join("\n");
+            let slots = connection_rows(state, lan_ip);
             // The zapret exits belong in this list because they *are* AUX channels: a strategy is a
             // way out of the machine, and a way out of the machine that only some traffic takes is
             // exactly what an AUX channel is. Each row names the **local** endpoint a client dials —
@@ -250,20 +252,38 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             // and it is the one address-shaped thing an exit legitimately has. It is not the *remote*
             // address a server row carries: an exit's traffic leaves through its own container, so
             // there is no remote endpoint to name and printing one would be the lie.
+            // A TUN that captures the container's traffic turns an exit into a tunnel path: the host's
+            // TUN terminates the connection, so the desync the container applied to it stops at the
+            // tunnel and the traffic is carried by the connection instead of by the strategy
+            // (`neko_runtime::singbox::bypass`). Where the platform cannot keep the container out of
+            // the capture, the rows say so — a running exit that is steering nothing is exactly the
+            // claim `ADR-0037` and `ADR-0052` forbid this interface to make.
+            let exits_captured = !neko_control::edge_bypass_is_effective()
+                && crate::state::runtime_slot_ready(&state.runtime, neko_domain::RuntimeSlot::Tun);
             let exits = state
                 .zapret_exits
                 .as_ref()
-                .map(|status| zapret_exit_rows(status, lan_ip));
+                .map(|status| zapret_exit_rows(status, lan_ip, exits_captured));
             // Three distinct states, kept distinct: not read yet, read and empty, and read with
             // rows. Collapsing the first into the second would have this window claim "no exits" on
             // a machine whose container daemon is simply stopped — which is the one reading a user
             // would act on by rebuilding something that was never broken.
             let exit_block = match (&exits, state.zapret_exits.as_ref().and_then(|status| status.guidance.as_deref())) {
-                (Some(rows), _) if !rows.is_empty() => format!("\n{rows}"),
+                (Some(rows), _) if !rows.is_empty() => format!(
+                    "\n{rows}{}",
+                    if exits_captured {
+                        "\nthe TUN captures these exits: the desync stops at the tunnel, so what leaves is the connection's traffic"
+                    } else {
+                        ""
+                    }
+                ),
                 (Some(_), Some(guidance)) => format!("\n(no exits) {guidance}"),
                 (Some(_), None) => "\n(no exits)".to_owned(),
                 (None, _) => "\n(exits not read — open this window again)".to_owned(),
             };
+            // What the probe has to say about itself, which is the part the rows cannot express.
+            let router_note = router_note(state);
+            let exit_block = format!("{exit_block}{router_note}");
             let live = flows.iter().take(80).map(|flow| {
                 let target = flow.host.as_deref().or(flow.destination.as_deref()).unwrap_or("-");
                 let process = flow.process.as_deref().map_or(String::new(), |value| format!(" · {value}"));
@@ -379,6 +399,92 @@ fn wrapped_line_count(text: &str, width: u16) -> u16 {
         .max(1)
 }
 
+/// The `Runtime slots / AUX channels:` rows: the local endpoint a client dials, then the server the
+/// way the traffic graph's header names it.
+///
+/// `PRIMARY 01a0ad59-… • 127.0.0.1:2080` was what this block used to print, and the UUID is exactly
+/// the string a user cannot act on: stable, unique, and naming nothing they recognise from anywhere
+/// else in the interface. The designation is the header's — `endpoint [country, city] (group)` — so
+/// the modal and the graph agree about which server is which without the reader having to work it out
+/// (`crate::traffic::connection_designation`, one composer for both).
+///
+/// The zapret exits keep their own shape (`zapret_exit_rows`): their "name" is the strategy that runs
+/// in them, because a strategy is what an exit *is*.
+fn connection_rows(state: &UiState, lan_ip: Option<Ipv4Addr>) -> String {
+    state
+        .runtime
+        .applied
+        .connections
+        .iter()
+        .filter(|connection| state.effective_connection(connection.server_id).is_some())
+        .map(|connection| {
+            let role = if connection.primary { "PRIMARY" } else { "AUX" };
+            let endpoint = dialable(&connection.socks_addr, lan_ip);
+            let designation = slot_designation(state, connection.server_id)
+                .map_or_else(String::new, |label| format!(" → {label}"));
+            let shared = if connection.share_lan { " · LAN" } else { "" };
+            format!("{role} {endpoint}{designation}{shared}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The graph header's designation for a server, or `None` when nothing on hand knows the server.
+///
+/// The catalog answers first, because it is the same list the table is built from and it carries the
+/// geo the header prints. The primary's live snapshot is the fallback — `traffic_connection` is the
+/// metadata the graph header renders from, so a primary whose group is not the one on screen is still
+/// named the way the header names it instead of falling back to an id.
+///
+/// `None` is a real answer and is printed as "no designation": a server the catalog does not hold is
+/// a server this window has no name for, and inventing one from its address would be the same lie the
+/// UUID was.
+fn slot_designation(state: &UiState, server_id: neko_domain::ServerId) -> Option<String> {
+    if let Some(summary) = state
+        .catalog
+        .summaries
+        .iter()
+        .find(|summary| summary.id == server_id)
+    {
+        let group = state
+            .groups
+            .iter()
+            .find(|group| group.id == summary.group_id)
+            .map(|group| group.name.trim())
+            .filter(|name| !name.is_empty());
+        return Some(traffic::connection_designation(
+            traffic::ConnectionLabel {
+                // The header prefers the address and falls back to the name, and this is the same
+                // choice: an address is what a user checks against the exit they are pointed at.
+                endpoint: if summary.address.trim().is_empty() {
+                    summary.name.trim()
+                } else {
+                    summary.address.trim()
+                },
+                country: summary.geo_country_code.as_deref(),
+                city: summary.geo_city.as_deref(),
+                group,
+            },
+            None,
+        ));
+    }
+    state
+        .traffic_connection
+        .as_ref()
+        .filter(|meta| meta.server_id == server_id)
+        .map(|meta| {
+            traffic::connection_designation(
+                traffic::ConnectionLabel {
+                    endpoint: &meta.endpoint,
+                    country: meta.country.as_deref(),
+                    city: meta.city.as_deref(),
+                    group: Some(meta.group_label.as_str()),
+                },
+                None,
+            )
+        })
+}
+
 /// The zapret exits, one row each, as the `m` window's AUX list shows them.
 ///
 /// `AUX <local endpoint> → <strategy>`, where the endpoint is `127.0.0.1:<published port>` — the whole
@@ -403,7 +509,19 @@ fn wrapped_line_count(text: &str, width: u16) -> u16 {
 /// and belongs in a list of what is running, but it is not a channel the user established, and a row
 /// that did not say so would read as one. The word is the user's, not the field's — "probe" is what
 /// this code calls it internally.
-fn zapret_exit_rows(status: &neko_control::ZapretExitStatus, lan_ip: Option<Ipv4Addr>) -> String {
+///
+/// # The fourth label, and the only one that is about the datapath
+///
+/// `captured` says that a TUN is holding this exit's egress, which makes the row a **tunnel** row: the
+/// connection terminates at the tunnel and a new one leaves from the host, so the desync the container
+/// applied stops there. The strategy is running and steering nothing, which is a claim this interface
+/// must not make by omission (`ADR-0037`, `ADR-0052`). It is passed in rather than derived here
+/// because the answer is a property of the platform and the TUN plane, not of the exit.
+fn zapret_exit_rows(
+    status: &neko_control::ZapretExitStatus,
+    lan_ip: Option<Ipv4Addr>,
+    captured: bool,
+) -> String {
     status
         .exits
         .iter()
@@ -416,10 +534,47 @@ fn zapret_exit_rows(status: &neko_control::ZapretExitStatus, lan_ip: Option<Ipv4
                 format!(" · {}", row.state)
             };
             let role = if row.probe { " · test probe" } else { "" };
-            format!("AUX {endpoint} → {strategy}{note}{role}")
+            let tunnel = if captured { " · through TUN" } else { "" };
+            format!("AUX {endpoint} → {strategy}{note}{role}{tunnel}")
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// The note the `m` window owes about the router's **own** health, or an empty string.
+///
+/// # Why the rows are not enough
+///
+/// The exit list this window shows is the last **corroborated** answer — `UiState::record_router_probe`
+/// keeps it through a failure rather than blanking it, which is what stops the recipes appearing for a
+/// couple of seconds on a machine whose router never moved. That fix creates this obligation: rows
+/// carried over from a read that has since stopped working are no longer a live report, and a window
+/// that showed them without saying so would be the same lie it was fixed for, just a quieter one.
+///
+/// # Two wordings, because there are two states
+///
+/// A **doubt** is not news and must not read as an alarm: one failed probe is one failed probe, the
+/// rows above it are almost certainly still true, and the header's control deliberately has not moved.
+/// Saying so is what makes the count auditable rather than magic. The **verdict** is the state the
+/// header turns red for, and it says the rows are a last report in as many words.
+///
+/// The counts are printed rather than the threshold alone, because "3 of 3" is the whole of what the
+/// user needs to judge whether to go and look — and it is the number `record_router_probe` uses.
+fn router_note(state: &crate::state::UiState) -> String {
+    if state.zapret_router_unavailable() {
+        format!(
+            "\nthe container router has not answered {} times in a row — the rows above are the last ones it reported",
+            state.zapret_router_strikes
+        )
+    } else if state.zapret_router_strikes > 0 {
+        format!(
+            "\nthe container router did not answer ({} of {} before it counts as gone) — the rows above are the last ones it reported",
+            state.zapret_router_strikes,
+            crate::state::ROUTER_UNAVAILABLE_STRIKES
+        )
+    } else {
+        String::new()
+    }
 }
 
 /// The address to print for a connection, substituting the machine's LAN address for the wildcard.
@@ -439,9 +594,172 @@ fn dialable(addr: &std::net::SocketAddr, lan_ip: Option<Ipv4Addr>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{group_manager_rows, wrapped_line_count, zapret_exit_rows};
-    use crate::state::{test_state, test_zapret_catalog};
+    use super::{
+        connection_rows, group_manager_rows, router_note, wrapped_line_count, zapret_exit_rows,
+    };
+    use crate::state::{ROUTER_UNAVAILABLE_STRIKES, RouterProbe, test_state, test_zapret_catalog};
     use std::net::Ipv4Addr;
+
+    /// A catalog row. The `name` is deliberately not the address: the row proves the window prints
+    /// the **address** the header prints, so a test that made them equal would pass either way.
+    fn summary(
+        id: neko_domain::ServerId,
+        group: neko_domain::GroupId,
+        address: &str,
+        country: &str,
+        city: Option<&str>,
+    ) -> neko_domain::ServerSummary {
+        use std::sync::Arc;
+        neko_domain::ServerSummary {
+            id,
+            group_id: group,
+            protocol: neko_domain::ProtocolKind::Socks,
+            required_backend: neko_domain::RequiredBackend::SingBox,
+            address: Arc::from(address),
+            port: 443,
+            name: Arc::from("a-name-that-is-not-the-address"),
+            geo_country_code: Some(Arc::from(country)),
+            geo_city: city.map(Arc::from),
+            test_status: neko_domain::TestStatus::Unknown,
+            latency_ms: None,
+            speed_down_mbps: None,
+            speed_up_mbps: None,
+            traffic_up_total: 0,
+            traffic_down_total: 0,
+            sort_order: 0,
+            search_key: Arc::from("key"),
+            update_rev: 1,
+        }
+    }
+
+    /// A state with one primary and one LAN-shared AUX channel, both ready, and the catalog that
+    /// names them.
+    ///
+    /// Ready is both halves — the slot applied `Running` *and* observed ready (`runtime_slot_ready`)
+    /// — because the modal filters on `effective_connection`, so a test that set only one half would
+    /// render no rows at all and assert nothing.
+    ///
+    /// Order is part of the fixture: `connections[0]` is the primary and `summaries[0]` is its row, so
+    /// a test that needs the ids reads them back rather than the helper returning a four-tuple.
+    fn with_slots() -> crate::state::UiState {
+        use neko_domain::{AppliedConnection, ObservedSlot, RuntimeSlot, RuntimeStatus};
+        let group = neko_domain::GroupId::new();
+        let primary = neko_domain::ServerId::new();
+        let aux = neko_domain::ServerId::new();
+        let mut state = test_state();
+        state.groups = vec![neko_domain::GroupSummary {
+            id: group,
+            name: "All Config Premium".to_owned(),
+            kind: neko_domain::GroupKind::Manual,
+            revision: 0,
+            server_count: 2,
+            zapret_strategy_count: 0,
+            traffic_up_total: 0,
+            traffic_down_total: 0,
+            last_update_at_ms: None,
+            last_error: None,
+        }];
+        state.catalog.summaries = vec![
+            summary(primary, group, "edge.example.com", "PL", Some("Warsaw")),
+            summary(aux, group, "edge2.example.com", "NL", None),
+        ];
+        state.runtime.applied.slots.primary = RuntimeStatus::Running;
+        state.runtime.applied.slots.aux = RuntimeStatus::Running;
+        state.runtime.applied.connections = vec![
+            AppliedConnection {
+                server_id: primary,
+                socks_addr: "127.0.0.1:2080".parse().expect("a literal address"),
+                primary: true,
+                share_lan: false,
+            },
+            AppliedConnection {
+                server_id: aux,
+                // The wildcard, because that is what the runtime applies for a LAN-shared listener
+                // (`coordinator.rs` builds `AppliedConnection::socks_addr` from `share_lan`), and
+                // because it is the value `dialable` exists to substitute. A fixture that put
+                // `127.0.0.1` here would assert the substitution away.
+                socks_addr: "0.0.0.0:2081".parse().expect("a literal address"),
+                primary: false,
+                share_lan: true,
+            },
+        ];
+        for slot in [RuntimeSlot::Primary, RuntimeSlot::Aux] {
+            state.runtime.observed.slots.push(ObservedSlot {
+                slot,
+                pid: Some(42),
+                ready: true,
+            });
+        }
+        state
+    }
+
+    /// A slot is named the way the graph header names it, and never by its UUID.
+    ///
+    /// The report was `PRIMARY 01a0ad59-… • 127.0.0.1:2080`: a row whose second half is a stable,
+    /// unique string that names nothing a user recognises, in a window whose top half already names
+    /// connections a different way. The contract is now that both halves of the window spell a server
+    /// the same way — the header's `endpoint [geo] (group)` — and the UUID appears nowhere.
+    #[test]
+    fn a_runtime_slot_is_named_the_way_the_graph_header_names_it() {
+        let state = with_slots();
+        let rows = connection_rows(&state, Some(Ipv4Addr::new(192, 168, 3, 202)));
+        assert_eq!(
+            rows,
+            "PRIMARY 127.0.0.1:2080 → edge.example.com [PL, Warsaw] (All Config Premium)\n\
+             AUX 192.168.3.202:2081 → edge2.example.com [NL] (All Config Premium) · LAN"
+        );
+        for connection in &state.runtime.applied.connections {
+            assert!(
+                !rows.contains(&connection.server_id.to_string()),
+                "the UUID is what this row stopped printing: {rows}"
+            );
+        }
+    }
+
+    /// A server nothing on hand can name is left unnamed rather than given a made-up name.
+    ///
+    /// The LAN-shared row still shows the wildcard it is bound on, because no address was discovered
+    /// to substitute into it: `dialable`'s contract is that an unresolved wildcard is printed as-is
+    /// rather than fabricated, and `0.0.0.0:2081` is at least an honest reading of "this listener has
+    /// no dialable address of its own".
+    #[test]
+    fn a_slot_without_a_catalog_row_prints_only_its_endpoint() {
+        let mut state = with_slots();
+        state.catalog.summaries.clear();
+        state.clear_traffic_connection();
+        assert_eq!(
+            connection_rows(&state, None),
+            "PRIMARY 127.0.0.1:2080\nAUX 0.0.0.0:2081 · LAN"
+        );
+    }
+
+    /// The primary is named from the header's own snapshot when the catalog has moved on.
+    ///
+    /// `traffic_connection` is what the graph header renders from, and it survives a group switch
+    /// because it is keyed by server id. Without the fallback the modal would stop naming the primary
+    /// the moment the user browsed to another group — and would disagree with the header above it.
+    #[test]
+    fn the_primary_is_named_from_the_headers_snapshot_when_the_catalog_moved_on() {
+        let mut state = with_slots();
+        let primary = state.runtime.applied.connections[0].server_id;
+        let group = state.catalog.summaries[0].group_id;
+        state.catalog.summaries.clear();
+        state.set_traffic_connection_summary(&summary(
+            primary,
+            group,
+            "edge.example.com",
+            "PL",
+            Some("Warsaw"),
+        ));
+        let rows = connection_rows(&state, None);
+        assert!(
+            rows.starts_with(
+                "PRIMARY 127.0.0.1:2080 → edge.example.com [PL, Warsaw] (All Config Premium)"
+            ),
+            "{rows}"
+        );
+        assert!(rows.ends_with("AUX 0.0.0.0:2081 · LAN"), "{rows}");
+    }
 
     /// The exit rows say the local endpoint and the strategy, and nothing else.
     ///
@@ -498,7 +816,7 @@ mod tests {
             ],
             guidance: None,
         };
-        let rows = zapret_exit_rows(&status, None);
+        let rows = zapret_exit_rows(&status, None, false);
         assert_eq!(
             rows,
             "AUX 127.0.0.1:2081 → alt9\nAUX 127.0.0.1:2082 → alt11 · exited\nAUX — → alt12\n\
@@ -513,6 +831,91 @@ mod tests {
             !rows.contains(":443") && !rows.contains("://"),
             "the row names a loopback listener, never a remote endpoint"
         );
+    }
+
+    /// A TUN holding the exit's egress is labelled, because the row otherwise claims a datapath that
+    /// is not there.
+    ///
+    /// The strategy is running in both calls and the rows differ by one word, which is the point: the
+    /// marker is about *where the traffic goes*, not about the container's state. `ADR-0037` and
+    /// `ADR-0052` are the records this pins — a running exit whose traffic a TUN captures is steering
+    /// nothing, and the surface that lists it may not leave that unsaid.
+    #[test]
+    fn an_exit_whose_traffic_a_tun_captures_says_so() {
+        let status = neko_control::ZapretExitStatus {
+            runtime: Some("docker".into()),
+            daemon: true,
+            image: "nekotui-zapret-exit:latest".into(),
+            image_present: true,
+            exits: vec![neko_control::ZapretExitRow {
+                name: "nekotui-zapret-exit-2081".into(),
+                host_port: Some(2081),
+                strategy: Some("alt9".into()),
+                share_lan: false,
+                running: true,
+                probe: false,
+                state: "running".into(),
+            }],
+            guidance: None,
+        };
+        assert_eq!(
+            zapret_exit_rows(&status, None, false),
+            "AUX 127.0.0.1:2081 → alt9"
+        );
+        assert_eq!(
+            zapret_exit_rows(&status, None, true),
+            "AUX 127.0.0.1:2081 → alt9 · through TUN"
+        );
+    }
+
+    /// The router's own health is stated in the window whose rows it decides.
+    ///
+    /// The report was a window that printed the install recipes for a couple of seconds on a machine
+    /// whose router never moved; the fix is that the rows survive a failure, and this is the other half
+    /// of it. Rows that outlive the read that produced them are no longer a live report, so the window
+    /// says which they are — and it says nothing at all while the router is answering, because a note
+    /// that is always there is a note nobody reads.
+    #[test]
+    fn the_window_says_when_the_rows_are_a_last_report() {
+        let mut state = test_state();
+        assert_eq!(
+            router_note(&state),
+            "",
+            "a healthy router owes the window no note at all"
+        );
+
+        // One failed probe: a doubt, stated as a count, with nothing painted red.
+        state.record_router_probe(RouterProbe::Silent);
+        let note = router_note(&state);
+        assert!(
+            note.contains(&format!("1 of {ROUTER_UNAVAILABLE_STRIKES}")),
+            "a doubt names its count so the threshold is auditable: {note}"
+        );
+        assert!(
+            note.contains("last ones it reported"),
+            "and it still says the rows are not live: {note}"
+        );
+
+        // The verdict, which is the same strike count the header's colour reads.
+        while state.zapret_router_strikes < ROUTER_UNAVAILABLE_STRIKES {
+            state.record_router_probe(RouterProbe::Silent);
+        }
+        let note = router_note(&state);
+        assert!(
+            note.contains("has not answered 3 times in a row"),
+            "the verdict is a sentence, not a ratio: {note}"
+        );
+
+        // And a healthy answer takes the note away, because the rows are live again.
+        state.record_router_probe(RouterProbe::Answered(neko_control::ZapretExitStatus {
+            runtime: Some("docker".into()),
+            daemon: true,
+            image: "nekotui-zapret-exit:latest".into(),
+            image_present: true,
+            exits: Vec::new(),
+            guidance: None,
+        }));
+        assert_eq!(router_note(&state), "");
     }
 
     /// A LAN-shared exit prints the machine's real address, not the wildcard it is bound on.
@@ -538,10 +941,10 @@ mod tests {
             }],
             guidance: None,
         };
-        let rows = zapret_exit_rows(&status, Some(Ipv4Addr::new(192, 168, 1, 44)));
+        let rows = zapret_exit_rows(&status, Some(Ipv4Addr::new(192, 168, 1, 44)), false);
         assert_eq!(rows, "AUX 192.168.1.44:2081 → alt9");
         // Without a discovered address the loopback endpoint is printed rather than the wildcard.
-        let rows = zapret_exit_rows(&status, None);
+        let rows = zapret_exit_rows(&status, None, false);
         assert_eq!(rows, "AUX 127.0.0.1:2081 → alt9");
     }
 

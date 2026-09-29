@@ -25,6 +25,17 @@ pub struct CompileInput {
     pub linux_auto_redirect: bool,
     /// Executable paths whose own sockets must bypass the TUN to avoid routing loops.
     pub runtime_process_paths: Vec<String>,
+    /// Interfaces whose traffic must not enter the TUN, for `exclude_interface`.
+    ///
+    /// Resolved by the caller from [`super::bypass`] and passed in rather than read here, because this
+    /// module is a pure function: it never enumerates interfaces and never asks what platform it is
+    /// on. **Empty is a normal value** — it is what the flag being off produces, and what a platform
+    /// that cannot express the exclusion produces — so an empty list must never be read as an error.
+    ///
+    /// The list is only ever non-empty on Linux: `sing-box` documents interface rules as Linux-only
+    /// and refuses a configuration that uses them elsewhere, which is why the gate lives in
+    /// `bypass::edge_bypass_is_effective` and not here.
+    pub tun_exclude_interfaces: Vec<String>,
 }
 
 pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
@@ -98,6 +109,7 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
                 input.linux_auto_redirect,
                 TUN_BRIDGE_PORT,
                 &input.runtime_process_paths,
+                &input.tun_exclude_interfaces,
             ),
             vec![SocketAddr::new(
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -231,6 +243,7 @@ fn tun_config(
     linux_auto_redirect: bool,
     bridge_port: u16,
     runtime_process_paths: &[String],
+    exclude_interfaces: &[String],
 ) -> Value {
     // Infrastructure rules precede user rules. In particular, sing-box processes must never
     // recursively route their own remote sockets back into the TUN.
@@ -253,6 +266,14 @@ fn tun_config(
         "auto_route":true,"strict_route":true,
         "route_exclude_address":tun_route_exclusions()
     });
+    // The edge container's traffic must not be captured, and a TUN that captures it terminates the
+    // connection — which discards the desync the container applied to it (`bypass`'s module docs).
+    // An empty list is how a platform that cannot express this says so, and it is why the key is
+    // omitted rather than written empty: `sing-box` rejects interface rules off Linux, so the absence
+    // of the key is the only shape that starts everywhere.
+    if !exclude_interfaces.is_empty() {
+        tun_inbound["exclude_interface"] = json!(exclude_interfaces);
+    }
     apply_tun_platform_fields(&mut tun_inbound, std::env::consts::OS, linux_auto_redirect);
     json!({
         "log":{"level":"info","timestamp":true},
@@ -915,6 +936,7 @@ mod tests {
             true,
             TUN_BRIDGE_PORT,
             &["/opt/nekotui/bin/sing-box".into()],
+            &[],
         );
         let route = cfg["route"]["rules"].as_array().expect("rules");
         assert_eq!(route[0]["network"], "icmp");
@@ -929,6 +951,38 @@ mod tests {
             cfg["inbounds"][0]["route_exclude_address"]
                 .as_array()
                 .is_some_and(|v| !v.is_empty())
+        );
+    }
+
+    /// The edge container's interfaces reach `exclude_interface`, and nothing else does.
+    ///
+    /// Two assertions, because the pair is the contract: the exclusions the caller resolved must
+    /// arrive in the configuration, and an empty list must leave the key **absent** rather than
+    /// present-and-empty. `sing-box` rejects interface rules on every platform but Linux, so a key
+    /// written empty would turn a normal value into a configuration that will not start.
+    #[test]
+    fn the_tun_excludes_exactly_the_interfaces_the_caller_resolved() {
+        let profile = Profile {
+            id: ProfileId::new(),
+            name: "p".into(),
+            mode: ProfileMode::GlobalProxy,
+            selected_group_id: None,
+            selected_server_id: None,
+            final_outbound: RuleAction::Proxy,
+            active: true,
+        };
+        let excluded = vec!["docker0".to_owned(), "br-1a2b3c4d5e6f".to_owned()];
+        let with = tun_config(&profile, &[], 9098, true, TUN_BRIDGE_PORT, &[], &excluded);
+        assert_eq!(with["inbounds"][0]["exclude_interface"][0], "docker0");
+        assert_eq!(
+            with["inbounds"][0]["exclude_interface"][1],
+            "br-1a2b3c4d5e6f"
+        );
+
+        let without = tun_config(&profile, &[], 9098, true, TUN_BRIDGE_PORT, &[], &[]);
+        assert!(
+            without["inbounds"][0].get("exclude_interface").is_none(),
+            "an empty exclusion list must omit the key, not write it empty"
         );
     }
 

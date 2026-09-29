@@ -1,0 +1,673 @@
+<#
+.SYNOPSIS
+    Bring up the zapret **container exit** ecosystem on Windows: doctor, repair, build, import, status.
+
+.DESCRIPTION
+    The Windows half of `scripts/zapret-ctr.sh`, and it exists because the container runtime is not the
+    same machine on the two platforms. On macOS the daemon is a Colima or Lima VM that this repository's
+    scripts can `ssh` into and inspect; on Windows it is Docker Desktop's own VM, or a `dockerd` inside a
+    WSL2 distribution, and neither is reachable the way a Lima VM is. So this file does the same five
+    things in the platform's own terms rather than pretending one script can drive both.
+
+    What it deliberately shares with the POSIX script: the image name, the state directory, the build
+    context layout, the labels the product reads back, and every `NEKOTUI_CTR_*` variable. The two must
+    agree about those, because the product reads the same names and a divergence would produce an exit
+    `nekotui` cannot see — which reads exactly like "the exit did not start".
+
+    What it does NOT share: the routing requirement. **Docker Desktop fails it in all three of its
+    network modes** — measured, and recorded in `docs/architecture/zapret-container-carrier-verdict.md`
+    §3 — because it terminates the container's TCP in userspace and reopens it from its own address. On
+    Windows the candidate is a `dockerd` running **inside a WSL2 distribution**, which forwards at L3.
+    `doctor` measures it rather than assuming it, exactly as the POSIX script does.
+
+.PARAMETER Command
+    One of: doctor, repair, build, import, status, help. Defaults to `doctor`.
+
+.EXAMPLE
+    pwsh -File scripts/zapret-ctr.ps1 doctor
+    pwsh -File scripts/zapret-ctr.ps1 build
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Position = 0)][string]$Command = 'doctor',
+    [Parameter(Position = 1, ValueFromRemainingArguments = $true)][string[]]$Rest = @()
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+Set-Location $Root
+
+$RuntimeName = if ($env:NEKOTUI_CTR_RUNTIME) { $env:NEKOTUI_CTR_RUNTIME } else { '' }
+$Image = if ($env:NEKOTUI_CTR_IMAGE) { $env:NEKOTUI_CTR_IMAGE } else { 'nekotui-zapret-exit:latest' }
+$Home_ = if ($env:NEKOTUI_CTR_HOME) { $env:NEKOTUI_CTR_HOME } else { 'target/ctr-home' }
+$State = if ($env:NEKOTUI_CTR_STATE) { $env:NEKOTUI_CTR_STATE } else { "$Home_/data/zapret-ctr" }
+$Tools = if ($env:NEKOTUI_CTR_TOOLS) { $env:NEKOTUI_CTR_TOOLS } else { 'target/nekotui-ctr' }
+$ProbeImage = if ($env:NEKOTUI_CTR_PROBE_IMAGE) { $env:NEKOTUI_CTR_PROBE_IMAGE } else { 'alpine:3.20' }
+$ProbePeer = if ($env:NEKOTUI_CTR_PROBE_PEER) { $env:NEKOTUI_CTR_PROBE_PEER } else { '1.1.1.1:80' }
+$Context = "$State/image"
+
+# ---------------------------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------------------------
+
+function Say { param([string]$Message) Write-Host $Message }
+function Ok { param([string]$Message) Write-Host ("ok       " + $Message) }
+function Warn { param([string]$Message) Write-Host ("warning  " + $Message) }
+function Die {
+    param([string]$Message)
+    Write-Error ("error    " + $Message) -ErrorAction Continue
+    exit 1
+}
+
+# ---------------------------------------------------------------------------------------------
+# The carrier
+# ---------------------------------------------------------------------------------------------
+
+function Resolve-Runtime {
+    if ($RuntimeName) {
+        if (-not (Get-Command $RuntimeName -ErrorAction SilentlyContinue)) { Die "$RuntimeName is not on PATH" }
+        return $RuntimeName
+    }
+    foreach ($candidate in @('docker', 'podman')) {
+        if (Get-Command $candidate -ErrorAction SilentlyContinue) { return $candidate }
+    }
+    Die @"
+no container runtime found. On Windows the candidate is a dockerd **inside a WSL2 distribution**, not
+Docker Desktop: Docker Desktop terminates the container's TCP in userspace, so an exit started under it
+cannot desynchronise anything. See 'docs/architecture/zapret-container-carrier-verdict.md' §3.
+"@
+}
+
+function Test-Daemon {
+    param([string]$Runtime)
+    & $Runtime info *> $null
+    return ($LASTEXITCODE -eq 0)
+}
+
+# The daemon's architecture, normalised to a Rust target triple.
+#
+# From the **daemon**, never from `$env:PROCESSOR_ARCHITECTURE`: the container runs on the carrier's
+# kernel, and a Linux container under WSL2 is `linux/x86_64` on a machine whose own engine is a Windows
+# binary. Fetching the wrong engine produces an image whose `nfqws` cannot execute.
+function Get-CarrierTarget {
+    param([string]$Runtime)
+    $arch = (& $Runtime info --format '{{.Architecture}}' 2>$null | Select-Object -First 1)
+    switch -Regex ($arch) {
+        '^(aarch64|arm64)$' { return 'aarch64-unknown-linux-gnu' }
+        '^(x86_64|amd64)$' { return 'x86_64-unknown-linux-gnu' }
+        default { Die "the daemon reports an architecture this script does not know: '$arch'" }
+    }
+}
+
+# The base image the build needs, taken from the Dockerfile rather than repeated here: it is the one
+# registry request the build makes, so it is the whole of the build's dependence on the network.
+function Get-BuildBaseImage {
+    $dockerfile = Join-Path $Root 'packaging/zapret-ctr/Dockerfile'
+    if (-not (Test-Path $dockerfile)) { return '' }
+    $from = Select-String -Path $dockerfile -Pattern '^FROM\s+(\S+)' | Select-Object -Last 1
+    if (-not $from) { return '' }
+    return $from.Matches[0].Groups[1].Value
+}
+
+# Can the **daemon** reach the registry?
+#
+# Asked by making the daemon do it. `docker manifest inspect` would be a client call — it uses this
+# machine's network, and on the reported failure the host could reach the registry perfectly well while
+# the daemon could not — so the probe is the real request.
+function Test-Registry {
+    param([string]$Runtime)
+    $base = Get-BuildBaseImage
+    if (-not $base) { return 2 }
+    & $Runtime pull $base *> $null
+    if ($LASTEXITCODE -eq 0) { return 0 }
+    return 1
+}
+
+# ---------------------------------------------------------------------------------------------
+# The daemon's own network
+# ---------------------------------------------------------------------------------------------
+#
+# The same two faults the POSIX script repairs, in the shape Windows presents them.
+#
+# 1. **A proxy the daemon cannot use.** Docker Desktop takes its proxy from its own settings and from
+#    `%USERPROFILE%\.docker\config.json`; a `dockerd` inside WSL2 takes it from the distribution's
+#    `/etc/environment` and `/etc/docker/daemon.json`, which is exactly the POSIX fault — a value copied
+#    in at some point and a proxy port that has since gone away.
+# 2. **A resolver that resolves nothing.** The same dangling `systemd-resolved` symlink, in the same
+#    distribution.
+#
+# What this cannot do is edit Docker Desktop's settings for you. That is a GUI-owned file with no
+# supported non-interactive editor, and guessing at its schema is how a repair breaks a working install;
+# the honest move is to read it, name the value, and say where to change it.
+
+# The WSL2 distribution that owns a `dockerd`, if there is one this script can reach into.
+function Get-WslDaemon {
+    if (-not (Get-Command wsl -ErrorAction SilentlyContinue)) { return '' }
+    $distros = @(& wsl -l -q 2>$null | Where-Object { $_ -and $_.Trim() -ne '' } | ForEach-Object { $_.Trim() })
+    foreach ($distro in $distros) {
+        & wsl -d $distro -u root -- sh -c 'command -v dockerd >/dev/null 2>&1' 2>$null
+        if ($LASTEXITCODE -eq 0) { return $distro }
+    }
+    return ''
+}
+
+function Invoke-WslScript {
+    param([string]$Distro, [string]$Script)
+    # Fed on **stdin** rather than `-c`, and copied to a file inside the distribution: a shell reading
+    # its program from stdin shares that stream with every heredoc inside it, so a script that carries
+    # one of its own is silently truncated. That was measured on the POSIX side and is why the same
+    # shape is used here.
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($Script)
+    $payload = [Convert]::ToBase64String($bytes)
+    & wsl -d $Distro -u root -- sh -c "echo $payload | base64 -d > /tmp/nekotui-ctr-net.sh && sh /tmp/nekotui-ctr-net.sh"
+    return $LASTEXITCODE
+}
+
+$NetworkProbeScript = @'
+proxy=$(grep -hoE '"(https?)-proxy"[[:space:]]*:[[:space:]]*"[^"]*"' /etc/docker/daemon.json 2>/dev/null \
+    | head -1 | sed 's/.*"\(http[^"]*\)".*/\1/')
+if [ -z "$proxy" ]; then
+    proxy=$(grep -hoE 'https?_proxy=[^ ]+' /etc/environment 2>/dev/null | head -1 | cut -d= -f2-)
+fi
+echo "proxy=$proxy"
+if [ -n "$proxy" ]; then
+    if command -v curl >/dev/null 2>&1 \
+        && curl -sS -o /dev/null --max-time 5 -x "$proxy" http://1.1.1.1/ >/dev/null 2>&1; then
+        echo "proxy_reachable=yes"
+    else
+        echo "proxy_reachable=no"
+    fi
+fi
+if [ -L /etc/resolv.conf ] && [ ! -e /etc/resolv.conf ]; then
+    echo "resolv=dangling"
+elif [ -e /etc/resolv.conf ]; then
+    echo "resolv=ok"
+else
+    echo "resolv=missing"
+fi
+if getent hosts registry-1.docker.io >/dev/null 2>&1; then
+    echo "dns=ok"
+else
+    echo "dns=no"
+fi
+exit 0
+'@
+
+$NetworkRepairScript = @'
+changed=0
+bak=/root/nekotui-ctr-repair-$(date +%Y%m%d-%H%M%S)
+
+proxy=$(grep -hoE '"(https?)-proxy"[[:space:]]*:[[:space:]]*"[^"]*"' /etc/docker/daemon.json 2>/dev/null \
+    | head -1 | sed 's/.*"\(http[^"]*\)".*/\1/')
+if [ -z "$proxy" ]; then
+    proxy=$(grep -hoE 'https?_proxy=[^ ]+' /etc/environment 2>/dev/null | head -1 | cut -d= -f2-)
+fi
+
+dead_proxy=0
+if [ -n "$proxy" ]; then
+    if command -v curl >/dev/null 2>&1 \
+        && curl -sS -o /dev/null --max-time 5 -x "$proxy" http://1.1.1.1/ >/dev/null 2>&1; then
+        echo "kept     the proxy $proxy, which answers"
+    else
+        dead_proxy=1
+    fi
+fi
+
+if [ "$dead_proxy" = 1 ]; then
+    mkdir -p "$bak"
+    cp /etc/environment "$bak/" 2>/dev/null || true
+    cp /etc/docker/daemon.json "$bak/" 2>/dev/null || true
+    echo "removed  the proxy $proxy, which does not answer from this machine"
+    sed -i '/^#LIMA-START$/,/^#LIMA-END$/d' /etc/environment 2>/dev/null || true
+    sed -i -e '/^[Hh][Tt][Tt][Pp][Ss]*_[Pp][Rr][Oo][Xx][Yy]=/d' \
+           -e '/^[Nn][Oo]_[Pp][Rr][Oo][Xx][Yy]=/d' /etc/environment 2>/dev/null || true
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - <<'PY' 2>/dev/null || true
+import json
+path = "/etc/docker/daemon.json"
+try:
+    data = json.load(open(path))
+except Exception:
+    raise SystemExit(0)
+if data.pop("proxies", None) is not None:
+    with open(path, "w") as fh:
+        json.dump(data, fh, indent=2)
+        fh.write("\n")
+PY
+    else
+        sed -i '/"proxies"[[:space:]]*:/,/^[[:space:]]*}/d' /etc/docker/daemon.json 2>/dev/null || true
+    fi
+    changed=1
+fi
+
+if [ -L /etc/resolv.conf ] && [ ! -e /etc/resolv.conf ]; then
+    mkdir -p "$bak"
+    ln -sfn "$(readlink /etc/resolv.conf)" "$bak/resolv.conf.symlink" 2>/dev/null || true
+    echo "removed  the dangling /etc/resolv.conf -> $(readlink /etc/resolv.conf 2>/dev/null)"
+    rm -f /etc/resolv.conf
+    changed=1
+fi
+
+if [ ! -e /etc/resolv.conf ]; then
+    gateways=$(ip route show default 2>/dev/null | awk '{print $3}' | sort -u | head -2)
+    : > /etc/resolv.conf
+    for gateway in $gateways; do
+        printf 'nameserver %s\n' "$gateway" >> /etc/resolv.conf
+    done
+    printf 'nameserver 1.1.1.1\n' >> /etc/resolv.conf
+    echo "wrote    /etc/resolv.conf with $(tr '\n' ' ' < /etc/resolv.conf)"
+    changed=1
+fi
+
+if [ "$changed" = 1 ]; then
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl reset-failed docker >/dev/null 2>&1 || true
+        systemctl restart docker >/dev/null 2>&1 || true
+        i=0
+        while [ "$i" -lt 30 ]; do
+            docker info >/dev/null 2>&1 && break
+            sleep 1
+            i=$((i + 1))
+        done
+        if docker info >/dev/null 2>&1; then
+            echo "restarted the daemon"
+        else
+            echo "FAILED   the daemon did not come back: $(systemctl is-active docker 2>&1)"
+            exit 1
+        fi
+    fi
+    echo "backup=$bak"
+else
+    echo "nothing to repair"
+fi
+exit 0
+'@
+
+# Docker Desktop's own proxy setting, read and named rather than edited.
+function Get-DesktopProxy {
+    $candidates = @(
+        (Join-Path $env:APPDATA 'Docker/settings-store.json'),
+        (Join-Path $env:APPDATA 'Docker/settings.json')
+    )
+    foreach ($path in $candidates) {
+        if (Test-Path $path) {
+            $text = Get-Content -Raw $path
+            $match = [regex]::Match($text, '"(?:proxyHttpMode|overrideProxyHttp|overrideProxyHttps|proxyHttp|proxyHttps)"\s*:\s*"([^"]*)"')
+            if ($match.Success) { return "$($match.Groups[1].Value)  ($path)" }
+        }
+    }
+    return ''
+}
+
+# ---------------------------------------------------------------------------------------------
+# doctor
+# ---------------------------------------------------------------------------------------------
+
+function Invoke-Doctor {
+    Say 'zapret container exit — what this machine can do'
+    Say ''
+    $runtime = Resolve-Runtime
+    Ok "runtime: $runtime"
+    if (-not (Test-Daemon $runtime)) {
+        Warn "the $runtime daemon is not answering"
+        Say ''
+        Say 'advice   start the container runtime and re-run this command.'
+        return 1
+    }
+    Ok ("daemon: " + (& $runtime info --format '{{.ServerVersion}} · {{.OperatingSystem}} · {{.Architecture}}' | Select-Object -First 1))
+    $target = Get-CarrierTarget $runtime
+    Ok "engines: the container is Linux, so it needs $target (not this host''s own engine)"
+
+    Say ''
+    Say "probing whether the carrier forwards at L3 (holding a connection to $ProbePeer)…"
+    $verdict = 0
+    $probe = Test-Forwarding $runtime
+    switch ($probe) {
+        0 { Ok 'the carrier forwards at L3 — packets reach the wire as packets' }
+        1 {
+            Warn 'the carrier TERMINATES the container''s TCP in userspace and reopens it'
+            Say '         a host socket to the peer appeared while the container held one, so DPI sees'
+            Say '         the host''s connection and the desync inside the container does not exist.'
+            Say ''
+            Say 'advice   on Windows the candidate is a dockerd **inside** WSL2, not Docker Desktop.'
+            Say '         Docker Desktop cannot be fixed — all three of its network modes terminate.'
+            $verdict = 1
+        }
+        default {
+            Warn 'could not tell whether the carrier forwards'
+            Say '         the probe container never established a connection, so this says nothing'
+            Say "         about the carrier. Override the peer with NEKOTUI_CTR_PROBE_PEER=<host:port>."
+            $verdict = 1
+        }
+    }
+
+    Say ''
+    if (Test-Sharing $runtime) {
+        Ok "state directory is shared with the carrier: $((Get-AbsoluteState))"
+    } else {
+        Warn "the carrier cannot see $((Get-AbsoluteState)) through a bind mount"
+        Say '         Docker creates an *empty* directory for a host path it does not share, so the'
+        Say '         exit would start with no command line and report a missing argv.txt.'
+        $verdict = 1
+    }
+
+    Say ''
+    $distro = Get-WslDaemon
+    if ($distro) {
+        $health = (& wsl -d $distro -u root -- sh -c $NetworkProbeScript 2>$null) -join "`n"
+        $proxy = Get-HealthValue $health 'proxy'
+        if ($proxy) {
+            if ((Get-HealthValue $health 'proxy_reachable') -eq 'yes') {
+                Ok "the daemon's proxy answers: $proxy"
+            } else {
+                Warn "the daemon is configured to use $proxy, and it does not answer"
+                Say "         this is a value copied into the WSL2 distribution $distro, and the proxy"
+                Say '         port it names is per-session. Every registry request from the daemon fails'
+                Say '         on it, which is what "proxyconnect tcp: … connection refused" means.'
+                Say ''
+                Say "advice   run 'zapret-ctr-repair', or just 'zapret-ctr-build', which repairs first"
+                $verdict = 1
+            }
+        } else {
+            Ok 'the daemon has no proxy configured'
+        }
+        if ((Get-HealthValue $health 'resolv') -in @('dangling', 'missing')) {
+            Warn "the daemon's distribution has no resolver: /etc/resolv.conf is $(Get-HealthValue $health 'resolv')"
+            Say ''
+            Say "advice   run 'zapret-ctr-repair', or just 'zapret-ctr-build', which repairs first"
+            $verdict = 1
+        }
+    } else {
+        $desktop = Get-DesktopProxy
+        if ($desktop) { Say "note     Docker Desktop reports a proxy: $desktop" }
+        Say 'note     the daemon is not in a WSL2 distribution this script can reach, so its own'
+        Say '         proxy and resolver cannot be inspected here.'
+    }
+
+    Say ''
+    Say "probing the daemon's own route to the registry (the base image, which the build needs)…"
+    $registry = Test-Registry $runtime
+    switch ($registry) {
+        0 { Ok "the daemon reached the registry — it can fetch $(Get-BuildBaseImage)" }
+        2 { Warn 'could not tell whether the daemon can reach the registry' }
+        default {
+            Warn 'the daemon CANNOT reach the registry'
+            Say "         the base image $(Get-BuildBaseImage) could not be fetched, and that fetch is"
+            Say '         the whole of the build''s dependence on the network. It is made by the daemon'
+            Say '         rather than by this host, so a host that can pull is not evidence.'
+            Say ''
+            Say "advice   run 'zapret-ctr-repair'. If it reports nothing to repair, the network the"
+            Say '         daemon sits on cannot reach docker.io at all.'
+            $verdict = 1
+        }
+    }
+
+    Say ''
+    $stampPath = Join-Path $State 'image.stamp'
+    if (Test-Path $stampPath) {
+        Ok "image: $Image (built; stamp $(Get-Content $stampPath -Raw).Trim())"
+    } elseif (Test-Image $runtime $Image) {
+        Warn "image: $Image exists but carries no stamp from this script"
+        Say "         run 'zapret-ctr-build' so the image and the pinned binaries agree"
+    } else {
+        Say "image    $Image — not built yet (run 'zapret-ctr-build')"
+    }
+
+    Say ''
+    if ($verdict -eq 0) { Say "verdict  this machine can run a zapret exit; next is 'zapret-ctr-build'" }
+    else { Say 'verdict  this machine cannot run a zapret exit as configured — see the advice above' }
+    return $verdict
+}
+
+function Get-HealthValue {
+    param([string]$Health, [string]$Key)
+    foreach ($line in ($Health -split "`n")) {
+        if ($line.StartsWith("$Key=")) { return $line.Substring($Key.Length + 1).Trim() }
+    }
+    return ''
+}
+
+function Get-AbsoluteState {
+    if ([System.IO.Path]::IsPathRooted($State)) { return $State }
+    return (Join-Path $PWD $State)
+}
+
+# Does the carrier forward at L3? 0 forwards, 1 proxies, 2 unknown. The same probe as the POSIX script:
+# hold a TCP connection from inside a container and look for a host socket to the same peer.
+#
+# The baseline is subtracted rather than assumed zero, because a desktop that already talks to the peer
+# would otherwise be reported as a broken carrier.
+function Test-Forwarding {
+    param([string]$Runtime)
+    $peerHost = ($ProbePeer -split ':')[0]
+    $peerPort = ($ProbePeer -split ':')[1]
+    $before = @(Get-NetTCPConnection -ErrorAction SilentlyContinue |
+        Where-Object { $_.RemoteAddress -eq $peerHost }).Count
+    $name = "nekotui-ctr-probe-$PID"
+    & $Runtime rm -f $name *> $null
+    $holder = 'mkfifo /tmp/hold; nc ' + $peerHost + ' ' + $peerPort + ' < /tmp/hold > /dev/null 2>&1 & exec 3> /tmp/hold; sleep 30'
+    & $Runtime run -d --name $name $ProbeImage sh -c $holder *> $null
+    if ($LASTEXITCODE -ne 0) {
+        & $Runtime rm -f $name *> $null
+        return 2
+    }
+    Start-Sleep -Seconds 4
+    $held = (& $Runtime exec $name sh -c 'grep -c "" /proc/net/tcp' 2>$null | Select-Object -First 1)
+    $during = @(Get-NetTCPConnection -ErrorAction SilentlyContinue |
+        Where-Object { $_.RemoteAddress -eq $peerHost }).Count
+    & $Runtime rm -f $name *> $null
+    if (-not $held) { return 2 }
+    if ([int]$held -le 1) { return 2 }
+    if ($during -gt $before) { return 1 }
+    return 0
+}
+
+function Test-Image {
+    param([string]$Runtime, [string]$Name)
+    & $Runtime image inspect $Name *> $null
+    return ($LASTEXITCODE -eq 0)
+}
+
+# Whether the carrier can see the state directory through a bind mount. Fails silently on a path the
+# carrier does not share: Docker creates an empty directory rather than refusing the mount.
+function Test-Sharing {
+    param([string]$Runtime)
+    $dir = Get-AbsoluteState
+    New-Item -ItemType Directory -Force -Path $dir *> $null
+    $marker = Join-Path $dir '.mount-probe'
+    Set-Content -Path $marker -Value 'nekotui' -NoNewline
+    $seen = (& $Runtime run --rm -v "${dir}:/probe:ro" $ProbeImage sh -c 'cat /probe/.mount-probe 2>/dev/null' 2>$null)
+    Remove-Item -Force $marker -ErrorAction SilentlyContinue
+    return (($seen -join '').Trim() -eq 'nekotui')
+}
+
+# ---------------------------------------------------------------------------------------------
+# repair
+# ---------------------------------------------------------------------------------------------
+
+function Invoke-Repair {
+    $runtime = Resolve-Runtime
+    Say "repairing the container daemon's own network"
+    Say ''
+    if (-not (Test-Daemon $runtime)) {
+        Warn "the $runtime daemon is not answering, so there is nothing to probe through"
+        return 1
+    }
+    $distro = Get-WslDaemon
+    if (-not $distro) {
+        $desktop = Get-DesktopProxy
+        Warn 'the daemon is not in a WSL2 distribution this script can reach'
+        Say '         its proxy and resolver are owned by whatever starts it: Docker Desktop keeps'
+        Say '         them in its own settings, and a remote or service daemon on the machine that'
+        Say '         runs it. This script will not guess at a file it does not own.'
+        if ($desktop) {
+            Say ''
+            Say "         Docker Desktop reports a proxy: $desktop"
+            Say '         Settings → Resources → Proxies is where that value is changed.'
+        }
+        Say ''
+        Say "advice   if the daemon is a dockerd inside WSL2, start it from a shell with no proxy"
+        Say '         variables set — the proxy copied in at start is the fault.'
+        return 1
+    }
+
+    $code = Invoke-WslScript -Distro $distro -Script $NetworkRepairScript
+    Say ''
+    Say 'verifying with the request the build makes…'
+    if ((Test-Registry $runtime) -eq 0) {
+        Ok "the daemon reached the registry — run 'zapret-ctr-build'"
+        return 0
+    }
+    if ($code -ne 0) {
+        Warn "the repair left the $runtime daemon down"
+        return 1
+    }
+    Warn "the daemon still cannot reach $(Get-BuildBaseImage)"
+    Say '         the proxy and the resolver are now correct as far as this script can see, so the'
+    Say '         network the daemon sits on cannot reach docker.io at all.'
+    return 1
+}
+
+# ---------------------------------------------------------------------------------------------
+# build
+# ---------------------------------------------------------------------------------------------
+
+function Get-Digest {
+    param([string]$Path)
+    return (Get-FileHash -Algorithm SHA256 -Path $Path).Hash.ToLower()
+}
+
+function Invoke-Build {
+    $runtime = Resolve-Runtime
+    if (-not (Test-Daemon $runtime)) { Die "the $runtime daemon is not answering; run 'zapret-ctr-doctor'" }
+
+    $target = Get-CarrierTarget $runtime
+    Say "fetching the Linux engines for $target"
+    $env:NEKOTUI_TOOLS_DIR = $Tools
+    & cargo run -p xtask --locked -q -- zapret-engine --target $target
+    if ($LASTEXITCODE -ne 0) { Die 'the zapret engine could not be fetched' }
+    & cargo run -p xtask --locked -q -- sing-box --target $target
+    if ($LASTEXITCODE -ne 0) { Die 'the sing-box engine could not be fetched' }
+    foreach ($binary in @('nfqws', 'sing-box')) {
+        if (-not (Test-Path "$Tools/bin/$binary")) { Die "$Tools/bin/$binary was not fetched" }
+    }
+
+    $nfqwsDigest = Get-Digest "$Tools/bin/nfqws"
+    $singBoxDigest = Get-Digest "$Tools/bin/sing-box"
+    $stamp = "$target $nfqwsDigest $singBoxDigest"
+
+    $stampPath = Join-Path $State 'image.stamp'
+    if ((Test-Path $stampPath) -and ((Get-Content $stampPath -Raw).Trim() -eq $stamp) -and
+        (Test-Image $runtime $Image)) {
+        Ok "using the cached image $Image (same $target engines)"
+        return 0
+    }
+
+    # The one network request this build makes, made before the context is staged, so a machine that
+    # cannot fetch a manifest finds out in a second rather than after a 64 MB transfer.
+    #
+    # Repaired rather than only reported, because the faults this catches are not the user's doing and
+    # have no visible cause. A machine that needs no repair pays one manifest check.
+    Say "checking the daemon's own route to the registry"
+    if ((Test-Registry $runtime) -ne 0) {
+        Warn "the daemon could not fetch $(Get-BuildBaseImage) — attempting a repair"
+        $repaired = Invoke-Repair
+        Say ''
+        if ((Test-Registry $runtime) -ne 0) {
+            if ($repaired -ne 0) {
+                Die @"
+the daemon cannot reach the registry and the repair did not fix it, so the image cannot be built. Run
+'zapret-ctr-repair' on its own to see what it found, or 'zapret-ctr-doctor' for the full picture
+"@
+            }
+            Die 'the daemon cannot reach the registry, so the image cannot be built'
+        }
+        Ok 'the daemon reached the registry after the repair'
+    } else {
+        Ok 'the daemon reached the registry'
+    }
+
+    Say "staging the build context in $Context"
+    if (Test-Path $Context) { Remove-Item -Recurse -Force $Context }
+    New-Item -ItemType Directory -Force -Path "$Context/bin" *> $null
+    Copy-Item packaging/zapret-ctr/Dockerfile, packaging/zapret-ctr/entrypoint.sh -Destination $Context
+    Copy-Item "$Tools/bin/nfqws", "$Tools/bin/sing-box" -Destination "$Context/bin"
+
+    $arch = ($target -split '-')[0]
+    Say "building $Image for linux/$arch"
+    & $runtime build `
+        --platform "linux/$arch" `
+        --label "nekotui.zapret.nfqws=$nfqwsDigest" `
+        --label "nekotui.zapret.sing-box=$singBoxDigest" `
+        --label "nekotui.zapret.target=$target" `
+        -t $Image `
+        $Context
+    if ($LASTEXITCODE -ne 0) { Die 'the image could not be built' }
+
+    New-Item -ItemType Directory -Force -Path $State *> $null
+    Set-Content -Path $stampPath -Value $stamp
+    Ok "built $Image (nfqws $($nfqwsDigest.Substring(0,16))…, sing-box $($singBoxDigest.Substring(0,16))…)"
+}
+
+# ---------------------------------------------------------------------------------------------
+# import / status
+# ---------------------------------------------------------------------------------------------
+
+function Invoke-Import {
+    $source = if ($Rest.Count -gt 0) { $Rest[0] } else { 'fixtures/zapret/bat' }
+    $tag = if ($env:NEKOTUI_CTR_TAG) { $env:NEKOTUI_CTR_TAG } else { '1.10.3' }
+    Say "converting $source into $Home_"
+    $env:NEKOTUI_HOME = $Home_
+    & cargo run -p nekotui --locked -q -- zapret import $source --assets fixtures/zapret/assets --tag $tag
+    if ($LASTEXITCODE -ne 0) { Die 'the corpus could not be imported' }
+    Say ''
+    & cargo run -p nekotui --locked -q -- zapret list
+}
+
+function Invoke-Status {
+    $runtime = Resolve-Runtime
+    if (-not (Test-Daemon $runtime)) { Die "the $runtime daemon is not answering" }
+    Say "carrier  $runtime $(& $runtime info --format '{{.ServerVersion}} · {{.Architecture}}' | Select-Object -First 1)"
+    & $runtime image inspect $Image *> $null
+    if ($LASTEXITCODE -eq 0) {
+        Say "image    $Image"
+        Say "         nfqws $(& $runtime image inspect $Image --format '{{index .Config.Labels \"nekotui.zapret.nfqws\"}}')"
+        Say "         sing-box $(& $runtime image inspect $Image --format '{{index .Config.Labels \"nekotui.zapret.sing-box\"}}')"
+    } else {
+        Say "image    $Image — not built; run 'zapret-ctr.ps1 build'"
+    }
+    Say ''
+    $names = @(& $runtime ps -a --filter 'label=nekotui.zapret.exit=1' --format '{{.Names}}' 2>$null |
+        Where-Object { $_ -and $_.Trim() -ne '' })
+    if ($names.Count -eq 0) {
+        Say "exits    none — start one with 'nekotui zapret exit up <strategy>'"
+        return
+    }
+    Say 'exits    (started by the product; the script only reports them)'
+    foreach ($name in $names) {
+        $strategy = & $runtime inspect $name --format '{{index .Config.Labels "nekotui.zapret.strategy"}}'
+        Say "  $name  [$strategy]"
+    }
+}
+
+# ---------------------------------------------------------------------------------------------
+# dispatch
+# ---------------------------------------------------------------------------------------------
+
+$exit = 0
+switch ($Command.ToLowerInvariant()) {
+    'doctor' { $exit = Invoke-Doctor }
+    'repair' { $exit = Invoke-Repair }
+    'build' { Invoke-Build }
+    'import' { Invoke-Import }
+    'status' { Invoke-Status }
+    'help' { Get-Help $MyInvocation.MyCommand.Path -Detailed }
+    { $_ -in @('export', 'up', 'down') } {
+        Die "'$Command' is not this script's business any more: the product owns the exits. Run \
+'nekotui zapret exit up <strategy>' (or 'exit down --all')"
+    }
+    default { Die "unknown command '$Command' (try: doctor, repair, build, import, status)" }
+}
+exit $exit

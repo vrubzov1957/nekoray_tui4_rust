@@ -4,37 +4,418 @@
 //! The `m` window needs it to print an address a user can paste into a client on another machine,
 //! because the runtime binds a LAN-shared SOCKS listener on `0.0.0.0` and `0.0.0.0` is not something
 //! anyone can dial.
+//!
+//! # Why the interface list and not the default route
+//!
+//! The obvious answer is the UDP-connect trick: connect a datagram socket to a public address, send
+//! nothing, and read back the local address the kernel picked. One syscall, no dependency — and it
+//! was this module's whole implementation until a machine with the TUN plane up reported
+//! **`172.19.0.1`**, the tunnel's own address, as "This machine on the LAN".
+//!
+//! The trick answers *which interface holds the route to a destination*, and on a machine running
+//! this product's TUN plane that interface is the tunnel. `auto_route` installs a `/1` split default
+//! route on `utunN`, so every routable destination — including the `8.8.8.8` the trick dials — is
+//! matched there first. The address it returns is real, dialable from this machine, and wrong for
+//! the question: no device on the LAN can reach this machine at its tunnel address.
+//!
+//! The question is about an **interface**, so it is answered by looking at interfaces. The default
+//! route still contributes, but as a **tie-breaker between candidates that survived the interface
+//! filter** rather than as the answer: when the tunnel holds the default route its address matches no
+//! candidate, the hint is discarded, and the ranking decides. That keeps the trick's one genuinely
+//! useful property — it names the interface the machine actually leaves through — without letting it
+//! name an interface that cannot answer.
 
+use if_addrs::IfAddr;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 
-/// An address other devices on this LAN can reach this machine on, if there is one.
+/// An interface that could carry the machine's LAN address, as interface enumeration found it.
 ///
-/// # Why the UDP-connect trick rather than interface enumeration
+/// The name is carried because the address alone is not auditable: `192.168.3.202` on `en0` is the
+/// answer, the same address on `bridge100` would be a virtual machine's network, and a user reading
+/// the `m` window has no way to tell them apart. Printing the name is what makes the choice
+/// checkable against `ifconfig`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanInterface {
+    /// The interface's name, as the operating system spells it (`en0`, `eth0`, `Wi-Fi`).
+    pub name: String,
+    /// The interface's IPv4 address.
+    pub address: Ipv4Addr,
+    /// The length of the interface's prefix — `/24` on a typical LAN, `/30` on a point-to-point
+    /// tunnel. Only used to rank two otherwise-equal candidates.
+    pub prefix_len: u8,
+}
+
+/// The interface another device on this LAN would reach this machine on, if there is one.
 ///
-/// The kernel already knows which interface a packet to the wider network would leave through.
-/// Binding an ephemeral UDP socket and *connecting* it — which sends nothing — makes the kernel
-/// choose that interface and record its local address. Enumerating interfaces instead would mean a
-/// dependency (or per-platform code) only to pick among addresses with no route.
+/// `None` when no interface qualifies: a machine that is offline, IPv6-only, or whose only addresses
+/// are loopback, link-local or virtual. Callers treat that as "say nothing" — they print the
+/// loopback endpoint, which is always dialable from this machine, rather than the unusable wildcard.
+#[must_use]
+pub fn lan_interface() -> Option<LanInterface> {
+    let enumerated = if_addrs::get_if_addrs().unwrap_or_default();
+    let hint = route_hint();
+    choose_lan(&candidates(&enumerated), hint).or_else(|| hint.map(without_name))
+}
+
+/// The machine's own IPv4 address on the local network, if there is one.
 ///
-/// `None` when there is no such route: a machine that is offline, or IPv6-only, or whose only
-/// interface is loopback. Callers treat that as "say nothing" — they print the loopback endpoint,
-/// which is always dialable from this machine, rather than the unusable wildcard.
+/// The address half of [`lan_interface`], for the callers that only print it.
 #[must_use]
 pub fn local_ipv4() -> Option<Ipv4Addr> {
+    lan_interface().map(|interface| interface.address)
+}
+
+/// An address found by the UDP-connect trick, named after the interface it was found on.
+///
+/// A last resort, and documented as one: it is reached only when enumeration found nothing, which is
+/// the case where the trick's answer is the only address-shaped thing available. It is *not* used to
+/// choose among enumerated candidates except as the tie-breaker [`choose_lan`] documents.
+fn without_name(address: Ipv4Addr) -> LanInterface {
+    LanInterface {
+        name: "the default route".to_owned(),
+        address,
+        prefix_len: 0,
+    }
+}
+
+/// The address the kernel would use to leave the machine for a public destination.
+///
+/// The kernel performs the route lookup; nothing is sent. This is the UDP-connect trick, kept for
+/// the two jobs it is still good for: ranking enumerated candidates, and answering when enumeration
+/// itself fails.
+fn route_hint() -> Option<Ipv4Addr> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    // A routable address chosen only so the kernel performs the route lookup; nothing is sent.
+    // A routable address chosen only so the kernel performs the route lookup.
     socket.connect((Ipv4Addr::new(8, 8, 8, 8), 80)).ok()?;
     match socket.local_addr().ok()? {
-        SocketAddr::V4(addr) if !addr.ip().is_unspecified() && !addr.ip().is_loopback() => {
+        SocketAddr::V4(addr)
+            if !addr.ip().is_unspecified()
+                && !addr.ip().is_loopback()
+                && !addr.ip().is_link_local() =>
+        {
             Some(*addr.ip())
         }
         _ => None,
     }
 }
 
+/// Every IPv4 address the machine holds, as candidates for the LAN address.
+fn candidates(enumerated: &[if_addrs::Interface]) -> Vec<LanInterface> {
+    enumerated
+        .iter()
+        .filter_map(|interface| match &interface.addr {
+            IfAddr::V4(v4) => Some(LanInterface {
+                name: interface.name.clone(),
+                address: v4.ip,
+                prefix_len: v4.prefixlen,
+            }),
+            IfAddr::V6(_) => None,
+        })
+        .collect()
+}
+
+/// Interface-name prefixes that never carry the address another device dials.
+///
+/// Name-based rather than flag-based, and deliberately so: a tunnel, a bridge, a container bridge and
+/// a virtual-machine network are all *up* and all carry a routable private address, so no flag
+/// distinguishes them from `en0` — the operating systems' own naming conventions do. The list is the
+/// union of the three platforms this product runs on, matched case-insensitively against the start of
+/// the name.
+///
+/// A machine whose physical interface is *also* named from this list would be excluded, which is why
+/// the list holds no bare `en`, `eth`, `wlan` or `Wi-Fi`: those are the names the answer usually has.
+const VIRTUAL_PREFIXES: &[&str] = &[
+    // Tunnels, the reason this list exists: the product's own TUN plane and every VPN a user may run
+    // alongside it.
+    "utun",
+    "tun",
+    "tap",
+    "wg",
+    "ipsec",
+    "ppp",
+    "gpd",
+    "gif",
+    "stf",
+    "nordlynx",
+    "tailscale",
+    "zerotier",
+    "zt",
+    "ham",
+    "radmin",
+    // Bridges and virtual-machine networks: Colima/Lima's `bridge100`, Docker Desktop's
+    // `bridge101`, and the virtual NICs of every hypervisor a developer machine tends to carry.
+    "bridge",
+    "vmnet",
+    "vnic",
+    "vethernet",
+    "vmware",
+    "virtualbox",
+    "vbox",
+    "hyper-v",
+    "wsl",
+    // Container bridges, which are host-side and private and would otherwise out-rank a physical
+    // interface on prefix length alone.
+    "docker",
+    "podman",
+    "cni",
+    "br-",
+    "virbr",
+    "veth",
+    // Loopback and the macOS wireless-side interfaces that hold no dialable address.
+    "lo",
+    "llw",
+    "awdl",
+    "anpi",
+    "ap",
+];
+
+/// Whether a candidate survived the interface filter: a real, routable, non-virtual LAN address.
+///
+/// Operational status is deliberately **not** part of this: a disconnected `en0` keeps its address and
+/// keeps `IFF_UP` on macOS, so filtering on it would reject the answer on a machine whose cable is out
+/// while accepting the same address back the moment it is plugged in. The filter is about *what kind*
+/// of interface this is, which is what makes the answer stable.
+fn is_usable(candidate: &LanInterface) -> bool {
+    !candidate.address.is_unspecified()
+        && !candidate.address.is_loopback()
+        && !candidate.address.is_link_local()
+        && !candidate.address.is_multicast()
+        && !candidate.address.is_broadcast()
+        && !candidate.address.is_documentation()
+        && !is_virtual(&candidate.name)
+}
+
+/// Whether an interface name is one of the virtual kinds that cannot be the answer.
+fn is_virtual(name: &str) -> bool {
+    let lowered = name.to_ascii_lowercase();
+    VIRTUAL_PREFIXES
+        .iter()
+        .any(|prefix| lowered.starts_with(prefix))
+}
+
+/// Interface-name prefixes that carry a container runtime's traffic.
+///
+/// A *narrower* list than [`VIRTUAL_PREFIXES`], because it answers a different question. That one
+/// asks "could this interface be the LAN address" and therefore has to exclude every tunnel; this one
+/// asks "does traffic arriving on this interface come out of a container", which is what the TUN
+/// plane has to know before it decides what to capture. A tunnel is not a container router and a
+/// container bridge is not a tunnel, and a single list would have to be the union of both — which is
+/// how a rule about one question ends up silently answering the other.
+///
+/// These are the host-side ends: on Linux the bridge the containers are attached to (`docker0`, a
+/// Compose network's `br-…`, and the other engines' equivalents), on macOS the virtual machine's
+/// `bridgeNNN`, which is the hop the container traffic takes into the host's own routing table.
+const CONTAINER_ROUTER_PREFIXES: &[&str] = &[
+    "docker", "br-", "podman", "cni", "virbr", "veth", "lxcbr", "bridge", "vmnet",
+];
+
+/// Whether an interface name belongs to a container runtime's host-side network.
+fn is_container_router(name: &str) -> bool {
+    let lowered = name.to_ascii_lowercase();
+    CONTAINER_ROUTER_PREFIXES
+        .iter()
+        .any(|prefix| lowered.starts_with(prefix))
+}
+
+/// The host-side interfaces a container runtime's traffic arrives on, sorted and deduplicated.
+///
+/// Enumeration only reports an interface that holds an address, which is the right filter here: a
+/// Linux `veth` pair is the container's end and has none, while the bridge it is enslaved to does.
+/// An empty list is a normal answer — a machine with no container runtime, or a runtime whose bridge
+/// the caller does not recognise — and callers treat it as "nothing to exclude" rather than as an
+/// error, because a TUN that excludes nothing is the behaviour this product had before the question
+/// was asked.
+#[must_use]
+pub fn container_router_interfaces() -> Vec<String> {
+    let mut names = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|interface| interface.name)
+        .filter(|name| is_container_router(name))
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// The ranking key, smallest wins. Documented as a tuple because the order *is* the policy.
+///
+/// 1. The interface the default route leaves through, when that interface survived the filter — the
+///    one signal that distinguishes two physical interfaces on two real networks.
+/// 2. A private address, because a LAN is usually one; a machine on a public subnet still wins by
+///    elimination when it is the only candidate.
+/// 3. The wider prefix, because a `/24` LAN outranks a `/30` point-to-point link.
+/// 4. The name, so the answer is stable across calls and machines with equal candidates.
+fn preference_key(candidate: &LanInterface, hint: Option<Ipv4Addr>) -> (u8, u8, u8, &str) {
+    (
+        u8::from(Some(candidate.address) != hint),
+        u8::from(!candidate.address.is_private()),
+        candidate.prefix_len,
+        candidate.name.as_str(),
+    )
+}
+
+/// Pick the LAN address from the candidates, or `None` when none of them qualifies.
+///
+/// A pure function over a list, which is what makes the policy testable without a machine: the
+/// regression that produced this module — a TUN and a virtual-machine bridge alongside `en0` — is a
+/// test case rather than a comment.
+fn choose_lan(candidates: &[LanInterface], hint: Option<Ipv4Addr>) -> Option<LanInterface> {
+    let mut usable = candidates
+        .iter()
+        .filter(|candidate| is_usable(candidate))
+        .cloned()
+        .collect::<Vec<_>>();
+    usable.sort_by(|left, right| preference_key(left, hint).cmp(&preference_key(right, hint)));
+    usable.into_iter().next()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn candidate(name: &str, address: &str, prefix_len: u8) -> LanInterface {
+        LanInterface {
+            name: name.to_owned(),
+            address: address.parse().expect("a test address is a literal"),
+            prefix_len,
+        }
+    }
+
+    /// The measurement this module was rewritten for, as a test.
+    ///
+    /// The machine that reported the defect had `utun4` holding the `/1` split default route for the
+    /// product's TUN plane, `en0` on the physical LAN and `bridge100` on the container runtime's
+    /// virtual network. The UDP-connect trick named `utun4`; the answer is `en0`.
+    #[test]
+    fn the_physical_lan_wins_over_the_tunnel_and_the_virtual_machine_bridge() {
+        let candidates = vec![
+            candidate("lo0", "127.0.0.1", 8),
+            candidate("utun4", "172.19.0.1", 30),
+            candidate("bridge100", "192.168.64.1", 24),
+            candidate("en0", "192.168.3.202", 24),
+        ];
+        let chosen = choose_lan(&candidates, Some("172.19.0.1".parse().unwrap()));
+        assert_eq!(
+            chosen.map(|interface| interface.address),
+            Some("192.168.3.202".parse().unwrap()),
+            "the tunnel's address is where the default route points, not where the LAN is"
+        );
+    }
+
+    /// A machine whose only routable address is a tunnel has no LAN address, and must say so.
+    ///
+    /// `None` is the honest answer: it makes the caller print the loopback endpoint, which is
+    /// dialable, instead of a tunnel address, which is not dialable from anywhere but this machine.
+    #[test]
+    fn a_tunnel_alone_is_not_a_lan() {
+        let candidates = vec![
+            candidate("lo0", "127.0.0.1", 8),
+            candidate("utun4", "172.19.0.1", 30),
+        ];
+        assert_eq!(
+            choose_lan(&candidates, Some("172.19.0.1".parse().unwrap())),
+            None
+        );
+    }
+
+    /// The default route breaks a tie between two real interfaces, which is what it is for.
+    #[test]
+    fn the_route_hint_picks_between_two_physical_interfaces() {
+        let candidates = vec![
+            candidate("en0", "192.168.3.202", 24),
+            candidate("en7", "192.168.9.7", 24),
+        ];
+        let chosen = choose_lan(&candidates, Some("192.168.9.7".parse().unwrap()));
+        assert_eq!(
+            chosen.map(|interface| interface.name),
+            Some("en7".to_owned())
+        );
+    }
+
+    /// A virtual interface is never the answer, even when it holds the only private address.
+    ///
+    /// This is the case a "prefer RFC1918" rule alone gets wrong: `docker0` is `172.17.0.1/16`, wider
+    /// and private, and the physical interface next to it may be on a public subnet.
+    #[test]
+    fn a_container_bridge_never_outranks_a_physical_interface() {
+        let candidates = vec![
+            candidate("docker0", "172.17.0.1", 16),
+            candidate("eth0", "93.184.216.34", 24),
+        ];
+        let chosen = choose_lan(&candidates, Some("172.17.0.1".parse().unwrap()));
+        assert_eq!(
+            chosen.map(|interface| interface.name),
+            Some("eth0".to_owned())
+        );
+    }
+
+    /// Every name the filter exists for, so a future edit that shortens the list fails here.
+    #[test]
+    fn the_virtual_names_of_all_three_platforms_are_filtered() {
+        for name in [
+            "utun4",
+            "tun0",
+            "wg0",
+            "bridge100",
+            "vEthernet (WSL)",
+            "vEthernet (Default Switch)",
+            "docker0",
+            "br-1a2b3c4d5e6f",
+            "virbr0",
+            "veth9c1",
+            "lo0",
+            "awdl0",
+        ] {
+            assert!(is_virtual(name), "{name} must not be a LAN interface");
+        }
+        for name in [
+            "en0",
+            "en7",
+            "eth0",
+            "wlan0",
+            "Wi-Fi",
+            "Ethernet",
+            "Ethernet 2",
+        ] {
+            assert!(!is_virtual(name), "{name} must stay a LAN interface");
+        }
+    }
+
+    /// Link-local and loopback addresses are filtered by address, not only by name.
+    #[test]
+    fn link_local_and_loopback_addresses_are_not_lan_addresses() {
+        let candidates = vec![
+            candidate("en0", "169.254.11.4", 16),
+            candidate("en1", "127.0.0.1", 8),
+        ];
+        assert_eq!(choose_lan(&candidates, None), None);
+    }
+
+    /// No candidates is `None`, not a panic: this runs on the render path of the `m` window.
+    #[test]
+    fn nothing_to_choose_is_none() {
+        assert_eq!(choose_lan(&[], None), None);
+    }
+
+    /// The answer is a real interface of this machine, and never a tunnel or a bridge.
+    ///
+    /// The invariant the module exists for, asserted against whatever machine the suite runs on:
+    /// enumeration and the ranking can disagree about *which* address, but they must never produce
+    /// one whose interface name is a tunnel, a container bridge or a virtual-machine network.
+    #[test]
+    fn the_answer_is_never_a_virtual_interface() {
+        let Some(interface) = lan_interface() else {
+            return;
+        };
+        assert!(
+            !is_virtual(&interface.name),
+            "{} is a virtual interface",
+            interface.name
+        );
+        assert!(!interface.address.is_loopback());
+        assert!(!interface.address.is_link_local());
+    }
 
     /// The helper must never panic, on any machine, with or without a route — it runs on the render
     /// path of the `m` window.
@@ -48,5 +429,44 @@ mod tests {
                 "a returnable address is reachable from the LAN"
             );
         }
+    }
+
+    /// The container list and the LAN list are different questions and must not answer each other.
+    ///
+    /// A tunnel is not a container router, and a container bridge is not a LAN address. The pair of
+    /// assertions is the whole reason there are two lists: collapsing them would make the TUN plane
+    /// exclude `utun4` from its own capture, or make the `m` window print a container bridge.
+    #[test]
+    fn a_container_router_is_not_a_tunnel_and_a_tunnel_is_not_a_container_router() {
+        for name in [
+            "docker0",
+            "br-1a2b3c4d5e6f",
+            "podman0",
+            "cni0",
+            "virbr0",
+            "veth9c1",
+            "bridge100",
+            "vmnet8",
+        ] {
+            assert!(is_container_router(name), "{name} is a container router");
+        }
+        for name in ["utun4", "tun0", "wg0", "tailscale0", "en0", "eth0", "Wi-Fi"] {
+            assert!(
+                !is_container_router(name),
+                "{name} is not a container router"
+            );
+        }
+    }
+
+    /// The listing is a listing: sorted, deduplicated, and never a panic on a machine without a
+    /// container runtime — which is most of them.
+    #[test]
+    fn asking_for_the_container_routers_is_infallible_and_ordered() {
+        let interfaces = container_router_interfaces();
+        assert!(
+            interfaces.windows(2).all(|pair| pair[0] < pair[1]),
+            "sorted and deduplicated: {interfaces:?}"
+        );
+        assert!(interfaces.iter().all(|name| is_container_router(name)));
     }
 }

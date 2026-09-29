@@ -2209,6 +2209,21 @@ impl ZapretService {
 
     /// What exits exist, and whether this machine could start one.
     ///
+    /// # Availability and content are two questions, asked in that order
+    ///
+    /// The daemon answering is the whole of availability; the image and the exit list are *content*,
+    /// and the two must not be conflated. So the daemon is asked first, and the two content reads are
+    /// skipped when it does not answer — which is both the cheapest shape (a stopped daemon costs two
+    /// spawns, not four) and the honest one, because `image inspect` against a stopped daemon fails
+    /// for a reason that has nothing to do with the image, and reporting "not built" there would send
+    /// a user to rebuild something that is already there.
+    ///
+    /// The two content reads are independent once the daemon has answered, so they run
+    /// **concurrently**. This is the cheap half of the fix for a reported defect: the TUI probes this
+    /// path on a timer, and a probe that is systematically slower than the timer's budget looks
+    /// exactly like a router that is gone. Three sequential spawns become two, and the second is a
+    /// `max` rather than a sum.
+    ///
     /// # Errors
     ///
     /// [`ErrorCode::ExternalProcessFailed`] when a runtime is present but its daemon refuses to
@@ -2227,19 +2242,12 @@ impl ZapretService {
             });
         };
         let daemon = carrier.daemon_answers().await;
-        // Only asked when the daemon answers: `image inspect` against a stopped daemon fails for a
-        // reason that has nothing to do with the image, and reporting "not built" there would send a
-        // user to rebuild something that is already there.
-        let image_present = daemon && carrier.image_present().await;
-        let exits = if daemon {
-            carrier
-                .list()
-                .await?
-                .iter()
-                .map(ZapretExitRow::from_record)
-                .collect()
+        let (image_present, exits) = if daemon {
+            let (image_present, listed) = tokio::join!(carrier.image_present(), carrier.list());
+            let exits = listed?.iter().map(ZapretExitRow::from_record).collect();
+            (image_present, exits)
         } else {
-            Vec::new()
+            (false, Vec::new())
         };
         Ok(ZapretExitStatus {
             runtime: Some(carrier.cli().to_owned()),

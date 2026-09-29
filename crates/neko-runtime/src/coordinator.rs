@@ -1195,6 +1195,7 @@ async fn apply(
             && sing.capabilities.tun_auto_redirect
             && cfg!(target_os = "linux"),
         runtime_process_paths,
+        tun_exclude_interfaces: crate::singbox::bypass::tun_exclude_interfaces(),
     }) {
         Ok(plan) => plan,
         Err(message) => {

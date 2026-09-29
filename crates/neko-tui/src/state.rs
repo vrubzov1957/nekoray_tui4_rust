@@ -191,6 +191,68 @@ pub enum ZapretControl {
     Lost,
 }
 
+/// How many consecutive probes must fail before the product says the container router is gone.
+///
+/// # The report this number exists to answer
+///
+/// The `m` window intermittently printed "no container runtime" with the install-and-check recipes,
+/// held it for a couple of seconds, and then went back to listing exits — on a machine whose runtime
+/// never went anywhere. Every one of those flashes was **one** sample: the probe spawns the runtime's
+/// CLI, and a spawn that fails or a command that does not answer inside the read's budget was taken as
+/// a verdict about the machine rather than as one reading of it.
+///
+/// Three is the number because the two cheaper rules both fail on the reported machine. One is what
+/// was there. Two still lets a pair of unlucky samples — a `fork` under load, then a slow
+/// `docker info` — reach the screen, and the pair is not independent: the load that makes the first
+/// spawn fail is the load that is still there a second later. Three costs two extra probes, each of
+/// which is one cheap subprocess on a five-second cadence, and the reward is that a report the user
+/// acts on ("rebuild something that was never broken") is no longer reachable by accident.
+///
+/// The number is the *whole* of the hysteresis, deliberately: it is a count, not a duration, so it
+/// does not have to be re-argued when the cadence changes (see the confirmation interval in `app.rs`).
+pub const ROUTER_UNAVAILABLE_STRIKES: u32 = 3;
+
+/// One probe of the container router, as the surface that ran it saw it.
+///
+/// The two variants are the two ways a probe can end, and keeping them apart is the point: an
+/// *answer* and a *silence* both count as a strike, but only an answer carries facts to keep, and
+/// collapsing them would lose the distinction the `m` window needs between "the runtime says it has
+/// no image" and "nothing said anything at all".
+#[derive(Debug, Clone)]
+pub enum RouterProbe {
+    /// The runtime answered. The status is what it said — which may itself be "I cannot serve".
+    Answered(neko_control::ZapretExitStatus),
+    /// Nothing answered: the call was refused, or did not come back inside the read's budget.
+    Silent,
+}
+
+/// What the product now says about the container router, after one probe was recorded.
+///
+/// The three states are what a caller branches on, and the middle one is the reason this type exists
+/// rather than a `bool`: a probe that failed but has not yet been corroborated is **not** a claim that
+/// the router is gone, and a caller that only had `bool` would have to make one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouterVerdict {
+    /// The router serves.
+    Ready,
+    /// A probe failed, but fewer than [`ROUTER_UNAVAILABLE_STRIKES`] have. Nothing is claimed.
+    InDoubt { strikes: u32 },
+    /// Enough consecutive probes have failed: the router does not serve.
+    Unavailable { strikes: u32 },
+}
+
+impl RouterVerdict {
+    /// Whether this probe is the one that turned "in doubt" into "unavailable".
+    ///
+    /// The **transition**, not the state, and the difference is a user-visible one: a router that
+    /// stays down is re-probed every few seconds, and a warning raised on the state would re-open its
+    /// modal over whatever the user had started reading, once per cadence, forever.
+    #[must_use]
+    pub const fn turned_unavailable(self) -> bool {
+        matches!(self, Self::Unavailable { strikes } if strikes == ROUTER_UNAVAILABLE_STRIKES)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrafficConnectionMeta {
     pub server_id: ServerId,
@@ -536,6 +598,16 @@ pub struct UiState {
     /// Fetched when the `m` window opens and on `r` rather than on its one-second tick, because
     /// listing containers spawns the runtime's CLI and the list changes only when the user acts.
     pub zapret_exits: Option<neko_control::ZapretExitStatus>,
+    /// Consecutive router probes that found the container router unable to serve.
+    ///
+    /// Counted here rather than in the service because it is a **presentation** policy: how long a
+    /// transient failure must persist before this session paints the user's screen red. A diagnostic
+    /// (`nekotui zapret exit status`) must keep reporting the sample it just took, and a service that
+    /// damped its own answers would make the one command a user runs *because* something looks wrong
+    /// the least trustworthy surface in the product.
+    ///
+    /// Zero means the router serves or has not been asked. See [`ROUTER_UNAVAILABLE_STRIKES`].
+    pub zapret_router_strikes: u32,
     pub logs: Vec<PublicLogEntry>,
     pub log_scroll: usize,
     pub log_follow: bool,
@@ -584,6 +656,7 @@ impl UiState {
             zapret: ZapretEngineSnapshot::default(),
             zapret_catalog: neko_control::ZapretCatalog::default(),
             zapret_exits: None,
+            zapret_router_strikes: 0,
             logs: b.log_tail,
             log_scroll: 0,
             log_follow: true,
@@ -1112,17 +1185,80 @@ impl UiState {
             .is_some_and(|row| row.is_connected_channel() && row.share_lan)
     }
 
-    /// Whether the container-router subsystem can serve, as far as the last check knows.
+    /// Whether the container-router subsystem can serve, as far as the last checks know.
     ///
-    /// `None` means "not checked yet this session", which is deliberately distinct from `Some(false)`:
+    /// `None` means "not known to be unavailable", which is deliberately distinct from `Some(false)`:
     /// a session that has not asked must not paint the raw tier's control red (task 5), and a session
-    /// that asked and got a refusal must. The sources are the same readiness the arming path verifies,
-    /// so the control and the arming refusal cannot disagree.
+    /// that asked and got a *corroborated* refusal must.
+    ///
+    /// # Why the strike count is consulted before the status
+    ///
+    /// The status is the last **corroborated** answer — [`Self::record_router_probe`] does not adopt a
+    /// refusal until [`ROUTER_UNAVAILABLE_STRIKES`] probes agree — so for a refusal the two agree. For
+    /// a *silence* they do not: nothing answered, so nothing was adopted, and the strike count is the
+    /// only witness. Reading it first is what makes three silent probes as conclusive as three
+    /// answered ones, which matters because a wedged daemon is the shape this report was about.
+    ///
+    /// The sources are the same readiness the arming path verifies, so the control and the arming
+    /// refusal cannot disagree.
     #[must_use]
     pub fn zapret_router_available(&self) -> Option<bool> {
+        if self.zapret_router_unavailable() {
+            return Some(false);
+        }
         self.zapret_exits
             .as_ref()
             .map(neko_control::ZapretExitStatus::ready)
+    }
+
+    /// Whether enough consecutive probes have failed that the router is called unavailable.
+    #[must_use]
+    pub fn zapret_router_unavailable(&self) -> bool {
+        self.zapret_router_strikes >= ROUTER_UNAVAILABLE_STRIKES
+    }
+
+    /// Record one probe of the container router, and say what the product now believes.
+    ///
+    /// # The one place a probe becomes a fact
+    ///
+    /// Every reader of `zapret_exits` — the `m` window's rows, the `C` column, the header's colour —
+    /// goes through here, so a transient failure cannot reach one surface and not another. That was
+    /// the shape of the report: the `m` window printed the install recipes for a couple of seconds
+    /// while the exits it had just listed were still running.
+    ///
+    /// # The three rules, and why each is where it is
+    ///
+    /// * **A ready answer is adopted immediately and clears the strikes.** Corroborating *good* news
+    ///   would be a second way to show a stale screen, and there is nothing to protect the user from.
+    /// * **A refusal is counted, not adopted, until the strikes agree.** This is the whole of the fix:
+    ///   `zapret_exits` keeps the last corroborated answer, so the window keeps its rows and the header
+    ///   keeps its colour while the doubt is unresolved.
+    /// * **A silence is counted and never adopted.** There is nothing to adopt, and keeping the last
+    ///   answer is the honest thing to do with a read that did not happen.
+    ///
+    /// A strike is never reset by anything but a ready answer, so the count is "consecutive" in the
+    /// strict sense and a machine that flaps on every other probe is reported as healthy — which it is,
+    /// for the purpose the colour serves.
+    pub fn record_router_probe(&mut self, probe: RouterProbe) -> RouterVerdict {
+        if matches!(&probe, RouterProbe::Answered(status) if status.ready()) {
+            self.zapret_router_strikes = 0;
+            if let RouterProbe::Answered(status) = probe {
+                self.zapret_exits = Some(status);
+            }
+            return RouterVerdict::Ready;
+        }
+        self.zapret_router_strikes = self.zapret_router_strikes.saturating_add(1);
+        if self.zapret_router_strikes < ROUTER_UNAVAILABLE_STRIKES {
+            return RouterVerdict::InDoubt {
+                strikes: self.zapret_router_strikes,
+            };
+        }
+        if let RouterProbe::Answered(status) = probe {
+            self.zapret_exits = Some(status);
+        }
+        RouterVerdict::Unavailable {
+            strikes: self.zapret_router_strikes,
+        }
     }
 
     /// Whether the embedded runtime owns a plane that has to be torn down before the process exits.
@@ -1173,13 +1309,16 @@ impl UiState {
 
     /// What the header's `Zapret` control should say, and therefore what colour it is.
     ///
-    /// `Off` when the tier is off. Then `Lost` when it is on *and* the last check found the container
-    /// router unable to serve — that is the most urgent of the three "on" states, because a lit
-    /// control that cannot act is the failure the user reported, and it outranks the other two: a
-    /// router that has gone away takes any running exit with it. Availability that has never been
-    /// checked is deliberately **not** `Lost`: a session that has not asked must not paint a false
-    /// alarm, and the check is what turns it red (see `enter_zapret_view`'s asynchronous probe, and
-    /// the periodic one behind it).
+    /// `Off` when the tier is off. Then `Lost` when it is on *and* the router is known unable to serve
+    /// — that is the most urgent of the three "on" states, because a lit control that cannot act is the
+    /// failure the user reported, and it outranks the other two: a router that has gone away takes any
+    /// running exit with it. Availability that has never been checked is deliberately **not** `Lost`: a
+    /// session that has not asked must not paint a false alarm, and the check is what turns it red (see
+    /// `enter_zapret_view`'s asynchronous probe, and the periodic one behind it).
+    ///
+    /// "Known" is the load-bearing word, and [`ROUTER_UNAVAILABLE_STRIKES`] is what it means: a single
+    /// failed probe is a doubt, not a verdict, so this cannot go red on one slow `docker info` — the
+    /// intermittent red the user reported on a machine whose router never moved.
     ///
     /// Between the two healthy states the question is whether anything is steering: `Active` when a
     /// strategy's exit is up, `Armed` when the tier is on and waiting.
@@ -1866,6 +2005,122 @@ mod armed_tier_tests {
             ZapretControl::Armed,
             "and the header must not repeat the row's claim"
         );
+    }
+
+    /// One failed probe is not a verdict, and three are.
+    ///
+    /// This is the reported defect, in the smallest form that has one: the `m` window printed the
+    /// install recipes for a couple of seconds on a machine whose container router never moved. Every
+    /// step below is one probe of that machine.
+    #[test]
+    fn one_failed_probe_is_not_a_verdict_and_three_are() {
+        let mut state = armed(test_state());
+        assert_eq!(
+            state.zapret_router_available(),
+            None,
+            "a session that has not asked claims nothing"
+        );
+        assert_eq!(state.zapret_control(), ZapretControl::Armed);
+
+        // The first refusal. Nothing is adopted and nothing is claimed: the screen does not move.
+        let verdict = state.record_router_probe(RouterProbe::Answered(exits(false, Vec::new())));
+        assert_eq!(verdict, RouterVerdict::InDoubt { strikes: 1 });
+        assert!(
+            state.zapret_exits.is_none(),
+            "an uncorroborated refusal is not adopted, so the window keeps whatever it had"
+        );
+        assert_eq!(state.zapret_router_available(), None);
+        assert_eq!(
+            state.zapret_control(),
+            ZapretControl::Armed,
+            "one bad reading must not paint a red alarm"
+        );
+
+        // The second. Still nothing.
+        let verdict = state.record_router_probe(RouterProbe::Answered(exits(false, Vec::new())));
+        assert_eq!(verdict, RouterVerdict::InDoubt { strikes: 2 });
+        assert_eq!(state.zapret_control(), ZapretControl::Armed);
+
+        // The third is the verdict, and the transition is what raises the warning.
+        let verdict = state.record_router_probe(RouterProbe::Answered(exits(false, Vec::new())));
+        assert_eq!(
+            verdict,
+            RouterVerdict::Unavailable {
+                strikes: ROUTER_UNAVAILABLE_STRIKES
+            }
+        );
+        assert!(verdict.turned_unavailable());
+        assert_eq!(state.zapret_router_available(), Some(false));
+        assert_eq!(state.zapret_control(), ZapretControl::Lost);
+
+        // A fourth is the state, not the transition: a warning must not re-raise itself every cadence.
+        let verdict = state.record_router_probe(RouterProbe::Answered(exits(false, Vec::new())));
+        assert!(
+            !verdict.turned_unavailable(),
+            "only the strike that crosses the threshold is a transition"
+        );
+        assert_eq!(state.zapret_control(), ZapretControl::Lost);
+    }
+
+    /// A probe that came back healthy clears the count, so a router that flaps is reported as serving.
+    ///
+    /// The count is "consecutive" in the strict sense, and this is why: the machine the report came
+    /// from was never down, so the only way an unrelated pair of failures could ever add up to a
+    /// verdict is if the count survived good news.
+    #[test]
+    fn a_healthy_probe_clears_the_count() {
+        let mut state = armed(test_state());
+        state.record_router_probe(RouterProbe::Answered(exits(false, Vec::new())));
+        state.record_router_probe(RouterProbe::Answered(exits(false, Vec::new())));
+        assert_eq!(state.zapret_router_strikes, 2);
+
+        let verdict = state.record_router_probe(RouterProbe::Answered(exits(true, Vec::new())));
+        assert_eq!(verdict, RouterVerdict::Ready);
+        assert_eq!(state.zapret_router_strikes, 0);
+        assert_eq!(state.zapret_router_available(), Some(true));
+        assert_eq!(state.zapret_control(), ZapretControl::Armed);
+
+        // And the count really did restart: one more refusal is a doubt again, not a verdict.
+        let verdict = state.record_router_probe(RouterProbe::Answered(exits(false, Vec::new())));
+        assert_eq!(verdict, RouterVerdict::InDoubt { strikes: 1 });
+        assert_eq!(state.zapret_control(), ZapretControl::Armed);
+    }
+
+    /// A silence counts like a refusal, and the list it could not read stays on screen.
+    ///
+    /// The two halves are the ones a `bool` could not carry. A timeout has no facts to adopt, so the
+    /// last corroborated list survives it — which is what makes the `m` window's rows a *last report*
+    /// rather than a live one — and it still has to be able to conclude, because a wedged daemon that
+    /// never answers is exactly the router a user cannot start a strategy with.
+    #[test]
+    fn a_silence_counts_like_a_refusal_and_keeps_the_last_list() {
+        let mut state = armed(test_state());
+        state.record_router_probe(RouterProbe::Answered(exits(
+            true,
+            vec![exit_row(Some("general"), Some(2081), true)],
+        )));
+        assert_eq!(state.zapret_exit_port("general"), Some(2081));
+
+        for strike in 1..ROUTER_UNAVAILABLE_STRIKES {
+            let verdict = state.record_router_probe(RouterProbe::Silent);
+            assert_eq!(verdict, RouterVerdict::InDoubt { strikes: strike });
+            assert_eq!(
+                state.zapret_exit_port("general"),
+                Some(2081),
+                "a read that did not happen cannot delete a row"
+            );
+            assert_eq!(state.zapret_control(), ZapretControl::Active);
+        }
+
+        let verdict = state.record_router_probe(RouterProbe::Silent);
+        assert!(verdict.turned_unavailable());
+        assert_eq!(
+            state.zapret_exit_port("general"),
+            Some(2081),
+            "even the verdict keeps the last report — the window labels it rather than erasing it"
+        );
+        assert_eq!(state.zapret_router_available(), Some(false));
+        assert_eq!(state.zapret_control(), ZapretControl::Lost);
     }
 }
 
