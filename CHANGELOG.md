@@ -45,7 +45,19 @@
     Linux host `nfqws` engine as ADR-0044's fallback (`HostEngine { engine, reason }`),
     `capabilities::probe_all`'s three-engine report, and `archive-release.py`'s forbidden-member
     guard. Each is one `Deprecated (ADR-0044)` header away from being obvious to the next reader;
-  - **gates, in order**: `cargo fmt --check`, `cargo check --workspace --all-targets --locked`
+  - **the `G` groups modal now lists the virtual Zapret group while the tier is enabled.** The user's
+  report: pressing `G` with `z` on did not show the group they had just armed, because the modal
+  rendered `state.groups` (the stored rows) while the virtual entry exists only in the navigation
+  order. The row list is now one function, `group_manager_rows`, used by the render **and** mirrored
+  by the input handler, so the cursor and Enter act on the row the user reads: position 0 is the
+  virtual entry when it is present (the same position `[`/`]` walks), it is typed `Zapret` where a
+  stored row prints `Manual`/`Subscription`, it carries the strategy count instead of `srv`/`rev`,
+  and its `*` marker follows `zapret_view` rather than `current_group_id`. Enter goes through
+  `switch_group_position`, so it enters the view (no API call — a view is not a selection) or selects
+  the stored group the position maps to after the offset; `N`/`e`/`D` and reorder answer "the Zapret
+  entry is virtual" on position 0 instead of acting on the *shifted* stored row, which is the bug an
+  un-offset `state.groups.get(*index)` would have been. Three tests pin the row order, the fallback
+  with the tier off, and the two independent markers;  - **gates, in order**: `cargo fmt --check`, `cargo check --workspace --all-targets --locked`
     (warning-free), `cargo test --workspace --locked` (all suites, 0 failed), then the deletions and
     the gates again. `scripts/verify-static.py` reports one pre-existing failure unrelated to this
     work (`check_archive_hygiene` bans `.git`/`target`/`dist` inside any checkout, so it fails

@@ -7,7 +7,8 @@
 **Scope:** the stage iteration 14's §8 named as "next" — removing the direct host-engine track the
 container superseded: the `just` recipe families and the scripts only they used, the macOS `zapretd`
 path, and the winws scaffolding on the way to a binary — while keeping the container subsystem and
-the Linux `nfqws` work intact.
+the Linux `nfqws` work intact. Plus one report from the same session: the `G` groups modal did not
+list the virtual Zapret group while the tier was enabled.
 
 ## 1. Inputs and roles
 
@@ -105,7 +106,30 @@ pure code with tests or a published release surface:
 - The **Linux host `nfqws` engine** — untouched: ADR-0044's fallback, reachable exactly when no
   container runtime can serve, and still reported as `HostEngine { engine, reason }`.
 
-### 2.5 Current-state documents
+### 2.5 The `G` groups modal shows the virtual Zapret group
+
+The user's report: with `z` on, pressing `G` did not list the group they had just armed. The modal
+rendered `state.groups` — the **stored** rows — while the virtual entry lives only in the navigation
+order (`GroupRef`), so the one group a user in this state is looking for was the one group missing.
+
+- The row list is now `group_manager_rows(state, index)` in `modal/mod.rs`, used by the render and
+  mirrored by the input handler, because the offset it introduces is a contract both halves must
+  agree on: `index` is a **position** in that order — the same position `[`/`]` walks — position 0
+  being the virtual entry while the tier is enabled and the first stored group otherwise.
+- The virtual row is typed `Zapret` where a stored row prints `Manual`/`Subscription`, carries
+  `<n> strategies` instead of `srv`/`rev`, and marks `*` from `zapret_view` while a stored row marks
+  it from `status.current_group_id` — "where the cursor is" and "what the table shows" stay two
+  independent markers.
+- The handler's `Enter` now goes through `switch_group_position` (it enters the view — no API call,
+  a view is not a selection — or selects the stored group the position maps to), and every action
+  that acts on a stored row subtracts the offset first. Without that, `state.groups.get(*index)` on
+  the virtual position would have opened the **shifted** group's editor/deleter: a wrong-target bug
+  rather than a missing feature. On position 0 `N`/`e`/`D`/reorder answer "the Zapret entry is
+  virtual" instead of acting on the wrong row.
+- Three tests: the row order with the tier on (present first, renumbered, cursor moves off without
+  the row leaving), the fallback with it off, and the two independent markers.
+
+### 2.6 Current-state documents
 
 `docs/release.md` (the recipe surface, the "empty catalog" walkthrough), `project.json`'s
 current-state command fields, `docs/architecture/zapret-ctr-checklist.md` §5.6 (it said "nothing was
@@ -138,6 +162,8 @@ history).
 | `upstream/zapret.toml`, `upstream/zapret-for-mac.toml` | DEPRECATED headers separating live from retired targets |
 | `docs/release.md`, `docs/upstream-pinning.md`, `docs/zapret-dev-runbook.md` | recipe references replaced / DEPRECATED banners |
 | `docs/architecture/zapret-ctr-checklist.md`, `…/zapret-container-router-work-plan.md` | §5.6 updated; §10 added |
+| `crates/neko-tui/src/modal/mod.rs` | `group_manager_rows` (the row order, shared with the handler) + three tests |
+| `crates/neko-tui/src/app.rs` | `GroupManager`: position-based `index` (offset-aware), `Enter` → `switch_group_position`, guards on `N`/`e`/`D`/reorder |
 | `CHANGELOG.md`, `project.json`, this report | iteration-15 record |
 
 ## 4. Checks
@@ -146,7 +172,7 @@ history).
 |---|---|---|
 | `cargo fmt --all -- --check` | passed | clean (run again after the last comment edits) |
 | `cargo check --workspace --all-targets --locked` | passed | finished, **zero warnings** |
-| `cargo test --workspace --locked` | passed | **568 passed; 0 failed; 1 ignored** |
+| `cargo test --workspace --locked` | passed | **571 passed; 0 failed; 1 ignored** (568 after the deletions, +3 for the modal) |
 | `python3 scripts/verify-static.py` | 79 passed, 1 failed | the failure is the pre-existing `check_archive_hygiene`, which bans `.git`/`target`/`dist` inside **any** checkout — it cannot pass where it runs; unrelated to this work |
 | `sh -n` over `scripts/*.sh` and `packaging/zapret-ctr/*.sh` | passed | every kept script parses, `zapret-ctr.sh` included |
 | `python3 -m py_compile` over the kept `.py` | passed | — |
@@ -190,6 +216,9 @@ gone from the build.
    (`the container exit could not run it either…` + the retirement sentence), and with Docker
    running it must place the strategy in the exit as before.
 4. `just run-package` — no "raw tier is not staged" warning any more.
+5. Press `G` with `z` armed — the list must open with `1. Zapret · Zapret · N strategies · virtual`
+   above the stored groups, `*` on it while the `Zapret` view is showing, `Enter` entering the view,
+   and `e`/`D`/reorder refusing it with the virtual-entry message rather than acting on `g0`.
 
 ## 7. Known limitations
 

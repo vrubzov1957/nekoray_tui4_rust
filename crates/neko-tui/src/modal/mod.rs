@@ -13,6 +13,48 @@ use ratatui::{
 };
 use std::net::Ipv4Addr;
 
+/// The rows of the `Groups` modal, in the order `[`/`]` walks: the virtual `Zapret` entry first,
+/// while the raw tier is enabled, then every stored group.
+///
+/// One function rather than an inline `map`, because the offset it introduces is a contract shared
+/// with the input handler (`app.rs`, `ModalState::GroupManager`): that handler moves `index` over the
+/// SAME range this renders, so position 0 means one thing in both files — the virtual entry when it
+/// is present, the first stored group otherwise. A row list computed here and a cursor computed
+/// there is exactly the kind of drift that makes `>` point at one row while Enter acts on another.
+///
+/// Two markers per row: `>` is the cursor, `*` is what the main table is showing right now —
+/// `status.current_group_id` for a stored group, `zapret_view` for the virtual one. The virtual row
+/// carries the type `Zapret` (where a stored row prints `Manual`/`Subscription`) because the modal's
+/// job is to say what kind of entry each line is.
+pub(crate) fn group_manager_rows(state: &UiState, index: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    let offset = usize::from(state.zapret_entry_present());
+    if offset > 0 {
+        let selected = if index == 0 { ">" } else { " " };
+        let current = if state.zapret_view { "*" } else { " " };
+        rows.push(format!(
+            "{selected}{current} {:>2}. Zapret · Zapret · {} strategies · virtual",
+            1,
+            state.zapret_strategies().len()
+        ));
+    }
+    let current_id = state.status.current_group_id;
+    rows.extend(state.groups.iter().enumerate().map(|(i, g)| {
+        let position = i + offset;
+        let selected = if position == index { ">" } else { " " };
+        let current = if Some(g.id) == current_id { "*" } else { " " };
+        format!(
+            "{selected}{current} {:>2}. {} · {:?} · {} srv · rev {}",
+            position + 1,
+            g.name,
+            g.kind,
+            g.server_count,
+            g.revision
+        )
+    }));
+    rows
+}
+
 pub fn render(frame: &mut Frame, state: &UiState) {
     let Some(modal) = &state.modal else {
         return;
@@ -103,12 +145,7 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             );
         }
         ModalState::GroupManager { index, error } => {
-            let current_id = state.status.current_group_id;
-            let rows = state.groups.iter().enumerate().map(|(i, g)| {
-                let selected = if i == *index { ">" } else { " " };
-                let current = if Some(g.id) == current_id { "*" } else { " " };
-                format!("{selected}{current} {:>2}. {} · {:?} · {} srv · rev {}", i + 1, g.name, g.kind, g.server_count, g.revision)
-            }).collect::<Vec<_>>();
+            let rows = group_manager_rows(state, *index);
             let body = if rows.is_empty() { "(no groups)".to_string() } else { rows.join("\n") };
             let error_line = error.as_deref().map_or(String::new(), |value| format!("\n\nError: {value}"));
             let hint = format!("* current · ↑↓ select (wraps) · Shift+↑↓ / KJ reorder · Enter switch · N new · e edit · D delete · r reload · Esc close{error_line}");
@@ -405,7 +442,8 @@ fn dialable(addr: &std::net::SocketAddr, lan_ip: Option<Ipv4Addr>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{wrapped_line_count, zapret_exit_rows};
+    use super::{group_manager_rows, wrapped_line_count, zapret_exit_rows};
+    use crate::state::{test_state, test_zapret_catalog};
     use std::net::Ipv4Addr;
 
     /// The exit rows say the local endpoint and the strategy, and nothing else.
@@ -506,5 +544,89 @@ mod tests {
         assert_eq!(wrapped_line_count("\nhint\n\nError: nope", 80), 4);
         // Zero width must not panic; it degrades to one row per logical line.
         assert_eq!(wrapped_line_count("a\nb", 0), 2);
+    }
+
+    /// A stored group, so the offset the virtual entry introduces is visible in the rows.
+    fn with_group() -> crate::state::UiState {
+        let mut state = test_state();
+        state.groups = vec![neko_domain::GroupSummary {
+            id: neko_domain::GroupId::new(),
+            name: "g0".to_owned(),
+            kind: neko_domain::GroupKind::Manual,
+            revision: 0,
+            server_count: 0,
+            zapret_strategy_count: 0,
+            traffic_up_total: 0,
+            traffic_down_total: 0,
+            last_update_at_ms: None,
+            last_error: None,
+        }];
+        state.status.current_group_id = state.groups.first().map(|group| group.id);
+        state
+    }
+
+    /// A state with the raw tier enabled — `z` was pressed, so the virtual group exists.
+    fn armed(mut state: crate::state::UiState) -> crate::state::UiState {
+        state.zapret.status = neko_domain::ZapretEngineStatus::Armed;
+        state.zapret_catalog = test_zapret_catalog(&[("general-alt9", false)]);
+        state
+    }
+
+    /// The virtual group is a row of the `G` modal while the tier is enabled: first, typed
+    /// `Zapret`, and carrying the strategy count — the report was that it was missing entirely.
+    ///
+    /// Position 0 is load-bearing: it is the same position `[`/`]` walks, so the cursor and Enter
+    /// act on the row the user reads (`app.rs` moves `index` over this very order).
+    #[test]
+    fn the_virtual_group_is_a_row_of_the_modal_while_the_tier_is_enabled() {
+        let state = armed(with_group());
+        let rows = group_manager_rows(&state, 0);
+        assert_eq!(rows.len(), 2, "one virtual row plus one stored group");
+        assert!(
+            rows[0].contains("Zapret · Zapret · 1 strategies · virtual"),
+            "{}",
+            rows[0]
+        );
+        assert!(rows[0].starts_with('>'), "the cursor sits on it at index 0");
+        // The stored group keeps its own row, shifted down and renumbered — nothing was displaced.
+        assert!(rows[1].contains(" 2. g0 · Manual"), "{}", rows[1]);
+        assert!(!rows[1].contains("Zapret"));
+
+        // The cursor moves off the virtual row without the row leaving: `index` covers both.
+        let rows = group_manager_rows(&state, 1);
+        assert!(rows[0].starts_with(' '), "{}", rows[0]);
+        assert!(rows[1].starts_with('>'), "{}", rows[1]);
+    }
+
+    /// With the tier off the modal is exactly what it was: stored groups only, numbered from 1.
+    #[test]
+    fn the_modal_lists_only_stored_groups_while_the_tier_is_off() {
+        let rows = group_manager_rows(&with_group(), 0);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].contains(" 1. g0 · Manual"), "{}", rows[0]);
+        assert!(!rows[0].contains("virtual"));
+    }
+
+    /// The `*` marker is one question with two answers: the virtual row is current while the table
+    /// shows the `Zapret` view, a stored row when its group is `current_group_id`.
+    #[test]
+    fn the_current_marker_follows_what_the_table_shows() {
+        let mut state = armed(with_group());
+        state.zapret_view = true;
+        let rows = group_manager_rows(&state, 1);
+        // `>` (cursor) is on the stored group, `*` (what the table shows) on the virtual one — the
+        // two markers are independent, which is what lets a user tell "where I am" from "what is
+        // open".
+        assert!(rows[0].starts_with(" *"), "{}", rows[0]);
+        assert!(rows[0].contains("1. Zapret"), "{}", rows[0]);
+        // The stored group is still `current_group_id`, and the marker says so independently.
+        assert!(rows[1].starts_with(">*"), "{}", rows[1]);
+        assert!(rows[1].contains("2. g0"), "{}", rows[1]);
+
+        state.zapret_view = false;
+        let rows = group_manager_rows(&state, 0);
+        assert!(rows[0].starts_with('>'), "{}", rows[0]);
+        assert!(rows[0].contains("1. Zapret"), "{}", rows[0]);
+        assert!(!rows[0].contains('*'), "{}", rows[0]);
     }
 }

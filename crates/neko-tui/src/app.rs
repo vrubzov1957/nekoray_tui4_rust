@@ -2517,6 +2517,13 @@ fn handle_modal_key(
             state.modal = Some(modal);
         }
         ModalState::GroupManager { index, error } => {
+            // The row order is `group_manager_rows`'s — the virtual `Zapret` entry first while the
+            // raw tier is enabled — so `index` is a POSITION in that order, exactly what it is for
+            // `[`/`]` (`group_ref_position`). Everything below that acts on a stored group subtracts
+            // `offset` first; position 0 below the offset has no stored group to act on, and says so
+            // rather than acting on the wrong one.
+            let offset = usize::from(state.zapret_entry_present());
+            let positions = state.groups.len() + offset;
             let reorder_delta = match key.code {
                 KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => Some(-1),
                 KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => Some(1),
@@ -2525,17 +2532,28 @@ fn handle_modal_key(
                 _ => None,
             };
             if let Some(delta) = reorder_delta {
-                match move_group_transactional(client, rt, state, index, delta) {
-                    Ok(true) => {
-                        *error = None;
-                        state.set_flash(if delta < 0 {
-                            "group moved up".into()
-                        } else {
-                            "group moved down".into()
-                        });
+                if *index < offset {
+                    // The virtual entry is a view over strategies, not a stored row: reordering it
+                    // would mean rewriting `groups` around something that is not in the list.
+                    *error = Some("the Zapret entry is virtual and cannot be reordered".into());
+                } else {
+                    // The helper writes back the index it moved *within `groups`*, so it is handed a
+                    // local and the position is re-offset on the way back — the modal's cursor is a
+                    // position, the helper's is a stored row.
+                    let mut stored = *index - offset;
+                    match move_group_transactional(client, rt, state, &mut stored, delta) {
+                        Ok(true) => {
+                            *index = stored + offset;
+                            *error = None;
+                            state.set_flash(if delta < 0 {
+                                "group moved up".into()
+                            } else {
+                                "group moved down".into()
+                            });
+                        }
+                        Ok(false) => {}
+                        Err(err) => *error = Some(public_error_text(&err)),
                     }
-                    Ok(false) => {}
-                    Err(err) => *error = Some(public_error_text(&err)),
                 }
                 state.modal = Some(modal);
                 return Ok(true);
@@ -2546,37 +2564,46 @@ fn handle_modal_key(
                 // wall once the modal scrolls (see modal::render), so stopping dead at index 0 or
                 // len-1 only ever felt right when every group happened to fit on screen already.
                 KeyCode::Up | KeyCode::Char('k') => {
-                    if !state.groups.is_empty() {
-                        *index = index.checked_sub(1).unwrap_or(state.groups.len() - 1);
+                    if positions > 0 {
+                        *index = index.checked_sub(1).unwrap_or(positions - 1);
                     }
                     *error = None;
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    if !state.groups.is_empty() {
-                        *index = (*index + 1) % state.groups.len();
+                    if positions > 0 {
+                        *index = (*index + 1) % positions;
                     }
                     *error = None;
                 }
                 KeyCode::Enter => {
-                    let selected = *index;
-                    match switch_group_index(client, rt, state, selected) {
+                    // One function for both kinds of position: it enters the virtual view (no API
+                    // call — the entry is a view, not a selection) or selects the stored group the
+                    // position maps to after the offset.
+                    match switch_group_position(client, rt, state, pending, *index) {
                         Ok(()) => *error = None,
                         Err(err) => *error = Some(public_error_text(&err)),
                     }
                 }
                 KeyCode::Char('N') => {
-                    state.modal = Some(ModalState::NewGroup {
-                        name: String::new(),
-                        subscription: false,
-                        url: String::new(),
-                        field: 0,
-                        manager_index: Some(*index),
-                        error: None,
-                    });
-                    return Ok(true);
+                    if *index < offset {
+                        *error =
+                            Some("the Zapret entry is virtual; N creates a stored group".into());
+                    } else {
+                        state.modal = Some(ModalState::NewGroup {
+                            name: String::new(),
+                            subscription: false,
+                            url: String::new(),
+                            field: 0,
+                            manager_index: Some(*index),
+                            error: None,
+                        });
+                        return Ok(true);
+                    }
                 }
                 KeyCode::Char('e' | 'v' | 'E') => {
-                    if let Some(group) = state.groups.get(*index).cloned() {
+                    if *index < offset {
+                        *error = Some("the Zapret entry is virtual; it has nothing to edit".into());
+                    } else if let Some(group) = state.groups.get(*index - offset).cloned() {
                         let url = state
                             .subscriptions
                             .iter()
@@ -2597,7 +2624,10 @@ fn handle_modal_key(
                     }
                 }
                 KeyCode::Char('D') | KeyCode::Delete => {
-                    if let Some(group) = state.groups.get(*index).cloned() {
+                    if *index < offset {
+                        *error =
+                            Some("the Zapret entry is virtual; it has nothing to delete".into());
+                    } else if let Some(group) = state.groups.get(*index - offset).cloned() {
                         state.modal = Some(ModalState::GroupDeleteConfirm {
                             group_id: group.id,
                             revision: group.revision,
@@ -2612,7 +2642,11 @@ fn handle_modal_key(
                     if let Err(err) = refresh_group_lists(client, rt, state) {
                         *error = Some(public_error_text(&err));
                     } else {
-                        *index = (*index).min(state.groups.len().saturating_sub(1));
+                        // Re-derived rather than clamped against the pre-refresh count: the reload can
+                        // change `groups`, and the virtual entry's presence is its own predicate.
+                        let positions =
+                            state.groups.len() + usize::from(state.zapret_entry_present());
+                        *index = (*index).min(positions.saturating_sub(1));
                         *error = None;
                     }
                 }
