@@ -38,21 +38,10 @@ for required in "$ui" "$daemon" "$sing_box" "$xray"; do
     fi
 done
 
-# The raw tier is optional and its absence is NOT an error: the bundle is complete without it, the
-# VPN half is unaffected, and `z` reports the engine as absent rather than as broken (ADR-0031). Say
-# so once, naming the single command that fixes it, rather than letting the TUI's `unavailable` be
-# the only sign that anything is missing (ADR-0038). This check reads the bundle and nothing else, so
-# it stays unprivileged and never touches the network.
-raw_tier=""
-case "$platform" in
-    darwin-*) raw_tier="zapretd" ;;
-    linux-*) raw_tier="nfqws" ;;
-    windows-*) raw_tier="winws.exe" ;;
-esac
-if [ -n "$raw_tier" ] && [ ! -f "$dir/bin/$raw_tier" ]; then
-    echo "note: the zapret raw tier is not staged in this bundle (bin/$raw_tier is absent)." >&2
-    echo "      VPN-only use is unaffected; to exercise the raw tier too, run: just zapret-pkg-setup" >&2
-fi
+# No raw-tier engine check here any more. The bundle never carries a host engine (ADR-0031) and the
+# `just zapret-pkg-*` recipes that used to stage one for a local preflight are gone: the raw tier runs
+# in a container exit, whose ecosystem is prepared by `just zapret-ctr-setup` and whose lifecycle the
+# product owns (`nekotui zapret exit up|down|status`). A packaged run is complete as staged.
 
 # A packaged run stores its catalog, configuration and logs in the platform's own application
 # directories, exactly like an installed release: `~/Library/Application Support/NekoTUI` and

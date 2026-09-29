@@ -137,7 +137,7 @@ pub async fn recover_runtime_journal(
 ///
 /// Whatever the control client reports, except "nothing is listening" — that is "there is no
 /// datapath to take down", the same success `Disable` after a crash is.
-#[cfg(target_os = "macos")]
+#[cfg(any())] // DEPRECATED (ADR-0044): the macOS daemon path is off the tree.
 async fn stop_raw_tier(record: &RuntimeJournalRecord) -> Result<Option<bool>, PublicError> {
     if record.slot != RuntimeSlot::Zapret {
         return Ok(None);
@@ -165,7 +165,6 @@ async fn stop_raw_tier(record: &RuntimeJournalRecord) -> Result<Option<bool>, Pu
 /// # Errors
 ///
 /// Never; the signature matches [`stop_raw_tier`]'s so the caller has one shape to handle.
-#[cfg(not(target_os = "macos"))]
 #[allow(clippy::unused_async)]
 async fn stop_raw_tier(_record: &RuntimeJournalRecord) -> Result<Option<bool>, PublicError> {
     Ok(None)

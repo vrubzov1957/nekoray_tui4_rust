@@ -7,7 +7,7 @@ use crate::{
     tester::{ServerTestMode, ServerTestResult, ServerTester},
     xray::{RunningXray, XrayInfo, synthetic_socks_spec},
     zapret::{
-        CompileTarget, CompiledZapretConfig, HostEngine, ZapretEngineHealth, ZapretEngineResolver,
+        CompiledZapretConfig, HostEngine, ZapretEngineHealth, ZapretEngineResolver,
         ZapretEngineSlot, ZapretPlacement,
     },
 };
@@ -247,8 +247,8 @@ impl RuntimeManager {
                                     // steering, because on macOS it is a system service that
                                     // outlives the process that activated a strategy. Send `stop`
                                     // anyway: that is the whole point of a `Disable` after a crash
-                                    // or after a restart, and skipping it here was the reason
-                                    // `just zapret-dev-stop` did nothing (RC-1).
+                                    // or after a restart, and skipping it here was the reason a
+                                    // CLI `zapret stop` did nothing (RC-1).
                                     None => stop_orphan_daemon().await,
                                 };
                                 plane = plane_after(zapret.as_ref(), ZapretEngineHealth::Stopped);
@@ -440,8 +440,8 @@ impl RuntimeHandle {
     /// Take the raw tier down and remove the daemon's launchd jobs.
     ///
     /// Unlike [`Self::zapret_stop`], this removes the `RunAtLoad` job as well, so the datapath does
-    /// not come back at the next boot. Used by `nekotui zapret stop` (and therefore
-    /// `just zapret-dev-stop`), not by the TUI toggle — the toggle means "pause", this means "uninstall".
+    /// not come back at the next boot. Used by `nekotui zapret stop`, not by the TUI toggle — the
+    /// toggle means "pause", this means "uninstall".
     ///
     /// # Errors
     ///
@@ -704,7 +704,8 @@ async fn raw_tier_is_live(plane: &ZapretPlane) -> bool {
 /// A `status` that cannot be read counts as *not* steering: an unreachable socket means there is
 /// nothing of ours on the packet path, and treating "I could not tell" as "it is live" would make
 /// an unanswered probe refuse every TUN start.
-#[cfg(target_os = "macos")]
+#[cfg(any())] // DEPRECATED (ADR-0044): the macOS daemon path is off the tree.
+#[allow(clippy::unused_async)]
 async fn daemon_datapath_running() -> bool {
     let Ok(paths) = neko_platform::zapret_daemon::ZapretSystemPaths::resolve() else {
         return false;
@@ -714,7 +715,6 @@ async fn daemon_datapath_running() -> bool {
 }
 
 /// A platform whose engine is a child of this process has no daemon to ask.
-#[cfg(not(target_os = "macos"))]
 #[allow(clippy::unused_async)]
 async fn daemon_datapath_running() -> bool {
     false
@@ -728,7 +728,7 @@ async fn daemon_datapath_running() -> bool {
 /// nothing (RC-1).
 ///
 /// On platforms whose engine is a child process there is no orphan to talk to, so this is a no-op.
-#[cfg(target_os = "macos")]
+#[cfg(any())] // DEPRECATED (ADR-0044): the macOS daemon path is off the tree.
 async fn stop_orphan_daemon() -> Result<(), PublicError> {
     let paths = neko_platform::zapret_daemon::ZapretSystemPaths::resolve()?;
     let client = crate::zapret::ZapretCtlClient::new(paths.socket_path);
@@ -742,7 +742,6 @@ async fn stop_orphan_daemon() -> Result<(), PublicError> {
 }
 
 /// A platform whose engine is a child of this process has no orphan daemon to stop.
-#[cfg(not(target_os = "macos"))]
 #[allow(clippy::unused_async)]
 async fn stop_orphan_daemon() -> Result<(), PublicError> {
     Ok(())
@@ -768,7 +767,7 @@ async fn zapret_teardown(
 /// behind, and the datapath came back at the next boot. Booting the job out sends `SIGTERM`, which
 /// makes the daemon run its own rollback and flush the anchor; removing the plist is what makes the
 /// state survive a reboot.
-#[cfg(target_os = "macos")]
+#[cfg(any())] // DEPRECATED (ADR-0044): the macOS daemon path is off the tree.
 fn remove_daemon_jobs(paths: &AppPaths) -> Result<(), PublicError> {
     let system = neko_platform::zapret_daemon::ZapretSystemPaths::resolve()?;
     let steps = neko_platform::zapret_daemon::uninstall_steps(&system);
@@ -784,7 +783,6 @@ fn remove_daemon_jobs(paths: &AppPaths) -> Result<(), PublicError> {
 }
 
 /// A platform with no system daemon has no job to remove.
-#[cfg(not(target_os = "macos"))]
 fn remove_daemon_jobs(_paths: &AppPaths) -> Result<(), PublicError> {
     Ok(())
 }
@@ -800,7 +798,7 @@ fn remove_daemon_jobs(_paths: &AppPaths) -> Result<(), PublicError> {
 /// # Errors
 ///
 /// A missing engine, an unbuildable engine, or whatever the privileged copy reports.
-#[cfg(target_os = "macos")]
+#[cfg(any())] // DEPRECATED (ADR-0044): the macOS daemon path is off the tree.
 async fn install_zapret_jobs(
     engines: &ZapretEngineResolver,
     paths: &AppPaths,
@@ -820,7 +818,9 @@ async fn install_zapret_jobs(
 ///
 /// Not `cfg`-gated at the call site: the command exists everywhere and answers `Ok(())` here, so
 /// "Install service" is the same operation on every platform.
-#[cfg(not(target_os = "macos"))]
+///
+/// Since ADR-0044 this is the *only* arm: the macOS `zapretd` jobs it used to install are off the
+/// tree, so the answer is `Ok(())` on every platform.
 async fn install_zapret_jobs(
     _engines: &ZapretEngineResolver,
     _paths: &AppPaths,
@@ -829,7 +829,9 @@ async fn install_zapret_jobs(
 }
 
 /// Run one privileged step to completion, reporting its own stderr on failure.
-#[cfg(target_os = "macos")]
+///
+/// DEPRECATED (ADR-0044): only the disabled macOS daemon teardown used it.
+#[cfg(any())]
 fn run_privileged(command: &neko_platform::elevation::ElevatedCommand) -> Result<(), PublicError> {
     let output = std::process::Command::new(&command.program)
         .args(&command.args)

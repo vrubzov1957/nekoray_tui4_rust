@@ -1,5 +1,56 @@
 # Changelog
 
+## Unreleased — iteration 15
+
+- **cut the direct host-engine track out of the tree — the recipes, the scripts, the macOS `zapretd`
+  path and the winws scaffolding around it — leaving the container exit as the raw tier's one path**
+  (ADR-0044 executed; the compiler targets and the upstream pins stay as deprecated, tested code).
+  The stage follows the record `docs/iteration_reports/nekotui-rs-iteration-14-report.md` §8 left as
+  "next", and every gate was run before anything was deleted:
+  - **`just`: the two host-engine recipe families are gone.** All 13 `zapret-dev-*` and all 10
+    `zapret-pkg-*` recipes, plus `zapret_env`, `proxy_env` and `zapret_cli_env` — they prepared a host
+    engine and a sandboxed home the container replaced. What is left is one raw-tier surface:
+    `zapret-ctr-*` (ecosystem + the product's `exit up|down|status` wrappers), the repository-level
+    `test-zapret` / `test-zapret-golden` / `zapret-check` / `zapret-ref-check`, and `run-package`.
+    `just setup`'s hint now names `just zapret-ctr-setup`. The fetch itself survives where the
+    container needs it: `cargo run -p xtask -- zapret-engine --target <linux-triple>` is exactly what
+    `scripts/zapret-ctr.sh build` calls, and the Flowseal corpus import is `zapret-ctr-import`;
+  - **`scripts/stage-zapret-engine.sh` deleted** (it existed only for `zapret-pkg-*`), and the
+    `run-package.sh` / `run-package.ps1` "the engine is absent, run `zapret-pkg-setup`" signposts
+    replaced with the container's story — a bundle is complete as staged and the raw tier reaches it
+    through an exit. `scripts/archive-release.py` keeps its refuse-to-archive guard (ADR-0031 still
+    forbids shipping engine bytes) but no longer names a recipe that does not exist;
+  - **the macOS `zapretd` path is deleted**: `neko-runtime::zapret::engines::zapretd`,
+    `neko-runtime::zapret::ctl` and `neko-platform::zapret_daemon` are gone, and with them the
+    macOS arms of `host.rs` (which now falls through to the refusing placeholder),
+    `coordinator.rs`'s `daemon_datapath_running`/`stop_orphan_daemon`/`remove_daemon_jobs`/
+    `install_zapret_jobs`, `recovery.rs`'s `stop_raw_tier`, `capabilities::foreign_install`, the
+    `zapret_daemon_commands`/`zapretd_foreground_command`/`zapretd_guard_command` elevation
+    builders and their tests, `ZapretService::macos_socket_path`'s lookup, and the whole
+    placement report of `nekotui zapret status` — one line now: the raw tier runs in a container
+    exit. The refusal a macOS host gets from the deprecated fallback names the retirement rather
+    than a bootstrap step. `ZapretPlacement`/`Install service` remain but are inert (`Ok(())`
+    everywhere), because the type is threaded through spawn signatures and no longer decides
+    anything;
+  - **the winws scaffolding on the way to a binary is gone**: the staged-engine script's Windows
+    branch, the `run-package` signpost, and every `just zapret-dev-*` reference in `xtask`, the
+    installers' comments and the scripts' prose. What deliberately **stays** — marked DEPRECATED in
+    the manifest, the installer headers and `docs/upstream-pinning.md` — is the pin surface:
+    `upstream/zapret-for-mac.toml`, the Windows members of `upstream/zapret.toml` and
+    `scripts/install-zapret.sh`/`.ps1`, because they are the published ADR-0031 release asset and
+    the xtask test asserts their digests against the manifests. The **Linux `nfqws`** target is the
+    live one: `zapret-ctr.sh build` fetches it for the carrier's architecture;
+  - **kept on purpose (not sure enough to delete)**: the compiler's `ZapretdToml` and `WinwsArgv`
+    targets with `zapret_toml_golden` — pure, tested functions with no path leading to them — the
+    Linux host `nfqws` engine as ADR-0044's fallback (`HostEngine { engine, reason }`),
+    `capabilities::probe_all`'s three-engine report, and `archive-release.py`'s forbidden-member
+    guard. Each is one `Deprecated (ADR-0044)` header away from being obvious to the next reader;
+  - **gates, in order**: `cargo fmt --check`, `cargo check --workspace --all-targets --locked`
+    (warning-free), `cargo test --workspace --locked` (all suites, 0 failed), then the deletions and
+    the gates again. `scripts/verify-static.py` reports one pre-existing failure unrelated to this
+    work (`check_archive_hygiene` bans `.git`/`target`/`dist` inside any checkout, so it fails
+    everywhere it runs); the 79 real checks pass.
+
 ## Unreleased — iteration 14
 
 - **made the strategy tester measure the strategy again, moved an exit's published port into the shared

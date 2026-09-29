@@ -295,12 +295,9 @@ fn carries_foreign_install(kind: RawEngineKind, host: Option<RawEngineKind>) -> 
 /// `false` off macOS is a fact about the platform rather than a placeholder: the predicate reads the
 /// two fixed Darwin paths that upstream's own installer owns, and on a host where that installer
 /// cannot exist the condition cannot hold.
-#[cfg(target_os = "macos")]
-fn foreign_install() -> bool {
-    neko_platform::zapret_daemon::foreign_install_detected()
-}
-
-#[cfg(not(target_os = "macos"))]
+// DEPRECATED (ADR-0044): a foreign `zapret-for-mac` install used to be a fact worth reporting while
+// that daemon was a placement this product could drive. The daemon path is off the tree, so the
+// answer is now uniformly `false` — kept as a function so the call site and its doc stay in place.
 const fn foreign_install() -> bool {
     false
 }

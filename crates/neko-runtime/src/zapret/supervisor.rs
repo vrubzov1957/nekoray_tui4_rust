@@ -790,17 +790,15 @@ mod tests {
     /// touches no disk on either arm: `nfqws` is constructed around a path, and `zapretd` resolves
     /// §12.3's compile-time constants. The refusal of a platform whose engine is a later step is
     /// `host.rs`'s own test.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    // Linux-only since ADR-0044: on macOS `HostEngine` is the refusing placeholder (uninhabited),
+    // so building one here would panic rather than exercise the slot.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_real_host_engine_reports_an_idle_slot_before_anything_is_started() {
         use crate::zapret::{HostEngine, ZapretEngineInfo};
         use std::path::{Path, PathBuf};
 
-        let (kind, binary) = if cfg!(target_os = "linux") {
-            (RawEngineKind::Nfqws, "nfqws")
-        } else {
-            (RawEngineKind::Zapretd, "nekotui-zapretd")
-        };
+        let (kind, binary) = (RawEngineKind::Nfqws, "nfqws");
         let info = ZapretEngineInfo {
             kind,
             path: PathBuf::from("/usr/local/libexec").join(binary),

@@ -29,7 +29,10 @@
 //! tests.
 
 pub mod nfqws;
-pub mod zapretd;
+// DEPRECATED (ADR-0044): the macOS `zapretd` supervisor. The engine runs inside a container exit,
+// so the Darwin PFLOG/BPF daemon has no path left; the file sits beside this as
+// `zapretd.rs.deprecated` until the tree is green without it, then goes.
+// pub mod zapretd;
 
 /// The queue number the Linux engine binds when the caller does not choose one, re-exported so that
 /// the container exit's default and the host engine's default are one constant rather than two

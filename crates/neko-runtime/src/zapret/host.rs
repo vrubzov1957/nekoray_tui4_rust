@@ -36,14 +36,16 @@
 //! directory, the run directory and the content-addressed asset store) and receives the same five
 //! methods back.
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 use neko_domain::RawEngineKind;
 
 #[cfg(target_os = "linux")]
 pub use linux::HostEngine;
-#[cfg(target_os = "macos")]
-pub use macos::HostEngine;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+// DEPRECATED (ADR-0044): the macOS `zapretd` arm is off the tree — the module below is compiled out
+// and this platform falls through to `pending`, which refuses with the reason.
+// #[cfg(target_os = "macos")]
+// pub use macos::HostEngine;
+#[cfg(not(target_os = "linux"))]
 pub use pending::HostEngine;
 
 /// The engine's name as the resolver and the argv spell it.
@@ -51,7 +53,7 @@ pub use pending::HostEngine;
 /// Shared by the two arms that can build an engine rather than repeated in each: a divergence here
 /// would show up only in a diagnostic on one platform, which is exactly the kind of drift that
 /// survives review.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 const fn display(kind: RawEngineKind) -> &'static str {
     match kind {
         RawEngineKind::Winws => "winws",
@@ -164,7 +166,7 @@ mod linux {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any())] // DEPRECATED (ADR-0044): compiled out — the macOS `zapretd` engine is gone.
 mod macos {
     use crate::zapret::engines::zapretd::ZapretdEngine;
     use crate::zapret::{
@@ -286,7 +288,7 @@ mod macos {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(target_os = "linux"))] // macOS falls through here now that its `zapretd` arm is gone.
 mod pending {
     use crate::zapret::{
         CompiledZapretConfig, ZapretEngineHealth, ZapretEngineInfo, ZapretEngineSupervisor,
@@ -318,6 +320,9 @@ mod pending {
         ) -> Result<Self, PublicError> {
             let step = if cfg!(windows) {
                 "the Windows raw-tier engine (`winws.exe`) arrives in bootstrap step Z5"
+            } else if cfg!(target_os = "macos") {
+                "the macOS `zapretd` engine is retired (ADR-0044); the raw tier runs in a container \
+                 exit"
             } else {
                 "no raw-tier engine is planned for this platform"
             };
@@ -398,9 +403,16 @@ mod pending {
             )
             .expect_err("this platform has no engine yet");
             assert_eq!(error.code, ErrorCode::ZapretEngineUnavailable);
+            let expected_step = if cfg!(windows) {
+                "Z5"
+            } else if cfg!(target_os = "macos") {
+                "retired (ADR-0044)"
+            } else {
+                "no raw-tier engine is planned"
+            };
             assert!(
-                error.message.contains("Z5"),
-                "the refusal must name the bootstrap step that will add the engine: {error:?}"
+                error.message.contains(expected_step),
+                "the refusal must name the step that resolves the engine: {error:?}"
             );
             assert_eq!(error.detail.as_deref(), Some("not installed"));
         }
@@ -409,7 +421,9 @@ mod pending {
 
 // The two arms that build an engine are the only ones whose behaviour is worth asserting here; the
 // remaining platform is covered by `pending`'s own test above, and `display` does not exist there.
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+// Linux-only since ADR-0044: the macOS arm is compiled out, so the platform's engine *is* `nfqws`
+// and `display` has one home.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::zapret::{CompileTarget, ZapretEngineInfo};

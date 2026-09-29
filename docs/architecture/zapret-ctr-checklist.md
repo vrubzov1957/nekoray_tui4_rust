@@ -382,15 +382,24 @@ Runtime-free: ни движка, ни прокси-бинарников, ни л
 - [ ] **доктор в продукте:** критерий готов (§2), переносится как есть; в UI — «почему выход не
       работает» одним экраном
 
-### 5.6 Legacy — не сломано, но снято с главного пути
+### 5.6 Legacy — снят с главного пути, а затем вырезан
 
-- [x] `just zapret-dev-*` и `nekotui zapret …` продолжают работать (движки качаются, рецепты не тронуты)
+- [x] **рецепты `zapret-dev-*` и `zapret-pkg-*` удалены вместе со `scripts/stage-zapret-engine.sh`**
+      (итерация 15): они готовили хост-движок, который контейнер сделал ненужным. Остались
+      экосистемные `zapret-ctr-*`, репозиторные `test-zapret` / `zapret-check` / `zapret-ref-check` и
+      `run-package`; хинт в `just setup` указывает на `just zapret-ctr-setup`
 - [x] `NEKOTUI_TOOLS_DIR` по умолчанию — прежний `target/nekotui-tools`, поведение не изменилось
-- [x] **хост-движок депрекейтед и снят с главного пути** (`ADR-0044`), но не удалён: он достижим
-      ровно тогда, когда контейнерный тир не может обслужить (нет рантайма вовсе), и это записано в
-      исходе как `HostEngine { engine, reason }`. `zapret-for-mac`/`zapretd` — самый явный случай:
-      его `divert`-транспорт ближе всего к паритету с `winws`, и именно поэтому его и снимают — это
-      вторая реализация той же идеи с собственными пределами, которую пришлось бы вести вечно
+      (контейнерный тир по-прежнему живёт в `target/nekotui-ctr`, чтобы кэши не затирали друг друга)
+- [x] **macOS `zapretd` вырезан целиком** (итерация 15): `engines/zapretd.rs`, `zapret::ctl`,
+      `neko-platform::zapret_daemon`, macOS-ветки `host`/`coordinator`/`recovery`/`elevation` и
+      placement-отчёт в `nekotui zapret status` — удалены или скомментированы; `HostEngine` на macOS
+      теперь `pending` и отказывает с формулировкой «the macOS `zapretd` engine is retired
+      (ADR-0044); the raw tier runs in a container exit»
+- [x] **хост-движок депрекейтед и снят с главного пути** (`ADR-0044`):Linux `nfqws` остаётся только
+      как фолбэк, достижимый ровно тогда, когда контейнерный тир не может обслужить (нет рантайма
+      вовсе), и это записано в исходе как `HostEngine { engine, reason }`. Цели компилятора
+      `ZapretdToml`/`WinwsArgv` и пины `upstream/zapret-for-mac.toml` оставлены как deprecated:
+      чистые функции и релизный ассет, ничего не значащие на пути стратегии
 - [x] гейты: `fmt` / `cargo check --workspace --all-targets --all-features --locked` /
       `cargo test --workspace --locked --no-fail-fast` / `scripts/verify-static.py`
 

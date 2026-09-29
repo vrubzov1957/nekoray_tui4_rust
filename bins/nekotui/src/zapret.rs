@@ -301,7 +301,16 @@ async fn status(paths: &AppPaths, root: &Path) -> Result<()> {
 /// **fixed system paths**, shared with a packaged installation, so the job on this machine may have
 /// been installed by a different build. Saying which program the job runs is the difference between
 /// "the daemon is installed" and "the daemon *I* installed is the one here".
-fn placement_status(paths: &AppPaths, resolved: Option<&Path>) {
+fn placement_status(_paths: &AppPaths, _resolved: Option<&Path>) {
+    // DEPRECATED (ADR-0044): the two host placements (`embedded`/`service`) were a fact about the
+    // macOS `zapretd` daemon, which is off the tree's active path. What owns the raw tier now is the
+    // container exit; the deprecated host engine, when it serves at all, is a child of the runtime
+    // that started it — so there is one line to print and no socket to poll.
+    println!(
+        "  placement container exit (the raw tier runs as `nfqws` inside a Linux container; the \
+         host engine is a deprecated fallback)"
+    );
+    /* the old daemon report, kept until the whole track is green without it:
     if !cfg!(target_os = "macos") {
         // Not a gap: the other platforms have no daemon to report on, and the line says why so the
         // absence reads as a design rather than as a missing feature.
@@ -379,8 +388,10 @@ fn placement_status(paths: &AppPaths, resolved: Option<&Path>) {
         // reporting that as a match would be the one wrong answer here.
         None => println!("           job runs: unknown (the plist carries no readable Program)"),
     }
+    */
 }
 
+/* DEPRECATED (ADR-0044): both helpers below served only the daemon report above.
 /// The placement that owns the raw tier right now, named for the report.
 ///
 /// The service wins over the embedded socket when both look present: upstream takes an `flock` on the
@@ -427,6 +438,7 @@ fn same_program(installed: &Path, resolved: &Path) -> bool {
         (Ok(left), Ok(right)) if left == right
     )
 }
+*/
 
 async fn list(paths: &AppPaths) -> Result<()> {
     let service = read_only(paths)?;
@@ -1487,62 +1499,64 @@ mod tests {
         }
     }
 
-    /// The placement line distinguishes what `status` used to conflate.
-    ///
-    /// The states have to stay distinct because each sends the reader somewhere different: an
-    /// answering service is launchd's, an embedded socket is a running TUI's, and "none" is the
-    /// default state ADR-0033 makes peaceful.
-    #[test]
-    fn the_placement_line_names_the_owner() {
-        use neko_platform::zapret_daemon::DaemonStatus;
-        assert!(
-            placement_label(DaemonStatus::Installed { running: true }, false)
-                .starts_with("service")
-        );
-        // Both present: the service is the one that is really steering, because the instance lock
-        // allows only one daemon and a stale embedded socket outlives a `SIGKILL`ed child.
-        assert!(
-            placement_label(DaemonStatus::Installed { running: true }, true).starts_with("service")
-        );
-        assert!(
-            placement_label(DaemonStatus::Installed { running: false }, true)
-                .starts_with("embedded")
-        );
-        assert!(
-            placement_label(DaemonStatus::NotInstalled, true).starts_with("embedded"),
-            "an embedded daemon with no service installed is the default state"
-        );
-        assert!(placement_label(DaemonStatus::NotInstalled, false).starts_with("none"));
-        assert!(
-            placement_label(DaemonStatus::Installed { running: false }, false)
-                .starts_with("service")
-        );
-    }
+    /* DEPRECATED (ADR-0044): tests of the retired daemon placement report.
+        /// The placement line distinguishes what `status` used to conflate.
+        ///
+        /// The states have to stay distinct because each sends the reader somewhere different: an
+        /// answering service is launchd's, an embedded socket is a running TUI's, and "none" is the
+        /// default state ADR-0033 makes peaceful.
+        #[test]
+        fn the_placement_line_names_the_owner() {
+            use neko_platform::zapret_daemon::DaemonStatus;
+            assert!(
+                placement_label(DaemonStatus::Installed { running: true }, false)
+                    .starts_with("service")
+            );
+            // Both present: the service is the one that is really steering, because the instance lock
+            // allows only one daemon and a stale embedded socket outlives a `SIGKILL`ed child.
+            assert!(
+                placement_label(DaemonStatus::Installed { running: true }, true).starts_with("service")
+            );
+            assert!(
+                placement_label(DaemonStatus::Installed { running: false }, true)
+                    .starts_with("embedded")
+            );
+            assert!(
+                placement_label(DaemonStatus::NotInstalled, true).starts_with("embedded"),
+                "an embedded daemon with no service installed is the default state"
+            );
+            assert!(placement_label(DaemonStatus::NotInstalled, false).starts_with("none"));
+            assert!(
+                placement_label(DaemonStatus::Installed { running: false }, false)
+                    .starts_with("service")
+            );
+        }
 
-    /// The daemon report only claims the installed job is this build's when it can confirm it.
-    ///
-    /// The three answers must stay distinct, because they send the reader to three different places:
-    /// same file, a *different* file (another build installed the job), and "I could not tell".
-    #[test]
-    fn the_installed_program_is_only_matched_when_it_is_the_same_file() {
-        let ours = Path::new("/usr/local/libexec/nekotui-zapretd");
-        assert!(same_program(ours, ours));
-        assert!(
-            !same_program(
-                Path::new("/Applications/NekoTUI.app/Contents/MacOS/zapretd"),
-                ours
-            ),
-            "a different path is a different build, not a match"
-        );
-        // Neither path exists here, so the literal comparison decides — and a pair that cannot be
-        // canonicalised is reported as unverified rather than as ours.
-        assert!(same_program(
-            Path::new("/nonexistent/a/zapretd"),
-            Path::new("/nonexistent/a/zapretd")
-        ));
-        assert!(!same_program(
-            Path::new("/nonexistent/a/zapretd"),
-            Path::new("/nonexistent/b/zapretd")
-        ));
-    }
+        /// The daemon report only claims the installed job is this build's when it can confirm it.
+        ///
+        /// The three answers must stay distinct, because they send the reader to three different places:
+        /// same file, a *different* file (another build installed the job), and "I could not tell".
+        #[test]
+        fn the_installed_program_is_only_matched_when_it_is_the_same_file() {
+            let ours = Path::new("/usr/local/libexec/nekotui-zapretd");
+            assert!(same_program(ours, ours));
+            assert!(
+                !same_program(
+                    Path::new("/Applications/NekoTUI.app/Contents/MacOS/zapretd"),
+                    ours
+                ),
+                "a different path is a different build, not a match"
+            );
+            // Neither path exists here, so the literal comparison decides — and a pair that cannot be
+            // canonicalised is reported as unverified rather than as ours.
+            assert!(same_program(
+                Path::new("/nonexistent/a/zapretd"),
+                Path::new("/nonexistent/a/zapretd")
+            ));
+            assert!(!same_program(
+                Path::new("/nonexistent/a/zapretd"),
+                Path::new("/nonexistent/b/zapretd")
+            ));
+        }
+    */
 }

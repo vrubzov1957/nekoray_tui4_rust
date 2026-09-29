@@ -44,18 +44,19 @@ just xray
 just upstreams
 just upstream-check
 
-just zapret-dev-engines     # this host's engine only
-just zapret-dev-setup       # fetch it, import the corpus, report what the product makes of it
-just zapret-dev-status      # engine availability and version; macOS daemon state
-just zapret-dev-run         # run the TUI with the engine wired
-just zapret-dev-teardown    # remove the fetched engines
+# the raw tier: a container exit (ADR-0041), so the recipes are the ecosystem's
+just zapret-ctr-doctor  # can this machine run an exit at all
+just zapret-ctr-setup   # doctor -> build the image -> import the corpus -> status
+just zapret-ctr-status  # the carrier, the image, the exits the product runs
 ```
 
-Every environment-scoped zapret recipe names its environment as its second segment: `zapret-dev-*`
-acts on the `target/dev-home` sandbox and the `target/nekotui-tools` engine overrides, while
-`zapret-pkg-*` acts on the staged bundle in `dist/<platform>` through `scripts/run-package.sh`. So
-`just --list | grep zapret-dev` and `grep zapret-pkg` each print a complete surface, and no recipe
-has to be guessed at (ADR-0038).
+The raw tier has ONE environment: `zapret-ctr-*` acts on the container tier (`target/nekotui-ctr`
+for the fetched Linux engines, `target/ctr-home` for the catalog), and the lifecycle of an actual
+exit belongs to the product (`nekotui zapret exit up|down|status`). The `zapret-dev-*` and
+`zapret-pkg-*` families this surface used to be split into — the developer sandbox and the staged
+bundle, each staging a **host** engine — are gone with the host-engine track they prepared
+(ADR-0044), together with `scripts/stage-zapret-engine.sh`. `test-zapret`, `zapret-check`,
+`zapret-ref-check` and `run-package` stay repository-level and unprefixed (ADR-0038).
 
 `just setup` runs `just upstreams` and deliberately does not fetch an engine; it prints the hint
 instead. `xtask package` always stages both `bin/sing-box` and `bin/xray`
@@ -104,28 +105,24 @@ backend: the application prefers a compatible running daemon and otherwise owns 
 embedded mode, and the in-engine switch moves between the two. `just run-package doctor` runs the
 packaged non-interactive self-check.
 
-A staged bundle starts with an **empty catalog**: `just zapret-dev-import` writes the `target/dev-home`
-sandbox that this run deliberately does not read, so a first `just run-package` reports
-`catalog empty` and `z` shows no strategies. One command fills in both halves — the engine and the
-catalog:
+A staged bundle starts with an **empty catalog**: `just zapret-ctr-import` writes the container
+tier's own home (`target/ctr-home`), which a packaged run deliberately does not read, so a first
+`just run-package` reports `catalog empty` and `z` shows no strategies. Filling the catalog a
+packaged run reads is the product's own import:
 
 ```sh
-just package           # stage the bundle (no raw-tier engine — ADR-0031)
-just zapret-pkg-setup  # stage the engine AND import the corpus, then report
+just package                    # stage the bundle (no raw-tier engine — ADR-0031)
+nekotui zapret import fixtures/zapret/bat --assets fixtures/zapret/assets --tag 1.10.3
 ```
 
 The bundle carries no raw-tier engine by design: `package` stages `sing-box` and `xray` only, and
-ADR-0031 keeps the engine out of release archives, so `just zapret-pkg-engines` copies the fetched
-bytes into `dist/<platform>/bin/`. The strategies arrive with them because they are already on disk
-in `fixtures/zapret` — an engine that resolves but has an empty catalog reads as a broken raw tier,
-so requiring a third command would be ceremony. `just zapret-pkg-import` and `just zapret-pkg-status`
-stay available alone, and all of them run through `scripts/run-package.sh`, so they and the TUI agree
-on which home counts. `scripts/archive-release.py` refuses to archive a bundle that still holds the
-engine bytes. *Step 2* of `docs/zapret-dev-runbook.md` covers all of it.
+ADR-0031 keeps the engine out of release archives — the raw tier's engine lives in the container
+image, which `just zapret-ctr-build` produces and `scripts/archive-release.py` has no opinion about.
+`scripts/archive-release.py` still refuses to archive a bundle that holds host-engine bytes, so the
+ADR-0031 property survives even if a local preflight drops some there.
 
 `run-package` itself requires none of this. A bundle without the engine is complete and runs exactly
-as an installed release does; `run-package` prints one line naming `just zapret-pkg-setup` when it
-notices the engine is absent, so the missing half is a signpost rather than a dead end.
+as an installed release does; the raw tier reaches it through a container exit.
 
 `package-macos`, `package-linux` and `package-windows` are host-OS-guarded aliases of `package`. For
 an explicit target:

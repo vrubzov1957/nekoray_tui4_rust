@@ -357,9 +357,10 @@ cmd_doctor() {
 # Fetch the carrier's Linux engines into the container tier's own tools root.
 #
 # A **separate root** rather than `target/nekotui-tools`, and that is not tidiness: both tiers fetch a
-# file called `sing-box` (or `nfqws`) and would overwrite each other, so the second fetch would leave
-# `just zapret-dev-run` starting a Linux binary. `NEKOTUI_TOOLS_DIR` moves the cache and its stamp
-# together, which is why the two caches cannot be mistaken for one another.
+# file called `sing-box` (or `nfqws`) and would overwrite each other, so a second fetch would silently
+# replace the first — the symptom would be the host tier's Linux/ Darwin binaries being exchanged.
+# `NEKOTUI_TOOLS_DIR` moves the cache and its stamp together, which is why the two caches cannot be
+# mistaken for one another.
 fetch_engines() {
     target=$1
     say "fetching the Linux engines for $target"
@@ -425,10 +426,10 @@ cmd_build() {
 
 # Convert the strategy corpus into the **container tier's own** sandbox.
 #
-# `NEKOTUI_CTR_HOME` rather than the developer's `target/dev-home`, because the two tiers are two
-# environments (ADR-0038): the container track must not change what `just zapret-dev-run` sees, and a
-# dev sandbox that happens to hold an active strategy should not be a precondition for starting an
-# exit. `export` and `up` read the same home, so the two cannot disagree about which catalog counts.
+# `NEKOTUI_CTR_HOME` rather than a developer's disposable sandbox, because the two are two
+# environments (ADR-0038): the container track must not change what a repository-level run sees, and a
+# sandbox that happens to hold an active strategy should not be a precondition for starting an exit.
+# `export` and `up` read the same home, so the two cannot disagree about which catalog counts.
 #
 # Needs no engine and no proxy binary — importing writes the database and the asset catalog and never
 # starts a runtime — which is why this is the one command that works on a machine with no carrier.

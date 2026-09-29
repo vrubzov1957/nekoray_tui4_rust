@@ -29,6 +29,15 @@ you are bumping.
 | zapret-for-mac | `upstream/zapret-for-mac.toml` | MIT | **no** — fetched at install time |
 | Flowseal strategy corpus | committed bytes + digest tables in `fixtures/zapret/README.md` | MIT (see `LICENSES/`) | **no** — test data only |
 
+> **DEPRECATED (ADR-0044): the host-engine pins.** The raw tier's main path is a Linux container
+> exit, so nothing acquires a **host** engine any more: `zapret-for-mac` (macOS `zapretd`) and the
+> Windows members of `upstream/zapret.toml` (`winws.exe`, WinDivert, `cygwin1.dll`) are pinned only
+> because `scripts/install-zapret.sh` / `.ps1` still publish them as the ADR-0031 release asset and
+> `cargo test -p xtask` still asserts the agreement. Do not build anything new on them. The pin that
+> is very much alive is the **Linux `nfqws`** target of `upstream/zapret.toml`: `scripts/zapret-ctr.sh
+> build` fetches it for the carrier's architecture into `target/nekotui-ctr` and it is what the exit
+> image runs.
+
 The two engines are not shipped for the reason ADR-0031 records: bol-van's repository has no licence
 file at all, so the bytes are fetched from the copyright holder's own release and the licence stays
 between the user and upstream. `scripts/install-zapret.sh` / `.ps1` is that fetch, which is why those
@@ -99,12 +108,21 @@ every later fetch.
 5. If the release notes mention changes to the desync mode table, re-check
    `crates/neko-runtime/src/zapret/compiler.rs` (the comment naming `v72.13` records the revision the
    table was transcribed from).
-6. `just zapret-dev-engines && just zapret-dev-status` to re-fetch and confirm.
+6. Re-fetch for the **carrier's** architecture and let the image pick it up:
+   `sh scripts/zapret-ctr.sh build` (host-engine recipes `just zapret-dev-*` are gone with the track
+   they served).
 
 There is deliberately **no macOS target**: bol-van's `binaries/mac64/` ships `ip2net`, `mdig` and
-`tpws` but no packet engine, so macOS takes its engine from `zapret-for-mac` instead.
+`tpws` but no packet engine, so macOS took its engine from `zapret-for-mac` instead — a host engine
+that is deprecated along with that whole path (ADR-0044); on a Mac the exit runs the Linux `nfqws`
+inside the container like everywhere else.
 
-### zapret-for-mac (macOS `zapretd`)
+### zapret-for-mac (macOS `zapretd`) — DEPRECATED (ADR-0044)
+
+**Retired with the host-engine track**: the Darwin daemon is off the tree's active path, no recipe
+fetches it, and `just zapret-dev-*` no longer exists. The procedure below stays only so the published
+`scripts/install-zapret.sh` can still be kept in step with its manifest; a bump here changes nothing
+a strategy runs.
 
 1. `just upstream-check`.
 2. Get the asset digest from the release API.
@@ -116,7 +134,7 @@ There is deliberately **no macOS target**: bol-van's `binaries/mac64/` ships `ip
    `strategies/*.toml`, and the compiler is golden-tested against them. If the tag's strategy set
    changed, follow `fixtures/zapret/README.md` § *Refreshing* — it is the detailed procedure, and it
    also rewrites the digest tables and the count assertions.
-6. `just zapret-dev-engines && just zapret-dev-status`.
+6. `just upstream-check`.
 
 Only `aarch64-apple-darwin` exists, because that is the only asset upstream publishes. There is no
 Intel-macOS entry and no fallback: on `x86_64-apple-darwin` the engine is reported absent, and
@@ -204,7 +222,7 @@ digest. A digest in the wrong script also fails, because the split is by platfor
 
 ```sh
 just upstream-check                                   # what moved
-just zapret-dev-engines && just zapret-dev-status   # re-fetch and ask the product
+sh scripts/zapret-ctr.sh build                        # re-fetch the carrier's Linux engines
 cargo test -p xtask                                   # pins, schema, script agreement
 python3 scripts/verify-static.py                      # static gates
 just verify                                           # fmt, check, test, clippy

@@ -6,6 +6,12 @@ license = "MIT"
 # The raw-tier engine for Linux and Windows, taken from bol-van's own release (handbook §12.2,
 # §12.4). Decision record: docs/adr/ADR-0028-zapret-engine-acquisition.md.
 #
+# Two of the three targets are deprecated (ADR-0044): the **Windows** members (`winws.exe`,
+# WinDivert, `cygwin1.dll`) served the host-engine track, which is retired — they are pinned only
+# for `scripts/install-zapret.ps1` and the xtask pin assertions. The **Linux `nfqws`** targets are
+# the live ones: `scripts/zapret-ctr.sh build` fetches them for the carrier's architecture into
+# `target/nekotui-ctr` and the exit image runs them.
+#
 # Why a fetch and not a build: the release tarball already carries the engine for every platform,
 # and the Linux builds are **statically linked** (verified with `file`: "ELF 64-bit LSB executable,
 # x86_64, version 1 (SYSV), statically linked"). A static binary needs no glibc/musl match and no

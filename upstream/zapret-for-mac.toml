@@ -3,6 +3,12 @@ source_repository = "https://github.com/naladwepo/zapret-for-mac"
 github_repository = "naladwepo/zapret-for-mac"
 license = "MIT"
 
+# DEPRECATED (ADR-0044): the macOS raw-tier engine is off the tree's active path. The raw tier runs
+# as `nfqws` inside a Linux container exit on every host, no recipe fetches this manifest any more,
+# and `neko-runtime::zapret::engines::zapretd` / `ctl` / `neko-platform::zapret_daemon` are deleted.
+# It stays pinned only so the published `scripts/install-zapret.sh` (the ADR-0031 release asset) and
+# the golden corpus comparison keep their reference; a bump here changes nothing a strategy runs.
+#
 # The macOS raw-tier engine (handbook §12.3). `zapretd` is the privileged PFLOG/BPF daemon;
 # `zaprctl` is the control client that drives it over its Unix socket. Both are Go binaries built
 # with CGO_ENABLED=0 by the upstream Makefile, which stamps `main.version` through

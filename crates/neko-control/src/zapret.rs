@@ -1195,7 +1195,7 @@ impl ZapretService {
     ///
     /// The stronger sibling of [`Self::disable`], and the one `nekotui zapret stop` uses: a plain
     /// stop leaves a `RunAtLoad` job that brings the datapath back at the next boot, which is the
-    /// state a user who just ran `just zapret-dev-stop` does not expect to be left in.
+    /// state a user who just ran `nekotui zapret stop` does not expect to be left in.
     ///
     /// On a platform whose engine is a child process this is the same as [`Self::disable`], because
     /// there is no system job to remove.
@@ -2261,8 +2261,9 @@ pub fn container_router_guidance() -> &'static str {
 ///
 /// The **container's** failure is reported inside the detail even though the host engine's is the one
 /// that finally failed, because the two are not equally actionable: the container's fix is
-/// `just zapret-ctr-setup`, which is where the project is going, and the host engine's fix is
-/// `just zapret-dev-setup`, which is the path ADR-0044 deprecates. A user who reads only the message
+/// `just zapret-ctr-setup`, which is where the project is going, and the host engine's fix no longer
+/// exists as a recipe — the `zapret-dev-*` family went with the track ADR-0044 retires. A user who
+/// reads only the message
 /// learns what finally failed; a user who opens the detail learns which fix is worth doing.
 ///
 /// Pure, and separate from the service, because the probing half needs a `ZapretService` and the
@@ -2407,14 +2408,11 @@ fn capture_report(running: bool) -> ZapretCaptureReport {
 
 /// The macOS daemon's control socket, or the reason it could not be named.
 ///
-/// The lookup is a path construction and compiles on every platform, so it needs no `#[cfg]`; only
-/// the *call* is interesting on macOS, and a failure there is reported rather than panicking, because
-/// a diagnostic must not be the thing that breaks.
+/// DEPRECATED (ADR-0044): the `zapretd` daemon is off the tree's active path, so there is no socket
+/// to name — the diagnostic says so instead of resolving a path nothing will talk to. Kept as a
+/// function so the report line and its callers do not have to change shape.
 fn macos_socket_path() -> String {
-    neko_platform::zapret_daemon::ZapretSystemPaths::resolve().map_or_else(
-        |error| format!("unavailable ({})", error.message),
-        |paths| paths.socket_path.display().to_string(),
-    )
+    "unavailable (the zapretd daemon path is retired; the engine is a container exit)".to_owned()
 }
 
 /// The engine this build runs, for a diagnostic that has to name it without resolving it.
@@ -2777,7 +2775,7 @@ mod tests {
             ErrorCode::ZapretEngineUnavailable,
             "the zapretd raw-tier engine is unavailable",
         )
-        .detail("zapretd is not installed at /x; fetch it with `just zapret-dev-setup`");
+        .detail("the macOS `zapretd` engine is retired (ADR-0044); nothing fetched it for /x");
         let exit = PublicError::new(
             ErrorCode::UnsupportedEnvironment,
             "no container runtime on this machine",
@@ -2800,7 +2798,7 @@ mod tests {
         let detail = out.detail.expect("both halves are kept");
         assert!(detail.contains("no container runtime on this machine"));
         assert!(detail.contains("`just zapret-ctr-doctor` says what to install"));
-        assert!(detail.contains("zapretd is not installed at /x"));
+        assert!(detail.contains("the macOS `zapretd` engine is retired (ADR-0044)"));
         assert!(detail.contains("nekotui zapret exit status"));
     }
 

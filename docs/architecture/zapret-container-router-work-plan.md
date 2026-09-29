@@ -434,3 +434,48 @@ before renaming any user-visible text.
   containers; an exit not yet registered as a stored server. Task 2 does not change those.
 - **15 slots is the ceiling** for exits + VPN AUX jointly now. The `m` window should keep showing how
   many exits are live (ADR-0042 decision 2).
+
+---
+
+## 10. The stage that followed — the direct engine track removed (iteration 15, 2026-09-29)
+
+This section is the record of the stage `docs/iteration_reports/nekotui-rs-iteration-14-report.md` §8
+named as "next": removing what the container made unnecessary. The decisions were taken with the user
+before anything was cut:
+
+1. **Depth**: only `zapretd` (macOS) and the winws scaffolding go; the **Linux `nfqws` host engine
+   stays** as ADR-0044's deprecated fallback — `enable` still falls back to it when no container
+   runtime can serve, and the placement still travels as `HostEngine { engine, reason }`.
+2. **The compiler is untouched**: `CompileTarget::ZapretdToml` / `WinwsArgv` and `zapret_toml_golden`
+   stay as deprecated, pure, tested code — no path a strategy takes leads to them.
+3. **The pins and the installers are marked, not deleted**: `upstream/zapret-for-mac.toml`, the
+   Windows members of `upstream/zapret.toml` and `scripts/install-zapret.sh`/`.ps1` carry a
+   `DEPRECATED (ADR-0044)` header (the installers are the published ADR-0031 release asset and the
+   xtask test asserts their digests).
+
+The method was "disable, verify, delete": each file was first made unavailable (renamed out of the
+build, or a block commented out), the gates were run, and only then was the code removed. What was
+deleted, and where the seams are:
+
+| Cut | What happened |
+|---|---|
+| `just zapret-dev-*` (13) + `zapret-pkg-*` (10), `zapret_env`/`proxy_env`/`zapret_cli_env` | removed; `just setup`'s hint now names `just zapret-ctr-setup` |
+| `scripts/stage-zapret-engine.sh` | deleted — it existed only for `zapret-pkg-*` |
+| `run-package.sh`/`.ps1` engine signposts | replaced with the container's story; `archive-release.py` keeps the ADR-0031 guard |
+| `engines/zapretd.rs`, `zapret::ctl`, `neko-platform::zapret_daemon` | deleted |
+| `host.rs` macOS arm | compiled out (`#[cfg(any())]`), the platform falls through to `pending`, whose refusal now says "retired (ADR-0044); the raw tier runs in a container exit" |
+| `coordinator.rs` `daemon_datapath_running`/`stop_orphan_daemon`/`remove_daemon_jobs`/`install_zapret_jobs`, `recovery.rs` `stop_raw_tier`, `capabilities::foreign_install` | macOS arms compiled out; the everywhere-arms are now the only arms |
+| `elevation.rs` `zapret_daemon_commands`/`zapretd_foreground_command`/`zapretd_guard_command` + their tests | block-commented out |
+| `nekotui zapret status` placement report, `ZapretService::macos_socket_path` | one line now: `placement container exit …` |
+| doc/manifest references to the removed recipes | `docs/release.md`, `docs/upstream-pinning.md`, `docs/zapret-dev-runbook.md` (DEPRECATED banner), `project.json`'s current-state fields, the two upstream manifests' headers |
+
+Gates, run before **and** after the deletions: `cargo fmt --all -- --check`,
+`cargo check --workspace --all-targets --locked` (warning-free), `cargo test --workspace --locked`
+(0 failed). `scripts/verify-static.py`: 79 checks pass; its one failure is pre-existing
+(`check_archive_hygiene` bans `.git`/`target`/`dist` inside any checkout, so it cannot pass where it
+is run).
+
+Still deprecated-but-kept (the "not sure enough to delete" set): the compiler's two host targets and
+the golden test, the Linux host engine, `capabilities::probe_all`, the Windows pin surface, and
+`ZapretPlacement` (threaded through the spawn signatures, now inert — `install_zapret_jobs` answers
+`Ok(())` everywhere).

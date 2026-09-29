@@ -76,8 +76,10 @@ pub mod capabilities;
 pub mod capture;
 pub mod carrier;
 pub mod compiler;
-#[cfg(unix)]
-pub mod ctl;
+// DEPRECATED (ADR-0044): the `zapretd` control-socket client. The macOS daemon path is off the
+// tree's active path; the file sits beside this as `ctl.rs.deprecated` until green, then goes.
+// #[cfg(unix)]
+// pub mod ctl;
 pub mod engines;
 pub mod exit;
 pub mod host;
@@ -98,8 +100,8 @@ pub use compiler::{
     CompileError, CompileTarget, CompiledArgv, CompiledToml, CompiledZapretConfig,
     IncompatibleField, compile,
 };
-#[cfg(unix)]
-pub use ctl::{ZapretCtlClient, ZapretdCaps, ZapretdStatus, ZapretdUse, ZapretdVersion};
+// #[cfg(unix)]
+// pub use ctl::{ZapretCtlClient, ZapretdCaps, ZapretdStatus, ZapretdUse, ZapretdVersion};
 pub use exit::{
     ARGV_FILE as EXIT_ARGV_FILE, ASSETS_DIR as EXIT_ASSETS_DIR,
     CONTAINER_SOCKS_PORT as EXIT_CONTAINER_PORT, ENGINE_CWD as EXIT_ENGINE_CWD, ExitBundle,

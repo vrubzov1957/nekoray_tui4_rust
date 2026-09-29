@@ -316,6 +316,7 @@ pub fn zapret_engine_run_command(
     ))
 }
 
+/* DEPRECATED (ADR-0044): the macOS `zapretd` daemon path, disabled as a block.
 /// Turns a [`DaemonStep`] plan into privileged invocations (handbook §12.3, ADR-0029).
 ///
 /// This is the counterpart of [`tun_command`] for the one operation that is genuinely one-shot
@@ -414,6 +415,8 @@ pub fn zapret_daemon_commands(
         "the system-daemon install path exists only on macOS",
     ))
 }
+
+*/
 
 /// The Linux branch of [`zapret_engine_run_command`], split out only to keep both functions inside
 /// the workspace's `too_many_lines` budget.
@@ -746,6 +749,8 @@ fn linux_tool(name: &str) -> Option<PathBuf> {
         })
 }
 
+/* DEPRECATED (ADR-0044): the `zapretd` foreground/guard embed commands, disabled as a block —
+/// the daemon they would spawn is off the tree's active path.
 /// The `sudo -n --` argv that runs `zapretd` in the **foreground** as an owned child.
 ///
 /// This is the embed half of the macOS lifecycle (D1, and §2.5 of
@@ -966,6 +971,8 @@ pub fn zapretd_guard_command(
     ))
 }
 
+#*/
+
 #[cfg(target_os = "macos")]
 fn start_macos_sudo_keepalive_once() {
     use std::sync::OnceLock;
@@ -1179,6 +1186,7 @@ mod linux_tests {
     }
 }
 
+/* DEPRECATED (ADR-0044): tests of the disabled daemon block above.
 #[cfg(all(test, target_os = "macos"))]
 mod macos_tests {
     use super::*;
@@ -1353,4 +1361,4 @@ mod macos_tests {
             assert_eq!(error.code, ErrorCode::InvalidArgument, "{purpose:?}");
         }
     }
-}
+*/

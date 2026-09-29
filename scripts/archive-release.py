@@ -5,8 +5,8 @@
 This script archives that directory as `dist/nekotui-<platform>.tar.gz` (or `.zip` for
 Windows) with `nekotui-<platform>` as the single top-level directory, which is exactly the
 layout the generated installers unpack. It refuses a bundle that carries the raw-tier zapret
-engine, which `just zapret-pkg-engines` / `just zapret-pkg-setup` may stage into the same directory
-for a local preflight run. The platform table below mirrors `PLATFORM_TARGETS` in
+engine, which a local preflight may stage into the same directory. The platform table below mirrors
+`PLATFORM_TARGETS` in
 `tools/xtask/src/main.rs`; `scripts/verify-static.py` fails when the two tables drift apart.
 """
 from __future__ import annotations
@@ -29,7 +29,7 @@ PLATFORMS = {
 # Members every bundle must carry. `scripts/install.sh` refuses a release missing any of the first
 # four, so an incomplete staging directory is rejected here instead of by end users.
 REQUIRED_MEMBERS = ("nekotui", "nekotuid", "bin/sing-box", "bin/xray")
-# Members no bundle may carry. `just zapret-pkg-engines` stages these for a local preflight
+# Members no bundle may carry. A local preflight may stage these for a local
 # run, and this script archives the directory verbatim, so a staging directory that still holds an
 # engine would publish it — the one act ADR-0031 exists to avoid. Missing is fine, present is not.
 RAW_TIER_MEMBERS = (
@@ -84,8 +84,8 @@ def refuse_redistributed_engine(source: Path) -> None:
         raise RuntimeError(
             f"{source} carries the raw-tier zapret engine ({', '.join(present)}); "
             "a staged engine is local only, because the engine is fetched at install time "
-            "and never redistributed (ADR-0031). Run `just zapret-pkg-teardown` to remove it, "
-            "or `just package` to re-stage the bundle without it, then archive again"
+            "and never redistributed (ADR-0031). Run `just package` to re-stage the bundle without "
+            "it, then archive again"
         )
 
 

@@ -1,5 +1,15 @@
 # Running the zapret raw tier on a development machine
 
+> **DEPRECATED (ADR-0044) — this runbook describes the retired host-engine track.** The raw tier's
+> main path is a **Linux container exit**: `just zapret-ctr-setup` prepares the ecosystem, the product
+> starts exits with `nekotui zapret exit up <strategy>` / `just zapret-ctr-exit-up`, and the probe
+> enters the exit (ADR-0046). The `just zapret-dev-*` recipes this document is built around were
+> removed with `scripts/stage-zapret-engine.sh`, the macOS `zapretd` path is off the tree, and the
+> Linux host `nfqws` survives only as the deprecated fallback `enable` takes when no container
+> runtime can serve. What still applies here: the catalog/import semantics and the §9.4 probe rules.
+> The living documents are `docs/architecture/zapret-container-router-handbook.md` and
+> `docs/architecture/zapret-ctr-checklist.md`.
+
 This is the procedure for driving the zapret subsystem end to end on a developer's own machine: fetch
 the engine, get strategies into a group, bring one up, prove it is up, probe it, and look at how the
 machine's traffic is being captured.

@@ -3,6 +3,12 @@ set -eu
 
 # Install the zapret raw tier for an existing NekoTUI installation.
 #
+# DEPRECATED (ADR-0044): the raw tier's main path is a **container exit** — its ecosystem is prepared
+# by `just zapret-ctr-setup` / `scripts/zapret-ctr.sh`, and no host engine is on the way to a running
+# strategy any more. This script stays published as the ADR-0031 release asset (the one-liner that
+# acquires engine bytes for a host install) and is kept in step with `upstream/*.toml`; do not build
+# anything new on it.
+#
 # Why this is a separate script and not part of install.sh (ADR-0031): the engine is not ours to
 # redistribute. bol-van/zapret — the Linux `nfqws` and Windows `winws` engine — ships no licence file
 # at all, so the bytes are downloaded here, from the copyright holder's own release, and never
@@ -71,7 +77,7 @@ platform="$os-$arch"
 #
 # The digests are the ones `upstream/zapret.toml` and `upstream/zapret-for-mac.toml` pin, and
 # `tools/xtask` asserts that agreement in `the_install_scripts_pin_exactly_what_the_manifests_pin`,
-# so this table cannot drift from the manifest the developer's `just zapret-dev-engines` uses.
+# so this table cannot drift from the manifest `tools/xtask`'s `zapret-engine` fetch uses.
 #
 # The member is named by *suffix* rather than by full path because the archive's top-level directory
 # carries its version (`zapret-v72.13/`), which changes with every upstream release.

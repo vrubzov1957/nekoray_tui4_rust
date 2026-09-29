@@ -133,7 +133,8 @@ fn read_manifest(path: &str) -> Result<Manifest> {
 /// Apple Silicon macOS host, `aarch64-apple-darwin`), and the container tier fetches the Linux build
 /// for the carrier's architecture (`aarch64-unknown-linux-gnu`). Both land in `<root>/bin/sing-box`,
 /// so with one root the second fetch silently replaces the first — and the visible symptom would be
-/// `just zapret-dev-run` starting a Linux binary, or the container running a Darwin one.
+/// a host-tier fetch overwriting the Linux binaries the container image was built from, or the
+/// container tier overwriting the host's own `sing-box`.
 ///
 /// One variable rather than a flag per command, and the per-tool stamp moves with it: a stamp that
 /// stayed behind would make the second root's cache look valid after the first root was refetched.
