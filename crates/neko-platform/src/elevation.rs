@@ -156,10 +156,11 @@ pub fn tun_command(
         }
         let sudo = PathBuf::from("/usr/bin/sudo");
         if sudo.is_file() {
-            let authorized = std::process::Command::new(&sudo)
-                .args(["-n", "-v"])
-                .status()
-                .is_ok_and(|status| status.success());
+            // Captured, never inherited: this probe is a *question* ("is there a live lease?"), and a
+            // question must not be able to write to the terminal the TUI is drawing on. A `sudo -n -v`
+            // on an expired lease answers `sudo: a password is required` on stderr.
+            let authorized = crate::process::run_quiet(&sudo, &["-n", "-v"])
+                .is_ok_and(|output| output.status.success());
             if authorized {
                 return Ok(ElevatedCommand {
                     program: sudo,
@@ -224,7 +225,11 @@ pub fn tun_command(
         }
         // Validation/prompt is done before spawning the sidecar. The helper is fixed text and is
         // stored below the private instance runtime directory; no user strings become shell text.
-        authorize_macos_sudo(runtime_dir, "start TUN")?;
+        //
+        // This is a *user action* (a TUN apply), so an interactive authorization is allowed here —
+        // unlike the background reconcile in `coordinator::sync_container_bypass`, which must never
+        // raise a dialog. See [`authorize_macos_sudo`] and ADR-0057.
+        authorize_macos_sudo(runtime_dir, "start TUN", Prompt::Allowed)?;
         return Ok(ElevatedCommand {
             program: sudo,
             args: vec![
@@ -350,7 +355,14 @@ pub fn helper_install_commands(runtime_dir: &Path) -> Result<Vec<ElevatedCommand
     let commands = helper_install_commands_for(&helper)?;
     // The prompt, after the argv is known to be buildable: asking for a password and *then*
     // discovering that `chmod` is missing would spend the authorization on nothing.
-    authorize_macos_sudo(runtime_dir, "install the privileged helper once")?;
+    //
+    // `Prompt::Allowed` and it is the one place where that is obviously right: this *is* the
+    // authorization, and the user asked for it by running the install.
+    authorize_macos_sudo(
+        runtime_dir,
+        "install the privileged helper once",
+        Prompt::Allowed,
+    )?;
     Ok(commands)
 }
 
@@ -453,6 +465,30 @@ pub struct TunBypassCommands {
     pub load: ElevatedCommand,
 }
 
+/// Whether a caller of a privileged command builder may raise an **interactive** authorization prompt.
+///
+/// # Why this is a parameter and not an assumption
+///
+/// Every privileged operation has exactly two kinds of caller, and they must be told apart or the
+/// product asks for a password it should not ask for:
+///
+/// * a **user action** — the user pressed a key, so a dialog is the correct answer to "I need root";
+/// * a **background reconcile** — the runtime's health tick noticed that the machine changed. It runs
+///   once a second, whether or not anyone is at the keyboard, and a dialog raised from there is a
+///   password prompt that appears *while nothing is being done*, which is exactly the reported defect.
+///
+/// The non-interactive caller may still spend an authorization that is **already live**: the setuid
+/// helper (ADR-0056) needs no prompt at all, and `sudo -n` succeeds while the lease is valid. What it
+/// may not do is open a dialog. When it cannot proceed it returns
+/// [`ErrorCode::TunAuthorizationRequired`], which the tick logs; the next user action asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Prompt {
+    /// A user action: an interactive authorization may be requested.
+    Allowed,
+    /// A background caller: spend a live authorization or fail, never prompt.
+    Never,
+}
+
 /// Builds the packet-filter commands for the container-router bypass (`ADR-0055`).
 ///
 /// # Why the anchor name is checked rather than trusted
@@ -470,15 +506,24 @@ pub struct TunBypassCommands {
 /// authorization is requested here rather than at the `pfctl` call because a `sudo -n` that fails
 /// would leave the rule unloaded with nothing but a log line to show for it.
 ///
+/// # `prompt`, and why the caller must pass it
+///
+/// The bypass is reconciled from two places with very different standing: the TUN apply, which the
+/// user caused, and the runtime health tick, which nothing caused. The tick must not be able to raise
+/// a dialog, so [`Prompt`] is a required argument rather than a default — a default would be a
+/// decision made once and silently inherited by whichever caller was added next.
+///
 /// # Errors
 ///
 /// [`ErrorCode::TunAuthorizationRequired`] when there is no `sudo` and no helper, or the
-/// authorization is refused; [`ErrorCode::UnsupportedEnvironment`] when there is no `pfctl`;
-/// [`ErrorCode::InvalidArgument`] for an anchor or a directory that cannot be turned into argv.
+/// authorization is refused (or absent while `prompt` is [`Prompt::Never`]);
+/// [`ErrorCode::UnsupportedEnvironment`] when there is no `pfctl`; [`ErrorCode::InvalidArgument`] for
+/// an anchor or a directory that cannot be turned into argv.
 #[cfg(target_os = "macos")]
 pub fn tun_bypass_commands(
     anchor: &str,
     runtime_dir: &Path,
+    prompt: Prompt,
 ) -> Result<TunBypassCommands, PublicError> {
     let pfctl = PathBuf::from("/sbin/pfctl");
     if !pfctl.is_file() {
@@ -543,7 +588,7 @@ pub fn tun_bypass_commands(
             "the container-router bypass needs /usr/bin/sudo or an installed privileged helper",
         ));
     }
-    authorize_macos_sudo(runtime_dir, "route the container traffic directly")?;
+    authorize_macos_sudo(runtime_dir, "route the container traffic directly", prompt)?;
     let pfctl = pfctl.display().to_string();
     Ok(TunBypassCommands {
         flush: command(
@@ -587,6 +632,7 @@ pub fn tun_bypass_commands(
 pub fn tun_bypass_commands(
     _anchor: &str,
     _runtime_dir: &Path,
+    _prompt: Prompt,
 ) -> Result<TunBypassCommands, PublicError> {
     Err(PublicError::new(
         ErrorCode::UnsupportedEnvironment,
@@ -1064,11 +1110,20 @@ fn grant_linux_capabilities(binary: &Path, role: CapabilityRole) -> Result<bool,
     ) else {
         return Ok(false);
     };
-    let status = std::process::Command::new(pkexec)
+    // `pkexec` is the one command here whose *purpose* is to talk to the user, and it is the reason
+    // this comment exists rather than a silent `.output()`. It is still captured: polkit's agent — the
+    // GUI one, or the text one `pkexec` falls back to — does not read the standard streams, it opens
+    // `/dev/tty` itself, so capturing them cannot take the prompt away while it does keep `pkexec`'s
+    // own diagnostics out of the frame the TUI is drawing on. That is the same rule the macOS path
+    // follows with `SUDO_ASKPASS` (ADR-0057): a prompt uses its own channel, never ours.
+    let output = std::process::Command::new(pkexec)
         .arg(setcap)
         .arg(role.capabilities())
         .arg(binary)
-        .status()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
         .map_err(|error| {
             PublicError::new(
                 ErrorCode::TunAuthorizationRequired,
@@ -1079,6 +1134,7 @@ fn grant_linux_capabilities(binary: &Path, role: CapabilityRole) -> Result<bool,
             )
             .detail(error.to_string())
         })?;
+    let status = output.status;
     if status.success() {
         if linux_capabilities_ready(binary, role) {
             return Ok(true);
@@ -1092,7 +1148,8 @@ fn grant_linux_capabilities(binary: &Path, role: CapabilityRole) -> Result<bool,
                 "{} capability authorization was cancelled or could not be launched",
                 role.noun()
             ),
-        ));
+        )
+        .detail(crate::process::stderr_text(&output)));
     }
     // Non-auth failures (for example an xattr-incompatible filesystem) deliberately fall back to
     // legacy per-launch elevation instead of making the role unusable.
@@ -1337,6 +1394,20 @@ pub fn zapretd_guard_command(
 
 #*/
 
+/// Keeps a live `sudo` lease alive for as long as this process runs.
+///
+/// # Why the probe is captured and not inherited
+///
+/// The lease is refreshed every sixty seconds for as long as the application lives, from a thread
+/// nothing in the interface knows about. When the lease is *not* live — `timestamp_timeout` reached, a
+/// policy that disables the timestamp, a `sudoers` rule that refuses `-v` — `sudo -n -v` answers
+/// `sudo: a password is required` on stderr. Inherited, that sentence was written into the TUI's
+/// alternate screen once a minute, forever, with no keystroke behind it: the reported "it randomly
+/// asks for a password in the background, and the interface breaks". Nothing about the refresh needs a
+/// terminal, so it is captured.
+///
+/// A failed refresh is deliberately ignored: it is the *probe* inside [`authorize_macos_sudo`] that
+/// decides whether an authorization is needed, and it re-reads the lease every time.
 #[cfg(target_os = "macos")]
 fn start_macos_sudo_keepalive_once() {
     use std::sync::OnceLock;
@@ -1347,17 +1418,43 @@ fn start_macos_sudo_keepalive_once() {
             .spawn(|| {
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(60));
-                    let _ = std::process::Command::new("/usr/bin/sudo")
-                        .args(["-n", "-v"])
-                        .status();
+                    let _ = crate::process::run_quiet_at("/usr/bin/sudo", &["-n", "-v"]);
                 }
             });
     });
 }
 
+/// Ensure a live `sudo` lease, asking for the password only when `prompt` allows it.
+///
+/// # `prompt`, and the defect it closes
+///
+/// The lease is per-tty and expires, so every caller that needs root has to ask the same question:
+/// "is there a live lease?". The answer is a `sudo -n -v` probe, and when the answer is *no* the
+/// caller either opens the askpass dialog or reports that authorization is required. Which of the two
+/// is correct depends entirely on **who is asking**:
+///
+/// * a user action (the TUN apply, the helper install) — the dialog is right;
+/// * the runtime health tick reconciling the container-router bypass — the dialog is wrong, because it
+///   appears while the user is doing nothing at all, and the only thing that changed was that a
+///   container started or stopped somewhere else on the machine.
+///
+/// So the interactive branch is not a fallback that happens to be reached; it is gated. With
+/// [`Prompt::Never`] the function returns [`ErrorCode::TunAuthorizationRequired`] instead, which the
+/// tick logs and the next user action resolves. That is what makes "one request, and it is the one the
+/// user caused" true rather than aspirational.
+///
+/// # Errors
+///
+/// [`ErrorCode::InvalidArgument`] when `purpose` is not safe to embed in the askpass script,
+/// [`ErrorCode::TunAuthorizationRequired`] when the authorization is refused, cancelled, or not
+/// allowed by `prompt`, and [`ErrorCode::IoError`] for the askpass file.
 #[cfg(target_os = "macos")]
-fn authorize_macos_sudo(runtime_dir: &Path, purpose: &str) -> Result<(), PublicError> {
-    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+fn authorize_macos_sudo(
+    runtime_dir: &Path,
+    purpose: &str,
+    prompt: Prompt,
+) -> Result<(), PublicError> {
+    use std::{fs, os::unix::fs::PermissionsExt};
     // `purpose` becomes text inside the single-quoted `osascript` argument below, so a quote or a
     // backslash in it would end the argument early and turn a fixed helper into a composed script.
     // Every caller passes a constant, and this check is what keeps that true if one ever does not.
@@ -1368,13 +1465,20 @@ fn authorize_macos_sudo(runtime_dir: &Path, purpose: &str) -> Result<(), PublicE
         ));
     }
     let sudo = "/usr/bin/sudo";
-    if Command::new(sudo)
-        .args(["-n", "-v"])
-        .status()
-        .is_ok_and(|s| s.success())
+    if crate::process::run_quiet_at(sudo, &["-n", "-v"]).is_ok_and(|output| output.status.success())
     {
         start_macos_sudo_keepalive_once();
         return Ok(());
+    }
+    if prompt == Prompt::Never {
+        return Err(PublicError::new(
+            ErrorCode::TunAuthorizationRequired,
+            "a live authorization is required to route the container traffic directly",
+        )
+        .detail(
+            "this is a background reconcile and it does not ask for a password; the next TUN apply \
+             (or `nekotui helper install`) will request the one authorization",
+        ));
     }
     fs::create_dir_all(runtime_dir).map_err(io_error)?;
     fs::set_permissions(runtime_dir, fs::Permissions::from_mode(0o700)).map_err(io_error)?;
@@ -1389,13 +1493,20 @@ fn authorize_macos_sudo(runtime_dir: &Path, purpose: &str) -> Result<(), PublicE
     // executed — a sandbox, a hardened profile, a broken install — accumulated a copy of the script on
     // every attempt. It is a `0700` file in a `0700` directory, so this was never a hole, but a
     // directory that grows a file per failed run is a directory whose contents stop meaning anything.
-    let status = Command::new(sudo)
+    //
+    // The password itself never touches the standard streams: the dialog is `osascript`, which is what
+    // `SUDO_ASKPASS` exists for. Capturing stdout/stderr therefore costs the prompt nothing — and it
+    // buys that a denied authorization cannot scribble `sudo:` diagnostics into the frame.
+    let status = std::process::Command::new(sudo)
         .args(["-A", "-v"])
         .env("SUDO_ASKPASS", &askpass)
-        .status();
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output();
     let _ = fs::remove_file(&askpass);
     let status = status.map_err(io_error)?;
-    if status.success() {
+    if status.status.success() {
         start_macos_sudo_keepalive_once();
         Ok(())
     } else {

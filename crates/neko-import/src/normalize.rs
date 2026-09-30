@@ -213,8 +213,30 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
                         .map(|value| value.trim().to_owned())
                         .filter(|value| !value.is_empty());
                     v.plugin_opts = explicit_opts.or(inline_opts);
-                    v.plugin = Some(plugin.clone());
-                    if !known_sing_box_shadowsocks_plugin(&plugin) {
+                    // The *stored* plugin is the canonical name, so the compiler downstream never has
+                    // to know that `simple-obfs` and `obfs-local` are the same binary. The *reported*
+                    // name is the original, because a message about a plugin has to quote the spelling
+                    // the link used or the user cannot find it in their own subscription.
+                    if let Some(canonical) = neko_domain::canonical_sip003_plugin(&plugin) {
+                        v.plugin = Some(canonical.to_owned());
+                        if matches!(
+                            v.method.as_str(),
+                            "chacha20-poly1305" | "xchacha20-poly1305"
+                        ) {
+                            compatibility = RuntimeCompatibility::Unsupported {
+                                reason_code: "shadowsocks_sip003_backend_conflict".into(),
+                                message: format!(
+                                    "SIP003 plugin '{plugin}' is supported by sing-box, but cipher '{}' currently requires the Xray sidecar and Xray cannot represent SIP003 plugin options losslessly",
+                                    v.method
+                                ),
+                            };
+                            warnings.push(warn(
+                                "shadowsocks_plugin_backend_conflict",
+                                "Shadowsocks plugin and cipher require different runtime backends; server was preserved but marked runtime-incompatible",
+                            ));
+                        }
+                    } else {
+                        v.plugin = Some(plugin.clone());
                         compatibility = RuntimeCompatibility::Unsupported {
                             reason_code: "shadowsocks_sip003_plugin".into(),
                             message: format!(
@@ -224,21 +246,6 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
                         warnings.push(warn(
                             "unsupported_shadowsocks_plugin",
                             "unknown Shadowsocks SIP003 plugin was preserved for export but marked runtime-incompatible",
-                        ));
-                    } else if matches!(
-                        v.method.as_str(),
-                        "chacha20-poly1305" | "xchacha20-poly1305"
-                    ) {
-                        compatibility = RuntimeCompatibility::Unsupported {
-                            reason_code: "shadowsocks_sip003_backend_conflict".into(),
-                            message: format!(
-                                "SIP003 plugin '{plugin}' is supported by sing-box, but cipher '{}' currently requires the Xray sidecar and Xray cannot represent SIP003 plugin options losslessly",
-                                v.method
-                            ),
-                        };
-                        warnings.push(warn(
-                            "shadowsocks_plugin_backend_conflict",
-                            "Shadowsocks plugin and cipher require different runtime backends; server was preserved but marked runtime-incompatible",
                         ));
                     }
                 }
@@ -604,11 +611,38 @@ fn tls_server_name_has_port(value: &str) -> bool {
         .is_some_and(|(host, port)| !host.contains(':') && port.parse::<u16>().is_ok())
 }
 
+/// Split a SIP003 `plugin` value into its name and its options.
+///
+/// # The double-encoded value, which is the defect this handles
+///
+/// A SIP003 plugin value is `name;k=v;k=v`. Share links percent-encode it, and `parse_ss` decodes the
+/// query value once before splitting — which is correct for the ordinary case. A **subscription** that
+/// re-encodes a whole share link, though, produces a value that was encoded *twice*: after one decode
+/// the separators are still `%3b`, so the split finds no `;` at all, the entire option string becomes
+/// the plugin *name*, and the name is then rejected — which is how an ordinary `v2ray-plugin` server
+/// came to be reported as
+/// `SIP003 plugin 'v2ray-plugin%3bmode%3dwebsocket%3bpath%3d…' is not supported`.
+///
+/// The decode is applied **only when it is what introduces the separator**. A value that already has
+/// its `;` is left exactly as it arrived, so an option string that legitimately contains a `%xx`
+/// escape — `path=/a%20b` — is never rewritten into something else. That precision is the point: an
+/// unconditional decode would be right about the defect and quietly wrong about the ordinary case.
 fn split_shadowsocks_plugin(value: &str) -> (String, Option<String>) {
     let value = value.trim();
     if value.is_empty() {
         return (String::new(), None);
     }
+    let decoded;
+    let value = if value.contains(';') {
+        value
+    } else {
+        decoded = percent_decode(value);
+        if decoded.contains(';') {
+            decoded.as_str()
+        } else {
+            value
+        }
+    };
     let (plugin, options) = value
         .split_once(';')
         .map_or((value, None), |(plugin, options)| (plugin, Some(options)));
@@ -620,11 +654,14 @@ fn split_shadowsocks_plugin(value: &str) -> (String, Option<String>) {
     (plugin, options)
 }
 
-fn known_sing_box_shadowsocks_plugin(plugin: &str) -> bool {
-    matches!(
-        plugin.trim().to_ascii_lowercase().as_str(),
-        "obfs-local" | "v2ray-plugin"
-    )
+/// Percent-decode a plugin value, lossily, the way `parse_ss` decodes the rest of a URI.
+///
+/// Lossy on purpose: an escape that is not valid UTF-8 is a malformed link, and the replacement
+/// character keeps the rest of the value usable instead of failing an import over one byte.
+fn percent_decode(value: &str) -> String {
+    percent_encoding::percent_decode_str(value)
+        .decode_utf8_lossy()
+        .into_owned()
 }
 
 fn known_shadowsocks_method(method: &str) -> bool {
@@ -859,6 +896,79 @@ mod tests {
             RuntimeCompatibility::Unsupported { ref reason_code, .. }
                 if reason_code == "shadowsocks_sip003_plugin"
         ));
+    }
+
+    /// The reported link: `plugin=simple-obfs;obfs=http;obfs-host=…`.
+    ///
+    /// `simple-obfs` is the *project* whose SIP003 executable is `obfs-local`, so this is an ordinary
+    /// server — and it was being reported as `sing-box • unsupported • shadowsocks_sip003_plugin`,
+    /// which is a claim about the runtime made on the strength of a spelling.
+    #[test]
+    fn a_simple_obfs_alias_is_translated_rather_than_rejected() {
+        for alias in ["simple-obfs", "Simple-Obfs", "obfs", "obfs-local"] {
+            let mapped = normalize_for_sing_box(
+                "ss",
+                ss_spec(
+                    "aes-128-gcm",
+                    Some(&format!("{alias};obfs=http;obfs-host=cdn.example")),
+                    None,
+                ),
+            )
+            .expect("normalize alias");
+            assert!(
+                matches!(mapped.compatibility, RuntimeCompatibility::Supported),
+                "{alias} must be runnable, not reported as unsupported"
+            );
+            let ServerSpec::Shadowsocks(spec) = mapped.spec else {
+                panic!("expected Shadowsocks");
+            };
+            assert_eq!(
+                spec.plugin.as_deref(),
+                Some("obfs-local"),
+                "{alias} is the same binary and must be stored under its SIP003 name"
+            );
+            assert_eq!(
+                spec.plugin_opts.as_deref(),
+                Some("obfs=http;obfs-host=cdn.example")
+            );
+        }
+    }
+
+    /// The other half of the report: a value that is percent-encoded **twice**, so its separators are
+    /// still `%3b` after the one decode `parse_ss` performs. Without the second decode the whole option
+    /// string became the plugin name and the server was rejected.
+    #[test]
+    fn a_double_encoded_sip003_value_is_split_after_decoding() {
+        let mapped = normalize_for_sing_box(
+            "ss",
+            ss_spec(
+                "aes-128-gcm",
+                Some("v2ray-plugin%3bmode%3dwebsocket%3bpath%3d%2Fws%3bhost%3Dcdn.example%3btls"),
+                None,
+            ),
+        )
+        .expect("normalize double-encoded value");
+        assert!(matches!(
+            mapped.compatibility,
+            RuntimeCompatibility::Supported
+        ));
+        let ServerSpec::Shadowsocks(spec) = mapped.spec else {
+            panic!("expected Shadowsocks");
+        };
+        assert_eq!(spec.plugin.as_deref(), Some("v2ray-plugin"));
+        assert_eq!(
+            spec.plugin_opts.as_deref(),
+            Some("mode=websocket;path=/ws;host=cdn.example;tls")
+        );
+    }
+
+    /// The precision that keeps the fix from being a new bug: an option value that legitimately
+    /// contains a `%xx` escape is not decoded, because the value already has its `;` separator.
+    #[test]
+    fn an_ordinary_option_escape_is_left_alone() {
+        let (plugin, opts) = split_shadowsocks_plugin("obfs-local;obfs=http;obfs-host=a%2Fb");
+        assert_eq!(plugin, "obfs-local");
+        assert_eq!(opts.as_deref(), Some("obfs=http;obfs-host=a%2Fb"));
     }
 
     #[test]

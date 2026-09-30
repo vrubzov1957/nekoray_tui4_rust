@@ -98,17 +98,20 @@ fn gsettings_get(schema: &str, key: &str) -> Result<String, PublicError> {
 
 #[cfg(target_os = "linux")]
 fn gsettings_set(schema: &str, key: &str, value: &str) -> Result<(), PublicError> {
-    let status = std::process::Command::new(gsettings_path()?)
-        .args(["set", schema, key, value])
-        .status()
-        .map_err(io_error)?;
-    if status.success() {
+    // Captured rather than inherited: `gsettings` writes GTK warnings to stderr, and the system-proxy
+    // toggle is a keystroke in the TUI.
+    let output = crate::process::run_quiet_at(gsettings_path()?, &["set", schema, key, value])
+        .map_err(|error| {
+            PublicError::new(ErrorCode::IoError, "failed to run gsettings").detail(error.message)
+        })?;
+    if output.status.success() {
         Ok(())
     } else {
         Err(PublicError::new(
             ErrorCode::UnsupportedEnvironment,
             "failed to update GNOME system proxy",
-        ))
+        )
+        .detail(crate::process::stderr_text(&output)))
     }
 }
 

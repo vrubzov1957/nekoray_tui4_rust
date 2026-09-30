@@ -10,7 +10,7 @@ use crate::{
     subscription_service,
     zapret::{
         ZapretArmOutcome, ZapretCatalog, ZapretEnableOutcome, ZapretExit, ZapretExitStatus,
-        ZapretExitTarget, ZapretService, ZapretSweepStep,
+        ZapretExitTarget, ZapretService, ZapretSweepStep, runtime_port_holder,
     },
 };
 use futures_util::{StreamExt, stream};
@@ -27,7 +27,7 @@ use neko_domain::{
 };
 use neko_import::{preview_text, source::SourceLimits};
 use neko_platform::{AppConfig, AppPaths, NativeSystemProxy, ProxySnapshot, SystemProxyBackend};
-use neko_runtime::{RuntimeHandle, ServerTestMode};
+use neko_runtime::{RuntimeHandle, ServerTestMode, ports};
 use neko_store::{DbHandle, StoredServer, SystemProxyPersistedState};
 use sha2::{Digest, Sha256};
 use std::{
@@ -1419,6 +1419,11 @@ impl AppService {
                 if let Some(pos) = conns.iter().position(|c| c.socks_port == Some(target)) {
                     conns.remove(pos);
                 }
+                // The slot has two possible occupants and only one of them was ever released here.
+                // A *connection* on the port is removed by the line above; a **zapret exit** publishing
+                // on it is this product's own container, and it is released here so that "put this
+                // server on slot n" means the same thing whichever writer holds the slot.
+                self.release_aux_exit(target).await?;
                 if was_primary {
                     let promote = conns
                         .iter()
@@ -1487,6 +1492,67 @@ impl AppService {
             connections: conns,
         };
         self.apply_runtime(desired, profile).await
+    }
+
+    /// Free an AUX slot a zapret exit is publishing on, because a connection is about to take it.
+    ///
+    /// # Why the two writers have to displace each other
+    ///
+    /// Slot `208n` is one resource with two kinds of occupant (`ADR-0047`): a SOCKS listener the
+    /// runtime serves, or a container exit this product published. `shift+<n>` on a server row means
+    /// "put this server on slot n", and only the first kind could be displaced — the pinned path
+    /// removed a *connection* that held the port and had no idea a container could. So with an exit on
+    /// 2081 the key answered `PortBusy: port 2081 is busy by a foreign process` and did nothing, while
+    /// the port was not foreign at all: it was this product's own exit, and the user had asked for it.
+    ///
+    /// # The order, and the one case that is refused
+    ///
+    /// The exit is stopped **before** the plan is applied, so the port is released rather than raced
+    /// for. A **probe** exit is not displaced: it is a measurement's instrument rather than a channel,
+    /// and stopping it would silently end a test the user is running — so it is refused by name, and
+    /// the message says the truthful thing, which is that the slot frees itself.
+    ///
+    /// # Why the container layer is asked only when it has to be
+    ///
+    /// An empty slot is the common case, and these are keystrokes: a bind probe answers "free" without
+    /// spawning a container listing. The listing happens only when the port is genuinely held.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::Conflict`] when the holder is a running probe, and whatever
+    /// [`ZapretService::exit_status`] or [`ZapretService::exit_down`] report. A port held by a
+    /// **foreign** process is not an error here: nothing of ours is on it, and the plan's own port
+    /// validation is what names that case.
+    async fn release_aux_exit(&self, port: u16) -> Result<(), PublicError> {
+        if ports::is_free(port) {
+            return Ok(());
+        }
+        let status = self.zapret_service()?.exit_status().await?;
+        let Some(row) = status
+            .exits
+            .iter()
+            .find(|row| row.host_port == Some(port) && row.running)
+        else {
+            return Ok(());
+        };
+        let Some(strategy) = row.strategy.clone() else {
+            return Ok(());
+        };
+        if row.probe {
+            return Err(PublicError::new(
+                ErrorCode::Conflict,
+                format!("AUX slot {port} is measuring {strategy}"),
+            )
+            .detail(
+                "a strategy test publishes its probe from the same AUX pool, so the slot is busy \
+                 until the test finishes; moving the probe would re-point a measurement that is \
+                 already running",
+            ));
+        }
+        self.zapret_service()?
+            .exit_down(&ZapretExitTarget::Strategy(strategy))
+            .await?;
+        Ok(())
     }
 
     pub async fn toggle_lan(&self, server_id: ServerId) -> Result<RuntimeSnapshot, PublicError> {
@@ -3766,16 +3832,45 @@ impl AppService {
     /// The TUI's `shift+<n>` reaches this: the digit names a slot, [`zapret::exit_slot_port`] turns it
     /// into a port, and the port is passed through here so the caller never spells a port range out.
     ///
+    /// # The slot is freed first, whichever writer holds it
+    ///
+    /// One pool has two writers (`ADR-0047`), so the slot a digit names may be occupied by a SOCKS
+    /// connection rather than by another exit. `ZapretService` cannot move a connection — the desired
+    /// runtime belongs to this service — so it can only refuse, and it does
+    /// ([`ZapretService::exit_up`]). The displacement therefore happens here, and it is the exact
+    /// mirror of what [`Self::toggle_aux`] does for an exit on the slot: the occupant leaves, then the
+    /// new one starts. "Slot 3 is the third AUX channel" is then true for both keys, which is what
+    /// makes the pool one pool from the user's side rather than only in the allocation code.
+    ///
+    /// The post-condition is checked rather than assumed: if the slot is still held after the release
+    /// the call fails with a message naming the holder, instead of proceeding into the refusal in
+    /// `exit_up` and reporting a collision one layer away from its cause.
+    ///
     /// # Errors
     ///
     /// As [`Self::zapret_enable`], plus [`ErrorCode::InvalidArgument`] when `port` is outside the exit
     /// range — which is a real refusal rather than a formality, because the range abuts two others the
-    /// product also owns.
+    /// product also owns — and [`ErrorCode::RuntimeConflict`] when the slot cannot be freed.
     pub async fn zapret_enable_at(
         &self,
         selector: &str,
         port: Option<u16>,
     ) -> Result<ZapretEnableOutcome, PublicError> {
+        if let Some(port) = port
+            && let Some(holder) = runtime_port_holder(Some(&self.inner.runtime), port)
+        {
+            self.toggle_aux(holder, Some(port)).await?;
+            if let Some(still) = runtime_port_holder(Some(&self.inner.runtime), port) {
+                return Err(PublicError::new(
+                    ErrorCode::RuntimeConflict,
+                    format!("AUX slot {port} is still served by a SOCKS connection"),
+                )
+                .detail(format!(
+                    "server {still} could not be taken off the slot, so an exit published there \
+                     would collide with it"
+                )));
+            }
+        }
         self.zapret_service()?.enable_at(selector, port).await
     }
 

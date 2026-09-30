@@ -2,6 +2,7 @@ use neko_domain::{ErrorCode, PublicError, RuntimeSlot};
 use neko_platform::{AppPaths, ProcessIdentity};
 use std::{
     path::{Path, PathBuf},
+    process::Stdio,
     time::Duration,
 };
 
@@ -235,11 +236,23 @@ async fn stop_exact_process(
 #[cfg(unix)]
 async fn send_signal(pid: u32, signal: &str, privileged: bool) -> Result<(), PublicError> {
     let pid_text = pid.to_string();
+    // Null stdio on both branches: a recovery signal is sent from the runtime's own background
+    // reconciliation, and `sudo -n /bin/kill` on an expired lease would otherwise write
+    // `sudo: a password is required` into whatever terminal the process happens to hold — which in
+    // embedded mode is the TUI's alternate screen. The status is the whole answer here.
     let status = if privileged {
-        privileged_kill_command(signal, &pid_text).status().await
+        let mut command = privileged_kill_command(signal, &pid_text);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command.status().await
     } else {
         tokio::process::Command::new("/bin/kill")
             .args([signal, &pid_text])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status()
             .await
     }

@@ -529,8 +529,15 @@ def check_architecture_constants() -> None:
         ),
         (
             "Shadowsocks SIP003 support is lossless for sing-box whitelist and fail-closed otherwise",
-            "known_sing_box_shadowsocks_plugin" in normalize
-            and '"obfs-local" | "v2ray-plugin"' in normalize
+            # The alias table has ONE home (`neko-domain`), because the importer and the compiler must
+            # agree on it; a second copy is a second answer whose failure mode is a server the importer
+            # accepts and the compiler rejects, or the reverse (ADR-0061). The three alias arms are
+            # asserted literally so a spelling silently dropped from the whitelist fails the gate.
+            "canonical_sip003_plugin" in domain_server
+            and '"obfs-local" | "simple-obfs" | "obfs" => Some("obfs-local")' in domain_server
+            and '"v2ray-plugin" => Some("v2ray-plugin")' in domain_server
+            and "neko_domain::canonical_sip003_plugin" in normalize
+            and "neko_domain::canonical_sip003_plugin" in compiler
             and 'reason_code: "shadowsocks_sip003_plugin"' in normalize
             and 'reason_code: "shadowsocks_sip003_backend_conflict"' in normalize
             and "clash_shadowsocks_plugin_opts" in read("crates/neko-import/src/structured.rs")

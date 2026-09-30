@@ -65,10 +65,8 @@ impl ProcessIdentity {
         {
             // Windows native process-start identity lives in the TUN helper boundary; for the normal owner lock,
             // PID plus executable lifetime marker is conservatively represented by pid until native smoke hardening.
-            let alive = std::process::Command::new("cmd.exe")
-                .args(["/C", "exit", "0"])
-                .status()
-                .is_ok();
+            // Captured rather than inherited: this runs on the owner-lock path, which the TUI walks.
+            let alive = crate::process::run_quiet_at("cmd.exe", &["/C", "exit", "0"]).is_ok();
             return Ok(alive.then(|| ProcessInstance {
                 pid,
                 start_id: format!("pid:{pid}"),

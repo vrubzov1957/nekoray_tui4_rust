@@ -17,7 +17,7 @@ use neko_domain::{
     RuntimeSnapshot, RuntimeStatus, ServerId, ServerSpec, SlotStates, SplitRule,
     ZapretEngineSnapshot, ZapretEngineStatus, ZapretStrategyId,
 };
-use neko_platform::AppPaths;
+use neko_platform::{AppPaths, elevation};
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -343,7 +343,14 @@ impl RuntimeManager {
                         // when the connection it bridges is gone — so the bypass is reconciled after
                         // it, not only where the plan is applied. The call is a no-op until something
                         // it watches has changed; see `sync_container_bypass`.
-                        if let Err(error) = sync_container_bypass(tun.is_some(), &paths) {
+                        //
+                        // `Prompt::Never`: this is the health tick, it runs whether or not anyone is at
+                        // the keyboard, and it must not be able to raise a password dialog. A live
+                        // authorization (the setuid helper, or a valid `sudo` lease) is still spent;
+                        // without one the failure is logged and the next TUN apply asks.
+                        if let Err(error) =
+                            sync_container_bypass(tun.is_some(), elevation::Prompt::Never, &paths)
+                        {
                             tracing::warn!(code=?error.code, message=%error.message, "the container-router bypass is not in force");
                         }
                     }
@@ -1322,8 +1329,11 @@ async fn apply(
     // before the snapshot that reports the TUN as ready goes out. A failure is logged and not
     // returned: the TUN the user asked for is up and working, and the cost of a missing rule is an
     // exit whose traffic takes the tunnel — the behaviour before `ADR-0055` — not a broken tunnel.
+    //
+    // `Prompt::Allowed`: this is the TUN apply the user asked for, so it is the one place that may ask
+    // for the authorization (ADR-0057). Every other caller of `sync_container_bypass` is background.
     if tun_error.is_none()
-        && let Err(error) = sync_container_bypass(tun.is_some(), &paths)
+        && let Err(error) = sync_container_bypass(tun.is_some(), elevation::Prompt::Allowed, &paths)
     {
         tracing::warn!(code=?error.code, message=%error.message, "the container-router bypass is not in force");
     }
@@ -1493,6 +1503,33 @@ fn preserve_role_ports(desired: &mut DesiredRuntime, current: &RuntimeSnapshot) 
     }
 }
 
+/// How many ports above the primary's the AUX search may walk.
+///
+/// # Why it is bounded, and why by this number
+///
+/// The runtime's SOCKS listeners and the zapret exits publish from **one pool** (ADR-0047): with the
+/// default `socks_port` of 2080 the exits take `2081..=2095`, and an AUX connection takes the same
+/// numbers, so `2083` means "AUX channel 3" whether a VPN server or a strategy is behind it.
+///
+/// That makes the pool a namespace with two writers, and a writer that can leave the namespace is a
+/// writer the other one cannot reserve against. The search used to walk **128** ports upward, which
+/// meant the runtime could place an AUX on 2096 or 2200 — outside the range the exit allocator knows
+/// about — and, worse, that the two writers could be *racing* for the same number without either
+/// being able to see the other's plan. The bound is the exit side's own span, taken from it rather
+/// than written as a literal so the two cannot drift.
+///
+/// A full pool is now reported as [`ErrorCode::PortBusy`] instead of being escaped, which is the
+/// honest answer: the pool holds fifteen AUX channels because the runtime model holds fifteen AUX
+/// connections, and an installation that has filled it has filled it.
+const AUX_POOL_SPAN: u16 = crate::zapret::exit::HOST_PORT_SPAN;
+
+/// How far the **primary** search may walk, which is a different question from [`AUX_POOL_SPAN`].
+///
+/// The primary is not an AUX channel: it has no slot number, nothing publishes over it, and its port
+/// is the one the user configured. The walk exists only to step over a port something else holds, so
+/// it stays wide.
+const PRIMARY_PORT_SPAN: u16 = 128;
+
 fn assign_missing_ports(
     desired: &mut DesiredRuntime,
     current: &RuntimeSnapshot,
@@ -1513,7 +1550,7 @@ fn assign_missing_ports(
         .filter_map(|c| c.socks_port)
         .collect::<HashSet<_>>();
     if desired.connections[0].socks_port.is_none() {
-        let port = find_available_port(preferred, &owned, &used)?;
+        let port = find_available_port(preferred, PRIMARY_PORT_SPAN, &owned, &used)?;
         desired.connections[0].socks_port = Some(port);
         used.insert(port);
     }
@@ -1522,7 +1559,8 @@ fn assign_missing_ports(
         if conn.socks_port.is_some() {
             continue;
         }
-        let port = find_available_port(primary_port.saturating_add(1), &owned, &used)?;
+        let port =
+            find_available_port(primary_port.saturating_add(1), AUX_POOL_SPAN, &owned, &used)?;
         conn.socks_port = Some(port);
         used.insert(port);
     }
@@ -1531,10 +1569,11 @@ fn assign_missing_ports(
 
 fn find_available_port(
     start: u16,
+    span: u16,
     owned: &HashSet<u16>,
     used: &HashSet<u16>,
 ) -> Result<u16, PublicError> {
-    for delta in 0..=127u16 {
+    for delta in 0..=span {
         if let Some(port) = start.checked_add(delta) {
             if used.contains(&port) {
                 continue;
@@ -1689,12 +1728,39 @@ static BYPASS_WATCH: std::sync::Mutex<BypassWatch> = std::sync::Mutex::new(Bypas
 /// the rule is written. Without that guard a TUN whose runtime never starts would run `pfctl` twice a
 /// second for as long as it was up.
 ///
+/// # The decision comes before the authorization (ADR-0057)
+///
+/// Building the commands is what spends an authorization, so nothing may be built until the answer is
+/// known to be "there is work". Two cases have no work and used to build anyway:
+///
+/// * **no TUN and no rule of ours in the kernel** — there is nothing to clear. This is the state of
+///   every machine that never enabled a TUN, and it is the state this function is asked about from the
+///   health tick every second. Building commands there asked for an administrator password to run a
+///   `pfctl -F` over an anchor that was already empty.
+/// * **a TUN with no container router to keep out of it** — `packet_filter_document()` is `None`, so
+///   there is no document to load. The old order built the commands first, authorized, and *then*
+///   discovered there was nothing to write.
+///
+/// Both now return having recorded the watch, which is what stops the next tick from asking again.
+///
+/// # `prompt`
+///
+/// The bypass is reconciled from the TUN apply, which the user caused, and from the health tick, which
+/// nothing caused. Only the first may raise a password dialog; the tick passes [`Prompt::Never`] and
+/// fails with [`ErrorCode::TunAuthorizationRequired`] instead, which the caller logs. That is the
+/// difference between "one request" and "a request that appears while nothing is happening".
+///
 /// # Errors
 ///
-/// Whatever the packet filter reports. The caller logs it and carries on: a rule that could not be
-/// installed means a tunnel-captured exit, which is the behaviour this product had before any of this
-/// and is strictly better than refusing to run the TUN the user asked for.
-fn sync_container_bypass(tun_running: bool, paths: &AppPaths) -> Result<(), PublicError> {
+/// Whatever the packet filter reports, and [`ErrorCode::TunAuthorizationRequired`] when a
+/// non-interactive caller has no live authorization. The caller logs it and carries on: a rule that
+/// could not be installed means a tunnel-captured exit, which is the behaviour this product had before
+/// any of this and is strictly better than refusing to run the TUN the user asked for.
+fn sync_container_bypass(
+    tun_running: bool,
+    prompt: neko_platform::elevation::Prompt,
+    paths: &AppPaths,
+) -> Result<(), PublicError> {
     use crate::singbox::bypass;
     if bypass::mechanism() != bypass::BypassMechanism::PacketFilterRoute {
         return Ok(());
@@ -1713,23 +1779,24 @@ fn sync_container_bypass(tun_running: bool, paths: &AppPaths) -> Result<(), Publ
         }
     }
 
-    let commands =
-        neko_platform::elevation::tun_bypass_commands(bypass::ANCHOR, &paths.runtime_dir)?;
-    if !tun_running {
-        // Nothing to route: the anchor is cleared even if this process does not believe it installed
-        // one, because the belief is about *this* run and the anchor outlives it. A rule left behind
-        // would keep the machine's container traffic off its own TUN after the TUN is gone, which is
-        // invisible until someone notices their containers are not using the tunnel they started.
-        run_step(&commands.flush, "clear the container-router bypass")?;
-        bypass::set_packet_filter_installed(false);
+    // What, if anything, has to happen — decided before a single command is built, because building
+    // one is what asks for the authorization.
+    let clear = !tun_running && bypass::packet_filter_installed();
+    let document = if tun_running {
+        bypass::packet_filter_document()
     } else {
-        let Some(document) = bypass::packet_filter_document() else {
-            // A TUN with no container router to keep out of it. Not an error and deliberately not
-            // recorded in the watch: the answer is "nothing to do *yet*", and the retry that matters
-            // is the one that runs when the runtime appears — which the router set in the watch is
-            // exactly what detects.
-            return Ok(());
-        };
+        None
+    };
+    if !clear && document.is_none() {
+        // Nothing to do, and that is an answer worth remembering: recording the watch here is what
+        // makes this a no-op the next time rather than a question asked once a second.
+        record_bypass_watch(tun_running, routers);
+        return Ok(());
+    }
+
+    let commands =
+        neko_platform::elevation::tun_bypass_commands(bypass::ANCHOR, &paths.runtime_dir, prompt)?;
+    if let Some(document) = document {
         std::fs::write(&commands.document, &document).map_err(|error| {
             PublicError::new(
                 ErrorCode::IoError,
@@ -1743,43 +1810,53 @@ fn sync_container_bypass(tun_running: bool, paths: &AppPaths) -> Result<(), Publ
         run_step(&commands.flush, "clear the container-router bypass")?;
         run_step(&commands.load, "install the container-router bypass")?;
         bypass::set_packet_filter_installed(true);
+    } else {
+        // `clear`: the anchor is cleared even if this process does not believe it installed one,
+        // because the belief is about *this* run and the anchor outlives it. A rule left behind would
+        // keep the machine's container traffic off its own TUN after the TUN is gone, which is
+        // invisible until someone notices their containers are not using the tunnel they started.
+        run_step(&commands.flush, "clear the container-router bypass")?;
+        bypass::set_packet_filter_installed(false);
     }
 
     // Recorded only after the work succeeded, so a step that failed is asked again by the next caller
     // rather than being remembered as done. `stop_all` relies on this: it reconciles after the TUN is
     // down, and it must still try if the health tick's attempt is the one that failed.
+    record_bypass_watch(tun_running, routers);
+    Ok(())
+}
+
+/// Remember the `(tun_up, routers)` pair this reconcile settled, which is what makes the next ask free.
+///
+/// It cannot fail — the mutex is poisoned-recovered and the fields are plain assignments — so it does
+/// not return a `Result`: a caller that had to unwrap an error that cannot happen would be reading a
+/// contract that is not there.
+fn record_bypass_watch(tun_running: bool, routers: String) {
     let mut watch = BYPASS_WATCH
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     watch.tun_up = tun_running;
     watch.routers = routers;
-    Ok(())
 }
 
 /// Run one privileged step to completion, reporting the step's own stderr when it fails.
 ///
 /// Blocking on purpose: both callers are already on paths that wait for a subprocess (the TUN's own
 /// authorization is blocking too), the commands are `pfctl` and a `chown`, and making them async
-/// would buy nothing but a spawn per call.
+/// would buy nothing but a spawn per call. The child never inherits this process's terminal — see
+/// [`neko_platform::process::run_quiet`], which is the single place that rule lives.
 fn run_step(
     command: &neko_platform::elevation::ElevatedCommand,
     what: &str,
 ) -> Result<(), PublicError> {
-    let output = std::process::Command::new(&command.program)
-        .args(&command.args)
-        .envs(&command.env)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|error| {
-            PublicError::new(ErrorCode::ExternalProcessFailed, format!("cannot {what}"))
-                .detail(error.to_string())
-        })?;
+    let output =
+        neko_platform::process::run_quiet_with_env(&command.program, &command.args, &command.env)?;
     if output.status.success() {
         return Ok(());
     }
     Err(
         PublicError::new(ErrorCode::ExternalProcessFailed, format!("{what} failed"))
-            .detail(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
+            .detail(neko_platform::process::stderr_text(&output)),
     )
 }
 
@@ -1946,7 +2023,11 @@ async fn stop_all(
     // rule left in it would keep the machine's container traffic off a TUN that is no longer there.
     // A failure is not fatal to the shutdown — the rule is harmless without the tunnel, and refusing
     // to stop because a packet filter said no would be the worse outcome.
-    if let Err(error) = sync_container_bypass(false, paths) {
+    //
+    // `Prompt::Never`: a shutdown is not a place to ask for a password, and it does not have to — a
+    // rule that is there to be cleared was installed by this run, which means the authorization was
+    // already spent and the helper or the lease is still good.
+    if let Err(error) = sync_container_bypass(false, elevation::Prompt::Never, paths) {
         tracing::warn!(code=?error.code, message=%error.message, "the container-router bypass was not cleared");
     }
     if let Some(slot) = aux.take() {
@@ -1980,6 +2061,63 @@ fn plan_hash(plan: &RuntimePlan) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The AUX search must not leave the pool the zapret exits publish from (ADR-0047).
+    ///
+    /// The number is *taken from* the exit side rather than restated, because the failure this guards
+    /// is silent: a pool the two writers disagree about is a pool neither can reserve against, and the
+    /// symptom is a bind failure inside sing-box on a machine with several connections — the reported
+    /// "with more than three groups sing-box cannot start, it writes a lot of open ports".
+    #[test]
+    fn the_aux_pool_is_the_range_the_exits_publish_from() {
+        use crate::zapret::exit::{HOST_PORT_BASE, HOST_PORT_SPAN};
+        assert_eq!(AUX_POOL_SPAN, HOST_PORT_SPAN);
+        // With the default primary of 2080 the AUX search therefore covers exactly 2081..=2095, which
+        // is the exits' own range: `exit_slot_port(1)` .. `exit_slot_port(HOST_PORT_SPAN + 1)`.
+        let default_primary = 2080u16;
+        assert_eq!(default_primary + 1, HOST_PORT_BASE);
+        assert_eq!(
+            default_primary + 1 + AUX_POOL_SPAN,
+            HOST_PORT_BASE + HOST_PORT_SPAN
+        );
+        // And the primary's own walk is deliberately wider: it is not a channel and has no slot.
+        assert!(PRIMARY_PORT_SPAN > AUX_POOL_SPAN);
+    }
+
+    /// A full AUX pool is reported, not escaped.
+    ///
+    /// The search used to walk 128 ports, so a pool with every channel taken produced a listener on
+    /// 2200 — a port no slot names and the exits' allocator does not know about. The bound makes the
+    /// answer `PortBusy`, which is the honest one: the pool holds as many channels as the runtime model
+    /// holds AUX connections, and an installation that has filled it has filled it.
+    #[test]
+    fn a_full_aux_pool_is_refused_rather_than_escaped() {
+        // A base far from any service, so the bind probe cannot be answered by the machine itself.
+        let start = 45_000u16;
+        let span = AUX_POOL_SPAN;
+
+        // The first free channel inside the pool wins.
+        let used: HashSet<u16> = [start, start + 1].into_iter().collect();
+        assert_eq!(
+            find_available_port(start, span, &HashSet::new(), &used).expect("a free slot"),
+            start + 2
+        );
+
+        // A port the runtime already *owns* is reusable without a bind probe — that is how a plan
+        // re-applied without a generation change keeps the ports it already had.
+        let owned: HashSet<u16> = [start].into_iter().collect();
+        assert_eq!(
+            find_available_port(start, span, &owned, &HashSet::new()).expect("an owned port"),
+            start
+        );
+
+        // Every channel of the pool taken, none of them ours: the walk stops at the pool's edge and
+        // the answer is a refusal rather than a port beyond it.
+        let used: HashSet<u16> = (start..=start + span).collect();
+        let error = find_available_port(start, span, &HashSet::new(), &used)
+            .expect_err("a full pool has no port to hand out");
+        assert_eq!(error.code, ErrorCode::PortBusy);
+    }
 
     fn plane(health: ZapretEngineHealth) -> ZapretPlane {
         ZapretPlane {

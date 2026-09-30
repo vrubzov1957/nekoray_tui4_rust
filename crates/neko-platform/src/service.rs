@@ -1,3 +1,4 @@
+use crate::process::{run_quiet_at, stderr_text};
 use neko_domain::{ErrorCode, PublicError, ServiceAction, ServiceSnapshot};
 use std::{
     ffi::OsStr,
@@ -19,10 +20,11 @@ pub fn status() -> Result<ServiceStatus, PublicError> {
         if !unit.exists() {
             return Ok(ServiceStatus::NotInstalled);
         }
-        let s = std::process::Command::new("/usr/bin/systemctl")
-            .args(["--user", "is-active", "nekotuid.service"])
-            .status();
-        return Ok(if s.is_ok_and(|v| v.success()) {
+        let s = run_quiet_at(
+            "/usr/bin/systemctl",
+            &["--user", "is-active", "nekotuid.service"],
+        );
+        return Ok(if s.is_ok_and(|v| v.status.success()) {
             ServiceStatus::Running
         } else {
             ServiceStatus::InstalledStopped
@@ -36,10 +38,12 @@ pub fn status() -> Result<ServiceStatus, PublicError> {
         }
         let uid = current_uid()?;
         let target = format!("gui/{uid}/app.nekotui.nekotuid");
-        let s = std::process::Command::new("/bin/launchctl")
-            .args(["print", &target])
-            .status();
-        return Ok(if s.is_ok_and(|v| v.success()) {
+        // Captured, not inherited: `launchctl print` answers a job that is not loaded on **stderr**
+        // (`Could not find service … in domain for user gui: 501`), and this poll runs on every status
+        // refresh. Letting it through wrote that sentence into the TUI's alternate screen and scrolled
+        // the frame apart — the reported "the interface breaks after `d`".
+        let s = run_quiet_at("/bin/launchctl", &["print", &target]);
+        return Ok(if s.is_ok_and(|v| v.status.success()) {
             ServiceStatus::Running
         } else {
             ServiceStatus::InstalledStopped
@@ -47,9 +51,10 @@ pub fn status() -> Result<ServiceStatus, PublicError> {
     }
     #[cfg(windows)]
     {
-        let output = std::process::Command::new("C:\\Windows\\System32\\schtasks.exe")
-            .args(["/Query", "/TN", "NekoTUI\\nekotuid"])
-            .output();
+        let output = run_quiet_at(
+            "C:\\Windows\\System32\\schtasks.exe",
+            &["/Query", "/TN", "NekoTUI\\nekotuid"],
+        );
         return Ok(if output.is_ok_and(|o| o.status.success()) {
             ServiceStatus::InstalledStopped
         } else {
@@ -361,10 +366,11 @@ fn resolve_daemon_exe(current: &Path, configured: Option<&OsStr>) -> Result<Path
 fn autostart_enabled() -> bool {
     #[cfg(target_os = "linux")]
     {
-        return std::process::Command::new("/usr/bin/systemctl")
-            .args(["--user", "is-enabled", "nekotuid.service"])
-            .status()
-            .is_ok_and(|s| s.success());
+        return run_quiet_at(
+            "/usr/bin/systemctl",
+            &["--user", "is-enabled", "nekotuid.service"],
+        )
+        .is_ok_and(|o| o.status.success());
     }
     #[cfg(target_os = "macos")]
     {
@@ -372,13 +378,14 @@ fn autostart_enabled() -> bool {
     }
     #[cfg(windows)]
     {
-        return std::process::Command::new("C:\\Windows\\System32\\schtasks.exe")
-            .args(["/Query", "/TN", "NekoTUI\\nekotuid", "/XML"])
-            .output()
-            .is_ok_and(|o| {
-                o.status.success()
-                    && String::from_utf8_lossy(&o.stdout).contains("<Enabled>true</Enabled>")
-            });
+        return run_quiet_at(
+            "C:\\Windows\\System32\\schtasks.exe",
+            &["/Query", "/TN", "NekoTUI\\nekotuid", "/XML"],
+        )
+        .is_ok_and(|o| {
+            o.status.success()
+                && String::from_utf8_lossy(&o.stdout).contains("<Enabled>true</Enabled>")
+        });
     }
     #[allow(unreachable_code)]
     false
@@ -434,28 +441,34 @@ fn home() -> Result<PathBuf, PublicError> {
 }
 #[cfg(target_os = "macos")]
 fn current_uid() -> Result<u32, PublicError> {
-    let out = std::process::Command::new("/usr/bin/id")
-        .arg("-u")
-        .output()
-        .map_err(io)?;
+    let out = run_quiet_at("/usr/bin/id", &["-u"])?;
     String::from_utf8_lossy(&out.stdout)
         .trim()
         .parse()
         .map_err(|_| PublicError::new(ErrorCode::IoError, "cannot determine user id"))
 }
+
+/// Run a service-manager command, capturing both streams.
+///
+/// The child must not have this process's terminal: `launchctl` and `systemctl` narrate what they are
+/// doing on **stderr**, and a `d` keystroke in the TUI reaches this function. Their sentence is not
+/// dropped, it is *moved* — the trimmed stderr becomes the error's `detail`, which the caller renders in
+/// the interface, so the user reads the same diagnosis in a place that does not destroy the frame.
 fn command(bin: &str, args: &[&str]) -> Result<(), PublicError> {
-    let status = std::process::Command::new(bin)
-        .args(args)
-        .status()
-        .map_err(io)?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(PublicError::new(
-            ErrorCode::ExternalProcessFailed,
-            format!("{bin} command failed with {status}"),
-        ))
+    let output = run_quiet_at(bin, args)?;
+    if output.status.success() {
+        return Ok(());
     }
+    let detail = stderr_text(&output);
+    Err(PublicError::new(
+        ErrorCode::ExternalProcessFailed,
+        format!("{bin} command failed with {}", output.status),
+    )
+    .detail(if detail.is_empty() {
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    } else {
+        detail
+    }))
 }
 fn atomic_write(path: &Path, data: &[u8]) -> Result<(), PublicError> {
     let tmp = path.with_extension("tmp");

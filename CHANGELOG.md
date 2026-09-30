@@ -1,5 +1,108 @@
 # Changelog
 
+## Unreleased — iteration 17
+
+- **stopped a child process from wrecking the frame, stopped the background from asking for a password,
+  gave the 208x pool one owner, made a zapret group stop reading as empty, and made a SIP003 alias a
+  working server** (ADR-0057, ADR-0058, ADR-0059, ADR-0060, ADR-0061). Six reports from one session, and
+  two pairs of them turned out to be one defect seen from two sides.
+  - **no child of the TUI ever inherits the terminal** (ADR-0057). The report was that pressing `d` —
+    install or change the service — wrecked the interface: rows shifted and duplicated, the header and
+    hotkey bar were lost, the server list ended up where the header had been, and the string
+    `Could not find service "app.nekotui.nekotuid" in domain for user gui: 501` appeared in the middle of
+    the frame. The service itself installed and stopped correctly. The cause is one line of Rust that is
+    right in every other program and wrong in this one: `Command::status()` **inherits** stdin, stdout and
+    stderr, and the TUI renders on the **alternate screen** with **raw mode** on, so the terminal is a
+    canvas `ratatui` owns and repaints by computing a **diff** — one byte from a child invalidates the
+    premise of the diff and every later repaint lands in the wrong place. The reported string is
+    `launchctl`'s own, produced by the *poll*: `launchctl print` answers a not-loaded job on stderr, and
+    the service-status poll runs it. Fifteen call sites across seven files shared the defect — the
+    `launchctl`/`systemctl` calls, the `sudo -n -v` probes, the askpass, the 60-second lease keepalive,
+    `pkexec setcap`, `gsettings set`, the Windows `cmd /C exit 0`, and three `/bin/kill` calls — so the
+    fix is one helper rather than fifteen edits: `process::run_quiet` runs a child with `stdin(null)`,
+    `stdout(piped)`, `stderr(piped)`
+    and returns the captured output, and every site now goes through it. The diagnosis is not discarded,
+    it is *moved*: `process::stderr_text` returns the trimmed stderr and the callers put it in the
+    error's `detail`, which is where a diagnostic belongs. `stdin` is `/dev/null` for a second reason
+    that is not about rendering at all — a child that inherits stdin can eat the user's keystrokes. The
+    interactive askpass is captured too: the dialog is `osascript`, which is what `SUDO_ASKPASS` exists
+    for, so nothing user-facing is lost and a *denied* authorization can no longer scribble `sudo:`
+    diagnostics into the frame.
+  - **a background reconcile never asks for a password** (ADR-0058). The report was that the TUN-once
+    work made the sudo prompt *more* frequent and random in the background. Two causes. The reconcile
+    authorized **before it knew it had work**: `sync_container_bypass` called `tun_bypass_commands`, and
+    *building the commands is what raises the prompt*, before it consulted
+    `bypass::packet_filter_document()` — so a TUN with no container router to keep out of it, which is
+    the common case, opened a dialog and then wrote nothing; the `!tun_running` branch authorized in order
+    to flush an anchor that was already empty. And it is called from the runtime **health tick**, which
+    runs about once a second whether or not anyone is at the keyboard, so the prompt could appear while
+    the user was doing nothing. The keepalive's `sudo -n -v` printing `sudo: a password is required` into
+    the frame every minute is the other half, and is the terminal defect above. `elevation::Prompt` is now
+    a **required** argument — `Allowed` for a user action, `Never` for a background caller — because a
+    default is a decision made once and silently inherited by the next caller, and the compiler now asks
+    every new caller the question the defect was made of. `sync_container_bypass` decides *first* and
+    authorizes second, and both no-work paths record the watch, which is what stops the next tick from
+    asking again. The three call sites are named: the health tick is `Never`, the TUN apply the user
+    caused is `Allowed`, and `stop_all` is `Never` because a shutdown is not a place to ask. A
+    non-interactive caller may still spend a **live** authorization — the setuid helper needs no prompt
+    and `sudo -n` succeeds on a valid lease — and when it cannot it returns `TunAuthorizationRequired`,
+    which the tick logs; the next user action asks.
+  - **the AUX pool is one pool, and its occupants displace each other** (ADR-0059). Two reports, one
+    defect. (a) "With more than three groups sing-box does not fully start and writes a lot of open
+    ports", and (b) "`shift+<n>` replaces another *server* on 208N, but when a **zapret strategy's exit**
+    is on 208N it says the port is busy by a foreign process and does nothing" — the user's own statement
+    of the invariant is the fix: *the pool is one pool; take the slot whichever kind of occupant is on
+    it*. The pool is `2081..=2095`, fifteen ports, one per AUX slot, and the runtime's own AUX
+    connections live on **the same ports**. The reservation was one-directional: `exit_port_reservations`
+    already made the **exit** allocator avoid the runtime's applied *and* desired ports, but the
+    **runtime** allocator did not return the favour — `find_available_port` searched **128 ports upward**,
+    straight out of the pool, and could not see an exit that was planned but not yet listening. So the
+    two writers raced: the runtime planned an AUX where an exit was published and
+    `validate_requested_ports` reported `PortBusy: port 208N is busy by a foreign process` about a port
+    this product owns; or the exit published first and the AUX sing-box inbound logged
+    `bind: address already in use` for every collision, which is the ">3 groups" and the "open ports".
+    The pool now has **one owner in the layer that can see both occupants** — `neko-control` — and the
+    runtime's fallback search is bounded to the pool (`AUX_POOL_SPAN`, taken from `exit::HOST_PORT_SPAN`
+    so the two cannot drift) and reports a full pool as `PortBusy` instead of escaping it; the primary
+    keeps its wide search because it is not an AUX channel. A pinned slot is now an **eviction in both
+    directions**: a server→slot key stops the exit publishing there before applying, and a strategy→slot
+    key takes the connection off the slot first and *re-checks* the post-condition, failing with a message
+    naming the holder rather than a collision one layer away. A **probe** exit is the one occupant not
+    displaced — it is a measurement's instrument, not a channel, and stopping it would silently end a
+    test — so it is refused by name. The container layer is only asked when the port is genuinely held,
+    because these are keystrokes.
+  - **a zapret group is deleted only when it holds no strategies, and it never reads as empty**
+    (ADR-0060). Deleting the real-but-apparently-empty `zapret` group the `zapret-ctr-setup` recipe
+    creates wiped every strategy from the virtual `Zapret` group. Two causes, and both are fixed because
+    either alone leaves the report true. The group modal rendered every group as `{server_count} srv`, and
+    `server_count` is **`0` for a zapret group by construction** — it holds strategies, not servers — so
+    the row did not omit the count, it *asserted* the wrong one, and the user believed it. The row now
+    prints `{zapret_strategy_count} strategies` for a zapret group, and the two counts are mutually
+    exclusive, so reading the one that matches the kind cannot be wrong about the other. And
+    `delete_group` removed the row after only the "last group" guard, so
+    `zapret_strategies.group_id ON DELETE CASCADE` took the catalog with it — which emptied the virtual
+    `Zapret` view, because that view is a view over exactly those strategies. It now refuses a
+    `GroupKind::Zapret` group that still holds strategies, with the count in the message and a `detail`
+    that says why; that is the same rule `update_group` already applied one function away. A genuinely
+    empty zapret group still deletes cleanly and touches nothing, which is what the report asked for. No
+    schema change and no migration: the count was already stored and already on the summary.
+  - **a SIP003 plugin is judged by its canonical name, after its value is decoded** (ADR-0061). `ss://`
+    links with `simple-obfs` or `v2ray-plugin` were marked
+    `sing-box • unsupported • shadowsocks_sip003_plugin`. The real cause was ours, twice. `simple-obfs`
+    is the *project* name of the plugin whose SIP003 binary is `obfs-local`, and `obfs` is another
+    spelling of the same thing — both are emitted in the wild, and both name a plugin sing-box already
+    supports, so the fix is to **translate** the alias rather than call the server unsupported. And
+    `parse_ss` split the plugin value on `;` *before* decoding it, so a value percent-encoded twice —
+    common when a subscription re-encodes a whole URI — arrived with `%3b` where the separator should be,
+    the whole option string became the "plugin name", and the allowlist rejected it. That is exactly the
+    reported message. `neko_domain::canonical_sip003_plugin` now owns the mapping (one home, because the
+    importer and the compiler must agree on it), the stored name is canonical while a message quotes the
+    original spelling, and the decode is applied **only when it is what introduces the separator**, so an
+    ordinary `%xx` in an option string is left alone. **The sing-box pin does not move.** The user allowed
+    1.14 if it had something 1.13.21 lacks; it does not — sing-box implements SIP003 internally with
+    exactly two supported values, `obfs-local` and `v2ray-plugin`, in both versions — so the bump would
+    have been a large unrelated change bought to fix a defect that was not there.
+
 ## Unreleased — iteration 16
 
 - **made the strategy tester agree with reality, made a sweep stop turning the tier off, and made a

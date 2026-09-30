@@ -32,8 +32,9 @@
 
 use neko_domain::{
     CapabilityTier, ErrorCode, GroupId, GroupKind, PlatformMask, PublicError, RawEngineKind,
-    StrategyProvenance, TestOutcome, ZapretEngineSnapshot, ZapretEngineStatus, ZapretStrategyId,
-    ZapretStrategySpec, ZapretStrategySummary, ZapretTestDegree,
+    RuntimeSnapshot, ServerId, StrategyProvenance, TestOutcome, ZapretEngineSnapshot,
+    ZapretEngineStatus, ZapretStrategyId, ZapretStrategySpec, ZapretStrategySummary,
+    ZapretTestDegree,
 };
 use neko_import::zapret::{
     ZapretSource,
@@ -1959,6 +1960,54 @@ fn exit_port_reservations(
     reserved
 }
 
+/// The connection the runtime is serving (or has planned) on `port`, if any.
+///
+/// # Why this is a question about two writers
+///
+/// The 208x range is one namespace with two occupants: a SOCKS listener the runtime owns, and a
+/// container exit this product publishes (ADR-0047). [`exit_port_reservations`] already makes the
+/// **exit** allocator avoid the runtime's ports; this is the same fact asked the other way round, so
+/// that a caller about to publish on a *named* port can find out whether the name is taken by a
+/// connection rather than by another exit.
+///
+/// `applied` and `desired` are both consulted for the same reason the reservation set unions them: a
+/// port the runtime has *planned* is as taken as one it has already bound, and the gap between the
+/// two is exactly the window in which a second writer would otherwise be told the port is free.
+///
+/// `None` therefore means "no connection", not "free" — a foreign process and a running exit both
+/// answer `None` here, and are found by [`neko_runtime::ports::is_free`] or by the exit list.
+#[must_use]
+pub fn runtime_port_holder(runtime: Option<&RuntimeHandle>, port: u16) -> Option<ServerId> {
+    snapshot_port_holder(&runtime?.snapshot(), port)
+}
+
+/// The decision [`runtime_port_holder`] makes, taken on a snapshot rather than on a handle.
+///
+/// It is split out for one reason: the two-writer question is the whole of the behaviour, and it is
+/// answerable from a value. A caller that reads the live handle can only be tested by standing up a
+/// coordinator, which would test the coordinator rather than the rule. The rule is: a port the
+/// runtime has **applied** is taken by the server serving it, and a port it has **desired** is taken
+/// by the server that will serve it — applied first, because a port that is already bound has an
+/// owner even while a newer plan is still in flight.
+#[must_use]
+pub fn snapshot_port_holder(snapshot: &RuntimeSnapshot, port: u16) -> Option<ServerId> {
+    snapshot
+        .applied
+        .connections
+        .iter()
+        .find(|connection| connection.socks_addr.port() == port)
+        .map(|connection| connection.server_id)
+        .or_else(|| {
+            snapshot.desired.as_ref().and_then(|desired| {
+                desired
+                    .connections
+                    .iter()
+                    .find(|connection| connection.socks_port == Some(port))
+                    .map(|connection| connection.server_id)
+            })
+        })
+}
+
 impl ZapretService {
     /// Start (or re-point) the exit that runs `selector`'s strategy.
     ///
@@ -2109,6 +2158,29 @@ impl ZapretService {
                  choose the first free one",
                 exit::HOST_PORT_BASE,
                 exit::HOST_PORT_BASE + exit::HOST_PORT_SPAN
+            )));
+        }
+        // A **pinned** port is not exempt from the pool. `allocate_exit_port` reserves the runtime's
+        // ports when it chooses one; naming a port used to skip that check entirely, so an exit could
+        // be published over a SOCKS listener the runtime was serving — the container wins the bind and
+        // sing-box's inbound for that connection never comes up, which is the reported "with more than
+        // three groups sing-box cannot start and it writes a lot of open ports". The check is the same
+        // reservation fact, asked of the one occupant that has a name.
+        //
+        // It is a refusal rather than an eviction because this function cannot move a connection: the
+        // desired runtime belongs to `AppService`. The caller that *can* move it does so before
+        // arriving here (`AppService::zapret_enable_at`), which is why the TUI never sees this error.
+        if let Some(port) = port
+            && let Some(holder) = runtime_port_holder(self.runtime().ok(), port)
+        {
+            return Err(PublicError::new(
+                ErrorCode::Conflict,
+                format!("AUX slot {port} is served by a SOCKS connection"),
+            )
+            .detail(format!(
+                "server {holder} is the runtime's listener on {port}, and the exit would be a \
+                 second writer of a port the runtime already owns; disconnect that server first, or \
+                 start the exit from the interface, which frees the slot for you"
             )));
         }
         let existing = carrier.list().await.unwrap_or_default();
@@ -3248,5 +3320,88 @@ mod tests {
         let fresh = armed_snapshot(&ZapretEngineSnapshot::default(), 1);
         assert_eq!(fresh.last_strategy_id, None);
         assert_eq!(fresh.status, ZapretEngineStatus::Armed);
+    }
+
+    /// A connection as the runtime reports it once it is bound.
+    fn applied(server: ServerId, port: u16) -> neko_domain::AppliedConnection {
+        neko_domain::AppliedConnection {
+            server_id: server,
+            socks_addr: format!("127.0.0.1:{port}").parse().expect("literal addr"),
+            primary: false,
+            share_lan: false,
+        }
+    }
+
+    /// A connection as it is planned, before the coordinator has bound it.
+    fn planned(server: ServerId, port: u16) -> neko_domain::RuntimeConnection {
+        neko_domain::RuntimeConnection {
+            group_id: GroupId::new(),
+            server_id: server,
+            profile_id: neko_domain::ProfileId::new(),
+            socks_port: Some(port),
+            primary: false,
+            share_lan: false,
+        }
+    }
+
+    /// The port the runtime has **bound** has an owner, and it is the server serving it. This is the
+    /// case `shift+<n>` hit: the slot was the runtime's own listener, not a foreign process.
+    #[test]
+    fn an_applied_connection_owns_its_port() {
+        let server = ServerId::new();
+        let mut snapshot = RuntimeSnapshot::default();
+        snapshot.applied.connections.push(applied(server, 2083));
+
+        assert_eq!(snapshot_port_holder(&snapshot, 2083), Some(server));
+        assert_eq!(
+            snapshot_port_holder(&snapshot, 2084),
+            None,
+            "a slot nobody holds is not held by the neighbour of one that is"
+        );
+    }
+
+    /// A port the runtime has **planned** is already taken: the gap between `desired` and `applied` is
+    /// exactly the window in which a second writer would otherwise be told the port is free.
+    #[test]
+    fn a_planned_connection_owns_its_port_before_it_is_bound() {
+        let server = ServerId::new();
+        let mut snapshot = RuntimeSnapshot::default();
+        snapshot.desired = Some(neko_domain::DesiredRuntime {
+            generation: 1,
+            profile_id: neko_domain::ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: false,
+            connections: vec![planned(server, 2085)],
+        });
+
+        assert_eq!(snapshot_port_holder(&snapshot, 2085), Some(server));
+    }
+
+    /// When both sides name the same port — a re-point in flight — the **applied** connection answers,
+    /// because a port that is already bound has an owner even while a newer plan is on its way.
+    #[test]
+    fn the_bound_connection_answers_for_a_port_both_sides_name() {
+        let bound = ServerId::new();
+        let upcoming = ServerId::new();
+        let mut snapshot = RuntimeSnapshot::default();
+        snapshot.applied.connections.push(applied(bound, 2081));
+        snapshot.desired = Some(neko_domain::DesiredRuntime {
+            generation: 2,
+            profile_id: neko_domain::ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: false,
+            connections: vec![planned(upcoming, 2081)],
+        });
+
+        assert_eq!(snapshot_port_holder(&snapshot, 2081), Some(bound));
+    }
+
+    /// An empty snapshot holds nothing — and `None` means "no connection", not "free", which is the
+    /// distinction the caller must not collapse (a foreign process answers `None` here too).
+    #[test]
+    fn an_empty_snapshot_holds_no_port() {
+        let snapshot = RuntimeSnapshot::default();
+        assert_eq!(snapshot_port_holder(&snapshot, 2081), None);
+        assert_eq!(snapshot_port_holder(&snapshot, 2080), None);
     }
 }

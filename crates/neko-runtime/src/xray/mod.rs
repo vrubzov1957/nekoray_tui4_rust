@@ -220,8 +220,13 @@ impl RunningXray {
             #[cfg(unix)]
             {
                 if let Some(pid) = self.child.id() {
+                    // Null stdio: this runs on the stop path, which a `z`/`shift+enter` keystroke
+                    // reaches, and `/bin/kill` has nothing to say that the exit status does not.
                     let _ = Command::new("/bin/kill")
                         .args(["-TERM", &pid.to_string()])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
                         .status()
                         .await;
                     if tokio::time::timeout(Duration::from_secs(3), self.child.wait())

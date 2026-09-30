@@ -287,6 +287,14 @@ impl RunningSlot {
             }
             let pid = self.pid.to_string();
             let mut command = term_command(self.privileged, &pid);
+            // `kill` is a question with a status for an answer, and its diagnostics must not reach the
+            // terminal the TUI is drawing on: a privileged `sudo -n /bin/kill` on an expired lease
+            // answers on stderr. Same rule as `neko_platform::process::run_quiet`, applied to the async
+            // `tokio::process` side where that helper (which is synchronous) cannot be used.
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
             let _ = command.status().await;
             if tokio::time::timeout(Duration::from_secs(3), self.child.wait())
                 .await

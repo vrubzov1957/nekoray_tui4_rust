@@ -48,12 +48,21 @@ pub(crate) fn group_manager_rows(state: &UiState, index: usize) -> Vec<String> {
         let g = &state.groups[group];
         let selected = if position == index { ">" } else { " " };
         let current = if Some(g.id) == current_id { "*" } else { " " };
+        // What the group *holds* is not always servers. A `GroupKind::Zapret` group never carries a
+        // `servers` row (handbook §1 п.4), so `server_count` is `0` for it **by construction** — and
+        // printing `0 srv` therefore told the user that a group full of strategies was empty. It was
+        // believed, and the group was deleted; `zapret_strategies.group_id` is `ON DELETE CASCADE`, so
+        // the catalog went with it. The two counts are mutually exclusive, so reading the one that
+        // matches the kind cannot be wrong about the other.
+        let contents = match g.kind {
+            neko_domain::GroupKind::Zapret => format!("{} strategies", g.zapret_strategy_count),
+            _ => format!("{} srv", g.server_count),
+        };
         format!(
-            "{selected}{current} {:>2}. {} · {:?} · {} srv · rev {}",
+            "{selected}{current} {:>2}. {} · {:?} · {contents} · rev {}",
             position + 1,
             g.name,
             g.kind,
-            g.server_count,
             g.revision
         )
     }));
@@ -1075,6 +1084,48 @@ mod tests {
             last_update_at_ms: None,
             last_error: None,
         }
+    }
+
+    /// A stored **zapret** group with strategies and no servers, which is what the recipe creates.
+    fn zapret_group(name: &str, strategies: u32) -> neko_domain::GroupSummary {
+        neko_domain::GroupSummary {
+            id: neko_domain::GroupId::new(),
+            name: name.to_owned(),
+            kind: neko_domain::GroupKind::Zapret,
+            revision: 0,
+            // Zero by construction: a zapret group never carries a `servers` row.
+            server_count: 0,
+            zapret_strategy_count: strategies,
+            traffic_up_total: 0,
+            traffic_down_total: 0,
+            last_update_at_ms: None,
+            last_error: None,
+        }
+    }
+
+    /// A zapret group must not read as empty, and that is the whole fix for the reported cascade.
+    ///
+    /// `server_count` is `0` for a zapret group by construction (it holds strategies, not servers), so
+    /// the row said `0 srv` — the user believed it and deleted the group, and
+    /// `zapret_strategies.group_id ON DELETE CASCADE` took the whole catalog with it, emptying the
+    /// virtual `Zapret` view. The row now reads the count that matches the kind.
+    #[test]
+    fn a_zapret_group_row_counts_strategies_rather_than_servers() {
+        let mut state = with_group();
+        state.groups.push(zapret_group("zapret", 22));
+        let rows = group_manager_rows(&state, 0);
+
+        let zapret = rows
+            .iter()
+            .find(|row| row.contains("zapret · Zapret"))
+            .expect("the zapret group is listed");
+        assert!(zapret.contains("22 strategies"), "{zapret}");
+        assert!(
+            !zapret.contains("srv"),
+            "it must not claim to be empty: {zapret}"
+        );
+        // The manual group beside it is untouched: the count that is read is the one the kind owns.
+        assert!(rows[0].contains("0 srv"), "{}", rows[0]);
     }
 
     /// The modal lists the **walk** order, not the database's: the sort permutes the stored half, the

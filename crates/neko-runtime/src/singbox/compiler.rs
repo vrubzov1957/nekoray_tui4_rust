@@ -496,12 +496,18 @@ fn outbound(spec: &ServerSpec) -> Result<Value, String> {
                 let (plugin, inline_opts) = raw_plugin
                     .split_once(';')
                     .map_or((raw_plugin, None), |(plugin, opts)| (plugin, Some(opts)));
-                let plugin = plugin.trim().to_ascii_lowercase();
-                if !matches!(plugin.as_str(), "obfs-local" | "v2ray-plugin") {
+                // The same translation the importer applies, from the one place that owns it: a
+                // share link says `simple-obfs` for the binary SIP003 calls `obfs-local`, and sing-box
+                // accepts only the latter. Doing this here as well as in the normalizer is not
+                // duplication — this function is reachable with a spec that never went through the
+                // importer (a stored row written by an older build, an edited server), and the failure
+                // mode of a name that arrives uncanonicalized is a config sing-box refuses.
+                let Some(plugin) = neko_domain::canonical_sip003_plugin(plugin) else {
                     return Err(format!(
-                        "unsupported Shadowsocks SIP003 plugin for sing-box: {plugin}"
+                        "unsupported Shadowsocks SIP003 plugin for sing-box: {}",
+                        plugin.trim().to_ascii_lowercase()
                     ));
-                }
+                };
                 x["plugin"] = json!(plugin);
                 let opts = v
                     .plugin_opts
@@ -810,6 +816,29 @@ mod tests {
 
         let error = outbound(&spec).expect_err("unknown SIP003 plugin must fail closed");
         assert!(error.contains("unsupported Shadowsocks SIP003 plugin"));
+    }
+
+    /// The compiler is reachable with a spec that never went through the importer — a stored row from
+    /// an older build, an edited server — so it canonicalizes the name itself rather than assuming the
+    /// normalizer ran. `simple-obfs` is the project name of the binary SIP003 calls `obfs-local`, and
+    /// sing-box accepts only the latter; emitting the alias would produce a config it refuses.
+    #[test]
+    fn shadowsocks_sip003_alias_is_canonicalized_before_it_reaches_sing_box() {
+        let spec = ServerSpec::Shadowsocks(ShadowsocksSpec {
+            endpoint: Endpoint {
+                host: "ss.example".into(),
+                port: 8388,
+            },
+            method: "aes-128-gcm".into(),
+            password: SecretString::new("secret"),
+            plugin: Some("Simple-Obfs".into()),
+            plugin_opts: Some("obfs=http".into()),
+            source: source(),
+        });
+
+        let mapped = outbound(&spec).expect("an alias is a name to translate, not a refusal");
+        assert_eq!(mapped["plugin"], "obfs-local");
+        assert_eq!(mapped["plugin_opts"], "obfs=http");
     }
 
     #[test]

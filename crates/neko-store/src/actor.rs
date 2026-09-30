@@ -1813,6 +1813,29 @@ fn delete_group(
             "cannot delete the last group",
         ));
     }
+    // A `GroupKind::Zapret` group holds **strategies**, not servers, and `zapret_strategies.group_id`
+    // is `ON DELETE CASCADE` — so deleting the group silently deletes the whole catalog it holds. The
+    // virtual `Zapret` view in the interface is a view over that catalog, so the visible result was
+    // "deleting a group that looked empty removed every strategy".
+    //
+    // The refusal is the same rule `update_group` already applies one function up ("a zapret group
+    // with strategies cannot change kind"): a zapret group that still holds something is not a group
+    // the user can delete out from under its contents. A genuinely empty one still deletes cleanly,
+    // which is what the report asked for — deleting an empty group must not delete strategies, and
+    // with nothing in it there is nothing to delete.
+    if stored_group_kind(conn, id)? == GroupKind::Zapret {
+        let strategies = group_row_count(conn, "zapret_strategies", id)?;
+        if strategies > 0 {
+            return Err(PublicError::new(
+                ErrorCode::Conflict,
+                format!("this group holds {strategies} zapret strategies; delete them first"),
+            )
+            .detail(
+                "a zapret group's strategies are removed with the group, and the Zapret view is a \
+                 view over exactly those strategies — so deleting the group would empty that view",
+            ));
+        }
+    }
     let tx = conn.transaction().map_err(db_error)?;
     let replacement: Option<String> = tx
         .query_row(
@@ -4695,6 +4718,77 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_zapret_group_is_refused_while_it_holds_strategies() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-zapret-group-delete-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let group = db
+            .create_group("zapret".into(), GroupKind::Zapret, None)
+            .await
+            .expect("create zapret group");
+        let spec = test_zapret_spec("kept");
+        let id = spec.id;
+        db.zapret_insert(group.id, spec.clone(), spec.provenance.clone())
+            .await
+            .expect("insert");
+        // Inserting a strategy bumps the group's revision, so the summary `create_group` returned is
+        // already stale — re-read it, because the delete is revision-checked before it looks at the
+        // contents and a stale revision would answer `StaleRevision` instead of the refusal under test.
+        let revision = current_group_revision(&db, group.id).await;
+
+        // `zapret_strategies.group_id` is `ON DELETE CASCADE` and the virtual `Zapret` view in the
+        // interface is a view over exactly these rows, so a group that still holds strategies must not
+        // be deletable: deleting it looked like "remove a group that read as empty" and emptied the
+        // whole view. The refusal is the same rule `update_group` already applies to a kind change.
+        let error = db
+            .delete_group(group.id, revision)
+            .await
+            .expect_err("a zapret group with strategies must not be deletable");
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(
+            error.message.contains("1 zapret strategies"),
+            "the refusal says how much would be destroyed: {}",
+            error.message
+        );
+        assert_eq!(
+            db.zapret_list_summaries(group.id)
+                .await
+                .expect("catalog")
+                .len(),
+            1,
+            "nothing was cascaded"
+        );
+        assert!(db.zapret_get_spec(id).await.is_ok());
+
+        // An *empty* zapret group is a group with nothing to lose, and it still deletes: the guard is
+        // about the contents, not about the kind.
+        db.zapret_delete(id).await.expect("empty the group");
+        let revision = current_group_revision(&db, group.id).await;
+        db.delete_group(group.id, revision)
+            .await
+            .expect("an empty zapret group deletes cleanly");
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// The group's revision as the store currently holds it.
+    ///
+    /// Every write to a group's contents bumps its revision, so a test that writes and then deletes has
+    /// to re-read the number between the two — the delete is revision-checked first.
+    async fn current_group_revision(db: &DbHandle, id: GroupId) -> u64 {
+        db.list_groups()
+            .await
+            .expect("groups")
+            .into_iter()
+            .find(|candidate| candidate.id == id)
+            .expect("the group is listed")
+            .revision
     }
 
     #[tokio::test]

@@ -334,6 +334,48 @@ pub struct ShadowsocksSpec {
     pub plugin_opts: Option<String>,
     pub source: SourceMeta,
 }
+
+/// The SIP003 plugin name a share link used, translated to the name this product's runtime knows.
+///
+/// # Why a translation and not an allowlist
+///
+/// SIP003's plugin is named by its **executable**, and the ecosystem has two names for the same
+/// executable. `obfs-local` is the binary shipped by the *simple-obfs* project, so share links
+/// written by different clients say `obfs-local`, `simple-obfs` (the project) or `obfs` (Clash's
+/// spelling). All three are one plugin, and sing-box's `plugin` field accepts `obfs-local`. Treating
+/// the aliases as unknown made an ordinary server report
+/// `sing-box • unsupported • shadowsocks_sip003_plugin`, which is a claim about the *runtime* that
+/// was really a claim about the spelling.
+///
+/// # Why it lives here
+///
+/// Two crates have to agree on it: `neko-import`'s normalizer, which decides whether a server is
+/// marked runtime-incompatible, and `neko-runtime`'s sing-box compiler, which refuses to emit a
+/// plugin it cannot name. A second copy of the mapping is a second answer to the same question, and
+/// the failure mode of the two drifting is a server the importer accepts and the compiler rejects —
+/// or the reverse, which is worse because it is silent.
+///
+/// Returns `None` for a plugin this build genuinely cannot run. The caller keeps the original name in
+/// that case, because the message it reports has to quote what the link said.
+///
+/// # Examples
+///
+/// ```
+/// use neko_domain::canonical_sip003_plugin;
+/// assert_eq!(canonical_sip003_plugin("simple-obfs"), Some("obfs-local"));
+/// assert_eq!(canonical_sip003_plugin("Obfs-Local"), Some("obfs-local"));
+/// assert_eq!(canonical_sip003_plugin("v2ray-plugin"), Some("v2ray-plugin"));
+/// assert_eq!(canonical_sip003_plugin("kcptun"), None);
+/// ```
+#[must_use]
+pub fn canonical_sip003_plugin(plugin: &str) -> Option<&'static str> {
+    match plugin.trim().to_ascii_lowercase().as_str() {
+        // One plugin, three spellings in the wild.
+        "obfs-local" | "simple-obfs" | "obfs" => Some("obfs-local"),
+        "v2ray-plugin" => Some("v2ray-plugin"),
+        _ => None,
+    }
+}
 impl fmt::Debug for ShadowsocksSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ShadowsocksSpec")
