@@ -14,21 +14,31 @@ use ratatui::{
 use std::net::Ipv4Addr;
 
 /// The rows of the `Groups` modal, in the order `[`/`]` walks: the virtual `Zapret` entry first,
-/// while the raw tier is enabled, then every stored group in the order `state.group_sort` asks for.
+/// while the raw tier is enabled, then every group the user manages in the order `state.group_sort`
+/// asks for.
 ///
 /// One function rather than an inline `map`, because the offset it introduces is a contract shared
 /// with the input handler (`app.rs`, `ModalState::GroupManager`): that handler moves `index` over the
 /// SAME range this renders, so position 0 means one thing in both files — the virtual entry when it
-/// is present, the first stored group otherwise. A row list computed here and a cursor computed
+/// is present, the first managed group otherwise. A row list computed here and a cursor computed
 /// there is exactly the kind of drift that makes `>` point at one row while Enter acts on another.
 ///
 /// The order is `state.group_order()`'s, which is also `group_ref_at`'s and the group bar's: the
 /// sort is a property of the *view*, so every surface that numbers or walks the list has to read the
 /// same permutation or the modal would list rows the `]` key does not visit.
 ///
+/// # There is exactly one `Zapret` row, and it is the virtual one
+///
+/// `state.groups` holds only groups the user manages — [`UiState::set_groups`] drops the raw tier's
+/// storage partition on the way in, and the field's documentation argues why. So this modal shows the
+/// catalog of strategies **once**, as the virtual entry the raw tier owns; the partition is a row
+/// `zapret_strategies.group_id` hangs from, not a second group, and it is not listed here. That is
+/// the fix for the reported defect, where the same catalog appeared twice and the manageable-looking
+/// half of it read as empty because it counted servers.
+///
 /// Two markers per row: `>` is the cursor, `*` is what the main table is showing right now —
-/// `status.current_group_id` for a stored group, `zapret_view` for the virtual one. The virtual row
-/// carries the type `Zapret` (where a stored row prints `Manual`/`Subscription`) because the modal's
+/// `status.current_group_id` for a managed group, `zapret_view` for the virtual one. The virtual row
+/// carries the type `Zapret` (where a managed row prints `Manual`/`Subscription`) because the modal's
 /// job is to say what kind of entry each line is.
 pub(crate) fn group_manager_rows(state: &UiState, index: usize) -> Vec<String> {
     let mut rows = Vec::new();
@@ -48,21 +58,12 @@ pub(crate) fn group_manager_rows(state: &UiState, index: usize) -> Vec<String> {
         let g = &state.groups[group];
         let selected = if position == index { ">" } else { " " };
         let current = if Some(g.id) == current_id { "*" } else { " " };
-        // What the group *holds* is not always servers. A `GroupKind::Zapret` group never carries a
-        // `servers` row (handbook §1 п.4), so `server_count` is `0` for it **by construction** — and
-        // printing `0 srv` therefore told the user that a group full of strategies was empty. It was
-        // believed, and the group was deleted; `zapret_strategies.group_id` is `ON DELETE CASCADE`, so
-        // the catalog went with it. The two counts are mutually exclusive, so reading the one that
-        // matches the kind cannot be wrong about the other.
-        let contents = match g.kind {
-            neko_domain::GroupKind::Zapret => format!("{} strategies", g.zapret_strategy_count),
-            _ => format!("{} srv", g.server_count),
-        };
         format!(
-            "{selected}{current} {:>2}. {} · {:?} · {contents} · rev {}",
+            "{selected}{current} {:>2}. {} · {:?} · {} srv · rev {}",
             position + 1,
             g.name,
             g.kind,
+            g.server_count,
             g.revision
         )
     }));
@@ -1086,14 +1087,15 @@ mod tests {
         }
     }
 
-    /// A stored **zapret** group with strategies and no servers, which is what the recipe creates.
-    fn zapret_group(name: &str, strategies: u32) -> neko_domain::GroupSummary {
+    /// The raw tier's **storage partition**, which is what `zapret-ctr-setup` creates: strategies and
+    /// no servers, because `zapret_strategies` and `servers` are different tables.
+    fn zapret_partition(name: &str, strategies: u32) -> neko_domain::GroupSummary {
         neko_domain::GroupSummary {
             id: neko_domain::GroupId::new(),
             name: name.to_owned(),
             kind: neko_domain::GroupKind::Zapret,
             revision: 0,
-            // Zero by construction: a zapret group never carries a `servers` row.
+            // Zero by construction: a zapret partition never carries a `servers` row.
             server_count: 0,
             zapret_strategy_count: strategies,
             traffic_up_total: 0,
@@ -1103,29 +1105,38 @@ mod tests {
         }
     }
 
-    /// A zapret group must not read as empty, and that is the whole fix for the reported cascade.
+    /// The reported defect, as an assertion: the recipe's partition is stored, and it is not a row.
     ///
-    /// `server_count` is `0` for a zapret group by construction (it holds strategies, not servers), so
-    /// the row said `0 srv` — the user believed it and deleted the group, and
-    /// `zapret_strategies.group_id ON DELETE CASCADE` took the whole catalog with it, emptying the
-    /// virtual `Zapret` view. The row now reads the count that matches the kind.
+    /// `zapret-ctr-setup` creates a `GroupKind::Zapret` row so that `zapret_strategies.group_id` has
+    /// something to point at, and the modal used to list it beside the user's own groups — the same
+    /// catalog twice, once under a name that looked manageable and once as the view that actually is.
+    /// The manageable-looking half read as empty, because a partition holds strategies rather than
+    /// servers, and it was believed and deleted; `ON DELETE CASCADE` then took the catalog with it.
+    ///
+    /// The list now holds the groups the user manages and nothing else, so the strategies appear
+    /// exactly once, under the virtual entry the raw tier owns.
     #[test]
-    fn a_zapret_group_row_counts_strategies_rather_than_servers() {
-        let mut state = with_group();
-        state.groups.push(zapret_group("zapret", 22));
-        let rows = group_manager_rows(&state, 0);
+    fn the_stored_zapret_partition_is_not_a_row_of_the_modal() {
+        let mut state = armed(with_group());
+        let mut stored = state.groups.clone();
+        stored.push(zapret_partition("zapret", 22));
+        state.set_groups(stored);
 
-        let zapret = rows
-            .iter()
-            .find(|row| row.contains("zapret · Zapret"))
-            .expect("the zapret group is listed");
-        assert!(zapret.contains("22 strategies"), "{zapret}");
+        assert_eq!(state.groups.len(), 1, "a partition is not a group");
+        assert_eq!(state.groups[0].name, "g0");
+
+        let rows = group_manager_rows(&state, 0);
+        assert_eq!(rows.len(), 2, "the virtual row plus the one managed group");
         assert!(
-            !zapret.contains("srv"),
-            "it must not claim to be empty: {zapret}"
+            rows[0].contains("1. Zapret · Zapret · 1 strategies · virtual"),
+            "{}",
+            rows[0]
         );
-        // The manual group beside it is untouched: the count that is read is the one the kind owns.
-        assert!(rows[0].contains("0 srv"), "{}", rows[0]);
+        assert!(rows[1].contains(" 2. g0 · Manual"), "{}", rows[1]);
+        assert!(
+            !rows.iter().any(|row| row.contains("22 strategies")),
+            "the catalog is not counted a second time by a stored row: {rows:?}"
+        );
     }
 
     /// The modal lists the **walk** order, not the database's: the sort permutes the stored half, the

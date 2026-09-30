@@ -3,9 +3,9 @@
 ## Unreleased — iteration 17
 
 - **stopped a child process from wrecking the frame, stopped the background from asking for a password,
-  gave the 208x pool one owner, made a zapret group stop reading as empty, and made a SIP003 alias a
-  working server** (ADR-0057, ADR-0058, ADR-0059, ADR-0060, ADR-0061). Six reports from one session, and
-  two pairs of them turned out to be one defect seen from two sides.
+  gave the 208x pool one owner, made the zapret storage partition stop posing as a group, and made a
+  SIP003 alias a working server** (ADR-0057, ADR-0058, ADR-0059, ADR-0060, ADR-0061, ADR-0062). Seven
+  reports from one session, and three pairs of them turned out to be one defect seen from two sides.
   - **no child of the TUI ever inherits the terminal** (ADR-0057). The report was that pressing `d` —
     install or change the service — wrecked the interface: rows shifted and duplicated, the header and
     hotkey bar were lost, the server list ended up where the header had been, and the string
@@ -72,20 +72,21 @@
     test — so it is refused by name. The container layer is only asked when the port is genuinely held,
     because these are keystrokes.
   - **a zapret group is deleted only when it holds no strategies, and it never reads as empty**
-    (ADR-0060). Deleting the real-but-apparently-empty `zapret` group the `zapret-ctr-setup` recipe
+    (ADR-0060, decision 1 superseded by ADR-0062). Deleting the real-but-apparently-empty `zapret` group
+    the `zapret-ctr-setup` recipe
     creates wiped every strategy from the virtual `Zapret` group. Two causes, and both are fixed because
     either alone leaves the report true. The group modal rendered every group as `{server_count} srv`, and
     `server_count` is **`0` for a zapret group by construction** — it holds strategies, not servers — so
-    the row did not omit the count, it *asserted* the wrong one, and the user believed it. The row now
-    prints `{zapret_strategy_count} strategies` for a zapret group, and the two counts are mutually
-    exclusive, so reading the one that matches the kind cannot be wrong about the other. And
+    the row did not omit the count, it *asserted* the wrong one, and the user believed it. And
     `delete_group` removed the row after only the "last group" guard, so
     `zapret_strategies.group_id ON DELETE CASCADE` took the catalog with it — which emptied the virtual
     `Zapret` view, because that view is a view over exactly those strategies. It now refuses a
     `GroupKind::Zapret` group that still holds strategies, with the count in the message and a `detail`
     that says why; that is the same rule `update_group` already applied one function away. A genuinely
     empty zapret group still deletes cleanly and touches nothing, which is what the report asked for. No
-    schema change and no migration: the count was already stored and already on the summary.
+    schema change and no migration: the count was already stored and already on the summary. **The row
+    half of this entry was re-decided the same session** — see the ADR-0062 bullet below: making the row
+    honest made the wrong row *more* convincing, so the row is now not listed at all.
   - **a SIP003 plugin is judged by its canonical name, after its value is decoded** (ADR-0061). `ss://`
     links with `simple-obfs` or `v2ray-plugin` were marked
     `sing-box • unsupported • shadowsocks_sip003_plugin`. The real cause was ours, twice. `simple-obfs`
@@ -102,6 +103,33 @@
     1.14 if it had something 1.13.21 lacks; it does not — sing-box implements SIP003 internally with
     exactly two supported values, `obfs-local` and `v2ray-plugin`, in both versions — so the bump would
     have been a large unrelated change bought to fix a defect that was not there.
+  - **the raw tier's storage partition is not a group the user manages** (ADR-0062, superseding
+    ADR-0060 decision 1). The report came back after the ADR-0060 work, in the user's own words: *the
+    zapret group is **again** added by the zapret ecosystem install script into the list of groups as an
+    ordinary group … it is a special **virtual** group which sits next to `default` and is virtual.*
+    ADR-0060 had made the stored row *readable* — it printed `22 strategies` instead of `0 srv` — and a
+    readable row is a more convincing row, not a less dangerous one: the defect was not that the row said
+    the wrong number, it was that the row **existed**. `just zapret-ctr-setup` → `nekotui zapret import`
+    → `ZapretService::ensure_group` creates a `GroupKind::Zapret` row because
+    `zapret_strategies.group_id` is a **`NOT NULL`** foreign key, so the strategies need a parent to hang
+    from — call it the raw tier's **storage partition**. It is storage, not a group. The user's surface
+    for those strategies is the **virtual `Zapret` entry** ADR-0036 built, which §4 of the work notes
+    specifies as *"first in the group list, next to `default`"*. So the fix is a **boundary**, not a
+    renderer: `GroupKind::is_user_group()` (`Manual | Subscription`) is the one predicate, and
+    `neko-control` is the one place it is applied, because that is the layer the TUI, the CLI and
+    `GET /v1/groups` / `GET /v1/bootstrap` all read. `AppService::groups` and `AppService::bootstrap`
+    filter through it — the bootstrap matters most, because it is how the TUI gets its **first** list, and
+    a partition left in it would be a row the `G` modal renders before any reload could take it away.
+    `create_group`/`update_group` refuse a non-user `kind`, `rename_group`/`update_group`/`delete_group`
+    refuse a non-user target, and `reorder_groups` completes the visible permutation with the partitions
+    (`complete_group_reorder`) so the store's strict "every group exactly once" contract holds without the
+    caller knowing they exist. The TUI then **asserts** the invariant rather than trusting it:
+    `UiState::groups` is documented as holding only managed groups and `UiState::set_groups` is the single
+    funnel every assignment goes through, so a daemon of an older build cannot reintroduce the row. With
+    that stated, `group_manager_rows`' `match` on the kind is **deleted** — the strategies appear exactly
+    once, and a net that catches an invariant violation by rendering it legibly is how this defect
+    survived an iteration. No schema change and no migration: the partition keeps its meaning and its
+    `NOT NULL` FK; what changed is who is allowed to *see* the row.
 
 ## Unreleased — iteration 16
 

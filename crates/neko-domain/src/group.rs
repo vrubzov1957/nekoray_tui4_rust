@@ -8,7 +8,29 @@ pub enum GroupKind {
     Subscription,
     /// A catalog of zapret strategies. Never carries `servers` rows, and no other kind carries
     /// `zapret_strategies` rows — the invariant is enforced inside `neko-store`'s transactions.
+    ///
+    /// **It is not a group a user manages.** A `groups` row of this kind is the raw tier's *storage
+    /// partition*: `zapret_strategies.group_id` is a non-null foreign key, so the strategies need a
+    /// row to hang from, and this kind is that row. What the user sees is the **virtual `Zapret`
+    /// group** (ADR-0036), a view over the strategies in every partition — so a partition that is
+    /// also listed as an ordinary group is the same catalog shown twice, once under a name that
+    /// looks manageable and once as the view that actually is. [`GroupKind::is_user_group`] is the
+    /// predicate that keeps the two apart, and it is deliberately the only place that answers the
+    /// question.
     Zapret,
+}
+
+impl GroupKind {
+    /// Whether a group of this kind is one a user creates, renames, reorders and deletes.
+    ///
+    /// `false` for [`GroupKind::Zapret`], for the reason on the variant: a partition is storage, and
+    /// the raw tier's surface is the virtual view rather than the row behind it. Every list a user
+    /// reads — the group manager, the `[`/`]` walk, `/v1/groups` — is filtered by this, and every
+    /// mutation the group API accepts is refused by it.
+    #[must_use]
+    pub const fn is_user_group(self) -> bool {
+        matches!(self, Self::Manual | Self::Subscription)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,4 +62,26 @@ pub struct Subscription {
     pub source_rev: u64,
     pub last_update_at_ms: Option<i64>,
     pub last_error: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The predicate the whole "the zapret partition is not a group" rule rests on.
+    ///
+    /// The two user kinds are the ones a person can create, and the raw tier's partition is not: it
+    /// exists because `zapret_strategies.group_id` is a non-null foreign key, and the surface the
+    /// user gets for those strategies is the virtual `Zapret` group rather than the row they hang
+    /// from. A third user kind added later fails this test until someone decides the question
+    /// deliberately, which is the point of asserting the whole set rather than the one variant.
+    #[test]
+    fn only_the_manual_and_subscription_kinds_are_user_groups() {
+        assert!(GroupKind::Manual.is_user_group());
+        assert!(GroupKind::Subscription.is_user_group());
+        assert!(
+            !GroupKind::Zapret.is_user_group(),
+            "a zapret group is the raw tier's storage partition, not a group the user manages"
+        );
+    }
 }

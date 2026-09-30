@@ -227,6 +227,8 @@ def check_architecture_constants() -> None:
     mojibake_adr = read("docs/adr/ADR-0024-mojibake-restore-and-relative-control-gate.md")
     handbook = read("docs/architecture/implementation-foundation-handbook-v1.md")
     domain_server = read("crates/neko-domain/src/server.rs")
+    domain_group = read("crates/neko-domain/src/group.rs")
+    control_groups = read("crates/neko-control/src/groups.rs")
     xray_runtime = read("crates/neko-runtime/src/xray/mod.rs")
     store_migrations = read("crates/neko-store/src/migrations.rs")
     run_dev = read("scripts/run-dev.sh")
@@ -545,6 +547,21 @@ def check_architecture_constants() -> None:
             and 'x["plugin_opts"] = json!(opts)' in compiler
             and "unsupported Shadowsocks SIP003 plugin for sing-box" in compiler
             and "shadowsocks_sip003_plugin_maps_to_sing_box_fields" in compiler,
+        ),
+        (
+            "the group list holds the user's groups and never the raw tier's storage partition",
+            "pub const fn is_user_group(self) -> bool" in domain_group
+            and "matches!(self, Self::Manual | Self::Subscription)" in domain_group
+            and "pub fn user_groups(groups: Vec<GroupSummary>) -> Vec<GroupSummary>" in control_groups
+            and "pub fn complete_group_reorder(" in control_groups
+            and "groups: crate::groups::user_groups(self.inner.db.list_groups().await?)" in control
+            and "Ok(crate::groups::user_groups(" in control
+            and "crate::groups::complete_group_reorder(&ordered_ids, &stored)?" in control
+            and "async fn require_user_group(&self, group_id: GroupId)" in control
+            and "fn not_a_user_group() -> PublicError" in control
+            and "self.groups = neko_control::user_groups(groups);" in tui
+            and "{} srv · rev {}" in tui_modal
+            and 'format!("{} strategies", g.zapret_strategy_count)' not in tui_modal,
         ),
         (
             "current-group tests start at cursor in the active projection order",

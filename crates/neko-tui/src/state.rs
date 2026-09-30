@@ -556,6 +556,29 @@ pub struct UiState {
     pub mode: BackendMode,
     pub status: StatusSnapshot,
     pub service: ServiceSnapshot,
+    /// The groups the user manages — **never** the raw tier's storage partition.
+    ///
+    /// A `GroupKind::Zapret` row is not a group in this sense: it is the row
+    /// `zapret_strategies.group_id` hangs from, created by the `zapret-ctr-setup` import, and it holds
+    /// no servers at all (`zapret_strategies` and `servers` are different tables, so its
+    /// `server_count` is `0` by construction). Its strategies are shown by the **virtual `Zapret`
+    /// entry**, which [`Self::zapret_entry_present`] puts in the walk order beside the pinned
+    /// `Default` group and which is derived from `zapret_catalog` rather than from a row here.
+    ///
+    /// Listing the partition as well was the reported defect: the same catalog appeared twice, once
+    /// under a name that looked manageable and once as the view that actually is, and the manageable
+    /// one read as empty because it counted servers. Deleting it took the catalog with it through
+    /// `ON DELETE CASCADE`.
+    ///
+    /// # Why this is an invariant and not a filter applied at render time
+    ///
+    /// Every surface that numbers or walks the list — the `G` modal's rows, `[`/`]`, the group bar's
+    /// `i/n` — reads this one vector, and they must agree about what a group is or the cursor points
+    /// at one row while `Enter` acts on another. So the row list is filtered **once, on the way in**,
+    /// by [`Self::set_groups`] and [`Self::from_bootstrap`]; the readers can then take the vector at
+    /// face value. `neko-control` already hides partitions (`AppService::groups`), and this is the
+    /// second half of the same rule: a TUI talking to a daemon of an older build still does not show
+    /// the row.
     pub groups: Vec<GroupSummary>,
     pub profiles: Vec<Profile>,
     pub subscriptions: Vec<Subscription>,
@@ -639,7 +662,11 @@ impl UiState {
             mode: b.info.mode,
             status: b.status.clone(),
             service: ServiceSnapshot::default(),
-            groups: b.groups,
+            // Filled by [`Self::set_groups`] below rather than here, so the bootstrap goes through the
+            // same funnel as every reload — a struct literal is the one place a filter is easy to
+            // forget, and forgetting it here would be the worst of the six: this is the first list the
+            // `G` modal ever renders. See the field's own documentation for the invariant.
+            groups: Vec::new(),
             profiles: b.profiles,
             subscriptions: b.subscriptions,
             catalog,
@@ -678,8 +705,39 @@ impl UiState {
         if state.effective_connection_count() > 0 {
             state.graph = GraphMode::Primary;
         }
+        state.set_groups(b.groups);
         state.sync_traffic_connection_from_catalog();
         state
+    }
+
+    /// Replace the group list, keeping the raw tier's storage partition out of it, and re-derive the
+    /// one thing that names a group.
+    ///
+    /// The funnel every assignment to [`Self::groups`] goes through — the bootstrap, a reload, a
+    /// reorder, a refresh and an import — so the invariant the field documents holds by construction
+    /// rather than by five call sites remembering it.
+    ///
+    /// It filters with `neko_control::user_groups`, the same predicate `AppService::groups` applies,
+    /// which is what makes the two halves agree: a daemon that already hid the partition and a TUI
+    /// that filters it again reach the same list, and a TUI talking to a daemon of an older build is
+    /// corrected here rather than showing the row until the next upgrade.
+    ///
+    /// # Why it also refreshes the traffic label
+    ///
+    /// `TrafficConnectionMeta::group_label` is the group's **name** looked up in this list, and it
+    /// falls back to the raw `group_id` when the lookup misses. So a list that changes without the
+    /// label following is a header that shows a UUID where it used to show a name — the same class of
+    /// defect as the partition row, one layer down, and one nothing else would correct until the next
+    /// event. Doing it here rather than at each caller is the same argument as the filter: a rule that
+    /// every caller has to remember is a rule the sixth caller will not.
+    ///
+    /// A reorder goes through this too, and that is deliberate: the reorder names the groups the user
+    /// can see, and the control layer completes the permutation with the partitions it keeps hidden
+    /// (`neko_control::complete_group_reorder`). Filtering here cannot drop one of them from the
+    /// store, because the caller never held them in the first place.
+    pub fn set_groups(&mut self, groups: Vec<GroupSummary>) {
+        self.groups = neko_control::user_groups(groups);
+        self.refresh_traffic_connection_group_label();
     }
 
     pub fn set_flash(&mut self, message: String) {
@@ -2363,6 +2421,126 @@ mod group_sort_tests {
         // The bar's numerator counts *stored* groups only, so a real group is numbered 1..4 and not
         // 2..5 — the virtual entry is named `Z` there rather than numbered.
         assert_eq!(state.current_stored_group_position(), Some(1));
+    }
+}
+
+#[cfg(test)]
+mod group_partition_tests {
+    use super::*;
+    use neko_domain::GroupKind;
+
+    fn group(name: &str, kind: GroupKind) -> GroupSummary {
+        GroupSummary {
+            id: GroupId::new(),
+            name: name.to_owned(),
+            kind,
+            revision: 0,
+            server_count: 0,
+            zapret_strategy_count: 0,
+            traffic_up_total: 0,
+            traffic_down_total: 0,
+            last_update_at_ms: None,
+            last_error: None,
+        }
+    }
+
+    /// `set_groups` is the funnel every assignment goes through, so the partition the
+    /// `zapret-ctr-setup` import creates never becomes a row of the list the user manages.
+    ///
+    /// This is the state-level half of the same rule the `G` modal asserts: the modal can only render
+    /// what is in `groups`, and `groups` cannot hold a partition. Keeping the rule here rather than at
+    /// render time is what lets every surface — the modal's rows, `[`/`]`, the bar's `i/n` — read one
+    /// vector and still agree about what a group is.
+    #[test]
+    fn a_storage_partition_never_enters_the_group_list() {
+        let mut state = test_state();
+        state.set_groups(vec![
+            group("Default", GroupKind::Manual),
+            group("zapret", GroupKind::Zapret),
+            group("Sub", GroupKind::Subscription),
+        ]);
+
+        assert_eq!(
+            state
+                .groups
+                .iter()
+                .map(|group| group.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Default", "Sub"],
+            "the virtual Zapret entry is the only zapret thing a user sees"
+        );
+    }
+
+    /// The bootstrap goes through the same funnel — a struct literal is the one place a filter is
+    /// easy to forget, and it is the *first* list the modal ever renders.
+    #[test]
+    fn the_bootstrap_carries_no_storage_partition() {
+        let seed = test_state();
+        let built = UiState::from_bootstrap(neko_domain::BootstrapSnapshot {
+            info: seed.status.info.clone(),
+            status: seed.status.clone(),
+            groups: vec![
+                group("Default", GroupKind::Manual),
+                group("zapret", GroupKind::Zapret),
+            ],
+            profiles: Vec::new(),
+            subscriptions: Vec::new(),
+            catalog: None,
+            log_tail: Vec::new(),
+        });
+
+        assert_eq!(
+            built.groups.len(),
+            1,
+            "the partition is filtered on the way in"
+        );
+        assert_eq!(built.groups[0].name, "Default");
+    }
+
+    /// The funnel re-derives what names a group, so a list that changes cannot leave the traffic
+    /// header showing a raw `group_id` where it used to show a name.
+    ///
+    /// This is the same rule as the filter, one layer down: `TrafficConnectionMeta::group_label` is a
+    /// *lookup* into `groups` that silently falls back to the id when it misses, and a fallback is
+    /// exactly the kind of failure nobody notices — it renders, it is just wrong.
+    #[test]
+    fn replacing_the_list_renames_the_traffic_connection() {
+        let mut state = test_state();
+        let id = GroupId::new();
+        state.traffic_connection = Some(TrafficConnectionMeta {
+            server_id: ServerId::new(),
+            group_id: id,
+            endpoint: "edge.example.com:443".to_owned(),
+            country: None,
+            city: None,
+            group_label: id.to_string(),
+        });
+
+        let mut work = group("Work", GroupKind::Manual);
+        work.id = id;
+        state.set_groups(vec![work]);
+
+        assert_eq!(
+            state
+                .traffic_connection
+                .as_ref()
+                .expect("the connection survives")
+                .group_label,
+            "Work",
+            "the header names the group, not its id"
+        );
+
+        // And a partition never becomes a label, because it never reaches the list the lookup reads.
+        state.set_groups(vec![group("zapret", GroupKind::Zapret)]);
+        assert_eq!(
+            state
+                .traffic_connection
+                .as_ref()
+                .expect("the connection survives")
+                .group_label,
+            id.to_string(),
+            "with the group gone the header falls back, rather than naming the storage partition"
+        );
     }
 }
 

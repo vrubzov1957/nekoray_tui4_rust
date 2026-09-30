@@ -179,6 +179,12 @@ The target behaviour, as specified:
 - A **`z` button at the top** of the TUI. Purple when the subsystem is live, plain otherwise.
 - `z` **enables**: install/bring up the daemon if needed, and make a **virtual group `Zapret`**
   appear **first in the group list, next to `default`**.
+- **That entry is the only `Zapret` thing in the group list** (ADR-0062). The import creates a *stored*
+  `GroupKind::Zapret` row because `zapret_strategies.group_id` is a `NOT NULL` foreign key — that row is
+  the raw tier's **storage partition**, not a group, and it must never be listed beside the user's own
+  groups. `AppService::groups` and `AppService::bootstrap` filter it out through
+  `GroupKind::is_user_group`, and every group mutation refuses it; `nekotui zapret catalog` is the
+  surface that lists partitions, because it is the raw tier's own.
 - Inside it: the installed strategies. **Only the strategies come from `just`/the installer** —
   nothing else about the group is provisioned externally. No strategies installed ⇒ an empty list,
   which is a legitimate state and must render as one.

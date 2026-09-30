@@ -1912,7 +1912,7 @@ fn reload_current(
             .catalog
             .replace(c.revision, c.rows, state.sort, state.cursor_id);
     }
-    state.groups = rt.block_on(client.groups())?;
+    state.set_groups(rt.block_on(client.groups())?);
     Ok(())
 }
 
@@ -1921,7 +1921,7 @@ fn refresh_group_lists(
     rt: &tokio::runtime::Handle,
     state: &mut UiState,
 ) -> Result<(), neko_domain::PublicError> {
-    state.groups = rt.block_on(client.groups())?;
+    state.set_groups(rt.block_on(client.groups())?);
     state.subscriptions = rt.block_on(client.subscriptions())?;
     Ok(())
 }
@@ -1972,7 +1972,7 @@ fn move_group_transactional(
     let mut reordered = state.groups.clone();
     reordered.swap(*index, next);
     rt.block_on(client.reorder_groups(reordered.iter().map(|group| group.id).collect()))?;
-    state.groups = reordered;
+    state.set_groups(reordered);
     *index = next;
     Ok(true)
 }
@@ -2307,7 +2307,7 @@ fn handle_modal_key(
             };
             let result =
                 rt.block_on(client.apply_import(group, state.catalog.revision, token.clone()))?;
-            state.groups = rt.block_on(client.groups())?;
+            state.set_groups(rt.block_on(client.groups())?);
             let runtime_active = state.runtime.desired.is_some()
                 || state.runtime.applied.status != RuntimeStatus::Stopped
                 || state.runtime.observed.slots.iter().any(|slot| slot.ready);
@@ -3169,8 +3169,9 @@ fn apply_backend_event(
         Event::GroupsChanged { .. } => {
             let mut changed = false;
             if let Ok(groups) = rt.block_on(client.groups()) {
-                state.groups = groups;
-                state.refresh_traffic_connection_group_label();
+                // No separate label refresh: `set_groups` re-derives what names a group, so the two
+                // cannot be made to disagree by a caller that forgets one of them.
+                state.set_groups(groups);
                 changed = true;
             }
             if let Ok(subscriptions) = rt.block_on(client.subscriptions()) {

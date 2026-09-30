@@ -5,6 +5,7 @@ mod backup;
 pub mod catalog;
 pub mod diagnostics;
 pub mod event_hub;
+pub mod groups;
 pub mod import_registry;
 mod legacy_backup;
 pub mod operation_registry;
@@ -12,6 +13,11 @@ pub mod subscription_service;
 
 pub use app::{AppService, AppServiceConfig};
 pub use event_hub::EventSubscription;
+// `user_groups` by name, because the TUI's funnel reaches for it as `neko_control::user_groups` —
+// the same call `AppService::groups` makes, which is the point. `complete_group_reorder` is *not*
+// re-exported: it is how a reorder of the visible list reaches the store, which is `AppService`'s
+// business and nobody else's.
+pub use groups::user_groups;
 
 // The runtime facts the interface has to be able to state for itself. A TUN that captures the
 // container's traffic makes an exit a tunnel path rather than a strategy path, and the surface that

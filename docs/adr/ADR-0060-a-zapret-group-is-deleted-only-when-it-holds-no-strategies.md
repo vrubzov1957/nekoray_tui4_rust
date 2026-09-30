@@ -1,7 +1,12 @@
 # ADR-0060: A zapret group is deleted only when it holds no strategies, and it never reads as empty
 
-Status: Accepted
+Status: Accepted — **decision 1 superseded by ADR-0062**; decisions 2 and 3 stand
 Date: 2026-09-30
+Updated: 2026-09-30 (decision 1 superseded by ADR-0062)
+
+Relates to: **ADR-0062** (the storage partition is not a group the user manages). Decision 1 below made
+the zapret group's row *readable*; ADR-0062 removes the row from the list instead, so there is nothing
+left for decision 1 to format. Decisions 2 and 3 are unaffected and are the store-side half of the rule.
 
 Relates to: **ADR-0037** (the raw-tier UI must not claim a state it is not in). A row that says `0 srv`
 about a group full of strategies is a claim about a state the group is not in — the same class of defect,
@@ -38,6 +43,12 @@ row never explained); fixing only the first would leave the cascade armed for an
 group deliberately. The report asks for both, and both are here.
 
 ## Decision 1 — the row reads the count that matches the kind
+
+> **Superseded by ADR-0062.** The stored zapret row is no longer listed at all, so there is no row for
+> this decision to format: `group_manager_rows` has no branch on `GroupKind::Zapret`, and a managed row's
+> contents are always `{n} srv`. The reasoning below is kept because it is why the defect survived an
+> iteration — a legible row is a *more* convincing row, and making the count honest made the wrong row
+> easier to act on, not harder.
 
 `group_manager_rows` formats the contents of a group according to its kind: a `GroupKind::Zapret` group
 prints `{n} strategies` from `zapret_strategy_count`; every other kind prints `{n} srv` from
@@ -91,8 +102,10 @@ view was never the bug; it was the thing the bug emptied.
 
 * `crates/neko-store/src/actor.rs` — `delete_group` (the guard), `update_group` (the precedent one
   function away), `group_row_count`, and the test `deleting_a_zapret_group_is_refused_while_it_holds_strategies`.
-* `crates/neko-tui/src/modal/mod.rs` — `group_manager_rows`, the `zapret_group` test helper, and
-  `a_zapret_group_row_counts_strategies_rather_than_servers`.
+* `crates/neko-tui/src/modal/mod.rs` — `group_manager_rows` and the `zapret_partition` test helper. The
+  helper and the test decision 1 named (`a_zapret_group_row_counts_strategies_rather_than_servers`) were
+  replaced by `the_stored_zapret_partition_is_not_a_row_of_the_modal` in ADR-0062; the partition shape
+  they described is unchanged.
 * `crates/neko-domain/src/group.rs` — `GroupSummary::server_count` and `zapret_strategy_count`, and why
   the first is `0` for a zapret group by construction.
 * `crates/neko-store/migrations/0004_zapret.sql` — `zapret_strategies.group_id ON DELETE CASCADE`.

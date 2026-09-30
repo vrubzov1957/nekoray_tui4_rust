@@ -17,7 +17,9 @@ recorded as `not-run` with the exact command.
 
 ## 0. The task, verbatim in intent
 
-Six reports from one session. (1)–(5) came in the first message, (6) was added in the second.
+Seven reports from one session. (1)–(5) came in the first message, (6) was added in the second, and (7)
+came **after the first six were reported done** — it is a correction to (3)'s fix, and it is the one this
+document's §1.7 exists for.
 
 1. When Xray is being latency-tested, or sing-box runs more than ~3 groups, starting sing-box does not
    fully work — it writes a lot of open-port noise.
@@ -39,6 +41,14 @@ Six reports from one session. (1)–(5) came in the first message, (6) was added
    **zapret strategy's exit** publishes on 208N it refuses with "busy by a foreign process" and does
    nothing. The AUX pool is supposed to be **one** pool: the action should take the slot, whichever kind of
    occupant is on it (a host connection or a zapret exit).
+7. **The correction to (3), which (3)'s fix did not settle.** "Finish this inside the same iteration — you
+   did not finish the zapret strategies. The zapret group is **again** added by the zapret ecosystem
+   install script into the list of groups as an ordinary group, it is empty, although the list says it has
+   22 strategies. The point is that the zapret group must **not** appear in the list of ordinary groups! It
+   is a special **virtual** group which sits next to `default` and is virtual. Work this out properly,
+   architecturally, and implement the correct addition and display."
+   Note the shape of the failure: (3) was fixed by making the stored row *readable*, and the readable row
+   is what (7) reports. The bug was the row's **existence**, not its contents.
 
 ---
 
@@ -198,6 +208,48 @@ which already reaches the runtime handle and the container carrier.
 3. The coordinator's fallback search is bounded to the pool so it cannot invent a port outside it; a full
    pool is `PortBusy`/`ConnectionLimit` rather than a bind failure inside sing-box.
 
+### Issue 7 — the raw tier's storage partition is listed as an ordinary group (ADR-0062)
+
+**The row is required, and that is the part that takes a second look.**
+
+* `zapret_strategies.group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE`
+  (`crates/neko-store/migrations/0004_zapret.sql:54`) — the strategies need a parent row. So
+  `ZapretService::ensure_group` (`crates/neko-control/src/zapret.rs:816`) creates one on import, and it
+  **must** keep doing so. That row is the raw tier's **storage partition**; it is not a group.
+* The user's surface for those strategies is the **virtual `Zapret` entry** (ADR-0036), which
+  `zapret-open-work.md` §4 specifies as *"first in the group list, next to `default`"* — and which is
+  already implemented: `UiState::zapret_entry_present` / `group_ref_at` put it at position 0, ahead of the
+  pinned `Default`. So the ordering is **right** and must not change.
+* What was wrong is that `AppService::groups` (`app.rs:357`) and `AppService::bootstrap` (`app.rs:303`)
+  returned `db.list_groups()` **verbatim**, so the `G` modal listed the partition *as well as* the virtual
+  entry. `group_manager_rows` (`crates/neko-tui/src/modal/mod.rs:33`) reads `state.groups`, so the
+  partition became a row. Before (3)'s fix it read `0 srv`; after it, `22 strategies` — which is what the
+  user saw and reported.
+
+**Planned change — a boundary, not a renderer.**
+
+1. `GroupKind::is_user_group()` = `Manual | Subscription` — one `const fn` in `neko-domain` answering "is
+   this a group a user manages?".
+2. `crates/neko-control/src/groups.rs` (new): `user_groups(Vec<GroupSummary>) -> Vec<GroupSummary>` and
+   `complete_group_reorder(visible, stored)`. The second exists because `neko-store::reorder_groups`
+   insists on *every* group exactly once and the caller can only see the user's.
+3. `AppService::groups` **and `AppService::bootstrap`** filter through it. The bootstrap is the load-bearing
+   one: it is the TUI's **first** list, so a partition left there is a row the modal renders before any
+   reload can remove it.
+4. `require_user_group` + `not_a_user_group`; `create_group`/`update_group` refuse a non-user `kind`;
+   `rename_group`/`update_group`/`delete_group` refuse a non-user target; `reorder_groups` completes the
+   permutation.
+5. `UiState::set_groups` becomes the single funnel for `UiState::groups` (the field is documented as
+   holding only managed groups), and `from_bootstrap` fills the field empty and calls it. Five assignment
+   sites in `neko-tui/src/app.rs` become `state.set_groups(…)`.
+6. `group_manager_rows`' `match` on the kind is **deleted** — with the invariant stated, the branch is
+   dead, and a "safety net" that renders a violation legibly is how this defect survived an iteration.
+
+**Do not** filter in `neko-store` (`ZapretService::catalog`/`ensure_group` need partitions, and
+`export_json_v1`/`legacy_backup` need them to be lossless) and **do not** filter in a view (the modal's
+cursor, `[`/`]` and the bar's `i/n` must read one permutation). The boundary is `AppService` because that
+is what the TUI, the CLI and `/v1/groups` / `/v1/bootstrap` all read.
+
 ---
 
 ## 2. Order of work and status
@@ -208,17 +260,20 @@ which already reaches the runtime handle and the container carrier.
 | 2 | `service.rs` stops inheriting; `launchctl`/`systemctl` stderr goes into the error detail | done |
 | 3 | `elevation.rs` stops inheriting (probes, askpass, keepalive) | done |
 | 4 | `sync_container_bypass` decides before authorizing; non-interactive reconcile | done |
-| 5 | `delete_group` refuses a non-empty zapret group; modal prints the strategy count | done |
+| 5 | `delete_group` refuses a non-empty zapret group; modal prints the strategy count | done (the modal half **superseded** by #10) |
 | 6 | SIP003 alias canonicalization + decode-then-split | done |
 | 7 | unified AUX pool allocator + pinned-slot eviction in both directions | done |
 | 8 | tests, gates (`fmt`/`check`/`test`/`verify-static.py`/clippy) | done |
 | 9 | ADRs, CHANGELOG, `project.json`, iteration 17 report | done |
+| 10 | **issue 7** — the group boundary: `is_user_group`, `neko-control::groups`, both filtered readers, the mutation refusals, `UiState::set_groups`, the modal branch deleted | done |
+| 11 | re-run every gate after #10; extend the ADR/CHANGELOG/report/`project.json` records | done |
 
-**Final gate numbers (after the last edit):** `fmt` clean · `cargo check --workspace --all-targets
---all-features --locked` zero warnings · `cargo test --workspace --locked --no-fail-fast` **654 passed /
-0 failed / 1 ignored** · `verify-static.py` **79 passed / 1 failed** (the pre-existing archive-hygiene
-check) · clippy **zero new warnings** in every touched crate, with `neko-runtime` one *below* baseline
-(32→31) because the `sync_container_bypass` rewrite removed an `unnecessary_not`.
+**Final gate numbers (after the last edit, i.e. after #10):** `fmt` clean · `cargo check --workspace
+--all-targets --all-features --locked` zero warnings · `cargo test --workspace --locked --no-fail-fast`
+**663 passed / 0 failed / 1 ignored** · `verify-static.py` **80 passed / 1 failed** (the pre-existing
+archive-hygiene check) · clippy **zero new warnings** in every touched crate, with `neko-runtime` one
+*below* baseline (32→31) because the `sync_container_bypass` rewrite removed an `unnecessary_not`, and
+`neko-domain`/`neko-control`/`neko-tui` identical to baseline after the boundary work (1 / 9 / 28).
 
 **Two traps met while finishing, worth keeping:**
 * `grep -c "^warning:"` over clippy's output counts clippy's own `generated N warnings` summary line, so
@@ -229,12 +284,21 @@ check) · clippy **zero new warnings** in every touched crate, with `neko-runtim
 * The SIP003 static-verifier invariant had to be **repointed** at `canonical_sip003_plugin`'s new home in
   `neko-domain`; leaving it pointing at the deleted `known_sing_box_shadowsocks_plugin` would have failed
   the gate for the very defect the ADR fixes.
+* A `GroupSummary` does **not** derive `PartialEq`, so a "did this list change?" comparison has to be on
+  `(id, revision)` or not exist at all. `set_groups` returns `()`, and the one caller that needs a
+  `changed` flag (`Event::GroupsChanged`) already sets it after a successful read.
+* Removing `GroupKind` from `groups.rs`'s top-level `use` breaks the **test module**, which reaches it via
+  `use super::*` — the doc links need the explicit-path form
+  (`[`GroupKind::is_user_group`](neko_domain::GroupKind::is_user_group)`) instead.
 
 **ADRs written:** ADR-0057 (a child of the TUI never inherits the terminal), ADR-0058 (a background
 reconcile never asks for a password), ADR-0059 (the AUX pool is one pool, occupants displace each other),
-ADR-0060 (a zapret group is deleted only when it holds no strategies), ADR-0061 (a SIP003 plugin is
-judged by its canonical name). Five, not the four this doc first planned: issue 2's "never inherit the
-terminal" rule is its own decision with fifteen call sites and deserves its own record.
+ADR-0060 (a zapret group is deleted only when it holds no strategies — **decision 1 superseded by
+ADR-0062**), ADR-0061 (a SIP003 plugin is judged by its canonical name), ADR-0062 (the raw tier's storage
+partition is not a group the user manages). Six, not the four this doc first planned: issue 2's "never
+inherit the terminal" rule is its own decision with fifteen call sites, and issue 7 turned out to be a
+correction to issue 3's fix rather than a separate bug — which is itself worth an ADR, because the reason
+the first fix failed is the reason the second one deletes code instead of adding a branch.
 
 ## 3. Files touched (kept current as the work proceeds)
 
@@ -247,13 +311,21 @@ terminal" rule is its own decision with fifteen call sites and deserves its own 
 * `crates/neko-runtime/src/coordinator.rs` — `sync_container_bypass` ordering + non-interactive flag;
   bounded `find_available_port`.
 * `crates/neko-store/src/actor.rs` — `delete_group` guard.
-* `crates/neko-tui/src/modal/mod.rs` — zapret group row.
+* `crates/neko-domain/src/group.rs` — `GroupKind::is_user_group` + the variant doc that says a `Zapret`
+  row is storage, not a group.
+* `crates/neko-control/src/groups.rs` — **new**: the boundary (`user_groups`, `complete_group_reorder`).
+* `crates/neko-control/src/app.rs` — the two filtered readers, `require_user_group`/`not_a_user_group`, the
+  mutation refusals, `reorder_groups`; plus `release_aux_exit` / `toggle_aux` / `zapret_enable_at`.
+* `crates/neko-control/src/lib.rs` — `pub mod groups;` + re-exports.
+* `crates/neko-tui/src/state.rs` — the `groups` invariant, `set_groups`, `from_bootstrap`, tests.
+* `crates/neko-tui/src/app.rs` — five `state.groups = …` → `state.set_groups(…)`; the strategy→slot
+  direction evicts the connection.
+* `crates/neko-tui/src/modal/mod.rs` — the kind branch **deleted**; the row test replaced.
 * `crates/neko-import/src/normalize.rs` — plugin canonicalization + decode.
 * `crates/neko-runtime/src/singbox/compiler.rs` — same allowlist, kept in agreement.
-* `crates/neko-control/src/zapret.rs` — pool reservation from the exit side (already present) + eviction helper.
-* `crates/neko-control/src/app.rs` — `toggle_aux` pool allocation and pinned-slot eviction.
-* `crates/neko-tui/src/app.rs` — strategy→slot direction evicts the connection.
-* `docs/adr/ADR-0057…0061`, `CHANGELOG.md`, `project.json`, `docs/iteration_reports/…-17-report.md`.
+* `crates/neko-control/src/zapret.rs` — pool reservation from the exit side + eviction helper.
+* `scripts/verify-static.py` — the repointed SIP003 invariant + the new group-boundary invariant.
+* `docs/adr/ADR-0057…0062`, `CHANGELOG.md`, `project.json`, `docs/iteration_reports/…-17-report.md`.
 
 ## 4. Notes for whoever resumes
 
@@ -261,5 +333,12 @@ terminal" rule is its own decision with fifteen call sites and deserves its own 
 * `is_free` probes `127.0.0.1` only; that is sufficient because a wildcard holder makes a specific-address
   bind fail, so it is **not** changed.
 * The store's schema does **not** change in this iteration: no new migration, no `CURRENT_SCHEMA_VERSION`
-  bump. Issue 3 is a guard plus a rendering fix.
+  bump. Issue 3 is a guard, and issue 7 is a read boundary — neither touches a column.
+* **The `zapret` group must never come back into the ordinary group list.** If a future change makes it
+  appear, the first question is not "why is it rendering" but "which reader stopped filtering" — the
+  predicate is `GroupKind::is_user_group`, and there are exactly two readers that must apply it
+  (`AppService::groups`, `AppService::bootstrap`) plus the TUI's `set_groups` funnel as the second half.
+  `scripts/verify-static.py` asserts all three, so a regression fails the gate rather than the user.
+* `nekotui zapret catalog` and `nekotui doctor` read the store **directly** and still see partitions. That
+  is correct for the first (the raw tier's own surface) and a known cosmetic inconsistency for the second.
 * Every check that needs a container runtime, root, or a TTY is `not-run` here and must say so.

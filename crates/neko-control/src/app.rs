@@ -300,7 +300,10 @@ impl AppService {
         Ok(BootstrapSnapshot {
             info: self.info(),
             status,
-            groups: self.inner.db.list_groups().await?,
+            // Filtered like [`Self::groups`], and for the same reason — the bootstrap is how the TUI
+            // gets its very first list, so a partition left in here would be a partition the `G` modal
+            // renders before any reload could take it away. See [`Self::groups`] for the argument.
+            groups: crate::groups::user_groups(self.inner.db.list_groups().await?),
             profiles: self.inner.db.list_profiles().await?,
             subscriptions: self.inner.db.list_subscriptions().await?,
             catalog: self.inner.catalog.snapshot().await,
@@ -329,8 +332,35 @@ impl AppService {
         })
     }
 
+    /// The groups the user manages, in the store's order.
+    ///
+    /// # The raw tier's storage partition is not one of them
+    ///
+    /// `groups` holds two different things behind one table. A `Manual`/`Subscription` row is a group
+    /// the user created, named, sorted and can delete. A `GroupKind::Zapret` row is the raw tier's
+    /// **storage partition** — `zapret_strategies.group_id` is a non-null foreign key, so the
+    /// strategies need a row to hang from, and the `zapret-ctr-setup` import creates one. The user's
+    /// surface for those strategies is the **virtual `Zapret` group** (ADR-0036), which is a view over
+    /// the strategies in every partition.
+    ///
+    /// So a partition listed here as well is the same catalog shown twice, once under a name that
+    /// looks manageable and once as the view that actually is — which is the reported defect: a row
+    /// reading `0 srv` (a partition never carries servers), believed empty and deleted, taking the
+    /// catalog with it through `ON DELETE CASCADE`.
+    ///
+    /// This is the boundary the rule lives at, and it is the one every consumer reads: the `G` modal,
+    /// the `[`/`]` walk, the group bar's `i/n`, the CLI and `GET /v1/groups`. Filtering in the store
+    /// would hide the partitions from `ZapretService::catalog`, which walks them to build the virtual
+    /// view; filtering in a view would let the row list and the cursor disagree about what a group is.
+    /// See [`crate::groups`] for the whole argument.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the store reports for the read.
     pub async fn groups(&self) -> Result<Vec<GroupSummary>, PublicError> {
-        self.inner.db.list_groups().await
+        Ok(crate::groups::user_groups(
+            self.inner.db.list_groups().await?,
+        ))
     }
     pub async fn profiles(&self) -> Result<Vec<Profile>, PublicError> {
         self.inner.db.list_profiles().await
@@ -505,6 +535,13 @@ impl AppService {
         kind: GroupKind,
         subscription_url: Option<String>,
     ) -> Result<GroupSummary, PublicError> {
+        // The group form offers `manual` and `subscription` and nothing else, and this is what keeps
+        // that true for the HTTP API as well: a `zapret` group is the raw tier's storage partition,
+        // created by `ZapretService::ensure_group` when a strategy is imported into it, and a client
+        // that could mint one could also mint a second row the virtual view would then aggregate.
+        if !kind.is_user_group() {
+            return Err(not_a_user_group());
+        }
         let group = self
             .inner
             .db
@@ -525,6 +562,7 @@ impl AppService {
         name: String,
         expected_revision: u64,
     ) -> Result<GroupSummary, PublicError> {
+        self.require_user_group(group_id).await?;
         let group = self
             .inner
             .db
@@ -547,6 +585,15 @@ impl AppService {
         subscription_url: Option<String>,
         expected_revision: u64,
     ) -> Result<GroupSummary, PublicError> {
+        self.require_user_group(group_id).await?;
+        // Both directions are refused, for two different reasons. The target is refused because the
+        // list does not show it, so a form cannot have selected it. The *new* kind is refused because
+        // a group the user owns must not become the raw tier's storage: the strategies in it are
+        // shown through the virtual `Zapret` group, and a partition minted from the group form would
+        // be a second row that view aggregates — the same defect, reached from the other side.
+        if !kind.is_user_group() {
+            return Err(not_a_user_group());
+        }
         let group = self
             .inner
             .db
@@ -565,8 +612,21 @@ impl AppService {
         self.inner.db.list_subscriptions().await
     }
 
+    /// Renumber the user's groups in the order given, keeping the raw tier's partitions in place.
+    ///
+    /// The caller can only see [`Self::groups`], and `neko-store::reorder_groups` insists on a
+    /// permutation of *every* row — so the visible order is completed with the partitions here, in
+    /// [`crate::groups::complete_group_reorder`]. Without that the store would refuse a reorder from
+    /// the interface for omitting a row the interface is not allowed to show.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::InvalidArgument`] when `ordered_ids` is not exactly the listed groups, each named
+    /// once, and whatever the store reports for the write.
     pub async fn reorder_groups(&self, ordered_ids: Vec<GroupId>) -> Result<(), PublicError> {
-        self.inner.db.reorder_groups(ordered_ids).await?;
+        let stored = self.inner.db.list_groups().await?;
+        let complete = crate::groups::complete_group_reorder(&ordered_ids, &stored)?;
+        self.inner.db.reorder_groups(complete).await?;
         self.inner
             .events
             .emit(Event::GroupsChanged {
@@ -581,6 +641,7 @@ impl AppService {
         group_id: GroupId,
         expected_revision: u64,
     ) -> Result<(), PublicError> {
+        self.require_user_group(group_id).await?;
         let runtime = self.inner.runtime.snapshot();
         if let Some(desired) = runtime.desired.as_ref()
             && desired.connections.iter().any(|c| c.group_id == group_id)
@@ -605,6 +666,33 @@ impl AppService {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Refuse a group mutation whose target is not a group the user manages.
+    ///
+    /// The list hides the raw tier's partitions (see [`Self::groups`]), so nothing in the interface
+    /// can reach one — but the HTTP API addresses a group by id, and a rule that holds only because a
+    /// list happens not to show a row lasts until the next client. A partition stays reachable
+    /// through the raw tier's own surface, which is where a strategy import looks it up.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::NotFound`] when no group has that id, which is what the store would have said;
+    /// [`ErrorCode::InvalidArgument`] when it is a partition.
+    async fn require_user_group(&self, group_id: GroupId) -> Result<(), PublicError> {
+        let kind = self
+            .inner
+            .db
+            .list_groups()
+            .await?
+            .into_iter()
+            .find(|group| group.id == group_id)
+            .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "group not found"))?
+            .kind;
+        if kind.is_user_group() {
+            return Ok(());
+        }
+        Err(not_a_user_group())
     }
 
     pub async fn server_details(&self, id: ServerId) -> Result<ServerDetails, PublicError> {
@@ -4976,6 +5064,25 @@ fn now_ms() -> i64 {
 /// instead of restating it at every emit site.
 fn revision_ms() -> u64 {
     u64::try_from(now_ms()).unwrap_or_default()
+}
+
+/// The refusal a group mutation gets when its target — or the kind it asks for — is the raw tier's
+/// storage partition rather than a group the user manages.
+///
+/// One constructor rather than a message per site, because it is one rule with one reason: the group
+/// list does not show partitions (see [`AppService::groups`]), so nothing in the interface can name
+/// one, and the only route that legitimately creates or edits one is the strategy import
+/// (`ZapretService::ensure_group`). The detail names that route, because a user who reached this from
+/// the HTTP API is asking "then how do I add a strategy" and the answer is not in the error's title.
+fn not_a_user_group() -> PublicError {
+    PublicError::new(
+        ErrorCode::InvalidArgument,
+        "a zapret group is the raw tier's storage partition, not a group you manage",
+    )
+    .detail(
+        "its strategies are shown by the virtual Zapret group beside Default; import and remove them \
+         with `nekotui zapret`",
+    )
 }
 
 /// The connection set after making `incoming` the Primary, given the set that is running now.
