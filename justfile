@@ -371,6 +371,17 @@ package-windows:
 run-package:
     sh scripts/run-package.sh
 
+# Run the staged bundle with the **distribution block** moved to `base` (ADR-0063).
+#
+# `base` defaults to 2080 and may be written as a number; either way it is passed to the bundle as
+# `NEKOTUI_BASE_PORT`, which the binary reads once at startup and applies before any port is chosen.
+# The Primary listens on `base` and every AUX port — for a server row and a zapret strategy exit
+# alike — is derived from it: `just run-package-port 3055` puts the Primary on 3055 and the first AUX
+# on 3056. The override is **not persisted**, so it moves the block for this run only and leaves the
+# bundle's stored configuration alone.
+run-package-port base="2080":
+    NEKOTUI_BASE_PORT={{base}} sh scripts/run-package.sh
+
 # Full local release preflight: verify the workspace, then stage a bundle
 release-check:
     just verify

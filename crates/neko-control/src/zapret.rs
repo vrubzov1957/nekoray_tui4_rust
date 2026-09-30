@@ -483,6 +483,14 @@ pub struct ZapretService {
     paths: AppPaths,
     db: DbHandle,
     runtime: Option<RuntimeHandle>,
+    /// The base port of the distribution block, from the one owner that knows it
+    /// ([`neko_platform::AppConfig::socks_port`], after the `NEKOTUI_BASE_PORT` override).
+    ///
+    /// Stored rather than read from the environment here, because the exit allocator must agree with
+    /// the runtime's AUX listeners and the runtime got its base at startup: two readers of the same
+    /// variable that happen to be called at different times is the drift `neko_domain::ports` exists
+    /// to remove.
+    base_port: u16,
     tester: ZapretTester<HttpsProbe>,
 }
 
@@ -502,11 +510,17 @@ impl ZapretService {
     ///
     /// Returns [`ErrorCode::Internal`] when the tester's TLS backend cannot be initialised, which is
     /// a defect in the build rather than anything about the user's machine.
-    pub fn new(paths: AppPaths, db: DbHandle, runtime: RuntimeHandle) -> Result<Self, PublicError> {
+    pub fn new(
+        paths: AppPaths,
+        db: DbHandle,
+        runtime: RuntimeHandle,
+        base_port: u16,
+    ) -> Result<Self, PublicError> {
         Ok(Self {
             paths,
             db,
             runtime: Some(runtime),
+            base_port,
             tester: ZapretTester::new(HttpsProbe::new()?, ZapretTestConfig::default()),
         })
     }
@@ -516,11 +530,12 @@ impl ZapretService {
     /// # Errors
     ///
     /// As [`Self::new`].
-    pub fn read_only(paths: AppPaths, db: DbHandle) -> Result<Self, PublicError> {
+    pub fn read_only(paths: AppPaths, db: DbHandle, base_port: u16) -> Result<Self, PublicError> {
         Ok(Self {
             paths,
             db,
             runtime: None,
+            base_port,
             tester: ZapretTester::new(HttpsProbe::new()?, ZapretTestConfig::default()),
         })
     }
@@ -1897,27 +1912,23 @@ impl ZapretExitStatus {
 
 /// The published port a pinned exit slot maps to, or `None` when there is no such slot.
 ///
-/// `slot` is 1-based, because that is how the AUX hotkeys are numbered: `shift+1` is the first slot.
-/// Slot 1 is [`exit::HOST_PORT_BASE`] itself (2081 by default), and the span runs 15 ports — one per
-/// AUX slot the runtime can hold, which is not a coincidence but the reason
-/// [`exit::HOST_PORT_SPAN`] has the value it does.
+/// `slot` is 1-based, because that is how the AUX hotkeys are numbered: `shift+1` is the first slot,
+/// which is [`neko_domain::ports::first_aux_port`] — one above `base` — and the span runs 15 ports,
+/// one per AUX slot the runtime can hold.
 ///
 /// # Why the mapping lives here and not in the caller
 ///
 /// The AUX pool is allocated in this crate, and a caller that re-derives a port range is a second
 /// source of truth for it whose failure mode is silent: two ranges drift into each other and the
-/// product binds a port it did not mean to. The TUI therefore passes the digit and never the port.
+/// product binds a port it did not mean to. The TUI therefore passes the digit and the owner's base
+/// port and never computes the number itself.
 ///
-/// This *is* the 208x range since `ADR-0047`: a zapret exit is an AUX channel, so its published port
-/// is an AUX slot's number rather than a range of its own. A pinned exit slot therefore chooses the
-/// same number `shift+<n>` chooses for a server row.
+/// `base` is a parameter rather than a constant because the block has one owner
+/// ([`neko_domain::ports`]): set `NEKOTUI_BASE_PORT=3055` and slot 1 is 3056, for a server row and a
+/// strategy exit alike (ADR-0047).
 #[must_use]
-pub const fn exit_slot_port(slot: u8) -> Option<u16> {
-    let slot = slot as u16;
-    if slot == 0 || slot > exit::HOST_PORT_SPAN + 1 {
-        return None;
-    }
-    Some(exit::HOST_PORT_BASE + (slot - 1))
+pub const fn exit_slot_port(base: u16, slot: u8) -> Option<u16> {
+    neko_domain::ports::aux_port(base, slot as u16)
 }
 
 /// The ports an exit must not take: the runtime's own, held or planned, plus the exits already up.
@@ -2016,7 +2027,7 @@ impl ZapretService {
     /// * **Which strategy.** The argument, resolved against the catalog — the same resolution
     ///   `import` and `enable` use, so a strategy the CLI can enable is one an exit can run.
     /// * **Which port.** `port` when the caller named one, otherwise the port an exit already running
-    ///   this strategy publishes, otherwise the first free port above [`exit::HOST_PORT_BASE`]. The
+    ///   this strategy publishes, otherwise the first free AUX port above the configured base. The
     ///   middle case is what makes a repeated `exit up` idempotent instead of piling up exits, and it
     ///   is the reason the port is the exit's identity rather than the strategy's.
     /// * **Which container.** [`exit::container_name`] of that port, which is why re-pointing an exit
@@ -2146,8 +2157,9 @@ impl ZapretService {
         // or on the image's own 1080 would produce a container that binds a port another part of the
         // product believes it owns — the failure the range split exists to prevent, arriving through
         // the one door that takes a number from outside.
+        let aux_range = neko_domain::ports::aux_range(self.base_port);
         if let Some(port) = port
-            && !(exit::HOST_PORT_BASE..=exit::HOST_PORT_BASE + exit::HOST_PORT_SPAN).contains(&port)
+            && !aux_range.contains(&port)
         {
             return Err(PublicError::new(
                 ErrorCode::InvalidArgument,
@@ -2156,8 +2168,8 @@ impl ZapretService {
             .detail(format!(
                 "an exit publishes on {}..={}; pick one of those, or omit the port and let nekotui \
                  choose the first free one",
-                exit::HOST_PORT_BASE,
-                exit::HOST_PORT_BASE + exit::HOST_PORT_SPAN
+                aux_range.start(),
+                aux_range.end()
             )));
         }
         // A **pinned** port is not exempt from the pool. `allocate_exit_port` reserves the runtime's
@@ -2250,7 +2262,7 @@ impl ZapretService {
     /// signal that the 15-channel ceiling has been reached (ADR-0042 decision 2).
     fn allocate_exit_port(&self, existing: &[exit::ExitRecord]) -> Result<u16, PublicError> {
         ports::allocate_reserved(
-            exit::HOST_PORT_BASE,
+            neko_domain::ports::first_aux_port(self.base_port),
             exit::HOST_PORT_SPAN,
             &exit_port_reservations(self.runtime().ok(), existing),
         )
@@ -2762,9 +2774,13 @@ mod tests {
             Some("127.0.0.1:2081")
         );
         assert_eq!(
-            row(Some(exit::HOST_PORT_BASE + exit::HOST_PORT_SPAN - 1))
-                .endpoint()
-                .as_deref(),
+            row(Some(
+                neko_domain::ports::first_aux_port(neko_domain::ports::DEFAULT_BASE_PORT)
+                    + exit::HOST_PORT_SPAN
+                    - 1
+            ))
+            .endpoint()
+            .as_deref(),
             Some("127.0.0.1:2094"),
             "the last port of the pool is the last one a slot can name"
         );
@@ -2784,22 +2800,23 @@ mod tests {
     /// nekotui choose, which would make "pinned" mean "sometimes pinnable".
     #[test]
     fn every_exit_port_has_a_slot_and_no_slot_leaves_the_range() {
-        let first = exit::HOST_PORT_BASE;
-        let last = exit::HOST_PORT_BASE + exit::HOST_PORT_SPAN;
+        let base = neko_domain::ports::DEFAULT_BASE_PORT;
+        let first = neko_domain::ports::first_aux_port(base);
+        let last = neko_domain::ports::last_aux_port(base);
         let last_slot = u8::try_from(exit::HOST_PORT_SPAN + 1).expect("the span fits in a slot");
         assert_eq!(
-            exit_slot_port(1),
+            exit_slot_port(base, 1),
             Some(first),
             "slot 1 is the first exit port"
         );
         assert_eq!(
-            exit_slot_port(last_slot),
+            exit_slot_port(base, last_slot),
             Some(last),
             "the last slot is the last exit port"
         );
-        assert_eq!(exit_slot_port(0), None, "slots are 1-based");
+        assert_eq!(exit_slot_port(base, 0), None, "slots are 1-based");
         assert_eq!(
-            exit_slot_port(last_slot + 1),
+            exit_slot_port(base, last_slot + 1),
             None,
             "there is no slot past the range"
         );
@@ -2807,7 +2824,7 @@ mod tests {
         // Every slot in the range maps to a distinct port inside it, and the set of them is the range
         // itself — which is what makes the mapping a bijection rather than an injection.
         let mut ports = (1..=last_slot)
-            .map(|slot| exit_slot_port(slot).expect("in range"))
+            .map(|slot| exit_slot_port(base, slot).expect("in range"))
             .collect::<Vec<_>>();
         ports.sort_unstable();
         ports.dedup();

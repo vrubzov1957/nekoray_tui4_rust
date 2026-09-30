@@ -554,6 +554,13 @@ pub struct BackendTransitionRequest {
 #[derive(Debug, Clone)]
 pub struct UiState {
     pub mode: BackendMode,
+    /// The base port of the distribution block, as the **owner** reports it.
+    ///
+    /// Read from [`InfoSnapshot::base_port`] rather than from a local configuration, because in remote
+    /// mode this process has no local configuration and the daemon's block is the one actually in
+    /// use: a TUI that invented 2080 would direct `shift+<n>` at ports the daemon is not listening on.
+    /// The derivations live in [`neko_domain::ports`]; this is only the value they are applied to.
+    pub base_port: u16,
     pub status: StatusSnapshot,
     pub service: ServiceSnapshot,
     /// The groups the user manages — **never** the raw tier's storage partition.
@@ -660,6 +667,7 @@ impl UiState {
         }
         let mut state = Self {
             mode: b.info.mode,
+            base_port: b.info.base_port,
             status: b.status.clone(),
             service: ServiceSnapshot::default(),
             // Filled by [`Self::set_groups`] below rather than here, so the bootstrap goes through the
@@ -1064,6 +1072,19 @@ impl UiState {
     #[must_use]
     pub fn primary_active(&self) -> bool {
         self.primary_connection().is_some()
+    }
+
+    /// Whether an AUX channel is up while the Primary role is not.
+    ///
+    /// The state the header's sixth colour exists for. An AUX-only runtime is a listener that is
+    /// serving traffic while nothing holds the Primary role — neither [`Self::primary_active`] (which
+    /// is false) nor "nothing is running" (which is false too) describes it, and before this predicate
+    /// the header fell through to `SERVER SELECTED` or `RUNTIME OFF`, i.e. it said nothing was up
+    /// while a channel was listening. Read from the observed AUX slot, like every other readiness
+    /// predicate here: intent alone never paints the header as connected.
+    #[must_use]
+    pub fn aux_only_active(&self) -> bool {
+        !self.primary_active() && runtime_slot_ready(&self.runtime, RuntimeSlot::Aux)
     }
 
     #[must_use]
@@ -1600,6 +1621,70 @@ mod runtime_truth_tests {
         assert!(!runtime_slot_ready(&runtime, RuntimeSlot::Primary));
         runtime.observed.slots[0].ready = true;
         assert!(runtime_slot_ready(&runtime, RuntimeSlot::Primary));
+    }
+
+    /// An AUX channel can be up while no Primary role is held, and that state must be visible: the
+    /// header's sixth colour is decided on this predicate, and before it existed the screen said
+    /// "nothing is running" while a listener was answering.
+    #[test]
+    fn an_aux_channel_without_a_primary_reads_as_aux_only() {
+        let mut state = test_state();
+        state.runtime.applied.slots.aux = RuntimeStatus::Running;
+        state
+            .runtime
+            .observed
+            .slots
+            .push(neko_domain::ObservedSlot {
+                slot: RuntimeSlot::Aux,
+                pid: Some(7),
+                ready: true,
+            });
+        assert!(state.aux_only_active());
+        assert!(!state.primary_active());
+
+        // The moment a Primary is observed ready, the predicate yields to it: the two states are
+        // exclusive by construction, and the header picks SOCKS over AUX.
+        state.runtime.applied.slots.primary = RuntimeStatus::Running;
+        state
+            .runtime
+            .observed
+            .slots
+            .push(neko_domain::ObservedSlot {
+                slot: RuntimeSlot::Primary,
+                pid: Some(8),
+                ready: true,
+            });
+        state.runtime.applied.connections.push(AppliedConnection {
+            server_id: ServerId::new(),
+            socks_addr: "127.0.0.1:2080".parse().expect("a literal address"),
+            primary: true,
+            share_lan: false,
+        });
+        assert!(state.primary_active());
+        assert!(!state.aux_only_active());
+    }
+
+    #[test]
+    fn the_owner_decides_the_base_port_not_the_local_default() {
+        // The TUI reads the base off the bootstrap's `InfoSnapshot`, so a daemon on a moved block is
+        // reported faithfully instead of being pinned to 2080 by a local constant.
+        let mut bootstrap = neko_domain::BootstrapSnapshot {
+            info: test_state().status.info.clone(),
+            status: test_state().status.clone(),
+            groups: Vec::new(),
+            profiles: Vec::new(),
+            subscriptions: Vec::new(),
+            catalog: None,
+            log_tail: Vec::new(),
+        };
+        bootstrap.info.base_port = 3055;
+        let state = UiState::from_bootstrap(bootstrap);
+        assert_eq!(state.base_port, 3055);
+        assert_eq!(
+            neko_domain::ports::aux_port(state.base_port, 1),
+            Some(3056),
+            "the first AUX follows the owner's base"
+        );
     }
 
     #[test]
@@ -2198,6 +2283,7 @@ pub(crate) fn test_state() -> UiState {
         capabilities: Vec::new(),
         sing_box_version: None,
         xray_version: None,
+        base_port: neko_domain::ports::DEFAULT_BASE_PORT,
         mode: BackendMode::Embedded,
         effects_enabled: false,
     };

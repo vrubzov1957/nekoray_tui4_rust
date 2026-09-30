@@ -131,6 +131,73 @@
     survived an iteration. No schema change and no migration: the partition keeps its meaning and its
     `NOT NULL` FK; what changed is who is allowed to *see* the row.
 
+- **made the Primary a role the plan may hold zero times, gave the distribution block one base port, and
+  stopped opening the virtual `Zapret` group from waiting on two reads** (ADR-0063, ADR-0064, ADR-0065).
+  Three more reports on the same iteration.
+  - **the Primary is a role, not an axiom** (ADR-0064). `+` / `shift+<n>` on a server row while nothing
+    was connected **promoted** the server to Primary on the base port instead of putting it on an AUX
+    slot, because `toggle_aux` opened with `if applied.connections.is_empty() { connect_primary() }` —
+    and `shift+1`, which names `base+1`, then landed on `base`. The shortcut was removed, but that alone
+    was not enough: `DesiredRuntime::normalize` **forced** index 0 to be the Primary, so an AUX-only set
+    was not representable and the shortcut was what hid it. `normalize` now **preserves** the role —
+    moving a flagged member to the front if one carries the flag and promoting nothing otherwise — and
+    the type answers the question through `primary()`, `aux()` and `has_primary()`. Every reader that
+    wrote `connections[0]` now asks one of them: the compiler renders a Primary slot only when the role
+    is held and iterates `aux()` for the AUX channels (`.skip(1)` would drop a real AUX on an AUX-only
+    set), and the coordinator's port preservation, allocation, applied mapping and Xray guard all read
+    the flag. The ceiling follows the block rather than a flat 16: one Primary plus `ports::AUX_SLOTS`
+    auxiliaries, so a plan with no Primary has one fewer member, not the same count. `toggle_aux` never
+    changes the role in either direction — dropping the Primary member leaves an AUX-only set instead of
+    quietly promoting another member, which was the other half of the same defect. TUN and the system
+    proxy need a Primary (its config carries the bridge; the proxy dials its port), and the two now
+    **resolve** one through a shared `ensure_primary` instead of refusing: the persisted selection
+    (`profile.selected_server_id`, what the last connected server left behind — remembered across a
+    restart) is promoted if already in the set and added if not, else the first connection already up is
+    promoted, else the action names itself in a "select a server" refusal. Refusing was the regression the
+    AUX-only model introduced: before it, "nothing connected" was the only no-Primary state and enabling
+    TUN or `o` started that remembered server; an AUX-only runtime added a second such state and lost the
+    behaviour. A promoted connection's port is cleared so the role lands on the block's **base**, and
+    `compile_plan` keeps its own refusal because it is a pure function with no access to a selection. And
+    the header gets its **sixth** state: `UiState::aux_only_active()`
+    is `!primary_active() && runtime_slot_ready(Aux)`, painted with its own label (`AUX`) on
+    `theme::HEADER_AUX_SURFACE` — a deliberate step **lighter** than `HEADER_IDLE_SURFACE`, `neutral`,
+    because there is no mode colour to borrow. Before it, an AUX-only runtime fell through to `SERVER
+    SELECTED` or `RUNTIME OFF` — the screen said nothing was running while a listener was answering.
+  - **the distribution block has one base port** (ADR-0063). The block — Primary on `base`, AUX slots
+    `base+1 ..= base+15` — was spelled in four places, and the two that mattered were literals: the
+    runtime's AUX search derived from `socks_port` correctly, but `exit::HOST_PORT_BASE = 2081` did not,
+    so setting `socks_port = 3055` moved the AUX listeners to 3056 while every zapret exit stayed on
+    2081 — two subsystems silently published into two different pools. `neko_domain::ports` now owns the
+    block: `DEFAULT_BASE_PORT`, `AUX_SLOTS`/`AUX_SPAN`, `aux_port`/`aux_range`/`is_aux_port`, the
+    environment variable's name and `parse_base_port`, all pure and all in one place, because
+    `DesiredRuntime::normalize` states the ceiling in terms of the same count. `AppConfig::socks_port` is
+    documented as **the base port** and defaulted from it, and `load_or_create` applies
+    `NEKOTUI_BASE_PORT` **in memory, never written back** — a launcher flag is not a configuration
+    change, and a malformed value is a refusal rather than a fallback to the default, because a user who
+    asked for 3055 and got 2080 would read the wrong ports off a screen that looks like it is working.
+    `exit::HOST_PORT_BASE` is **deleted**, not re-pointed (a second literal *is* the defect):
+    `HOST_PORT_SPAN` derives from `ports::AUX_SPAN`, the exit allocator takes `ZapretService::base_port`,
+    and `neko_control::exit_slot_port(base, slot)` is a thin call to `ports::aux_port`, so the mapping the
+    TUI uses for a server row and the one an exit slot uses are the same function. The TUI never invents
+    a port: it reads the owner's base from `InfoSnapshot::base_port` (`serde(default)` for older daemons),
+    which is also the only honest answer in remote mode, where it has no local configuration at all. And
+    `just run-package-port base="2080"` runs the staged bundle with the block moved, defaulting to 2080
+    and passing a written number through.
+  - **opening the virtual `Zapret` group is a read, not a wait** (ADR-0065). The view entry called
+    `refresh_zapret_state` **synchronously** before flipping `zapret_view`, and that function is two
+    `rt.block_on(client.…)` calls — a catalog read (a store query plus a catalog read) and an engine
+    snapshot — so the keystroke waited for two round trips, which is the reported half-second; an
+    ordinary group switch is one `set_current_group` and is under 100 ms. The rule was already written
+    two functions away, on the container-router check, whose asynchrony exists precisely because opening
+    the view must not wait. `enter_zapret_view` now flips the view first and requests one `PendingZapret`
+    on the Tokio runtime, polled in `run_blocking` exactly like `PendingImport`/`PendingPlane`/
+    `PendingRouter`. The two halves are one task returning `ZapretReads { catalog, engine }`, so a finished
+    read writes both surfaces together rather than at two different moments; both are best-effort, because
+    a transient failure must not stop the view from opening. `place_zapret_cursor` is shared by the entry
+    (from whatever the TUI already held) and the late catalog, and is a no-op when a cursor exists. The
+    startup read stays synchronous on purpose: it is once, before the first frame, where there is no
+    frame to delay.
+
 ## Unreleased — iteration 16
 
 - **made the strategy tester agree with reality, made a sweep stop turning the tier off, and made a

@@ -8,6 +8,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_base_port() -> u16 {
+    crate::ports::DEFAULT_BASE_PORT
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InfoSnapshot {
     pub api_major: u32,
@@ -18,6 +22,8 @@ pub struct InfoSnapshot {
     pub sing_box_version: Option<String>,
     #[serde(default)]
     pub xray_version: Option<String>,
+    #[serde(default = "default_base_port")]
+    pub base_port: u16,
     pub mode: BackendMode,
     #[serde(default = "default_true")]
     pub effects_enabled: bool,

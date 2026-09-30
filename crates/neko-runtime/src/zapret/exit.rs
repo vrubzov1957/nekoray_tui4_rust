@@ -55,9 +55,9 @@
 //!
 //! | Port | Owner | Range | What it is |
 //! |---|---|---|---|
-//! | the **published port** | nekotui, per exit | 208x, from [`HOST_PORT_BASE`] | where the container's SOCKS appears on the host — the address a client dials |
+//! | the **published port** | nekotui, per exit | the first AUX slot above the base | where the container's SOCKS appears on the host — the address a client dials |
 //! | [`CONTAINER_SOCKS_PORT`] | the image, fixed | 1080 | inside the netns, the traffic `nfqws` desynchronises |
-//! | `cfg.socks_port` | nekotui | 2080 | the **Primary** listener, which an exit must never take |
+//! | `cfg.socks_port` | nekotui | the base, 2080 by default | the **Primary** listener, which an exit must never take |
 //!
 //! The published port is drawn from the **same pool** as nekotui's auxiliary SOCKS listeners, because
 //! an exit *is* an auxiliary channel (ADR-0042): a client points at `127.0.0.1:2083` whether 2083 is a
@@ -137,25 +137,14 @@ pub const QUEUE: u16 = DEFAULT_QUEUE;
 /// module docs for why conflating the two ranges is the bug this contract exists to prevent.
 pub const CONTAINER_SOCKS_PORT: u16 = 1080;
 
-/// The first port an exit publishes on the host, when nekotui has to choose one.
+/// How far the first auxiliary port is searched before an exit is refused.
 ///
-/// It is the **first auxiliary port of the shared AUX pool** — one above `cfg.socks_port`'s default
-/// `2080`. An exit is an AUX channel (ADR-0042), so it takes an AUX slot's number rather than a range
-/// of its own: a client points at `127.0.0.1:2083` whether 2083 is a VPN AUX or a zapret exit.
-///
-/// That makes the pool a **single namespace with two writers**, which is why allocation is
-/// [`crate::ports::allocate_reserved`] with the runtime's ports and the running exits' ports in the
-/// reserved set, and why the container's own fixed [`CONTAINER_SOCKS_PORT`] stays far below it. See
-/// `ADR-0047`.
-pub const HOST_PORT_BASE: u16 = 2081;
-
-/// How far [`HOST_PORT_BASE`] is searched before an exit is refused.
-///
-/// Fourteen, so the pool holds fifteen auxiliary ports — one per AUX slot the runtime model can hold
-/// ([`neko_domain::DesiredRuntime::normalize`] refuses more than sixteen connections, one of which is
-/// the Primary): an exit is AUX-only (Р10), so an installation can never need more than fifteen, and
-/// a wider search would only hide a leak of abandoned exits.
-pub const HOST_PORT_SPAN: u16 = 14;
+/// Derived from [`neko_domain::ports::AUX_SPAN`] rather than written as a literal, because the span
+/// is a property of the shared AUX block: the base moved into `neko_domain::ports` and this is the
+/// half that must not be able to drift from it. Fourteen spans the fifteen AUX slots the runtime
+/// model can hold (`neko_domain::ports::AUX_SLOTS`); a wider search would only hide a leak of
+/// abandoned exits.
+pub const HOST_PORT_SPAN: u16 = neko_domain::ports::AUX_SPAN;
 
 /// The prefix of a container exit's name, so one is recognisable in `docker ps` without a label
 /// query. The port follows, which is what makes `down 2081` and `down <strategy>` both expressible.
@@ -967,29 +956,27 @@ mod tests {
     }
 
     #[test]
-    fn the_pool_starts_at_the_first_aux_slot_and_stays_below_the_primary_ceiling() {
-        // The new contract (ADR-0047): an exit publishes on an *auxiliary* port, not on a range of
-        // its own. The pool starts one above `cfg.socks_port`'s default, so it never takes the
-        // Primary's 2080, and it is 15 ports — the model's auxiliary ceiling, because an exit is
-        // AUX-only and a wider search could only hide abandoned exits.
-        const DEFAULT_SOCKS_PORT: u16 = 2080;
+    fn the_pool_span_is_the_aux_block_and_has_no_base_of_its_own() {
+        // The contract (ADR-0047): an exit publishes on an *auxiliary* port, not on a range of its
+        // own. The base lives in `neko_domain::ports` now, so this module states only the span — and
+        // it derives it from the block rather than repeating the number, which is what lets a
+        // configured base (3055, say) move both the AUX listeners and the exits together.
+        use neko_domain::ports;
+        assert_eq!(HOST_PORT_SPAN, ports::AUX_SPAN);
+        assert_eq!(HOST_PORT_SPAN + 1, ports::AUX_SLOTS);
+        // The first AUX slot is one above the base, never the Primary's port.
         assert_eq!(
-            HOST_PORT_BASE,
-            DEFAULT_SOCKS_PORT + 1,
-            "slot 1 is the first AUX port, not the Primary's"
+            ports::first_aux_port(ports::DEFAULT_BASE_PORT),
+            ports::DEFAULT_BASE_PORT + 1
         );
-        assert_eq!(HOST_PORT_BASE + HOST_PORT_SPAN, DEFAULT_SOCKS_PORT + 15);
-        assert_eq!(HOST_PORT_SPAN + 1, 15);
         // The container's own listener stays far below the pool: it is inside the netns and must
         // never be mistaken for a port a client can dial.
         assert!(
-            CONTAINER_SOCKS_PORT < HOST_PORT_BASE,
+            CONTAINER_SOCKS_PORT < ports::first_aux_port(ports::DEFAULT_BASE_PORT),
             "the container's own listener must sit below every AUX slot"
         );
-        assert!(
-            HOST_PORT_BASE + HOST_PORT_SPAN < u16::MAX,
-            "the search must not be able to wrap"
-        );
+        // A base at the top of the range still yields a block that does not wrap.
+        assert_eq!(ports::last_aux_port(ports::MAX_BASE_PORT), u16::MAX);
     }
 
     #[test]

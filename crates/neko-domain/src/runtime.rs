@@ -42,12 +42,31 @@ pub struct DesiredRuntime {
 }
 
 impl DesiredRuntime {
+    /// Return the plan with its invariants restored: a valid SOCKS plan, and a Primary role that is
+    /// held **zero or one** times.
+    ///
+    /// # The Primary is a role, not an axiom
+    ///
+    /// This used to *force* `connections[0]` to be the Primary — it located the flagged member and
+    /// moved it to index 0, then set the flag to `index == 0` for everyone. That is correct when a
+    /// Primary exists and wrong when none does: a set of AUX channels is a state the product can
+    /// legitimately be in (`connect_primary` is not the only way to start a connection), and the old
+    /// rule could not represent it. The caller that wanted an AUX-only set was left to *promote* a
+    /// server instead, which is the reported defect: `shift+1` on a server row put it on 2080.
+    ///
+    /// So `normalize` now **preserves** the role rather than inventing it. If any member carries the
+    /// flag it is moved to the front — every reader assumes "Primary first when there is one" — and
+    /// nothing else is flagged. If none carries it, the order is left alone and nothing is promoted.
+    ///
+    /// # The AUX ceiling
+    ///
+    /// A plan may hold at most one Primary plus [`crate::ports::AUX_SLOTS`] auxiliaries, which is
+    /// exactly one member per port in the distribution block. The old flat `> 16` check let a plan
+    /// with no Primary hold sixteen AUX connections and bind a sixteenth port the block does not
+    /// have; the check is now against the block, so the model and the port namespace cannot disagree.
     pub fn normalize(mut self) -> Result<Self, &'static str> {
         if self.tun_enabled {
             self.socks_enabled = true;
-        }
-        if self.connections.len() > 16 {
-            return Err("at most 16 runtime connections are allowed");
         }
         if self.socks_enabled && self.connections.is_empty() {
             return Err("runtime requires at least one connection");
@@ -57,12 +76,44 @@ impl DesiredRuntime {
             self.tun_enabled = false;
             return Ok(self);
         }
-        let primary_pos = self.connections.iter().position(|c| c.primary).unwrap_or(0);
-        self.connections.swap(0, primary_pos);
+        let has_primary = self.connections.iter().any(|c| c.primary);
+        if has_primary {
+            let primary_pos = self.connections.iter().position(|c| c.primary).unwrap_or(0);
+            self.connections.swap(0, primary_pos);
+        }
+        let aux_count = self.connections.len() - usize::from(has_primary);
+        if aux_count > usize::from(crate::ports::AUX_SLOTS) {
+            return Err("too many AUX connections for the port block");
+        }
         for (index, conn) in self.connections.iter_mut().enumerate() {
-            conn.primary = index == 0;
+            conn.primary = has_primary && index == 0;
         }
         Ok(self)
+    }
+
+    /// The member holding the Primary role, or `None` when the set is AUX-only.
+    ///
+    /// The one question every reader that used to write `connections[0]` should ask instead: the
+    /// Primary carries the config TUN bridges through and the port the system proxy dials, so
+    /// "which channel is the Primary" is a role lookup, answered by the flag, not by an index.
+    #[must_use]
+    pub fn primary(&self) -> Option<&RuntimeConnection> {
+        self.connections.iter().find(|conn| conn.primary)
+    }
+
+    /// The AUX members, in order.
+    ///
+    /// The complement of [`Self::primary`], and the iterator every place that used `.skip(1)` should
+    /// use: with the role now held zero or one times, skipping index 0 would drop an AUX channel
+    /// whenever there is no Primary.
+    pub fn aux(&self) -> impl Iterator<Item = &RuntimeConnection> {
+        self.connections.iter().filter(|conn| !conn.primary)
+    }
+
+    /// Whether the set holds the Primary role.
+    #[must_use]
+    pub fn has_primary(&self) -> bool {
+        self.connections.iter().any(|conn| conn.primary)
     }
 }
 
@@ -180,5 +231,87 @@ impl Default for SystemProxySnapshot {
             endpoint: None,
             message: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{GroupId, ProfileId, ServerId};
+
+    fn connection(primary: bool) -> RuntimeConnection {
+        RuntimeConnection {
+            group_id: GroupId::new(),
+            server_id: ServerId::new(),
+            profile_id: ProfileId::new(),
+            socks_port: None,
+            primary,
+            share_lan: false,
+        }
+    }
+
+    fn plan(connections: Vec<RuntimeConnection>) -> DesiredRuntime {
+        DesiredRuntime {
+            generation: 1,
+            profile_id: ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: false,
+            connections,
+        }
+    }
+
+    /// The state the old `normalize` could not represent: channels are up and none of them is the
+    /// Primary. It must survive normalization **without** promoting one of them — the reported defect
+    /// was exactly such a promotion happening behind the user's back.
+    #[test]
+    fn an_aux_only_set_keeps_no_primary() {
+        let normalized = plan(vec![connection(false), connection(false)])
+            .normalize()
+            .expect("an AUX-only set is valid");
+        assert!(!normalized.has_primary());
+        assert!(normalized.primary().is_none());
+        assert_eq!(normalized.aux().count(), 2);
+        assert!(normalized.connections.iter().all(|conn| !conn.primary));
+    }
+
+    /// When a member does carry the role it is moved to the front and is the only one flagged, which
+    /// is the guarantee every `connections[0]`-shaped reader relies on.
+    #[test]
+    fn a_primary_is_moved_first_and_is_the_only_flag() {
+        let normalized = plan(vec![connection(false), connection(true), connection(false)])
+            .normalize()
+            .expect("a set with a Primary is valid");
+        assert!(normalized.connections[0].primary);
+        assert_eq!(
+            normalized.connections.iter().filter(|c| c.primary).count(),
+            1
+        );
+        assert_eq!(normalized.aux().count(), 2);
+    }
+
+    /// The ceiling follows the block: one Primary plus [`crate::ports::AUX_SLOTS`] auxiliaries is the
+    /// widest plan, and a plan with no Primary has one fewer member, not the same count.
+    #[test]
+    fn the_ceiling_is_one_primary_plus_the_aux_block() {
+        let mut full = vec![connection(true)];
+        full.extend((0..crate::ports::AUX_SLOTS).map(|_| connection(false)));
+        assert!(plan(full).normalize().is_ok());
+
+        let mut aux_only: Vec<RuntimeConnection> = (0..crate::ports::AUX_SLOTS)
+            .map(|_| connection(false))
+            .collect();
+        assert!(plan(aux_only.clone()).normalize().is_ok());
+        aux_only.push(connection(false));
+        assert!(plan(aux_only).normalize().is_err());
+    }
+
+    /// A plan that turns SOCKS off keeps nothing: the role is not a way to survive a shutdown.
+    #[test]
+    fn disabling_socks_clears_every_connection() {
+        let mut desired = plan(vec![connection(true), connection(false)]);
+        desired.socks_enabled = false;
+        let normalized = desired.normalize().expect("a stopped plan is valid");
+        assert!(normalized.connections.is_empty());
+        assert!(!normalized.tun_enabled);
     }
 }

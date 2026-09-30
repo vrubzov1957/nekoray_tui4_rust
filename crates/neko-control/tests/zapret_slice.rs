@@ -64,7 +64,12 @@ impl TempRoot {
     /// that can import, list and report without owning the raw tier.
     fn service(&self) -> ZapretService {
         let db = DbHandle::open(self.paths.db_file()).expect("open the catalog database");
-        ZapretService::read_only(self.paths.clone(), db).expect("build the zapret service")
+        ZapretService::read_only(
+            self.paths.clone(),
+            db,
+            neko_domain::ports::DEFAULT_BASE_PORT,
+        )
+        .expect("build the zapret service")
     }
 }
 
@@ -240,7 +245,12 @@ async fn a_group_of_another_kind_is_refused() {
     db.create_group("servers".to_owned(), GroupKind::Manual, None)
         .await
         .expect("create a manual group");
-    let mut service = ZapretService::read_only(temp.paths.clone(), db).expect("build the service");
+    let mut service = ZapretService::read_only(
+        temp.paths.clone(),
+        db,
+        neko_domain::ports::DEFAULT_BASE_PORT,
+    )
+    .expect("build the service");
 
     let defaults = ZapretImportDefaults {
         group: Some("servers".to_owned()),

@@ -383,6 +383,11 @@ def check_architecture_constants() -> None:
             and "HEADER_SOCKS_SURFACE" in theme
             and "HEADER_SYSTEM_SURFACE" in theme
             and "HEADER_TUN_SURFACE" in theme
+            # The sixth state: an AUX channel up and no Primary held (ADR-0064). Its surface is a grey
+            # of its own, so a header that reused the idle one would silently lose the signal.
+            and "HEADER_AUX_SURFACE" in theme
+            and "state.aux_only_active()" in render
+            and "label: \"AUX\"" in render
             and "state.system_proxy_active()" in render
             and "state.tun_active()" in render,
         ),
@@ -562,6 +567,70 @@ def check_architecture_constants() -> None:
             and "self.groups = neko_control::user_groups(groups);" in tui
             and "{} srv · rev {}" in tui_modal
             and 'format!("{} strategies", g.zapret_strategy_count)' not in tui_modal,
+        ),
+        (
+            "the Primary is a role the plan may hold zero times",
+            # The model: the flag is preserved, not invented, and the two readers exist.
+            "pub fn primary(&self) -> Option<&RuntimeConnection>"
+            in read("crates/neko-domain/src/runtime.rs")
+            and "pub fn aux(&self) -> impl Iterator<Item = &RuntimeConnection>"
+            in read("crates/neko-domain/src/runtime.rs")
+            and "let has_primary = self.connections.iter().any(|c| c.primary);"
+            in read("crates/neko-domain/src/runtime.rs")
+            # The compiler and coordinator read the role, not index 0.
+            and "let aux = desired.aux().collect::<Vec<_>>();" in compiler
+            and "let primary = if let Some(primary_conn) = desired.primary()" in compiler
+            and "let aux_needs_xray = desired.aux().any(|connection| {" in runtime
+            and "primary: conn.primary," in runtime
+            and "if let Some(primary) = desired.connections.iter_mut().find(|c| c.primary)"
+            in runtime
+            # The AUX toggle never promotes: the shortcut that made the selected server Primary is gone.
+            and "return self.connect_primary(server_id).await;"
+            not in read("crates/neko-control/src/app.rs")
+            # TUN and the system proxy RESOLVE a Primary on an empty or AUX-only set (the persisted
+            # selection, or the connection already up) rather than refusing it — the behaviour the
+            # empty-runtime path always had. Both call one shared resolver.
+            and "async fn ensure_primary(" in control
+            and "self.ensure_primary(&mut desired, &profile).await?" in control
+            and "select a server before enabling TUN" in control
+            and "select a server before enabling the system proxy" in control
+            and "TUN requires a Primary connection" in compiler,
+        ),
+        (
+            "the distribution block has one base port and one derivation",
+            "pub const DEFAULT_BASE_PORT: u16 = 2080;"
+            in read("crates/neko-domain/src/ports.rs")
+            and "pub const fn aux_port(base: u16, slot: u16) -> Option<u16>"
+            in read("crates/neko-domain/src/ports.rs")
+            and 'pub const BASE_PORT_ENV: &str = "NEKOTUI_BASE_PORT";'
+            in read("crates/neko-domain/src/ports.rs")
+            and "socks_port: neko_domain::ports::DEFAULT_BASE_PORT,"
+            in read("crates/neko-platform/src/config.rs")
+            and "neko_domain::ports::parse_base_port" in read("crates/neko-platform/src/config.rs")
+            # The exit pool states only its span; the base is not a second literal here.
+            and "pub const HOST_PORT_BASE" not in read("crates/neko-runtime/src/zapret/exit.rs")
+            and "pub const HOST_PORT_SPAN: u16 = neko_domain::ports::AUX_SPAN;"
+            in read("crates/neko-runtime/src/zapret/exit.rs")
+            and "neko_domain::ports::aux_port(base, slot as u16)"
+            in read("crates/neko-control/src/zapret.rs")
+            and "neko_domain::ports::first_aux_port(self.base_port)"
+            in read("crates/neko-control/src/zapret.rs")
+            and "base_port: self.inner.cfg.app_config.socks_port," in control
+            and "pub base_port: u16," in tui
+            and "neko_domain::ports::aux_port(state.base_port, u16::from(digit))" in tui
+            and 'run-package-port base="2080":' in read("justfile")
+            and "NEKOTUI_BASE_PORT={{base}} sh scripts/run-package.sh" in read("justfile"),
+        ),
+        (
+            "opening the virtual Zapret group does not block on the catalog",
+            "struct PendingZapret" in tui
+            and "fn request_zapret_read(" in tui
+            and "fn apply_pending_zapret(" in tui
+            and "fn place_zapret_cursor(" in tui
+            # The view entry requests the read instead of awaiting it inline.
+            and "request_zapret_read(client, rt, pending);" in read("crates/neko-tui/src/app.rs")
+            and "apply_pending_zapret(&mut state, rt.block_on(finished.handle));"
+            in read("crates/neko-tui/src/app.rs"),
         ),
         (
             "current-group tests start at cursor in the active projection order",

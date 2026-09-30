@@ -47,50 +47,61 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
         });
     }
     validate_split_rule_capabilities(&input.split_rules)?;
+    // TUN's bridge inbound is built into the Primary's config, so a tunnel with no Primary would be
+    // a capture whose exit has no listener. Refuse rather than emit that plan.
+    if desired.tun_enabled && !desired.has_primary() {
+        return Err("TUN requires a Primary connection".into());
+    }
 
-    let primary_conn = &desired.connections[0];
-    let primary_spec = input
-        .specs
-        .get(&primary_conn.server_id)
-        .ok_or("primary server spec is missing")?;
-    let primary_port = primary_conn
-        .socks_port
-        .unwrap_or(input.primary_preferred_port);
-    let primary_addr = SocketAddr::new(
-        if primary_conn.share_lan {
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    // The Primary is optional. `normalize` above guarantees it is at most one and, when present, at
+    // index 0 — but it is looked up by the role flag so an AUX-only set renders no Primary slot
+    // rather than building one from a connection that never asked to be it.
+    let primary = if let Some(primary_conn) = desired.primary() {
+        let primary_spec = input
+            .specs
+            .get(&primary_conn.server_id)
+            .ok_or("primary server spec is missing")?;
+        let primary_port = primary_conn
+            .socks_port
+            .unwrap_or(input.primary_preferred_port);
+        let primary_addr = SocketAddr::new(
+            if primary_conn.share_lan {
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+            } else {
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            },
+            primary_port,
+        );
+        let bridge_port = if desired.tun_enabled {
+            Some(TUN_BRIDGE_PORT)
         } else {
-            IpAddr::V4(Ipv4Addr::LOCALHOST)
-        },
-        primary_port,
-    );
-    let bridge_port = if desired.tun_enabled {
-        Some(TUN_BRIDGE_PORT)
+            None
+        };
+        let primary_config = single_config(
+            primary_spec,
+            primary_addr,
+            input.controller_port,
+            &input.profile,
+            &input.split_rules,
+            bridge_port,
+        )?;
+        let mut primary_listeners = vec![SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            primary_port,
+        )];
+        if let Some(port) = bridge_port {
+            primary_listeners.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+        }
+        Some(slot(
+            RuntimeSlot::Primary,
+            desired.generation,
+            false,
+            primary_config,
+            primary_listeners,
+        ))
     } else {
         None
     };
-    let primary_config = single_config(
-        primary_spec,
-        primary_addr,
-        input.controller_port,
-        &input.profile,
-        &input.split_rules,
-        bridge_port,
-    )?;
-    let mut primary_listeners = vec![SocketAddr::new(
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        primary_port,
-    )];
-    if let Some(port) = bridge_port {
-        primary_listeners.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
-    }
-    let primary = Some(slot(
-        RuntimeSlot::Primary,
-        desired.generation,
-        false,
-        primary_config,
-        primary_listeners,
-    ));
 
     let aux = compile_aux(
         &desired,
@@ -190,14 +201,17 @@ fn compile_aux(
     specs: &HashMap<ServerId, ServerSpec>,
     controller_port: u16,
 ) -> Result<Option<SlotPlan>, String> {
-    if desired.connections.len() <= 1 {
+    // The AUX channels are the non-Primary members, read by role rather than by position: with the
+    // Primary held zero or one times, `.skip(1)` would drop a real AUX channel on an AUX-only set.
+    let aux = desired.aux().collect::<Vec<_>>();
+    if aux.is_empty() {
         return Ok(None);
     }
     let mut inbounds = Vec::new();
     let mut outbounds = Vec::new();
     let mut rules = Vec::new();
     let mut listeners = Vec::new();
-    for (idx, conn) in desired.connections.iter().skip(1).enumerate() {
+    for (idx, conn) in aux.into_iter().enumerate() {
         let spec = specs
             .get(&conn.server_id)
             .ok_or("AUX server spec is missing")?;

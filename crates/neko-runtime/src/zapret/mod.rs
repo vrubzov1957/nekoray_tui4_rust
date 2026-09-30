@@ -105,13 +105,12 @@ pub use compiler::{
 pub use exit::{
     ARGV_FILE as EXIT_ARGV_FILE, ASSETS_DIR as EXIT_ASSETS_DIR,
     CONTAINER_SOCKS_PORT as EXIT_CONTAINER_PORT, ENGINE_CWD as EXIT_ENGINE_CWD, ExitBundle,
-    ExitNetwork, ExitPlan, ExitRecord, HOST_PORT_BASE as EXIT_HOST_PORT_BASE,
-    HOST_PORT_SPAN as EXIT_HOST_PORT_SPAN, LABEL_PORT as EXIT_LABEL_PORT,
-    LABEL_QUEUE as EXIT_LABEL_QUEUE, LABEL_STRATEGY as EXIT_LABEL_STRATEGY,
-    MOUNT_DIR as EXIT_MOUNT_DIR, QUEUE as EXIT_QUEUE, RULE_FILE as EXIT_RULE_FILE,
-    SINGBOX_FILE as EXIT_SINGBOX_FILE, argv_with_queue, container_name as exit_container_name,
-    parse_records as exit_parse_records, plan as exit_plan, reset as exit_reset,
-    write as exit_write,
+    ExitNetwork, ExitPlan, ExitRecord, HOST_PORT_SPAN as EXIT_HOST_PORT_SPAN,
+    LABEL_PORT as EXIT_LABEL_PORT, LABEL_QUEUE as EXIT_LABEL_QUEUE,
+    LABEL_STRATEGY as EXIT_LABEL_STRATEGY, MOUNT_DIR as EXIT_MOUNT_DIR, QUEUE as EXIT_QUEUE,
+    RULE_FILE as EXIT_RULE_FILE, SINGBOX_FILE as EXIT_SINGBOX_FILE, argv_with_queue,
+    container_name as exit_container_name, parse_records as exit_parse_records, plan as exit_plan,
+    reset as exit_reset, write as exit_write,
 };
 pub use host::HostEngine;
 pub use proxy::ProxyEngineSupervisor;

@@ -1,11 +1,12 @@
 # nekotui-rs — iteration 17 report
 
 **Status: COMPLETE (pending commit)**
-**Date:** 2026-09-30
+**Date:** 2026-10-01 (batch 1 on 2026-09-30; issues 8–10 added the same iteration)
 **Project id:** `nekotui-rs`
 **Base commit:** `08123cc` — `feat(ui): show virtual Zapret group in groups modal` (iteration 16 is uncommitted on top of it in the same working tree)
-**Scope:** seven user-reported defects, fixed at their causes. No store schema change, no migration, no
-upstream version change.
+**Scope:** ten user-reported defects across two batches on one iteration, fixed at their causes. No store
+schema change, no migration, no upstream version change. Batch 1 is issues 1–7 (§2.1–§2.6, ADR-0057…
+ADR-0062); batch 2 is issues 8–10 (§2.7, ADR-0063…ADR-0065).
 
 Three pairs of the seven reports turned out to be **one defect seen from two sides**, and saying so is what
 made the iteration smaller than it looked:
@@ -23,6 +24,12 @@ made the iteration smaller than it looked:
 
 The remaining two are independent: the group-list read path above (ADR-0062, which supersedes the row
 half of ADR-0060), and a SIP003 alias that was called unsupported instead of translated (ADR-0061).
+
+**A second batch arrived on the same iteration** — issues 8, 9 and 10 — and it is §2.7 below: the Primary
+is a role the plan may hold zero times (ADR-0064), the distribution block has one base port and a launcher
+may move it (ADR-0063), and opening the virtual `Zapret` group no longer waits on two reads (ADR-0065).
+The first of the three is the direct consequence of the role work: once the plan can be AUX-only, the
+header needs a sixth state, and the toggle that used to hide the missing state had to stop promoting.
 
 ## 1. Inputs and roles
 
@@ -375,6 +382,70 @@ at all.
 No schema change and no migration: the partition keeps its meaning and its `NOT NULL` FK, and
 `CURRENT_SCHEMA_VERSION` does not move. What changed is who is allowed to *see* the row.
 
+### 2.7 The Primary is a role, the block has one base port, and the view opens without waiting (ADR-0063, ADR-0064, ADR-0065) — issues 8, 9 and 10
+
+**Issue 8 — AUX with no Primary promoted the server to Primary.** Two halves. The *action*: `toggle_aux`
+opened with `if applied.connections.is_empty() { return connect_primary(server_id).await }`, so with
+nothing connected `+` / `shift+<n>` put the server on the **base** port instead of an AUX slot — and
+`shift+1`, which names `base+1`, landed on `base`. The *model*: removing the shortcut was not enough,
+because `DesiredRuntime::normalize` **forced** index 0 to be the Primary, so an AUX-only set was not
+representable and the shortcut was what hid that. `normalize` now **preserves** the role — moving a
+flagged member to the front when one carries the flag and promoting nothing otherwise — and the type
+exposes `primary()`, `aux()` and `has_primary()`. Every reader that wrote `connections[0]` now asks one of
+them: `compile_plan` renders a Primary slot only when the role is held, `compile_aux` iterates `aux()`
+(`.skip(1)` would drop a real AUX on an AUX-only set), and the coordinator's `preserve_role_ports`,
+`assign_missing_ports`, applied mapping and Xray guard all read the flag. The ceiling is the **block**
+(one Primary plus `ports::AUX_SLOTS`) rather than a flat 16, so a plan with no Primary has one fewer
+member. `toggle_aux` never changes the role in either direction — the promotion-on-removal path went with
+the shortcut, because it was the other half of the same defect. TUN and the system proxy need a Primary
+(its config carries the bridge, and the proxy dials its port), and the first cut of this change made both
+**refuse** an AUX-only set — which lost the behaviour the empty-runtime path already had: **nothing
+connected** used to start the persisted selection (`profile.selected_server_id`, what the last connected
+server left behind, surviving a restart). AUX-only added a second such state, so both actions now
+**resolve** a Primary through one shared `ensure_primary`: the persisted selection (promoted if already in
+the set, added if not), else the first connection already up, else the action's own "select a server"
+refusal (TUN and the system proxy each name themselves). A promoted connection's port is cleared so the
+role lands on the block's **base**, not the AUX slot it held. `compile_plan` still refuses a TUN plan with
+no Primary, because it is a pure function reachable without going through `toggle_tun`. The **header**
+gains its sixth state:
+`UiState::aux_only_active()` = `!primary_active() && runtime_slot_ready(Aux)`, labelled `AUX` and painted
+on `theme::HEADER_AUX_SURFACE` — a step **lighter** than `HEADER_IDLE_SURFACE`, `neutral`, because there is
+no mode colour to borrow. Before it, an AUX-only runtime fell through to `SERVER SELECTED` or `RUNTIME
+OFF`: the screen said nothing was running while a listener was answering.
+
+**Issue 9 — one base port.** The block (Primary on `base`, AUX slots `base+1 ..= base+15`) was spelled in
+four places, and the two that mattered were literals: the runtime's AUX search derived from `socks_port`
+correctly, but `exit::HOST_PORT_BASE = 2081` did not, so `socks_port = 3055` moved the AUX listeners to
+3056 while every zapret exit stayed on 2081 — two subsystems silently published into two different pools,
+which nothing failed loudly about. `neko_domain::ports` now owns the block: `DEFAULT_BASE_PORT`,
+`AUX_SLOTS`/`AUX_SPAN`, `aux_port`/`aux_range`/`is_aux_port`, the environment variable's *name* and
+`parse_base_port` — pure, and in the domain crate because `DesiredRuntime::normalize` states the ceiling in
+terms of the same count. `AppConfig::socks_port` is documented as **the base port** and defaulted from it,
+and `load_or_create` applies `NEKOTUI_BASE_PORT` **in memory, never written back** — a launcher flag is not
+a configuration change — with a malformed value a **refusal** rather than a fallback, because a user who
+asked for 3055 and silently got 2080 would read the wrong ports off a screen that looks like it works.
+`exit::HOST_PORT_BASE` is **deleted**, not re-pointed (a second literal *is* the defect): `HOST_PORT_SPAN`
+is `ports::AUX_SPAN`, the exit allocator takes `ZapretService::base_port`, and
+`neko_control::exit_slot_port(base, slot)` is a thin call to `ports::aux_port`, so the server-row mapping
+and the exit-slot mapping are literally the same function. The TUI never invents a port: it reads the
+owner's base from `InfoSnapshot::base_port` (`serde(default)` for older daemons), which is the only honest
+answer in remote mode, where there is no local configuration. `just run-package-port base="2080"` runs the
+staged bundle with the block moved, defaulting to 2080 and passing a written number through unpersisted.
+
+**Issue 10 — the view entry waited on two reads.** `enter_zapret_view` called `refresh_zapret_state`
+**synchronously** before flipping `zapret_view`, and that function is two `rt.block_on(client.…)` calls — a
+catalog read (a store query plus a catalog read) and an engine snapshot — so the keystroke waited for two
+round trips. An ordinary group switch is one `set_current_group` and is under 100 ms; that is the budget.
+The rule was already written two functions away: the container-router check is *asynchronous* precisely
+because opening the view must not wait. `enter_zapret_view` now flips the view first and requests one
+`PendingZapret` on the Tokio runtime, polled in `run_blocking` in the same place `PendingImport`,
+`PendingPlane` and `PendingRouter` are polled. The two halves are one task returning
+`ZapretReads { catalog, engine }`, so a finished read writes both surfaces together rather than at two
+moments, and both are best-effort because a transient failure must not stop the view opening.
+`place_zapret_cursor` is shared by the entry (from whatever the TUI already held) and the late catalog, and
+is a no-op when a cursor exists. The startup read stays synchronous on purpose: it is once, before the
+first frame, where there is no frame to delay.
+
 ## 3. Changed and deleted files
 
 Nothing was deleted.
@@ -404,6 +475,30 @@ Nothing was deleted.
 | `CHANGELOG.md`, `project.json` | the iteration's record |
 | `docs-working/nekotui-rs-iteration-17-working.md` | **new** — scratch, written so the work survives a context compaction; not a report |
 
+### Batch 2 — issues 8, 9 and 10 (ADR-0063–ADR-0065)
+
+| File | Change |
+| --- | --- |
+| `crates/neko-domain/src/ports.rs` | **new** — the one distribution block: `DEFAULT_BASE_PORT`, `AUX_SLOTS`/`AUX_SPAN`, `primary_port`/`first_aux_port`/`last_aux_port`/`aux_port`/`aux_range`/`is_aux_port`, `BASE_PORT_ENV`, `MAX_BASE_PORT`, `parse_base_port`, and five tests |
+| `crates/neko-domain/src/runtime.rs` | `normalize` preserves the role and bounds the AUX count by the block; `primary()`, `aux()`, `has_primary()`; four tests |
+| `crates/neko-domain/src/dto.rs` | `InfoSnapshot::base_port`, `serde(default)` |
+| `crates/neko-platform/src/config.rs` | `socks_port` documented as the base port; `with_base_port_override`; `load_or_create` applies `NEKOTUI_BASE_PORT` |
+| `crates/neko-runtime/src/singbox/compiler.rs` | the Primary slot is optional; `compile_aux` iterates `aux()`; the TUN-without-Primary refusal |
+| `crates/neko-runtime/src/coordinator.rs` | `preserve_role_ports`/`assign_missing_ports` are role-aware; `apply_runtime` writes `primary: conn.primary`; the Xray guard asks `aux()`; the AUX test derives from `ports` |
+| `crates/neko-runtime/src/zapret/exit.rs` | `HOST_PORT_BASE` **deleted**; `HOST_PORT_SPAN = neko_domain::ports::AUX_SPAN`; the module doc and the pool test repointed |
+| `crates/neko-runtime/src/zapret/mod.rs`, `ports.rs` | the removed re-export and the doc reference |
+| `crates/neko-control/src/zapret.rs` | `ZapretService::base_port` (from the owner), `exit_slot_port(base, slot)`, `allocate_exit_port`, the exit range check; tests use the base |
+| `crates/neko-control/src/app.rs` | `info()` fills `base_port`; `toggle_aux` stops promoting and sizes its ceiling to the block; `ensure_primary` (shared) plus `toggle_tun` and `set_system_proxy` resolving a Primary on an empty/AUX-only set; `zapret_service` passes the base |
+| `crates/neko-control/tests/zapret_slice.rs` | the read-only service builders pass the base |
+| `crates/neko-tui/src/state.rs` | `UiState::base_port`; `aux_only_active()`; two tests (the predicate, and the owner's base reaching the TUI) |
+| `crates/neko-tui/src/theme.rs`, `render.rs` | `HEADER_AUX_SURFACE`; the sixth `header_mode` branch; a header test |
+| `crates/neko-tui/src/app.rs` | the two pinned-slot call sites read `state.base_port`; `PendingZapret`/`ZapretReads`/`request_zapret_read`/`apply_pending_zapret`/`place_zapret_cursor`; the poll; `enter_zapret_view` requests instead of awaiting |
+| `bins/nekotui/src/zapret.rs` | the read-only and session builders take the base from the configuration |
+| `justfile` | `run-package-port` |
+| `scripts/verify-static.py` | the header invariant extended with the AUX state; three new invariants (the role, the block, the non-blocking entry) |
+| `docs/adr/ADR-0063…ADR-0065` | **new** — the base port, the role, and the view entry |
+| `CHANGELOG.md`, `project.json` | the iteration's record |
+
 ## 4. Checks
 
 Run after the last edit of the iteration, so these numbers are the tree's current state.
@@ -412,9 +507,9 @@ Run after the last edit of the iteration, so these numbers are the tree's curren
 |---|---|---|
 | `cargo fmt --all -- --check` | passed | clean (re-run after the last edit) |
 | `cargo check --workspace --all-targets --all-features --locked` | passed | finished, **zero warnings** |
-| `cargo test --workspace --locked --no-fail-fast` | passed | **663 passed; 0 failed; 1 ignored** (per-crate lib: `neko-tui` **113**, `neko-runtime` **212**, `neko-import` **123**, `neko-control` **73**, `neko-platform` **40**, `neko-store` **26**, `neko-domain` **25**, `neko-api` **6**, plus the bins, the three `neko-runtime` integration targets, `neko-control`'s `zapret_slice` and one doctest). This iteration adds **22 test functions**: 4 `snapshot_port_holder` tests and 2 AUX-pool tests in `neko-control`/`neko-runtime`, 1 `delete_group` guard test, 3 SIP003 import tests, 1 compiler canonicalization test, the `canonical_sip003_plugin` doctest, and **9 for the group boundary** — 5 in `neko-control/src/groups.rs`, 1 in `neko-domain/src/group.rs`, and 3 in `neko-tui/src/state.rs`'s `group_partition_tests` (the filter, the bootstrap, and the traffic label `set_groups` re-derives). The modal's `a_zapret_group_row_counts_strategies_rather_than_servers` was **replaced** by `the_stored_zapret_partition_is_not_a_row_of_the_modal`, because the row it asserted is now required not to exist |
-| `/Users/user/.workbuddy-ai/binaries/python/versions/3.13.12/bin/python3 scripts/verify-static.py` | 80 passed, 1 failed | the failure is the pre-existing `check_archive_hygiene` (bans `.git`/`target`/`dist` inside any checkout) — unchanged and unrelated. **The SIP003 invariant was repointed, not deleted**: it used to assert `known_sing_box_shadowsocks_plugin` inside `normalize.rs`, which no longer exists, so it now asserts the mapping's one home and — stronger than before — the three alias arms literally, plus that *both* callers use it. Without that edit the gate would have reported the same defect the ADR fixes, one layer up. **A new invariant was added for the group boundary** (`the group list holds the user's groups and never the raw tier's storage partition`), asserting the predicate, both filtered readers, the completed reorder, the mutation guards, the TUI funnel, and — the part that keeps the fix from being undone by a well-meaning "safety net" — that the kind branch is *absent* from `group_manager_rows` |
-| `cargo clippy -p <crate> --lib --all-features --no-deps` | **zero new warnings** | measured properly rather than asserted: `git stash push` over the 16 changed crate files, count, `git stash pop`. Baseline → current, real warning counts: `neko-domain` 1→1, `neko-import` 7→7, `neko-platform` 12→12, `neko-store` 27→27, `neko-runtime` **32→31**, `neko-control` 9→9, `neko-tui` 28→28. `neko-runtime` ends **one below** its baseline because rewriting `sync_container_bypass`'s no-work condition removed an `unnecessary_not`. Two warnings the work did introduce were found and fixed rather than counted: `record_bypass_watch` returned a `Result` it could never fail with (`unnecessary_wraps`), and the new `if let`-shaped plugin branch had been written as a `match` (`single_match_else`). **Re-measured after the ADR-0062 work**, which is the last change of the iteration: `neko-domain` 1, `neko-control` 9, `neko-tui` 28 — all three identical to the figures above, so the boundary added no warnings either |
+| `cargo test --workspace --locked --no-fail-fast` | passed | **675 passed; 0 failed; 1 ignored** (per-crate lib: `neko-tui` **116**, `neko-runtime` **212**, `neko-import` **123**, `neko-control` **73**, `neko-platform` **40**, `neko-store` **26**, `neko-domain` **34**, `neko-api` **6**, plus the bins, the three `neko-runtime` integration targets, `neko-control`'s `zapret_slice` and one doctest). This iteration adds **22 test functions**: 4 `snapshot_port_holder` tests and 2 AUX-pool tests in `neko-control`/`neko-runtime`, 1 `delete_group` guard test, 3 SIP003 import tests, 1 compiler canonicalization test, the `canonical_sip003_plugin` doctest, and **9 for the group boundary** — 5 in `neko-control/src/groups.rs`, 1 in `neko-domain/src/group.rs`, and 3 in `neko-tui/src/state.rs`'s `group_partition_tests` (the filter, the bootstrap, and the traffic label `set_groups` re-derives). The modal's `a_zapret_group_row_counts_strategies_rather_than_servers` was **replaced** by `the_stored_zapret_partition_is_not_a_row_of_the_modal`, because the row it asserted is now required not to exist. **Batch 2** adds the role tests in `neko-domain/src/runtime.rs` (the AUX-only set, the role moved first, the block-sized ceiling, the cleared plan), the header test in `render.rs`, and `neko-tui/src/state.rs`'s `aux_only_active` and owner-base tests; the exit pool test was **replaced** rather than deleted — it now derives the block from `ports` instead of the deleted `HOST_PORT_BASE` |
+| `/Users/user/.workbuddy-ai/binaries/python/versions/3.13.12/bin/python3 scripts/verify-static.py` | 83 passed, 1 failed | the failure is the pre-existing `check_archive_hygiene` (bans `.git`/`target`/`dist` inside any checkout) — unchanged and unrelated. **The SIP003 invariant was repointed, not deleted**: it used to assert `known_sing_box_shadowsocks_plugin` inside `normalize.rs`, which no longer exists, so it now asserts the mapping's one home and — stronger than before — the three alias arms literally, plus that *both* callers use it. Without that edit the gate would have reported the same defect the ADR fixes, one layer up. **A new invariant was added for the group boundary** (`the group list holds the user's groups and never the raw tier's storage partition`), asserting the predicate, both filtered readers, the completed reorder, the mutation guards, the TUI funnel, and — the part that keeps the fix from being undone by a well-meaning "safety net" — that the kind branch is *absent* from `group_manager_rows` |
+| `cargo clippy -p <crate> --lib --all-features --no-deps` | **zero new warnings** | measured properly rather than asserted: `git stash push` over the 16 changed crate files, count, `git stash pop`. Baseline → current, real warning counts: `neko-domain` 1→1, `neko-import` 7→7, `neko-platform` 12→12, `neko-store` 27→27, `neko-runtime` **32→31**, `neko-control` 9→9, `neko-tui` 28→28. `neko-runtime` ends **one below** its baseline because rewriting `sync_container_bypass`'s no-work condition removed an `unnecessary_not`. Two warnings the work did introduce were found and fixed rather than counted: `record_bypass_watch` returned a `Result` it could never fail with (`unnecessary_wraps`), and the new `if let`-shaped plugin branch had been written as a `match` (`single_match_else`). **Re-measured after the ADR-0062 work**, which is the last change of the iteration: `neko-domain` 1, `neko-control` 9, `neko-tui` 28 — all three identical to the figures above, so the boundary added no warnings either. **Re-measured again after batch 2** (`neko-domain` 1, `neko-platform` 12, `neko-import` 7, `neko-store` 27, `neko-runtime` 31, `neko-tui` 28) and once more after the TUN/system-proxy resolution: every touched crate is at or below its baseline, so the role, the base port, the non-blocking entry and the shared `ensure_primary` added no warnings. `neko-control` ends **one below** its 9 (8), because `toggle_aux`'s `expect("cursor position checked")` became a `filter`, which removed a panic path as well as the lint |
 | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | **not-run** | pre-existing and recorded in `project.json.knownLimitations`: `-D warnings` fails compilation of `neko-import`/`neko-platform`/`neko-store`, so every crate depending on them — including `neko-runtime`, `neko-control` and `neko-tui` — is never compiled at all. The per-crate form above is the substitute, and it is why the baselines are per-crate |
 
 **Counting method, stated because it changed a number.** `grep -c "^warning:"` over clippy's output
@@ -493,6 +588,40 @@ the counting, not the code, and the stash-based comparison is what settled it.
     mutations refuse a partition, through one error constructor whose `detail` names the route that
     legitimately owns partitions. The refusal and the hidden row are the same rule seen from two sides,
     and only one of them is enforceable by the compiler.
+17. **The Primary is a role the plan may hold zero times** (ADR-0064). The shortcut was the symptom and
+    `normalize` was the cause: a model that *forces* index 0 to be the Primary cannot express an AUX-only
+    set, so the caller that wanted one had to promote. The fix is to preserve the role and to make every
+    reader ask `primary()`/`aux()` instead of reading index 0 — a role lookup, not a positional one.
+18. **The role moves only when the user names the server** (ADR-0064 decision 3). `toggle_aux` neither
+    promotes from empty nor promotes on removal. Promotion-on-removal was kept in step with the shortcut
+    for one reason: both were the same conflation, and leaving one would have left the defect reachable
+    from the other direction.
+19. **The ceiling is the block, not a flat 16** (ADR-0064 decision 2). Once the role is optional, "one
+    Primary plus fifteen AUX" and "sixteen AUX" are different plans, and only the first fits the port
+    block. Expressing the ceiling in terms of `ports::AUX_SLOTS` is what keeps the model and the namespace
+    from disagreeing.
+20. **A plane that needs a Primary resolves one, remembering the user's intent** (ADR-0064 decision 4).
+    TUN's bridge lives in the Primary's config and the system proxy dials its port, so an AUX-only set
+    cannot serve either — but *refusing* was the regression: the empty-runtime path had always started
+    the persisted selection (`profile.selected_server_id`, remembered across a restart), and allowing
+    AUX-only added a second state that lost it. Both actions now go through one `ensure_primary`
+    (selection, promoted or added; else the connection already up; else the action's own refusal), so the
+    rule is one function while the sentence names the action. `compile_plan` keeps its refusal because it
+    is a pure function with no access to a selection.
+21. **The block has one definition and one runtime value** (ADR-0063). `DEFAULT_BASE_PORT` is the only
+    literal; `AppConfig::socks_port` is the only runtime value; `exit::HOST_PORT_BASE` is **deleted**
+    rather than re-pointed, because a second literal is the defect and not its value. The environment
+    override is applied in `load_or_create`, in memory, and is not persisted: a launcher flag is not a
+    configuration change.
+22. **The TUI never invents a port** (ADR-0063 decision 4). It reads the owner's base from
+    `InfoSnapshot::base_port`, because in remote mode it has no local configuration and the daemon's
+    block is the one in use. A local default here would be a second source of truth that is *wrong on
+    exactly the screen it is used from* — the pinned-slot key.
+23. **A view entry that reads is asynchronous** (ADR-0065). The catalog and the engine are reads, not
+    decisions, and the existing `PendingRouter`/`PendingPlane` pattern is the shape to copy. Folding both
+    reads into one task is what keeps the two surfaces from being written at two different moments, and
+    the cursor placement is shared between the entry and the late arrival so neither path special-cases
+    the other.
 
 ## 6. Manual verification (not run — needs a terminal, and one item needs a container runtime)
 
@@ -533,6 +662,18 @@ machine can run, with the exact commands:
    one a filter is easiest to forget — and confirm the modal still shows one zapret entry. Then create,
    rename and delete an ordinary group and confirm all three still work, which is the check that the
    boundary did not over-reach.
+8. **AUX with no Primary** (ADR-0064). With nothing connected, press `+` on a server row: expected — the
+   server comes up on the **first AUX** port (`base+1`), the header turns the lighter grey and reads
+   `AUX`, and `Enter` is still what makes a server Primary. Then press `shift+1` on another row: expected —
+   it takes `base+1` from the first. Then press `o` / `t`: expected — the remembered/selected server comes
+   up as the Primary and the plane (system proxy or TUN) turns on, rather than a refusal.
+9. **The block moves as a unit** (ADR-0063). Run `just package` then `just run-package-port 3055`:
+   expected — the Primary listens on 3055 and the first AUX is 3056 for both a server row and a zapret
+   strategy exit. Quit and relaunch without the flag: expected — the bundle's stored configuration is
+   unchanged (the override was not persisted).
+10. **The virtual group opens immediately** (ADR-0065). On a corpus of hundreds of strategies, open the
+    virtual `Zapret` group with `]`/`[` and confirm the view flips on the keypress with the strategy list
+    filling in a frame later, rather than the whole interface pausing.
 
 ## 7. Known limitations
 
@@ -588,13 +729,18 @@ machine can run, with the exact commands:
 5. **Decide whether `nekotui doctor`'s `{n} groups` should count managed groups.** It reads the store
    directly and counts partitions, so it disagrees with the UI by one on a machine where
    `zapret-ctr-setup` has run. Small, but it is the kind of number a user checks when something is wrong.
-6. **Z5's remaining items are unchanged and still first in the queue** (`project.json.nextIteration`): the
+6. **Execute the batch-2 manual items.** §6 items 8–10 cover the role, the moved block and the view
+   entry; item 8 is the one that proves the reported gesture (issue 8) end to end on a terminal.
+7. **A `Client`/`AppService` harness for `toggle_aux`/`toggle_tun`.** The role code is pure in
+   `neko-domain` and tested there, but `toggle_aux`'s "never promote" rule and `toggle_tun`'s refusal are
+   only covered by the static invariant and by reading. The same mock item 2 asks for would exercise both.
+8. **Z5's remaining items are unchanged and still first in the queue** (`project.json.nextIteration`): the
    Windows arm, `/v1/zapret/*` and the SSE event, and the TUI surface. This iteration touched none of
    them, and it changed no cross-crate contract that would alter their shape — the one API-visible
    signature that moved, `tun_bypass_commands`, is in `neko-platform` and has two callers, both in
    `neko-runtime`. ADR-0062 did change what `/v1/groups` returns (it no longer lists partitions), which
    is a *behaviour* change on an existing route rather than a shape change, and it is the only one.
-7. **The stale records iteration 16 listed in §7 of its report are still stale**, and this iteration added
+9. **The stale records iteration 16 listed in §7 of its report are still stale**, and this iteration added
    six ADRs rather than reconciling them. The two that matter most for a reader arriving now are
    `zapret-bootstrap-z5.md` (which still denies the TUI exists) and the unreconciled
    `zapret-bootstrap-z4.md` vs `zapret-open-work.md` §1.

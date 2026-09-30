@@ -27,6 +27,16 @@ pub enum UpdateChannel {
 #[serde(default)]
 pub struct AppConfig {
     pub schema_version: u32,
+    /// The **base port**: the Primary's listener, and the number every other distribution port is
+    /// derived from.
+    ///
+    /// A zapret exit publishes on one of the AUX ports above it too (`ADR-0047`), so this field is not
+    /// "the SOCKS port" — it is the origin of one block of ports that the runtime and the exit allocator
+    /// share. The arithmetic lives in [`neko_domain::ports`] and nowhere else; a second place that
+    /// computed an AUX port from a literal is the defect that module was written to remove.
+    ///
+    /// [`Self::load_or_create`] may override this in memory from `NEKOTUI_BASE_PORT` for one run. The
+    /// override is deliberately **not** written back: a launcher flag is not a configuration change.
     pub socks_port: u16,
     pub controller_port: u16,
     pub effects: EffectsMode,
@@ -41,7 +51,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             schema_version: 1,
-            socks_port: 2080,
+            socks_port: neko_domain::ports::DEFAULT_BASE_PORT,
             controller_port: 9097,
             effects: EffectsMode::Auto,
             file_log_mode: FileLogMode::Full,
@@ -54,29 +64,68 @@ impl Default for AppConfig {
     }
 }
 impl AppConfig {
+    /// Load the configuration, or write a default one and return it.
+    ///
+    /// # The base-port override
+    ///
+    /// The environment's base port is applied here, at the one point every binary passes through before
+    /// it owns a runtime, and it wins over the file's value. Applying it in the binary instead would be
+    /// a step two binaries have to remember — and the failure mode of forgetting it is not a crash but
+    /// two subsystems reading two different blocks, which is exactly the drift
+    /// [`neko_domain::ports`] exists to prevent.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::InvalidArgument`] when the file holds unsupported or unsafe values, or when
+    /// `NEKOTUI_BASE_PORT` is set to something that is not a usable base port. A malformed *variable* is
+    /// a refusal rather than a fallback to the default: a user who asked for 3055 and silently got 2080
+    /// would read the wrong ports off a screen that looks like it is working.
     pub fn load_or_create(paths: &AppPaths) -> Result<Self, PublicError> {
         let path = paths.config_file();
         if !path.exists() {
+            // The file gets the *default*, and the override is applied to the value that is returned:
+            // the file records what the installation is configured to be, and the variable moves the
+            // block for this run only.
             let cfg = Self::default();
             cfg.store(paths)?;
-            return Ok(cfg);
+            return cfg.with_base_port_override();
         }
         let bytes = std::fs::read(&path).map_err(io_error)?;
         match serde_json::from_slice::<Self>(&bytes) {
             Ok(cfg) => {
                 cfg.validate()?;
-                Ok(cfg)
+                cfg.with_base_port_override()
             }
             Err(err) => {
                 let corrupt = path.with_extension(format!("corrupt.{}", unix_ms()));
-                std::fs::rename(&path, corrupt).map_err(io_error)?;
+                std::fs::rename(&path, &corrupt).map_err(io_error)?;
                 let cfg = Self::default();
                 cfg.store(paths)?;
                 eprintln!("warning: malformed config was quarantined: {err}");
-                Ok(cfg)
+                cfg.with_base_port_override()
             }
         }
     }
+
+    /// The configuration with `NEKOTUI_BASE_PORT` applied, if the environment sets it.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::InvalidArgument`] when the variable is set but does not name a usable base port.
+    pub fn with_base_port_override(mut self) -> Result<Self, PublicError> {
+        let Ok(raw) = std::env::var(neko_domain::ports::BASE_PORT_ENV) else {
+            return Ok(self);
+        };
+        let port = neko_domain::ports::parse_base_port(&raw).map_err(|message| {
+            PublicError::new(ErrorCode::InvalidArgument, message).detail(
+                "unset it to use the port stored in the configuration, or give it a number that \
+                 leaves room for the AUX block above it",
+            )
+        })?;
+        self.socks_port = port;
+        Ok(self)
+    }
+
     pub fn validate(&self) -> Result<(), PublicError> {
         if self.schema_version != 1 || self.socks_port == 0 || self.controller_port == 0 {
             return Err(PublicError::new(

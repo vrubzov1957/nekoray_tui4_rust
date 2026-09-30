@@ -88,6 +88,32 @@ struct RouterCheck {
     unavailable: Option<String>,
 }
 
+/// A read of the raw tier's two surfaces — the strategy catalog and the engine snapshot — running on
+/// the Tokio runtime instead of the render thread.
+///
+/// Opening the virtual `Zapret` group used to do **two blocking round trips on the keystroke**: the
+/// view entry called `refresh_zapret_state`, whose two halves each `rt.block_on(client.…)`. The
+/// catalog read is a store query plus a catalog read, and on a large corpus that is where the
+/// reported half-second went — a group switch between ordinary groups is one `set_current_group`, so
+/// it is under 100 ms, and this path has to meet that budget too. The comment on the router check two
+/// functions away already stated the rule this obeys: opening the view must not wait for a read.
+///
+/// The reads are landed asynchronously and the cursor is placed when the catalog arrives, so the
+/// first frame after the keypress is drawn from whatever the TUI already held rather than from a
+/// round trip. Both halves are best-effort: a transient API failure must not stop the view opening.
+struct PendingZapret {
+    handle: tokio::task::JoinHandle<ZapretReads>,
+}
+
+/// What a finished [`PendingZapret`] hands back.
+///
+/// Two `Option`s rather than a `Result`, because the halves fail independently and either one
+/// arriving is useful on its own.
+struct ZapretReads {
+    catalog: Option<neko_control::ZapretCatalog>,
+    engine: Option<neko_domain::ZapretEngineSnapshot>,
+}
+
 /// Work the render thread has handed to the Tokio runtime and not yet collected.
 ///
 /// One struct rather than a second `&mut Option<…>` parameter threaded through every function: the
@@ -98,6 +124,7 @@ struct PendingWork {
     import: Option<PendingImport>,
     plane: Option<PendingPlane>,
     router: Option<PendingRouter>,
+    zapret: Option<PendingZapret>,
 }
 
 impl PendingWork {
@@ -281,6 +308,15 @@ fn run_blocking(
         if router_finished {
             let finished = pending.router.take().expect("checked finished above");
             apply_pending_router(&mut state, rt.block_on(finished.handle), finished.notify);
+            dirty = true;
+        }
+        let zapret_read_finished = pending
+            .zapret
+            .as_ref()
+            .is_some_and(|zapret| zapret.handle.is_finished());
+        if zapret_read_finished {
+            let finished = pending.zapret.take().expect("checked finished above");
+            apply_pending_zapret(&mut state, rt.block_on(finished.handle));
             dirty = true;
         }
         // Keep the router's availability fresh while the tier is on — or while the strategy list is
@@ -520,6 +556,71 @@ fn refresh_zapret_catalog(client: &Client, rt: &tokio::runtime::Handle, state: &
     if let Ok(catalog) = rt.block_on(client.zapret_catalog()) {
         state.zapret_catalog = catalog;
     }
+}
+
+/// Land the raw tier's catalog and engine reads on the Tokio runtime, unless one is already in
+/// flight.
+///
+/// This is [`refresh_zapret_state`] without the wait: the two reads still happen, they just no longer
+/// hold the render thread while they do. The catalog half is what actually has to arrive — the
+/// engine half decides which way `z` goes — and both are folded into one task so a finished read
+/// writes the two surfaces together rather than at two different moments (ADR-0037's point, arrived
+/// at by a different route).
+fn request_zapret_read(client: &Client, rt: &tokio::runtime::Handle, pending: &mut PendingWork) {
+    if pending.zapret.is_some() {
+        return;
+    }
+    let client = client.clone();
+    let handle = rt.spawn(async move {
+        ZapretReads {
+            catalog: client.zapret_catalog().await.ok(),
+            engine: client.zapret_engine().await.ok(),
+        }
+    });
+    pending.zapret = Some(PendingZapret { handle });
+}
+
+/// Apply a finished [`PendingZapret`], polled from `run_blocking`.
+///
+/// The cursor is placed here when the catalog arrived after the view opened: the entry path could not
+/// choose a row from a catalog it was not waiting for, so it left `zapret_cursor` as it found it, and
+/// this is where the strategy the engine is on (or the first row) becomes the cursor.
+fn apply_pending_zapret(state: &mut UiState, joined: Result<ZapretReads, tokio::task::JoinError>) {
+    let Ok(reads) = joined else {
+        return;
+    };
+    if let Some(catalog) = reads.catalog {
+        state.zapret_catalog = catalog;
+    }
+    if let Some(engine) = reads.engine {
+        state.zapret = engine;
+    }
+    if state.zapret_view {
+        place_zapret_cursor(state);
+    }
+}
+
+/// Point the `Zapret` view's cursor at a sensible row, once, when nothing has chosen one yet.
+///
+/// Land on the strategy that is already running, so the cursor starts on the row the plane is on
+/// rather than on a row the catalog merely remembered. Falls back to the persisted choice and then to
+/// the first, because an engine that reports no strategy id (a daemon started by something other than
+/// this build) is still a plane the user wants to browse. A no-op when a cursor already exists, which
+/// is what makes it safe to call both on entry and when a late catalog arrives.
+fn place_zapret_cursor(state: &mut UiState) {
+    if state.zapret_cursor.is_some() {
+        return;
+    }
+    let strategies = state.zapret_strategies();
+    state.zapret_cursor = state
+        .zapret_running_strategy()
+        .or_else(|| {
+            strategies
+                .iter()
+                .find(|strategy| strategy.active)
+                .map(|s| s.id)
+        })
+        .or_else(|| strategies.first().map(|strategy| strategy.id));
 }
 
 /// Actions that act on the **server** row under the cursor, and therefore mean nothing while the
@@ -925,7 +1026,7 @@ fn zapret_aux_toggle(
     // user named a slot, and starting the exit somewhere else would leave them reading a port number
     // they did not ask for.
     let target = match pinned_slot {
-        Some(slot) => match neko_control::exit_slot_port(slot) {
+        Some(slot) => match neko_control::exit_slot_port(state.base_port, slot) {
             Some(port) => Some(port),
             None => {
                 state.set_notice(format!("shift+{slot} is not a zapret exit slot"));
@@ -1274,15 +1375,15 @@ fn perform_action(
                 return Ok(());
             }
             if let Some(id) = state.cursor_id {
-                let base = state
-                    .primary_connection()
-                    .map_or(2080, |connection| connection.socks_addr.port());
-                let port = base.checked_add(u16::from(digit)).ok_or_else(|| {
-                    neko_domain::PublicError::new(
-                        ErrorCode::InvalidArgument,
-                        "pinned AUX port overflow",
-                    )
-                })?;
+                // The base is the **owner's** value ([`UiState::base_port`]), not the Primary's
+                // current port: on an AUX-only runtime there is no Primary connection to read a port
+                // off, and the derivation must not silently become 2080 on the one screen where the
+                // whole point is that the AUX block is where the sockets are.
+                let Some(port) = neko_domain::ports::aux_port(state.base_port, u16::from(digit))
+                else {
+                    state.set_notice(format!("shift+{digit} is not an AUX slot"));
+                    return Ok(());
+                };
                 let runtime = rt.block_on(client.toggle_aux(id, Some(port)))?;
                 state.replace_runtime(runtime);
             }
@@ -1844,7 +1945,10 @@ fn enter_zapret_view(
     state: &mut UiState,
     pending: &mut PendingWork,
 ) {
-    refresh_zapret_state(client, rt, state);
+    // The catalog and the engine are read on the Tokio runtime, not here: the keystroke must not
+    // wait for two round trips (see `PendingZapret`). The cursor is placed from what the TUI already
+    // holds, and `apply_pending_zapret` places it again if the catalog arrives after this runs.
+    request_zapret_read(client, rt, pending);
     // The strategy list is a view over a placement, and the placement can be gone — the user closed
     // Docker between two sessions, or its daemon stopped. Ask *asynchronously* whether it can serve:
     // the check runs the runtime's CLI, and a wedged daemon would freeze the interface for as long as
@@ -1854,22 +1958,7 @@ fn enter_zapret_view(
     if !state.zapret_view {
         state.zapret_view = true;
         state.focus = crate::state::FocusPanel::Servers;
-        // Land on the strategy that is already running, so the cursor starts on the row the plane
-        // is on rather than on a row the catalog merely remembered. Falls back to the persisted
-        // choice and then to the first, because an engine that reports no strategy id (a daemon
-        // started by something other than this build) is still a plane the user wants to browse.
-        if state.zapret_cursor.is_none() {
-            let strategies = state.zapret_strategies();
-            state.zapret_cursor = state
-                .zapret_running_strategy()
-                .or_else(|| {
-                    strategies
-                        .iter()
-                        .find(|strategy| strategy.active)
-                        .map(|s| s.id)
-                })
-                .or_else(|| strategies.first().map(|strategy| strategy.id));
-        }
+        place_zapret_cursor(state);
         state.set_notice(
             "Zapret strategies · Enter activates · l tests this row and below · ] leaves the group"
                 .to_owned(),

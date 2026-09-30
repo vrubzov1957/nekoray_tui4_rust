@@ -298,6 +298,18 @@ fn header_mode(state: &UiState) -> HeaderMode {
             surface: theme::HEADER_SOCKS_SURFACE,
             neutral: false,
         }
+    } else if state.aux_only_active() {
+        // A channel is serving and nothing holds the Primary role. Neutral like the idle surface
+        // (there is no mode colour to borrow), but a step lighter, and labelled for what is actually
+        // up rather than falling through to "SERVER SELECTED" or "RUNTIME OFF" — both of which would
+        // be wrong while a listener is answering.
+        HeaderMode {
+            marker: "●",
+            label: "AUX",
+            accent: theme::HEADER_MUTED,
+            surface: theme::HEADER_AUX_SURFACE,
+            neutral: true,
+        }
     } else if state.selected_id.is_some() {
         HeaderMode {
             marker: "◆",
@@ -1159,6 +1171,43 @@ mod tests {
             (theme::GREEN, theme::GREEN),
             "a running service/engine is green while the header itself is neutral gray"
         );
+    }
+
+    /// The header's sixth state: an AUX channel is up and no Primary role is held.
+    ///
+    /// Two things are asserted, and both are the point of the state existing. The label names what is
+    /// actually up (`AUX`) rather than falling through to `SERVER SELECTED` or `RUNTIME OFF`, and the
+    /// surface is a step **lighter** than the idle one — the requested "yet another colour state",
+    /// which is the only thing distinguishing it from an idle header at a glance.
+    #[test]
+    fn an_aux_only_runtime_gets_its_own_header_state() {
+        use crate::state::test_state;
+        use neko_domain::{AppliedConnection, ObservedSlot, RuntimeStatus, ServerId};
+
+        let mut state = test_state();
+        state.runtime.applied.slots.aux = RuntimeStatus::Running;
+        state.runtime.observed.slots.push(ObservedSlot {
+            slot: neko_domain::RuntimeSlot::Aux,
+            pid: Some(7),
+            ready: true,
+        });
+        state.runtime.applied.connections.push(AppliedConnection {
+            server_id: ServerId::new(),
+            socks_addr: "127.0.0.1:2081".parse().expect("a literal address"),
+            primary: false,
+            share_lan: false,
+        });
+
+        let header = header_mode(&state);
+        assert_eq!(header.label, "AUX");
+        assert_eq!(header.surface, theme::HEADER_AUX_SURFACE);
+        assert!(header.neutral, "the AUX state borrows no mode colour");
+        assert_ne!(
+            theme::HEADER_AUX_SURFACE,
+            theme::HEADER_IDLE_SURFACE,
+            "the AUX surface is a distinct, lighter grey"
+        );
+        assert_eq!(theme::HEADER_AUX_SURFACE, Color::Rgb(54, 57, 76));
     }
 }
 

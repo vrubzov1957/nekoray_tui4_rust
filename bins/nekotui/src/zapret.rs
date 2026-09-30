@@ -189,10 +189,12 @@ pub(crate) async fn run(
     action: ZapretAction,
 ) -> Result<()> {
     match action {
-        ZapretAction::Status => status(paths, &root).await,
-        ZapretAction::List => list(paths).await,
-        ZapretAction::Capture => capture(paths).await,
-        ZapretAction::Test { strategy, refresh } => test(paths, strategy, refresh).await,
+        ZapretAction::Status => status(paths, cfg.socks_port, &root).await,
+        ZapretAction::List => list(paths, cfg.socks_port).await,
+        ZapretAction::Capture => capture(paths, cfg.socks_port).await,
+        ZapretAction::Test { strategy, refresh } => {
+            test(paths, cfg.socks_port, strategy, refresh).await
+        }
         ZapretAction::Import {
             source,
             name,
@@ -202,6 +204,7 @@ pub(crate) async fn run(
         } => {
             import(
                 paths,
+                cfg.socks_port,
                 &source,
                 ImportOptions {
                     name,
@@ -216,8 +219,10 @@ pub(crate) async fn run(
             enable(paths, &cfg, &root, &strategy, no_wait).await
         }
         ZapretAction::Stop => stop(paths, &cfg, &root).await,
-        ZapretAction::Export { strategy, all, out } => export(paths, strategy, all, &out).await,
-        ZapretAction::Exit { action } => exit(paths, action).await,
+        ZapretAction::Export { strategy, all, out } => {
+            export(paths, cfg.socks_port, strategy, all, &out).await
+        }
+        ZapretAction::Exit { action } => exit(paths, cfg.socks_port, action).await,
     }
 }
 
@@ -229,12 +234,12 @@ pub(crate) async fn run(
 ///
 /// Not `async`: opening the database and building the service both hand back a handle immediately,
 /// and the reads that do await are on the service, not here.
-fn read_only(paths: &AppPaths) -> Result<ZapretService> {
+fn read_only(paths: &AppPaths, base_port: u16) -> Result<ZapretService> {
     let db = DbHandle::open(paths.db_file()).map_err(anyhow::Error::msg)?;
-    ZapretService::read_only(paths.clone(), db).map_err(anyhow::Error::msg)
+    ZapretService::read_only(paths.clone(), db, base_port).map_err(anyhow::Error::msg)
 }
 
-async fn status(paths: &AppPaths, root: &Path) -> Result<()> {
+async fn status(paths: &AppPaths, base_port: u16, root: &Path) -> Result<()> {
     let resolver = ZapretEngineResolver {
         install_root: root.to_path_buf(),
         release_mode: false,
@@ -278,7 +283,7 @@ async fn status(paths: &AppPaths, root: &Path) -> Result<()> {
         }
     }
     placement_status(paths, resolved.as_deref());
-    let service = read_only(paths)?;
+    let service = read_only(paths, base_port)?;
     print_catalog(&service).await?;
     let snapshot = service
         .engine_snapshot()
@@ -440,13 +445,13 @@ fn same_program(installed: &Path, resolved: &Path) -> bool {
 }
 */
 
-async fn list(paths: &AppPaths) -> Result<()> {
-    let service = read_only(paths)?;
+async fn list(paths: &AppPaths, base_port: u16) -> Result<()> {
+    let service = read_only(paths, base_port)?;
     print_catalog(&service).await
 }
 
-async fn capture(paths: &AppPaths) -> Result<()> {
-    let service = read_only(paths)?;
+async fn capture(paths: &AppPaths, base_port: u16) -> Result<()> {
+    let service = read_only(paths, base_port)?;
     let report = service.capture().await.map_err(anyhow::Error::msg)?;
     print_capture(&report);
     Ok(())
@@ -457,8 +462,14 @@ async fn capture(paths: &AppPaths) -> Result<()> {
 /// Runtime-free on purpose, for the reason the module docs give for `import`: writing a directory is
 /// not starting an engine, and requiring the proxy binaries to render a command line would make the
 /// container path unavailable on a machine that has a container runtime and no sing-box of its own.
-async fn export(paths: &AppPaths, strategy: Option<String>, all: bool, out: &Path) -> Result<()> {
-    let service = read_only(paths)?;
+async fn export(
+    paths: &AppPaths,
+    base_port: u16,
+    strategy: Option<String>,
+    all: bool,
+    out: &Path,
+) -> Result<()> {
+    let service = read_only(paths, base_port)?;
     match (strategy, all) {
         (Some(selector), false) => {
             let export = service
@@ -512,8 +523,8 @@ async fn export(paths: &AppPaths, strategy: Option<String>, all: bool, out: &Pat
 /// Runtime-free, like `export` and for the same reason: starting a container does not start
 /// nekotui's runtime, and taking the owner lock here would make an exit unavailable while a TUI was
 /// open — which is the only moment anyone would want one.
-async fn exit(paths: &AppPaths, action: ZapretExitAction) -> Result<()> {
-    let service = read_only(paths)?;
+async fn exit(paths: &AppPaths, base_port: u16, action: ZapretExitAction) -> Result<()> {
+    let service = read_only(paths, base_port)?;
     match action {
         ZapretExitAction::Up { strategy, port } => {
             let exit = service
@@ -901,7 +912,8 @@ fn session(
         cfg.linux_tun_auto_redirect,
     );
     let db = DbHandle::open(paths.db_file()).map_err(anyhow::Error::msg)?;
-    let service = ZapretService::new(paths.clone(), db, runtime).map_err(anyhow::Error::msg)?;
+    let service = ZapretService::new(paths.clone(), db, runtime, cfg.socks_port)
+        .map_err(anyhow::Error::msg)?;
     Ok(Session {
         _owner: owner,
         service,
@@ -916,7 +928,12 @@ struct ImportOptions {
     assets: Vec<PathBuf>,
 }
 
-async fn import(paths: &AppPaths, source: &str, options: ImportOptions) -> Result<()> {
+async fn import(
+    paths: &AppPaths,
+    base_port: u16,
+    source: &str,
+    options: ImportOptions,
+) -> Result<()> {
     let ImportOptions {
         name,
         group,
@@ -929,7 +946,7 @@ async fn import(paths: &AppPaths, source: &str, options: ImportOptions) -> Resul
     // owns every plane. Taking them anyway made `nekotui zapret import` refuse to import a strategy
     // on a machine without a proxy binary, which is both surprising and unnecessary; `test` already
     // writes without the lock for the same reason.
-    let mut service = read_only(paths)?;
+    let mut service = read_only(paths, base_port)?;
     if source == "-" {
         let mut buffer = String::new();
         std::io::stdin()
@@ -1172,11 +1189,16 @@ async fn stop(paths: &AppPaths, cfg: &AppConfig, root: &Path) -> Result<()> {
 // The tester
 // =============================================================================================
 
-async fn test(paths: &AppPaths, strategy: Option<String>, refresh: bool) -> Result<()> {
+async fn test(
+    paths: &AppPaths,
+    base_port: u16,
+    strategy: Option<String>,
+    refresh: bool,
+) -> Result<()> {
     // `test` records an outcome, so it writes — but it never touches the engine, so it needs no
     // runtime and no owner lock. Building the read-only service is what makes the tester usable
     // beside a running TUI, which is when a user actually reaches for it.
-    let mut service = read_only(paths)?;
+    let mut service = read_only(paths, base_port)?;
     let selector = match strategy {
         Some(selector) => selector,
         None => active_selector(&service).await?,

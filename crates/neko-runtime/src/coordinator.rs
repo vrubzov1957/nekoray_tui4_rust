@@ -1120,30 +1120,29 @@ async fn apply(
     // Xray is an auxiliary egress backend only. sing-box keeps ownership of user-facing SOCKS,
     // routing, TUN and accounting. Only a canonical server whose semantics explicitly require
     // Xray is bridged through a loopback SOCKS sidecar; ordinary nodes remain on sing-box.
-    for connection in desired.connections.iter().skip(1) {
-        if specs
+    // The question is asked of the **AUX** members by role, and answered before `desired` is moved
+    // into the failure path: a plan with no Primary has no `connections[0]` to skip.
+    let aux_needs_xray = desired.aux().any(|connection| {
+        specs
             .get(&connection.server_id)
             .is_some_and(|spec| spec.required_backend() == RequiredBackend::Xray)
-        {
-            return Err(apply_failure(
-                current,
-                desired,
-                PublicError::new(
-                    ErrorCode::UnsupportedProtocol,
-                    "Xray-backed AUX connections are not enabled yet; use this node as Primary",
-                ),
-                primary,
-                tun,
-                aux,
-                plane,
-            ));
-        }
+    });
+    if aux_needs_xray {
+        return Err(apply_failure(
+            current,
+            desired,
+            PublicError::new(
+                ErrorCode::UnsupportedProtocol,
+                "Xray-backed AUX connections are not enabled yet; use this node as Primary",
+            ),
+            primary,
+            tun,
+            aux,
+            plane,
+        ));
     }
 
-    let primary_id = desired
-        .connections
-        .first()
-        .map(|connection| connection.server_id);
+    let primary_id = desired.primary().map(|connection| connection.server_id);
     let xray_source_spec = primary_id
         .and_then(|id| specs.get(&id))
         .filter(|spec| spec.required_backend() == RequiredBackend::Xray)
@@ -1356,7 +1355,9 @@ async fn apply(
                     },
                     port,
                 ),
-                primary: idx == 0,
+                // The role comes from the plan, not from the position: an AUX-only set has no
+                // Primary to report, and index 0 must not invent one.
+                primary: conn.primary,
                 share_lan: conn.share_lan,
             }
         })
@@ -1488,18 +1489,23 @@ fn preserve_role_ports(desired: &mut DesiredRuntime, current: &RuntimeSnapshot) 
         .iter()
         .find(|c| c.primary)
         .map(|c| c.socks_addr.port());
-    if desired.connections[0].socks_port.is_none() {
-        desired.connections[0].socks_port = old_primary;
-    }
-    for conn in desired.connections.iter_mut().skip(1) {
-        if conn.socks_port.is_none() {
-            conn.socks_port = current
+    // The role is read off the flag rather than assumed to be index 0: a set may hold no Primary at
+    // all, in which case there is no role port to inherit and every member is an ordinary AUX that
+    // keeps its own port by server id.
+    for conn in &mut desired.connections {
+        if conn.socks_port.is_some() {
+            continue;
+        }
+        conn.socks_port = if conn.primary {
+            old_primary
+        } else {
+            current
                 .applied
                 .connections
                 .iter()
                 .find(|old| !old.primary && old.server_id == conn.server_id)
-                .map(|old| old.socks_addr.port());
-        }
+                .map(|old| old.socks_addr.port())
+        };
     }
 }
 
@@ -1549,18 +1555,28 @@ fn assign_missing_ports(
         .iter()
         .filter_map(|c| c.socks_port)
         .collect::<HashSet<_>>();
-    if desired.connections[0].socks_port.is_none() {
+    // The Primary, when one is held, takes the configured base unless it already has a port. It is
+    // looked up by the role flag, not by index, because an AUX-only set has no member to place here.
+    if let Some(primary) = desired.connections.iter_mut().find(|c| c.primary)
+        && primary.socks_port.is_none()
+    {
         let port = find_available_port(preferred, PRIMARY_PORT_SPAN, &owned, &used)?;
-        desired.connections[0].socks_port = Some(port);
+        primary.socks_port = Some(port);
         used.insert(port);
     }
-    let primary_port = desired.connections[0].socks_port.unwrap_or(preferred);
-    for conn in desired.connections.iter_mut().skip(1) {
+    // AUX channels start one above the Primary's port when there is a Primary, and one above the
+    // configured base when there is not: the base is the block's origin either way.
+    let aux_base = desired
+        .connections
+        .iter()
+        .find(|c| c.primary)
+        .and_then(|c| c.socks_port)
+        .unwrap_or(preferred);
+    for conn in desired.connections.iter_mut().filter(|c| !c.primary) {
         if conn.socks_port.is_some() {
             continue;
         }
-        let port =
-            find_available_port(primary_port.saturating_add(1), AUX_POOL_SPAN, &owned, &used)?;
+        let port = find_available_port(aux_base.saturating_add(1), AUX_POOL_SPAN, &owned, &used)?;
         conn.socks_port = Some(port);
         used.insert(port);
     }
@@ -2070,16 +2086,19 @@ mod tests {
     /// "with more than three groups sing-box cannot start, it writes a lot of open ports".
     #[test]
     fn the_aux_pool_is_the_range_the_exits_publish_from() {
-        use crate::zapret::exit::{HOST_PORT_BASE, HOST_PORT_SPAN};
+        use crate::zapret::exit::HOST_PORT_SPAN;
+        use neko_domain::ports;
         assert_eq!(AUX_POOL_SPAN, HOST_PORT_SPAN);
-        // With the default primary of 2080 the AUX search therefore covers exactly 2081..=2095, which
-        // is the exits' own range: `exit_slot_port(1)` .. `exit_slot_port(HOST_PORT_SPAN + 1)`.
-        let default_primary = 2080u16;
-        assert_eq!(default_primary + 1, HOST_PORT_BASE);
+        // With the default base the AUX search therefore covers exactly the exits' own range:
+        // `ports::first_aux_port(base)` .. `ports::last_aux_port(base)`.
+        let base = ports::DEFAULT_BASE_PORT;
         assert_eq!(
-            default_primary + 1 + AUX_POOL_SPAN,
-            HOST_PORT_BASE + HOST_PORT_SPAN
+            ports::last_aux_port(base),
+            ports::first_aux_port(base) + AUX_POOL_SPAN
         );
+        // The base is not the exit range's origin by any second definition — the first AUX port is
+        // one above it, and the block is what both writers share.
+        assert_eq!(ports::first_aux_port(base), base + 1);
         // And the primary's own walk is deliberately wider: it is not a channel and has no slot.
         assert!(PRIMARY_PORT_SPAN > AUX_POOL_SPAN);
     }

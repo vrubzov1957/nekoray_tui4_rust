@@ -18,6 +18,13 @@ pub const MAUVE: Color = Color::Rgb(203, 166, 247);
 // Go-reference header palette. The entire title row changes surface so runtime ownership is
 // legible at a glance: idle gray, SOCKS green, system proxy blue, TUN red.
 pub const HEADER_IDLE_SURFACE: Color = Color::Rgb(43, 45, 62);
+/// The header surface when an **AUX channel is up and no Primary role is held**.
+///
+/// A deliberate step *lighter* than [`HEADER_IDLE_SURFACE`] rather than a new hue: the state has no
+/// mode colour to borrow (nothing owns the runtime), but it is also not the idle surface — a channel
+/// is listening. The lighter grey is the whole of the signal, and it is why this is a surface of its
+/// own instead of a reuse of the idle one with a different label.
+pub const HEADER_AUX_SURFACE: Color = Color::Rgb(54, 57, 76);
 pub const HEADER_SOCKS_SURFACE: Color = Color::Rgb(41, 64, 57);
 pub const HEADER_SYSTEM_SURFACE: Color = Color::Rgb(41, 59, 82);
 pub const HEADER_TUN_SURFACE: Color = Color::Rgb(74, 45, 56);

@@ -10,7 +10,7 @@ pub fn allocate(preferred: u16, span: u16) -> Result<u16, PublicError> {
 /// The reserved set is what makes the AUX pool one pool rather than two: a zapret exit publishes from
 /// the same 208x range the runtime's own SOCKS listeners use, so the search has to skip the ports the
 /// runtime holds *or has planned* — a port it has assigned but sing-box has not bound yet fails the
-/// [`is_free`] probe and would otherwise be handed out twice (see `zapret::exit::HOST_PORT_BASE`).
+/// [`is_free`] probe and would otherwise be handed out twice (see `neko_domain::ports`).
 ///
 /// The search is nearest-first, walking upward from `preferred`, and a port is skipped when it is
 /// reserved, when nothing can bind it, or when adding the offset would wrap.

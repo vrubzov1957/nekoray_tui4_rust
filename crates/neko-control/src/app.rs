@@ -287,6 +287,10 @@ impl AppService {
             ],
             sing_box_version: self.inner.cfg.sing_box_version.clone(),
             xray_version: self.inner.cfg.xray_version.clone(),
+            // The base port the block is **actually** on: this is the owner's value, after the
+            // `NEKOTUI_BASE_PORT` override, so a TUI (especially a remote one, which has no local
+            // configuration at all) never has to invent it. See `neko_domain::ports`.
+            base_port: self.inner.cfg.app_config.socks_port,
             mode: self.inner.cfg.mode,
             effects_enabled: !matches!(
                 self.inner.cfg.app_config.effects,
@@ -1454,6 +1458,27 @@ impl AppService {
         self.apply_runtime(desired, profile).await
     }
 
+    /// Toggle an AUX channel for `server_id`, optionally on a named slot.
+    ///
+    /// # This method never changes the Primary role
+    ///
+    /// It used to open with `if applied.connections.is_empty() { return connect_primary(...) }` — a
+    /// convenience that read as "the first connection is the Primary" and was wrong for a key that
+    /// names a slot: pressing `+` on a server row while nothing was connected put the server on 2080,
+    /// and `shift+1` — which means 2081 — did the same thing. The fix is not to special-case the
+    /// first press but to remove the shortcut: `+` and `shift+<n>` only ever touch the AUX set, and
+    /// the Primary role is set by its own action (`Enter`, `connect_primary`). An AUX-only runtime is
+    /// a state the model now represents (`DesiredRuntime::normalize`), so there is nothing left for
+    /// the shortcut to paper over.
+    ///
+    /// The same rule applies to removal: dropping the Primary member leaves an AUX-only set rather
+    /// than quietly promoting another member into the role. Promotion was the other half of the same
+    /// defect, and the role now moves only when the user names the server that should hold it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::load_compatible_server`], plus [`ErrorCode::ConnectionLimit`] when the AUX block
+    /// is full, and whatever [`Self::apply_runtime`] returns.
     pub async fn toggle_aux(
         &self,
         server_id: ServerId,
@@ -1462,19 +1487,12 @@ impl AppService {
         let profile = self.active_profile().await?;
         let server = self.load_compatible_server(server_id).await?;
         let current = self.inner.runtime.snapshot();
-        if current.applied.connections.is_empty() {
-            return self.connect_primary(server_id).await;
-        }
         let mut conns = current
             .desired
             .clone()
             .map_or_else(Vec::new, |d| d.connections);
-        let primary_port = current
-            .applied
-            .connections
-            .iter()
-            .find(|c| c.primary)
-            .map(|c| c.socks_addr.port());
+        let has_primary = conns.iter().any(|c| c.primary);
+        let primary_port = conns.iter().find(|c| c.primary).and_then(|c| c.socks_port);
         if let Some(target) = pinned_port {
             if primary_port == Some(target) {
                 return Err(PublicError::new(
@@ -1483,24 +1501,15 @@ impl AppService {
                 ));
             }
             let cursor_pos = conns.iter().position(|c| c.server_id == server_id);
-            let exact = cursor_pos.is_some_and(|pos| conns[pos].socks_port == Some(target));
-            if exact {
-                let pos = cursor_pos.expect("cursor position checked");
-                if pos == 0 {
+            if let Some(pos) = cursor_pos.filter(|pos| conns[*pos].socks_port == Some(target)) {
+                if conns[pos].primary {
                     return Err(PublicError::new(
                         ErrorCode::InvalidArgument,
-                        "Primary cannot be removed through a pinned AUX slot",
+                        "the Primary cannot be removed through a pinned AUX slot",
                     ));
                 }
                 conns.remove(pos);
             } else {
-                let was_primary = cursor_pos == Some(0);
-                if was_primary && conns.len() == 1 {
-                    return Err(PublicError::new(
-                        ErrorCode::Conflict,
-                        "cannot move the sole Primary into a pinned AUX slot",
-                    ));
-                }
                 if let Some(pos) = cursor_pos {
                     conns.remove(pos);
                 }
@@ -1512,22 +1521,6 @@ impl AppService {
                 // on it is this product's own container, and it is released here so that "put this
                 // server on slot n" means the same thing whichever writer holds the slot.
                 self.release_aux_exit(target).await?;
-                if was_primary {
-                    let promote = conns
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, c)| c.socks_port.unwrap_or(u16::MAX))
-                        .map(|(i, _)| i)
-                        .ok_or_else(|| {
-                            PublicError::new(
-                                ErrorCode::Conflict,
-                                "no AUX connection can be promoted",
-                            )
-                        })?;
-                    conns.swap(0, promote);
-                    conns[0].primary = true;
-                    conns[0].socks_port = primary_port;
-                }
                 conns.push(RuntimeConnection {
                     group_id: server.summary.group_id,
                     server_id,
@@ -1538,26 +1531,18 @@ impl AppService {
                 });
             }
         } else if let Some(pos) = conns.iter().position(|c| c.server_id == server_id) {
-            let was_primary = pos == 0;
             conns.remove(pos);
             if conns.is_empty() {
                 return self.stop_runtime().await;
             }
-            if was_primary {
-                let promote = conns
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, c)| c.socks_port.unwrap_or(u16::MAX))
-                    .map_or(0, |(i, _)| i);
-                conns.swap(0, promote);
-                conns[0].primary = true;
-                conns[0].socks_port = primary_port;
-            }
         } else {
-            if conns.len() >= 16 {
+            // The ceiling is the block, not a flat 16: one Primary plus the AUX slots when a Primary
+            // is held, and the AUX slots alone when it is not.
+            let ceiling = usize::from(neko_domain::ports::AUX_SLOTS) + usize::from(has_primary);
+            if conns.len() >= ceiling {
                 return Err(PublicError::new(
                     ErrorCode::ConnectionLimit,
-                    "maximum 16 SOCKS connections reached",
+                    format!("maximum {ceiling} SOCKS connections reached"),
                 ));
             }
             conns.push(RuntimeConnection {
@@ -1569,9 +1554,9 @@ impl AppService {
                 share_lan: false,
             });
         }
-        for (index, conn) in conns.iter_mut().enumerate() {
-            conn.primary = index == 0;
-        }
+        // The role is left exactly as it was found. `normalize` (reached through `apply_runtime`)
+        // places a flagged member first and refuses a plan wider than the block, so this returns a
+        // set that is valid on its own without re-deciding who is Primary.
         let desired = DesiredRuntime {
             generation: current.applied.generation.saturating_add(1),
             profile_id: profile.id,
@@ -1671,38 +1656,110 @@ impl AppService {
         Ok(snapshot)
     }
 
+    /// Toggle the TUN plane, **resolving a Primary** when the runtime does not hold one.
+    ///
+    /// # Why this resolves instead of refusing
+    ///
+    /// Before the plan model allowed an AUX-only set, "nothing is connected" was the only state with
+    /// no Primary, and this path handled it by starting the **persisted selection** —
+    /// `profile.selected_server_id` is what the last connected server left behind, and it survives a
+    /// restart, so enabling TUN with nothing up brought the previous server back. Allowing AUX without
+    /// a Primary added a *second* such state, and the first cut of that change refused it — which lost
+    /// the behaviour: a user with only an AUX channel up pressed `t` and was told to connect a Primary
+    /// first. TUN is the *reason* to have a Primary, so it resolves one instead.
+    ///
+    /// The precedence is the same question the empty case always answered, now also asked of a
+    /// non-empty AUX-only set:
+    ///
+    /// 1. the persisted selection — **promoted** if it is already in the set (its AUX slot becomes
+    ///    the role port) or **added** if it is not, which is the old "remember what was working";
+    /// 2. otherwise the first connection already up, promoted — the "or whatever was connected"
+    ///    fallback;
+    /// 3. otherwise a refusal that asks for a selection.
     pub async fn toggle_tun(&self) -> Result<RuntimeSnapshot, PublicError> {
         let profile = self.active_profile().await?;
         let current = self.inner.runtime.snapshot();
-        let mut desired = if let Some(desired) = current.desired.clone() {
-            desired
-        } else {
-            let server_id = profile.selected_server_id.ok_or_else(|| {
-                PublicError::new(
-                    ErrorCode::InvalidArgument,
-                    "select a server before enabling TUN",
-                )
-            })?;
-            let server = self.load_compatible_server(server_id).await?;
-            DesiredRuntime {
-                generation: current.applied.generation.saturating_add(1),
-                profile_id: profile.id,
-                socks_enabled: true,
-                tun_enabled: false,
-                connections: vec![RuntimeConnection {
-                    group_id: server.summary.group_id,
-                    server_id,
-                    profile_id: profile.id,
-                    socks_port: None,
-                    primary: true,
-                    share_lan: false,
-                }],
-            }
-        };
+        let mut desired = current.desired.clone().unwrap_or(DesiredRuntime {
+            generation: current.applied.generation,
+            profile_id: profile.id,
+            socks_enabled: true,
+            tun_enabled: false,
+            connections: Vec::new(),
+        });
         desired.generation = current.applied.generation.saturating_add(1);
         desired.tun_enabled = !desired.tun_enabled;
         desired.socks_enabled = true;
+        // TUN's bridge inbound lives in the Primary's sing-box config (`single_config`, via
+        // `tun_bridge_port`), so enabling it on a set with no Primary has to resolve a Primary first,
+        // and a set that resolves none is refused by name.
+        if desired.tun_enabled
+            && !desired.connections.iter().any(|conn| conn.primary)
+            && !self.ensure_primary(&mut desired, &profile).await?
+        {
+            return Err(PublicError::new(
+                ErrorCode::InvalidArgument,
+                "select a server before enabling TUN",
+            ));
+        }
         self.apply_runtime(desired, profile).await
+    }
+
+    /// Give `desired` a Primary, resolving one the way the empty-runtime path always did.
+    ///
+    /// # The precedence, and why it is shared
+    ///
+    /// The two actions that need a Primary — **TUN** (its bridge inbound lives in the Primary's
+    /// sing-box config) and the **system proxy** (it dials the Primary's port) — resolve one rather
+    /// than refuse an empty or AUX-only runtime. Both ask the same question "nothing is connected"
+    /// always answered, and the answer is the user's remembered intent:
+    ///
+    /// 1. the persisted selection, `profile.selected_server_id` — what the last connected server left
+    ///    behind, and it survives a restart: **promoted** if it is already in the set, **added** if it
+    ///    is not;
+    /// 2. otherwise the first connection already up, promoted — the "whatever was connected"
+    ///    fallback when nothing is selected;
+    /// 3. otherwise nothing was resolved, and the caller says what to select (a neutral `Ok(false)`
+    ///    rather than an error, because the right sentence differs per action).
+    ///
+    /// A promoted connection's `socks_port` is cleared so the role is placed on the block's **base**
+    /// port by the coordinator rather than keeping the AUX slot number it happened to hold; an added
+    /// connection starts with no port for the same reason.
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`Self::load_compatible_server`] reports when the selection exists but cannot serve.
+    async fn ensure_primary(
+        &self,
+        desired: &mut DesiredRuntime,
+        profile: &neko_domain::Profile,
+    ) -> Result<bool, PublicError> {
+        if let Some(server_id) = profile.selected_server_id {
+            if let Some(conn) = desired
+                .connections
+                .iter_mut()
+                .find(|conn| conn.server_id == server_id)
+            {
+                conn.primary = true;
+                conn.socks_port = None;
+                return Ok(true);
+            }
+            let server = self.load_compatible_server(server_id).await?;
+            desired.connections.push(RuntimeConnection {
+                group_id: server.summary.group_id,
+                server_id,
+                profile_id: profile.id,
+                socks_port: None,
+                primary: true,
+                share_lan: false,
+            });
+            return Ok(true);
+        }
+        let Some(conn) = desired.connections.first_mut() else {
+            return Ok(false);
+        };
+        conn.primary = true;
+        conn.socks_port = None;
+        Ok(true)
     }
 
     pub async fn set_system_proxy(
@@ -1711,7 +1768,31 @@ impl AppService {
     ) -> Result<SystemProxySnapshot, PublicError> {
         let backend = NativeSystemProxy;
         if enabled {
-            let runtime = self.inner.runtime.snapshot();
+            let mut runtime = self.inner.runtime.snapshot();
+            // The system proxy dials the Primary's port, so an AUX-only (or empty) runtime has to
+            // have a Primary resolved before it can be pointed at — the same rule TUN follows, and
+            // the same "remember what was working" the empty case always had. Refusing here was the
+            // regression the AUX-only model introduced: the user pressed `o` and was told to connect
+            // a Primary, instead of being connected.
+            if !runtime.applied.connections.iter().any(|c| c.primary) {
+                let profile = self.active_profile().await?;
+                let mut desired = runtime.desired.clone().unwrap_or(DesiredRuntime {
+                    generation: runtime.applied.generation,
+                    profile_id: profile.id,
+                    socks_enabled: true,
+                    tun_enabled: false,
+                    connections: Vec::new(),
+                });
+                desired.generation = runtime.applied.generation.saturating_add(1);
+                desired.socks_enabled = true;
+                if !self.ensure_primary(&mut desired, &profile).await? {
+                    return Err(PublicError::new(
+                        ErrorCode::InvalidArgument,
+                        "select a server before enabling the system proxy",
+                    ));
+                }
+                runtime = self.apply_runtime(desired, profile).await?;
+            }
             let primary = runtime
                 .applied
                 .connections
@@ -3860,6 +3941,7 @@ impl AppService {
             self.inner.cfg.paths.clone(),
             self.inner.db.clone(),
             self.inner.runtime.clone(),
+            self.inner.cfg.app_config.socks_port,
         )
     }
 

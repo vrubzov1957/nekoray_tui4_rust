@@ -17,9 +17,10 @@ recorded as `not-run` with the exact command.
 
 ## 0. The task, verbatim in intent
 
-Seven reports from one session. (1)–(5) came in the first message, (6) was added in the second, and (7)
-came **after the first six were reported done** — it is a correction to (3)'s fix, and it is the one this
-document's §1.7 exists for.
+Ten reports from one session. (1)–(5) came in the first message, (6) was added in the second, (7) came
+**after the first six were reported done** — it is a correction to (3)'s fix, and it is the one this
+document's §1.7 exists for. (8)–(10) came in the third message, after (7) was reported done; they are a
+**second batch on the same iteration** and are diagnosed in §1.8–§1.10.
 
 1. When Xray is being latency-tested, or sing-box runs more than ~3 groups, starting sing-box does not
    fully work — it writes a lot of open-port noise.
@@ -49,6 +50,21 @@ document's §1.7 exists for.
    architecturally, and implement the correct addition and display."
    Note the shape of the failure: (3) was fixed by making the stored row *readable*, and the readable row
    is what (7) reports. The bug was the row's **existence**, not its contents.
+8. **Bug — AUX with no Primary promotes the server to Primary.** "If the primary is not connected and we
+   enable aux, then instead of enabling aux the selected server is set as primary. Think about how to do
+   this properly, architecturally, for us — and what the header should look like when there is aux but no
+   primary (we thought a slightly lighter grey — i.e. yet another header colour state)."
+9. **Centralize the base port.** "We currently have base port 2080 and the first aux is 2081. Find all the
+   places where the distribution ports are set and centralize that base-port variable in the code, with all
+   the other ports derived from it. So: right now it is 2080 and the first aux will be 2081, but if we set
+   3055 as primary in the code, the first aux (whether for a server or zapret) will be 3056. And implement
+   the binary accepting an environment variable that sets the base starting port before the command runs —
+   you can even make a recipe that runs the packaged version with a port specified (2080 by default in the
+   recipe and omittable, but if a number is written, pass the base port correctly)."
+10. **The virtual `Zapret` group takes >500 ms to open.** "A small detail — when we switch to the virtual
+    zapret group, for some reason the interface switch is delayed by more than half a second, which looks
+    suspicious and says something is not optimal, since switching between ordinary groups is under 100 ms.
+    Check and fix."
 
 ---
 
@@ -250,6 +266,115 @@ which already reaches the runtime handle and the container carrier.
 cursor, `[`/`]` and the bar's `i/n` must read one permutation). The boundary is `AppService` because that
 is what the TUI, the CLI and `/v1/groups` / `/v1/bootstrap` all read.
 
+### Issue 8 — `toggle_aux` delegates to `connect_primary`, and the plan model has no "no Primary" state
+
+Two halves, and only the first is the obvious one.
+
+**The action.** `AppService::toggle_aux` (`crates/neko-control/src/app.rs:1457`) opens with
+
+```rust
+if current.applied.connections.is_empty() {
+    return self.connect_primary(server_id).await;
+}
+```
+
+so with nothing applied, `+` / `shift+<n>` on a server row **promotes it to Primary on 2080** instead of
+putting it on an AUX slot. The shortcut reads as a convenience ("the first connection is the Primary"), and
+it is wrong for a key that names a slot: `shift+1` means port 2081, and the user gets 2080.
+
+**The model.** Removing the shortcut is not enough, because the plan model cannot *express* the state it
+would produce. `DesiredRuntime::normalize` (`crates/neko-domain/src/runtime.rs:44`) **forces** index 0 to
+be the Primary:
+
+```rust
+let primary_pos = self.connections.iter().position(|c| c.primary).unwrap_or(0);
+self.connections.swap(0, primary_pos);
+for (index, conn) in self.connections.iter_mut().enumerate() {
+    conn.primary = index == 0;
+}
+```
+
+and `toggle_aux`'s own final loop repeats the same rule (`app.rs:1572`). Downstream the conflation is
+assumed everywhere: `compile_plan` reads `desired.connections[0]` as the Primary
+(`crates/neko-runtime/src/singbox/compiler.rs:51`), `compile_aux` iterates `.skip(1)`
+(`compiler.rs:200`), `preserve_role_ports`/`assign_missing_ports` treat `connections[0]` as the role port
+(`crates/neko-runtime/src/coordinator.rs:1491,1552`), and `apply_runtime` writes
+`primary: idx == 0` (`coordinator.rs:1359`). So an AUX-only set is not representable, and the shortcut is
+what hides that.
+
+**The correct model.** The `primary` flag is already a *role* — `connect_primary`'s own doc says so
+("The Primary port is a role, not an identity", `app.rs:1389`). A set of channels may therefore hold the
+role **zero or one** times, and `normalize` must preserve the role instead of inventing it. The list order
+stays "Primary first when there is one", because that is what every reader assumes; what changes is that
+"there is one" becomes a question rather than an axiom.
+
+Consequences to handle:
+* TUN is carried by the Primary's config (`single_config(..., tun_bridge_port)`, `compiler.rs:67-86`) and
+  the system proxy dials the Primary's port (`app.rs:1715`), so both need a Primary. `toggle_tun` must
+  refuse an AUX-only set with a message rather than build a plan whose bridge has no listener.
+* The connection ceiling is "16 total, one of which is the Primary" — with no Primary the honest ceiling is
+  the **pool** (15), which is also what the bounded allocator enforces.
+
+**The header.** `header_mode` (`crates/neko-tui/src/render.rs:276`) has five states keyed by
+`primary_active()` / `system_proxy_active()` / `tun_active()` / `selected_id`. An AUX-only runtime has
+`primary_active() == false`, so it currently falls through to `SERVER SELECTED` (blue) or `RUNTIME OFF`
+(muted) — the screen says nothing is running while a listener is up. The requested state is a **sixth**:
+a slightly lighter grey than the idle surface, its own label (`AUX`), and `neutral: true` so the runtime
+controls keep their neutral palette.
+
+### Issue 9 — the base port is written down four times, and only two of them derive
+
+The distribution ports are one block — `base`, `base+1 … base+15` — but they are spelled in four places,
+and two of them are literals that cannot follow the base:
+
+| where | what it says | derived? |
+|---|---|---|
+| `neko-platform/src/config.rs:30,44` | `socks_port: u16`, default **2080** | **the source** |
+| `neko-runtime/src/coordinator.rs:1557-1563` | AUX search starts at `primary_port + 1`, span `AUX_POOL_SPAN` | ✔ derived |
+| `neko-runtime/src/zapret/exit.rs:150` | `HOST_PORT_BASE = 2081` | ✘ literal |
+| `neko-control/src/zapret.rs:1915-1920` | `exit_slot_port(slot) = HOST_PORT_BASE + slot - 1` | ✘ derived from a literal |
+
+So the runtime's AUX pool follows a configured `socks_port` while the zapret exit pool does not: set
+`socks_port = 3055` and the AUX listeners move to 3056+ while the exits stay on 2081. `AUX_POOL_SPAN` is
+already tied to `exit::HOST_PORT_SPAN` (`coordinator.rs:1524`) — the *span* is centralized, the *base* is
+not. `neko-tui/src/app.rs:1279` is a fifth spelling: `.map_or(2080, …)` for the digit→port computation
+behind `ToggleAuxPinned`.
+
+**Planned change.** One module owns the block; everything else asks it.
+
+1. `crates/neko-domain/src/ports.rs` (new, pure): `DEFAULT_BASE_PORT`, `AUX_SLOTS`, `AUX_SPAN`,
+   `aux_port(base, slot)`, `aux_range(base)`, `BASE_PORT_ENV`, `parse_base_port`.
+2. `AppConfig::socks_port` is documented as **the base port**, defaulted from `DEFAULT_BASE_PORT`, and
+   `load_or_create` applies the environment override to it — in memory, not written back, so
+   `NEKOTUI_BASE_PORT=3055 nekotui` moves the block for one run and leaves the config alone.
+3. `exit.rs` loses `HOST_PORT_BASE`; the exit allocator and `exit_slot_port` take the base.
+4. The TUI must not invent the base: it reads it from the owner (`InfoSnapshot`), which is also the honest
+   answer in remote mode, where the TUI has no local config at all.
+5. A `just` recipe runs the packaged bundle with the port passed through.
+
+### Issue 10 — opening the virtual group does two blocking API round trips on the keystroke
+
+`enter_zapret_view` (`crates/neko-tui/src/app.rs:1841`) calls `refresh_zapret_state` **synchronously**
+before flipping `zapret_view`:
+
+```rust
+refresh_zapret_state(client, rt, state);          // -> rt.block_on(zapret_catalog()) + rt.block_on(zapret_engine())
+request_router_check(client, rt, pending, true);  // async, correct
+if !state.zapret_view { state.zapret_view = true; … }
+```
+
+`refresh_zapret_catalog` / `refresh_zapret_engine` (`app.rs:507,519`) each do `rt.block_on(client.…)`, so
+the keystroke waits for two full round trips — and the catalog read is a store query plus a catalog read,
+which is where the half second goes. The comment two functions away already states the rule this violates:
+the router check is async precisely because "opening the `Zapret` view must not wait for that"
+(`app.rs:72`).
+
+**Planned change.** Flip the view first and land the reads asynchronously, the way `PendingRouter` and
+`PendingPlane` already do: a `PendingZapret` in `PendingWork`, polled in the event loop, whose result fills
+`zapret_catalog` + `zapret` and places the cursor if the catalog arrived after the view opened. An
+ordinary group switch (`switch_group_index`) is a single `set_current_group` call, which is why it is
+under 100 ms — that is the budget this path has to meet.
+
 ---
 
 ## 2. Order of work and status
@@ -267,6 +392,20 @@ is what the TUI, the CLI and `/v1/groups` / `/v1/bootstrap` all read.
 | 9 | ADRs, CHANGELOG, `project.json`, iteration 17 report | done |
 | 10 | **issue 7** — the group boundary: `is_user_group`, `neko-control::groups`, both filtered readers, the mutation refusals, `UiState::set_groups`, the modal branch deleted | done |
 | 11 | re-run every gate after #10; extend the ADR/CHANGELOG/report/`project.json` records | done |
+| 12 | **issue 8** — the role is a role: `DesiredRuntime` may hold no Primary (`normalize`, `primary()`/`aux()`, compiler, coordinator) | done |
+| 13 | **issue 8** — `toggle_aux` stops promoting; the ceiling follows the pool; `toggle_tun` refuses an AUX-only set | done |
+| 14 | **issue 8** — the sixth header state (`AUX`, a lighter grey surface) + tests | done |
+| 15 | **issue 9** — `neko-domain::ports`; `AppConfig` base port + `NEKOTUI_BASE_PORT`; the exit pool derives; `InfoSnapshot.base_port` reaches the TUI | done |
+| 16 | **issue 9** — the `just` recipe that runs the packaged bundle with the port passed through | done |
+| 17 | **issue 10** — `PendingZapret`: opening the virtual group stops blocking on the catalog and the engine | done |
+| 18 | re-run every gate after #12–#17; extend ADRs/CHANGELOG/report/`project.json`/this doc | done |
+
+**Batch 2 is finished.** ADRs written: **ADR-0063** (the block has one base port), **ADR-0064** (the
+Primary is a role the plan may hold zero times), **ADR-0065** (opening the virtual group is a read, not
+a wait). Final batch-2 gate numbers: `fmt` clean · `cargo check --workspace --all-targets --locked` zero
+warnings · `cargo test --workspace --locked --no-fail-fast` **675 passed / 0 failed / 1 ignored** ·
+`scripts/verify-static.py` **83 passed / 1 failed** (the pre-existing archive-hygiene check; three
+invariants added and the header one extended) · clippy identical to baseline in every touched crate.
 
 **Final gate numbers (after the last edit, i.e. after #10):** `fmt` clean · `cargo check --workspace
 --all-targets --all-features --locked` zero warnings · `cargo test --workspace --locked --no-fail-fast`
@@ -301,6 +440,25 @@ correction to issue 3's fix rather than a separate bug — which is itself worth
 the first fix failed is the reason the second one deletes code instead of adding a branch.
 
 ## 3. Files touched (kept current as the work proceeds)
+
+### Batch 2 — issues 8, 9, 10 (this is the list to keep current now)
+
+* `crates/neko-domain/src/runtime.rs` — `normalize` preserves the role; `primary()`, `aux()`, `has_primary()`.
+* `crates/neko-domain/src/ports.rs` — **new**: the base port and every derivation from it.
+* `crates/neko-domain/src/dto.rs` — `InfoSnapshot.base_port` (serde-defaulted).
+* `crates/neko-platform/src/config.rs` — the base port is the documented source; the env override.
+* `crates/neko-runtime/src/singbox/compiler.rs` — Primary optional, AUX from the role.
+* `crates/neko-runtime/src/coordinator.rs` — role-aware port preservation/allocation; `AppliedConnection.primary`.
+* `crates/neko-runtime/src/zapret/exit.rs` — `HOST_PORT_BASE` **removed**; the span derives from `ports`.
+* `crates/neko-control/src/zapret.rs` — `exit_slot_port(base, slot)`, the allocator and the range check take the base.
+* `crates/neko-control/src/app.rs` — `toggle_aux` (no promotion, pool-sized ceiling), `toggle_tun` refusal, `info()`.
+* `crates/neko-tui/src/state.rs` — `base_port`; the header predicate for AUX-only.
+* `crates/neko-tui/src/render.rs` + `theme.rs` — the sixth header state.
+* `crates/neko-tui/src/app.rs` — `exit_slot_port(state.base_port, slot)`; `PendingZapret` and its poll.
+* `justfile` — the packaged-with-a-port recipe.
+* `scripts/verify-static.py` — invariants for the role, the base port and the non-blocking view entry.
+
+### Batch 1 — issues 1–7 (done)
 
 * `crates/neko-platform/src/process.rs` — `run_quiet`, `run_quiet_async`, `run_quiet_at`.
 * `crates/neko-platform/src/service.rs` — all four `Command` sites.
@@ -342,3 +500,26 @@ the first fix failed is the reason the second one deletes code instead of adding
 * `nekotui zapret catalog` and `nekotui doctor` read the store **directly** and still see partitions. That
   is correct for the first (the raw tier's own surface) and a known cosmetic inconsistency for the second.
 * Every check that needs a container runtime, root, or a TTY is `not-run` here and must say so.
+
+### Decisions already settled for batch 2 (do not re-litigate)
+
+* **The Primary is a role, and a set may hold it zero times.** The list order stays "Primary first when
+  there is one"; `normalize` stops *inventing* the role. Everything that reads `connections[0]` becomes a
+  question about `primary()` instead.* **`tun_enabled` requires a Primary** (its bridge inbound lives in the Primary's config) and so does
+  the system proxy (it dials the Primary's port). Both **resolve** one rather than refuse: `ensure_primary`
+  picks the persisted selection (`profile.selected_server_id`, remembered across a restart), promoting it
+  if it is already in the set and adding it if not, else promotes the first connection already up, else the
+  action says "select a server". This restores the pre-AUX-only behaviour where enabling `t`/`o` with
+  nothing connected started the last-working server. `compile_plan` keeps a hard refusal because it cannot
+  read a selection.
+* **The header's sixth state is a *lighter* grey than `HEADER_IDLE_SURFACE`**, with `neutral: true` — the
+  state means "a channel is up and the Primary role is not", which is neither "off" nor "selected".
+* **The base port has exactly one definition** (`neko-domain::ports::DEFAULT_BASE_PORT`) and one runtime
+  value (`AppConfig::socks_port`, which the environment may override). `exit::HOST_PORT_BASE` is deleted
+  rather than re-pointed: a second literal is the defect, not its value.
+* **The env override is not persisted.** `NEKOTUI_BASE_PORT` moves the block for one run of one process;
+  writing it back would make a launcher flag a permanent configuration change.
+* **The TUI never invents a port.** It gets the base from the owner over `InfoSnapshot`, because in remote
+  mode it has no local config and the daemon's block is the one that is actually in use.
+* **`enter_zapret_view` flips the view first.** The catalog and the engine snapshot are reads, not
+  decisions, and the existing `PendingRouter`/`PendingPlane` pattern is the shape to copy.
