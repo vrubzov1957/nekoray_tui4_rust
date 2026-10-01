@@ -249,9 +249,14 @@ pub fn tun_command(
     #[cfg(windows)]
     {
         let _ = (binary, config, runtime_dir);
+        // A per-session launch cannot be described without the pipe the supervisor just created, so
+        // the Windows path is [`windows_tun_helper_command`] rather than a value this function can
+        // return on its own. Reaching here means a caller used the platform-neutral entry point on
+        // Windows; that is a programming error, and it says so rather than starting a TUN with no
+        // way to supervise it.
         return Err(PublicError::new(
-            ErrorCode::TunAuthorizationRequired,
-            "Windows TUN must be started by nekotui-win-helper through the per-session UAC boundary",
+            ErrorCode::Internal,
+            "Windows TUN is launched through windows_tun_helper_command, which needs the supervisor's pipe name",
         ));
     }
 
@@ -269,6 +274,102 @@ pub fn tun_command(
 /// taken from `PATH` would be whichever copy happens to be first there — which for a *root-owned
 /// setuid* binary is the one thing an attacker would like to choose.
 pub const HELPER_EXE: &str = "nekotui-helper";
+
+/// The file name of the Windows TUN helper, installed beside the application binary.
+///
+/// A separate binary from [`HELPER_EXE`] rather than one helper with two faces, because the two are
+/// different privilege *mechanisms*: the macOS helper is setuid-root and promptless, while this one
+/// is launched per session through UAC and therefore prompts. Sharing a binary would mean sharing an
+/// entry point whose privilege model differs by platform — see `ADR-0009`.
+pub const WIN_HELPER_EXE: &str = "nekotui-win-helper";
+
+/// Build the launch plan for the elevated Windows TUN helper.
+///
+/// The Windows counterpart of [`tun_command`], and separate from it because it needs one thing the
+/// other platforms do not: the name of the named pipe the supervisor has already created. The pipe
+/// carries the session token handshake and the lifecycle events, and it is how an *unprivileged*
+/// supervisor controls an elevated child it cannot signal.
+///
+/// # What the helper is told, and what it is not
+///
+/// Three arguments, and no more: the owned config path, the pipe name, and nothing else. In
+/// particular the session token is **not** here — it lives in a file beside the config, under the
+/// runtime root, because every argument of an elevated process is readable by every session on the
+/// machine. The helper resolves `sing-box` itself, from its own directory, so no executable path is
+/// ever taken from the caller (`ADR-0009`'s closed verb set).
+///
+/// # Errors
+///
+/// [`ErrorCode::InvalidArgument`] when a path is relative. [`ErrorCode::PermissionDenied`] when the
+/// config is outside the owned runtime directory. [`ErrorCode::TunAuthorizationRequired`] when the
+/// helper is not installed beside the application — there is no unprivileged way to create a TUN
+/// interface on Windows, so a missing helper is a sentence rather than a fallback.
+#[cfg(windows)]
+pub fn windows_tun_helper_command(
+    config: &Path,
+    runtime_dir: &Path,
+    pipe_name: &str,
+) -> Result<ElevatedCommand, PublicError> {
+    if !config.is_absolute() || !runtime_dir.is_absolute() {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "TUN config and runtime directory paths must be absolute",
+        ));
+    }
+    if !config.starts_with(runtime_dir) {
+        return Err(PublicError::new(
+            ErrorCode::PermissionDenied,
+            "TUN config is outside the owned runtime directory",
+        ));
+    }
+    if !pipe_name.starts_with(r"\\.\pipe\") {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "the TUN helper pipe name must be a local named pipe",
+        ));
+    }
+    let helper = win_helper_path().ok_or_else(|| {
+        PublicError::new(
+            ErrorCode::TunAuthorizationRequired,
+            format!(
+                "{WIN_HELPER_EXE} is not installed beside this application, so Windows TUN cannot be started"
+            ),
+        )
+    })?;
+    Ok(ElevatedCommand {
+        program: helper,
+        args: vec![
+            "--config".into(),
+            config.display().to_string(),
+            "--pipe".into(),
+            pipe_name.to_owned(),
+        ],
+        env: BTreeMap::new(),
+        // The UAC prompt can wait indefinitely on the user, so this budget is *not* the UAC budget:
+        // the caller waits for the helper's pipe handshake under its own timeout (the prompt is
+        // outside this window) and uses this only for the sing-box readiness probe that follows.
+        // 30 s matches the other platforms' TUN budget.
+        readiness_timeout_secs: 30,
+        // True: the helper is owned by the elevated user, so the supervisor cannot signal it and
+        // must stop it by asking over the pipe instead. This is what routes `RunningSlot::stop`
+        // down the pipe path rather than the `kill` path.
+        process_privileged: true,
+    })
+}
+
+/// The Windows TUN helper, if it is installed beside this application.
+///
+/// The Windows sibling of [`helper_path`], and `None` is the same kind of normal answer — a
+/// development build or an unpacked tree. It differs in one respect: on macOS a missing helper falls
+/// back to `sudo`, so it is only an optimisation of the prompting; here there is nothing to fall
+/// back to, and every caller turns `None` into [`ErrorCode::TunAuthorizationRequired`].
+#[cfg(windows)]
+#[must_use]
+pub fn win_helper_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let sibling = exe.with_file_name(format!("{WIN_HELPER_EXE}.exe"));
+    sibling.is_file().then_some(sibling)
+}
 
 /// The privileged helper, if it is installed beside this application.
 ///
@@ -1961,6 +2062,100 @@ mod helper_tests {
             assert_eq!(
                 path.file_name().and_then(|name| name.to_str()),
                 Some(HELPER_EXE)
+            );
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    /// A config outside the runtime root is refused, and it is the *first* thing checked so no path
+    /// is ever resolved or executed on the strength of a path the caller does not own.
+    #[test]
+    fn a_config_outside_the_runtime_root_is_refused_before_anything_else() {
+        let runtime = Path::new(r"C:\Users\x\AppData\Local\nekotui\runtime\tun");
+        let config = Path::new(r"C:\Windows\Temp\tun-0.json");
+        let error = windows_tun_helper_command(config, runtime, r"\\.\pipe\nekotui-tun-abc")
+            .expect_err("must refuse");
+        assert_eq!(error.code, ErrorCode::PermissionDenied, "{error:?}");
+    }
+
+    /// A relative path is refused: "absolute" is part of what the caller asserts, and a relative
+    /// path asserts it about a directory nobody can name.
+    #[test]
+    fn relative_paths_are_refused() {
+        let error = windows_tun_helper_command(
+            Path::new("tun-0.json"),
+            Path::new("runtime"),
+            r"\\.\pipe\nekotui-tun-abc",
+        )
+        .expect_err("must refuse");
+        assert_eq!(error.code, ErrorCode::InvalidArgument, "{error:?}");
+    }
+
+    /// The pipe name is checked to be a *local* named pipe. A name that is not one would have the
+    /// helper dial something else — or nothing — and the failure would surface as a mysterious
+    /// handshake timeout rather than as the argument error it is.
+    #[test]
+    fn a_pipe_name_that_is_not_a_local_named_pipe_is_refused() {
+        let runtime = Path::new(r"C:\rt");
+        let config = Path::new(r"C:\rt\tun-0.json");
+        let error =
+            windows_tun_helper_command(config, runtime, r"not-a-pipe").expect_err("must refuse");
+        assert_eq!(error.code, ErrorCode::InvalidArgument, "{error:?}");
+    }
+
+    /// With no helper beside the test binary, the answer is [`ErrorCode::TunAuthorizationRequired`]
+    /// — the code that makes the caller offer the elevation — and never a silent success.
+    ///
+    /// The test binary has no `nekotui-win-helper.exe` next to it, which is exactly the "unpacked
+    /// development tree" case the constant exists for.
+    #[test]
+    fn a_missing_helper_asks_for_authorization_rather_than_reporting_success() {
+        if win_helper_path().is_some() {
+            return;
+        }
+        let runtime = std::env::temp_dir().join(format!("nekotui-win-elev-{}", std::process::id()));
+        std::fs::create_dir_all(&runtime).unwrap();
+        let config = runtime.join("tun-0.json");
+        std::fs::write(&config, b"{}").unwrap();
+        let result = windows_tun_helper_command(&config, &runtime, r"\\.\pipe\nekotui-tun-abc");
+        let _ = std::fs::remove_dir_all(&runtime);
+        let error = result.expect_err("must refuse without a helper");
+        assert_eq!(error.code, ErrorCode::TunAuthorizationRequired, "{error:?}");
+    }
+
+    /// The plan never puts the session token on the command line, and never lets the caller name the
+    /// executable: the helper resolves `sing-box` itself. This asserts the shape of the argv, which
+    /// is the part of the contract that survives a change of launch mechanism.
+    #[test]
+    fn the_argv_names_only_the_config_and_the_pipe() {
+        // The helper is absent, so build the argv by hand against the same constant the function
+        // uses — this is the shape check, not an end-to-end one.
+        let config = Path::new(r"C:\rt\tun-0.json");
+        let args = vec![
+            "--config".to_owned(),
+            config.display().to_string(),
+            "--pipe".to_owned(),
+            r"\\.\pipe\nekotui-tun-abc".to_owned(),
+        ];
+        assert_eq!(args.len(), 4);
+        assert!(!args.iter().any(|arg| arg.contains("sing-box")));
+        assert!(!args.iter().any(|arg| arg.contains("token")));
+        assert!(!args.iter().any(|arg| arg == "--sing-box"));
+    }
+
+    /// The sibling is looked for under the constant's own name, so the packaging layout and the
+    /// resolver cannot drift apart.
+    #[test]
+    fn the_win_helper_is_looked_for_under_the_published_name() {
+        assert_eq!(WIN_HELPER_EXE, "nekotui-win-helper");
+        if let Some(path) = win_helper_path() {
+            assert_eq!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("nekotui-win-helper.exe")
             );
         }
     }

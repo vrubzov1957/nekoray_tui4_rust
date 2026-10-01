@@ -65,16 +65,17 @@ impl XrayResolver {
 }
 
 fn inspect(path: &Path) -> Result<XrayInfo, PublicError> {
-    let output = std::process::Command::new(path)
-        .arg("version")
-        .output()
-        .map_err(|error| {
-            PublicError::new(
-                ErrorCode::ExternalProcessFailed,
-                "failed to execute Xray version",
-            )
-            .detail(error.to_string())
-        })?;
+    let mut command = std::process::Command::new(path);
+    command.arg("version");
+    // Probing `Xray version` must not flash a console window on Windows; see `neko_platform::process`.
+    neko_platform::process::no_console_window(&mut command);
+    let output = command.output().map_err(|error| {
+        PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            "failed to execute Xray version",
+        )
+        .detail(error.to_string())
+    })?;
     if !output.status.success() {
         return Err(PublicError::new(
             ErrorCode::ExternalProcessFailed,
@@ -151,6 +152,11 @@ impl RunningXray {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // Xray is a console application too; the TUI has no console to pass down, so the loader would
+        // give it a visible empty one (see `neko_platform::process`). The async command type re-exports
+        // `CommandExt`, so no import is needed here.
+        #[cfg(windows)]
+        command.creation_flags(neko_platform::process::console_hiding_flags());
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {

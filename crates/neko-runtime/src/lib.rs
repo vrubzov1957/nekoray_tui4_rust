@@ -9,6 +9,11 @@ pub mod singbox;
 pub mod supervisor;
 pub mod tester;
 pub mod traffic;
+// The unprivileged half of the Windows TUN helper session. Windows-only because it is the only
+// platform whose TUN needs a per-session elevated sidecar driven over a named pipe; on macOS the
+// helper is setuid and the slot is an ordinary process, and on Linux a capability-granted copy is.
+#[cfg(windows)]
+pub mod tun_helper;
 mod xray;
 pub mod zapret;
 

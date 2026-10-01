@@ -59,16 +59,18 @@ impl SingBoxResolver {
 }
 
 fn inspect(path: &Path) -> Result<SingBoxInfo, PublicError> {
-    let out = std::process::Command::new(path)
-        .arg("version")
-        .output()
-        .map_err(|e| {
-            PublicError::new(
-                ErrorCode::ExternalProcessFailed,
-                "failed to execute sing-box version",
-            )
-            .detail(e.to_string())
-        })?;
+    let mut command = std::process::Command::new(path);
+    command.arg("version");
+    // Probing `sing-box version` must not flash a console window on Windows; see
+    // `neko_platform::process`.
+    neko_platform::process::no_console_window(&mut command);
+    let out = command.output().map_err(|e| {
+        PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            "failed to execute sing-box version",
+        )
+        .detail(e.to_string())
+    })?;
     if !out.status.success() {
         return Err(PublicError::new(
             ErrorCode::SingBoxIncompatible,
