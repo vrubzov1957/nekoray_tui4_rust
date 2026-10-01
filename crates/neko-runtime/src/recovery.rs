@@ -1,10 +1,12 @@
 use neko_domain::{ErrorCode, PublicError, RuntimeSlot};
 use neko_platform::{AppPaths, ProcessIdentity};
-use std::{
-    path::{Path, PathBuf},
-    process::Stdio,
-    time::Duration,
-};
+use std::path::{Path, PathBuf};
+// Signal delivery and the grace period are Unix-only: Windows stops a slot by PID and needs
+// neither a pipe to null nor a clock to wait on.
+#[cfg(unix)]
+use std::process::Stdio;
+#[cfg(unix)]
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeJournalRecord {
@@ -383,6 +385,10 @@ mod tests {
     }
 
     /// The three planes that are always processes this installation owns.
+    ///
+    /// Only the macOS test below walks them — the other platforms stop their slots by pid — so the
+    /// constant is gated with it.
+    #[cfg(target_os = "macos")]
     const OWNED_PLANES: [RuntimeSlot; 3] =
         [RuntimeSlot::Primary, RuntimeSlot::Tun, RuntimeSlot::Aux];
 

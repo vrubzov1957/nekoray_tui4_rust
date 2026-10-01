@@ -106,6 +106,11 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
+# Several commands here run `cargo run -p nekotui …`, so the toolchain has to be on PATH even when
+# this script was started from a shell that predates the rustup install (Windows); see
+# `scripts/lib/toolchain.sh`.
+. "$root/scripts/lib/toolchain.sh"
+
 runtime=${NEKOTUI_CTR_RUNTIME:-}
 image=${NEKOTUI_CTR_IMAGE:-nekotui-zapret-exit:latest}
 # `NEKOTUI_CTR_HOME` names a **home** (see "Where the catalog goes" in the header). Two of the three

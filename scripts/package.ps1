@@ -26,6 +26,11 @@ switch ($arch) {
     default { throw "Unsupported Windows architecture for packaging: $arch" }
 }
 
+# `cargo` may not be on the PATH this session inherited (a host where the toolchain was installed
+# after the shell started); see `scripts\lib\toolchain.ps1`.
+. (Join-Path $PSScriptRoot 'lib\toolchain.ps1')
+Assert-NekotuiCargo
+
 Push-Location $root
 try {
     cargo build --workspace --release --locked

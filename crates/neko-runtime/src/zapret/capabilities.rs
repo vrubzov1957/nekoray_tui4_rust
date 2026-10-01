@@ -500,6 +500,11 @@ mod tests {
     /// The probe is per-engine — `nfqws`/`winws` print `<origin> version <value>` while `zapretd`
     /// prints `zapretd <version> (...)` — so the fixtures travel with the host. Hardcoding one shape
     /// would make the suite pass on Linux and fail on macOS for an unrelated reason.
+    ///
+    /// Every probe that runs a stand-in engine is `#[cfg(unix)]` (it needs a shell script that can
+    /// be marked executable), and these two are the fixtures those probes read, so they are gated
+    /// with them rather than left as dead code on Windows.
+    #[cfg(unix)]
     fn host_banners() -> Vec<(&'static str, &'static str)> {
         match host() {
             RawEngineKind::Nfqws | RawEngineKind::Winws => vec![
@@ -517,6 +522,7 @@ mod tests {
     }
 
     /// The host engine's release-shaped banner and the version it must yield.
+    #[cfg(unix)]
     fn host_release_banner() -> (&'static str, &'static str) {
         host_banners()[0]
     }
@@ -717,7 +723,11 @@ mod tests {
         let reason = candidate_path(RawEngineKind::Nfqws, &root, false, Some(OsStr::new("")))
             .expect_err("an empty override names no binary");
         assert!(reason.contains("NEKOTUI_ZAPRET_NFQWS"), "{reason}");
-        assert!(reason.contains("bin/nfqws"), "{reason}");
+        // The bundled location is spelled with the host's separators (`bin/nfqws` where the
+        // engine runs, `bin\nfqws` on Windows), so it is rebuilt the way `candidate_path`
+        // builds it instead of being written out with one platform's separator.
+        let bundled = root.join("bin").join(binary_name(RawEngineKind::Nfqws));
+        assert!(reason.contains(&bundled.display().to_string()), "{reason}");
     }
 
     // ---------------------------------------------------------------------------------------

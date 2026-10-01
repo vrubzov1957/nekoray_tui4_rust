@@ -439,6 +439,9 @@ fn unix_is_setuid(_metadata: &std::fs::Metadata) -> bool {
 mod tests {
     use super::*;
 
+    // Only the Unix tests below build a directory to check ownership and mode against; without
+    // the gate this helper is dead code on Windows, which `-D warnings` turns into an error.
+    #[cfg(unix)]
     fn private_dir(name: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("nekotui-helper-{name}-{}", std::process::id()));

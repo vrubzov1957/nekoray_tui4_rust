@@ -492,6 +492,14 @@ async fn release_digest(repository: &str, version: &str, url: &str) -> Result<St
         .context("unexpected GitHub digest format")
 }
 
+// Quarantine attributes are a macOS concept, so outside macOS this is a no-op — but the argument
+// and the `Result` stay on every platform, or every call site would need a `#[cfg]`. Without the
+// attribute the no-op is an unused argument and an always-`Ok` function, which `-D warnings`
+// turns into an error on Windows.
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(unused_variables, clippy::unnecessary_wraps)
+)]
 fn strip_quarantine(out: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     {

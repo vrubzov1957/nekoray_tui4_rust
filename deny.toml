@@ -6,7 +6,10 @@ yanked = "deny"
 
 [licenses]
 confidence-threshold = 0.8
-allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib"]
+# `BSL-1.0` (Boost Software License): permissive, OSI-approved, MIT-like in effect. It enters the
+# graph through `clipboard-win` and its `error-code` / `windows-win` dependencies — the Windows
+# clipboard backend documented in `crates/neko-platform/Cargo.toml`.
+allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "BSL-1.0"]
 
 [bans]
 multiple-versions = "warn"

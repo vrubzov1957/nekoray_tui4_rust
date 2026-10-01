@@ -584,6 +584,9 @@ fn write_private_json(path: &Path, value: &Value) -> Result<(), PublicError> {
     file.sync_all().map_err(io_error)
 }
 
+/// Restrict a freshly created state directory to the owner. Unix sets the mode; Windows has the
+/// caller's ACL already, so the argument is what the call site passes and unused here.
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn set_private_dir(path: &Path) -> Result<(), PublicError> {
     #[cfg(unix)]
     {

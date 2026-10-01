@@ -4,6 +4,11 @@ set -eu
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$root"
 
+# `cargo` may not be on the PATH this script inherited (a Windows host where the toolchain was
+# installed after the launching shell started); see `scripts/lib/toolchain.sh`.
+. "$root/scripts/lib/toolchain.sh"
+nekotui_require_cargo
+
 daemon_foreground=0
 if [ "${1:-}" = "--daemon" ]; then
     daemon_foreground=1

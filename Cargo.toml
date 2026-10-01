@@ -57,6 +57,13 @@ rusqlite = { version = "0.40.1", features = ["bundled"] }
 serde = { version = "1.0.219", features = ["derive", "rc"] }
 serde_json = "1.0.143"
 sha2 = "0.10.9"
+# The Windows answer to "is this pid still the same process", behind a *safe* API: `ProcessIdentity`
+# needs a live process's creation time, the only native way to ask is `OpenProcess` +
+# `GetProcessTimes`, and this workspace forbids `unsafe` outright (`unsafe_code = "forbid"`). The
+# alternative was spawning a system tool per probe (~150-250 ms each, on the owner-lock and
+# every runtime spawn), so the dependency is the cheaper of the two — the same trade this file makes
+# for `if-addrs` (ADR-0053).
+sysinfo = "0.39.6"
 tar = "0.4.44"
 thiserror = "2.0.16"
 tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "signal", "fs", "net", "io-util"] }

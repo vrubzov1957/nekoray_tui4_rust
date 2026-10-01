@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Bring up the zapret **container exit** ecosystem on Windows: doctor, repair, build, import, status.
 
@@ -8,6 +8,12 @@
     scripts can `ssh` into and inspect; on Windows it is Docker Desktop's own VM, or a `dockerd` inside a
     WSL2 distribution, and neither is reachable the way a Lima VM is. So this file does the same five
     things in the platform's own terms rather than pretending one script can drive both.
+
+    The commands are the POSIX script's, one for one: doctor, repair, build, import, status, shell,
+    nekotui (and help). The last two are the ones that touch a **home**: `import` writes a home's catalog
+    and `nekotui` runs the product in it, and both read `NEKOTUI_CTR_HOME` exactly as the POSIX script
+    does — `package`, `dev`, `ctr` or a directory — because a home named in one script and spelled in the
+    other is how a catalog ends up where nothing reads it.
 
     What it deliberately shares with the POSIX script: the image name, the state directory, the build
     context layout, the labels the product reads back, and every `NEKOTUI_CTR_*` variable. The two must
@@ -21,11 +27,11 @@
     `doctor` measures it rather than assuming it, exactly as the POSIX script does.
 
 .PARAMETER Command
-    One of: doctor, repair, build, import, status, help. Defaults to `doctor`.
+    One of: doctor, repair, build, import, status, shell, nekotui, help. Defaults to `doctor`.
 
 .EXAMPLE
-    pwsh -File scripts/zapret-ctr.ps1 doctor
-    pwsh -File scripts/zapret-ctr.ps1 build
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/zapret-ctr.ps1 doctor
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/zapret-ctr.ps1 build
 #>
 [CmdletBinding()]
 param(
@@ -39,14 +45,46 @@ $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 Set-Location $Root
 
+# Several commands here run `cargo run -p nekotui …`, so the toolchain has to be on PATH even when
+# this session predates the rustup install; see `scripts\lib\toolchain.ps1`.
+. (Join-Path $PSScriptRoot 'lib\toolchain.ps1')
+
 $RuntimeName = if ($env:NEKOTUI_CTR_RUNTIME) { $env:NEKOTUI_CTR_RUNTIME } else { '' }
 $Image = if ($env:NEKOTUI_CTR_IMAGE) { $env:NEKOTUI_CTR_IMAGE } else { 'nekotui-zapret-exit:latest' }
-$Home_ = if ($env:NEKOTUI_CTR_HOME) { $env:NEKOTUI_CTR_HOME } else { 'target/ctr-home' }
-$State = if ($env:NEKOTUI_CTR_STATE) { $env:NEKOTUI_CTR_STATE } else { "$Home_/data/zapret-ctr" }
 $Tools = if ($env:NEKOTUI_CTR_TOOLS) { $env:NEKOTUI_CTR_TOOLS } else { 'target/nekotui-ctr' }
 $ProbeImage = if ($env:NEKOTUI_CTR_PROBE_IMAGE) { $env:NEKOTUI_CTR_PROBE_IMAGE } else { 'alpine:3.20' }
 $ProbePeer = if ($env:NEKOTUI_CTR_PROBE_PEER) { $env:NEKOTUI_CTR_PROBE_PEER } else { '1.1.1.1:80' }
-$Context = "$State/image"
+
+# Where the catalog goes: `NEKOTUI_CTR_HOME` names a **home**. The table is `scripts/zapret-ctr.sh`'s
+# ("Where the catalog goes") and the two must not drift: `package` is not a path but the platform's own
+# application directories, which only the product can resolve, so in that home `NEKOTUI_HOME` is left
+# unset rather than set to a directory literally called `package` — the variable always inserts a
+# `data/` segment (`AppPaths::under`) while the platform layout does not.
+$HomeName = if ($env:NEKOTUI_CTR_HOME) { $env:NEKOTUI_CTR_HOME } else { 'ctr' }
+$PlatformPaths = $false
+if ($HomeName -in @('package', 'platform')) {
+    $PlatformPaths = $true
+    $HomeDir = ''
+} elseif ($HomeName -eq 'dev') {
+    $HomeDir = 'target/dev-home'
+} elseif ($HomeName -eq 'ctr') {
+    $HomeDir = 'target/ctr-home'
+} else {
+    $HomeDir = $HomeName
+}
+if ($HomeName -eq 'platform') { $HomeName = 'package' }
+
+# The state directory is the product's `AppPaths::zapret_ctr_dir()` — `<data dir>/zapret-ctr` — and
+# under a named sandbox `<home>/data/zapret-ctr`, derived from the home rather than spelled out so the
+# two cannot disagree about where the bundles are. The `package` home has no such path this script can
+# invent; `Assert-StateDir` refuses the commands that would need one, and `paths` is how a caller that
+# needs the real path gets it.
+if ($PlatformPaths) {
+    $State = if ($env:NEKOTUI_CTR_STATE) { $env:NEKOTUI_CTR_STATE } else { '' }
+} else {
+    $State = if ($env:NEKOTUI_CTR_STATE) { $env:NEKOTUI_CTR_STATE } else { "$HomeDir/data/zapret-ctr" }
+}
+$Context = if ($State) { "$State/image" } else { '' }
 
 # ---------------------------------------------------------------------------------------------
 # Output
@@ -59,6 +97,83 @@ function Die {
     param([string]$Message)
     Write-Error ("error    " + $Message) -ErrorAction Continue
     exit 1
+}
+
+# Run a native command whose stderr is redirected.
+#
+# Windows PowerShell 5.1 wraps a redirected native stderr in ErrorRecords, and under
+# `$ErrorActionPreference = 'Stop'` the first line the child prints — docker's own
+# "WARNING: No blkio throttle.read_bps_device support", for one — terminates the script before its
+# exit code is ever read. Relaxing the preference for the duration of the call is what makes the
+# script judge native commands the way `scripts/zapret-ctr.sh` judges them: by `$LASTEXITCODE`, which
+# survives the call. Cmdlets keep 'Stop', which is the whole reason `$ErrorActionPreference` is set at
+# all; only a native child's redirected stderr turns a warning into an error.
+function Invoke-Native {
+    param([Parameter(Mandatory = $true)][scriptblock]$Body)
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { & $Body } finally { $ErrorActionPreference = $previous }
+}
+
+# Refuse a command that needs a state directory while the `package` home is in force — the same line
+# `require_state_dir` draws in the POSIX script. `build` stages a context and writes `image.stamp`
+# under the state directory, and `doctor`/`status` read that receipt; none of those paths is this
+# script's to invent for the platform layout.
+function Assert-StateDir {
+    if ($PlatformPaths) {
+        Die "'$Command' needs a state directory and the '$HomeName' home has none: pass 'dev', 'ctr' or a directory instead, or keep 'package' for 'import' and 'nekotui' — the catalog is the one thing an installed app reads out of its own home"
+    }
+}
+
+# Say which home is in force, before the work rather than after: the report this answers was a catalog
+# written into a home nothing read, and a line naming the home is what turns that into a message.
+function Write-Home {
+    if ($PlatformPaths) {
+        Say "home     package — the platform's own application directories"
+    } else {
+        Say "home     $HomeName — $HomeDir"
+    }
+}
+
+# Run a product command against the home `NEKOTUI_CTR_HOME` names.
+#
+# In the `package` home `NEKOTUI_HOME` is removed rather than set to something empty: an empty value
+# is a path, not "no home", and the previous value is restored afterwards because this script is one
+# process where the POSIX script forks one per command.
+function Invoke-Product {
+    param(
+        [Parameter(Mandatory = $true, Position = 0)][string[]]$Arguments,
+        [switch]$Capture
+    )
+    $previous = $env:NEKOTUI_HOME
+    try {
+        if ($PlatformPaths) {
+            Remove-Item Env:NEKOTUI_HOME -ErrorAction SilentlyContinue
+        } else {
+            $env:NEKOTUI_HOME = $HomeDir
+        }
+        if ($Capture) {
+            $lines = & cargo run -p nekotui --locked -q -- @Arguments
+        } else {
+            Invoke-Native { & cargo run -p nekotui --locked -q -- @Arguments }
+        }
+    } finally {
+        if ($null -eq $previous) { Remove-Item Env:NEKOTUI_HOME -ErrorAction SilentlyContinue }
+        else { $env:NEKOTUI_HOME = $previous }
+    }
+    if ($Capture) { return $lines }
+}
+
+# One directory the **product** resolves, asked rather than guessed: `paths` emits `key=value` lines,
+# the same shape the POSIX script parses. Called only by `import`, never by `doctor` — this runs the
+# product, and `doctor` must not need a compiled workspace to answer whether a machine can run an exit.
+function Get-ProductPath {
+    param([string]$Key)
+    $lines = Invoke-Product -Arguments @('paths') -Capture
+    foreach ($line in @($lines)) {
+        if ($line -and $line.StartsWith("$Key=")) { return $line.Substring($Key.Length + 1).Trim() }
+    }
+    return ''
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -82,7 +197,7 @@ cannot desynchronise anything. See 'docs/architecture/zapret-container-carrier-v
 
 function Test-Daemon {
     param([string]$Runtime)
-    & $Runtime info *> $null
+    Invoke-Native { & $Runtime info *> $null }
     return ($LASTEXITCODE -eq 0)
 }
 
@@ -93,7 +208,7 @@ function Test-Daemon {
 # binary. Fetching the wrong engine produces an image whose `nfqws` cannot execute.
 function Get-CarrierTarget {
     param([string]$Runtime)
-    $arch = (& $Runtime info --format '{{.Architecture}}' 2>$null | Select-Object -First 1)
+    $arch = (Invoke-Native { & $Runtime info --format '{{.Architecture}}' 2>$null } | Select-Object -First 1)
     switch -Regex ($arch) {
         '^(aarch64|arm64)$' { return 'aarch64-unknown-linux-gnu' }
         '^(x86_64|amd64)$' { return 'x86_64-unknown-linux-gnu' }
@@ -120,7 +235,7 @@ function Test-Registry {
     param([string]$Runtime)
     $base = Get-BuildBaseImage
     if (-not $base) { return 2 }
-    & $Runtime pull $base *> $null
+    Invoke-Native { & $Runtime pull $base *> $null }
     if ($LASTEXITCODE -eq 0) { return 0 }
     return 1
 }
@@ -145,9 +260,9 @@ function Test-Registry {
 # The WSL2 distribution that owns a `dockerd`, if there is one this script can reach into.
 function Get-WslDaemon {
     if (-not (Get-Command wsl -ErrorAction SilentlyContinue)) { return '' }
-    $distros = @(& wsl -l -q 2>$null | Where-Object { $_ -and $_.Trim() -ne '' } | ForEach-Object { $_.Trim() })
+    $distros = @(Invoke-Native { & wsl -l -q 2>$null } | Where-Object { $_ -and $_.Trim() -ne '' } | ForEach-Object { $_.Trim() })
     foreach ($distro in $distros) {
-        & wsl -d $distro -u root -- sh -c 'command -v dockerd >/dev/null 2>&1' 2>$null
+        Invoke-Native { & wsl -d $distro -u root -- sh -c 'command -v dockerd >/dev/null 2>&1' 2>$null }
         if ($LASTEXITCODE -eq 0) { return $distro }
     }
     return ''
@@ -306,6 +421,7 @@ function Get-DesktopProxy {
 # ---------------------------------------------------------------------------------------------
 
 function Invoke-Doctor {
+    Assert-StateDir
     Say 'zapret container exit — what this machine can do'
     Say ''
     $runtime = Resolve-Runtime
@@ -318,7 +434,7 @@ function Invoke-Doctor {
     }
     Ok ("daemon: " + (& $runtime info --format '{{.ServerVersion}} · {{.OperatingSystem}} · {{.Architecture}}' | Select-Object -First 1))
     $target = Get-CarrierTarget $runtime
-    Ok "engines: the container is Linux, so it needs $target (not this host''s own engine)"
+    Ok "engines: the container is Linux, so it needs $target (not this host's own engine)"
 
     Say ''
     Say "probing whether the carrier forwards at L3 (holding a connection to $ProbePeer)…"
@@ -356,7 +472,7 @@ function Invoke-Doctor {
     Say ''
     $distro = Get-WslDaemon
     if ($distro) {
-        $health = (& wsl -d $distro -u root -- sh -c $NetworkProbeScript 2>$null) -join "`n"
+        $health = (Invoke-Native { & wsl -d $distro -u root -- sh -c $NetworkProbeScript 2>$null }) -join "`n"
         $proxy = Get-HealthValue $health 'proxy'
         if ($proxy) {
             if ((Get-HealthValue $health 'proxy_reachable') -eq 'yes') {
@@ -446,18 +562,22 @@ function Test-Forwarding {
     $before = @(Get-NetTCPConnection -ErrorAction SilentlyContinue |
         Where-Object { $_.RemoteAddress -eq $peerHost }).Count
     $name = "nekotui-ctr-probe-$PID"
-    & $Runtime rm -f $name *> $null
+    Invoke-Native { & $Runtime rm -f $name *> $null }
     $holder = 'mkfifo /tmp/hold; nc ' + $peerHost + ' ' + $peerPort + ' < /tmp/hold > /dev/null 2>&1 & exec 3> /tmp/hold; sleep 30'
-    & $Runtime run -d --name $name $ProbeImage sh -c $holder *> $null
+    Invoke-Native { & $Runtime run -d --name $name $ProbeImage sh -c $holder *> $null }
     if ($LASTEXITCODE -ne 0) {
-        & $Runtime rm -f $name *> $null
+        Invoke-Native { & $Runtime rm -f $name *> $null }
         return 2
     }
     Start-Sleep -Seconds 4
-    $held = (& $Runtime exec $name sh -c 'grep -c "" /proc/net/tcp' 2>$null | Select-Object -First 1)
+    # `wc -l` rather than the POSIX script's `grep -c ""`: Windows PowerShell 5.1 drops a native
+    # argument's embedded double quotes when it builds the command line, so the container's shell saw
+    # `grep -c /proc/net/tcp` and printed a parse error on stderr while stdout stayed empty — which the
+    # probe read as "no connection" and reported as `could not tell`. The line count is the same number.
+    $held = (Invoke-Native { & $Runtime exec $name sh -c 'wc -l < /proc/net/tcp' 2>$null } | Select-Object -First 1)
     $during = @(Get-NetTCPConnection -ErrorAction SilentlyContinue |
         Where-Object { $_.RemoteAddress -eq $peerHost }).Count
-    & $Runtime rm -f $name *> $null
+    Invoke-Native { & $Runtime rm -f $name *> $null }
     if (-not $held) { return 2 }
     if ([int]$held -le 1) { return 2 }
     if ($during -gt $before) { return 1 }
@@ -466,7 +586,7 @@ function Test-Forwarding {
 
 function Test-Image {
     param([string]$Runtime, [string]$Name)
-    & $Runtime image inspect $Name *> $null
+    Invoke-Native { & $Runtime image inspect $Name *> $null }
     return ($LASTEXITCODE -eq 0)
 }
 
@@ -478,7 +598,7 @@ function Test-Sharing {
     New-Item -ItemType Directory -Force -Path $dir *> $null
     $marker = Join-Path $dir '.mount-probe'
     Set-Content -Path $marker -Value 'nekotui' -NoNewline
-    $seen = (& $Runtime run --rm -v "${dir}:/probe:ro" $ProbeImage sh -c 'cat /probe/.mount-probe 2>/dev/null' 2>$null)
+    $seen = (Invoke-Native { & $Runtime run --rm -v "${dir}:/probe:ro" $ProbeImage sh -c 'cat /probe/.mount-probe 2>/dev/null' 2>$null })
     Remove-Item -Force $marker -ErrorAction SilentlyContinue
     return (($seen -join '').Trim() -eq 'nekotui')
 }
@@ -488,6 +608,7 @@ function Test-Sharing {
 # ---------------------------------------------------------------------------------------------
 
 function Invoke-Repair {
+    Assert-StateDir
     $runtime = Resolve-Runtime
     Say "repairing the container daemon's own network"
     Say ''
@@ -540,16 +661,23 @@ function Get-Digest {
 }
 
 function Invoke-Build {
+    Assert-StateDir
     $runtime = Resolve-Runtime
     if (-not (Test-Daemon $runtime)) { Die "the $runtime daemon is not answering; run 'zapret-ctr-doctor'" }
 
     $target = Get-CarrierTarget $runtime
     Say "fetching the Linux engines for $target"
+    $previousTools = $env:NEKOTUI_TOOLS_DIR
     $env:NEKOTUI_TOOLS_DIR = $Tools
-    & cargo run -p xtask --locked -q -- zapret-engine --target $target
-    if ($LASTEXITCODE -ne 0) { Die 'the zapret engine could not be fetched' }
-    & cargo run -p xtask --locked -q -- sing-box --target $target
-    if ($LASTEXITCODE -ne 0) { Die 'the sing-box engine could not be fetched' }
+    try {
+        & cargo run -p xtask --locked -q -- zapret-engine --target $target
+        if ($LASTEXITCODE -ne 0) { Die 'the zapret engine could not be fetched' }
+        & cargo run -p xtask --locked -q -- sing-box --target $target
+        if ($LASTEXITCODE -ne 0) { Die 'the sing-box engine could not be fetched' }
+    } finally {
+        if ($null -eq $previousTools) { Remove-Item Env:NEKOTUI_TOOLS_DIR -ErrorAction SilentlyContinue }
+        else { $env:NEKOTUI_TOOLS_DIR = $previousTools }
+    }
     foreach ($binary in @('nfqws', 'sing-box')) {
         if (-not (Test-Path "$Tools/bin/$binary")) { Die "$Tools/bin/$binary was not fetched" }
     }
@@ -615,41 +743,102 @@ the daemon cannot reach the registry and the repair did not fix it, so the image
 # import / status
 # ---------------------------------------------------------------------------------------------
 
+# Convert the strategy corpus into the home `NEKOTUI_CTR_HOME` names — the same `cmd_import` the POSIX
+# script runs. Needs no engine and no carrier: importing writes a database and an asset catalog and
+# never starts a runtime, which is why this is the one command that works with no daemon at all.
 function Invoke-Import {
     $source = if ($Rest.Count -gt 0) { $Rest[0] } else { 'fixtures/zapret/bat' }
     $tag = if ($env:NEKOTUI_CTR_TAG) { $env:NEKOTUI_CTR_TAG } else { '1.10.3' }
-    Say "converting $source into $Home_"
-    $env:NEKOTUI_HOME = $Home_
-    & cargo run -p nekotui --locked -q -- zapret import $source --assets fixtures/zapret/assets --tag $tag
+    Write-Home
+    # Where it actually lands, asked of the product: the database and the asset catalog share this
+    # directory, and naming it is the difference between "no strategies in the virtual group" and
+    # "the strategies are in the wrong home".
+    Say "database $(Get-ProductPath db)"
+    Say "catalog  $(Get-ProductPath zapret-catalog)"
+    Say ''
+    Invoke-Product -Arguments @('zapret', 'import', $source, '--assets', 'fixtures/zapret/assets', '--tag', $tag)
     if ($LASTEXITCODE -ne 0) { Die 'the corpus could not be imported' }
     Say ''
-    & cargo run -p nekotui --locked -q -- zapret list
+    Invoke-Product -Arguments @('zapret', 'list')
+}
+
+# A shell inside a running exit, for debugging. Not part of the normal flow: the exit has no agent and
+# no protocol, so there is nothing to talk to in there — only a rule, a resolver and a process.
+function Invoke-Shell {
+    Assert-StateDir
+    $runtime = Resolve-Runtime
+    $name = if ($Rest.Count -gt 0) { $Rest[0] } else { '' }
+    if (-not $name) {
+        # No default port: the port is the product's choice now, so guessing one would send the user
+        # into a container that does not exist. The first exit is a better guess than a fixed number.
+        $name = (Invoke-Native { & $runtime ps --filter 'label=nekotui.zapret.exit=1' --format '{{.Names}}' 2>$null } |
+            Where-Object { $_ -and $_.Trim() -ne '' } | Select-Object -First 1)
+    }
+    if (-not $name) { Die "no running exit to enter; 'nekotui zapret exit up <strategy>' starts one" }
+    Invoke-Native { & $runtime exec -it $name sh }
+}
+
+# Run the product in the home `NEKOTUI_CTR_HOME` names, with the arguments given verbatim. This exists
+# so the home is resolved in exactly one place: `zapret-ctr-exit-*` are this command pointed at a home,
+# and a justfile that spelled the home itself would be a second copy of the table that drifts.
+function Invoke-Nekotui {
+    if ($Rest.Count -eq 0) { Die "'nekotui' needs a command: 'nekotui zapret exit status'" }
+    Write-Home
+    Invoke-Product -Arguments $Rest
 }
 
 function Invoke-Status {
+    Assert-StateDir
     $runtime = Resolve-Runtime
     if (-not (Test-Daemon $runtime)) { Die "the $runtime daemon is not answering" }
     Say "carrier  $runtime $(& $runtime info --format '{{.ServerVersion}} · {{.Architecture}}' | Select-Object -First 1)"
-    & $runtime image inspect $Image *> $null
+    Invoke-Native { & $runtime image inspect $Image *> $null }
     if ($LASTEXITCODE -eq 0) {
         Say "image    $Image"
-        Say "         nfqws $(& $runtime image inspect $Image --format '{{index .Config.Labels \"nekotui.zapret.nfqws\"}}')"
-        Say "         sing-box $(& $runtime image inspect $Image --format '{{index .Config.Labels \"nekotui.zapret.sing-box\"}}')"
+        # Go's template strings are written with backticks here, not double quotes: 5.1 passes a native
+        # argument's embedded `"` through unescaped and the template then fails to parse (measured —
+        # `{{index .Config.Labels "x"}}` reaches the daemon as `{{index .Config.Labels x}}`).
+        $nfqwsLabel = & $runtime image inspect $Image --format '{{index .Config.Labels `nekotui.zapret.nfqws`}}'
+        $singBoxLabel = & $runtime image inspect $Image --format '{{index .Config.Labels `nekotui.zapret.sing-box`}}'
+        Say "         nfqws $nfqwsLabel"
+        Say "         sing-box $singBoxLabel"
     } else {
         Say "image    $Image — not built; run 'zapret-ctr.ps1 build'"
     }
     Say ''
-    $names = @(& $runtime ps -a --filter 'label=nekotui.zapret.exit=1' --format '{{.Names}}' 2>$null |
+    # The exits the **product** is running, read back through the same label the product filters on.
+    # Reporting, not ownership: the script cannot start or stop an exit any more, and the label rather
+    # than a name prefix, because a name is something a user can reproduce by hand.
+    $names = @(Invoke-Native { & $runtime ps -a --filter 'label=nekotui.zapret.exit=1' --format '{{.Names}}' 2>$null } |
         Where-Object { $_ -and $_.Trim() -ne '' })
     if ($names.Count -eq 0) {
         Say "exits    none — start one with 'nekotui zapret exit up <strategy>'"
+        Say ''
+        Say 'on the host, the exit owns no rule:  nft list table inet nekotui-zapret  →  not found'
         return
     }
     Say 'exits    (started by the product; the script only reports them)'
     foreach ($name in $names) {
-        $strategy = & $runtime inspect $name --format '{{index .Config.Labels "nekotui.zapret.strategy"}}'
-        Say "  $name  [$strategy]"
+        $strategy = & $runtime inspect $name --format '{{index .Config.Labels `nekotui.zapret.strategy`}}'
+        $line = (Invoke-Native { & $runtime ps -a --filter "name=^$name$" --format '{{.Status}} · {{.Ports}}' 2>$null }) -join ' '
+        Say "  $name  [$strategy]  $line"
+        # The rule lives in the container's own netns, which is the whole point: asking the host for it
+        # would be asking the wrong machine, and the answer would always be "none".
+        Invoke-Native { & $runtime exec $name nft list table inet nekotui-zapret *> $null }
+        if ($LASTEXITCODE -eq 0) {
+            Say '           capture rule: installed (inside the container''s netns)'
+        } else {
+            $running = @(Invoke-Native { & $runtime ps --filter "name=^$name$" --filter 'status=running' --format '{{.Names}}' 2>$null } |
+                Where-Object { $_ -and $_.Trim() -ne '' })
+            if ($running.Count -gt 0) {
+                Say '           capture rule: NOT installed — the exit is not steering anything'
+            }
+        }
+        Invoke-Native { & $runtime exec $name sh -c 'grep -q . /proc/net/tcp' *> $null }
+        if ($LASTEXITCODE -eq 0) { Say '           nfqws: running' }
     }
+    Say ''
+    Say 'on the host, the exit owns no rule:  nft list table inet nekotui-zapret  →  not found'
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -661,13 +850,14 @@ switch ($Command.ToLowerInvariant()) {
     'doctor' { $exit = Invoke-Doctor }
     'repair' { $exit = Invoke-Repair }
     'build' { Invoke-Build }
-    'import' { Invoke-Import }
+    'import' { Invoke-Import; $exit = $LASTEXITCODE }
     'status' { Invoke-Status }
+    'shell' { Invoke-Shell; $exit = $LASTEXITCODE }
+    'nekotui' { Invoke-Nekotui; $exit = $LASTEXITCODE }
     'help' { Get-Help $MyInvocation.MyCommand.Path -Detailed }
     { $_ -in @('export', 'up', 'down') } {
-        Die "'$Command' is not this script's business any more: the product owns the exits. Run \
-'nekotui zapret exit up <strategy>' (or 'exit down --all')"
+        Die "'$Command' is not this script's business any more: the product owns the exits. Run 'nekotui zapret exit up <strategy>' (or 'exit down --all')"
     }
-    default { Die "unknown command '$Command' (try: doctor, repair, build, import, status)" }
+    default { Die "unknown command '$Command' (try: doctor, repair, build, import, status, shell, nekotui)" }
 }
 exit $exit

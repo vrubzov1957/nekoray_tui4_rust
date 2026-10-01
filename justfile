@@ -1,4 +1,9 @@
-set shell := ["sh", "-cu"]
+# Every recipe line runs through `sh` — and through `scripts/lib/just-shell.sh`, which is a
+# `sh -cu` with the Rust toolchain put on PATH first. The wrapper is the reason a recipe can say
+# `cargo build …` on a Windows host whose `just` was started before `%USERPROFILE%\.cargo\bin`
+# was on PATH (`scripts/lib/toolchain.sh` documents that failure); it changes nothing else, so
+# the recipe bodies stay plain POSIX sh on macOS and Linux.
+set shell := ["sh", "scripts/lib/just-shell.sh"]
 
 # On Windows the recipes below run through `sh` too (Git Bash / MSYS), which `just dev` already
 # requires because the run path is `scripts/run-dev.sh`. Hosts without `sh` can use the native
@@ -70,10 +75,15 @@ upstreams: sing-box xray
 # it only with `--vm-type vz --network-address --network-preferred-route`; the full measurement is in
 # `docs/architecture/zapret-container-carrier-verdict.md`.
 #
-# **On Windows** these recipes are `scripts/zapret-ctr.ps1` with the same commands: the container
-# runtime is not the same machine on the two platforms — Colima is a Lima VM this repository's shell
-# scripts can `ssh` into, Docker Desktop's daemon is not reachable that way — so the platform's own
-# script does the platform's own probing. `pwsh -File scripts/zapret-ctr.ps1 doctor` and so on.
+# **On Windows** the container runtime is not the same machine — Docker Desktop's daemon is not
+# reachable the way a Lima VM is — so the platform's own script does the platform's own probing, and
+# the recipes below pick it up automatically: `ctr` is `scripts/zapret-ctr.ps1` on Windows and
+# `scripts/zapret-ctr.sh` everywhere else, with the same commands either way. Windows runs it under
+# `powershell` (5.1), which every Windows host has; `pwsh` is not assumed, and the script's UTF-8 BOM
+# is what lets 5.1 parse it on a machine whose ANSI codepage is not UTF-8.
+
+# The container exit's own script for this platform — see the block above.
+ctr := if os() == "windows" { "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/zapret-ctr.ps1" } else { "sh scripts/zapret-ctr.sh" }
 
 # Whether this machine can run a zapret exit, and what to install if it cannot.
 #
@@ -83,7 +93,7 @@ upstreams: sing-box xray
 # registry is not evidence that the daemon can. The request is a manifest check when the image is
 # already local and a download the build needs anyway when it is not.
 zapret-ctr-doctor:
-    sh scripts/zapret-ctr.sh doctor
+    {{ctr}} doctor
 
 # Fix the daemon's own proxy and resolver, and verify it can fetch the base image.
 #
@@ -95,7 +105,7 @@ zapret-ctr-doctor:
 # It never touches the VM's network mode, a route, or the container's netns: the L3 path an exit needs
 # is decided when the VM is started, and that mechanism is not this command's to change.
 zapret-ctr-repair:
-    sh scripts/zapret-ctr.sh repair
+    {{ctr}} repair
 
 # Build the exit image from the **carrier's** Linux engines — or reuse it when the pinned binaries
 # have not moved.
@@ -105,7 +115,7 @@ zapret-ctr-repair:
 # otherwise replace the first: the symptom would be a host-tier fetch silently overwriting the Linux
 # binaries the image was built from.
 zapret-ctr-build:
-    sh scripts/zapret-ctr.sh build
+    {{ctr}} build
 
 # Convert the committed Flowseal corpus into a **home's** catalog, so every strategy an exit can run
 # exists before one is started.
@@ -131,7 +141,7 @@ zapret-ctr-build:
 # A real Flowseal checkout can be passed instead: `sh scripts/zapret-ctr.sh import <dir>`. Needs no
 # engine, no image and no carrier — importing writes a database and a catalog, never an engine.
 zapret-ctr-import home="package":
-    NEKOTUI_CTR_HOME={{home}} sh scripts/zapret-ctr.sh import
+    NEKOTUI_CTR_HOME={{home}} {{ctr}} import
 
 # The old name for the default home: exactly `zapret-ctr-import package`.
 #
@@ -142,7 +152,7 @@ zapret-ctr-import home="package":
 # already holds servers. The **image** is a docker image and therefore global: `just zapret-ctr-build`
 # is what provides it, and nothing about it needs to live in the app's home.
 zapret-ctr-import-app:
-    NEKOTUI_CTR_HOME=package sh scripts/zapret-ctr.sh import
+    NEKOTUI_CTR_HOME=package {{ctr}} import
 
 # One command from a fresh checkout to a usable container exit: check the carrier, build the image,
 # convert the corpus into a home's catalog, then report what the product makes of the result.
@@ -163,19 +173,19 @@ zapret-ctr-import-app:
 # It stops at "the ecosystem is ready". What runs on top of it is the product's decision, and the next
 # command is `just zapret-ctr-exit-up <strategy>`.
 zapret-ctr-setup home="package": zapret-ctr-doctor
-    sh scripts/zapret-ctr.sh build
-    NEKOTUI_CTR_HOME={{home}} sh scripts/zapret-ctr.sh import
-    sh scripts/zapret-ctr.sh status
+    {{ctr}} build
+    NEKOTUI_CTR_HOME={{home}} {{ctr}} import
+    {{ctr}} status
 
 # The exits, the image and the carrier. Prints the digests the image was built from, because "the
 # container runs a different engine than the host compiled for" is otherwise undebuggable.
 zapret-ctr-status:
-    sh scripts/zapret-ctr.sh status
+    {{ctr}} status
 
 # A shell inside a running exit, for debugging. Not part of the normal flow: the exit has no agent and
 # no protocol, so there is nothing to talk to in there — only a rule, a resolver and a process.
 zapret-ctr-shell name="":
-    sh scripts/zapret-ctr.sh shell {{name}}
+    {{ctr}} shell {{name}}
 
 # ── The exits themselves: the product's commands, in a home's environment ────────────────────────
 #
@@ -197,16 +207,16 @@ zapret-ctr-shell name="":
 # same pool the AUX listeners use (above the Primary 2080 and the TUN bridge 2208 is reserved
 # separately), so a port listing shows which role a socket has. `--port` names one explicitly.
 zapret-ctr-exit-up strategy port="" home="package":
-    NEKOTUI_CTR_HOME={{home}} sh scripts/zapret-ctr.sh nekotui zapret exit up "{{strategy}}" {{ if port == "" { "" } else { "--port " + port } }}
+    NEKOTUI_CTR_HOME={{home}} {{ctr}} nekotui zapret exit up "{{strategy}}" {{ if port == "" { "" } else { "--port " + port } }}
 
 # Stop and remove exits. Free cleanup by construction: the capture rule lives in the container's
 # netns, so it dies with the container and the host is left exactly as it was found.
 zapret-ctr-exit-down port="" home="package":
-    NEKOTUI_CTR_HOME={{home}} sh scripts/zapret-ctr.sh nekotui zapret exit down {{ if port == "" { "--all" } else { port } }}
+    NEKOTUI_CTR_HOME={{home}} {{ctr}} nekotui zapret exit down {{ if port == "" { "--all" } else { port } }}
 
 # The exits and the image, from the product's point of view.
 zapret-ctr-exit-status home="package":
-    NEKOTUI_CTR_HOME={{home}} sh scripts/zapret-ctr.sh nekotui zapret exit status
+    NEKOTUI_CTR_HOME={{home}} {{ctr}} nekotui zapret exit status
 
 run: upstreams
     sh scripts/run-dev.sh

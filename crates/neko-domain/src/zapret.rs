@@ -883,7 +883,7 @@ pub struct ZapretStrategySummary {
 /// `clear_groups` names the groups whose **every** endpoint answered, in the probe's target order.
 /// "Every endpoint" rather than "at least one" is the same rule
 /// `neko_runtime::zapret::tester::overall_outcome` applies to the strategy as a whole, and it is the
-/// only reading under which the label means what a user takes it to mean: a YouTube entry in this
+/// only reading under which the label means what a user takes it to mean: a `YouTube` entry in this
 /// list claims videos play, not that the front page loads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZapretTestDegree {

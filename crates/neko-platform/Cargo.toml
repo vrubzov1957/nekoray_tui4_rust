@@ -14,9 +14,19 @@ directories = "6.0.0"
 if-addrs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sysinfo.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 url.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.0", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_Networking_WinInet", "Win32_System_Threading", "Win32_UI_Shell"] }
+# The Windows clipboard backend (`neko-platform::clipboard`): a *safe*, in-process wrapper over the
+# Win32 clipboard, because this workspace forbids `unsafe` outright (the same trade the workspace
+# `Cargo.toml` documents for `sysinfo`), and the fallback — spawning `powershell` per paste — costs
+# the ~150 ms process start the owner-lock probe refused to pay *and* renders Cyrillic through the
+# OEM console codepage. It is also the only maintained crate that reads `CF_HDROP`: when the user
+# copies a file in Explorer, that is where the path lives, and the paste must return the same
+# percent-encoded `file://` URL the macOS backend gets from `NSURL` so every importer keeps one code
+# path. License BSL-1.0 (permissive, OSI-approved) — allowed in `deny.toml` with this addition.
+clipboard-win = "5.4.1"

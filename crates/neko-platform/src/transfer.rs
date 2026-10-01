@@ -176,7 +176,31 @@ mod tests {
 
     #[test]
     fn file_url_decodes_percent_encoded_path() {
-        let path = import_path("file:///tmp/NekoTUI%20Backup.json").expect("file URL");
+        // The same clipboard entry has to name a real path on the host it is pasted into:
+        // `/tmp/…` is absolute on Unix, while Windows needs a drive, and `url::Url::to_file_path`
+        // refuses a URL it cannot represent instead of inventing a drive letter for it.
+        #[cfg(not(windows))]
+        let url = "file:///tmp/NekoTUI%20Backup.json";
+        #[cfg(windows)]
+        let url = "file:///C:/Temp/NekoTUI%20Backup.json";
+        let path = import_path(url).expect("file URL");
         assert!(path.ends_with("NekoTUI Backup.json"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_file_url_keeps_its_drive_letter() {
+        let path = import_path("file:///D:/NekoTUI%20Backups/backup.json").expect("file URL");
+        assert_eq!(path, PathBuf::from(r"D:\NekoTUI Backups\backup.json"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_url_with_no_windows_path_is_reported_rather_than_rewritten() {
+        let error = import_path("file:///tmp/NekoTUI%20Backup.json").expect_err("no Windows path");
+        assert_eq!(
+            error.message,
+            "file:// JSON path is not valid on this platform"
+        );
     }
 }

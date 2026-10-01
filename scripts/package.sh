@@ -15,6 +15,11 @@ set -eu
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$root"
 
+# `cargo` may not be on the PATH this script inherited (a Windows host where the toolchain was
+# installed after the launching shell started); see `scripts/lib/toolchain.sh`.
+. "$root/scripts/lib/toolchain.sh"
+nekotui_require_cargo
+
 requested="${1:-host}"
 host_os="$(sh scripts/platform.sh host-os)"
 if [ "$requested" != "host" ] && [ "$requested" != "$host_os" ]; then

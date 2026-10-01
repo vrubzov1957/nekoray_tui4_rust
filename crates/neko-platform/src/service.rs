@@ -434,6 +434,9 @@ fn linux_unit_path() -> Result<PathBuf, PublicError> {
 fn mac_plist_path() -> Result<PathBuf, PublicError> {
     Ok(home()?.join("Library/LaunchAgents/app.nekotui.nekotuid.plist"))
 }
+// Both unit and plist paths are resolved from the home directory, and neither is written on
+// Windows — there the daemon is a scheduled task and its path comes from the caller.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn home() -> Result<PathBuf, PublicError> {
     directories::BaseDirs::new()
         .map(|v| v.home_dir().to_path_buf())
@@ -470,6 +473,11 @@ fn command(bin: &str, args: &[&str]) -> Result<(), PublicError> {
         detail
     }))
 }
+/// Write a file by way of a sibling temporary, so a reader never sees a half-written unit or plist.
+///
+/// Only the two POSIX platforms install a file this way; Windows writes its task definition
+/// through `schtasks`, so the helper has no caller there.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn atomic_write(path: &Path, data: &[u8]) -> Result<(), PublicError> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, data).map_err(io)?;
@@ -481,6 +489,8 @@ fn systemd_escape_path(path: &Path) -> String {
         .replace('\\', "\\\\")
         .replace(' ', "\\x20")
 }
+/// Escape a string for the plist XML — the only service definition written as XML.
+#[cfg(target_os = "macos")]
 fn xml_escape(v: &str) -> String {
     v.replace('&', "&amp;")
         .replace('<', "&lt;")

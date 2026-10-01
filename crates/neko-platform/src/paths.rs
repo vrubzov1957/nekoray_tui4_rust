@@ -290,7 +290,12 @@ pub(crate) fn set_private_dir(path: &Path) -> Result<(), PublicError> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(io_error)
 }
+/// The Windows half: the caller's ACL already restricts the directory, so there is nothing to set.
+///
+/// The `Result` is kept so the signature matches the Unix half and every caller keeps its `?`;
+/// clippy would otherwise read an always-`Ok` body as an unnecessary wrapper.
 #[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
 pub(crate) fn set_private_dir(_path: &Path) -> Result<(), PublicError> {
     Ok(())
 }

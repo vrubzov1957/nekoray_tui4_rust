@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$InstallRoot = $env:NEKOTUI_INSTALL_ROOT,
     [switch]$Force,
     [switch]$Uninstall,

@@ -2253,7 +2253,30 @@ mod tests {
     use super::*;
     use neko_domain::{WindowSpec as DomainWindow, ZapretStrategyId};
     use std::collections::BTreeSet;
+    use std::path::PathBuf;
     use toml::Value;
+
+    /// An asset root that is absolute **on this host**: `/run` on Unix, and a drive-qualified
+    /// path on Windows, where `/run` has a root but no prefix and `is_absolute()` is false —
+    /// which `rebase_assets` correctly refuses. Rebasing is a pure function and has to stay
+    /// testable on every platform the workspace builds for, so the root is derived rather than
+    /// spelled with one platform's syntax.
+    fn staged_root() -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(r"C:\run")
+        } else {
+            PathBuf::from("/run")
+        }
+    }
+
+    /// Whether `document` carries `root` joined with `name`. Backslashes in a TOML string are
+    /// either kept (a literal string) or doubled (a basic string), so both spellings are
+    /// accepted: the assertion is about *which path the reference points at*, not about how the
+    /// serializer chose to escape it.
+    fn rebased_in(document: &str, root: &Path, name: &str) -> bool {
+        let path = root.join(name).display().to_string();
+        document.contains(&path) || document.contains(&path.replace('\\', "\\\\"))
+    }
 
     // -----------------------------------------------------------------------------------------
     // Fixtures
@@ -3182,9 +3205,10 @@ mod tests {
 
         // Before rebasing the document is portable: bare names, which is what the golden corpus has.
         assert!(toml.toml.contains("list-general.txt"));
-        assert!(!toml.toml.contains("/run/list-general.txt"));
+        assert!(!rebased_in(&toml.toml, &staged_root(), "list-general.txt"));
 
-        let rebased = rebase_assets(&toml.toml, Path::new("/run")).expect("rebase");
+        let root = staged_root();
+        let rebased = rebase_assets(&toml.toml, &root).expect("rebase");
         for name in [
             "list-general.txt",
             "list-exclude.txt",
@@ -3194,7 +3218,7 @@ mod tests {
             "stun2.bin",
         ] {
             assert!(
-                rebased.contains(&format!("/run/{name}")),
+                rebased_in(&rebased, &root, name),
                 "{name} was not rebased: {rebased}"
             );
             assert!(
@@ -3225,8 +3249,9 @@ mod tests {
         let CompiledZapretConfig::Toml(toml) = &compiled else {
             panic!("the TOML target produces a document");
         };
-        let once = rebase_assets(&toml.toml, Path::new("/run")).expect("rebase");
-        let twice = rebase_assets(&once, Path::new("/run")).expect("rebase again");
+        let root = staged_root();
+        let once = rebase_assets(&toml.toml, &root).expect("rebase");
+        let twice = rebase_assets(&once, &root).expect("rebase again");
         assert_eq!(once, twice);
     }
 
@@ -3274,7 +3299,7 @@ mod tests {
         let CompiledZapretConfig::Toml(toml) = &compiled else {
             panic!("the TOML target produces a document");
         };
-        let rebased = rebase_assets(&toml.toml, Path::new("/run")).expect("rebase");
+        let rebased = rebase_assets(&toml.toml, &staged_root()).expect("rebase");
         assert_eq!(
             keys(&toml.toml),
             keys(&rebased),
