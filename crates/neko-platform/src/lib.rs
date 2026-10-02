@@ -13,6 +13,7 @@ pub mod service;
 pub mod system_proxy;
 pub mod transfer;
 pub mod tun_bypass;
+pub mod tun_helper_ipc;
 // DEPRECATED (ADR-0044, removed from the tree's active path): the macOS `zapretd` launchd daemon.
 // The raw tier's engine is a Linux container exit now, so nothing on a strategy's path needs the
 // daemon's system paths, its job steps or its status. The module file is kept beside this as
@@ -25,4 +26,5 @@ pub use logging::{LogComponent, LogPaths, LoggingGuards, init_logging};
 pub use owner_lock::{OwnerLock, OwnerRecord};
 pub use paths::AppPaths;
 pub use system_proxy::{NativeSystemProxy, ProxySnapshot, SystemProxyBackend};
+pub use tun_helper_ipc::{Message as TunHelperMessage, token_path_for};
 // pub use zapret_daemon::{DaemonStatus, ZapretSystemPaths};

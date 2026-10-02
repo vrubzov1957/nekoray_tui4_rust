@@ -945,6 +945,35 @@ def check_architecture_constants() -> None:
         require(name, condition, "expected invariant marker not found")
 
 
+def _raw_string_end(text: str, i: int) -> int | None:
+    """Return the index just past a raw string starting at ``i``, or None if there is none.
+
+    Recognizes `r"..."`, `r#"..."#` (any number of `#`), and the byte forms `br"..."` /
+    `br#"..."#`. A raw string has no escape sequences, so its terminator is exact: the closing quote
+    followed by exactly the opening run of `#`. The scan is bounded by the end of the text, so a
+    malformed literal reports as unterminated rather than by wrapping around.
+    """
+    if text[i] == "b":
+        if i + 1 >= len(text) or text[i + 1] != "r":
+            return None
+        cursor = i + 2
+    elif text[i] == "r":
+        cursor = i + 1
+    else:
+        return None
+    hashes = 0
+    while cursor < len(text) and text[cursor] == "#":
+        hashes += 1
+        cursor += 1
+    if cursor >= len(text) or text[cursor] != '"':
+        return None
+    terminator = '"' + "#" * hashes
+    end = text.find(terminator, cursor + 1)
+    if end == -1:
+        return len(text)
+    return end + len(terminator)
+
+
 def check_rust_delimiters() -> None:
     # Lightweight scanner. It intentionally checks only gross delimiter balance; rustc remains mandatory.
     pairs = {')': '(', ']': '[', '}': '{'}
@@ -965,6 +994,16 @@ def check_rust_delimiters() -> None:
                     state = "line"; i += 2; continue
                 if c == "/" and n == "*":
                     state = "block"; block_depth = 1; i += 2; continue
+                # A raw string has no escape sequences, so a backslash before its closing quote does
+                # not escape it. Missing that is not hypothetical: a Windows path written as
+                # `r"\\.\pipe\"` leaves a naive scanner inside the literal forever, and every brace
+                # after it is then counted against the wrong nesting depth. `r#`/`br#` forms with a
+                # run of `#` in the terminator are handled too, since a raw string that contains a
+                # quote needs them.
+                raw_end = _raw_string_end(text, i)
+                if raw_end is not None:
+                    line += text.count("\n", i, raw_end)
+                    i = raw_end; continue
                 if c == '"':
                     state = "string"; i += 1; continue
                 if c == "'":

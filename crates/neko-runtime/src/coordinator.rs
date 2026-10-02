@@ -1056,6 +1056,13 @@ async fn apply(
     log_tx: &broadcast::Sender<RuntimeLogLine>,
 ) -> Result<RuntimeSnapshot, ApplyFailure> {
     let requested = desired.clone();
+    tracing::info!(
+        target: "nekoray_diag",
+        generation = desired.generation,
+        tun_enabled = desired.tun_enabled,
+        connections = desired.connections.len(),
+        "apply() entered"
+    );
     if current.applied.generation > 0 && desired.generation <= current.applied.generation {
         return Err(apply_failure(
             current,
@@ -1214,6 +1221,7 @@ async fn apply(
     }) {
         Ok(plan) => plan,
         Err(message) => {
+            tracing::warn!(target: "nekoray_diag", %message, "compile_plan refused");
             if let Some(running) = candidate_xray.take() {
                 let _ = running.stop().await;
             }
@@ -1228,6 +1236,13 @@ async fn apply(
             ));
         }
     };
+    tracing::info!(
+        target: "nekoray_diag",
+        has_primary = plan.primary.is_some(),
+        has_tun = plan.tun.is_some(),
+        has_aux = plan.aux.is_some(),
+        "compile_plan produced a plan"
+    );
 
     // Handbook invariant: every changed candidate passes `sing-box check` before we stop a live
     // slot. RunningSlot::start validates again after writing its final private config; this early
@@ -1314,6 +1329,12 @@ async fn apply(
             current, desired, error, primary, tun, aux, plane,
         ));
     }
+    tracing::info!(
+        target: "nekoray_diag",
+        desired_tun = desired.tun_enabled,
+        has_tun_plan = plan.tun.is_some(),
+        "about to apply the TUN slot"
+    );
     let tun_error = apply_slot(
         tun,
         plan.tun.as_ref(),
@@ -1323,6 +1344,12 @@ async fn apply(
     )
     .await
     .err();
+    tracing::info!(
+        target: "nekoray_diag",
+        tun_up = tun.is_some(),
+        error = ?tun_error.as_ref().map(|e| e.message.clone()),
+        "the TUN slot apply returned"
+    );
 
     // The container-router bypass is reconciled here, on the fast path, so the rule is in the kernel
     // before the snapshot that reports the TUN as ready goes out. A failure is logged and not
@@ -1668,6 +1695,13 @@ async fn apply_slot(
         }
         (Some(candidate), Some(running)) if running.hash == candidate.semantic_hash => Ok(()),
         (Some(candidate), _) => {
+            tracing::info!(
+                target: "nekoray_diag",
+                slot = ?candidate.slot,
+                privileged = candidate.privileged,
+                listeners = candidate.expected_listeners.len(),
+                "apply_slot: starting a candidate"
+            );
             // Candidate was prevalidated before we reach this point. Keep the previous semantic
             // plan so a post-stop bind/readiness failure can roll the slot back instead of turning
             // a transient replacement failure into avoidable downtime.

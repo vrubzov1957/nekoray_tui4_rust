@@ -1,0 +1,12 @@
+[package]
+name = "helper-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Standalone: a throwaway diagnostic harness, deliberately not a workspace member.
+[workspace]
+
+[dependencies]
+neko-platform = { path = "../../crates/neko-platform" }
+tokio = { version = "1", features = ["full"] }

@@ -201,6 +201,21 @@ function Test-Daemon {
     return ($LASTEXITCODE -eq 0)
 }
 
+# Which daemon the CLI is actually talking to.
+#
+# The distinction decides whether the WSL-distribution probe describes the daemon at all. On a machine
+# with both Docker Desktop and a WSL2 distribution that has a `dockerd` installed, `Get-WslDaemon` finds
+# the distribution while the CLI is on Docker Desktop, and reading the distribution's proxy/resolver —
+# or restarting its docker service — would be answering about, and editing, a daemon that is not running.
+# Docker Desktop reports `OperatingSystem` beginning with "Docker Desktop" on every platform, measured on
+# Windows (`Docker Desktop (containerized)`) and macOS (`Docker Desktop`); a `dockerd` inside a
+# distribution reports the distribution (`Ubuntu 22.04.2 LTS`).
+function Test-DockerDesktop {
+    param([string]$Runtime)
+    $os = (Invoke-Native { & $Runtime info --format '{{.OperatingSystem}}' 2>$null } | Select-Object -First 1)
+    return ($os -match 'Docker Desktop')
+}
+
 # The daemon's architecture, normalised to a Rust target triple.
 #
 # From the **daemon**, never from `$env:PROCESSOR_ARCHITECTURE`: the container runs on the carrier's
@@ -260,12 +275,42 @@ function Test-Registry {
 # The WSL2 distribution that owns a `dockerd`, if there is one this script can reach into.
 function Get-WslDaemon {
     if (-not (Get-Command wsl -ErrorAction SilentlyContinue)) { return '' }
-    $distros = @(Invoke-Native { & wsl -l -q 2>$null } | Where-Object { $_ -and $_.Trim() -ne '' } | ForEach-Object { $_.Trim() })
-    foreach ($distro in $distros) {
+    # `wsl -l -q` writes UTF-16LE, and Windows PowerShell 5.1 decodes a native command's stdout through
+    # the console code page, so the names arrive with NUL bytes between the characters; a localized error
+    # line can also arrive as a line of its own. Strip the NULs, then keep only strings that can be a
+    # distribution name — otherwise a WSL error message travels on as if it were a name, `wsl -d` is
+    # asked about a distribution that does not exist, and every check that used the name silently does
+    # nothing (measured: a Cyrillic "WSL_E_DISTRO_NOT_FOUND" reached `wsl -d`).
+    # `--running` is load-bearing, not an optimisation: `wsl -d <name>` **starts** a stopped
+    # distribution, so listing every distro and probing each one boots the user's other distros
+    # (Rancher, podman-machine, …), which takes minutes and changes the machine. A dockerd that is not
+    # running is not a carrier anyway, so only the running ones are considered.
+    $raw = (Invoke-Native { & wsl -l --running -q 2>$null }) -join "`n"
+    $names = ($raw -replace "`0", '') -split "`n" |
+        ForEach-Object { $_.Trim() } |
+        Where-Object { $_ -match '^[A-Za-z0-9._-]+$' }
+    foreach ($distro in $names) {
         Invoke-Native { & wsl -d $distro -u root -- sh -c 'command -v dockerd >/dev/null 2>&1' 2>$null }
         if ($LASTEXITCODE -eq 0) { return $distro }
     }
     return ''
+}
+
+function Repair-NfQueue {
+    param([string]$Distro)
+    $code = Invoke-WslScript -Distro $Distro -Script $NfQueueRepairScript
+    $health = (Invoke-Native { & wsl -d $Distro -u root -- sh -c 'grep -q "^nfnetlink_queue " /proc/modules && echo nfqueue=ok || echo nfqueue=missing' 2>$null }) -join ''
+    if ((Get-HealthValue $health 'nfqueue') -eq 'ok') {
+        Ok 'the WSL2 kernel has NFQUEUE loaded (nfnetlink_queue, nft_queue)'
+        return 0
+    }
+    Warn "NFQUEUE is still not loaded in the WSL2 distribution $Distro"
+    Say '         the exit cannot install its capture rule without it: nft fails at `queue` and'
+    Say '         nfqws cannot bind the queue, so the desync never runs.'
+    Say ''
+    Say 'advice   this kernel has no such module (older WSL2 ships none). Build a WSL2 kernel with'
+    Say '         CONFIG_NETFILTER_NETLINK_QUEUE=y and CONFIG_NFT_QUEUE=y and point .wslconfig at it.'
+    return $code
 }
 
 function Invoke-WslScript {
@@ -280,6 +325,11 @@ function Invoke-WslScript {
     return $LASTEXITCODE
 }
 
+# NOTE: no `#` comment may appear inside these here-strings. Windows PowerShell 5.1 loses everything after
+# a `#` when it passes a multi-line string as a native argument, so a comment inside `sh -c <script>`
+# truncates the script at that point — measured: a comment before the NFQUEUE check made the check's line
+# vanish from the probe's output while the lines above it were still printed. Documentation for these
+# scripts belongs in PowerShell comments like this one.
 $NetworkProbeScript = @'
 proxy=$(grep -hoE '"(https?)-proxy"[[:space:]]*:[[:space:]]*"[^"]*"' /etc/docker/daemon.json 2>/dev/null \
     | head -1 | sed 's/.*"\(http[^"]*\)".*/\1/')
@@ -306,6 +356,11 @@ if getent hosts registry-1.docker.io >/dev/null 2>&1; then
     echo "dns=ok"
 else
     echo "dns=no"
+fi
+if [ -e /proc/net/netfilter/nfnetlink_queue ]; then
+    echo "nfqueue=ok"
+else
+    echo "nfqueue=missing"
 fi
 exit 0
 '@
@@ -400,6 +455,42 @@ fi
 exit 0
 '@
 
+# Load the two netfilter modules the capture needs, and persist them across `wsl --shutdown`.
+#
+# `nft_queue` is resolved by the kernel while `nft -f` installs the capture rule's `queue` expression;
+# `nfnetlink_queue` is the queue `nfqws` binds. Both are `=m` in Microsoft's `config-wsl`, and neither is
+# loaded at boot: measured on WSL 3.0.1.0 / kernel 6.18.40.1, `/proc/net/netfilter/` starts with only
+# `nf_log` and `nfnetlink_log`, `nft -f` fails at `queue` with `No such file or directory`, and loading
+# the modules turns the same run green. A container shares the WSL2 kernel and sees the module once it is
+# loaded on the host, so loading it here is what makes the exit's desync possible at all.
+#
+# Deliberately does not restart the daemon: the modules belong to the exit, not to dockerd.
+$NfQueueRepairScript = @'
+needed="nfnetlink_queue nft_queue"
+failed=0
+for mod in $needed; do
+    if grep -q "^$mod " /proc/modules 2>/dev/null; then
+        echo "loaded   $mod"
+    elif modprobe "$mod" 2>/dev/null; then
+        echo "loaded   $mod (modprobe)"
+    else
+        echo "FAILED   $mod is not in this kernel: install a kernel that has it, or build one"
+        failed=1
+    fi
+done
+if [ "$failed" = 0 ]; then
+    mkdir -p /etc/modules-load.d
+    printf '%s\n' $needed > /etc/modules-load.d/nekotui-zapret.conf
+    echo "persisted /etc/modules-load.d/nekotui-zapret.conf"
+fi
+if [ -e /proc/net/netfilter/nfnetlink_queue ]; then
+    echo "nfqueue=ok"
+else
+    echo "nfqueue=missing"
+fi
+exit "$failed"
+'@
+
 # Docker Desktop's own proxy setting, read and named rather than edited.
 function Get-DesktopProxy {
     $candidates = @(
@@ -473,8 +564,30 @@ function Invoke-Doctor {
     $distro = Get-WslDaemon
     if ($distro) {
         $health = (Invoke-Native { & wsl -d $distro -u root -- sh -c $NetworkProbeScript 2>$null }) -join "`n"
-        $proxy = Get-HealthValue $health 'proxy'
-        if ($proxy) {
+        if (-not $health) {
+            # An empty probe is not "nothing to report": it means the distribution could not be entered,
+            # so the kernel state is unknown and the exit's failure mode would be silent.
+            Warn "could not inspect the WSL2 kernel inside $distro, so NFQUEUE there is unknown"
+            Say ''
+            Say "advice   run 'wsl -d $distro -u root -- modprobe nfnetlink_queue nft_queue' by hand, then"
+            Say "         check /proc/net/netfilter/nfnetlink_queue and re-run 'zapret-ctr-doctor'."
+            $verdict = 1
+        }
+        $isDesktop = Test-DockerDesktop $runtime
+        if ($health -and $isDesktop) {
+            # The distribution below is only the one this script can reach; it is NOT the daemon's home.
+            # Reading its proxy/resolver would describe a daemon that is not running, so it is skipped.
+            Say "note     the active daemon is Docker Desktop, so $distro is not its home"
+            Say '         Docker Desktop runs its own dockerd; the distribution is only this script''s'
+            Say '         way into the WSL2 kernel. Its proxy and resolver are Desktop settings, not files.'
+            Say ''
+            Say 'advice   Docker Desktop cannot forward at L3 on Windows either — it terminates the'
+            Say '         container''s TCP in userspace, so an exit started under it cannot desync. Use a'
+            Say '         dockerd **inside** WSL2 and point the CLI at it; the doctor''s L3 probe confirms it.'
+            $verdict = 1
+        }
+        $proxy = if ($health) { Get-HealthValue $health 'proxy' } else { '' }
+        if ($proxy -and -not $isDesktop) {
             if ((Get-HealthValue $health 'proxy_reachable') -eq 'yes') {
                 Ok "the daemon's proxy answers: $proxy"
             } else {
@@ -486,14 +599,25 @@ function Invoke-Doctor {
                 Say "advice   run 'zapret-ctr-repair', or just 'zapret-ctr-build', which repairs first"
                 $verdict = 1
             }
-        } else {
+        } elseif ($health -and -not $isDesktop) {
             Ok 'the daemon has no proxy configured'
         }
-        if ((Get-HealthValue $health 'resolv') -in @('dangling', 'missing')) {
+        if ($health -and (-not $isDesktop) -and ((Get-HealthValue $health 'resolv') -in @('dangling', 'missing'))) {
             Warn "the daemon's distribution has no resolver: /etc/resolv.conf is $(Get-HealthValue $health 'resolv')"
             Say ''
             Say "advice   run 'zapret-ctr-repair', or just 'zapret-ctr-build', which repairs first"
             $verdict = 1
+        }
+        if (($health) -and ((Get-HealthValue $health 'nfqueue') -eq 'missing')) {
+            Warn "the WSL2 kernel has NFQUEUE unloaded, so a zapret exit cannot steer anything there"
+            Say '         nft fails at `queue` ("Could not process rule: No such file or directory")'
+            Say "         and nfqws cannot bind queue 200, which reads as 'the strategy does nothing'."
+            Say ''
+            Say "advice   run 'zapret-ctr-repair' — it loads nfnetlink_queue and nft_queue in $distro"
+            Say '         and persists them across wsl --shutdown.'
+            $verdict = 1
+        } elseif (($health) -and ((Get-HealthValue $health 'nfqueue') -eq 'ok')) {
+            Ok "the WSL2 kernel has NFQUEUE loaded (in $distro)"
         }
     } else {
         $desktop = Get-DesktopProxy
@@ -523,7 +647,7 @@ function Invoke-Doctor {
     Say ''
     $stampPath = Join-Path $State 'image.stamp'
     if (Test-Path $stampPath) {
-        Ok "image: $Image (built; stamp $(Get-Content $stampPath -Raw).Trim())"
+        Ok "image: $Image (built; stamp $((Get-Content $stampPath -Raw).Trim()))"
     } elseif (Test-Image $runtime $Image) {
         Warn "image: $Image exists but carries no stamp from this script"
         Say "         run 'zapret-ctr-build' so the image and the pinned binaries agree"
@@ -634,6 +758,23 @@ function Invoke-Repair {
         return 1
     }
 
+    if (Test-DockerDesktop $runtime) {
+        # The network repair below edits and restarts the daemon the distribution owns — but on this
+        # machine the daemon is Docker Desktop, so those files are not its, and repairing them would
+        # change nothing about the carrier. The kernel fix still applies: NFQUEUE is loaded into the
+        # WSL2 kernel, which every carrier on the machine shares.
+        Warn 'the active daemon is Docker Desktop, which cannot forward at L3 on Windows'
+        Say '         its proxy and resolver are Docker Desktop settings, not the distribution''s, so the'
+        Say '         network repair is skipped — it would edit a daemon that is not the one running.'
+        Say ''
+        Repair-NfQueue -Distro $distro | Out-Null
+        Say ''
+        Say 'advice   point the CLI at a dockerd inside WSL2 and start exits there; run'
+        Say "         'zapret-ctr-doctor' on that daemon — its L3 probe is what proves the carrier."
+        return 1
+    }
+
+    Repair-NfQueue -Distro $distro | Out-Null
     $code = Invoke-WslScript -Distro $distro -Script $NetworkRepairScript
     Say ''
     Say 'verifying with the request the build makes…'

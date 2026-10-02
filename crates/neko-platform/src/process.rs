@@ -101,3 +101,51 @@ pub fn run_quiet_at<S: AsRef<OsStr>>(program: &str, args: &[S]) -> Result<Output
 pub fn stderr_text(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).trim().to_owned()
 }
+
+/// Keep a spawned child from opening its own console window.
+///
+/// # Why this is needed on Windows and nowhere else
+///
+/// A Windows *console* application (`sing-box.exe`, `xray.exe`, a bundled tool) is given a console by
+/// the loader the moment it starts: the process either inherits the parent's console or, if the parent
+/// has none, **the kernel allocates a new one** — a real window, with a title bar, that appears on the
+/// user's desktop. The TUI is exactly such a parent: it runs on the alternate screen with no console of
+/// its own to pass down, so every `sing-box.exe` it starts flashes a console window that then sits there
+/// empty (its stdout and stderr are redirected to pipes/files, so nothing is ever drawn in it), which is
+/// both ugly and a way to steal focus and keystrokes mid-frame.
+///
+/// `CREATE_NO_WINDOW` (`0x0800_0000`) tells the loader to run the child without a console at all — the
+/// child still starts, still gets valid `stdin`/`stdout`/`stderr` handles (the ones the caller supplied),
+/// and simply has no window. It is the documented flag for exactly this case, and it is *not*
+/// `DETACHED_PROCESS`: a detached child gets no inherited handles at all, which would break the pipe and
+/// file redirection the supervisor relies on.
+///
+/// On Unix there is nothing to set — a `fork`/`exec` child inherits the terminal only through the file
+/// descriptors the caller chose to keep, which are already narrowed to pipes or `/dev/null` — so the
+/// function is a no-op there and every call site can stay platform-free.
+pub fn no_console_window(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // `CREATE_NO_WINDOW`; the `windows` crate's constant is the same value, but taking it as a
+        // literal keeps this module free of a Win32 dependency for one flag stable since Windows XP.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _ = command;
+    command
+}
+
+/// The raw `CREATE_NO_WINDOW` flag value, for the call sites that drive a `tokio::process::Command`.
+///
+/// This crate does not depend on `tokio` (it is the synchronous platform layer, and several of its
+/// callers are not async at all), so it cannot hand out a `&mut tokio::process::Command`. It hands out
+/// the *value* instead, and the runtime applies it through the same
+/// `std::os::windows::process::CommandExt::creation_flags` that [`no_console_window`] uses — the flag is
+/// the contract, the setter is the caller's.
+///
+/// `0` on every non-Windows host, so an unconditional call is harmless and the caller needs no `cfg`.
+#[must_use]
+pub const fn console_hiding_flags() -> u32 {
+    if cfg!(windows) { 0x0800_0000 } else { 0 }
+}

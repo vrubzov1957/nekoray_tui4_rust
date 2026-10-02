@@ -348,6 +348,10 @@ async fn probe_version(binary: &Path, kind: RawEngineKind) -> Result<String, Str
         .stderr(Stdio::piped())
         // A binary that ignores `--version` would otherwise outlive the timeout.
         .kill_on_drop(true);
+    // The engine's version probe is another console child; see `neko_platform::process`. The async
+    // command type re-exports `CommandExt`, so no import is needed here.
+    #[cfg(windows)]
+    command.creation_flags(neko_platform::process::console_hiding_flags());
 
     let output = match tokio::time::timeout(PROBE_TIMEOUT, command.output()).await {
         Err(_elapsed) => {

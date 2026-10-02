@@ -367,6 +367,11 @@ impl ServerTester {
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            // A latency probe spawns sing-box once per attempt, so without this the empty console window
+            // would flash repeatedly; see `neko_platform::process` for the flag and why it is a no-op off
+            // Windows. The async command type re-exports `CommandExt`, so no import is needed here.
+            #[cfg(windows)]
+            command.creation_flags(neko_platform::process::console_hiding_flags());
             let mut child = command.spawn().map_err(|error| {
                 PublicError::new(
                     ErrorCode::ExternalProcessFailed,

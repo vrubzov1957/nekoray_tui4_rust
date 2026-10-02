@@ -11,7 +11,9 @@ workspace = true
 [dependencies]
 neko-domain = { path = "../neko-domain" }
 directories = "6.0.0"
+hex.workspace = true
 if-addrs.workspace = true
+rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sysinfo.workspace = true
@@ -30,3 +32,19 @@ windows = { version = "0.62.0", features = ["Win32_Foundation", "Win32_System_Re
 # percent-encoded `file://` URL the macOS backend gets from `NSURL` so every importer keeps one code
 # path. License BSL-1.0 (permissive, OSI-approved) — allowed in `deny.toml` with this addition.
 clipboard-win = "5.4.1"
+# The Windows TUN launch (`tun_helper_ipc::run_elevated_blocking`): starting
+# `nekotui-win-helper.exe` through the UAC boundary means calling `ShellExecuteW`/`ShellExecuteExW`
+# with the `runas` verb, and that Win32 call is `unsafe` — which this workspace forbids outright
+# (`unsafe_code = "forbid"`, the same trade documented above and in the workspace `Cargo.toml` for
+# `sysinfo`), so a *safe* wrapper crate is required; there is no in-tree option.
+#
+# The handbook §12.6 names `ShellExecuteExW`, whose obvious wrapper is `runas`. `runas` **cannot be
+# used here**: it depends on `which ^4.3` → `rustix ^0.38`, and `rustix 0.38`'s build script cannot
+# run on Windows at all — it spawns `rustc` with a piped stdin, and that spawn fails with
+# `ERROR_PIPE_BUSY` (`Os { code: 231 }`) on this platform even in a minimal reproducer with no other
+# dependency present. `elevated-command` wraps the older `ShellExecuteW` (MIT, builds cleanly here;
+# Windows deps `winapi 0.3.9` + `windows 0.52`). Its refusal signal is `SE_ERR_ACCESSDENIED` (5)
+# rather than `ERROR_CANCELLED` (1223); both map to `TunAuthorizationRequired`, and the helper's own
+# pipe messages are the authoritative diagnosis. See `tun_helper_ipc`'s module docs for the argument
+# in full.
+elevated-command = "1.1.3"

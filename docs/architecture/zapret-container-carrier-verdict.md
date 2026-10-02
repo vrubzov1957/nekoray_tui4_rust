@@ -296,8 +296,8 @@ Linux — то же самое без Colima: там у контейнера н�
 | macOS | Docker Desktop | **измерено: не работает**, все три режима (§3) |
 | macOS | Colima по умолчанию (без флагов) | **измерено: не работает** — `col0` не создаётся (§3) |
 | macOS | podman machine | не работает: `podman machine` использует тот же gvproxy |
-| Windows | **WSL2** с docker внутри WSL2 | ядро поддерживает: `CONFIG_NETFILTER_NETLINK_QUEUE=m`, `CONFIG_NF_TABLES=y`; NAT уровня ядра → **ожидаемо работает, на машине не проверено** |
-| Windows | Docker Desktop | тот же gvproxy → не работает |
+| Windows | **WSL2** с `dockerd` внутри WSL2 (kernel-NAT) | **измерено 2026-10-02: работает**, но при двух условиях: (1) NFQUEUE-модули загружены на хосте WSL2, (2) контейнер запущен не Docker Desktop → §10 |
+| Windows | Docker Desktop | измерено 2026-10-02: `com.docker.backend` держит сокет к адресу контейнера → userspace, десинк теряется → **FAIL** |
 
 То есть «единый роутер» — это **один артефакт и одно требование**, а не один носитель. Требование
 формулируется одной строкой (§3) и проверяется одной командой, поэтому незнание внутренностей носителя
@@ -357,3 +357,65 @@ docker exec zspike wget -T 10 -q -O /dev/null https://www.youtube.com/ && echo O
 
 `/tmp/zapret-stage` — `fixtures/zapret/assets` плюс три пустых user-списка (их на первом прогоне создаёт
 `service.bat`; продукт пишет их до конвертации, поэтому снимающий argv тест обязан делать то же).
+
+---
+
+## 10. Windows: измерено на живой машине (2026-10-02)
+
+Машина: Windows 10.0.22621, **WSL 3.0.1.0**, дистрибутив Ubuntu 22.04, ядро
+`6.18.40.1-microsoft-standard-WSL2`. Стратегия — `general-alt9`, образ `nekotui-zapret-exit:latest`
+(224 МБ), бандл `exits/2081` (argv, `rule.nft`, `singbox.json`, 11 ассетов).
+
+Рисунок из §3 подтвердился на Windows буквально: пока контейнер держал соединение к `1.1.1.1:443`, на
+хосте сокет к тому же адресу принадлежал **`com.docker.backend` (pid 10080)**. То есть Docker Desktop
+на Windows терминирует TCP контейнера в userspace — десинк внутри контейнера до провода не доходит.
+
+### Два условия, без которых не работает
+
+**1. NFQUEUE-модули должны быть загружены в ядре WSL2.** В `config-wsl` это модули:
+`CONFIG_NETFILTER_NETLINK_QUEUE=m`, `CONFIG_NFT_QUEUE=m`, `CONFIG_NF_TABLES=y`. Модули лежат в
+`/lib/modules/<release>/kernel/net/netfilter/{nfnetlink_queue,nft_queue}.ko` (modules-VHDX нового WSL),
+но **при загрузке не загружаются**: `/proc/net/netfilter/` стартует с одним `nf_log`. Итог —
+`nft -f rule.nft` падает на выражении `queue`:
+
+```
+/etc/zapret/rule.nft:3:123-127: Error: Could not process rule: No such file or directory
+... queue num 200 bypass ...
+                                       ^^^^^
+```
+
+Контейнер разделяет ядро WSL2 и **видит модуль, как только он загружен на хосте**: до `modprobe` —
+`ls /proc/net/netfilter/` без `nfnetlink_queue`, после — с ним. Лечится одной командой на WSL-хосте,
+её и выполняет `zapret-ctr-repair`:
+
+```sh
+modprobe nfnetlink_queue nft_queue
+echo 'nfnetlink_queue nft_queue' > /etc/modules-load.d/nekotui-zapret.conf
+```
+
+**2. Носителем должен быть `dockerd` ВНУТРИ WSL2, а не Docker Desktop.** С нативным демоном
+(`/run/docker.sock` из пакета `docker.io`) контейнер выходит через kernel-NAT WSL2 — реальный L3-форвард.
+Измерено на одном и том же бандле и порте, curl с OpenSSL **внутри WSL**:
+
+| | напрямую | через exit (ALT9) |
+|---|---|---|
+| `https://www.youtube.com/` | `000` (DNS отравлен) | **`200`** |
+| `https://discord.com/` | — | `200` |
+| `https://www.google.com/` | — | `200` |
+| `https://example.com/` | — | `200` |
+
+**Абляция** (правило `delete table inet nekotui-zapret`, движок продолжает жить): YouTube через exit
+снова `000`; правило возвращено — снова `200`. Значит `200` даёт именно десинк, а не просто выход в сеть.
+
+Также проверено, что на Docker Desktop тот же бандл даёт YouTube `000` (`rc=35`) при работающем
+`example.com` — то есть отказ был носителем, а не стратегией.
+
+### Что чинить в продукте (кратко)
+
+1. `zakret-ctr-doctor`/`repair` (Windows): грузить `nfnetlink_queue`/`nft_queue` в WSL-дистрибутиве и
+   персистить их; ветка уже добавлена в `scripts/zapret-ctr.ps1`.
+2. `doctor` уже умеет ловить userspace-носитель (`Test-Forwarding`) и назвать Docker Desktop. Когда он
+   это делает на Windows — это не «предупреждение», а приговор: строить exit на нём нельзя.
+3. Продукт (`Carrier::detect`) на Windows сейчас берёт `docker` из `PATH`, то есть Docker Desktop.
+   Нужен выбор нативного `dockerd` внутри WSL2 (сокет/TCP), иначе это же условие 2 нарушено в рантайме
+   даже при исправном докторе.

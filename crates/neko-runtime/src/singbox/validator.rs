@@ -6,6 +6,11 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 pub async fn validate_config(binary: &Path, config: &Path) -> Result<(), PublicError> {
     let mut command = tokio::process::Command::new(binary);
     command.args(["check", "-c"]).arg(config).kill_on_drop(true);
+    // `sing-box check` runs before every apply and every latency probe, so it is the spawn that would
+    // flash the empty console window most often; see `neko_platform::process` for the flag. The async
+    // command type re-exports `CommandExt`, so no import is needed here.
+    #[cfg(windows)]
+    command.creation_flags(neko_platform::process::console_hiding_flags());
     let output = command.output();
     let out = tokio::time::timeout(CHECK_TIMEOUT, output)
         .await
