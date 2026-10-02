@@ -27,6 +27,26 @@
 //!   version string. That verdict belongs to the ecosystem's doctor; this module assumes it was
 //!   asked.
 //!
+//! # On Windows: a `dockerd` inside WSL2, not Docker Desktop
+//!
+//! `docker` on `PATH` is Docker Desktop on Windows, and Docker Desktop measures as a carrier that
+//! **terminates the container's TCP in userspace** and reopens it from the host, so the desync
+//! inside the container never reaches the wire (`zapret-container-carrier-verdict.md` §10). The
+//! carrier that does forward is a `dockerd` running inside a WSL2 distribution, which is reachable
+//! from Windows only through the `wsl` command — so on Windows [`Carrier::detect`] prefers a native
+//! WSL2 daemon and spells every subcommand as `wsl -d <distro> -u root -- docker …`.
+//!
+//! One thing has to be translated with it: a bind mount's source. Docker Desktop shares `C:\…` with
+//! its own engine, but a Linux `dockerd` receives the string verbatim, so `C:\Users\…` becomes a
+//! directory that does not exist (and, being a bind mount, an *empty* one rather than an error).
+//! [`Carrier::mount_path`] therefore rewrites a Windows drive path to the `/mnt/<drive>/…` spelling
+//! the distribution sees before it reaches the command line.
+//!
+//! The distro is taken from `NEKOTUI_CTR_WSL_DISTRO` when the ecosystem tier set it, and otherwise
+//! discovered by asking which running distribution has a `dockerd` that answers — which is what
+//! makes `just run-package` (the product started without the script) work as well as
+//! `just zapret-ctr-exit-up` (the script setting the variable).
+//!
 //! # The one check that is *not* delegated, because it fails silently
 //!
 //! A bind mount of a host path the carrier does not share yields an **empty directory**, not an
@@ -100,6 +120,7 @@ const VISIBILITY_INTERVAL: Duration = Duration::from_millis(200);
 /// how a user ends up running the wrong one.
 pub const GUIDANCE: &str = "\
 this machine has no container runtime for a zapret exit; the ecosystem tier installs one:
+  just zapret-ctr-carrier    on Windows, start a native dockerd inside WSL2 (Docker Desktop cannot desync)
   just zapret-ctr-doctor     what this machine can do, and what to install if it cannot
   just zapret-ctr-setup      check the carrier, build the exit image, convert the strategy corpus
 then nekotui owns the exits:  nekotui zapret exit up <strategy>";
@@ -108,10 +129,32 @@ then nekotui owns the exits:  nekotui zapret exit up <strategy>";
 ///
 /// Holds the **executable name** rather than a path: the OS resolves it against `PATH` on every
 /// invocation, so a user who installs Docker after starting nekotui does not have to restart it.
+///
+/// `cli` is the **display** name — always `docker` for a runtime that runs over the Docker protocol,
+/// including the WSL2 case — while `wsl` is what decides how a command is actually invoked. Keeping
+/// the two apart is what lets `exit status` keep saying `docker` while the process it starts is
+/// `wsl -d Ubuntu -u root -- docker …`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Carrier {
     cli: String,
     image: String,
+    wsl: Option<WslCarrier>,
+}
+
+/// The WSL2 transport a carrier uses on Windows: which distribution hosts the `dockerd`, and which
+/// socket in it to talk to.
+///
+/// A socket is carried because there are two places a native daemon can live: the distribution's own
+/// default socket (if `docker.service` is running under systemd), or the one the ecosystem tier's
+/// `zapret-ctr-carrier` starts at a path of its own when the default is not there. Empty means the
+/// default; the field is a `String` rather than an enum because it is handed to `docker -H`
+/// verbatim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WslCarrier {
+    /// The distribution name, as `wsl -d` takes it.
+    distro: String,
+    /// The daemon's socket inside the distribution, or `None` for the default.
+    docker_host: Option<String>,
 }
 
 /// What [`Carrier::run`] started.
@@ -212,6 +255,7 @@ impl Carrier {
             let carrier = Self {
                 cli: explicit,
                 image,
+                wsl: None,
             };
             return if carrier.answers().await {
                 Ok(carrier)
@@ -219,10 +263,25 @@ impl Carrier {
                 Err(unavailable(&carrier.cli))
             };
         }
+        // On Windows the carrier that can desynchronise is a `dockerd` inside WSL2, and `docker` on
+        // `PATH` is Docker Desktop — which cannot. Try the native one first, then fall back to
+        // whatever is on `PATH` so a machine without a WSL daemon keeps its previous behaviour.
+        #[cfg(windows)]
+        if let Some(wsl) = detect_wsl().await {
+            let carrier = Self {
+                cli: "docker".to_owned(),
+                image: image.clone(),
+                wsl: Some(wsl),
+            };
+            if carrier.answers().await {
+                return Ok(carrier);
+            }
+        }
         for cli in ["docker", "podman"] {
             let carrier = Self {
                 cli: cli.to_owned(),
                 image: image.clone(),
+                wsl: None,
             };
             if carrier.answers().await {
                 return Ok(carrier);
@@ -326,9 +385,17 @@ impl Carrier {
                 spec.container_port
             ),
             "-v".to_owned(),
-            format!("{}:{}:ro", spec.bundle_dir.display(), exit::MOUNT_DIR),
+            format!(
+                "{}:{}:ro",
+                self.mount_path(spec.bundle_dir),
+                exit::MOUNT_DIR
+            ),
             "-v".to_owned(),
-            format!("{}:{}:ro", spec.assets_dir.display(), exit::ENGINE_CWD),
+            format!(
+                "{}:{}:ro",
+                self.mount_path(spec.assets_dir),
+                exit::ENGINE_CWD
+            ),
         ];
         for label in spec.labels() {
             args.push("--label".to_owned());
@@ -376,6 +443,48 @@ impl Carrier {
         self.output(&["logs", "--tail", "40", name]).await
     }
 
+    /// The program and arguments a subcommand becomes on this carrier.
+    ///
+    /// For a WSL2 carrier this is the one place the `wsl -d <distro> -u root -- docker …` spelling is
+    /// written: `-u root` because the daemon's socket is owned by root inside the distribution and the
+    /// product runs as the Windows user, and `-H` only when the daemon is at the socket the ecosystem
+    /// tier started rather than the distribution's own. For every other carrier it is the CLI and the
+    /// arguments unchanged.
+    fn invocation(&self, args: &[String]) -> (String, Vec<String>) {
+        match &self.wsl {
+            None => (self.cli.clone(), args.to_vec()),
+            Some(wsl) => {
+                let mut argv = vec![
+                    "-d".to_owned(),
+                    wsl.distro.clone(),
+                    "-u".to_owned(),
+                    "root".to_owned(),
+                    "--".to_owned(),
+                    "docker".to_owned(),
+                ];
+                if let Some(host) = &wsl.docker_host {
+                    argv.push("-H".to_owned());
+                    argv.push(host.clone());
+                }
+                argv.extend(args.iter().cloned());
+                ("wsl".to_owned(), argv)
+            }
+        }
+    }
+
+    /// A host path as the carrier must see it.
+    ///
+    /// Unchanged except on a WSL2 carrier, where a Windows drive path has to become `/mnt/<drive>/…`:
+    /// a Linux `dockerd` cannot interpret `C:\…`, and a bind mount it cannot resolve yields an empty
+    /// directory rather than an error — the silent failure this module's docs name.
+    fn mount_path(&self, path: &Path) -> String {
+        if self.wsl.is_some() {
+            wsl_mount_path(path)
+        } else {
+            path.display().to_string()
+        }
+    }
+
     /// Whether the bundle the exit was given is actually visible inside it.
     ///
     /// The check is one `exec` against the file the entrypoint itself reads first, so a success here
@@ -414,7 +523,8 @@ impl Carrier {
     }
 
     async fn output_owned(&self, args: &[String], limit: Duration) -> Result<String, PublicError> {
-        let future = Command::new(&self.cli).args(args).output();
+        let (program, argv) = self.invocation(args);
+        let future = Command::new(&program).args(&argv).output();
         let output = tokio::time::timeout(limit, future)
             .await
             .map_err(|_| {
@@ -464,6 +574,143 @@ fn unavailable(cli: &str) -> PublicError {
         format!("no container runtime found (tried {cli})"),
     )
     .detail(GUIDANCE)
+}
+
+/// The WSL2 daemon to use on Windows, from the environment or by discovery.
+///
+/// The environment is consulted first because the ecosystem tier already knows the answer and sets
+/// it (`NEKOTUI_CTR_WSL_DISTRO`, and `NEKOTUI_CTR_WSL_DOCKER_HOST` when the daemon is at the socket
+/// `zapret-ctr-carrier` starts); discovery is the fallback that makes a product launched without the
+/// script (`just run-package`) still choose the carrier that can desynchronise.
+///
+/// Discovery asks each **running** distribution in turn, and only accepts one whose `dockerd`
+/// answers. A distribution that is not running is not started — starting one changes the machine and
+/// costs minutes — and `docker-desktop` is skipped because it is Docker Desktop's own distribution,
+/// not a native daemon.
+#[cfg(windows)]
+async fn detect_wsl() -> Option<WslCarrier> {
+    let non_empty = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    if let Some(distro) = non_empty("NEKOTUI_CTR_WSL_DISTRO") {
+        return Some(WslCarrier {
+            distro,
+            docker_host: non_empty("NEKOTUI_CTR_WSL_DOCKER_HOST"),
+        });
+    }
+    let output = Command::new("wsl")
+        .args(["-l", "--running", "-q"])
+        .output()
+        .await
+        .ok()?;
+    for distro in decode_wsl_names(&output.stdout) {
+        if distro.starts_with("docker-desktop") {
+            continue;
+        }
+        // The socket `zapret-ctr-carrier` starts first, because Docker Desktop's WSL integration
+        // replaces a distribution's own `/var/run/docker.sock` with its own: asking there succeeds and
+        // reports `Docker Desktop (containerized)`, which is not a carrier. Only a daemon that names
+        // the distribution is accepted, and only after the native socket has been tried.
+        let custom = "unix:///run/nekotui-docker/docker.sock";
+        if wsl_docker_answers(&distro, Some(custom)).await {
+            return Some(WslCarrier {
+                distro,
+                docker_host: Some(custom.to_owned()),
+            });
+        }
+        if wsl_docker_answers(&distro, None).await {
+            return Some(WslCarrier {
+                distro,
+                docker_host: None,
+            });
+        }
+    }
+    None
+}
+
+/// Whether a **native** `dockerd` answers inside `distro`, at `host` or at the distribution's default
+/// socket.
+///
+/// Answering is not enough. Docker Desktop's WSL integration replaces the distribution's default
+/// `/var/run/docker.sock`, so `docker info` there succeeds and reports `Docker Desktop
+/// (containerized)` — the carrier that cannot forward at L3. The daemon's own `OperatingSystem` is
+/// what separates the two: Docker Desktop names itself on every platform, a native `dockerd` names the
+/// distribution. So this is true only for a daemon that names something other than Docker Desktop.
+#[cfg(windows)]
+async fn wsl_docker_answers(distro: &str, host: Option<&str>) -> bool {
+    let mut args = vec!["-d", distro, "-u", "root", "--", "docker"];
+    if let Some(host) = host {
+        args.push("-H");
+        args.push(host);
+    }
+    args.push("info");
+    args.push("--format");
+    args.push("{{.OperatingSystem}}");
+    match Command::new("wsl").args(&args).output().await {
+        Ok(output) if output.status.success() => {
+            let os = String::from_utf8_lossy(&output.stdout);
+            let os = os.trim();
+            !os.is_empty() && !os.contains("Docker Desktop")
+        }
+        _ => false,
+    }
+}
+
+/// The distribution names in `wsl -l -q` output.
+///
+/// `wsl` writes UTF-16LE on Windows, so the bytes arrive with a NUL after almost every character and
+/// decoding them as UTF-8 would produce a string no `wsl -d` accepts; a localized error line can also
+/// be present as a line of its own. Both are handled by noticing the NULs, decoding accordingly, and
+/// keeping only strings that can be a distribution name.
+#[cfg(windows)]
+fn decode_wsl_names(bytes: &[u8]) -> Vec<String> {
+    let text = if bytes.contains(&0) {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    text.split(['\r', '\n'])
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter(|line| {
+            line.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A host path in the spelling a WSL2 distribution uses for it.
+fn wsl_mount_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let slash = text.replace('\\', "/");
+    translate_drive_path(&slash).unwrap_or(slash)
+}
+
+/// Rewrite a Windows drive path (`C:/Users/…`) to its `/mnt/<drive>/…` spelling.
+///
+/// `None` when `path` is not a drive path, which is the case for a path that is already a Linux one
+/// or for a relative path; the caller keeps those unchanged.
+fn translate_drive_path(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    let is_drive = bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes.get(2), Some(b'/') | Some(b'\\'));
+    if !is_drive {
+        return None;
+    }
+    let drive = char::from(bytes[0]).to_ascii_lowercase();
+    let rest = path[2..].replace('\\', "/");
+    let rest = rest.trim_start_matches('/');
+    Some(format!("/mnt/{drive}/{rest}"))
 }
 
 /// Where a caller can find the bundle directory for a port, without knowing the layout.
@@ -568,6 +815,7 @@ mod tests {
     fn the_guidance_names_both_ecosystem_commands_and_the_products_own() {
         // Three tiers in one message: the two the ecosystem owns and the one the product owns. A
         // guidance that only said "install docker" would leave the user with a runtime and no image.
+        assert!(GUIDANCE.contains("zapret-ctr-carrier"));
         assert!(GUIDANCE.contains("zapret-ctr-doctor"));
         assert!(GUIDANCE.contains("zapret-ctr-setup"));
         assert!(GUIDANCE.contains("nekotui zapret exit up"));
@@ -579,5 +827,90 @@ mod tests {
         // layout is written down for callers that only have the root.
         let root = Path::new("/state/exits");
         assert_eq!(bundle_dir(root, 2081), root.join("2081"));
+    }
+
+    #[test]
+    fn a_windows_drive_path_is_rewritten_for_the_distribution() {
+        // A Linux `dockerd` cannot interpret `C:\…`, and a bind mount it cannot resolve is an empty
+        // directory rather than an error — so the translation is what keeps the exit's bundle
+        // visible inside the container on the WSL2 carrier.
+        assert_eq!(
+            wsl_mount_path(Path::new(
+                r"C:\Users\User\AppData\Local\NekoTUI\zapret-ctr\exits\2082"
+            )),
+            "/mnt/c/Users/User/AppData/Local/NekoTUI/zapret-ctr/exits/2082"
+        );
+        // A forward-slashed drive path is the same path, and the drive letter is lowercased.
+        assert_eq!(
+            wsl_mount_path(Path::new("D:/Xeon/dev/nekoray_tui4_rust/target")),
+            "/mnt/d/Xeon/dev/nekoray_tui4_rust/target"
+        );
+        // A path that is already a Linux one is untouched, and a relative one keeps its meaning.
+        assert_eq!(
+            wsl_mount_path(Path::new("/var/lib/nekotui")),
+            "/var/lib/nekotui"
+        );
+        assert_eq!(
+            wsl_mount_path(Path::new("target/dev-home")),
+            "target/dev-home"
+        );
+        assert_eq!(translate_drive_path("target/dev-home"), None);
+    }
+
+    #[test]
+    fn the_wsl_transport_is_the_only_thing_that_rewrites_a_mount_path() {
+        // The direct carriers pass their paths through untouched: only the WSL2 carrier sees a Linux
+        // daemon whose bind mounts need the `/mnt/…` spelling.
+        let direct = Carrier {
+            cli: "docker".to_owned(),
+            image: "nekotui-zapret-exit:latest".to_owned(),
+            wsl: None,
+        };
+        assert_eq!(
+            direct.mount_path(Path::new(r"C:\state\exits\2082")),
+            r"C:\state\exits\2082"
+        );
+        assert_eq!(
+            direct.invocation(&["ps".to_owned()]),
+            ("docker".to_owned(), vec!["ps".to_owned()])
+        );
+
+        let over_wsl = Carrier {
+            cli: "docker".to_owned(),
+            image: "nekotui-zapret-exit:latest".to_owned(),
+            wsl: Some(WslCarrier {
+                distro: "Ubuntu".to_owned(),
+                docker_host: Some("unix:///run/nekotui-docker/docker.sock".to_owned()),
+            }),
+        };
+        // The command becomes the `wsl … docker …` spelling, with the daemon's socket named.
+        let (program, argv) = over_wsl.invocation(&["ps".to_owned()]);
+        assert_eq!(program, "wsl");
+        assert_eq!(
+            argv.join(" "),
+            "-d Ubuntu -u root -- docker -H unix:///run/nekotui-docker/docker.sock ps"
+        );
+        assert_eq!(
+            over_wsl.mount_path(Path::new(r"C:\state\exits\2082")),
+            "/mnt/c/state/exits/2082"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_names_are_decoded_from_bytes_and_a_non_name_is_dropped() {
+        // `wsl -l -q` is UTF-16LE on this platform, and a localized error line can travel on as if
+        // it were a distribution name; both are what a naive UTF-8 read gets wrong.
+        let utf16: Vec<u8> = "Ubuntu\r\n\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(decode_wsl_names(&utf16), vec!["Ubuntu".to_owned()]);
+        assert_eq!(
+            decode_wsl_names(b"Ubuntu\r\nrancher-desktop\r\n"),
+            vec!["Ubuntu".to_owned(), "rancher-desktop".to_owned()]
+        );
+        // A message with spaces and punctuation is not a name.
+        assert!(decode_wsl_names(b"WSL_E_DISTRO_NOT_FOUND: something").is_empty());
     }
 }

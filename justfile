@@ -85,6 +85,18 @@ upstreams: sing-box xray
 # The container exit's own script for this platform — see the block above.
 ctr := if os() == "windows" { "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/zapret-ctr.ps1" } else { "sh scripts/zapret-ctr.sh" }
 
+# Bring up the **carrier** the exits need on this platform.
+#
+# On Linux and macOS the container runtime is already the carrier and this starts nothing. On Windows
+# it is the step without which every other command fails: `docker` on `PATH` is Docker Desktop, which
+# terminates the container's TCP in userspace and cannot desynchronise, so this starts a native
+# `dockerd` inside a running WSL2 distribution (on its own socket, with the kernel's NFQUEUE modules
+# loaded). It is idempotent — an answering daemon is left alone — and the same choice is handed to the
+# product, so `nekotui zapret exit up` lands on the daemon `zapret-ctr-doctor` measured rather than on
+# `docker` from `PATH`. See `docs/architecture/zapret-container-carrier-verdict.md` §3 and §10.
+zapret-ctr-carrier:
+    {{ctr}} carrier
+
 # Whether this machine can run a zapret exit, and what to install if it cannot.
 #
 # Changes nothing on the host, and needs no catalog and no privileges. It does ask the daemon to fetch
@@ -171,8 +183,10 @@ zapret-ctr-import-app:
 # is how a machine is brought back after the carrier was restarted with different flags.
 #
 # It stops at "the ecosystem is ready". What runs on top of it is the product's decision, and the next
-# command is `just zapret-ctr-exit-up <strategy>`.
-zapret-ctr-setup home="package": zapret-ctr-doctor
+# command is `just zapret-ctr-exit-up <strategy>`. On Windows it starts with `zapret-ctr-carrier`, so the
+# setup no longer aborts on a machine whose only daemon is Docker Desktop: the carrier the exits need is
+# brought up first, and `zapret-ctr-doctor` then has a daemon it can pass.
+zapret-ctr-setup home="package": zapret-ctr-carrier zapret-ctr-doctor
     {{ctr}} build
     NEKOTUI_CTR_HOME={{home}} {{ctr}} import
     {{ctr}} status

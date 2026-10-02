@@ -419,3 +419,75 @@ echo 'nfnetlink_queue nft_queue' > /etc/modules-load.d/nekotui-zapret.conf
 3. Продукт (`Carrier::detect`) на Windows сейчас берёт `docker` из `PATH`, то есть Docker Desktop.
    Нужен выбор нативного `dockerd` внутри WSL2 (сокет/TCP), иначе это же условие 2 нарушено в рантайме
    даже при исправном докторе.
+
+## 11. Windows: носитель включён в продукт и в рецепты (2026-10-02)
+
+§10 нашёл причину, §11 её устраняет: и продукт, и скрипт теперь сами выбирают нативный `dockerd`
+внутри WSL2, а не `docker` из `PATH`.
+
+### 11.1 Как продукт говорит с носителем
+
+`neko-runtime::zapret::carrier` на Windows предпочитает WSL2. Носитель — это транспорт
+`wsl -d <дистрибутив> -u root -- docker [‑H <сокет>] …`:
+
+* Дистрибутив берётся из `NEKOTUI_CTR_WSL_DISTRO`, если его выставил скрипт, иначе находится
+  перебором **запущенных** дистрибутивов (остановленный не будится — это меняло бы машину).
+  `docker-desktop` пропускается: это дистрибутив Docker Desktop, а не нативный демон.
+* Сокет — `unix:///run/nekotui-docker/docker.sock`, тот, что поднимает `zapret-ctr-carrier`, потому что
+  **интеграция Docker Desktop в WSL подменяет `/var/run/docker.sock` дистрибутива своим**.
+* «Отвечает» — недостаточно. Учитывается `docker info --format {{.OperatingSystem}}`: демон
+  Docker Desktop называет себя (`Docker Desktop (containerized)`) на любой платформе, нативный —
+  дистрибутив (`Ubuntu 22.04.2 LTS`). Только второй считается носителем.
+* Бандл монтируется по пути, который понимает **Linux**-демон: `C:\Users\…` переписывается в
+  `/mnt/c/Users/…` (`Carrier::mount_path`). Без этого bind mount молча даёт пустой каталог — и exit
+  стартует без `argv.txt`.
+
+### 11.2 Как рецепты поднимают носитель
+
+* Новый шаг `just zapret-ctr-carrier` (и команда `carrier` в обоих скриптах). На Windows он грузит
+  NFQUEUE-модули и **идемпотентно** поднимает `dockerd` внутри WSL2 на своём сокете, если нативного
+  демона ещё нет; на Linux/macOS это no-op. `zapret-ctr-setup` теперь зависит от него **до**
+  `zapret-ctr-doctor`, поэтому setup больше не срывается на машине, где единственный демон — Docker
+  Desktop.
+* Каждая команда скрипта идёт через один `Invoke-Runtime`, который добавляет WSL-префикс; mount-пути
+  проходят через `Convert-ToCarrierPath`. Скрипт также экспортирует `NEKOTUI_CTR_WSL_*` в продукт, так
+  что CLI и скрипт не расходятся по разным демонам.
+* Найдены и исправлены два дефекта Windows PowerShell 5.1, оба — в «невидимой» категории:
+  (а) inline `sh -c '…"…"…'` теряет двойные кавычки, из-за чего `grep` уходит читать stdin и **зависает
+  навсегда** (это был зависший `Repair-NfQueue`); все многострочные скрипты теперь идут через base64
+  `Invoke-WslScript`. (б) Go-шаблон `{{index .Config.Labels `key`}}` доезжает без ключа, и `index`
+  возвращает всю карту — теперь используется `{{json .Config.Labels}}` с разбором в PowerShell.
+
+### 11.3 Измерено после правки
+
+`zapret-ctr-doctor` на этом хосте:
+
+```
+ok  runtime: docker (inside WSL2 Ubuntu)
+ok  daemon: 27.5.1 · Ubuntu 22.04.2 LTS · x86_64
+ok  carrier: a native dockerd inside WSL2 Ubuntu (unix:///run/nekotui-docker/docker.sock)
+ok  the carrier forwards at L3 - packets reach the wire as packets
+ok  the WSL2 kernel has NFQUEUE loaded (in Ubuntu)
+ok  the daemon reached the registry - it can fetch debian:bookworm-slim
+verdict  this machine can run a zapret exit
+```
+
+`nekotui zapret exit up general-alt9 --port 2082` — **без** переменных окружения, то есть тем же
+автоподбором, что и `just run-package`:
+
+```
+nekotui-zapret-exit-2082 | Up | 127.0.0.1:2082->1080/tcp     (на нативном dockerd)
+log  zapret-exit: capture rule installed
+log  zapret-exit: socks on :1080 · nfqws pid 9
+```
+
+и затем, curl с OpenSSL **внутри WSL**: напрямую `https://www.youtube.com/` = `000` (DNS отравлен),
+через `socks5h://127.0.0.1:2082` = **`200`**. `google`/`discord` через exit — тоже `200`.
+
+### 11.4 Открытый вопрос
+
+Расхождение TLS-стека (проектный probe на rustls против `curl`/OpenSSL и Windows Schannel,
+`zapret-open-work.md` §3.1, ADR-0050) этим не закрыто: оно про то, кому доверять в измерении, а не про
+то, работает ли десинк. `general-alt9` — `hostfakesplit`, рассчитанный на ClientHello браузера/curl;
+пользовательский «частично грузится» на порте 2082 объясняется носителем (exit шёл под Docker Desktop),
+а не стратегией.

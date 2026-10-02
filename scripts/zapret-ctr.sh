@@ -26,7 +26,7 @@
 #
 # The three tiers, and the two things that must never cross:
 #
-#   ecosystem (here)      doctor · build · import        what this machine can do, and the image
+#   ecosystem (here)      carrier · doctor · build · import   what this machine can do, and the image
 #   the product (nekotui) exit up · exit down · status   which strategy, which port, which container
 #   the container (image) entrypoint.sh                  the rule, the resolver, nfqws
 #
@@ -1157,6 +1157,20 @@ cmd_nekotui() {
     in_home "$@"
 }
 
+# The carrier: on Linux and macOS the container runtime *is* the carrier.
+#
+# On Windows `docker` on PATH is Docker Desktop, which terminates the container's TCP in userspace and
+# cannot desynchronise, so the Windows script starts a native `dockerd` inside a WSL2 distribution and
+# hands that choice to the product. There is nothing to start here: the daemon the other commands
+# already talk to is the carrier, and `zapret-ctr-doctor` is what proves it forwards at L3. The command
+# exists so every platform's `zapret-ctr-setup` can depend on the same step.
+cmd_carrier() {
+    find_runtime
+    say "carrier  $runtime is the carrier on this platform"
+    say "         nothing to start; 'zapret-ctr-doctor' is what proves it forwards at L3"
+    return 0
+}
+
 usage() {
     sed -n '2,/^set -eu/p' "$0" | sed 's/^# \{0,1\}//' | sed '$d'
 }
@@ -1164,6 +1178,7 @@ usage() {
 command=${1:-doctor}
 [ $# -gt 0 ] && shift
 case "$command" in
+    carrier) cmd_carrier "$@" ;;
     doctor) cmd_doctor "$@" ;;
     repair) cmd_repair "$@" ;;
     build) cmd_build "$@" ;;

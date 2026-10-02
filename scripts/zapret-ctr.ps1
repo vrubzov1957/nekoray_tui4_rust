@@ -27,7 +27,8 @@
     `doctor` measures it rather than assuming it, exactly as the POSIX script does.
 
 .PARAMETER Command
-    One of: doctor, repair, build, import, status, shell, nekotui, help. Defaults to `doctor`.
+    One of: carrier, doctor, repair, build, import, status, shell, nekotui, help. Defaults to `doctor`.
+    `carrier` starts the native WSL2 `dockerd` every other command then talks to.
 
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/zapret-ctr.ps1 doctor
@@ -85,6 +86,16 @@ if ($PlatformPaths) {
     $State = if ($env:NEKOTUI_CTR_STATE) { $env:NEKOTUI_CTR_STATE } else { "$HomeDir/data/zapret-ctr" }
 }
 $Context = if ($State) { "$State/image" } else { '' }
+
+# The carrier the WSL2 distribution hosts, when there is one. On Windows `docker` on PATH is Docker
+# Desktop, and Docker Desktop terminates the container's TCP in userspace and cannot desynchronise, so
+# the carrier that works is a `dockerd` inside a running WSL2 distribution — and every runtime command
+# then has to be spelled `wsl -d <distro> -u root -- docker …`. Set by `Resolve-Carrier` and read only
+# by `Invoke-Runtime`; the product reads the same two facts back out of `NEKOTUI_CTR_WSL_*`, which
+# `Invoke-Product` exports.
+$script:RuntimeCli = 'docker'
+$script:WslDistro = ''
+$script:WslDockerHost = ''
 
 # ---------------------------------------------------------------------------------------------
 # Output
@@ -145,12 +156,27 @@ function Invoke-Product {
         [Parameter(Mandatory = $true, Position = 0)][string[]]$Arguments,
         [switch]$Capture
     )
-    $previous = $env:NEKOTUI_HOME
+    $previousHome = $env:NEKOTUI_HOME
+    $previousDistro = $env:NEKOTUI_CTR_WSL_DISTRO
+    $previousHost = $env:NEKOTUI_CTR_WSL_DOCKER_HOST
     try {
         if ($PlatformPaths) {
             Remove-Item Env:NEKOTUI_HOME -ErrorAction SilentlyContinue
         } else {
             $env:NEKOTUI_HOME = $HomeDir
+        }
+        # Tell the product which carrier it must use, in the same terms this script uses. On Windows the
+        # product prefers a native WSL2 `dockerd`, and these two variables are that choice made here —
+        # so the CLI and the script cannot end up talking to two different daemons, one of which cannot
+        # desynchronise. `Invoke-Nekotui` resolves the carrier before it gets here; the other callers
+        # (`import`, `paths`) leave the variables unset, because they need no carrier at all.
+        if ($script:WslDistro) {
+            $env:NEKOTUI_CTR_WSL_DISTRO = $script:WslDistro
+            if ($script:WslDockerHost) { $env:NEKOTUI_CTR_WSL_DOCKER_HOST = $script:WslDockerHost }
+            else { Remove-Item Env:NEKOTUI_CTR_WSL_DOCKER_HOST -ErrorAction SilentlyContinue }
+        } else {
+            Remove-Item Env:NEKOTUI_CTR_WSL_DISTRO -ErrorAction SilentlyContinue
+            Remove-Item Env:NEKOTUI_CTR_WSL_DOCKER_HOST -ErrorAction SilentlyContinue
         }
         if ($Capture) {
             $lines = & cargo run -p nekotui --locked -q -- @Arguments
@@ -158,8 +184,12 @@ function Invoke-Product {
             Invoke-Native { & cargo run -p nekotui --locked -q -- @Arguments }
         }
     } finally {
-        if ($null -eq $previous) { Remove-Item Env:NEKOTUI_HOME -ErrorAction SilentlyContinue }
-        else { $env:NEKOTUI_HOME = $previous }
+        if ($null -eq $previousHome) { Remove-Item Env:NEKOTUI_HOME -ErrorAction SilentlyContinue }
+        else { $env:NEKOTUI_HOME = $previousHome }
+        if ($null -eq $previousDistro) { Remove-Item Env:NEKOTUI_CTR_WSL_DISTRO -ErrorAction SilentlyContinue }
+        else { $env:NEKOTUI_CTR_WSL_DISTRO = $previousDistro }
+        if ($null -eq $previousHost) { Remove-Item Env:NEKOTUI_CTR_WSL_DOCKER_HOST -ErrorAction SilentlyContinue }
+        else { $env:NEKOTUI_CTR_WSL_DOCKER_HOST = $previousHost }
     }
     if ($Capture) { return $lines }
 }
@@ -180,13 +210,46 @@ function Get-ProductPath {
 # The carrier
 # ---------------------------------------------------------------------------------------------
 
-function Resolve-Runtime {
+# Choose the carrier and record how to talk to it, returning a name for the report.
+#
+# The order is the whole point on Windows: a **native dockerd inside WSL2** is preferred over `docker`
+# on PATH, because the latter is Docker Desktop and Docker Desktop cannot forward at L3. The distro is
+# taken from a running distribution that has `dockerd`; its own default socket is used when a daemon
+# answers there, otherwise the socket `zapret-ctr-carrier` starts. `NEKOTUI_CTR_RUNTIME` still wins
+# when it is set, because a user who named a runtime meant that runtime.
+function Resolve-Carrier {
     if ($RuntimeName) {
         if (-not (Get-Command $RuntimeName -ErrorAction SilentlyContinue)) { Die "$RuntimeName is not on PATH" }
+        $script:RuntimeCli = $RuntimeName
+        $script:WslDistro = ''
+        $script:WslDockerHost = ''
         return $RuntimeName
     }
+    $distro = Get-WslDaemon
+    if ($distro) {
+        $script:RuntimeCli = 'docker'
+        $script:WslDistro = $distro
+        # Prefer the socket `carrier` starts; the distribution's default socket may be Docker Desktop's
+        # WSL integration, which `Test-WslDocker` recognises and rejects. When the default is genuinely
+        # a native daemon (a distribution without Desktop integration) it is used instead.
+        $custom = 'unix:///run/nekotui-docker/docker.sock'
+        if (Test-WslDocker -Distro $distro -Socket $custom) {
+            $script:WslDockerHost = $custom
+        } elseif (Test-WslDocker -Distro $distro -Socket '') {
+            $script:WslDockerHost = ''
+        } else {
+            # Nothing native is running yet; `carrier` will start the socket of our own.
+            $script:WslDockerHost = $custom
+        }
+        return "docker (inside WSL2 $distro)"
+    }
     foreach ($candidate in @('docker', 'podman')) {
-        if (Get-Command $candidate -ErrorAction SilentlyContinue) { return $candidate }
+        if (Get-Command $candidate -ErrorAction SilentlyContinue) {
+            $script:RuntimeCli = $candidate
+            $script:WslDistro = ''
+            $script:WslDockerHost = ''
+            return $candidate
+        }
     }
     Die @"
 no container runtime found. On Windows the candidate is a dockerd **inside a WSL2 distribution**, not
@@ -195,9 +258,91 @@ cannot desynchronise anything. See 'docs/architecture/zapret-container-carrier-v
 "@
 }
 
+# Does a `dockerd` inside `Distro` answer at `Host` (`''` = the distribution's default socket)?
+function Test-WslDocker {
+    # The parameter is `$Socket` and not `$Host`: `$Host` is a read-only PowerShell automatic variable,
+    # and naming a parameter after it fails at binding time with a VariableNotWritable error.
+    #
+    # Answering is not enough. Docker Desktop's WSL integration replaces the distribution's default
+    # `/var/run/docker.sock` with its own, so `docker info` there succeeds and reports `Docker Desktop
+    # (containerized)` — the carrier that cannot desynchronise. The daemon's own `OperatingSystem` is
+    # what separates the two: Docker Desktop names itself on every platform, a native `dockerd` names the
+    # distribution (`Ubuntu 22.04.2 LTS`). So this returns true only for the native daemon, and the socket
+    # `zapret-ctr-carrier` starts is the one to use when the default is Docker Desktop's.
+    param([string]$Distro, [string]$Socket)
+    $arguments = @('-d', $Distro, '-u', 'root', '--', 'docker')
+    if ($Socket) { $arguments += @('-H', $Socket) }
+    $arguments += @('info', '--format', '{{.OperatingSystem}}')
+    $os = (Invoke-Native { & wsl @arguments 2>$null } | Select-Object -First 1)
+    if (-not $os) { return $false }
+    return ($os -notmatch 'Docker Desktop')
+}
+
+# The runtime prefix a command carries: empty for a direct CLI, `wsl -d … -- docker …` for the WSL2
+# carrier. `-u root` because the daemon's socket is owned by root inside the distribution while this
+# script (and the product) run as the Windows user, and `-H` only when the daemon is at the socket
+# `carrier` started rather than the distribution's own.
+function Get-RuntimePrefix {
+    if (-not $script:WslDistro) { return @() }
+    $prefix = @('-d', $script:WslDistro, '-u', 'root', '--', 'docker')
+    if ($script:WslDockerHost) { $prefix += @('-H', $script:WslDockerHost) }
+    return $prefix
+}
+
+# One runtime subcommand, with stdout/stderr left to the caller. The exit code is `$LASTEXITCODE`,
+# which a native child sets and a function call does not clear — the same thing `Invoke-Native` relies
+# on.
+function Invoke-Runtime {
+    param([Parameter(Mandatory = $true)][string[]]$Arguments)
+    $prefix = Get-RuntimePrefix
+    if ($prefix.Count -gt 0) {
+        Invoke-Native { & wsl @prefix @Arguments }
+    } else {
+        Invoke-Native { & $script:RuntimeCli @Arguments }
+    }
+}
+
+# The same, for the calls that parse stdout and discard stderr.
+function Invoke-RuntimeOut {
+    param([Parameter(Mandatory = $true)][string[]]$Arguments)
+    $prefix = Get-RuntimePrefix
+    if ($prefix.Count -gt 0) {
+        Invoke-Native { & wsl @prefix @Arguments 2>$null }
+    } else {
+        Invoke-Native { & $script:RuntimeCli @Arguments 2>$null }
+    }
+}
+
+# A container's or image's labels, parsed from the JSON `{{json .Config.Labels}}` returns.
+#
+# The template carries no quotes and no backticks on purpose. Windows PowerShell 5.1 drops a native
+# argument's embedded double quotes, and the Go backtick spelling did not survive either: measured,
+# `{{index .Config.Labels `key`}}` reached the daemon without its key, and `index` with no key returns
+# the whole map — which printed as `map[…],…]` where a digest belonged. `{{json …}}` needs neither, and
+# the map is then parsed here.
+function Get-ObjectLabels {
+    param([string[]]$Arguments)
+    $json = (Invoke-RuntimeOut -Arguments ($Arguments + @('--format', '{{json .Config.Labels}}'))) -join ''
+    if (-not $json) { return $null }
+    try { return ($json | ConvertFrom-Json) } catch { return $null }
+}
+
+# A host path as the carrier must see it. A Windows drive path has to become `/mnt/<drive>/…` for a
+# Linux `dockerd`: it cannot interpret `C:\…`, and a bind mount it cannot resolve is an *empty*
+# directory rather than an error. Unchanged for every other carrier.
+function Convert-ToCarrierPath {
+    param([string]$Path)
+    if (-not $script:WslDistro) { return $Path }
+    if ($Path -match '^([A-Za-z]):[\\/](.*)$') {
+        $drive = $Matches[1].ToLowerInvariant()
+        $rest = $Matches[2] -replace '\\', '/'
+        return "/mnt/$drive/$rest"
+    }
+    return ($Path -replace '\\', '/')
+}
+
 function Test-Daemon {
-    param([string]$Runtime)
-    Invoke-Native { & $Runtime info *> $null }
+    Invoke-Runtime -Arguments @('info') *> $null
     return ($LASTEXITCODE -eq 0)
 }
 
@@ -212,7 +357,10 @@ function Test-Daemon {
 # distribution reports the distribution (`Ubuntu 22.04.2 LTS`).
 function Test-DockerDesktop {
     param([string]$Runtime)
-    $os = (Invoke-Native { & $Runtime info --format '{{.OperatingSystem}}' 2>$null } | Select-Object -First 1)
+    # A WSL2 carrier is by construction not Docker Desktop: the question is only worth asking about the
+    # daemon the CLI is actually talking to, and with `-d … -- docker` it is the distribution's own.
+    if ($script:WslDistro) { return $false }
+    $os = (Invoke-RuntimeOut -Arguments @('info', '--format', '{{.OperatingSystem}}') | Select-Object -First 1)
     return ($os -match 'Docker Desktop')
 }
 
@@ -222,8 +370,7 @@ function Test-DockerDesktop {
 # kernel, and a Linux container under WSL2 is `linux/x86_64` on a machine whose own engine is a Windows
 # binary. Fetching the wrong engine produces an image whose `nfqws` cannot execute.
 function Get-CarrierTarget {
-    param([string]$Runtime)
-    $arch = (Invoke-Native { & $Runtime info --format '{{.Architecture}}' 2>$null } | Select-Object -First 1)
+    $arch = (Invoke-RuntimeOut -Arguments @('info', '--format', '{{.Architecture}}') | Select-Object -First 1)
     switch -Regex ($arch) {
         '^(aarch64|arm64)$' { return 'aarch64-unknown-linux-gnu' }
         '^(x86_64|amd64)$' { return 'x86_64-unknown-linux-gnu' }
@@ -247,10 +394,9 @@ function Get-BuildBaseImage {
 # machine's network, and on the reported failure the host could reach the registry perfectly well while
 # the daemon could not — so the probe is the real request.
 function Test-Registry {
-    param([string]$Runtime)
     $base = Get-BuildBaseImage
     if (-not $base) { return 2 }
-    Invoke-Native { & $Runtime pull $base *> $null }
+    Invoke-Runtime -Arguments @('pull', $base) *> $null
     if ($LASTEXITCODE -eq 0) { return 0 }
     return 1
 }
@@ -289,17 +435,27 @@ function Get-WslDaemon {
     $names = ($raw -replace "`0", '') -split "`n" |
         ForEach-Object { $_.Trim() } |
         Where-Object { $_ -match '^[A-Za-z0-9._-]+$' }
+    $fallback = ''
     foreach ($distro in $names) {
+        # Docker Desktop's own distribution is not a native carrier.
+        if ($distro -like 'docker-desktop*') { continue }
         Invoke-Native { & wsl -d $distro -u root -- sh -c 'command -v dockerd >/dev/null 2>&1' 2>$null }
-        if ($LASTEXITCODE -eq 0) { return $distro }
+        if ($LASTEXITCODE -ne 0) { continue }
+        # Prefer a native daemon that is actually answering, first at the socket `zapret-ctr-carrier`
+        # starts and then on the distribution's own; a distribution with `dockerd` but nothing native
+        # running is only a fallback, which keeps `doctor` able to name the fix instead of the wrong
+        # daemon.
+        if (Test-WslDocker -Distro $distro -Socket 'unix:///run/nekotui-docker/docker.sock') { return $distro }
+        if (Test-WslDocker -Distro $distro -Socket '') { return $distro }
+        if (-not $fallback) { $fallback = $distro }
     }
-    return ''
+    return $fallback
 }
 
 function Repair-NfQueue {
     param([string]$Distro)
     $code = Invoke-WslScript -Distro $Distro -Script $NfQueueRepairScript
-    $health = (Invoke-Native { & wsl -d $Distro -u root -- sh -c 'grep -q "^nfnetlink_queue " /proc/modules && echo nfqueue=ok || echo nfqueue=missing' 2>$null }) -join ''
+    $health = @(Invoke-WslScript -Distro $Distro -Script $NfQueueHealthScript -Capture) -join "`n"
     if ((Get-HealthValue $health 'nfqueue') -eq 'ok') {
         Ok 'the WSL2 kernel has NFQUEUE loaded (nfnetlink_queue, nft_queue)'
         return 0
@@ -314,14 +470,26 @@ function Repair-NfQueue {
 }
 
 function Invoke-WslScript {
-    param([string]$Distro, [string]$Script)
+    param([string]$Distro, [string]$Script, [switch]$Capture)
     # Fed on **stdin** rather than `-c`, and copied to a file inside the distribution: a shell reading
     # its program from stdin shares that stream with every heredoc inside it, so a script that carries
     # one of its own is silently truncated. That was measured on the POSIX side and is why the same
     # shape is used here.
+    #
+    # The script travels as **base64**, and the `sh -c` program is a variable with no double quotes in
+    # it, because Windows PowerShell 5.1 drops a native argument's embedded `"`. A command written with
+    # quoted patterns — `sh -c 'grep -q "^nfnetlink_queue " /proc/modules'` — reaches the distribution
+    # with the quotes gone, `grep` then reads **stdin** instead of the file, and the call blocks for as
+    # long as nothing writes to it (measured: a health check that never returned). Base64 plus a
+    # quote-free `sh -c` is the fix, and every multi-line script here goes through it.
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($Script)
     $payload = [Convert]::ToBase64String($bytes)
-    & wsl -d $Distro -u root -- sh -c "echo $payload | base64 -d > /tmp/nekotui-ctr-net.sh && sh /tmp/nekotui-ctr-net.sh"
+    $program = "echo $payload | base64 -d > /tmp/nekotui-ctr-net.sh && sh /tmp/nekotui-ctr-net.sh"
+    if ($Capture) {
+        Invoke-Native { & wsl -d $Distro -u root -- sh -c $program 2>$null }
+        return
+    }
+    Invoke-Native { & wsl -d $Distro -u root -- sh -c $program }
     return $LASTEXITCODE
 }
 
@@ -491,6 +659,56 @@ fi
 exit "$failed"
 '@
 
+# Read back whether the two modules are loaded. A script of its own rather than an inline `sh -c` with
+# a quoted grep pattern, because Windows PowerShell 5.1 strips the quotes and the grep then waits on
+# stdin forever; see `Invoke-WslScript`.
+$NfQueueHealthScript = @'
+if grep -q "^nfnetlink_queue " /proc/modules; then
+    echo nfqueue=ok
+else
+    echo nfqueue=missing
+fi
+exit 0
+'@
+
+# Start a native `dockerd` inside the WSL2 distribution, on a socket of its own.
+#
+# This is the carrier the verdict measures as forwarding at L3, and the one thing Docker Desktop cannot
+# be: its own daemon terminates the container's TCP in userspace. A socket of our own is used rather
+# than `/var/run/docker.sock` so this never collides with a `docker.service` the distribution may also
+# run, and `--bip` gives the bridge a subnet no other network on the machine uses. `set -e` is omitted
+# on purpose: the checks below are the control flow, and the script decides success by whether the
+# daemon answers, not by the last command's status.
+$DockerdBootstrapScript = @'
+sock=/run/nekotui-docker/docker.sock
+mkdir -p /run/nekotui-docker /var/lib/nekotui-docker
+if [ -S "$sock" ] && docker -H "unix://$sock" info >/dev/null 2>&1; then
+    echo "already running"
+    exit 0
+fi
+if [ -S "$sock" ]; then
+    rm -f "$sock"
+fi
+nohup dockerd \
+    --host "unix://$sock" \
+    --data-root /var/lib/nekotui-docker \
+    --exec-root /run/nekotui-docker/exec \
+    --pidfile /run/nekotui-docker/docker.pid \
+    --bip 172.31.240.1/24 --iptables=true --ip-forward=true \
+    > /var/log/nekotui-dockerd.log 2>&1 < /dev/null &
+i=0
+while [ "$i" -lt 45 ]; do
+    if docker -H "unix://$sock" info >/dev/null 2>&1; then
+        echo "started"
+        exit 0
+    fi
+    sleep 1
+    i=$((i + 1))
+done
+echo "the dockerd did not come up; see /var/log/nekotui-dockerd.log" >&2
+exit 1
+'@
+
 # Docker Desktop's own proxy setting, read and named rather than edited.
 function Get-DesktopProxy {
     $candidates = @(
@@ -508,6 +726,48 @@ function Get-DesktopProxy {
 }
 
 # ---------------------------------------------------------------------------------------------
+# carrier
+# ---------------------------------------------------------------------------------------------
+
+# Bring up the carrier the exits need on Windows: a native `dockerd` inside a running WSL2
+# distribution, on its own socket. Idempotent — an answering daemon is left alone — and it loads the
+# NFQUEUE modules first, because the kernel is shared and the capture rule needs them whatever starts
+# the daemon.
+function Invoke-Carrier {
+    $distro = Get-WslDaemon
+    if (-not $distro) {
+        Warn 'no running WSL2 distribution with a native dockerd was found'
+        Say '         Docker Desktop cannot forward at L3, so it is not a candidate. Install docker.io'
+        Say '         inside the distribution (apt-get install docker.io) or start the distribution that'
+        Say '         has it, then re-run this command.'
+        return 1
+    }
+    Ok "WSL2 distribution: $distro"
+    Repair-NfQueue -Distro $distro | Out-Null
+    $sock = 'unix:///run/nekotui-docker/docker.sock'
+    if (Test-WslDocker -Distro $distro -Socket $sock) {
+        Ok "the native carrier dockerd is already running at $sock"
+        return 0
+    }
+    if (Test-WslDocker -Distro $distro -Socket '') {
+        Ok "a native dockerd already answers on $($distro)'s own default socket"
+        return 0
+    }
+    Say "starting a native dockerd inside $distro (kernel NAT, socket $sock)…"
+    Invoke-WslScript -Distro $distro -Script $DockerdBootstrapScript | Out-Null
+    Say ''
+    if (Test-WslDocker -Distro $distro -Socket $sock) {
+        Ok "the native carrier is up: $distro at $sock"
+        Say "         next: 'zapret-ctr-doctor' must report that the carrier forwards at L3"
+        return 0
+    }
+    Warn 'the native dockerd did not come up'
+    Say '         its log is /var/log/nekotui-dockerd.log inside the distribution:'
+    Say "         wsl -d $distro -u root -- tail -n 40 /var/log/nekotui-dockerd.log"
+    return 1
+}
+
+# ---------------------------------------------------------------------------------------------
 # doctor
 # ---------------------------------------------------------------------------------------------
 
@@ -515,22 +775,36 @@ function Invoke-Doctor {
     Assert-StateDir
     Say 'zapret container exit — what this machine can do'
     Say ''
-    $runtime = Resolve-Runtime
+    $runtime = Resolve-Carrier
     Ok "runtime: $runtime"
-    if (-not (Test-Daemon $runtime)) {
+    if (-not (Test-Daemon)) {
         Warn "the $runtime daemon is not answering"
         Say ''
-        Say 'advice   start the container runtime and re-run this command.'
+        if ($script:WslDistro) {
+            Say "advice   start the native carrier: 'zapret-ctr-carrier' brings up a dockerd inside"
+            Say "         $($script:WslDistro)$(if ($script:WslDockerHost) { " at $($script:WslDockerHost)" } else { '' }), which is the"
+            Say '         only carrier on Windows that forwards at L3.'
+        } else {
+            Say 'advice   start the container runtime and re-run this command.'
+        }
         return 1
     }
-    Ok ("daemon: " + (& $runtime info --format '{{.ServerVersion}} · {{.OperatingSystem}} · {{.Architecture}}' | Select-Object -First 1))
-    $target = Get-CarrierTarget $runtime
+    Ok ("daemon: " + (Invoke-RuntimeOut -Arguments @('info', '--format', '{{.ServerVersion}} · {{.OperatingSystem}} · {{.Architecture}}') | Select-Object -First 1))
+    $target = Get-CarrierTarget
     Ok "engines: the container is Linux, so it needs $target (not this host's own engine)"
+    if ($script:WslDistro) {
+        $where = if ($script:WslDockerHost) { $script:WslDockerHost } else { 'the distribution''s default socket' }
+        Ok "carrier: a native dockerd inside WSL2 $($script:WslDistro) ($where)"
+    } elseif (Test-DockerDesktop $runtime) {
+        Warn 'carrier: Docker Desktop terminates the container''s TCP in userspace and cannot desync'
+        Say "         on Windows the carrier is a dockerd **inside** WSL2: run 'zapret-ctr-carrier'"
+        Say '         to start one, then re-run this command.'
+    }
 
     Say ''
     Say "probing whether the carrier forwards at L3 (holding a connection to $ProbePeer)…"
     $verdict = 0
-    $probe = Test-Forwarding $runtime
+    $probe = Test-Forwarding
     switch ($probe) {
         0 { Ok 'the carrier forwards at L3 — packets reach the wire as packets' }
         1 {
@@ -551,7 +825,7 @@ function Invoke-Doctor {
     }
 
     Say ''
-    if (Test-Sharing $runtime) {
+    if (Test-Sharing) {
         Ok "state directory is shared with the carrier: $((Get-AbsoluteState))"
     } else {
         Warn "the carrier cannot see $((Get-AbsoluteState)) through a bind mount"
@@ -563,7 +837,7 @@ function Invoke-Doctor {
     Say ''
     $distro = Get-WslDaemon
     if ($distro) {
-        $health = (Invoke-Native { & wsl -d $distro -u root -- sh -c $NetworkProbeScript 2>$null }) -join "`n"
+        $health = @(Invoke-WslScript -Distro $distro -Script $NetworkProbeScript -Capture) -join "`n"
         if (-not $health) {
             # An empty probe is not "nothing to report": it means the distribution could not be entered,
             # so the kernel state is unknown and the exit's failure mode would be silent.
@@ -628,7 +902,7 @@ function Invoke-Doctor {
 
     Say ''
     Say "probing the daemon's own route to the registry (the base image, which the build needs)…"
-    $registry = Test-Registry $runtime
+    $registry = Test-Registry
     switch ($registry) {
         0 { Ok "the daemon reached the registry — it can fetch $(Get-BuildBaseImage)" }
         2 { Warn 'could not tell whether the daemon can reach the registry' }
@@ -648,7 +922,7 @@ function Invoke-Doctor {
     $stampPath = Join-Path $State 'image.stamp'
     if (Test-Path $stampPath) {
         Ok "image: $Image (built; stamp $((Get-Content $stampPath -Raw).Trim()))"
-    } elseif (Test-Image $runtime $Image) {
+    } elseif (Test-Image $Image) {
         Warn "image: $Image exists but carries no stamp from this script"
         Say "         run 'zapret-ctr-build' so the image and the pinned binaries agree"
     } else {
@@ -680,17 +954,20 @@ function Get-AbsoluteState {
 # The baseline is subtracted rather than assumed zero, because a desktop that already talks to the peer
 # would otherwise be reported as a broken carrier.
 function Test-Forwarding {
-    param([string]$Runtime)
     $peerHost = ($ProbePeer -split ':')[0]
     $peerPort = ($ProbePeer -split ':')[1]
+    # On the WSL2 carrier the container's socket lives in the Linux kernel, so no Windows socket to the
+    # peer ever appears: `$during` stays at `$before`, and the probe reports that packets reached the
+    # wire as packets — which is what the kernel-NAT carrier does. The check is still made, because on
+    # a carrier that *does* proxy (Docker Desktop) the Windows socket is exactly what appears.
     $before = @(Get-NetTCPConnection -ErrorAction SilentlyContinue |
         Where-Object { $_.RemoteAddress -eq $peerHost }).Count
     $name = "nekotui-ctr-probe-$PID"
-    Invoke-Native { & $Runtime rm -f $name *> $null }
+    Invoke-Runtime -Arguments @('rm', '-f', $name) *> $null
     $holder = 'mkfifo /tmp/hold; nc ' + $peerHost + ' ' + $peerPort + ' < /tmp/hold > /dev/null 2>&1 & exec 3> /tmp/hold; sleep 30'
-    Invoke-Native { & $Runtime run -d --name $name $ProbeImage sh -c $holder *> $null }
+    Invoke-Runtime -Arguments @('run', '-d', '--name', $name, $ProbeImage, 'sh', '-c', $holder) *> $null
     if ($LASTEXITCODE -ne 0) {
-        Invoke-Native { & $Runtime rm -f $name *> $null }
+        Invoke-Runtime -Arguments @('rm', '-f', $name) *> $null
         return 2
     }
     Start-Sleep -Seconds 4
@@ -698,10 +975,10 @@ function Test-Forwarding {
     # argument's embedded double quotes when it builds the command line, so the container's shell saw
     # `grep -c /proc/net/tcp` and printed a parse error on stderr while stdout stayed empty — which the
     # probe read as "no connection" and reported as `could not tell`. The line count is the same number.
-    $held = (Invoke-Native { & $Runtime exec $name sh -c 'wc -l < /proc/net/tcp' 2>$null } | Select-Object -First 1)
+    $held = (Invoke-RuntimeOut -Arguments @('exec', $name, 'sh', '-c', 'wc -l < /proc/net/tcp') | Select-Object -First 1)
     $during = @(Get-NetTCPConnection -ErrorAction SilentlyContinue |
         Where-Object { $_.RemoteAddress -eq $peerHost }).Count
-    Invoke-Native { & $Runtime rm -f $name *> $null }
+    Invoke-Runtime -Arguments @('rm', '-f', $name) *> $null
     if (-not $held) { return 2 }
     if ([int]$held -le 1) { return 2 }
     if ($during -gt $before) { return 1 }
@@ -709,20 +986,22 @@ function Test-Forwarding {
 }
 
 function Test-Image {
-    param([string]$Runtime, [string]$Name)
-    Invoke-Native { & $Runtime image inspect $Name *> $null }
+    param([string]$Name)
+    Invoke-Runtime -Arguments @('image', 'inspect', $Name) *> $null
     return ($LASTEXITCODE -eq 0)
 }
 
 # Whether the carrier can see the state directory through a bind mount. Fails silently on a path the
 # carrier does not share: Docker creates an empty directory rather than refusing the mount.
 function Test-Sharing {
-    param([string]$Runtime)
     $dir = Get-AbsoluteState
     New-Item -ItemType Directory -Force -Path $dir *> $null
     $marker = Join-Path $dir '.mount-probe'
     Set-Content -Path $marker -Value 'nekotui' -NoNewline
-    $seen = (Invoke-Native { & $Runtime run --rm -v "${dir}:/probe:ro" $ProbeImage sh -c 'cat /probe/.mount-probe 2>/dev/null' 2>$null })
+    # The mount source is named as the carrier sees it: a Linux `dockerd` gets `/mnt/c/…`, not `C:\…`,
+    # and a path it cannot resolve would make this probe report a false "not shared".
+    $source = Convert-ToCarrierPath $dir
+    $seen = (Invoke-RuntimeOut -Arguments @('run', '--rm', '-v', "${source}:/probe:ro", $ProbeImage, 'sh', '-c', 'cat /probe/.mount-probe 2>/dev/null'))
     Remove-Item -Force $marker -ErrorAction SilentlyContinue
     return (($seen -join '').Trim() -eq 'nekotui')
 }
@@ -733,11 +1012,12 @@ function Test-Sharing {
 
 function Invoke-Repair {
     Assert-StateDir
-    $runtime = Resolve-Runtime
+    $runtime = Resolve-Carrier
     Say "repairing the container daemon's own network"
     Say ''
-    if (-not (Test-Daemon $runtime)) {
+    if (-not (Test-Daemon)) {
         Warn "the $runtime daemon is not answering, so there is nothing to probe through"
+        if ($script:WslDistro) { Say "advice   start it with 'zapret-ctr-carrier', then re-run this" }
         return 1
     }
     $distro = Get-WslDaemon
@@ -778,7 +1058,7 @@ function Invoke-Repair {
     $code = Invoke-WslScript -Distro $distro -Script $NetworkRepairScript
     Say ''
     Say 'verifying with the request the build makes…'
-    if ((Test-Registry $runtime) -eq 0) {
+    if ((Test-Registry) -eq 0) {
         Ok "the daemon reached the registry — run 'zapret-ctr-build'"
         return 0
     }
@@ -803,10 +1083,10 @@ function Get-Digest {
 
 function Invoke-Build {
     Assert-StateDir
-    $runtime = Resolve-Runtime
-    if (-not (Test-Daemon $runtime)) { Die "the $runtime daemon is not answering; run 'zapret-ctr-doctor'" }
+    $runtime = Resolve-Carrier
+    if (-not (Test-Daemon)) { Die "the $runtime daemon is not answering; run 'zapret-ctr-doctor'" }
 
-    $target = Get-CarrierTarget $runtime
+    $target = Get-CarrierTarget
     Say "fetching the Linux engines for $target"
     $previousTools = $env:NEKOTUI_TOOLS_DIR
     $env:NEKOTUI_TOOLS_DIR = $Tools
@@ -829,7 +1109,7 @@ function Invoke-Build {
 
     $stampPath = Join-Path $State 'image.stamp'
     if ((Test-Path $stampPath) -and ((Get-Content $stampPath -Raw).Trim() -eq $stamp) -and
-        (Test-Image $runtime $Image)) {
+        (Test-Image $Image)) {
         Ok "using the cached image $Image (same $target engines)"
         return 0
     }
@@ -840,11 +1120,11 @@ function Invoke-Build {
     # Repaired rather than only reported, because the faults this catches are not the user's doing and
     # have no visible cause. A machine that needs no repair pays one manifest check.
     Say "checking the daemon's own route to the registry"
-    if ((Test-Registry $runtime) -ne 0) {
+    if ((Test-Registry) -ne 0) {
         Warn "the daemon could not fetch $(Get-BuildBaseImage) — attempting a repair"
         $repaired = Invoke-Repair
         Say ''
-        if ((Test-Registry $runtime) -ne 0) {
+        if ((Test-Registry) -ne 0) {
             if ($repaired -ne 0) {
                 Die @"
 the daemon cannot reach the registry and the repair did not fix it, so the image cannot be built. Run
@@ -866,13 +1146,17 @@ the daemon cannot reach the registry and the repair did not fix it, so the image
 
     $arch = ($target -split '-')[0]
     Say "building $Image for linux/$arch"
-    & $runtime build `
-        --platform "linux/$arch" `
-        --label "nekotui.zapret.nfqws=$nfqwsDigest" `
-        --label "nekotui.zapret.sing-box=$singBoxDigest" `
-        --label "nekotui.zapret.target=$target" `
-        -t $Image `
-        $Context
+    # The context is named as the carrier sees it: a `dockerd` inside WSL2 cannot read `$Context` as a
+    # Windows path, so the same directory is passed as `/mnt/<drive>/…`.
+    Invoke-Runtime -Arguments @(
+        'build',
+        '--platform', "linux/$arch",
+        '--label', "nekotui.zapret.nfqws=$nfqwsDigest",
+        '--label', "nekotui.zapret.sing-box=$singBoxDigest",
+        '--label', "nekotui.zapret.target=$target",
+        '-t', $Image,
+        (Convert-ToCarrierPath $Context)
+    )
     if ($LASTEXITCODE -ne 0) { Die 'the image could not be built' }
 
     New-Item -ItemType Directory -Force -Path $State *> $null
@@ -907,16 +1191,16 @@ function Invoke-Import {
 # no protocol, so there is nothing to talk to in there — only a rule, a resolver and a process.
 function Invoke-Shell {
     Assert-StateDir
-    $runtime = Resolve-Runtime
+    Resolve-Carrier | Out-Null
     $name = if ($Rest.Count -gt 0) { $Rest[0] } else { '' }
     if (-not $name) {
         # No default port: the port is the product's choice now, so guessing one would send the user
         # into a container that does not exist. The first exit is a better guess than a fixed number.
-        $name = (Invoke-Native { & $runtime ps --filter 'label=nekotui.zapret.exit=1' --format '{{.Names}}' 2>$null } |
+        $name = (Invoke-RuntimeOut -Arguments @('ps', '--filter', 'label=nekotui.zapret.exit=1', '--format', '{{.Names}}') |
             Where-Object { $_ -and $_.Trim() -ne '' } | Select-Object -First 1)
     }
     if (-not $name) { Die "no running exit to enter; 'nekotui zapret exit up <strategy>' starts one" }
-    Invoke-Native { & $runtime exec -it $name sh }
+    Invoke-Runtime -Arguments @('exec', '-it', $name, 'sh')
 }
 
 # Run the product in the home `NEKOTUI_CTR_HOME` names, with the arguments given verbatim. This exists
@@ -925,24 +1209,23 @@ function Invoke-Shell {
 function Invoke-Nekotui {
     if ($Rest.Count -eq 0) { Die "'nekotui' needs a command: 'nekotui zapret exit status'" }
     Write-Home
+    # Resolve the carrier first so `Invoke-Product` can export the same choice to the product: an exit
+    # the user starts must land on the daemon the doctor measured, not on `docker` from PATH.
+    Resolve-Carrier | Out-Null
     Invoke-Product -Arguments $Rest
 }
 
 function Invoke-Status {
     Assert-StateDir
-    $runtime = Resolve-Runtime
-    if (-not (Test-Daemon $runtime)) { Die "the $runtime daemon is not answering" }
-    Say "carrier  $runtime $(& $runtime info --format '{{.ServerVersion}} · {{.Architecture}}' | Select-Object -First 1)"
-    Invoke-Native { & $runtime image inspect $Image *> $null }
+    $runtime = Resolve-Carrier
+    if (-not (Test-Daemon)) { Die "the $runtime daemon is not answering" }
+    Say "carrier  $runtime $((Invoke-RuntimeOut -Arguments @('info', '--format', '{{.ServerVersion}} · {{.Architecture}}')) | Select-Object -First 1)"
+    Invoke-Runtime -Arguments @('image', 'inspect', $Image) *> $null
     if ($LASTEXITCODE -eq 0) {
         Say "image    $Image"
-        # Go's template strings are written with backticks here, not double quotes: 5.1 passes a native
-        # argument's embedded `"` through unescaped and the template then fails to parse (measured —
-        # `{{index .Config.Labels "x"}}` reaches the daemon as `{{index .Config.Labels x}}`).
-        $nfqwsLabel = & $runtime image inspect $Image --format '{{index .Config.Labels `nekotui.zapret.nfqws`}}'
-        $singBoxLabel = & $runtime image inspect $Image --format '{{index .Config.Labels `nekotui.zapret.sing-box`}}'
-        Say "         nfqws $nfqwsLabel"
-        Say "         sing-box $singBoxLabel"
+        $labels = Get-ObjectLabels -Arguments @('image', 'inspect', $Image)
+        Say "         nfqws $(if ($labels) { $labels.'nekotui.zapret.nfqws' } else { '' })"
+        Say "         sing-box $(if ($labels) { $labels.'nekotui.zapret.sing-box' } else { '' })"
     } else {
         Say "image    $Image — not built; run 'zapret-ctr.ps1 build'"
     }
@@ -950,7 +1233,7 @@ function Invoke-Status {
     # The exits the **product** is running, read back through the same label the product filters on.
     # Reporting, not ownership: the script cannot start or stop an exit any more, and the label rather
     # than a name prefix, because a name is something a user can reproduce by hand.
-    $names = @(Invoke-Native { & $runtime ps -a --filter 'label=nekotui.zapret.exit=1' --format '{{.Names}}' 2>$null } |
+    $names = @(Invoke-RuntimeOut -Arguments @('ps', '-a', '--filter', 'label=nekotui.zapret.exit=1', '--format', '{{.Names}}') |
         Where-Object { $_ -and $_.Trim() -ne '' })
     if ($names.Count -eq 0) {
         Say "exits    none — start one with 'nekotui zapret exit up <strategy>'"
@@ -960,22 +1243,23 @@ function Invoke-Status {
     }
     Say 'exits    (started by the product; the script only reports them)'
     foreach ($name in $names) {
-        $strategy = & $runtime inspect $name --format '{{index .Config.Labels `nekotui.zapret.strategy`}}'
-        $line = (Invoke-Native { & $runtime ps -a --filter "name=^$name$" --format '{{.Status}} · {{.Ports}}' 2>$null }) -join ' '
+        $labels = Get-ObjectLabels -Arguments @('inspect', $name)
+        $strategy = if ($labels) { $labels.'nekotui.zapret.strategy' } else { '' }
+        $line = (Invoke-RuntimeOut -Arguments @('ps', '-a', '--filter', "name=^$name$", '--format', '{{.Status}} · {{.Ports}}')) -join ' '
         Say "  $name  [$strategy]  $line"
         # The rule lives in the container's own netns, which is the whole point: asking the host for it
         # would be asking the wrong machine, and the answer would always be "none".
-        Invoke-Native { & $runtime exec $name nft list table inet nekotui-zapret *> $null }
+        Invoke-Runtime -Arguments @('exec', $name, 'nft', 'list', 'table', 'inet', 'nekotui-zapret') *> $null
         if ($LASTEXITCODE -eq 0) {
             Say '           capture rule: installed (inside the container''s netns)'
         } else {
-            $running = @(Invoke-Native { & $runtime ps --filter "name=^$name$" --filter 'status=running' --format '{{.Names}}' 2>$null } |
+            $running = @(Invoke-RuntimeOut -Arguments @('ps', '--filter', "name=^$name$", '--filter', 'status=running', '--format', '{{.Names}}') |
                 Where-Object { $_ -and $_.Trim() -ne '' })
             if ($running.Count -gt 0) {
                 Say '           capture rule: NOT installed — the exit is not steering anything'
             }
         }
-        Invoke-Native { & $runtime exec $name sh -c 'grep -q . /proc/net/tcp' *> $null }
+        Invoke-Runtime -Arguments @('exec', $name, 'sh', '-c', 'grep -q . /proc/net/tcp') *> $null
         if ($LASTEXITCODE -eq 0) { Say '           nfqws: running' }
     }
     Say ''
@@ -988,6 +1272,7 @@ function Invoke-Status {
 
 $exit = 0
 switch ($Command.ToLowerInvariant()) {
+    'carrier' { $exit = Invoke-Carrier }
     'doctor' { $exit = Invoke-Doctor }
     'repair' { $exit = Invoke-Repair }
     'build' { Invoke-Build }
@@ -999,6 +1284,6 @@ switch ($Command.ToLowerInvariant()) {
     { $_ -in @('export', 'up', 'down') } {
         Die "'$Command' is not this script's business any more: the product owns the exits. Run 'nekotui zapret exit up <strategy>' (or 'exit down --all')"
     }
-    default { Die "unknown command '$Command' (try: doctor, repair, build, import, status, shell, nekotui)" }
+    default { Die "unknown command '$Command' (try: carrier, doctor, repair, build, import, status, shell, nekotui)" }
 }
 exit $exit
