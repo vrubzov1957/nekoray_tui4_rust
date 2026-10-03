@@ -43,7 +43,7 @@ pub enum Action {
     ResetRuntime,
     /// Toggle the zapret raw tier (the `z` control, §4 of `zapret-open-work.md`).
     Zapret,
-    /// Toggle the DNS resolver (the `DNS` control, `dns-subsystem-decision-v1.md` §D7).
+    /// Toggle the DNS resolver (the `DoT/DoH` control, `dns-subsystem-decision-v1.md` §D7).
     ///
     /// Its own key (`shift+z`, not `z`) rather than a modifier on [`Self::Zapret`], because the two
     /// are different subsystems with different lifetimes: zapret is a second packet plane, the

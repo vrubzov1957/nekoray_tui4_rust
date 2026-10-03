@@ -99,10 +99,15 @@ and a TUN, and neither was available.
 
 ### 2.5 The header control: `Z`, lilac when the resolver is on
 
-A `DNS` control sits beside `Zapret` in the header. `Z` (uppercase / Shift+Z) maps to `Action::Dns`;
-lowercase `z` still maps to `Action::Zapret`, and the Russian layout's `Я` normalises to the same physical
-key so the toggle survives a layout switch. The colour is **derived from the observed state**, never from
-the intent (ADR-0037/0052):
+A `DoT/DoH` control sits beside `Zapret` in the header. The label names the **transports** rather than the
+subsystem, because both are in use and neither alone is the truth: every operator in `presets::CANDIDATES`
+carries a `tls://` and an `https://` candidate, `sweep` keeps **each** candidate that answers instead of
+picking one per operator, and `upstream_mode: parallel` asks them all — on the live machine that produced
+three DoT upstreams (`1.1.1.1`, `9.9.9.9`, `8.8.4.4`) and two DoH ones (`1.1.1.1`, `8.8.4.4`; Quad9's DoH
+did not answer). A label naming one protocol would be a claim the seed config does not make. `Z` (uppercase
+/ Shift+Z) maps to `Action::Dns`; lowercase `z` still maps to `Action::Zapret`, and the Russian layout's `Я`
+normalises to the same physical key so the toggle survives a layout switch. The colour is **derived from the
+observed state**, never from the intent (ADR-0037/0052):
 
 | State | Condition | Colour |
 |---|---|---|
@@ -267,7 +272,7 @@ Nothing was deleted except the roadmap's own previous location (`docs-working/ne
 | `crates/neko-api/src/{wire,server,client}.rs` | `DNS_ENABLE_PATH`/`DNS_DISABLE_PATH`/`DNS_DOCTOR_PATH`, the handlers, the client; `DNS_STATUS_PATH` declared and deliberately **not** registered; 1 test |
 | `crates/neko-domain/src/{dto,event,lib}.rs` | `StatusSnapshot::dns`, `Event::DnsStateChanged` |
 | `crates/neko-platform/src/{elevation,paths,lib}.rs` | `elevation::authorize_macos_sudo` becomes `pub(crate)`; a **subject-neutral** refusal message; the DNS paths |
-| `crates/neko-tui/src/render.rs` | `ControlKind::Dns`, the five-state colour table, `DNS` in the header; 1 test |
+| `crates/neko-tui/src/render.rs` | `ControlKind::Dns`, the five-state colour table, the `DoT/DoH` control in the header; 1 test |
 | `crates/neko-tui/src/input.rs` | `Char('Z')` → `Action::Dns`, with the layout note; 1 test |
 | `crates/neko-tui/src/{state,action,app,modal/mod}.rs` | `UiState::dns`/`set_dns`/`dns_on`, `Action::Dns`, the dispatcher, the `DnsStateChanged` branch, the §D9 flash; 3 tests |
 | `bins/nekotui/src/dns.rs`, `bins/nekotui/src/main.rs` | **new** — the `dns` subcommand tree (`setup`/`status`/`doctor`/`guard --once`); 3 tests |
@@ -287,7 +292,7 @@ Nothing was deleted except the roadmap's own previous location (`docs-working/ne
 | `scripts/verify-static.py` | `check_dns_subsystem()` |
 | `docs/adr/ADR-0066…ADR-0073` | **new** — eight ADRs |
 | `docs/architecture/dns-subsystem-decision-v1.md` | **new** — the input document, kept in the tree |
-| `docs/working/nekotui-rs-iteration-20-working.md` | **new** — the roadmap; §10.2 deviations, §10.5 the G3 measurement, §10.6 the address, §10.7 the dropped datagram, §10.8 the honest empty answer |
+| `docs/working/nekotui-rs-iteration-20-working.md` | **new** — the roadmap; §10.2 deviations, §10.5 the G3 measurement, §10.6 the address, §10.7 the dropped datagram, §10.8 the honest empty answer, §10.9 the button's label |
 | `CHANGELOG.md`, `project.json` | the iteration's record |
 
 Files changed **again** by the live pass (§2.9): `crates/neko-runtime/src/dns/{spec,engine,mod}.rs` (the
@@ -383,12 +388,12 @@ the `#[cfg(windows)] mod windows` without changing count, which is the fix §9 d
 5. **Restore before stop, and a failed restore does not stop the engine** (ADR-0068). Stopping it would
    leave the machine pointing at a resolver that is not running, which is the one outcome the ordering
    exists to prevent.
-6. **Ownership and intent are two flags, not one** (§10.2 О8). The guard's rollback must clear ownership
+6. **Ownership and intent are two flags, not one** (the roadmap's §10.2 О8). The guard's rollback must clear ownership
    and must **not** clear intent, or the subsystem would turn itself off after a reboot.
 7. **`Degraded` is amber and `On` is lilac.** The colour is read from the observed state, never from the
    intent (ADR-0037/0052), and amber is reserved for the one state a user has to act on.
 8. **The disclosure moved from a modal to the success flash, and that is a weakening, recorded as one**
-   (§10.2 О13). `Z` is a toggle, not a dialog; adding a modal only to satisfy §D9's letter would add a
+   (the roadmap's §10.2 О13). `Z` is a toggle, not a dialog; adding a modal only to satisfy §D9's letter would add a
    step the neighbouring `Zapret` control does not have. The cost is real — the line is transient — and
    it is recorded rather than argued away.
 9. **The pre-existing failures were measured before any of them was touched.** Two rustc warnings in
@@ -497,7 +502,7 @@ iteration's item 3.
    the one-pass guard never runs at login, so a machine whose container runtime is not up yet has nothing
    putting its resolver back until the next tick. This is the decision `project.json` carries forward
    rather than an oversight — installing a second root-adjacent unit is a choice, not a default.
-3. **The §D9 disclosure is a transient flash.** Recorded in §10.2 as a weakening; a permanent line in the
+3. **The §D9 disclosure is a transient flash.** Recorded in the roadmap's §10.2 as a weakening; a permanent line in the
    panel is the candidate fix.
 4. **`DNS_STATUS_PATH` is declared but not registered.** The state rides in `StatusSnapshot` so the header
    cannot draw three subsystems from three different moments. The path is pinned by a test so that a

@@ -3340,7 +3340,7 @@ fn apply_backend_event(
             // The resolver's own report, pushed rather than polled, for the same reason as the
             // engine's above: the guard rolls the system resolver back on its own when Docker stops
             // or the canary starts failing, and a TUI that only learned of a change it had itself
-            // caused would keep painting a lilac `DNS` button over a machine whose names had already
+            // caused would keep painting a lilac `DoT/DoH` button over a machine whose names had already
             // gone back to the provider. Every value the button paints comes from here.
             state.set_dns(snapshot);
             UiInvalidation::Full

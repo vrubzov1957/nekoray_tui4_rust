@@ -628,7 +628,7 @@ pub struct UiState {
     /// The DNS subsystem's last observed state, pushed by the backend.
     ///
     /// Beside `zapret` rather than inside `status`, because that is exactly what it is: a machine-wide
-    /// subsystem whose *observable* state is what the `DNS` button may paint (ADR-0037/0052). It is a
+    /// subsystem whose *observable* state is what the `DoT/DoH` button may paint (ADR-0037/0052). It is a
     /// separate field from `status.system_proxy` for the same reason the two are separate snapshots in
     /// the backend — a resolver and a proxy are orthogonal, and one must never be read as evidence
     /// about the other.
@@ -1489,7 +1489,7 @@ impl UiState {
 
     /// Whether the resolver is serving **and** the system resolver points at it.
     ///
-    /// The predicate the `DNS` button paints lilac on, and deliberately stricter than
+    /// The predicate the `DoT/DoH` button paints lilac on, and deliberately stricter than
     /// [`neko_domain::DnsState::is_engaged`]: the button claims what the *machine* is doing, so a
     /// `Degraded` snapshot — applied, but the canary no longer passing — must not light it the way a
     /// healthy `On` does.

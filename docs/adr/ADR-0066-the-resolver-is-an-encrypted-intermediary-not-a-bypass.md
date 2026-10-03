@@ -28,7 +28,9 @@ Zapret and the TUN are broken when the page still does not load.
 ## Decision
 
 **1. The subsystem's purpose is stated as a change of intermediary, and never as a bypass.** The button
-is `DNS`; what it does is move name resolution from the provider to an encrypted resolver. It changes
+is `DoT/DoH` — named after its **transports**, which is the one fact the key and the colour cannot carry,
+and named after *both* of them because the config uses both at once (see ADR-0071 and the seed config);
+what it does is move name resolution from the provider to an encrypted resolver. It changes
 *who sees the names*. It changes nothing about whether a middlebox sees the traffic. Both sentences are
 part of the interface, not of the manual: the successful enable says them (see 4), and
 `neko-runtime/src/dns/mod.rs` states them at the top of the module.

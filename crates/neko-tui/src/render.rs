@@ -226,7 +226,7 @@ enum ControlKind {
     /// proxy mode, and it has a third state the others cannot express — on, with the container router
     /// it needs gone. See [`ZapretControl`].
     Zapret(ZapretControl),
-    /// The DNS resolver toggle (`DNS`). Like [`Self::Zapret`] it carries its own state rather than a
+    /// The DNS resolver toggle (`DoT/DoH`). Like [`Self::Zapret`] it carries its own state rather than a
     /// `bool`, and for a sharper reason: the resolver's five states are already computed by the
     /// backend into [`neko_domain::DnsState`], so the view maps them to colours and invents nothing.
     ///
@@ -393,9 +393,16 @@ fn runtime_buttons(
         // the subsystem toggles, and both carry their state in their own colour. `active` is the
         // `On` predicate — the same one [`UiState::dns_on`] exposes — and the colour comes from the
         // state itself, so a `Degraded` resolver is amber rather than falsely lit.
+        //
+        // The label names the *transports*, not the subsystem, because that is the fact a reader
+        // cannot get from the key or the colour: the resolver speaks DoT and DoH upstream. Both, and
+        // not one of them — `presets::CANDIDATES` gives every operator a `tls://` and an `https://`
+        // candidate, `sweep` keeps each one that answers rather than picking per operator, and
+        // `upstream_mode: parallel` asks them all. Naming a single protocol would be a claim the
+        // config does not make.
         (
             "Z",
-            "DNS".to_owned(),
+            "DoT/DoH".to_owned(),
             matches!(dns, neko_domain::DnsState::On),
             ControlKind::Dns(dns),
         ),
@@ -1074,7 +1081,7 @@ mod tests {
                 "System SOCKS",
                 "TUN",
                 "Zapret",
-                "DNS",
+                "DoT/DoH",
                 "Service: [installed]",
                 "Engine: [background]"
             ]
@@ -1094,7 +1101,7 @@ mod tests {
                 "System SOCKS",
                 "TUN",
                 "Zapret",
-                "DNS",
+                "DoT/DoH",
                 "Service: [installed]",
                 "Engine: [temporary]"
             ]
@@ -1170,7 +1177,7 @@ mod tests {
                 "System SOCKS",
                 "TUN",
                 "Zapret",
-                "DNS",
+                "DoT/DoH",
                 "Service: [not installed]"
             ]
         );

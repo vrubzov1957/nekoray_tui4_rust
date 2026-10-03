@@ -3,12 +3,16 @@
 ## Unreleased — iteration 20
 
 - **a bonus DNS subsystem, and nothing else touched** (ADR-0066, ADR-0067, ADR-0068, ADR-0069). An
-  encrypted, IP-literal resolver — AdGuard Home pinned as a container **image by digest** — with a `DNS`
-  control in the header beside `Zapret`, hotkey `Z`, lilac while it is on; its own ecosystem prepared by
-  recipes and by both install scripts, which activate nothing. Store schema 9 → 10, one migration, one
-  table. No upstream version bump. The whole subsystem is additive: it owns no AUX slot, no SOCKS channel
-  and no exit, and it reaches for nothing in `zapret` except `carrier`'s generic container primitives,
-  which were added for it — `ExitRun::run` is untouched.
+  encrypted, IP-literal resolver — AdGuard Home pinned as a container **image by digest** — with a
+  `DoT/DoH` control in the header beside `Zapret`, hotkey `Z`, lilac while it is on; its own ecosystem
+  prepared by recipes and by both install scripts, which activate nothing. Store schema 9 → 10, one
+  migration, one table. No upstream version bump. The whole subsystem is additive: it owns no AUX slot, no
+  SOCKS channel and no exit, and it reaches for nothing in `zapret` except `carrier`'s generic container
+  primitives, which were added for it — `ExitRun::run` is untouched. The control is labelled by its
+  **transports** and not by the subsystem, because both are in use at once: each operator has a `tls://`
+  and an `https://` candidate, the sweep keeps every one that answers rather than picking per operator, and
+  `upstream_mode: parallel` asks them all — three DoT and two DoH upstreams on the machine it was measured
+  on. Naming one protocol would be a claim the seed config does not make.
   - **what it is, and what it is not** (ADR-0066). The complaint that produced this track is a provider
     that both blocks the traffic and lies about the names. Zapret and the TUN each unblock part of that,
     independently; this is a third, orthogonal lever — **the transport of name resolution**. A plaintext
