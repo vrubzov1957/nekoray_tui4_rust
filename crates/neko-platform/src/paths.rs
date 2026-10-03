@@ -260,6 +260,71 @@ impl AppPaths {
     pub fn zapret_ctr_image_dir(&self) -> PathBuf {
         self.zapret_ctr_dir().join("image")
     }
+
+    /// The **mirror** of the DNS subsystem's applied state, for the boot guard (§D8).
+    ///
+    /// In `state_dir` rather than in the database because it must be readable *before* the store is
+    /// open and by a process that is not the daemon: `nekotui dns guard --once` runs from launchd /
+    /// systemd / Task Scheduler at boot and rolls the applied state back **immediately**, which is what
+    /// removes the blackout window while Colima is still starting. It is written `0600` because it
+    /// records the exact resolver configuration the machine had.
+    #[must_use]
+    pub fn dns_snapshot_file(&self) -> PathBuf {
+        self.state_dir.join("dns-snapshot.json")
+    }
+
+    /// Where the DNS subsystem's container state lives (§D4).
+    ///
+    /// Under `data_dir`, next to the zapret container's own directory and for the same reason: these
+    /// are the files the *container* mounts, so they have to survive a `runtime_dir` wipe and have to
+    /// sit on a path the carrier can share with the daemon. `NEKOTUI_HOME` moves both.
+    #[must_use]
+    pub fn dns_dir(&self) -> PathBuf {
+        self.data_dir.join("dns")
+    }
+
+    /// The directory mounted at `/opt/adguardhome/conf`, holding `AdGuardHome.yaml`.
+    ///
+    /// A **directory** rather than a single file, because the resolver rewrites its own config on
+    /// startup and on every settings change: a file mount would be either read-only — and the daemon
+    /// would fail to write — or replaced wholesale by the daemon's own `rename`, which on some
+    /// carriers leaves the container holding the old inode.
+    #[must_use]
+    pub fn dns_conf_dir(&self) -> PathBuf {
+        self.dns_dir().join("conf")
+    }
+
+    /// The seed config the resolver is given.
+    #[must_use]
+    pub fn dns_conf_file(&self) -> PathBuf {
+        self.dns_conf_dir().join("AdGuardHome.yaml")
+    }
+
+    /// The directory mounted at `/opt/adguardhome/work`.
+    ///
+    /// Apart from the config because the two have different owners in the resolver's own model: the
+    /// config is a decision *we* made and rewrite on every activation, the working directory is
+    /// scratch the resolver owns. Nothing here reads it back.
+    #[must_use]
+    pub fn dns_work_dir(&self) -> PathBuf {
+        self.dns_dir().join("work")
+    }
+
+    /// The password the resolver's control interface is protected with (§D9), mode `0600`.
+    ///
+    /// Generated once and kept, rather than derived from anything: it exists so that a local process
+    /// cannot drive the resolver's API, and a value that could be recomputed by another program would
+    /// not be a secret at all.
+    ///
+    /// In `state_dir` and not in `dns_dir()`, and that placement is the point: `dns_dir()` is mounted
+    /// into the container, so a file there is a file the container can read — and the container
+    /// already holds the bcrypt hash of this value in the config it is given, which is all it needs.
+    /// Keeping the plaintext outside the mount is what makes "the container cannot read the password"
+    /// a property of the layout rather than of nobody looking.
+    #[must_use]
+    pub fn dns_ui_password_file(&self) -> PathBuf {
+        self.state_dir.join("dns-ui-password")
+    }
 }
 
 #[cfg(unix)]

@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 
 pub mod coordinator;
+// The DNS subsystem's runtime half. Its own module rather than a corner of `zapret`, because it is a
+// separate subsystem with a separate container and no dependency on the raw tier in either
+// direction: it borrows `zapret::carrier`'s generic container primitives and nothing else.
+pub mod dns;
 pub mod plan;
 pub mod ports;
 pub mod recovery;

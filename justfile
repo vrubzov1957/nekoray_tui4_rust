@@ -20,6 +20,8 @@ setup:
     just upstreams
     cargo check --workspace --all-targets --locked
     @echo "hint: the zapret raw tier runs in a container exit; run 'just zapret-ctr-setup' when you need it"
+    @echo "hint: the DNS resolver is a bonus subsystem in a container too; 'just dns-ctr-setup' prepares"
+    @echo "      it and 'just net-ctr-setup' prepares both. Neither one starts anything."
 
 build:
     cargo build --workspace --locked
@@ -190,6 +192,66 @@ zapret-ctr-setup home="package": zapret-ctr-carrier zapret-ctr-doctor
     {{ctr}} build
     NEKOTUI_CTR_HOME={{home}} {{ctr}} import
     {{ctr}} status
+
+# Prepare the **DNS resolver's** ecosystem: the AdGuard Home image the resolver runs in, fetched by
+# digest, plus the seed configuration and the two directories the container mounts.
+#
+# This is the second ecosystem and it is a **bonus** one (`dns-subsystem-decision-v1.md`): nothing
+# else in the product depends on it, and a machine that never runs this recipe is a complete
+# installation. It is here rather than in a script of its own because it is prepared by the same
+# person on the same day as the zapret half, and because a second script would be a second copy of
+# the table of homes at the top of `scripts/zapret-ctr.sh` — the copy that drifts the first time a
+# home is added.
+#
+# It **starts nothing**: not the resolver container, and not the machine's resolver change. That is
+# the `DNS` control in the TUI (`shift+Z`), and it is the user's decision rather than an installer's —
+# the same contract `zapret-ctr-setup` has, for the same reason.
+#
+# `home` is the same one `zapret-ctr-import` and `zapret-ctr-setup` take and defaults to the same
+# `package`, so `just dns-ctr-setup` followed by `just run-package` is the packaged flow and
+# `just dns-ctr-setup dev` followed by `just dev` is the development one. Unlike the zapret recipes
+# this one accepts the `package` home — the state directory the other half needs is the one thing the
+# resolver has no use for, because the image belongs to the daemon and the seed config belongs to the
+# home.
+#
+# Needs no **carrier**, and that is a difference worth knowing: the resolver terminates its own
+# queries and answers from a published loopback port, so the L3-forwarding requirement that governs
+# every zapret command does not apply. A container runtime is all it needs.
+dns-ctr-setup home="package":
+    NEKOTUI_CTR_HOME={{home}} {{ctr}} dns-setup
+
+# Both ecosystems, from a fresh checkout, in one command — and neither is activated.
+#
+# The two halves are prepared in the order that makes a failure legible: the zapret half first, so a
+# machine whose container runtime is missing or wedged says so before anything is attempted for the
+# resolver. The resolver half is best-effort by construction — a runtime that is installed but not
+# running is reported as a warning and does not fail this recipe — so "prepare both" never turns a
+# bonus subsystem's problem into a failed setup.
+#
+# It is the two recipes composed rather than a third copy of them, and as **dependencies** with the
+# home forwarded rather than as `just …` calls in the body: that is what keeps `zapret-ctr-setup`'s
+# three steps in one place, so a change there reaches this recipe without being repeated.
+#
+# What it does not do is start anything. The next commands are `just zapret-ctr-exit-up <strategy>`
+# for the raw tier and the `DNS` control in the TUI for the resolver.
+net-ctr-setup home="package": (zapret-ctr-setup home) (dns-ctr-setup home)
+
+# What the resolver thinks it is: state, backend, endpoint, upstreams, coverage, canary, and the last
+# incident — read from the product, in the home the resolver was prepared for.
+#
+# Read-only and asks for no privilege, so it is safe to run while a TUI is up and safe to paste into a
+# bug report. A resolver owns no runtime slot (§D1), which is why this needs no owner lock and why it
+# is not a `zapret-ctr-exit-*` command: there is no exit to own.
+dns-ctr-status home="package":
+    NEKOTUI_CTR_HOME={{home}} {{ctr}} nekotui dns status
+
+# The question that a browser cannot answer: **is the provider forging answers, or is our engine
+# down?** They look identical from a page that will not load and they have opposite fixes.
+#
+# Asks every question §7.6 lists and prints the answers rather than a verdict — the canary's rcode, the
+# `NXDOMAIN+aa` shape that reads as a forged answer, whether 853 answers at all. Read-only.
+dns-ctr-doctor home="package":
+    NEKOTUI_CTR_HOME={{home}} {{ctr}} nekotui dns doctor
 
 # The exits, the image and the carrier. Prints the digests the image was built from, because "the
 # container runs a different engine than the host compiled for" is otherwise undebuggable.

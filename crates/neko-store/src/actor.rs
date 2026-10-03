@@ -8,7 +8,8 @@ use crate::{
         rule_kind_from_db, rule_kind_to_db,
     },
     runtime_journal::{
-        RuntimePersistedState, RuntimeSlotPersistedState, SystemProxyPersistedState,
+        DnsPersistedState, RuntimePersistedState, RuntimeSlotPersistedState,
+        SystemProxyPersistedState,
     },
     zapret::{
         ZAPRET_SUMMARY_COLUMNS, asset_kind_to_db, asset_source_to_db, clear_groups_to_db,
@@ -261,6 +262,11 @@ enum DbMsg {
     LoadSystemProxyJournal(Reply<SystemProxyPersistedState>),
     SaveSystemProxyJournal {
         state: SystemProxyPersistedState,
+        reply: Reply<()>,
+    },
+    LoadDnsJournal(Reply<DnsPersistedState>),
+    SaveDnsJournal {
+        state: DnsPersistedState,
         reply: Reply<()>,
     },
     ExplainSummaryQuery {
@@ -934,6 +940,19 @@ impl DbHandle {
         recv(rx).await
     }
 
+    pub async fn load_dns_journal(&self) -> Result<DnsPersistedState, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::LoadDnsJournal(tx)).await?;
+        recv(rx).await
+    }
+
+    pub async fn save_dns_journal(&self, state: DnsPersistedState) -> Result<(), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::SaveDnsJournal { state, reply: tx })
+            .await?;
+        recv(rx).await
+    }
+
     pub async fn explain_summary_query(
         &self,
         group_id: GroupId,
@@ -1365,6 +1384,10 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
         DbMsg::LoadSystemProxyJournal(reply) => send_reply(reply, load_system_proxy_journal(conn)),
         DbMsg::SaveSystemProxyJournal { state, reply } => {
             send_reply(reply, save_system_proxy_journal(conn, &state));
+        }
+        DbMsg::LoadDnsJournal(reply) => send_reply(reply, load_dns_journal(conn)),
+        DbMsg::SaveDnsJournal { state, reply } => {
+            send_reply(reply, save_dns_journal(conn, &state));
         }
         DbMsg::ExplainSummaryQuery { group_id, reply } => {
             send_reply(reply, explain_summary_query(conn, group_id));
@@ -3462,6 +3485,17 @@ fn save_system_proxy_journal(
     state: &SystemProxyPersistedState,
 ) -> Result<(), PublicError> {
     conn.execute("UPDATE system_proxy_journal SET generation=?1,backend=?2,enabled_by_us=?3,snapshot_json=?4,applied_state_json=?5,ownership_fingerprint=?6,status=?7,updated_at=?8 WHERE id=1",params![i64::try_from(state.generation).unwrap_or(i64::MAX),state.backend,i64::from(state.enabled_by_us),state.snapshot_json,state.applied_state_json,state.ownership_fingerprint,state.status,now_ms()]).map_err(db_error)?;
+    Ok(())
+}
+
+fn load_dns_journal(conn: &Connection) -> Result<DnsPersistedState, PublicError> {
+    conn.query_row("SELECT generation,intent,backend,enabled_by_us,snapshot_json,applied_state_json,upstreams_json,last_incident_json,status FROM dns_journal WHERE id=1",[],|row|Ok(DnsPersistedState{
+        generation:u64::try_from(row.get::<_,i64>(0)?).unwrap_or_default(),intent:row.get::<_,i64>(1)?!=0,backend:row.get(2)?,enabled_by_us:row.get::<_,i64>(3)?!=0,snapshot_json:row.get(4)?,applied_state_json:row.get(5)?,upstreams_json:row.get(6)?,last_incident_json:row.get(7)?,status:row.get(8)?
+    })).map_err(db_error)
+}
+
+fn save_dns_journal(conn: &Connection, state: &DnsPersistedState) -> Result<(), PublicError> {
+    conn.execute("UPDATE dns_journal SET generation=?1,intent=?2,backend=?3,enabled_by_us=?4,snapshot_json=?5,applied_state_json=?6,upstreams_json=?7,last_incident_json=?8,status=?9,updated_at=?10 WHERE id=1",params![i64::try_from(state.generation).unwrap_or(i64::MAX),i64::from(state.intent),state.backend,i64::from(state.enabled_by_us),state.snapshot_json,state.applied_state_json,state.upstreams_json,state.last_incident_json,state.status,now_ms()]).map_err(db_error)?;
     Ok(())
 }
 

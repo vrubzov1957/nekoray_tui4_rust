@@ -169,6 +169,17 @@ enum PlaneIntent {
     },
     /// Flip TUN.
     TunToggle,
+    /// Run the resolver's enable transaction (§D7): preflight → engine → canary → apply → verify.
+    ///
+    /// It rides the same pending-work mechanism as the packet planes even though the resolver is
+    /// **not** a plane — it owns no SOCKS channel and is not a `RuntimeSlot` (see
+    /// `neko_domain::dns`). What it shares is the shape: a control action that takes seconds, must
+    /// not run on the render thread, and must refuse a second press while it is in flight, because
+    /// the transaction's first step reads the system resolver's current value and applying twice
+    /// would snapshot the change the first run just made.
+    DnsEnable,
+    /// Run the resolver's disable transaction: put the system resolver back, then stop the engine.
+    DnsDisable,
 }
 
 /// What to say once a transition lands.
@@ -187,6 +198,44 @@ enum PlaneMessage {
     /// the user can act on, and "zapret enabled" would describe a state where nothing is steering —
     /// which is the exact confusion this whole track exists to remove.
     ZapretArmed,
+    /// The resolver's transaction finished. The direction is carried rather than read back, because
+    /// the flash has to name the *outcome the transaction reached*, which for an enable may be the
+    /// honest "engine is up but your system resolver was not changed" — a `bool` could not say that.
+    Dns {
+        outcome: DnsFlash,
+    },
+}
+
+/// What an enable or disable transaction actually reached, for the flash line.
+///
+/// Three cases rather than a `bool` because [`neko_domain::DnsState`] has three ends that are all
+/// *successful* and all mean different things to the user: `On` (their lookups go through us),
+/// `Ready` (the engine answers but their system resolver still points at the provider, so they must
+/// run something else), and `Off` after a disable. Collapsing `Ready` into "enabled" would be the
+/// claim ADR-0037 forbids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DnsFlash {
+    /// The system resolver now points at the engine and the canary passed.
+    On,
+    /// The engine answers but the system resolver was not touched — an unsupported backend, or a
+    /// declined elevation prompt. The user is told what to run instead.
+    Ready,
+    /// The system resolver was put back and the engine stopped.
+    Off,
+}
+
+impl DnsFlash {
+    /// The flash for a finished transaction, read off the state the transaction produced.
+    ///
+    /// The state, not the intent: an `enable` that ended at `Ready` must not flash "enabled", and a
+    /// `disable` of something we did not own ends at `Off` whether or not there was anything to undo.
+    fn of(state: neko_domain::DnsState) -> Self {
+        match state {
+            neko_domain::DnsState::On => Self::On,
+            neko_domain::DnsState::Ready => Self::Ready,
+            _ => Self::Off,
+        }
+    }
 }
 
 /// What a finished plane transition hands back to the render thread.
@@ -205,6 +254,12 @@ struct PlaneOutcome {
     /// enable that left the list stale would have the user open the window and read the state from
     /// before their own keystroke.
     exits: Option<neko_control::ZapretExitStatus>,
+    /// The resolver's state *after* the transition, when it could have changed it.
+    ///
+    /// A whole snapshot rather than the state alone, so the header's button, its message and the
+    /// modal that explains a failure are all written from the one value the transaction produced —
+    /// the same convergence the three zapret surfaces get from this one struct.
+    dns: Option<neko_domain::DnsSnapshot>,
     message: PlaneMessage,
 }
 
@@ -494,6 +549,7 @@ fn is_backend_action(action: Action) -> bool {
             | Action::SystemProxy
             | Action::Tun
             | Action::Zapret
+            | Action::Dns
             | Action::Service
             | Action::Engine
             | Action::Autostart
@@ -677,6 +733,11 @@ fn request_plane(
         PlaneIntent::ZapretArm => "checking the container-router subsystem…",
         PlaneIntent::ZapretOn { .. } => "starting the zapret raw tier…",
         PlaneIntent::TunToggle => "switching TUN…",
+        // The enable transaction starts a container, waits for it to answer, sweeps upstreams and
+        // runs two canaries, so its wait is the longest of the five and the notice says what it is
+        // waiting on rather than leaving the user to guess from a frozen button.
+        PlaneIntent::DnsEnable => "starting the DNS resolver and verifying it answers…",
+        PlaneIntent::DnsDisable => "restoring the system resolver…",
     };
     let client = client.clone();
     let handle = rt.spawn(async move { run_plane_intent(&client, intent).await });
@@ -705,6 +766,7 @@ async fn run_plane_intent(
                 // `disable` tears the exits down too (ADR-0044), so the list this window shows has
                 // just changed and re-reading it is part of finishing the transition.
                 exits: client.zapret_exits().await.ok(),
+                dns: None,
                 message: PlaneMessage::Zapret { enabled: false },
             })
         }
@@ -719,6 +781,7 @@ async fn run_plane_intent(
                 // `m` window shows, and throwing it away would have the window read it again.
                 catalog: None,
                 exits: Some(outcome.status),
+                dns: None,
                 message: PlaneMessage::ZapretArmed,
             })
         }
@@ -729,6 +792,7 @@ async fn run_plane_intent(
                 zapret: Some(outcome.snapshot),
                 catalog: client.zapret_catalog().await.ok(),
                 exits: client.zapret_exits().await.ok(),
+                dns: None,
                 message: PlaneMessage::Zapret { enabled: true },
             })
         }
@@ -737,8 +801,41 @@ async fn run_plane_intent(
             zapret: None,
             catalog: None,
             exits: None,
+            dns: None,
             message: PlaneMessage::Tun,
         }),
+        // The resolver's two directions. Each is **one** call that returns the state the transaction
+        // reached, so unlike the zapret arms there is no follow-up read: `enable_dns`/`disable_dns`
+        // already answer with the whole snapshot, and re-reading `status()` afterwards could only
+        // disagree with the transaction that just ran.
+        PlaneIntent::DnsEnable => {
+            let dns = client.enable_dns().await?;
+            let message = PlaneMessage::Dns {
+                outcome: DnsFlash::of(dns.state),
+            };
+            Ok(PlaneOutcome {
+                runtime: None,
+                zapret: None,
+                catalog: None,
+                exits: None,
+                dns: Some(dns),
+                message,
+            })
+        }
+        PlaneIntent::DnsDisable => {
+            let dns = client.disable_dns().await?;
+            let message = PlaneMessage::Dns {
+                outcome: DnsFlash::of(dns.state),
+            };
+            Ok(PlaneOutcome {
+                runtime: None,
+                zapret: None,
+                catalog: None,
+                exits: None,
+                dns: Some(dns),
+                message,
+            })
+        }
     }
 }
 
@@ -783,25 +880,67 @@ fn apply_pending_plane(
         // so this is also what clears the strikes after a router that came back.
         state.record_router_probe(crate::state::RouterProbe::Answered(exits));
     }
+    if let Some(dns) = outcome.dns {
+        // Written through the one funnel, verbatim: the transaction that just ran is the authority on
+        // what the resolver's state is, and a TUI that adjusted it here would be painting a state it
+        // invented (ADR-0037).
+        state.set_dns(dns);
+    }
     // "TUN enabled" versus "TUN disabled" is a question about the runtime that just landed, not
     // about the intent, so it is answered here rather than in the task.
-    let flash = match outcome.message {
+    let flash: String = match outcome.message {
         PlaneMessage::Tun => {
             if state.tun_active() {
-                "TUN enabled"
+                "TUN enabled".to_owned()
             } else {
-                "TUN disabled"
+                "TUN disabled".to_owned()
             }
         }
-        PlaneMessage::Zapret { enabled: true } => "zapret enabled",
-        PlaneMessage::Zapret { enabled: false } => "zapret disabled",
+        PlaneMessage::Zapret { enabled: true } => "zapret enabled".to_owned(),
+        PlaneMessage::Zapret { enabled: false } => "zapret disabled".to_owned(),
         // The armed flash names the next action rather than the state, because "armed" is not a word
         // the user has been taught and the thing they will want to do next is start a strategy.
         PlaneMessage::ZapretArmed => {
-            "zapret armed · container router ready · `+` on a strategy starts its exit"
+            "zapret armed · container router ready · `+` on a strategy starts its exit".to_owned()
         }
+        // Three endings, and the middle one is why this is not a `bool`: a transaction can *succeed*
+        // and still leave the system resolver untouched, and calling that "enabled" would send a user
+        // away believing their lookups go through a resolver that never sees them.
+        //
+        // The second clause is the disclosure §D9 requires and the reason ADR-0066 exists: this
+        // subsystem changes **who sees the names**, and nothing about whether DPI sees the traffic.
+        // Saying it here, at the moment the user causes it, is the only place it is a fact about a
+        // change rather than a paragraph in a manual — and a user who read "unblocked" and concluded
+        // "the tunnel is on" would be wrong in a way that matters.
+        PlaneMessage::Dns {
+            outcome: DnsFlash::On,
+        } => format!(
+            "DNS resolver on · the system resolver now points at {} · the encrypted resolver's \
+             operator sees your names now, not your provider",
+            // The address is named rather than spelled out, because it is not one address: where the
+            // container runtime runs on this machine it is `127.0.0.1:53`, and where the runtime is a
+            // virtual machine it is that machine's own (ADR-0071). The snapshot carries the endpoint
+            // the apply actually produced, so this is the one place the user is told where their
+            // lookups now go — and it is told from an observation rather than from a constant.
+            state.dns.endpoint.map_or_else(
+                || "the resolver".to_owned(),
+                |endpoint| endpoint.to_string()
+            )
+        ),
+        // The `Ready` flash names the *backend*, because that is the answer to the only question the
+        // user will have ("why was nothing changed?") — and it must not point at `Z`, which retries
+        // the apply rather than explaining it. The paragraph-length reason is in `i`.
+        PlaneMessage::Dns {
+            outcome: DnsFlash::Ready,
+        } => format!(
+            "DNS engine is up, but the system resolver was not changed (backend: {}) · see `i`",
+            state.dns.backend.as_str()
+        ),
+        PlaneMessage::Dns {
+            outcome: DnsFlash::Off,
+        } => "DNS resolver off · the system resolver was restored".to_owned(),
     };
-    state.set_flash(flash.to_owned());
+    state.set_flash(flash);
 }
 
 /// How often the container router is probed while the tier is on or the strategy list is open.
@@ -954,6 +1093,67 @@ fn apply_pending_router(
 /// never named. A test on the four states is the cheapest way to keep that from coming back.
 fn zapret_toggle_stops(state: &UiState) -> bool {
     state.zapret_enabled() || state.zapret_plane_held()
+}
+
+/// Whether `Z` should turn the resolver **off** rather than on.
+///
+/// The mirror of [`zapret_toggle_stops`], and it reads one predicate rather than two: the resolver has
+/// no separate "plane held" notion, because its state *is* the transaction's outcome — a transaction
+/// in flight shows `Busy`, and [`PendingWork::plane_in_flight`] refuses the second press before this
+/// is consulted at all.
+///
+/// [`neko_domain::DnsState::is_engaged`] covers `On` **and** `Degraded`, so a resolver that is applied
+/// but failing is turned off by the next `Z` rather than re-enabled on top of itself — which is the
+/// only useful direction for the one state the user has to act on. `Ready` is deliberately *not*
+/// engaged: the engine is up but the machine's DNS does not go through it, so the next `Z` retries the
+/// apply rather than trying to undo something that was never done.
+fn dns_toggle_disables(state: &UiState) -> bool {
+    state.dns.state.is_engaged()
+}
+
+/// One line for the `i` modal describing the resolver, in the shape of the lines around it.
+///
+/// Every part is a fact the user can act on, and together they answer the question a colour cannot:
+/// **which** failure this is. The four are the state, the backend that was (or was not) driven, the
+/// upstreams actually in use, and the canary's verdict. The incident, when there is one, is appended
+/// **by name**, because the name is the diagnosis (§D6): `upstream_blocked` is a provider forging
+/// answers and `docker_down` is a daemon that is off, and they are different next steps.
+///
+/// Coverage is printed only when there is one, because `0/0` on a resolver that was never applied
+/// would read as "nothing is covered" rather than as "nothing was attempted".
+fn describe_dns_line(dns: &neko_domain::DnsSnapshot) -> String {
+    let endpoint = dns.endpoint.map_or_else(
+        || "system resolver untouched".to_owned(),
+        |value| value.to_string(),
+    );
+    let upstreams = if dns.upstreams.is_empty() {
+        "none discovered".to_owned()
+    } else {
+        dns.upstreams.join(", ")
+    };
+    let canary = match (dns.checked_at_ms.is_some(), dns.canary_ok) {
+        (true, true) => "pass",
+        (true, false) => "FAIL",
+        (false, _) => "not run",
+    };
+    let coverage = dns.coverage.map_or_else(String::new, |value| {
+        format!(" · coverage {}/{}", value.applied, value.total)
+    });
+    let incident = dns
+        .last_incident
+        .as_ref()
+        .map_or_else(String::new, |value| {
+            format!(
+                " · last incident: {} ({})",
+                value.reason.as_str(),
+                value.detail
+            )
+        });
+    format!(
+        "{:?} · backend {} · {endpoint} · upstreams: {upstreams} · canary {canary}{coverage}{incident}",
+        dns.state,
+        dns.backend.as_str(),
+    )
 }
 
 /// `Enter` on a row of the `Zapret` view: refuse, and name the keys that do work.
@@ -1610,6 +1810,20 @@ fn perform_action(
                 request_plane(client, rt, state, pending, PlaneIntent::ZapretArm);
             }
         }
+        Action::Dns => {
+            // The same refusal as the packet planes, and for the same reason: the enable transaction's
+            // first step *snapshots* the system resolver, so a second press landing before the first
+            // finished would snapshot the change the first one had just made and then treat it as the
+            // value to restore — leaving the machine pointed at a resolver nobody is running.
+            if refuse_while_switching(state, pending) {
+                return Ok(());
+            }
+            if dns_toggle_disables(state) {
+                request_plane(client, rt, state, pending, PlaneIntent::DnsDisable);
+            } else {
+                request_plane(client, rt, state, pending, PlaneIntent::DnsEnable);
+            }
+        }
         Action::Service => {
             let current = rt.block_on(client.service_status())?;
             let supported = current.supported;
@@ -1705,7 +1919,7 @@ fn perform_action(
             let diag = rt.block_on(client.diagnostics())?;
             state.modal = Some(ModalState::Info {
                 body: format!(
-                    "Mode: {:?}\nApp: {}\nAPI: {}.{}\nBackend: {}\nsing-box: {}\nXray: {}\nRuntime: {:?}\nPrimary: {}\nAUX: {}\nTUN: {:?}\nSystem proxy: {:?}\nCatalog: {} rows / rev {}\nDB queue: {}\nEvent seq/replay: {}/{}\nRendered rows last frame: {}",
+                    "Mode: {:?}\nApp: {}\nAPI: {}.{}\nBackend: {}\nsing-box: {}\nXray: {}\nRuntime: {:?}\nPrimary: {}\nAUX: {}\nTUN: {:?}\nSystem proxy: {:?}\nDNS: {}\nCatalog: {} rows / rev {}\nDB queue: {}\nEvent seq/replay: {}/{}\nRendered rows last frame: {}",
                     info.mode,
                     info.app_version,
                     info.api_major,
@@ -1733,6 +1947,12 @@ fn perform_action(
                         neko_domain::RuntimeStatus::Stopped
                     },
                     state.status.system_proxy.status,
+                    // The resolver's own line, and it carries the four facts a user needs to tell
+                    // "the engine is down" apart from "the provider is forging answers": the state,
+                    // the backend that was (or was not) driven, the upstreams actually in use, and the
+                    // canary's verdict. `describe_dns_line` composes it so the `i` modal stays a
+                    // `format!` rather than growing a branch.
+                    describe_dns_line(&state.dns),
                     diag.catalog_size,
                     diag.catalog_revision,
                     diag.db_queue_depth,
@@ -3116,6 +3336,15 @@ fn apply_backend_event(
             state.zapret = snapshot;
             UiInvalidation::Full
         }
+        Event::DnsStateChanged { snapshot } => {
+            // The resolver's own report, pushed rather than polled, for the same reason as the
+            // engine's above: the guard rolls the system resolver back on its own when Docker stops
+            // or the canary starts failing, and a TUI that only learned of a change it had itself
+            // caused would keep painting a lilac `DNS` button over a machine whose names had already
+            // gone back to the provider. Every value the button paints comes from here.
+            state.set_dns(snapshot);
+            UiInvalidation::Full
+        }
         Event::OperationProgress { snapshot } => {
             upsert_operation(state, snapshot);
             UiInvalidation::Full
@@ -3816,6 +4045,102 @@ mod router_probe_tests {
             state.zapret_router_available(),
             Some(false),
             "and the colour still follows the verdict"
+        );
+    }
+}
+
+#[cfg(test)]
+mod dns_gesture_tests {
+    use super::{DnsFlash, describe_dns_line, dns_toggle_disables};
+    use crate::state::{UiState, test_state};
+    use neko_domain::{DnsSnapshot, DnsState};
+
+    /// A state with the resolver in `state`, everything else at its default.
+    fn with_state(state: DnsState) -> UiState {
+        let mut ui = test_state();
+        ui.set_dns(DnsSnapshot {
+            state,
+            ..DnsSnapshot::default()
+        });
+        ui
+    }
+
+    /// `Z` turns the resolver **off** in exactly the two states where the machine's DNS goes through
+    /// us, and on in the other three.
+    ///
+    /// The `Degraded` row is the one worth pinning: it is the only state a user has to act on, and the
+    /// only useful action is to turn it off — a `Z` that re-enabled it would be asking the same
+    /// question of the same broken engine. `Ready` is the other half: the engine is up but nothing was
+    /// applied, so the next `Z` must **retry the apply** rather than try to undo something that never
+    /// happened.
+    #[test]
+    fn the_toggle_turns_off_only_what_is_actually_applied() {
+        for state in [DnsState::On, DnsState::Degraded] {
+            assert!(
+                dns_toggle_disables(&with_state(state)),
+                "{state:?} is applied, so the next Z must take it off"
+            );
+        }
+        for state in [DnsState::Off, DnsState::Busy, DnsState::Ready] {
+            assert!(
+                !dns_toggle_disables(&with_state(state)),
+                "{state:?} is not applied, so the next Z must enable"
+            );
+        }
+    }
+
+    /// The flash names the outcome the transaction **reached**, not the direction that was asked for.
+    ///
+    /// `Ready` is the row that matters: an enable that left the system resolver pointing at the
+    /// provider is a success, and flashing "DNS resolver on" for it would send the user away believing
+    /// their lookups go through a resolver that never sees them — the claim ADR-0037 forbids.
+    #[test]
+    fn the_flash_follows_the_reached_state_not_the_intent() {
+        assert_eq!(DnsFlash::of(DnsState::On), DnsFlash::On);
+        assert_eq!(DnsFlash::of(DnsState::Ready), DnsFlash::Ready);
+        assert_eq!(DnsFlash::of(DnsState::Off), DnsFlash::Off);
+        assert_eq!(DnsFlash::of(DnsState::Busy), DnsFlash::Off);
+        assert_eq!(DnsFlash::of(DnsState::Degraded), DnsFlash::Off);
+    }
+
+    /// The `i` modal's resolver line names the facts a colour cannot, and never prints an empty
+    /// coverage as `0/0`.
+    #[test]
+    fn the_info_line_names_the_diagnosis_and_hides_an_empty_coverage() {
+        let off = describe_dns_line(&DnsSnapshot::default());
+        assert!(off.contains("Off"), "{off}");
+        assert!(off.contains("system resolver untouched"), "{off}");
+        assert!(off.contains("none discovered"), "{off}");
+        assert!(off.contains("canary not run"), "{off}");
+        assert!(
+            !off.contains("coverage"),
+            "nothing was applied, so coverage would read as 'nothing is covered': {off}"
+        );
+
+        let on = describe_dns_line(&DnsSnapshot {
+            state: DnsState::On,
+            endpoint: Some(neko_domain::loopback_endpoint()),
+            upstreams: vec!["tls://1.1.1.1".to_owned()],
+            coverage: Some(neko_domain::DnsCoverage {
+                applied: 2,
+                total: 3,
+            }),
+            canary_ok: true,
+            checked_at_ms: Some(1),
+            last_incident: Some(neko_domain::DnsIncident {
+                reason: neko_domain::DnsIncidentReason::UpstreamBlocked,
+                detail: "the provider forged NXDOMAIN".to_owned(),
+                at_ms: 1,
+            }),
+            ..DnsSnapshot::default()
+        });
+        assert!(on.contains("tls://1.1.1.1"), "{on}");
+        assert!(on.contains("127.0.0.1:53"), "{on}");
+        assert!(on.contains("canary pass"), "{on}");
+        assert!(on.contains("coverage 2/3"), "{on}");
+        assert!(
+            on.contains("upstream_blocked"),
+            "the diagnosis is the name, because that is what the user acts on: {on}"
         );
     }
 }

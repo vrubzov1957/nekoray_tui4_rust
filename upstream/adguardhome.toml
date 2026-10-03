@@ -1,0 +1,37 @@
+# The DNS subsystem's resolver, as a **container image** rather than a per-platform binary
+# (`dns-subsystem-decision-v1.md` §D1). Decision record: `docs/adr/ADR-0066`.
+#
+# Unlike `sing-box.toml`, `xray.toml` and `zapret.toml`, there is no `[target]` table here and there
+# must not be one: those manifests describe an archive whose member is extracted for each
+# architecture, while this one describes an image the *runtime* pulls and resolves itself. A
+# multi-arch index digest already names every architecture's manifest, so repeating a per-target table
+# would be a second copy of a fact the index owns.
+#
+# # Why the digest is the pin and the tag is only a label
+#
+# `version` is what a human reads; `digest` is what the runtime is held to. `docker pull
+# adguard/adguardhome@sha256:…` resolves through the index, so the same pin works on amd64 and arm64,
+# and an upstream that re-tags `v0.107.79` to different content cannot reach a user of this product —
+# which matters more here than for a binary, because the seed config in `neko_runtime::dns::spec`
+# (schema version 34) is written against *this* image's configuration schema.
+#
+# # The two facts recorded here were checked against the registry, not assumed
+#
+# * `v0.107.79` exists and `v0.107.80` does **not** (404) as of 2026-10-03, so the version §D1 names is
+#   the current one and not a typo.
+# * The image's own `CMD` is
+#   `["--no-check-update", "-c", "/opt/adguardhome/conf/AdGuardHome.yaml", "-w", "/opt/adguardhome/work"]`
+#   with `WorkingDir /opt/adguardhome/work` and **no declared `Volumes`**. `neko_runtime::dns::spec`
+#   relies on that command line rather than re-spelling it, which is only sound because the digest
+#   fixes it — see the note in that module.
+#
+# `scripts/verify-static.py` fails if `digest` is absent or is not `sha256:<64 hex>`: an image
+# identified only by a mutable tag is the failure this file exists to prevent.
+version = "v0.107.79"
+image = "adguard/adguardhome"
+digest = "sha256:aba9e3bf0613be3ba3755e1fc311b126e2c24bec25e18b6483894a88283074f0"
+source_repository = "https://github.com/AdguardTeam/AdGuardHome"
+github_repository = "AdguardTeam/AdGuardHome"
+# GPL-3.0, which is why this image is **pulled by the owner and never redistributed by us** — the same
+# licensing posture as ADR-0028/0031, and the reason `install.sh` still acquires nothing of this.
+license = "GPL-3.0"

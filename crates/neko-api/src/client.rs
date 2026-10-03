@@ -7,8 +7,8 @@ use crate::wire::{
 use futures_util::StreamExt;
 use neko_control::AppService;
 use neko_domain::{
-    CatalogSnapshot, ConfigImportResult, DiagnosticsSnapshot, Event, EventEnvelope, GroupId,
-    GroupKind, GroupSummary, ImportApplyResult, ImportPreview, InfoSnapshot, OperationId,
+    CatalogSnapshot, ConfigImportResult, DiagnosticsSnapshot, DnsSnapshot, Event, EventEnvelope,
+    GroupId, GroupKind, GroupSummary, ImportApplyResult, ImportPreview, InfoSnapshot, OperationId,
     OperationSnapshot, Profile, ProfileId, PublicError, RuntimeFlowSummary, RuntimeSnapshot,
     ServerDetails, ServerId, ServiceAction, ServiceSnapshot, SourceKind, StatusSnapshot,
     SystemProxySnapshot, TestOrder, ZapretEngineSnapshot, ZapretStrategyId,
@@ -764,6 +764,61 @@ impl Client {
             Self::Remote(r) => r.request(Method::POST, "/v1/runtime/stop", None).await,
         }
     }
+
+    /// The resolver's state, read on its own rather than out of a status refresh.
+    ///
+    /// `status()` already carries it, and a caller that has just refreshed should use that copy. This
+    /// exists for the callers that want the resolver and nothing else — the CLI's `dns status` and a
+    /// test — so that they do not have to pull a whole `StatusSnapshot` to read one field.
+    pub async fn dns_status(&self) -> Result<DnsSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => Ok(a.dns_status().await),
+            Self::Remote(r) => {
+                let status: StatusSnapshot = r.request(Method::GET, "/v1/status", None).await?;
+                Ok(status.dns)
+            }
+        }
+    }
+
+    /// Turn the resolver on, as a user action (§D7's nine-step transaction).
+    ///
+    /// The transaction is all-or-nothing from the caller's point of view: a failure at or after the
+    /// apply puts the machine back exactly once before the error is returned, so there is no
+    /// half-applied state to clean up here.
+    pub async fn enable_dns(&self) -> Result<DnsSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.enable_dns().await,
+            Self::Remote(r) => {
+                r.request(Method::POST, crate::wire::DNS_ENABLE_PATH, None)
+                    .await
+            }
+        }
+    }
+
+    /// Turn the resolver off, as a user action.
+    pub async fn disable_dns(&self) -> Result<DnsSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.disable_dns().await,
+            Self::Remote(r) => {
+                r.request(Method::POST, crate::wire::DNS_DISABLE_PATH, None)
+                    .await
+            }
+        }
+    }
+
+    /// What `nekotui dns doctor` reports: the runtime, the engine, and both canaries.
+    ///
+    /// Never fails, so it is a plain read on the wire too — there is no error to carry back.
+    pub async fn dns_doctor(&self) -> Result<neko_control::DnsDoctor, PublicError> {
+        match self {
+            Self::Embedded(a) => Ok(a.dns_doctor().await),
+            Self::Remote(r) => {
+                r.request(Method::GET, crate::wire::DNS_DOCTOR_PATH, None)
+                    .await
+            }
+        }
+    }
+
     pub async fn start_latency_current(&self) -> Result<OperationSnapshot, PublicError> {
         self.start_latency_current_from(None, TestOrder::Original)
             .await

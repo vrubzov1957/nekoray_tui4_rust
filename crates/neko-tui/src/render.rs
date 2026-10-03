@@ -226,6 +226,15 @@ enum ControlKind {
     /// proxy mode, and it has a third state the others cannot express — on, with the container router
     /// it needs gone. See [`ZapretControl`].
     Zapret(ZapretControl),
+    /// The DNS resolver toggle (`DNS`). Like [`Self::Zapret`] it carries its own state rather than a
+    /// `bool`, and for a sharper reason: the resolver's five states are already computed by the
+    /// backend into [`neko_domain::DnsState`], so the view maps them to colours and invents nothing.
+    ///
+    /// It takes `DnsState` itself rather than a TUI-local mirror of it, unlike [`ZapretControl`].
+    /// `ZapretControl` exists because the TUI *derives* it from several predicates (enabled, router
+    /// availability, whether anything is steering); there is no such derivation here, so a second
+    /// enum would be a second name for one value — the drift the codebase avoids elsewhere.
+    Dns(neko_domain::DnsState),
 }
 
 impl HeaderMode {
@@ -245,6 +254,23 @@ impl HeaderMode {
                 ZapretControl::Active => (theme::PURPLE, theme::PURPLE),
                 ZapretControl::Lost => (theme::RED, theme::RED),
             },
+            // The resolver's control decides its own colour from the backend's own state, for the
+            // same reason the zapret one does: it is a local service with its own life, not a way of
+            // serving the current proxy mode, so borrowing the header's mode accent would make it
+            // say something about the VPN that it does not mean.
+            //
+            // The three colours that are not `On` are a progress readout, and the two that could be
+            // confused are kept apart deliberately: `Ready` (engine up, system resolver untouched) is
+            // blue like an armed tier, because the machine's DNS is *not* going through us yet;
+            // `Degraded` (applied, canary failing) is amber, because the machine's DNS *is* going
+            // through us and the answers are wrong — the one state a user has to act on.
+            ControlKind::Dns(state) => match state {
+                neko_domain::DnsState::Off => (theme::HEADER_MUTED, theme::HEADER_TEXT),
+                neko_domain::DnsState::Busy => (theme::CYAN, theme::CYAN),
+                neko_domain::DnsState::Ready => (theme::BLUE, theme::BLUE),
+                neko_domain::DnsState::On => (theme::PURPLE, theme::PURPLE),
+                neko_domain::DnsState::Degraded => (theme::YELLOW, theme::YELLOW),
+            },
             ControlKind::Toggle | ControlKind::Status if active => {
                 let accent = self.active_accent(kind);
                 (accent, accent)
@@ -257,8 +283,9 @@ impl HeaderMode {
     /// Colour of an active control. `Service`/`Engine` read as "running" in green on the neutral
     /// gray header, where the header itself has no mode colour; a toggle can only be active while
     /// its own mode owns the header, but keeps a white fallback rather than a gray accent. `Zapret`
-    /// never reaches this: its four states each carry their own pair from `control_style`, because
-    /// it is its own packet plane rather than a way of serving the current one.
+    /// and `Dns` never reach this: each carries its own pair from `control_style`, because neither
+    /// is a way of serving the current mode — the tier is a second packet plane and the resolver is
+    /// a local service.
     fn active_accent(self, kind: ControlKind) -> Color {
         match (self.neutral, kind) {
             (true, ControlKind::Status) => theme::GREEN,
@@ -266,6 +293,9 @@ impl HeaderMode {
             // Unreachable from `control_style`, which answers the zapret arm first; kept so this
             // match stays exhaustive, and purple because that is the "a strategy is steering" colour.
             (_, ControlKind::Zapret(_)) => theme::PURPLE,
+            // Likewise unreachable, and purple for the same reason one level over: it is the resolver's
+            // "on" colour, which is the only state in which this control is ever `active`.
+            (_, ControlKind::Dns(_)) => theme::PURPLE,
             (false, _) => self.accent,
         }
     }
@@ -341,6 +371,7 @@ fn runtime_buttons(
     system_proxy_active: bool,
     tun_active: bool,
     zapret: ZapretControl,
+    dns: neko_domain::DnsState,
     service_installed: bool,
     backend: neko_domain::BackendMode,
 ) -> Vec<(&'static str, String, bool, ControlKind)> {
@@ -357,6 +388,16 @@ fn runtime_buttons(
             "Zapret".to_owned(),
             !matches!(zapret, ZapretControl::Off),
             ControlKind::Zapret(zapret),
+        ),
+        // The resolver sits beside the raw tier, which is where the user asked for it: the two are
+        // the subsystem toggles, and both carry their state in their own colour. `active` is the
+        // `On` predicate — the same one [`UiState::dns_on`] exposes — and the colour comes from the
+        // state itself, so a `Degraded` resolver is amber rather than falsely lit.
+        (
+            "Z",
+            "DNS".to_owned(),
+            matches!(dns, neko_domain::DnsState::On),
+            ControlKind::Dns(dns),
         ),
         (
             "d",
@@ -435,6 +476,7 @@ fn header_line(width: u16, state: &UiState) -> (Line<'static>, Color) {
         state.system_proxy_active(),
         state.tun_active(),
         state.zapret_control(),
+        state.dns.state,
         state.service.installed,
         state.mode,
     );
@@ -1018,14 +1060,21 @@ mod tests {
     /// labels are also asserted by `scripts/verify-static.py`, which greps this file.
     #[test]
     fn runtime_controls_share_one_bracketed_label_shape() {
-        let installed =
-            runtime_buttons(false, false, ZapretControl::Off, true, BackendMode::Daemon);
+        let installed = runtime_buttons(
+            false,
+            false,
+            ZapretControl::Off,
+            neko_domain::DnsState::Off,
+            true,
+            BackendMode::Daemon,
+        );
         assert_eq!(
             labels(&installed),
             [
                 "System SOCKS",
                 "TUN",
                 "Zapret",
+                "DNS",
                 "Service: [installed]",
                 "Engine: [background]"
             ]
@@ -1035,6 +1084,7 @@ mod tests {
             true,
             true,
             ZapretControl::Active,
+            neko_domain::DnsState::On,
             true,
             BackendMode::Embedded,
         );
@@ -1044,6 +1094,7 @@ mod tests {
                 "System SOCKS",
                 "TUN",
                 "Zapret",
+                "DNS",
                 "Service: [installed]",
                 "Engine: [temporary]"
             ]
@@ -1052,6 +1103,10 @@ mod tests {
         assert!(temporary[1].2, "the TUN flag is passed through");
         assert!(temporary[2].2, "an on zapret control is active");
         assert_eq!(temporary[2].0, "z", "the zapret control is bound to z");
+        // The resolver sits immediately after the raw tier, and its key is the *uppercase* one so
+        // the two controls can be shown at once — the pairing the user asked for.
+        assert_eq!(temporary[3].0, "Z", "the DNS control is bound to shift+z");
+        assert!(temporary[3].2, "an on resolver control is active");
     }
 
     /// The zapret control's four colours: blue while armed, purple once a strategy is steering, red
@@ -1105,14 +1160,82 @@ mod tests {
             false,
             false,
             ZapretControl::Off,
+            neko_domain::DnsState::Off,
             false,
             BackendMode::Embedded,
         );
         assert_eq!(
             labels(&absent),
-            ["System SOCKS", "TUN", "Zapret", "Service: [not installed]"]
+            [
+                "System SOCKS",
+                "TUN",
+                "Zapret",
+                "DNS",
+                "Service: [not installed]"
+            ]
         );
         assert!(absent.iter().all(|(key, _, _, _)| *key != "b"));
+    }
+
+    /// The resolver's five states are five distinct colours, and the two that matter most are kept
+    /// apart: `On` is the lilac the user asked for, `Ready` is *not* lilac (the machine's DNS does
+    /// not go through us yet), and `Degraded` is amber rather than either.
+    ///
+    /// This is the regression guard for the one mistake the pairing invites: making the DNS control
+    /// borrow the header's mode accent the way `System SOCKS`/`TUN` do, which would paint a resolver
+    /// that is off the same colour as one that is steering every lookup.
+    #[test]
+    fn the_dns_control_paints_its_five_states_distinctly() {
+        let header = mode(theme::RED, false);
+        assert_eq!(
+            header.control_style(ControlKind::Dns(neko_domain::DnsState::Off), false),
+            (theme::HEADER_MUTED, theme::HEADER_TEXT),
+            "an off resolver is an ordinary option, not a missing feature"
+        );
+        assert_eq!(
+            header.control_style(ControlKind::Dns(neko_domain::DnsState::Busy), false),
+            (theme::CYAN, theme::CYAN),
+            "a transaction in flight reads as work, not as a verdict"
+        );
+        assert_eq!(
+            header.control_style(ControlKind::Dns(neko_domain::DnsState::Ready), true),
+            (theme::BLUE, theme::BLUE),
+            "the engine is up but the system resolver is untouched, so it is not lilac"
+        );
+        assert_eq!(
+            header.control_style(ControlKind::Dns(neko_domain::DnsState::On), true),
+            (theme::PURPLE, theme::PURPLE),
+            "the enabled resolver is lilac, as requested"
+        );
+        assert_eq!(
+            header.control_style(ControlKind::Dns(neko_domain::DnsState::Degraded), true),
+            (theme::YELLOW, theme::YELLOW),
+            "applied but failing is amber — the one state the user has to act on"
+        );
+
+        // And the five colours are **fixed**: the same pair whatever mode owns the header. That is the
+        // property that matters, and it is stronger than "differs from the mode accent" — `Ready` is
+        // deliberately the same blue as the `SYSTEM` mode accent, chosen as the resolver's own
+        // "not through us yet" colour rather than borrowed from the header, so requiring the two to
+        // differ would forbid a coincidence that carries no meaning.
+        for state in [
+            neko_domain::DnsState::Off,
+            neko_domain::DnsState::Busy,
+            neko_domain::DnsState::Ready,
+            neko_domain::DnsState::On,
+            neko_domain::DnsState::Degraded,
+        ] {
+            let expected = mode(theme::RED, true).control_style(ControlKind::Dns(state), true);
+            for accent in [theme::RED, theme::BLUE, theme::GREEN, theme::HEADER_MUTED] {
+                for neutral in [false, true] {
+                    assert_eq!(
+                        mode(accent, neutral).control_style(ControlKind::Dns(state), true),
+                        expected,
+                        "the resolver's {state:?} colour moved with the header's mode"
+                    );
+                }
+            }
+        }
     }
 
     /// An active control borrows the mode accent, so the whole header reads as one mode.

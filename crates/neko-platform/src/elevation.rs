@@ -1549,8 +1549,13 @@ fn start_macos_sudo_keepalive_once() {
 /// [`ErrorCode::InvalidArgument`] when `purpose` is not safe to embed in the askpass script,
 /// [`ErrorCode::TunAuthorizationRequired`] when the authorization is refused, cancelled, or not
 /// allowed by `prompt`, and [`ErrorCode::IoError`] for the askpass file.
+///
+/// `pub(crate)` because the DNS backend is the second subsystem that needs a lease it can spend on
+/// *several* commands: it authorizes once here, then runs each `networksetup` call promptlessly. The
+/// alternative — a second copy of the askpass script — would be a second place for the quoting rule
+/// below to be got wrong.
 #[cfg(target_os = "macos")]
-fn authorize_macos_sudo(
+pub(crate) fn authorize_macos_sudo(
     runtime_dir: &Path,
     purpose: &str,
     prompt: Prompt,
@@ -1572,13 +1577,16 @@ fn authorize_macos_sudo(
         return Ok(());
     }
     if prompt == Prompt::Never {
+        // Spelled with `purpose` rather than with a fixed sentence: the two callers are a container
+        // reconcile and a resolver write, and a refusal that named the wrong one would send the user
+        // looking at the wrong subsystem.
         return Err(PublicError::new(
             ErrorCode::TunAuthorizationRequired,
-            "a live authorization is required to route the container traffic directly",
+            format!("a live authorization is required to {purpose}"),
         )
         .detail(
-            "this is a background reconcile and it does not ask for a password; the next TUN apply \
-             (or `nekotui helper install`) will request the one authorization",
+            "this is a background caller and it does not ask for a password; the next action you \
+             take (or `nekotui helper install`) will request the one authorization",
         ));
     }
     fs::create_dir_all(runtime_dir).map_err(io_error)?;

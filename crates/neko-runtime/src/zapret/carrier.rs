@@ -102,6 +102,15 @@ const CLI_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long `run` may take, including pulling nothing (the image is local by construction).
 const RUN_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// How long [`Carrier::pull`] may take.
+///
+/// Far longer than every other budget here, and it has to be: this is the one command that talks to a
+/// registry over the network rather than to the local daemon. A resolver image is tens of megabytes
+/// and a slow link can legitimately spend minutes on it, so a timeout sized like the others would
+/// report a working pull as a wedged daemon — the exact misdiagnosis the `m` window's damping exists
+/// to avoid, one layer down.
+const PULL_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// How long [`Carrier::run`] waits for the container to expose the mounted bundle.
 ///
 /// The entrypoint installs the rule and starts two processes before it is idle, and `exec` works
@@ -234,6 +243,230 @@ impl ExitRun<'_> {
     }
 }
 
+/// The transport a published port speaks.
+///
+/// Spelled out rather than implied, because docker's `-p` defaults to TCP: `-p 127.0.0.1:53:53` and
+/// `-p 127.0.0.1:53:53/udp` are two different mappings, and a resolver that has only the first is
+/// unreachable for the UDP query every stub resolver sends first — a failure that looks like "the
+/// resolver is down" rather than "the UDP half of the mapping was never written".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortProtocol {
+    /// Stream transport, and docker's default.
+    Tcp,
+    /// Datagram transport, which a DNS listener needs as much as the stream one.
+    Udp,
+}
+
+impl PortProtocol {
+    /// The suffix docker's `-p` takes for this transport.
+    ///
+    /// Empty for [`Self::Tcp`] rather than `"/tcp"`, so a rendered mapping is byte-identical to what
+    /// a user would type by hand — the tests compare against that spelling, and an explicit `/tcp`
+    /// would make every assertion in this file read as if it were proving something it is not.
+    #[must_use]
+    pub const fn suffix(self) -> &'static str {
+        match self {
+            Self::Tcp => "",
+            Self::Udp => "/udp",
+        }
+    }
+}
+
+/// One port mapping, with the host side and the container side named separately.
+///
+/// Separate ports rather than one, because they answer different questions: the container's port is
+/// part of the image's contract with us, and the host's is ours to choose. [`ExitRun`] makes the same
+/// split; this type is what lets a caller make it for a container that is not an exit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortPublish {
+    /// The host address the port is published on.
+    ///
+    /// `127.0.0.1` for anything built by [`Self::loopback`]. A resolver published on `0.0.0.0` is an
+    /// open resolver for the whole network, which is why the DNS subsystem refuses a wildcard rather
+    /// than trusting the caller to remember — see [`Self::is_wildcard`].
+    pub host_ip: String,
+    /// The port on the host.
+    pub host_port: u16,
+    /// The port inside the container.
+    pub container_port: u16,
+    /// The transport.
+    pub protocol: PortProtocol,
+}
+
+impl PortPublish {
+    /// A mapping on loopback — the direction only this machine can reach.
+    ///
+    /// The constructor the DNS subsystem uses for the resolver's HTTP interface, and the default
+    /// direction everywhere else in this module: sharing beyond the machine is an act a caller has to
+    /// write out, not one it can arrive at by forgetting a field.
+    #[must_use]
+    pub fn loopback(host_port: u16, container_port: u16, protocol: PortProtocol) -> Self {
+        Self::on_host("127.0.0.1", host_port, container_port, protocol)
+    }
+
+    /// A mapping on a named host address.
+    ///
+    /// The caller names the address, and this type never guesses one. It is a separate constructor
+    /// rather than a field a caller may set so that "share this" is something written down: the DNS
+    /// subsystem is the one caller that does, and it does it because the address it names is the
+    /// container runtime's own and is reachable from nowhere else (ADR-0071).
+    #[must_use]
+    pub fn on_host(
+        host_ip: &str,
+        host_port: u16,
+        container_port: u16,
+        protocol: PortProtocol,
+    ) -> Self {
+        Self {
+            host_ip: host_ip.to_owned(),
+            host_port,
+            container_port,
+            protocol,
+        }
+    }
+
+    /// Whether this mapping is confined to the loopback interface.
+    ///
+    /// Both families, because `::1` is as unreachable from the network as `127.0.0.1` and a check
+    /// that only knew the `IPv4` spelling would report a correct v6-only mapping as exposed.
+    #[must_use]
+    pub fn is_loopback(&self) -> bool {
+        self.host_ip == "127.0.0.1" || self.host_ip == "::1"
+    }
+
+    /// Whether this mapping is published on **every** address the machine has.
+    ///
+    /// The one state no caller may produce: a service on `0.0.0.0` (or `::`) is reachable from the
+    /// local network, and for a resolver that is an open resolver. Compared as the string the field
+    /// is, because docker's `-p` takes the address it was handed and no normalisation on our side
+    /// would change what the daemon binds.
+    #[must_use]
+    pub fn is_wildcard(&self) -> bool {
+        matches!(self.host_ip.as_str(), "0.0.0.0" | "::" | "[::]" | "")
+    }
+
+    /// The value docker's `-p` takes.
+    #[must_use]
+    pub fn render(&self) -> String {
+        format!(
+            "{}:{}:{}{}",
+            self.host_ip,
+            self.host_port,
+            self.container_port,
+            self.protocol.suffix()
+        )
+    }
+}
+
+/// A bind mount: a host path, the path it appears at inside the container, and whether the container
+/// may write it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mount {
+    /// The host path.
+    ///
+    /// Translated by [`Carrier::mount_path`] before it reaches the command line, which is what keeps
+    /// a Windows drive path usable on the WSL2 carrier — a bind mount the daemon cannot resolve is
+    /// an *empty directory* rather than an error, the silent failure this module's docs describe.
+    pub source: PathBuf,
+    /// The absolute path inside the container.
+    pub target: String,
+    /// Whether the container may write the mount.
+    ///
+    /// `false` is the safer direction and the one an exit takes for its bundle; a container that has
+    /// to rewrite a config file it was given (the DNS resolver does) needs `true`, and it is written
+    /// out here rather than assumed so that a read-only mount is never what a caller got by accident.
+    pub read_only: bool,
+}
+
+/// What the runtime does when a container exits on its own.
+///
+/// An enum rather than a `&str`, because the choice that matters here is the *opposite* of the one an
+/// exit makes, and a caller should have to write it down rather than pass a string that could be
+/// spelled wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartPolicy {
+    /// Never restart — what an exit uses, and the runtime's own default.
+    ///
+    /// A crashed exit must be visible as crashed rather than silently resurrected, which is the
+    /// complaint that opened the zapret track (handbook §5.4).
+    No,
+    /// Restart unless the user stopped it — what the DNS container uses.
+    ///
+    /// The two situations are genuinely different: a dead exit means one channel stopped steering,
+    /// while a dead resolver means every name on the machine stops resolving. Visibility, which is
+    /// what `No` buys an exit, comes to the resolver from the guard and the event stream instead.
+    UnlessStopped,
+}
+
+impl RestartPolicy {
+    /// The value docker's `--restart` takes.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::No => "no",
+            Self::UnlessStopped => "unless-stopped",
+        }
+    }
+}
+
+/// What the runtime reports about a container's lifecycle.
+///
+/// Three values rather than a `bool`, because the caller's next move is different for each: a
+/// `Stopped` container is started where it is, an `Absent` one has to be created, and a `Running` one
+/// is left alone. Collapsing the first two into "not running" is what makes a guard recreate a
+/// container it could have simply started — and recreate it with a fresh config, discarding whatever
+/// the resolver had learned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerState {
+    /// No container with this name.
+    Absent,
+    /// It exists and is not running.
+    Stopped,
+    /// It is running.
+    Running,
+}
+
+impl ContainerState {
+    /// Whether the container exists in any form.
+    #[must_use]
+    pub const fn exists(self) -> bool {
+        !matches!(self, Self::Absent)
+    }
+}
+
+/// One container to start, with every choice already made by the caller.
+///
+/// The generic counterpart of [`ExitRun`], and deliberately **not** a generalisation of it: an exit's
+/// spec carries a strategy, a queue and a role because those are what make it an exit, and folding
+/// them into `Option`s here would let an exit be started without them. This type exists for a
+/// container that is *infrastructure* rather than a traffic channel — the DNS resolver — and it stays
+/// thin because the carrier's job is to spell one `docker run`, not to model what is being run.
+#[derive(Debug, Clone)]
+pub struct ContainerRun<'a> {
+    /// The container's name.
+    pub name: String,
+    /// The ports to publish. Empty means a container reachable only from its own netns.
+    pub ports: Vec<PortPublish>,
+    /// The `--label` pairs, which are also how the container is found again.
+    pub labels: Vec<(String, String)>,
+    /// The `--env` pairs.
+    pub env: Vec<(String, String)>,
+    /// The bind mounts.
+    pub mounts: Vec<Mount>,
+    /// The `--cap-add` names. Empty for a container that needs no capability at all.
+    pub caps: Vec<String>,
+    /// The restart policy, or `None` for the runtime's default.
+    pub restart: Option<RestartPolicy>,
+    /// The address the container's own `/etc/resolv.conf` gets, or `None` to let the runtime choose.
+    ///
+    /// `None` is the right value for a resolver container: it does not look names up itself (its
+    /// upstreams are IP literals), and inheriting the host's resolver is precisely the leak a
+    /// resolver container exists to close.
+    pub resolver: Option<&'a str>,
+    /// The command to run, appended after the image name. Empty means the image's own default.
+    pub command: Vec<String>,
+}
+
 impl Carrier {
     /// Find a container runtime, or the refusal that names what to install.
     ///
@@ -325,6 +558,25 @@ impl Carrier {
         self.output(&["image", "inspect", &self.image])
             .await
             .is_ok()
+    }
+
+    /// Fetch `self.image` without starting anything.
+    ///
+    /// A verb of its own rather than leaving the pull to [`Self::run_container`], and the difference is
+    /// the whole point of the preparation tier: `docker run` pulls implicitly, so a "prepare the
+    /// ecosystem" step built on `run` would leave a container **running** — the activation the
+    /// preparation is defined as *not* doing. This asks the daemon for the image and stops there.
+    ///
+    /// The image is the pinned `name@sha256:…` reference, never a tag, so this is also where §D1's
+    /// digest pin becomes true on a real machine rather than only in a constant.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::ExternalProcessFailed`] when the daemon refuses or cannot reach the registry, and
+    /// [`ErrorCode::Timeout`] when it does not finish inside [`PULL_TIMEOUT`].
+    pub async fn pull(&self) -> Result<(), PublicError> {
+        let args = vec!["pull".to_owned(), self.image.clone()];
+        self.output_owned(&args, PULL_TIMEOUT).await.map(|_| ())
     }
 
     /// Every exit this product started, running or not.
@@ -419,6 +671,128 @@ impl Carrier {
             name: spec.name.clone(),
             logs: self.logs(&spec.name).await.unwrap_or_default(),
         })
+    }
+
+    /// Start a container described by `spec`, without the assumptions [`Self::run`] makes for an exit.
+    ///
+    /// The differences are the whole reason there is a second entry point rather than a wider
+    /// [`ExitRun`]:
+    ///
+    /// * **No `rm -f` first.** An exit *is* its name, so replacing a previous one is how a strategy
+    ///   changes on a port; a container that is infrastructure is not, and deleting the previous one
+    ///   unasked would turn "start it" into "restart it" without the caller having said so. A caller
+    ///   that wants replacement calls [`Self::remove`] first.
+    /// * **No capabilities of its own.** [`Self::run`] adds `NET_ADMIN`/`NET_RAW` because a packet
+    ///   filter needs them; this adds only what `spec.caps` names, so a container that needs none
+    ///   gets none — granting a capability "just in case" is how a bonus subsystem becomes a
+    ///   privileged one.
+    /// * **No visibility check.** [`Self::run`] confirms the strategy bundle is readable inside the
+    ///   container because an invisible bundle is a silent empty mount. A caller here is expected to
+    ///   ask the container itself whether it is healthy — the DNS engine polls the resolver's own
+    ///   HTTP endpoint — which is the same check made against the thing that would actually fail,
+    ///   rather than against a proxy for it.
+    ///
+    /// The container id `docker run -d` prints is returned, trimmed: it is what a diagnostic shows
+    /// when a container started but is not behaving.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::ExternalProcessFailed`] when the runtime refuses to start the container, and
+    /// [`ErrorCode::Timeout`] when it does not answer.
+    pub async fn run_container(&self, spec: &ContainerRun<'_>) -> Result<String, PublicError> {
+        let args = self.container_argv(spec);
+        Ok(self
+            .output_owned(&args, RUN_TIMEOUT)
+            .await?
+            .trim()
+            .to_owned())
+    }
+
+    /// The arguments one `docker run` for `spec` becomes.
+    ///
+    /// A pure function of the spec and the carrier, and separate from [`Self::run_container`] for the
+    /// reason every renderer in this workspace is separate from its effect: the mapping from a
+    /// description to a command line is the part that can be wrong in a way nobody notices, and it is
+    /// the part a test can check without a container runtime.
+    fn container_argv(&self, spec: &ContainerRun<'_>) -> Vec<String> {
+        let mut args = vec![
+            "run".to_owned(),
+            "-d".to_owned(),
+            "--name".to_owned(),
+            spec.name.clone(),
+        ];
+        for port in &spec.ports {
+            args.push("-p".to_owned());
+            args.push(port.render());
+        }
+        for (key, value) in &spec.labels {
+            args.push("--label".to_owned());
+            args.push(format!("{key}={value}"));
+        }
+        for (key, value) in &spec.env {
+            args.push("--env".to_owned());
+            args.push(format!("{key}={value}"));
+        }
+        for mount in &spec.mounts {
+            args.push("-v".to_owned());
+            args.push(format!(
+                "{}:{}{}",
+                self.mount_path(&mount.source),
+                mount.target,
+                if mount.read_only { ":ro" } else { "" }
+            ));
+        }
+        for cap in &spec.caps {
+            args.push("--cap-add".to_owned());
+            args.push(cap.clone());
+        }
+        if let Some(policy) = spec.restart {
+            args.push("--restart".to_owned());
+            args.push(policy.as_str().to_owned());
+        }
+        if let Some(resolver) = spec.resolver {
+            args.push("--dns".to_owned());
+            args.push(resolver.to_owned());
+        }
+        args.push(self.image.clone());
+        args.extend(spec.command.iter().cloned());
+        args
+    }
+
+    /// Start an existing container that is not running.
+    ///
+    /// The one operation a guard needs and an exit never does: an exit is removed and recreated when
+    /// its strategy changes, while a resolver container that the runtime stopped — because the daemon
+    /// restarted, or the machine woke — is the same container with the same published port, and
+    /// starting it is cheaper and less disruptive than replacing it.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::ExternalProcessFailed`] when there is no such container or the runtime refuses.
+    pub async fn start(&self, name: &str) -> Result<(), PublicError> {
+        self.output(&["start", name]).await.map(|_| ())
+    }
+
+    /// What the runtime says about the container's lifecycle.
+    ///
+    /// One `inspect` rather than an existence test plus a running test, because the caller's next move
+    /// depends on all three answers and asking twice can see two different states: a container that
+    /// was stopped between the calls would be reported as absent and started a second time.
+    ///
+    /// [`ContainerState::Absent`] is also what a **daemon that is not answering** produces, because
+    /// `docker inspect` fails the same way for both and the runtime's error text is not a contract.
+    /// A caller that has to tell them apart asks [`Self::daemon_answers`] first — the same split
+    /// [`Self::image_present`] already relies on.
+    #[must_use]
+    pub async fn state(&self, name: &str) -> ContainerState {
+        match self
+            .output(&["inspect", "--format", "{{.State.Status}}", name])
+            .await
+        {
+            Ok(out) if out.trim() == "running" => ContainerState::Running,
+            Ok(_) => ContainerState::Stopped,
+            Err(_) => ContainerState::Absent,
+        }
     }
 
     /// Stop and remove an exit.
@@ -722,6 +1096,22 @@ pub fn bundle_dir(exits_root: &Path, host_port: u16) -> PathBuf {
     exits_root.join(host_port.to_string())
 }
 
+/// A carrier that *describes* an image without having found a runtime.
+///
+/// Test-only, and only for the tests that need to describe a container rather than run one: every
+/// production path goes through [`Carrier::detect`], and a carrier built without detection is one
+/// that was never checked to exist. Nothing reachable through this constructor runs a command.
+#[cfg(test)]
+impl Carrier {
+    pub(crate) fn described_for_tests(image: &str) -> Self {
+        Self {
+            cli: "docker".to_owned(),
+            image: image.to_owned(),
+            wsl: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -912,5 +1302,136 @@ mod tests {
         );
         // A message with spaces and punctuation is not a name.
         assert!(decode_wsl_names(b"WSL_E_DISTRO_NOT_FOUND: something").is_empty());
+    }
+
+    #[test]
+    fn a_published_port_names_its_transport_and_confines_itself_to_loopback() {
+        // The transport is written out rather than implied: docker's `-p` defaults to TCP, so a UDP
+        // mapping that forgot the suffix would leave a resolver that answers over TCP and never
+        // receives the UDP query every stub resolver sends first — a failure that reads as "the
+        // resolver is down".
+        assert_eq!(
+            PortPublish::loopback(53, 53, PortProtocol::Udp).render(),
+            "127.0.0.1:53:53/udp"
+        );
+        assert_eq!(
+            PortPublish::loopback(53, 53, PortProtocol::Tcp).render(),
+            "127.0.0.1:53:53"
+        );
+        // The host port and the container port are separate choices, which is the whole reason the
+        // type carries both.
+        assert_eq!(
+            PortPublish::loopback(35353, 53, PortProtocol::Udp).render(),
+            "127.0.0.1:35353:53/udp"
+        );
+        assert!(PortPublish::loopback(53, 53, PortProtocol::Udp).is_loopback());
+        // Both families: a `::1`-only mapping is as unreachable from the network as a `127.0.0.1`
+        // one, and a check that knew only the IPv4 spelling would call it exposed.
+        let mut v6 = PortPublish::loopback(53, 53, PortProtocol::Udp);
+        v6.host_ip = "::1".to_owned();
+        assert!(v6.is_loopback());
+        let mut exposed = PortPublish::loopback(53, 53, PortProtocol::Udp);
+        exposed.host_ip = "0.0.0.0".to_owned();
+        assert!(!exposed.is_loopback());
+    }
+
+    #[test]
+    fn a_container_run_writes_every_choice_and_grants_nothing_it_was_not_given() {
+        // The reason a second entry point exists rather than a wider `ExitRun`: this one adds no
+        // capability of its own. `run` hands an exit `NET_ADMIN`/`NET_RAW`; a container described
+        // here gets exactly what its spec names, which for a resolver is nothing.
+        let carrier = Carrier {
+            cli: "docker".to_owned(),
+            image: "adguard/adguardhome:v0.107.79".to_owned(),
+            wsl: None,
+        };
+        let spec = ContainerRun {
+            name: "nekotui-dns".to_owned(),
+            ports: vec![
+                PortPublish::loopback(53, 53, PortProtocol::Udp),
+                PortPublish::loopback(53, 53, PortProtocol::Tcp),
+                PortPublish::loopback(3000, 3000, PortProtocol::Tcp),
+            ],
+            labels: vec![("nekotui.dns".to_owned(), "1".to_owned())],
+            env: vec![("TZ".to_owned(), "UTC".to_owned())],
+            mounts: vec![Mount {
+                source: PathBuf::from("/state/dns/conf"),
+                target: "/opt/adguardhome/conf".to_owned(),
+                read_only: false,
+            }],
+            caps: Vec::new(),
+            restart: Some(RestartPolicy::UnlessStopped),
+            resolver: None,
+            command: vec!["--no-check-update".to_owned()],
+        };
+        let line = carrier.container_argv(&spec).join(" ");
+        assert!(line.starts_with("run -d --name nekotui-dns"), "{line}");
+        // Both halves of the 53 mapping, because either one alone is a resolver that half works.
+        assert!(line.contains("-p 127.0.0.1:53:53/udp"), "{line}");
+        assert!(line.contains("-p 127.0.0.1:53:53 "), "{line}");
+        assert!(line.contains("-p 127.0.0.1:3000:3000"), "{line}");
+        assert!(line.contains("--label nekotui.dns=1"), "{line}");
+        assert!(line.contains("--env TZ=UTC"), "{line}");
+        // A writable mount writes no `:ro`, which is what lets the resolver rewrite the config it was
+        // handed — the opposite of the exit's read-only bundle, and the reason the flag is explicit.
+        assert!(
+            line.contains("-v /state/dns/conf:/opt/adguardhome/conf "),
+            "{line}"
+        );
+        assert!(!line.contains(":ro"), "{line}");
+        assert!(line.contains("--restart unless-stopped"), "{line}");
+        // No capability at all, and no `--dns`: a resolver container must not inherit the host's
+        // resolver, since closing that leak is the reason it exists.
+        assert!(!line.contains("--cap-add"), "{line}");
+        assert!(!line.contains("--dns"), "{line}");
+        // The image is the last thing before the command, so the command belongs to the image rather
+        // than being read as an argument of the runtime.
+        assert!(
+            line.ends_with("adguard/adguardhome:v0.107.79 --no-check-update"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_read_only_mount_is_marked_and_an_explicit_resolver_is_written_verbatim() {
+        let carrier = Carrier {
+            cli: "docker".to_owned(),
+            image: "img".to_owned(),
+            wsl: None,
+        };
+        let spec = ContainerRun {
+            name: "c".to_owned(),
+            ports: Vec::new(),
+            labels: Vec::new(),
+            env: Vec::new(),
+            mounts: vec![Mount {
+                source: PathBuf::from("/a"),
+                target: "/b".to_owned(),
+                read_only: true,
+            }],
+            caps: vec!["NET_RAW".to_owned()],
+            // `None` is the runtime's default, and it is *not* written as `--restart no`: a caller
+            // that made no choice should not have one made for it on the command line.
+            restart: None,
+            resolver: Some("1.1.1.1"),
+            command: Vec::new(),
+        };
+        let line = carrier.container_argv(&spec).join(" ");
+        assert!(line.contains("-v /a:/b:ro"), "{line}");
+        // The resolver is the spec's, verbatim — the exit path depends on the same property, which is
+        // what keeps a container's resolver from ever being "whatever the host happens to have".
+        assert!(line.contains("--dns 1.1.1.1"), "{line}");
+        assert!(line.contains("--cap-add NET_RAW"), "{line}");
+        assert!(!line.contains("--restart"), "{line}");
+        // An empty command leaves the image's own default in place.
+        assert!(line.ends_with("img"), "{line}");
+    }
+
+    #[test]
+    fn the_restart_policies_are_the_two_the_module_uses() {
+        // An exit must never be resurrected silently (`no`), and a resolver must be (`unless-stopped`).
+        // Two spellings, because the runtime's vocabulary is what reaches the command line.
+        assert_eq!(RestartPolicy::No.as_str(), "no");
+        assert_eq!(RestartPolicy::UnlessStopped.as_str(), "unless-stopped");
     }
 }

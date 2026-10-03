@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The DNS resolver's boot guard: one pass at load, then it exits.
+
+  It is a LaunchAgent rather than a LaunchDaemon, and that is forced rather than chosen: the pass
+  reads the run's database and the mirror file of the resolver setting that was applied, and those
+  live in the user's own home. A root daemon would open another user's home — or none — and would
+  roll back a snapshot it cannot read. So the guard shares `app.nekotui.nekotuid`'s scope, and the
+  privilege its writes need comes from the setuid helper (ADR-0056) rather than from running as root.
+
+  The consequence, stated rather than hidden: this fires at **login**, not at kernel boot, so on
+  macOS a resolver that was applied and then rebooted stays pointed at 127.0.0.1:53 until a session
+  exists. Linux has no such window because `resolvectl`'s settings are runtime state and do not
+  survive a reboot at all; there the unit covers the other case — a container that stopped.
+
+  No `KeepAlive`, deliberately, and it is the one structural difference from the daemon's plist
+  beside this file: a one-shot that failed must not be restarted forever. `launchctl print` reports
+  the last exit status, which is non-zero only for `RollbackFailed` — the one outcome that leaves the
+  machine pointed at a resolver that cannot serve.
+-->
+<plist version="1.0"><dict><key>Label</key><string>app.nekotui.dns-guard</string><key>ProgramArguments</key><array><string>@INSTALL_ROOT@/current/nekotui</string><string>dns</string><string>guard</string><string>--once</string></array><key>RunAtLoad</key><true/></dict></plist>

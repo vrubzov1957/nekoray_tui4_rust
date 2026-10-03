@@ -1,13 +1,14 @@
 use crate::{
     auth::require_local_auth,
     wire::{
-        ApplyImport, AuxAction, BulkGroupAction, BulkResult, CreateGroup, DeleteGroup, GroupUris,
-        PreviewImport, ProfileAction, ProfileDraft, RenameGroup, ReorderAction, ReorderGroups,
-        ReplaceRules, ServerAction, SetGroup, StartTest, SystemProxyAction, TestModeWire,
-        TestScopeWire, UpdateGroup, UpdateServerText, ZAPRET_ARM_PATH, ZAPRET_CATALOG_PATH,
-        ZAPRET_DISABLE_PATH, ZAPRET_ENABLE_PATH, ZAPRET_ENGINE_PATH, ZAPRET_EXIT_DOWN_PATH,
-        ZAPRET_EXIT_LAN_PATH, ZAPRET_EXIT_PATH, ZAPRET_TEST_PATH, ZapretEnable, ZapretExitDown,
-        ZapretExitLan, ZapretTestRequest,
+        ApplyImport, AuxAction, BulkGroupAction, BulkResult, CreateGroup, DNS_DISABLE_PATH,
+        DNS_DOCTOR_PATH, DNS_ENABLE_PATH, DeleteGroup, GroupUris, PreviewImport, ProfileAction,
+        ProfileDraft, RenameGroup, ReorderAction, ReorderGroups, ReplaceRules, ServerAction,
+        SetGroup, StartTest, SystemProxyAction, TestModeWire, TestScopeWire, UpdateGroup,
+        UpdateServerText, ZAPRET_ARM_PATH, ZAPRET_CATALOG_PATH, ZAPRET_DISABLE_PATH,
+        ZAPRET_ENABLE_PATH, ZAPRET_ENGINE_PATH, ZAPRET_EXIT_DOWN_PATH, ZAPRET_EXIT_LAN_PATH,
+        ZAPRET_EXIT_PATH, ZAPRET_TEST_PATH, ZapretEnable, ZapretExitDown, ZapretExitLan,
+        ZapretTestRequest,
     },
 };
 use axum::{
@@ -125,6 +126,12 @@ impl ApiServer {
             .route("/v1/runtime/stop", post(stop_runtime))
             .route("/v1/runtime/flows", get(runtime_flows))
             .route("/v1/system-proxy", post(system_proxy))
+            // The resolver. The state is read through `StatusSnapshot`, so what is here is the two
+            // user actions and the diagnostic — see [`crate::wire::DNS_STATUS_PATH`] for why the read
+            // has no route of its own.
+            .route(DNS_ENABLE_PATH, post(dns_enable))
+            .route(DNS_DISABLE_PATH, post(dns_disable))
+            .route(DNS_DOCTOR_PATH, get(dns_doctor))
             .route("/v1/tests", post(start_test))
             .route("/v1/tests/latency-current", post(latency_current))
             .route("/v1/tests/latency-all", post(latency_all))
@@ -480,6 +487,15 @@ async fn system_proxy(
     Json(v): Json<SystemProxyAction>,
 ) -> Result<Json<neko_domain::SystemProxySnapshot>, ApiErr> {
     Ok(Json(s.app.set_system_proxy(v.enabled).await?))
+}
+async fn dns_enable(State(s): State<ApiState>) -> Result<Json<neko_domain::DnsSnapshot>, ApiErr> {
+    Ok(Json(s.app.enable_dns().await?))
+}
+async fn dns_disable(State(s): State<ApiState>) -> Result<Json<neko_domain::DnsSnapshot>, ApiErr> {
+    Ok(Json(s.app.disable_dns().await?))
+}
+async fn dns_doctor(State(s): State<ApiState>) -> Json<neko_control::DnsDoctor> {
+    Json(s.app.dns_doctor().await)
 }
 async fn runtime_flows(
     State(s): State<ApiState>,

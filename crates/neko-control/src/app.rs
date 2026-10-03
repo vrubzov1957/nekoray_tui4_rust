@@ -4,6 +4,7 @@ use crate::{
         BackupServer, BackupSubscription, ConfigBackupV1, RestoreDocument, parse_restore,
     },
     catalog::CatalogHandle,
+    dns::{DnsDoctor, DnsGuardAction, DnsGuardOutcome, DnsService},
     event_hub::EventHub,
     import_registry::ImportRegistry,
     operation_registry::OperationRegistry,
@@ -16,13 +17,13 @@ use crate::{
 use futures_util::{StreamExt, stream};
 use neko_domain::{
     BackendMode, BootstrapSnapshot, CatalogReason, CatalogSnapshot, ConfigImportResult,
-    DesiredRuntime, DiagnosticsSnapshot, ErrorCode, Event, GroupId, GroupKind, GroupSummary,
-    ImportWarning, InfoSnapshot, InstanceId, OperationId, OperationKind, OperationSnapshot,
-    Profile, ProfileId, ProfileMode, PublicError, RuleAction, RuntimeCompatibility,
-    RuntimeConnection, RuntimeFlowSummary, RuntimeSlot, RuntimeSnapshot, RuntimeStatus,
-    ServerDetails, ServerId, ServerPatch, ServiceAction, ServiceSnapshot, SourceKind, SourceMeta,
-    SplitRule, StatusSnapshot, SystemProxySnapshot, SystemProxyStatus, TestOrder,
-    TestProgressSummary, TestStatus, TrafficPoint, TrafficScope, ZapretEngineSnapshot,
+    DesiredRuntime, DiagnosticsSnapshot, DnsSnapshot, ErrorCode, Event, GroupId, GroupKind,
+    GroupSummary, ImportWarning, InfoSnapshot, InstanceId, OperationId, OperationKind,
+    OperationSnapshot, Profile, ProfileId, ProfileMode, PublicError, RuleAction,
+    RuntimeCompatibility, RuntimeConnection, RuntimeFlowSummary, RuntimeSlot, RuntimeSnapshot,
+    RuntimeStatus, ServerDetails, ServerId, ServerPatch, ServiceAction, ServiceSnapshot,
+    SourceKind, SourceMeta, SplitRule, StatusSnapshot, SystemProxySnapshot, SystemProxyStatus,
+    TestOrder, TestProgressSummary, TestStatus, TrafficPoint, TrafficScope, ZapretEngineSnapshot,
     ZapretStrategyId, ZapretStrategySummary,
 };
 use neko_import::{preview_text, source::SourceLimits};
@@ -241,6 +242,32 @@ impl AppService {
                 }
             }
             this.recover_system_proxy_journal().await;
+            // The resolver's own boot pass, and it is the **guard's** pass rather than a bespoke
+            // recovery, because §D8 makes them one rule: roll back a setting we own that the
+            // resolver cannot serve, re-arm one the user asked for and that *can* serve. At this
+            // instant the container is almost never up yet, so the rollback half is what runs — the
+            // mirror file is what makes it immediate, and a later `nekotuid` tick performs the
+            // re-arm once the engine is healthy. Emitting the event is left to the caller for the
+            // reason the pass itself documents: a pass that emitted unconditionally would put an
+            // event on every tick of a five-second loop.
+            if let Ok(outcome) = this.dns_guard_once().await
+                && outcome.action != DnsGuardAction::Idle
+            {
+                this.inner
+                    .events
+                    .log(
+                        "warn",
+                        format!(
+                            "dns boot pass: {}",
+                            outcome
+                                .snapshot
+                                .message
+                                .as_deref()
+                                .unwrap_or("state changed")
+                        ),
+                    )
+                    .await;
+            }
         }
         this.inner
             .events
@@ -282,6 +309,7 @@ impl AppService {
                 "import_preview".into(),
                 "subscriptions".into(),
                 "system_proxy".into(),
+                "dns".into(),
                 "traffic".into(),
                 "bulk_mutations".into(),
             ],
@@ -320,6 +348,7 @@ impl AppService {
         let cat = self.inner.catalog.meta().await;
         let active = self.inner.db.active_profile().await?;
         let proxy = self.system_proxy_status().await;
+        let dns = self.dns_status().await;
         Ok(StatusSnapshot {
             info: self.info(),
             current_group_id: current,
@@ -331,6 +360,7 @@ impl AppService {
             selected_primary_server_id: active.as_ref().and_then(|p| p.selected_server_id),
             runtime: self.inner.runtime.snapshot(),
             system_proxy: proxy,
+            dns,
             operations: self.inner.operations.list().await,
             health_errors: Vec::new(),
         })
@@ -3913,6 +3943,105 @@ impl AppService {
                 }
             }
         });
+    }
+}
+
+/// The resolver (DNS) surface — the decision document's §D7 transaction and §D8 guard.
+///
+/// Built per call from the same three handles everything else uses, exactly like
+/// [`Self::zapret_service`] and for the same reason: they are `Arc` clones, so building the service
+/// costs three refcount bumps, and every piece of its state lives in the database — which is what
+/// lets a CLI, a TUI and the daemon agree about whether the resolver is on. `runtime` is passed
+/// because `doctor` names the runtime plane from it (§D6: the resolver's egress is outside the
+/// tunnel by contract, so "TUN is running" and "the resolver works" are not in tension).
+impl AppService {
+    /// Build the resolver service over this instance's paths, database and runtime.
+    #[must_use]
+    fn dns_service(&self) -> DnsService {
+        DnsService::new(
+            self.inner.cfg.paths.clone(),
+            self.inner.db.clone(),
+            Some(self.inner.runtime.clone()),
+        )
+    }
+
+    /// The resolver's state, for the header and the modal.
+    ///
+    /// Never fails, so it can ride inside `status()` without turning a status refresh into a
+    /// fallible call: [`DnsService::status`] folds a journal that cannot be read into a message
+    /// rather than an error, which is honest — with no journal there is no claim that anything is
+    /// applied.
+    pub async fn dns_status(&self) -> DnsSnapshot {
+        self.dns_service().status().await
+    }
+
+    /// Turn the resolver on, as a user action (§D7's nine-step transaction).
+    ///
+    /// # Errors
+    ///
+    /// Whatever the transaction's failing step reported. A failure at or after the apply puts the
+    /// machine back exactly once before returning, so the caller never has to.
+    pub async fn enable_dns(&self) -> Result<DnsSnapshot, PublicError> {
+        let snapshot = self.dns_service().enable().await?;
+        self.emit_dns(&snapshot).await;
+        Ok(snapshot)
+    }
+
+    /// Turn the resolver off, as a user action.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::PermissionDenied`]/[`ErrorCode::TunAuthorizationRequired`] when the system
+    /// resolver cannot be put back — in which case the engine is deliberately **not** stopped,
+    /// because the machine still points at it.
+    pub async fn disable_dns(&self) -> Result<DnsSnapshot, PublicError> {
+        let snapshot = self.dns_service().disable().await?;
+        self.emit_dns(&snapshot).await;
+        Ok(snapshot)
+    }
+
+    /// One pass of the guard, for the boot path and a periodic tick.
+    ///
+    /// The pass itself never emits — see [`crate::dns::guard`] for why — so the event is raised here,
+    /// and **only on a change**: this runs on a five-second loop, and an event per tick would make the
+    /// TUI redraw the header twelve times a minute to show the same value.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the journal reports, and the restore's own failure when a rollback cannot complete.
+    pub async fn dns_guard_once(&self) -> Result<DnsGuardOutcome, PublicError> {
+        let outcome = self.dns_service().guard_once().await?;
+        if outcome.action != DnsGuardAction::Idle {
+            self.emit_dns(&outcome.snapshot).await;
+        }
+        Ok(outcome)
+    }
+
+    /// What a user runs when the resolver is not doing what they expect.
+    ///
+    /// Never fails: it reports each question §7.6 lists rather than a verdict, because the value of
+    /// the command is telling "the provider is forging answers" apart from "our engine is down".
+    pub async fn dns_doctor(&self) -> DnsDoctor {
+        self.dns_service().doctor().await
+    }
+
+    /// The password the resolver's control interface is protected with, generated on first use.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::IoError`] when it cannot be stored.
+    pub fn dns_password(&self) -> Result<String, PublicError> {
+        self.dns_service().password()
+    }
+
+    /// Publish a resolver state change to every subscriber.
+    async fn emit_dns(&self, snapshot: &DnsSnapshot) {
+        self.inner
+            .events
+            .emit(Event::DnsStateChanged {
+                snapshot: snapshot.clone(),
+            })
+            .await;
     }
 }
 

@@ -303,6 +303,19 @@ mod tests {
         );
     }
 
+    /// Every Windows path becomes a URL the importers can parse, and **on Windows** it converts back
+    /// to the path it came from.
+    ///
+    /// The round trip is asserted only on Windows, and that split is the honest one rather than a way
+    /// to make the test pass: `Url::to_file_path` is *defined* per platform. It reads `C:\…` as a
+    /// drive path on Windows and as an ordinary absolute POSIX path everywhere else, which is exactly
+    /// why the same URL yields `/C:/…` on macOS. Asserting the round trip off Windows would be
+    /// asserting that macOS is Windows.
+    ///
+    /// What *is* platform-independent is the half this module owns: the encoding never produces a URL
+    /// the importers cannot parse at all, and that half runs everywhere — including the two paths
+    /// below (`100% cool.json`, the unicode one) that no other test in this module feeds through
+    /// `Url::parse`.
     #[test]
     fn windows_file_url_round_trips_through_the_importer_parser() {
         for path in [
@@ -314,10 +327,18 @@ mod tests {
         ] {
             let url = url::Url::parse(&windows_file_url(path)).expect("file URL parses");
             assert_eq!(
-                url.to_file_path().expect("file URL converts to a path"),
-                std::path::PathBuf::from(path),
-                "round trip must preserve {path}"
+                url.scheme(),
+                "file",
+                "the scheme is the half the importers rely on: {path}"
             );
+            #[cfg(windows)]
+            {
+                assert_eq!(
+                    url.to_file_path().expect("file URL converts to a path"),
+                    std::path::PathBuf::from(path),
+                    "round trip must preserve {path}"
+                );
+            }
         }
     }
 

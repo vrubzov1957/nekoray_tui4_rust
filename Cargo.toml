@@ -29,6 +29,15 @@ repository = "https://example.invalid/nekotui-rs"
 anyhow = "1.0.100"
 async-stream = "0.3.6"
 axum = { version = "0.8.9", features = ["http1", "json", "tokio"] }
+# The AdGuard Home seed config takes a **bcrypt** hash for its loopback UI/API user and nothing else
+# (`adguard-dns.io/kb/adguard-home/configuration/`: "password: BCrypt-encrypted password"), and the
+# password is generated per install rather than pinned, so the hash cannot be a constant
+# (`ADR-0066`). Pure Rust, no build script, no C. Pinned to `0.17` rather than the newest `0.19`
+# deliberately: `0.17`'s tree reuses `base64`, `crypto-common`, `generic-array` and `getrandom`
+# already in `Cargo.lock` at the *same* versions, so it adds no duplicate crate versions to a graph
+# that `deny.toml` watches (`multiple-versions = "warn"`) — `0.19` would add `base64 0.23`,
+# `crypto-common 0.2` and `hybrid-array` alongside the ones already there.
+bcrypt = "0.17.1"
 base64 = "0.22.1"
 bytes = "1.10.1"
 clap = { version = "4.5.47", features = ["derive"] }

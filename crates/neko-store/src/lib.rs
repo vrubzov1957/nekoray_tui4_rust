@@ -15,5 +15,5 @@ pub use backup::{
 };
 pub use catalog::{SourceImportApplyResult, StoredServer, SubscriptionReplaceResult};
 pub use runtime_journal::{
-    RuntimePersistedState, RuntimeSlotPersistedState, SystemProxyPersistedState,
+    DnsPersistedState, RuntimePersistedState, RuntimeSlotPersistedState, SystemProxyPersistedState,
 };

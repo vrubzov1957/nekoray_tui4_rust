@@ -1,6 +1,7 @@
 ﻿<#
 .SYNOPSIS
-    Bring up the zapret **container exit** ecosystem on Windows: doctor, repair, build, import, status.
+    Bring up the zapret **container exit** ecosystem on Windows: doctor, repair, build, import,
+    dns-setup, status.
 
 .DESCRIPTION
     The Windows half of `scripts/zapret-ctr.sh`, and it exists because the container runtime is not the
@@ -9,11 +10,17 @@
     WSL2 distribution, and neither is reachable the way a Lima VM is. So this file does the same five
     things in the platform's own terms rather than pretending one script can drive both.
 
-    The commands are the POSIX script's, one for one: doctor, repair, build, import, status, shell,
-    nekotui (and help). The last two are the ones that touch a **home**: `import` writes a home's catalog
-    and `nekotui` runs the product in it, and both read `NEKOTUI_CTR_HOME` exactly as the POSIX script
-    does — `package`, `dev`, `ctr` or a directory — because a home named in one script and spelled in the
-    other is how a catalog ends up where nothing reads it.
+    The commands are the POSIX script's, one for one: doctor, repair, build, import, dns-setup, status,
+    shell, nekotui (and help). The three that touch a **home** are `import`, `dns-setup` and `nekotui`:
+    `import` writes a home's catalog, `dns-setup` writes the resolver's seed config, and `nekotui` runs
+    the product in it. All three read `NEKOTUI_CTR_HOME` exactly as the POSIX script does — `package`,
+    `dev`, `ctr` or a directory — because a home named in one script and spelled in the other is how a
+    catalog ends up where nothing reads it.
+
+    `dns-setup` is the second ecosystem, and the one command here that needs **no carrier**: the DNS
+    resolver terminates its own queries and answers from a published loopback port, so the L3
+    requirement that governs every zapret command does not apply to it. It prepares and activates
+    nothing — `just net-ctr-setup` is the recipe that prepares both.
 
     What it deliberately shares with the POSIX script: the image name, the state directory, the build
     context layout, the labels the product reads back, and every `NEKOTUI_CTR_*` variable. The two must
@@ -27,8 +34,8 @@
     `doctor` measures it rather than assuming it, exactly as the POSIX script does.
 
 .PARAMETER Command
-    One of: carrier, doctor, repair, build, import, status, shell, nekotui, help. Defaults to `doctor`.
-    `carrier` starts the native WSL2 `dockerd` every other command then talks to.
+    One of: carrier, doctor, repair, build, import, dns-setup, status, shell, nekotui, help. Defaults to
+    `doctor`. `carrier` starts the native WSL2 `dockerd` every other command then talks to.
 
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/zapret-ctr.ps1 doctor
@@ -1267,6 +1274,62 @@ function Invoke-Status {
 }
 
 # ---------------------------------------------------------------------------------------------
+# dns-setup — the second ecosystem, and the one command here that needs no carrier
+# ---------------------------------------------------------------------------------------------
+
+# Prepare the DNS resolver's ecosystem: the AdGuard Home image the resolver runs in
+# (`dns-subsystem-decision-v1.md` §D1, §D7). The POSIX script's `cmd_dns_setup` is the same command,
+# and the reasoning is written out there; what is Windows-specific is at the end of this comment.
+#
+# It starts **nothing** — not the container, and not the machine's resolver change. That is the `DNS`
+# control in the TUI (shift+Z), and it is the user's decision rather than an installer's. Same contract
+# as the zapret half, for the same reason: a preparation step that also activated would make "which
+# resolver is running" a question answered by a shell script.
+#
+# No `Assert-StateDir`, deliberately. The commands that need a state directory stage a build context in
+# it and write a receipt; this one stages nothing — the image belongs to the daemon and the seed config
+# belongs to the home — so the `package` home, the one the recipes pass, is exactly right here.
+#
+# Best-effort after the carrier resolves: a runtime that is present but not running is the ordinary
+# state of a fresh install, and it must not turn "prepare both" into a failure. The zapret engine the
+# other half installed is unaffected and the resolver is a bonus, so a failed preparation is a
+# `Warn` and this command returns success, with the retry spelled out.
+#
+# Windows-specific, and the reason `Resolve-Carrier` is called even though the resolver needs no L3
+# forwarding: on this platform there can be **two** daemons — Docker Desktop on PATH and a native
+# `dockerd` inside a WSL2 distribution — and the image must be pulled into the one the product will
+# later use. `Resolve-Carrier` is what makes that choice, and `Invoke-Product` exports it, so skipping
+# it would fetch the resolver into a daemon the TUI never asks.
+#
+# The exit code, which is the one thing here that is not the POSIX script's shape: the dispatcher reads
+# `$LASTEXITCODE`, and the product's own failure code is still sitting in it after the warn path — so
+# the success of the *command* is stated explicitly at the end. `$global:` rather than a bare name
+# because an assignment inside a function would otherwise create a local that the dispatcher never
+# sees, and the command would report the product's failure as its own.
+function Invoke-DnsSetup {
+    Resolve-Carrier | Out-Null
+    Write-Home
+    Say ''
+    Say "Preparing the DNS resolver's ecosystem: the pinned image is fetched by digest and the seed"
+    Say 'config is written. Nothing is started, and the machine''s resolver is not touched.'
+    Say ''
+    # Not `-Capture`: this command writes to stderr when it fails, and a captured native stderr is an
+    # ErrorRecord that `$ErrorActionPreference = 'Stop'` turns into a throw — the hazard `Invoke-Native`
+    # exists to avoid. Letting the output through keeps the failure a report instead of an exception.
+    Invoke-Product -Arguments @('dns', 'setup')
+    if ($LASTEXITCODE -eq 0) {
+        Ok "the resolver's ecosystem is ready and not running"
+    } else {
+        Warn "the resolver's ecosystem was not prepared"
+        Say '         This is a bonus subsystem and the zapret engine is unaffected, so this is not a'
+        Say '         failed setup. The usual cause is a container runtime that is installed but not'
+        Say "         running; 'zapret-ctr.ps1 doctor' explains the rest."
+        Say "         Retry with: `$env:NEKOTUI_CTR_HOME='$HomeName'; scripts/zapret-ctr.ps1 dns-setup"
+    }
+    $global:LASTEXITCODE = 0
+}
+
+# ---------------------------------------------------------------------------------------------
 # dispatch
 # ---------------------------------------------------------------------------------------------
 
@@ -1277,6 +1340,10 @@ switch ($Command.ToLowerInvariant()) {
     'repair' { $exit = Invoke-Repair }
     'build' { Invoke-Build }
     'import' { Invoke-Import; $exit = $LASTEXITCODE }
+    # The second ecosystem, prepared and not activated — the same contract as the zapret half, and the
+    # other half of `just net-ctr-setup`. `$LASTEXITCODE` rather than a return value because the
+    # function lets the product's output through, exactly as `import` and `nekotui` do.
+    'dns-setup' { Invoke-DnsSetup; $exit = $LASTEXITCODE }
     'status' { Invoke-Status }
     'shell' { Invoke-Shell; $exit = $LASTEXITCODE }
     'nekotui' { Invoke-Nekotui; $exit = $LASTEXITCODE }
@@ -1284,6 +1351,6 @@ switch ($Command.ToLowerInvariant()) {
     { $_ -in @('export', 'up', 'down') } {
         Die "'$Command' is not this script's business any more: the product owns the exits. Run 'nekotui zapret exit up <strategy>' (or 'exit down --all')"
     }
-    default { Die "unknown command '$Command' (try: carrier, doctor, repair, build, import, status, shell, nekotui)" }
+    default { Die "unknown command '$Command' (try: carrier, doctor, repair, build, import, dns-setup, status, shell, nekotui)" }
 }
 exit $exit

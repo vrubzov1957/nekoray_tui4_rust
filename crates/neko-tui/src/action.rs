@@ -43,6 +43,13 @@ pub enum Action {
     ResetRuntime,
     /// Toggle the zapret raw tier (the `z` control, §4 of `zapret-open-work.md`).
     Zapret,
+    /// Toggle the DNS resolver (the `DNS` control, `dns-subsystem-decision-v1.md` §D7).
+    ///
+    /// Its own key (`shift+z`, not `z`) rather than a modifier on [`Self::Zapret`], because the two
+    /// are different subsystems with different lifetimes: zapret is a second packet plane, the
+    /// resolver is a local service the system resolver is pointed at. Sharing a key would mean the
+    /// header could not show both at once, which is exactly what it has to do.
+    Dns,
     Service,
     Engine,
     Autostart,
@@ -303,6 +310,13 @@ pub const BINDINGS: &[Binding] = &[
         "z",
         "zapret raw tier",
         Action::Zapret,
+        HotkeyContext::Runtime,
+        true
+    ),
+    bind!(
+        "Z",
+        "dns resolver",
+        Action::Dns,
         HotkeyContext::Runtime,
         true
     ),

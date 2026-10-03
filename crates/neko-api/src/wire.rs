@@ -227,6 +227,20 @@ pub struct ZapretExitLan {
     pub lan: bool,
 }
 
+/// The resolver routes, named once — the same discipline as the raw-tier paths above, and for the
+/// same silent failure: a typo on one side yields a `404` that reads like "the daemon does not
+/// support this" rather than like a bug.
+///
+/// The state rides in `StatusSnapshot` (see [`neko_domain::StatusSnapshot::dns`]) rather than having
+/// a `GET` of its own, because the header draws it beside the proxy and the runtime from **one**
+/// snapshot; a separate read would let the three disagree about which moment they describe. What is
+/// here is therefore only the two user actions and the diagnostic — the three things that are not
+/// already in the status refresh.
+pub const DNS_STATUS_PATH: &str = "/v1/dns";
+pub const DNS_ENABLE_PATH: &str = "/v1/dns/enable";
+pub const DNS_DISABLE_PATH: &str = "/v1/dns/disable";
+pub const DNS_DOCTOR_PATH: &str = "/v1/dns/doctor";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,6 +261,31 @@ mod tests {
         ];
         for path in paths {
             assert!(path.starts_with("/v1/zapret/"), "{path}");
+        }
+        let mut sorted = paths.to_vec();
+        sorted.sort_unstable();
+        let before = sorted.len();
+        sorted.dedup();
+        assert_eq!(sorted.len(), before, "a path is registered twice");
+    }
+
+    /// The resolver routes are distinct and namespaced, and the status path is **not** one of the
+    /// actions.
+    ///
+    /// `DNS_STATUS_PATH` is named for symmetry with the other three but is deliberately unused by the
+    /// router — the state rides in `StatusSnapshot`. Pinning it here anyway is the point: if someone
+    /// later registers it, this test still passes, and if someone renames it the client that requests
+    /// it breaks loudly rather than silently reading a `404` as "off".
+    #[test]
+    fn the_dns_routes_are_distinct_and_namespaced() {
+        let paths = [
+            DNS_STATUS_PATH,
+            DNS_ENABLE_PATH,
+            DNS_DISABLE_PATH,
+            DNS_DOCTOR_PATH,
+        ];
+        for path in paths {
+            assert!(path.starts_with("/v1/dns"), "{path}");
         }
         let mut sorted = paths.to_vec();
         sorted.sort_unstable();

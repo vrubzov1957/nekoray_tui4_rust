@@ -22,6 +22,11 @@ toml.workspace = true
 tracing.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
+# Only the DNS subsystem's seed-config generator needs this: it turns the per-install AdGuard Home
+# password into the bcrypt hash the config file requires (`dns::secret`). Nothing on the zapret,
+# sing-box or TUN path touches it.
+bcrypt.workspace = true
+rand.workspace = true
 
 [dev-dependencies]
 # Only the golden test needs the input half: it converts the committed `.bat` fixtures to IR and

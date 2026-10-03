@@ -1,1 +1,34 @@
 msrv = "1.98.0"
+
+# Names `clippy::doc_markdown` would otherwise want in backticks. The lint is right by default, and
+# this list is not a way to silence it: every entry is a spelling its own documentation uses in prose
+# — protocol acronyms, and the names of the systems this workspace talks about. Backticking each
+# occurrence would make a comment about a transport harder to read than the lint makes it correct, and
+# a word added here to silence a genuine typo is how the list stops meaning anything.
+#
+# The list **extends** clippy's own defaults rather than replacing them (`..`, `Rust`, `Tokio`,
+# `macOS`, … stay valid), which is checked rather than assumed: adding it left `neko-store`'s warning
+# count unchanged at 27.
+doc-valid-idents = [
+  # DNS transports and the protocols around them, as the RFCs spell them.
+  "DoH",
+  "DoT",
+  "DoQ",
+  "DNSSEC",
+  # The resolver this subsystem runs, and the two things §D1 compares it against.
+  "AdGuard",
+  "dnscrypt-proxy",
+  "dnsmasq",
+  # Systems named in the surrounding documentation.
+  "sing-box",
+  "dockerd",
+  "systemd",
+  "resolvectl",
+  "networksetup",
+  # Where the pinned artefacts come from. Not code, and not an ordinary word: the lint's own default
+  # list spells other proper nouns this way (`OpenGL`, `PostgreSQL`, `PyPI`), and backticking a
+  # company's name in a sentence about a release tag would be a spelling its documentation does not use.
+  "GitHub",
+  # Deliberately absent: `DNS`, `IP`, `localhost`, `TCP`, `UDP`. Those are ordinary words in this
+  # workspace's prose and the lint is right to want them marked as code where they are code.
+]

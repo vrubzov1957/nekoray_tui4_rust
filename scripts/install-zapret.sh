@@ -20,6 +20,30 @@ set -eu
 # directory; the macOS launchd daemon is installed later, by the first Enable, because upstream's
 # daemon loads its strategy *before* it binds the control socket and would be a job that cannot come
 # up until a strategy exists (ADR-0029, ADR-0031).
+#
+# # The second ecosystem, and why this script prepares it too
+#
+# Since iteration 20 this script also prepares the **DNS resolver** — AdGuard Home in a container
+# (ADR-0066, `dns-subsystem-decision-v1.md`). Both halves follow one rule: *prepare the ecosystem and
+# activate nothing*. A machine that has run this has an engine it can enable and a resolver image it
+# can start, and neither is running.
+#
+# The name is kept rather than changed to something like `install-ecosystems.sh`, and that is a
+# decision: this file is the ADR-0031 **published release asset**, so its name is part of a
+# one-liner that people and scripts already hold. A rename would turn a working instruction into a
+# 404, which is a worse cost than a slightly narrow name.
+#
+# The DNS half is done **by the product**, not here: the script runs the installed
+# `<version>/nekotui dns setup`, which fetches the image by digest, creates the directories the
+# container mounts and writes the seed config. The alternative — pulling the image here — would put a
+# second copy of the digest in this file, and the digest is a decision that lives in
+# `upstream/adguardhome.toml` and `neko-runtime::dns::spec`, checked against each other by
+# `scripts/verify-static.py`. Two pins agree until one of them moves.
+#
+# That half is **best effort and never fatal**, for the reason the decision document gives in its
+# first paragraph: the resolver is a *bonus* subsystem, and nothing may make another subsystem depend
+# on it. A machine with no container runtime can still use the whole product, so a failure here is
+# reported with the command that retries it and does not fail the install. `--no-dns` skips it.
 
 zapret_version="72.13"
 zapret_for_mac_version="0.2.0"
@@ -28,6 +52,7 @@ install_root="${NEKOTUI_INSTALL_ROOT:-}"
 force=0
 uninstall=0
 dry_run=0
+dns=1
 
 usage() {
     cat <<'EOF'
@@ -35,11 +60,16 @@ Usage: install-zapret.sh [options]
   --install-root PATH     NekoTUI application root (normally auto-detected)
   --force                 Reinstall even when the same engine is already in place
   --uninstall             Remove the zapret engine from the active release
+  --no-dns                Skip the DNS resolver's ecosystem (the zapret half only)
   --dry-run               Print what would be downloaded and installed, then stop
   -h, --help              Show this help
 
-The engine is fetched from the copyright holder's release and verified by SHA-256 before it is
-installed. No strategy collection is downloaded: strategies arrive through the application.
+Two ecosystems are prepared and neither is activated: the zapret engine (fetched here from the
+copyright holder's release and verified by SHA-256) and the DNS resolver's container image (fetched
+by the installed product, which is also what writes the seed config). The DNS half needs a container
+runtime and is best effort — a failure is reported and does not fail the install.
+
+No strategy collection is downloaded: strategies arrive through the application.
 EOF
 }
 
@@ -48,6 +78,7 @@ while [ "$#" -gt 0 ]; do
         --install-root) [ "$#" -ge 2 ] || { echo "--install-root requires a value" >&2; exit 2; }; install_root="$2"; shift 2 ;;
         --force) force=1; shift ;;
         --uninstall) uninstall=1; shift ;;
+        --no-dns) dns=0; shift ;;
         --dry-run) dry_run=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -163,6 +194,12 @@ if [ "$uninstall" -eq 1 ]; then
     done
     echo "Removed the zapret engine for $active_version from $engine_dir"
     echo "The macOS launchd daemon, if it was installed, is left in place: remove it from the application."
+    # The resolver's half owns nothing in `$engine_dir`: its image is a container image, global to the
+    # daemon, and its config lives in the application's own directories. Removing an engine must not
+    # silently take the resolver's configuration with it, and there is nothing here that could.
+    echo "The DNS resolver's ecosystem is untouched: its image is global to the container runtime and"
+    echo "its configuration lives in the application's own directories. Turn it off from the TUI first"
+    echo "if it is on, then remove the image with: docker image rm <the digest in upstream/adguardhome.toml>"
     exit 0
 fi
 
@@ -181,6 +218,13 @@ if [ "$dry_run" -eq 1 ]; then
         echo "  $suffix -> $name (sha256 $sha)"
     done
     IFS="$old_ifs"
+    if [ "$dns" -eq 1 ]; then
+        echo
+        echo "would prepare the DNS resolver's ecosystem by running:"
+        echo "  $install_root/versions/$active_version/nekotui dns setup"
+        echo "which fetches the image pinned in upstream/adguardhome.toml by digest, creates the"
+        echo "directories the container mounts and writes the seed config. It starts nothing."
+    fi
     exit 0
 fi
 
@@ -269,3 +313,31 @@ case "$os" in
         echo "The zapretd launchd daemon installs itself on the first strategy you enable."
         ;;
 esac
+
+# ── The DNS resolver's ecosystem, prepared by the product and best effort ────────────────────────
+#
+# Every reason this is the product's job rather than this script's, and every reason a failure here
+# is not fatal, is in the header under "The second ecosystem". In short: one pin, one implementation,
+# and a bonus subsystem that nothing else may depend on.
+#
+# The three ways this can be unable to run are all ordinary states of a machine and none of them is a
+# failed install — an older release with no `dns` command, a missing binary, and no container
+# runtime — so each says what it is and how to retry rather than exiting non-zero.
+if [ "$dns" -eq 1 ]; then
+    echo
+    echo "Preparing the DNS resolver's ecosystem (fetches the pinned image; starts nothing)"
+    nekotui_bin="$install_root/versions/$active_version/nekotui"
+    if [ ! -x "$nekotui_bin" ]; then
+        echo "note: no nekotui binary at $nekotui_bin, so the resolver's ecosystem was not prepared" >&2
+    elif ! "$nekotui_bin" dns --help >/dev/null 2>&1; then
+        echo "note: this NekoTUI release has no 'dns' command, so the resolver's ecosystem was not" >&2
+        echo "      prepared. Update NekoTUI and run 'nekotui dns setup'." >&2
+    elif "$nekotui_bin" dns setup; then
+        echo "The resolver's ecosystem is ready and not running. Turn it on with the DNS control in"
+        echo "the TUI (shift+Z)."
+    else
+        echo "note: the resolver's ecosystem was not prepared. The zapret engine above is installed," >&2
+        echo "      and the resolver is a bonus subsystem, so this is not a failed install." >&2
+        echo "      Retry with: nekotui dns setup   (it needs a running container runtime)" >&2
+    fi
+fi

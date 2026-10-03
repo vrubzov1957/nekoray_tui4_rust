@@ -93,7 +93,8 @@ pub use capture::{
     TABLE as CAPTURE_TABLE, ruleset as capture_ruleset, teardown as capture_teardown,
 };
 pub use carrier::{
-    Carrier, ExitRun, ExitStarted, GUIDANCE as CARRIER_GUIDANCE, LIST_FILTER as CARRIER_FILTER,
+    Carrier, ContainerRun, ContainerState, ExitRun, ExitStarted, GUIDANCE as CARRIER_GUIDANCE,
+    LIST_FILTER as CARRIER_FILTER, Mount, PortProtocol, PortPublish, RestartPolicy,
     bundle_dir as exit_bundle_dir,
 };
 pub use compiler::{

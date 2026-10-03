@@ -164,14 +164,14 @@ impl RunningSlot {
         // Child::start_kill is the portable hard fallback. On Unix, try TERM first without a shell.
         //
         // On Unix the `Helper` variant does not exist ([`SlotProcess`] is `#[cfg(windows)]` for it),
-        // so this destructure is irrefutable there and cannot panic. It is written as a `match` rather
-        // than a `let` so that the reason is visible at the site, and so a future Unix variant makes
-        // this a compile error rather than a runtime panic.
+        // so this is a plain binding rather than a `let … else` with an `unreachable!()` in the else.
+        // That is not a style preference: a `let` with a *refutable* pattern is a compile error, so a
+        // future Unix variant stops the build here. The `let … else` form would have compiled and
+        // turned the same discovery into a panic on a machine nobody is watching — the opposite of
+        // what the else clause was there to say.
         #[cfg(unix)]
         {
-            let SlotProcess::Direct(child) = &mut self.process else {
-                unreachable!("a Unix slot process is always a direct child");
-            };
+            let SlotProcess::Direct(child) = &mut self.process;
             if let Some(expected) = self.process_start_id.as_deref() {
                 match ProcessIdentity::inspect(self.pid)? {
                     Some(current) if current.start_id == expected => {}
@@ -206,9 +206,19 @@ impl RunningSlot {
                 return Ok(());
             }
         }
-        if let SlotProcess::Direct(ref mut child) = self.process {
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        // A `match` rather than an `if let`, for the reason the Unix block above gives in reverse: on
+        // Unix `SlotProcess` has exactly one variant, so `if let` would be an irrefutable pattern with
+        // no else branch — and a second variant would then be silently skipped here instead of failing
+        // to compile. The arm is written out so that neither platform can grow a variant unnoticed.
+        match &mut self.process {
+            SlotProcess::Direct(child) => {
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            }
+            // Unreachable on Windows by construction — a `Helper` slot returned above — and absent on
+            // Unix, where the variant does not exist at all.
+            #[cfg(windows)]
+            SlotProcess::Helper(_) => {}
         }
         self.finish();
         Ok(())

@@ -1,0 +1,21 @@
+[Unit]
+Description=NekoTUI DNS resolver boot guard
+# Before the daemon, deliberately, and the two orders are not equivalent. This unit puts a machine
+# whose resolver points at a container that is gone back the way it was found; `nekotuid` then
+# re-arms it if the user asked for it and the engine is healthy. Reversed, the daemon could re-arm and
+# this unit could then roll back a resolver that is working.
+Before=nekotuid.service
+
+[Service]
+# One pass, and no `Restart=`. The pass is idempotent, so a second attempt does nothing a first one
+# did not; and a rollback that failed — no privilege, a backend that refused — will not succeed by
+# repetition. `systemctl --user status nekotui-dns-guard` is where it is read, and the failure is in
+# the event journal as well.
+#
+# The exit status is meaningful: the pass exits non-zero only for `RollbackFailed`, which is the one
+# outcome where the machine was left pointed at a resolver that cannot serve.
+Type=oneshot
+ExecStart=@INSTALL_ROOT@/current/nekotui dns guard --once
+
+[Install]
+WantedBy=default.target

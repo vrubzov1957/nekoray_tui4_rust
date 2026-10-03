@@ -56,6 +56,7 @@
 #   repair              fix the daemon's own proxy and resolver, and verify it can fetch the base image
 #   build               fetch the carrier's Linux engines and build the image (cached by digest)
 #   import [source]     convert the Flowseal corpus into the home `NEKOTUI_CTR_HOME` names
+#   dns-setup           prepare the DNS resolver's ecosystem — fetch the pinned image, start nothing
 #   status              the carrier, the image, and the exits the **product** is running
 #   shell [name]        a shell inside a running exit, for debugging
 #   nekotui <args…>     run the product in the home `NEKOTUI_CTR_HOME` names
@@ -85,9 +86,12 @@
 #             to be the one those commands read.
 #   <path>    anything else is a directory.
 #
-# Only `import` and `nekotui` use it. The other commands are about the *ecosystem* — the carrier and
-# the image — which has no home: a docker image is global to the daemon, so `build` writes its receipt
-# into this script's own default and nothing about the image belongs to a run.
+# Only `import`, `dns-setup` and `nekotui` use it. The other commands are about the *ecosystem* — the
+# carrier and the image — which has no home: a docker image is global to the daemon, so `build` writes
+# its receipt into this script's own default and nothing about the image belongs to a run. `dns-setup`
+# is the mixed case and worth naming: the **image** it fetches is global like the zapret one, but the
+# seed config it writes is a file in a run, so it takes a home for that half and leaves the other half
+# to the daemon.
 #
 # **The catalog lives beside the database, and that is the whole answer to "where do the strategies
 # go".** The product resolves both from one place — `<data dir>/catalog-v1.sqlite3` and
@@ -1171,6 +1175,72 @@ cmd_carrier() {
     return 0
 }
 
+# ---------------------------------------------------------------------------------------------
+# dns-setup — the second ecosystem, and the one command here that needs no carrier
+# ---------------------------------------------------------------------------------------------
+
+# Prepare the DNS resolver's ecosystem: the AdGuard Home image the resolver runs in
+# (`dns-subsystem-decision-v1.md` §D1, §D7).
+#
+# # Why it is here, in a script named after zapret
+#
+# Because the two ecosystems are prepared the same way and by the same person, and because the second
+# one is a **bonus** subsystem that nothing else may depend on. Keeping it in this script rather than a
+# parallel `dns-ctr.sh` means one place decides what a "home" is and one place knows how to run the
+# product against one — a second script would be a second copy of the table at the top of this file,
+# and the copy that drifts the first time a home is added. The recipe that prepares **both**
+# (`just net-ctr-setup`) is then two calls rather than two vocabularies.
+#
+# # What it does *not* do, and why that is the whole point
+#
+# It starts **nothing**. Not the resolver container, and not the system resolver change — that is the
+# `DNS` control in the TUI (shift+Z), and it is the user's decision rather than an installer's. This is
+# the same contract the zapret half has, for the same reason: a preparation step that also activated
+# would make "which strategy/which resolver is running" a question answered by a shell script.
+#
+# # No `require_state_dir`, deliberately
+#
+# The commands that need a state directory need it because they stage a build context and write a
+# receipt into it. This one does neither: the image it fetches belongs to the **daemon** (global, like
+# the zapret image) and the seed config belongs to the **home** (a run's own file, resolved by the
+# product through `in_home`). So the `package` home — the one the recipes pass by default, and the one
+# `build`/`doctor`/`status` refuse — is exactly the right home for this command.
+#
+# # No carrier check either
+#
+# `doctor` exists because a zapret exit needs a carrier that forwards at L3, and most container
+# runtimes do not (§3 of the carrier verdict). The resolver needs none of that: it terminates its own
+# DNS and answers from a published loopback port, so a userspace-proxying runtime serves it as well as
+# a routed one. Gating this on the carrier would refuse to prepare a resolver on a machine where the
+# resolver would work perfectly — so the only thing checked here is that a runtime exists at all.
+#
+# # Best-effort after that check
+#
+# A runtime that is present but not running is the ordinary state of a fresh macOS install, and it must
+# not turn "prepare both" into a failure: the zapret engine the other half installed is unaffected, and
+# the resolver is a bonus. So a failed preparation is reported as a `warning` and this command returns
+# success — with the retry spelled out, because a warning that does not say what to do next is just a
+# second failure. A runtime that is not installed at all is different and still an error: there is
+# nothing to try, and `find_runtime` already says what to install.
+cmd_dns_setup() {
+    find_runtime
+    describe_home
+    say ""
+    say "Preparing the DNS resolver's ecosystem: the pinned image is fetched by digest and the seed"
+    say "config is written. Nothing is started, and the machine's resolver is not touched."
+    say ""
+    if in_home dns setup; then
+        ok "the resolver's ecosystem is ready and not running"
+        return 0
+    fi
+    warn "the resolver's ecosystem was not prepared"
+    say "         This is a bonus subsystem and the zapret engine is unaffected, so this is not a"
+    say "         failed setup. The usual cause is a container runtime that is installed but not"
+    say "         running (on macOS: 'colima start'); 'zapret-ctr.sh doctor' explains the rest."
+    say "         Retry with: NEKOTUI_CTR_HOME=$home_name sh scripts/zapret-ctr.sh dns-setup"
+    return 0
+}
+
 usage() {
     sed -n '2,/^set -eu/p' "$0" | sed 's/^# \{0,1\}//' | sed '$d'
 }
@@ -1183,6 +1253,9 @@ case "$command" in
     repair) cmd_repair "$@" ;;
     build) cmd_build "$@" ;;
     import) cmd_import "$@" ;;
+    # The second ecosystem, prepared and not activated — the same contract as the zapret half, and the
+    # other half of `just net-ctr-setup`.
+    dns-setup) cmd_dns_setup "$@" ;;
     status) cmd_status "$@" ;;
     shell) cmd_shell "$@" ;;
     # The product, in the home `NEKOTUI_CTR_HOME` names. Not a second implementation of anything: it

@@ -1,5 +1,296 @@
 # Changelog
 
+## Unreleased — iteration 20
+
+- **a bonus DNS subsystem, and nothing else touched** (ADR-0066, ADR-0067, ADR-0068, ADR-0069). An
+  encrypted, IP-literal resolver — AdGuard Home pinned as a container **image by digest** — with a `DNS`
+  control in the header beside `Zapret`, hotkey `Z`, lilac while it is on; its own ecosystem prepared by
+  recipes and by both install scripts, which activate nothing. Store schema 9 → 10, one migration, one
+  table. No upstream version bump. The whole subsystem is additive: it owns no AUX slot, no SOCKS channel
+  and no exit, and it reaches for nothing in `zapret` except `carrier`'s generic container primitives,
+  which were added for it — `ExitRun::run` is untouched.
+  - **what it is, and what it is not** (ADR-0066). The complaint that produced this track is a provider
+    that both blocks the traffic and lies about the names. Zapret and the TUN each unblock part of that,
+    independently; this is a third, orthogonal lever — **the transport of name resolution**. A plaintext
+    query is a document the provider reads and may rewrite, and a forged answer arrives looking correct
+    (`NXDOMAIN` with the authoritative bit set, or an address in a bogon range), which is not a blocked
+    packet but a wrong answer. A resolver reached over TLS or HTTPS cannot be rewritten in flight. The
+    temptation is to call that "unblocking", and a product that says so costs the user real time: a name
+    that resolves correctly still travels through a DPI box, so a user who believes the DNS subsystem is
+    a bypass will conclude that Zapret and the TUN are broken when the page still does not load. So the
+    purpose is stated as a change of **intermediary**: it changes *who sees the names*, and nothing about
+    whether a middlebox sees the traffic. The successful enable says so in as many words — "the encrypted
+    resolver's operator sees your names now, not your provider" — because that is the one instant it is a
+    fact about a change rather than a paragraph in a manual.
+  - **it resolves names; it does not filter them.** `filtering_enabled: false`, and the test that pins it:
+    the promise of a control called "unblock DNS" is that lookups stop being rewritten, not that some of
+    them start being refused. An ad-blocking tier would be a second switch with its own false-positive
+    story ("why does this site not open"), and shipping it under the same button would make the first
+    promise unverifiable. The query log is **in memory only** (`querylog.file_enabled: false`), because a
+    resolver that persists every name a machine looked up is a file worth seizing; safe browsing,
+    parental control and safe search are off, which is the filtering above under other names;
+    `--no-check-update` comes from the image's own pinned `CMD`, so the container cannot reach out on its
+    own behalf. The API and UI bind to **loopback only, with authentication** — a generated password
+    stored as a bcrypt hash in the seed config — because a loopback service without a password is
+    reachable by every process on the machine, and this resolver has a documented history of CSRF-class
+    defects.
+  - **its own container, with its own lifecycle** (ADR-0067). The obvious shape — put the resolver in an
+    existing container exit — is wrong, and the difference is a lifecycle: an exit's life is bound to a
+    **strategy** and to the **AUX pool** (ADR-0059), while a resolver must be up before any strategy is
+    chosen and after every strategy is stopped, and its port is a protocol port the machine's whole
+    resolver configuration points at rather than a channel among channels. Sharing would mean that
+    stopping a strategy breaks DNS, that switching a strategy restarts the resolver inside a container
+    whose mount set is being rewritten around it, and that the AUX eviction rule becomes a rule about
+    name resolution. So `nekotui-dns` is a fixed name, owns no AUX slot, and publishes a fixed port; it
+    can never evict an exit and can never be evicted by one. Two of its container choices are deliberately
+    the **opposite** of an exit's: `--restart unless-stopped` (a dead exit means one channel stopped
+    steering, a dead resolver means every name on the machine stops resolving, and visibility — which is
+    what `--restart no` buys an exit — comes to the resolver from the guard and the event stream
+    instead), and **no capability at all** (no `NET_ADMIN`, no `NET_RAW`: a resolver binds a socket and
+    speaks DNS, it filters no packets). The image's own `CMD` is relied on rather than re-spelled,
+    because re-spelling it would add a second copy of a fact the digest pin already fixes.
+  - **off is a restore before a stop** (ADR-0068). Turning the resolver off changes two things in two
+    places: the machine's resolver configuration, which points at `127.0.0.1:53`, and the container, which
+    is what answers there. Either order is mechanically possible, and that is the trap: stop first and for
+    the length of the interval between the two writes the machine points at a port nothing is listening
+    on, so every name fails — including the names of the proxy server a running tunnel needs in order to
+    come back. That interval is not bounded by anything under this product's control; the restore may need
+    an authorization, may hit a backend that refuses, or may simply be slower than the user expects. The
+    asymmetry settles it: stopping late costs a container for a few milliseconds, stopping early costs an
+    outage whose length nobody chose. So the order is **restore → stop, never the reverse**, and a failed
+    restore deliberately leaves the engine **running** and returns the error — the machine still points at
+    it, so stopping it would be exactly the outage the ordering exists to prevent. The intent is recorded
+    before either write (the guard re-arms from it, so a crash must not leave it saying the user wants a
+    resolver they just asked to stop using), and ownership is cleared **after** the restore succeeds, so a
+    failed restore is not forgotten. A journal with no snapshot is not "nothing to do": it is a journal
+    that cannot be acted on, and inventing a restore would write a resolver configuration this module
+    never observed.
+  - **its egress rides a contract written for one container** (ADR-0069). Pointing the machine's resolver
+    at the container creates a cycle: a name is needed to reach the proxy server, the container answers
+    it, its own upstream queries reach the host's routing table, the TUN holds a `/1` split default route
+    that matches them, the TUN terminates them, and the TUN is the thing that needed the proxy. ADR-0054
+    measured exactly this loop for an exit and ADR-0055 answered it with one contract and three
+    mechanisms; the decision document left "how ADR-0055 expresses the bypass for the **second**
+    container" as an explicit open question for the implementer rather than assuming an answer. The answer,
+    read out of the code, is that **no new mechanism is needed**: `net::container_router_networks`
+    enumerates the host's **interfaces** by name prefix (`docker`, `br-`, `podman`, `cni`, `virbr`,
+    `veth`, `lxcbr`, `bridge`, `vmnet`) and never a container, a label or an image, so both containers —
+    which arrive on the host through the same bridge or the same virtual machine's NAT — are covered by
+    the rule the exit already needed. Filtering that enumeration by label would be a second, worse answer
+    to "which interfaces are a container runtime's": a container started under a different name would
+    silently lose its bypass and read as working. The cost is recorded rather than hidden — with the TUN
+    up, the resolver's queries leave by the **physical** interface, so the provider sees encrypted flows
+    to the resolver's addresses and knows resolution is happening and to whom, while the names stay inside
+    TLS or HTTPS. That is the price of the resolver working in any VPN/TUN state, which is the property
+    the subsystem was asked for; the tunnel tier that would carry the queries is Phase 2 in the decision
+    document.
+  - **the header control, which is what was asked for.** A `DNS` button beside `Zapret`, hotkey **`Z`**
+    (uppercase, deliberately distinct from `z`), and **lilac** while the cacher is on. Five states are
+    painted distinctly rather than collapsed into a boolean, and the two confusable ones are the point:
+    `Ready` — the engine is up and the machine's DNS is **not** going through us — is blue like an armed
+    tier, and `Degraded` — applied, and the canary is failing, so the answers are wrong — is amber. The
+    colour is derived from the **observed state**, never from the intent (ADR-0037/ADR-0052), and the
+    toggle rule is one predicate: `Z` turns it **off** from `On` and `Degraded`, and **retries the apply**
+    from `Ready`, because undoing something that never happened is not an action. The Russian layout's `Я`
+    normalises to `Z`, so the key survives a layout switch, and a test pins all three mappings plus the
+    fact that the two tier keys are case-sensitive. The `i` window gained a resolver line that names the
+    state, the backend, the endpoint, the upstreams, the canary, the coverage and the last incident by
+    name.
+  - **distribution: prepare both ecosystems, activate neither.** `nekotui dns setup|status|guard --once|
+    doctor`; `dns-setup` added to both `zapret-ctr` scripts; `just dns-ctr-setup`, `just dns-ctr-status`,
+    `just dns-ctr-doctor` and **`just net-ctr-setup`** (both ecosystems, composed as dependencies with the
+    home forwarded, so `zapret-ctr-setup`'s three steps stay in one place); and `install-zapret.sh`/`.ps1`
+    — the ADR-0031 published release asset, whose **name is deliberately unchanged**, because a rename
+    would turn a working instruction into a 404 — now prepare both and activate nothing. The DNS half is
+    done **by the product** (`<version>/nekotui dns setup`) rather than by the script, so the image digest
+    has exactly one home and the seed config has one implementation; and it is **best effort and never
+    fatal**, because the resolver is a bonus subsystem and nothing may make another subsystem depend on
+    it. `--no-dns` / `-NoDns` skips it, and an older release with no `dns` command is detected and
+    reported rather than reported as a failed install. Three boot-guard unit templates in `packaging/`
+    run `nekotui dns guard --once`, and the pass exits **non-zero only for `RollbackFailed`** — the one
+    outcome a boot unit with no terminal has to be able to read, and the one that leaves the machine
+    pointed at a resolver that cannot serve.
+  - **the honesty defect found outside the subsystem, and fixed.** A resolver failure can return
+    `ErrorCode::TunAuthorizationRequired` — the helper refused, or no live `sudo -n` lease — and
+    `show_error` rendered that as a modal titled ` TUN authorization ` whose body said that only the TUN
+    sidecar and its helper may elevate. A TUN-titled modal over a resolver failure is exactly the claim
+    ADR-0037 forbids, so both strings were made subject-neutral ("Authorization required", "the same
+    helper for the TUN sidecar and the system resolver"). It is the same mistake as a lit control with
+    nothing behind it, one layer up.
+  - **what is not proven, stated rather than implied.** Nothing in this iteration ran against a container
+    runtime *at the time this was written*: the pinned image was never pulled, the saga's nine steps were exercised only through the
+    `DnsEffects` trait, and §D6's ten TUN toggles were never performed. What *is* checked: `cargo check`
+    clean apart from two pre-existing `neko-runtime` warnings and the pre-existing macOS-only
+    `nekotui-win-helper` failure; `cargo test -p xtask` 16/16 and `cargo test -p nekotui` 10/10; the CLI
+    smoke-tested end to end against a throwaway `NEKOTUI_HOME`; both `zapret-ctr` scripts syntax-checked
+    with the new command exercised in **both** branches; `install-zapret.sh --help` and `--dry-run` run;
+    the launchd plist linted with `plutil`; `just --dry-run net-ctr-setup` shown to forward the home to
+    both halves; and `python3 scripts/verify-static.py` at **104 passed / 1 failed**, where the one
+    failure is the pre-existing environment check that names `dist/` and `target/`. The verifier gained
+    `check_dns_subsystem()` — 31 assertions, including that the two copies of the image digest agree,
+    that every published port names a specific address rather than a wildcard, that the address the
+    machine is pointed at is discovered and threaded rather than a constant, that a health observation
+    spends its budget on more than one question, that an honest empty answer is an answer while an empty
+    answer with no zone behind it is not, that no per-container filter appeared in the bypass, that the
+    restore precedes the stop in the path that restores, and that the eight ADRs exist — and each new
+    assertion was made to **fail** deliberately before it was made to pass.
+- **closed gate G3 with a measurement, and made a canary timeout say which layer failed** (ADR-0070). The
+  DNS subsystem was enabled on a machine that has Colima, and it did not work: the resolver started, its
+  container was healthy, and the TUI reported *"the resolver started but did not answer a DNS query in
+  time — waited 20s on 127.0.0.1:53. Last observation: `example.com/A -> Timeout`"*. That sentence was
+  true and pointed at the wrong thing. Both layers below it were fine and one of them was never asked.
+  - **what was actually wrong, measured rather than reasoned.** `docker exec nekotui-dns nslookup
+    example.com 127.0.0.1` answers with real addresses, so the engine, the seed config and the digest pin
+    were all doing their job — while `lsof -nP -i:53` and `netstat` showed **no listener at all** on the
+    host, for a mapping `docker ps` reported as `127.0.0.1:53->53/tcp` and `/udp`. Two independent causes,
+    and only one of them is about the port: (1) **Darwin refuses an unprivileged bind of a privileged
+    port on a *specific* address and permits it on the *wildcard*** — `bind(127.0.0.1:53)` → `EACCES`,
+    `bind(0.0.0.0:53)` → `EADDRINUSE` (the permission check passed), `bind(127.0.0.1:5353)` → success —
+    which is the decision document's G3 hypothesis confirmed **as written**, and which is why Colima's
+    forwarder silently skips the mapping; and (2) **Colima's default SSH port forwarder carries no UDP at
+    all** — with a listener genuinely bound inside a container on a high port, the host gets a TCP socket
+    and nothing else, and a datagram sent from the host never arrives. Cause (2) is not a port-number
+    problem and no change to our publish spec can fix it.
+  - **the port stays 53, and a high port is refused on purpose.** macOS `networksetup` and Windows
+    `Set-DnsClientServerAddress` name an **address**, never an address and a port, and the OS resolver
+    always queries 53; only Linux's `resolvectl` can express `ip:port`. Switching would therefore buy
+    nothing on the platform that is broken and lose two that are not — and it would not save the
+    privilege either, because the elevation this subsystem asks for is the **resolver change**
+    (`networksetup` via the helper or one authorization then `sudo -n`; `resolvectl` via polkit;
+    `netsh` on Windows), which is needed on all three platforms whatever port is used. `0.0.0.0` stays
+    refused as well, and the measurement is the reason it must be: with `-p 0.0.0.0:53:53` the host binds
+    `*.53` and **answers on its own LAN address**, which is an open resolver for the network. The repair
+    recorded at this point was a setting of the runtime rather than of the spec — `colima start
+    --port-forwarder grpc` for the UDP half, and the `pf rdr` anchor under `com.apple/nekotui-dns` for the
+    privileged half — the anchor **recorded but not implemented blind**, because ADR-0055's lesson (stated
+    in the same paragraph that proposes it) is that `pfctl -s rules` proves nothing and the acceptance is a
+    real query. **ADR-0071 withdraws both**, and the reason is below: they were the answer to the wrong
+    question.
+  - **and a timeout now names the layer that failed.** `neko_platform::dns_host_port::host_port_state`
+    asks the host a cheaper question first — does anything accept a connection on the published port? —
+    and the answer picks the sentence: **refused** → *"the resolver's published port is not present on
+    this host"*, carrying the platform's own repair; **accepted** → the mapping exists, so the resolver
+    or the transport is the subject, said in as many words ("the query that failed was sent over UDP, and
+    a runtime that forwards TCP without UDP answers exactly like this"); **no answer** → neither claim is
+    made. Three states rather than two, so that "no evidence" cannot be reported as "absent". The branch
+    is unit-tested in both crates, and the verifier gained the ADR.
+- **made the resolver's address the container runtime's answer instead of a constant, which is what
+  actually fixes the reported failure** (ADR-0071, superseding ADR-0070 decisions 3 and 4). ADR-0070
+  established three facts — Darwin refuses an unprivileged bind of a privileged port on a *specific*
+  address, `mDNSResponder` holds the host's `*.53`, and Colima's `ssh` forwarder carries no UDP — and read
+  all three as facts about **the port**. They are facts about **the loopback address**, and that is the
+  whole of the defect: it is the address that cannot be bound at a privileged port, the address
+  `mDNSResponder` holds, and the address the forwarder cannot carry a datagram to. Nothing in the three
+  facts says anything about a *different* address.
+  - **what was measured.** With the *same container, image, port and spec* published on the Colima VM's
+    own address — `-p 192.168.64.2:53:53/udp` and `/tcp` — a `dig` **from the host** answers over UDP
+    (144 ms) and over TCP (3 ms), and `www.youtube.com/AAAA` answers too. No port forwarder, no privileged
+    host port, no packet filter, no extra process; nothing of ours appears on the host's own port 53, and
+    the host's `*.53` stays with `mDNSResponder`. The address, not the port, was the variable.
+  - **the rule is now "a specific address, never a wildcard", not "loopback".** `ensure_loopback_only` is
+    renamed `ensure_not_an_open_resolver` and still refuses `0.0.0.0`/`::` before the container exists;
+    `neko_domain::is_publishable_endpoint` carries the same policy for a discovered address, so a runtime
+    that reported a wildcard would be refused by the function that parses its answer. This is a
+    **stronger** rule than the spelling it replaces — and it is the one that actually protects against an
+    open resolver, on every platform. The resolver's HTTP interface stays on loopback unconditionally.
+  - **the repair is withdrawn, not replaced.** `--port-forwarder grpc` and the `com.apple/nekotui-dns`
+    `pf` anchor existed to make a *loopback* publication arrive; with the address as the variable they are
+    unnecessary, and both are gone from the product and from the hints a user is shown. That **removes** a
+    privileged surface rather than adding one.
+  - **the address is discovered once and threaded.** `neko_runtime::dns::endpoint::publish_address()`
+    answers loopback where the runtime binds the published port on this machine (Linux, Windows — unchanged
+    behaviour) and the runtime's own address where the runtime is a VM (macOS, from `colima status
+    --json`'s `ip_address`), with loopback as a **supported** fallback rather than an error. The answer is
+    remembered for the life of the process — the discovery is a process spawn, ~0.5 s against the ~0.01 s
+    `docker inspect` a refresh already runs — and dropped at the two moments a fresh answer matters:
+    `DnsService::enable`, which is about to create a mapping, and `DnsService::guard_once`, which runs
+    after a boot. A *failed* discovery is not remembered, so a runtime that is not up yet is asked again.
+    One value then flows from `DnsEffects::resolver_endpoint()` through the port mapping
+    (`DnsRun::dns_host`), the OS write (`apply_system(&[endpoint.ip()], …)`), both canaries, the coverage
+    count and the reported snapshot — the mapping and the endpoint are read from the same `DnsRun`, so
+    they cannot disagree.
+  - **and the two sentences that misled are fixed.** The header flash no longer claims the machine points
+    at `127.0.0.1:53` — it names the endpoint the apply actually produced. A readiness failure is reported
+    against the endpoint that was tried, and the `Listening` branch no longer says "the container is
+    reachable": `nc -z 127.0.0.1 53` succeeds because **`mDNSResponder`** answers there, which is where
+    the original message's false conclusion came from. The coverage count compares **parsed addresses**
+    rather than strings, because `networksetup` and `resolvectl` echo whatever spelling was written to
+    them.
+- **stopped one dropped datagram from being read as a dead resolver** (ADR-0072). Found while verifying
+  the address fix above, and it is a second, independent defect in the same path. The product's own
+  `health()` reported the resolver as `Unanswered { "example.com/A -> Timeout" }` against a mapping that
+  had just been published, and `Serving` on the next run with nothing changed in between — while `dig`
+  answered throughout.
+  - **what was measured.** Recreating the container and sending one query per fresh socket: **three
+    rounds out of three, the first datagram was lost** (4 s timeout, no answer) and the second answered
+    in 106–204 ms. The mapping comes up within about a tenth of a second of the datagram that creates it:
+    a second query 50 ms later also failed, while 100 ms, 200 ms and 400 ms all worked. It is a property
+    of the mapping's creation, not of a new source port — eight fresh sockets all answered in 2–6 ms once
+    the mapping was warm.
+  - **why it matters more here than elsewhere.** `health()` is the *single* observation behind two
+    decisions: the status line's `Degraded`, and the guard's rollback rule
+    (`enabled_by_us && !health.is_serving()`). The guard's own cheap repair is `engine_start_existing()`,
+    which starts a stopped container and asks `engine_health()` immediately — a freshly created mapping
+    by construction. So a false `Unanswered` there does not mislabel a status line, it makes the guard put
+    the machine's resolver **back** while the resolver is working: the subsystem silently turning itself
+    off, which is the outcome `guard`'s documentation says it exists to prevent. `wait_until_ready` was
+    never exposed to this — it polls until a 20 s deadline, so a lost first datagram costs it one
+    iteration — and the two must not be confused.
+  - **the fix is a budget, not a longer wait.** `HEALTH_BUDGET` is `SWEEP_TIMEOUT` — the *same* as the
+    single probe it replaces, because this runs on the status-refresh path and on every pass of the
+    guard's loop — spent as several questions of `HEALTH_PROBE_SLICE` (1000 ms) with a `HEALTH_PROBE_PAUSE`
+    (200 ms) between them, the pause being the measured one. A silent resolver therefore costs what it
+    always cost; a lost first datagram costs one extra question of about 100 ms. The budget is *spent*,
+    every pause is clamped to what is left, and a budget smaller than one slice still buys one question —
+    reporting silence that was never listened for is a claim this module may not make (ADR-0037). The
+    policy lives in `probe_until_answered(budget, slice, pause, probe)` so it is a unit test with a fake
+    rather than something only a live runtime could exercise, and the accepted cost is named: a local
+    resolver whose *warm* answer takes longer than 1000 ms is now reported `Unanswered` where the old
+    single 1500 ms probe might have said `Serving`.
+  - **verified live.** Three cold mappings in a row after the change reported `Serving`.
+- **stopped the canary from refusing to enable a resolver that was answering correctly** (ADR-0073). With
+  the address and the datagram fixed, the resolver answered every probe and *still* could not be turned
+  on: pressing `Z` showed `canary_failed — 192.168.64.2:53 discord.com/AAAA -> NOERROR with nothing usable
+  (no answers, or only bogons)` and the transaction refused at step 4, so the machine was never pointed at
+  it. The verdict was wrong twice over, and both halves are the same mistake — treating an honest empty
+  answer as a failure.
+  - **`discord.com` has `A` records and no `AAAA` records at all.** Measured against this machine's
+    resolver, `1.1.1.1` and `8.8.8.8`: `NOERROR`, an empty ANSWER, and `discord.com. 30 IN SOA
+    gabe.ns.cloudflare.com. …` in AUTHORITY — the zone saying "the name is mine and has no data of this
+    type". That is a working resolver answering the question it was asked. The canary asked about a type
+    the name need not have and called the answer a fault, so the only way to make it pass would have been
+    for the resolver to lie.
+  - **the negative control could not pass on any resolver on the internet.** `example.com` and
+    `example.org` — IANA's reserved zones, served by Cloudflare — answer a name that does not exist with
+    the same empty `NOERROR` and a SOA, never `NXDOMAIN`. Measured identically from our resolver, `1.1.1.1`
+    and `8.8.8.8`, while `zzz-4711.google.com` and `zzz-4711.invalid` do return `NXDOMAIN`. `NXDOMAIN` is
+    what a zone returns for a name it does **not** host; an empty `NOERROR` with a SOA is what it returns
+    for a name it *does* host that has no data of the type asked about. Both are honest negatives, and the
+    control accepted only one of them.
+  - **an empty `NOERROR` with a SOA is now `CanaryVerdict::NoData`, and the `AUTHORITY` section is the
+    whole of the distinction.** A SOA is a zone answering; an empty `NOERROR` with nothing behind it is a
+    resolver that answered without resolving, and stays `Unusable` — so the forgery the verdict catches is
+    not weakened. `is_honest()` (`Ok | NoData`) is added beside `is_ok()`, which keeps its stronger
+    meaning of "this came back with addresses", because the two callers need different things.
+  - **the canary asks three questions, and `Acceptance` states which one each probe is.** `A` for a
+    positive name and the control accept only `Ok` — that is the probe that proves the resolver returns
+    *addresses*, and it carries the burden so the forgery probes need not. `AAAA` for a positive name
+    accepts `Ok` or `NoData`: it is the **forgery probe** (one Moscow provider forged only `AAAA`), and a
+    fabricated `AAAA` is a bogon address or `NXDOMAIN` with `aa`, neither of which is `NoData`. The
+    negative control accepts only `Ok`, which for a negative question means an honest negative answer of
+    either shape; a resolver that answers a name that cannot exist **with addresses** is still refused.
+  - **§D7 step 4's letter is kept where it is satisfiable, and the departure is recorded.** Every positive
+    name here has `A` records, so an empty answer to the `A` question is still a fault. What is dropped is
+    extending that demand to a record type a name need not have.
+  - **the names are not changed.** `discord.com` stays, because it is a blocked site that is not a second
+    `youtube.com`. A canary built on "this name has `AAAA` today" would be the same defect with a longer
+    fuse.
+  - **verified live.** `nekotui dns doctor` reports all six probes `ok`, including `discord.com/AAAA` —
+    "NOERROR with no records of this type — the name exists and has none, which is an answer rather than a
+    fault" — and the negative control. The accepted cost is named: a resolver that *suppresses* `AAAA` by
+    answering `NoData` is not caught by the `AAAA` probe, though the control must still return real
+    addresses and step 8 resolves both positive names through the operating system.
+
 ## Unreleased — iteration 17
 
 - **stopped a child process from wrecking the frame, stopped the background from asking for a password,

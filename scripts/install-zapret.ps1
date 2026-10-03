@@ -2,6 +2,7 @@
     [string]$InstallRoot = $env:NEKOTUI_INSTALL_ROOT,
     [switch]$Force,
     [switch]$Uninstall,
+    [switch]$NoDns,
     [switch]$DryRun
 )
 $ErrorActionPreference = "Stop"
@@ -22,6 +23,30 @@ $ErrorActionPreference = "Stop"
 # Installing the files needs no Administrator: they go into the user's own application directory.
 # The `WinDivert64.sys` driver requires Administrator to *load*, which happens when a strategy is
 # enabled, not now.
+#
+# # The second ecosystem, and why this script prepares it too
+#
+# Since iteration 20 this script also prepares the **DNS resolver** — AdGuard Home in a container
+# (ADR-0066, `dns-subsystem-decision-v1.md`). Both halves follow one rule: *prepare the ecosystem and
+# activate nothing*. A machine that has run this has an engine it can enable and a resolver image it
+# can start, and neither is running.
+#
+# The name is kept rather than changed to something like `install-ecosystems.ps1`, and that is a
+# decision: this file is the ADR-0031 **published release asset**, so its name is part of a
+# one-liner that people and scripts already hold. A rename would turn a working instruction into a
+# 404, which is a worse cost than a slightly narrow name.
+#
+# The DNS half is done **by the product**, not here: the script runs the installed
+# `<version>\nekotui.exe dns setup`, which fetches the image by digest, creates the directories the
+# container mounts and writes the seed config. The alternative — pulling the image here — would put a
+# second copy of the digest in this file, and the digest is a decision that lives in
+# `upstream/adguardhome.toml` and `neko-runtime::dns::spec`, checked against each other by
+# `scripts/verify-static.py`. Two pins agree until one of them moves.
+#
+# That half is **best effort and never fatal**, for the reason the decision document gives in its
+# first paragraph: the resolver is a *bonus* subsystem, and nothing may make another subsystem depend
+# on it. A machine with no container runtime can still use the whole product, so a failure here is
+# reported with the command that retries it and does not fail the install. `-NoDns` skips it.
 
 $ZapretVersion = "72.13"
 
@@ -70,6 +95,12 @@ if ($Uninstall) {
         Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $engineDir $member.Name)
     }
     Write-Host "Removed the zapret engine for $activeVersion from $engineDir"
+    # The resolver's half owns nothing in `$engineDir`: its image is a container image, global to the
+    # daemon, and its config lives in the application's own directories. Removing an engine must not
+    # silently take the resolver's configuration with it, and there is nothing here that could.
+    Write-Host "The DNS resolver's ecosystem is untouched: its image is global to the container runtime and"
+    Write-Host "its configuration lives in the application's own directories. Turn it off from the TUI first"
+    Write-Host "if it is on, then remove the image with: docker image rm <the digest in upstream/adguardhome.toml>"
     exit 0
 }
 
@@ -79,6 +110,13 @@ if ($DryRun) {
     Write-Host "Would install into: $engineDir"
     foreach ($member in $members) {
         Write-Host ("  " + $member.Suffix + " -> " + $member.Name + " (sha256 " + $member.Sha256 + ")")
+    }
+    if (-not $NoDns) {
+        Write-Host ""
+        Write-Host "Would prepare the DNS resolver's ecosystem by running:"
+        Write-Host ("  " + (Join-Path (Join-Path (Join-Path $installRoot "versions") $activeVersion) "nekotui.exe") + " dns setup")
+        Write-Host "which fetches the image pinned in upstream/adguardhome.toml by digest, creates the"
+        Write-Host "directories the container mounts and writes the seed config. It starts nothing."
     }
     exit 0
 }
@@ -147,3 +185,45 @@ try {
 Write-Host "Installed the zapret engine for NekoTUI $activeVersion into $engineDir"
 Write-Host "Check it with: nekotui zapret status"
 Write-Host "Enabling a strategy needs Administrator, because loading the WinDivert driver does."
+
+# ── The DNS resolver's ecosystem, prepared by the product and best effort ────────────────────────
+#
+# Every reason this is the product's job rather than this script's, and every reason a failure here
+# is not fatal, is in the header under "The second ecosystem". In short: one pin, one implementation,
+# and a bonus subsystem that nothing else may depend on.
+#
+# The three ways this can be unable to run are all ordinary states of a machine and none of them is a
+# failed install — an older release with no `dns` command, a missing binary, and no container
+# runtime — so each says what it is and how to retry rather than exiting non-zero.
+if (-not $NoDns) {
+    Write-Host ""
+    Write-Host "Preparing the DNS resolver's ecosystem (fetches the pinned image; starts nothing)"
+    $nekotuiExe = Join-Path (Join-Path (Join-Path $installRoot "versions") $activeVersion) "nekotui.exe"
+    if (-not (Test-Path $nekotuiExe)) {
+        Write-Warning "no nekotui.exe at $nekotuiExe, so the resolver's ecosystem was not prepared"
+    } else {
+        # The capability probe, not the setup: an older release answers a non-zero status to `dns
+        # --help` because clap rejects the subcommand, and reporting that as "the setup failed" would
+        # send the user to look for a container-runtime problem that does not exist.
+        #
+        # `| Out-Null` rather than `*> $null`, and that is not a style choice: redirecting a native
+        # command's stderr in Windows PowerShell 5.1 wraps each line in an ErrorRecord, and under
+        # `$ErrorActionPreference = "Stop"` the first line clap prints about an unknown subcommand
+        # would terminate this script before its exit status is ever read — which is the whole point
+        # of the probe. `Out-Null` takes the success stream only and leaves stderr on the console,
+        # where the user can see what the older release actually said.
+        & $nekotuiExe dns --help | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "this NekoTUI release has no 'dns' command, so the resolver's ecosystem was not prepared. Update NekoTUI and run 'nekotui dns setup'."
+        } else {
+            & $nekotuiExe dns setup
+            if ($LASTEXITCODE -eq 0) {
+                Write-Host "The resolver's ecosystem is ready and not running. Turn it on with the DNS control in"
+                Write-Host "the TUI (shift+Z)."
+            } else {
+                Write-Warning "the resolver's ecosystem was not prepared. The zapret engine above is installed, and the resolver is a bonus subsystem, so this is not a failed install."
+                Write-Host "      Retry with: nekotui dns setup   (it needs a running container runtime)"
+            }
+        }
+    }
+}

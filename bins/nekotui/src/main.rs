@@ -89,8 +89,19 @@ enum Command {
         #[command(subcommand)]
         action: zapret::ZapretAction,
     },
+    /// Prepare and inspect the DNS resolver (`dns-subsystem-decision-v1.md` §D7–D9).
+    ///
+    /// `setup` prepares the ecosystem and activates nothing, which is the same contract the zapret
+    /// recipe has. The rest report or repair, and none of them takes ownership: a resolver owns no
+    /// runtime slot (§D1), so these work while a TUI is running — which is the only moment a
+    /// diagnostic is worth having.
+    Dns {
+        #[command(subcommand)]
+        action: dns::DnsAction,
+    },
 }
 
+mod dns;
 mod zapret;
 
 #[derive(Debug, Subcommand)]
@@ -142,6 +153,7 @@ async fn main() -> Result<()> {
         Some(Command::Zapret { action }) => {
             return zapret::run(&paths, cfg, install_root(), action).await;
         }
+        Some(Command::Dns { action }) => return dns::run(&paths, action).await,
         Some(Command::Update { check: _ }) => {
             println!(
                 "verified update transport is staged in the release tooling; no installation mutation was requested"

@@ -1,6 +1,7 @@
 use crate::{
-    GroupId, InstanceId, OperationSnapshot, RuntimeSnapshot, ServerId, SystemProxySnapshot,
-    TestOutcome, TestStatus, ZapretEngineSnapshot, ZapretStrategyId, ZapretTestDegree,
+    DnsSnapshot, GroupId, InstanceId, OperationSnapshot, RuntimeSnapshot, ServerId,
+    SystemProxySnapshot, TestOutcome, TestStatus, ZapretEngineSnapshot, ZapretStrategyId,
+    ZapretTestDegree,
 };
 use serde::{Deserialize, Serialize};
 
@@ -91,6 +92,14 @@ pub enum Event {
     },
     SystemProxyChanged {
         snapshot: SystemProxySnapshot,
+    },
+    /// Full snapshot of the DNS subsystem's observable state.
+    ///
+    /// A whole snapshot rather than a patch: the state is small, machine-wide, and changes as one
+    /// thing (a transaction, a guard verdict, a drift), so a reader that had to merge deltas would be
+    /// reconstructing the one value this event already carries.
+    DnsStateChanged {
+        snapshot: DnsSnapshot,
     },
     OperationProgress {
         snapshot: OperationSnapshot,

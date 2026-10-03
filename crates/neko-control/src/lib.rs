@@ -4,6 +4,7 @@ pub mod app;
 mod backup;
 pub mod catalog;
 pub mod diagnostics;
+pub mod dns;
 pub mod event_hub;
 pub mod groups;
 pub mod import_registry;
@@ -12,6 +13,7 @@ pub mod operation_registry;
 pub mod subscription_service;
 
 pub use app::{AppService, AppServiceConfig};
+pub use dns::{DnsDoctor, DnsGuardAction, DnsGuardOutcome, DnsProbeReport, DnsService, DnsSetup};
 pub use event_hub::EventSubscription;
 // `user_groups` by name, because the TUI's funnel reaches for it as `neko_control::user_groups` —
 // the same call `AppService::groups` makes, which is the point. `complete_group_reorder` is *not*

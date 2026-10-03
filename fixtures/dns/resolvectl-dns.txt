@@ -1,0 +1,3 @@
+Global: 1.1.1.1
+Link 2 (enp0s3): 8.8.8.8 8.8.4.4
+Link 3 (wlan0):

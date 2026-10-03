@@ -522,6 +522,14 @@ pub enum ModalState {
         json: String,
         bytes: usize,
     },
+    /// A write needed privilege and no authorization was live (`ErrorCode::TunAuthorizationRequired`).
+    ///
+    /// Named for its first consumer, like the error code it renders: TUN was the only operation that
+    /// elevated when this variant was added, and it no longer is — the system resolver elevates
+    /// through the same helper, and its own writes map to the same code when the `sudo` lease has
+    /// expired. So the body is deliberately **subject-neutral**: a modal that said "TUN
+    /// authorization" over a resolver failure would be the interface claiming a state it is not in
+    /// (ADR-0037), which is the same mistake as a lit control with nothing behind it.
     TunAuthorization {
         message: String,
     },
@@ -617,6 +625,18 @@ pub struct UiState {
     /// `runtime.applied.slots.zapret`, which a `zapret_engine` refresh augments with the strategy id
     /// and last error.
     pub zapret: ZapretEngineSnapshot,
+    /// The DNS subsystem's last observed state, pushed by the backend.
+    ///
+    /// Beside `zapret` rather than inside `status`, because that is exactly what it is: a machine-wide
+    /// subsystem whose *observable* state is what the `DNS` button may paint (ADR-0037/0052). It is a
+    /// separate field from `status.system_proxy` for the same reason the two are separate snapshots in
+    /// the backend — a resolver and a proxy are orthogonal, and one must never be read as evidence
+    /// about the other.
+    ///
+    /// Never written by the TUI itself: every value here arrives in an
+    /// [`neko_domain::Event::DnsStateChanged`], so the button cannot claim a state this process only
+    /// *asked* for.
+    pub dns: neko_domain::DnsSnapshot,
     /// The zapret catalog, loaded lazily. Needed to pick a strategy for the `z` toggle, because that
     /// button has no selection of its own until the virtual group exists (§4.2).
     pub zapret_catalog: neko_control::ZapretCatalog,
@@ -689,6 +709,7 @@ impl UiState {
             selected_id: b.status.selected_primary_server_id,
             runtime: b.status.runtime,
             zapret: ZapretEngineSnapshot::default(),
+            dns: neko_domain::DnsSnapshot::default(),
             zapret_catalog: neko_control::ZapretCatalog::default(),
             zapret_exits: None,
             zapret_router_strikes: 0,
@@ -1456,6 +1477,25 @@ impl UiState {
     #[must_use]
     pub fn system_proxy_active(&self) -> bool {
         self.primary_active() && self.status.system_proxy.status == SystemProxyStatus::Enabled
+    }
+
+    /// Record the DNS subsystem's observed state.
+    ///
+    /// The one way `dns` changes, and it takes the backend's snapshot verbatim: a TUI that merged or
+    /// adjusted it would be inventing the state it then painted, which is the claim ADR-0037 forbids.
+    pub fn set_dns(&mut self, snapshot: neko_domain::DnsSnapshot) {
+        self.dns = snapshot;
+    }
+
+    /// Whether the resolver is serving **and** the system resolver points at it.
+    ///
+    /// The predicate the `DNS` button paints lilac on, and deliberately stricter than
+    /// [`neko_domain::DnsState::is_engaged`]: the button claims what the *machine* is doing, so a
+    /// `Degraded` snapshot — applied, but the canary no longer passing — must not light it the way a
+    /// healthy `On` does.
+    #[must_use]
+    pub fn dns_on(&self) -> bool {
+        self.dns.state == neko_domain::DnsState::On
     }
 
     /// Replace the runtime snapshot while keeping graph activation tied to observed-ready
@@ -2296,6 +2336,7 @@ pub(crate) fn test_state() -> UiState {
         selected_primary_server_id: None,
         runtime: RuntimeSnapshot::default(),
         system_proxy: neko_domain::SystemProxySnapshot::default(),
+        dns: neko_domain::DnsSnapshot::default(),
         operations: Vec::new(),
         health_errors: Vec::new(),
     };

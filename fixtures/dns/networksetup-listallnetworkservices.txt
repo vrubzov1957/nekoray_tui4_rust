@@ -1,0 +1,5 @@
+An asterisk (*) denotes that a network service is disabled.
+Wi-Fi
+Thunderbolt Bridge
+*iPhone USB
+USB 10/100/1000 LAN

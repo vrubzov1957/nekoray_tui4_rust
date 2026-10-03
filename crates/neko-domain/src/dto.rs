@@ -1,6 +1,6 @@
 use crate::{
-    GroupId, GroupSummary, InstanceId, OperationSnapshot, Profile, ProfileId, RuntimeSnapshot,
-    ServerId, ServerSpec, ServerSummary, Subscription, SystemProxySnapshot,
+    DnsSnapshot, GroupId, GroupSummary, InstanceId, OperationSnapshot, Profile, ProfileId,
+    RuntimeSnapshot, ServerId, ServerSpec, ServerSummary, Subscription, SystemProxySnapshot,
 };
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +46,14 @@ pub struct StatusSnapshot {
     pub selected_primary_server_id: Option<ServerId>,
     pub runtime: RuntimeSnapshot,
     pub system_proxy: SystemProxySnapshot,
+    /// The resolver's own state, carried in `status()` rather than fetched separately.
+    ///
+    /// It rides here for the same reason `system_proxy` does: the header draws both buttons from one
+    /// snapshot, and a second round trip would let the two disagree about which moment they describe.
+    /// `#[serde(default)]` keeps an older peer's payload readable — a TUI talking to a daemon that
+    /// predates the subsystem should see "off", not fail to parse.
+    #[serde(default)]
+    pub dns: DnsSnapshot,
     pub operations: Vec<OperationSnapshot>,
     pub health_errors: Vec<String>,
 }

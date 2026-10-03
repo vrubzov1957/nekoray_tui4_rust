@@ -88,6 +88,10 @@ pub fn map_key(mut k: KeyEvent, modal_active: bool) -> Option<Action> {
         KeyCode::Char('o') => Some(Action::SystemProxy),
         KeyCode::Char('t') => Some(Action::Tun),
         KeyCode::Char('z') => Some(Action::Zapret),
+        // Uppercase `Z`, deliberately distinct from the `z` above: the resolver and the raw tier are
+        // two subsystems the header shows at once, so one key cannot mean both. The Russian layout's
+        // `'Я'` maps to `'Z'` in `normalize_russian_layout`, so the key survives a layout switch.
+        KeyCode::Char('Z') => Some(Action::Dns),
         KeyCode::Char('d') => Some(Action::Service),
         KeyCode::Char('b') => Some(Action::Engine),
         KeyCode::Char('A') => Some(Action::Autostart),
@@ -247,5 +251,31 @@ mod tests {
                 "{label} is registered but hidden from the footer"
             );
         }
+    }
+
+    #[test]
+    fn the_two_tier_keys_are_case_sensitive_and_distinct() {
+        // `z` and `Z` are two subsystems the header draws side by side — the zapret raw tier and the
+        // DNS resolver — so a mapping that collapsed the case would make one of them unreachable
+        // while the header still advertised it. Checked together so that "one of them works" cannot
+        // pass as "both work".
+        let lower = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE);
+        assert_eq!(map_key(lower, false), Some(Action::Zapret));
+        let upper = KeyEvent::new(KeyCode::Char('Z'), KeyModifiers::SHIFT);
+        assert_eq!(map_key(upper, false), Some(Action::Dns));
+
+        // The Russian layout's uppercase `Я` is the same physical key as `Z`, and
+        // `normalize_russian_layout` is what keeps the DNS toggle reachable when the user has that
+        // layout active — the same courtesy the other hotkeys get.
+        let russian = KeyEvent::new(KeyCode::Char('Я'), KeyModifiers::SHIFT);
+        assert_eq!(map_key(russian, false), Some(Action::Dns));
+
+        // And the binding registry has it, so the footer and the help screen can name it.
+        let binding = crate::action::BINDINGS
+            .iter()
+            .find(|binding| binding.action == Action::Dns)
+            .expect("Action::Dns is not in BINDINGS");
+        assert_eq!(binding.key, "Z");
+        assert!(binding.footer, "the DNS toggle is hidden from the footer");
     }
 }

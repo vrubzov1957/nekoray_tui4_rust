@@ -359,7 +359,7 @@ pub fn render(frame: &mut Frame, state: &UiState) {
                 area,
             );
         }
-        ModalState::TunAuthorization { message } => frame.render_widget(Paragraph::new(format!("{message}\n\nThe normal daemon stays unprivileged; only the TUN sidecar/helper may elevate.\nEsc closes this message.")).block(block.title(" TUN authorization ")).wrap(Wrap { trim: false }), area),
+        ModalState::TunAuthorization { message } => frame.render_widget(Paragraph::new(format!("{message}\n\nThe normal daemon stays unprivileged; only the privileged helper may elevate, and it is the same helper for the TUN sidecar and the system resolver.\nEsc closes this message.")).block(block.title(" Authorization required ")).wrap(Wrap { trim: false }), area),
         ModalState::BackendTransition { target, uninstall_service } => {
             let target_name = match target {
                 neko_domain::BackendMode::Embedded => "Temporary (embedded)",

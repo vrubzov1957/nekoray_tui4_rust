@@ -2,6 +2,8 @@
 
 pub mod clipboard;
 pub mod config;
+pub mod dns_host_port;
+pub mod dns_probe;
 pub mod elevation;
 pub mod identity;
 pub mod logging;
@@ -10,6 +12,7 @@ pub mod owner_lock;
 pub mod paths;
 pub mod process;
 pub mod service;
+pub mod system_dns;
 pub mod system_proxy;
 pub mod transfer;
 pub mod tun_bypass;
@@ -25,6 +28,10 @@ pub use identity::{ProcessIdentity, ProcessInstance};
 pub use logging::{LogComponent, LogPaths, LoggingGuards, init_logging};
 pub use owner_lock::{OwnerLock, OwnerRecord};
 pub use paths::AppPaths;
+pub use system_dns::{
+    DnsOsSnapshot, MacDnsSnapshot, MacServiceDns, NativeSystemDns, ResolvedDnsSnapshot,
+    ResolvedLinkDns, SystemDnsBackend,
+};
 pub use system_proxy::{NativeSystemProxy, ProxySnapshot, SystemProxyBackend};
 pub use tun_helper_ipc::{Message as TunHelperMessage, token_path_for};
 // pub use zapret_daemon::{DaemonStatus, ZapretSystemPaths};

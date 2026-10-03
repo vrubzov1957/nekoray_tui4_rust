@@ -974,6 +974,284 @@ def _raw_string_end(text: str, i: int) -> int | None:
     return end + len(terminator)
 
 
+def check_dns_subsystem() -> None:
+    """The DNS resolver's invariants, and the ones a compile cannot see (ADR-0066…ADR-0073).
+
+    Structural for the same reason the rest of this file is: most of these are properties of *text*
+    rather than of a program. One digest written in two files, a key that has to stay case-sensitive, a
+    unit file that has to keep naming `--once`, a shell script that has to keep preparing the second
+    ecosystem without activating it — a Rust test cannot assert any of those without reading the same
+    files, and reading them here means the invariant holds in a checkout where nothing has been built.
+
+    The digest check is the one that earns its keep. `IMAGE_DIGEST` in `neko-runtime::dns::spec` and
+    `digest` in `upstream/adguardhome.toml` are two copies of one decision, and two copies agree until
+    one of them moves: the failure it prevents is a resolver pulled by one digest while the seed config
+    in the same repository was written against the schema of another.
+    """
+    dns_domain = read("crates/neko-domain/src/dns.rs")
+    dns_spec = read("crates/neko-runtime/src/dns/spec.rs")
+    dns_presets = read("crates/neko-runtime/src/dns/presets.rs")
+    dns_engine = read("crates/neko-runtime/src/dns/engine.rs")
+    dns_module = read("crates/neko-runtime/src/dns/mod.rs")
+    dns_endpoint = read("crates/neko-runtime/src/dns/endpoint.rs")
+    dns_control = read("crates/neko-control/src/dns.rs")
+    dns_cli = read("bins/nekotui/src/dns.rs")
+    dns_bin_main = read("bins/nekotui/src/main.rs")
+    system_dns = read("crates/neko-platform/src/system_dns.rs")
+    dns_probe = read("crates/neko-platform/src/dns_probe.rs")
+    dns_host_port = read("crates/neko-platform/src/dns_host_port.rs")
+    tun_bypass = read("crates/neko-platform/src/tun_bypass.rs")
+    net = read("crates/neko-platform/src/net.rs")
+    zapret_exit = read("crates/neko-runtime/src/zapret/exit.rs")
+    tui_input = read("crates/neko-tui/src/input.rs")
+    tui_render = read("crates/neko-tui/src/render.rs")
+    migrations = read("crates/neko-store/src/migrations.rs")
+    dns_manifest = read("upstream/adguardhome.toml")
+    install_zapret_sh = read("scripts/install-zapret.sh")
+    install_zapret_ps1 = read("scripts/install-zapret.ps1")
+    zapret_ctr_sh = read("scripts/zapret-ctr.sh")
+    zapret_ctr_ps1 = read("scripts/zapret-ctr.ps1")
+    justfile = read("justfile")
+
+    # ── The pin, which is the one fact written twice on purpose ─────────────────────────────────
+    spec_digest = re.search(r'IMAGE_DIGEST: &str\s*=\s*"([^"]+)"', dns_spec)
+    manifest_digest = re.search(r'^digest\s*=\s*"([^"]+)"', dns_manifest, re.MULTILINE)
+    digests = (spec_digest.group(1) if spec_digest else "", manifest_digest.group(1) if manifest_digest else "")
+    require(
+        "the resolver image digest is pinned in exactly one value",
+        digests[0].startswith("sha256:") and len(digests[0]) == len("sha256:") + 64 and digests[0] == digests[1],
+        f"spec.rs says {digests[0]!r}, upstream/adguardhome.toml says {digests[1]!r}",
+    )
+
+    # ── The four decisions, each as the property that would be lost first ───────────────────────
+    #
+    # Two of these read a *test name* rather than the code it exercises, deliberately. The DNS module
+    # documents `0.0.0.0` and `NET_ADMIN` in order to say it refuses both, so a substring test for the
+    # words would fail on a correct file and a substring test for their absence would pass on one that
+    # merely stopped mentioning them. What must not disappear is the assertion, and the assertion is
+    # named.
+    disable = re.search(r"pub async fn disable<E: DnsEffects>.*?\n}\n", dns_control, re.DOTALL)
+    disable_body = disable.group(0) if disable else ""
+    checks = [
+        (
+            "the resolver publishes every port on a specific address and none on a wildcard",
+            "PortPublish::on_host" in dns_spec
+            and "PortPublish::loopback" in dns_spec
+            and "ensure_not_an_open_resolver" in dns_spec
+            and "spec::ensure_not_an_open_resolver(&spec)?" in dns_engine
+            and "the_resolver_publishes_no_port_on_a_wildcard_address" in dns_spec
+            and "a_spec_that_exposes_the_resolver_is_refused_by_name" in dns_spec,
+        ),
+        (
+            "the resolver is an intermediary and not a filter",
+            "filtering_enabled: false" in dns_spec
+            and "file_enabled: false" in dns_spec
+            and "not a way to defeat DPI" in dns_module,
+        ),
+        (
+            "the resolver's container is its own, with no AUX slot and no capability",
+            'pub const CONTAINER_NAME: &str = "nekotui-dns"' in dns_spec
+            and "RestartPolicy::UnlessStopped" in dns_spec
+            and "the_container_grants_no_capability_and_inherits_no_resolver" in dns_spec
+            and "crate::ports" not in dns_spec,
+        ),
+        (
+            "the resolver's egress rides the existing per-interface bypass, not a per-container rule",
+            "nekotui.dns" not in tun_bypass
+            and "nekotui.zapret.exit" not in tun_bypass
+            and "CONTAINER_ROUTER_PREFIXES" in net
+            and "is_container_router(&interface.name)" in net,
+        ),
+        (
+            "the exit's own resolver is an address, so it never asks the system resolver",
+            "an_exits_resolver_is_an_address_so_it_never_needs_the_system_resolver" in zapret_exit,
+        ),
+        (
+            "restoring the system resolver happens before the engine is stopped",
+            # Not "the first `engine_stop` follows the restore": `disable` has an early return for a
+            # journal that holds no snapshot, and that branch stops the engine without restoring
+            # anything — correctly, because there is nothing to restore and inventing one would write a
+            # resolver configuration this module never observed. The property is about the path that
+            # *does* restore, so it is read from the restore onwards.
+            "restore_system" in disable_body
+            and "engine_stop" in disable_body[disable_body.find("restore_system") :],
+        ),
+        (
+            "a journal with no snapshot is stopped, not restored from a snapshot that is not there",
+            "disabling_without_snapshot" in disable_body
+            and disable_body.find("disabling_without_snapshot")
+            < disable_body.find("restore_system"),
+        ),
+        (
+            "the guard's one pass is what the boot units run, and its failure has an exit status",
+            "--once" in dns_cli
+            and "guard_is_failure" in dns_cli
+            and "dns guard --once" in read("packaging/linux/systemd/nekotui-dns-guard.service.in")
+            and "<string>--once</string>" in read("packaging/macos/launchd/app.nekotui.dns-guard.plist.in")
+            and "dns guard --once" in read("packaging/windows/README.md"),
+        ),
+        (
+            "the schema step is numbered, registered and current",
+            "MIGRATION_10" in migrations
+            and "CURRENT_SCHEMA_VERSION: i64 = 10" in migrations
+            and (ROOT / "crates/neko-store/migrations/0010_dns_journal.sql").exists(),
+        ),
+        (
+            "the resolver's vocabulary and its own snapshot exist where the decision says",
+            "pub enum DnsState" in dns_domain
+            and "pub struct DnsSnapshot" in dns_domain
+            and "pub struct DnsIncident" in dns_domain,
+        ),
+        (
+            "the upstream table is a linted table and not a free list",
+            "every_candidate_satisfies_the_upstream_policy" in dns_presets
+            and "CANDIDATES" in dns_presets
+            and "udp://" not in dns_presets.split("fn every_candidate_satisfies_the_upstream_policy")[0],
+        ),
+        (
+            "the two tier keys are case-sensitive and the resolver's is the upper one",
+            "KeyCode::Char('z') => Some(Action::Zapret)" in tui_input
+            and "KeyCode::Char('Z') => Some(Action::Dns)" in tui_input
+            and 'ControlKind::Dns(' in tui_render
+            and "theme::PURPLE" in tui_render,
+        ),
+        (
+            "the CLI's subcommands are the three the decision document names",
+            "DnsAction::Setup" in dns_cli
+            and "DnsAction::Status" in dns_cli
+            and "DnsAction::Guard" in dns_cli
+            and "DnsAction::Doctor" in dns_cli
+            and "Command::Dns" in dns_bin_main,
+        ),
+        (
+            "both install scripts prepare the second ecosystem and activate neither",
+            "--no-dns" in install_zapret_sh
+            and "dns setup" in install_zapret_sh
+            and "NoDns" in install_zapret_ps1
+            and "dns setup" in install_zapret_ps1,
+        ),
+        (
+            "both ecosystem scripts have a preparation command, and the recipes compose them",
+            "cmd_dns_setup" in zapret_ctr_sh
+            and "Invoke-DnsSetup" in zapret_ctr_ps1
+            and "net-ctr-setup home=\"package\": (zapret-ctr-setup home) (dns-ctr-setup home)" in justfile
+            and "dns-ctr-setup home=\"package\":" in justfile
+            and "dns-ctr-doctor home=\"package\":" in justfile
+            and "dns-ctr-status home=\"package\":" in justfile,
+        ),
+        (
+            "the DNS half of the install is best effort and says so",
+            "this is not a failed install" in install_zapret_sh
+            and "this is not a failed install" in install_zapret_ps1,
+        ),
+        (
+            "a readiness failure asks the host about the port before blaming the resolver",
+            # ADR-0070. The sentence a user actually saw named the resolver while the resolver was
+            # healthy and the container's published mapping had never reached the host. The invariant
+            # is that the question is still asked: a refactor that dropped it would restore the
+            # misleading message, and no compile would notice.
+            "host_port_state" in dns_engine
+            and "readiness_failure" in dns_engine
+            and "dns_host_port" in dns_engine,
+        ),
+        (
+            "the host-port check keeps three states, so no evidence is not reported as absence",
+            "pub enum HostPortState" in dns_host_port
+            and "Listening" in dns_host_port
+            and "Absent" in dns_host_port
+            and "Unknown" in dns_host_port
+            and "ADR-0070" in dns_host_port,
+        ),
+        (
+            "the resolver's port stays 53 while the address and the UI port are the movable parts",
+            # ADR-0070 decision 1 and 2: 53 is forced by macOS and Windows naming an address and not a
+            # port, so it must not become a knob. ADR-0071 moves the *address* into the spec instead —
+            # `dns_host` — because that is the variable the container runtime answers, and a field is
+            # how "make it configurable" gets added without anyone deciding it.
+            "ui_host_port" in dns_spec
+            and "pub dns_host: IpAddr" in dns_spec
+            and "pub const DNS_PORT: u16 = neko_domain::dns::DNS_PORT" in dns_spec
+            and "dns_host_port: u16" not in dns_spec,
+        ),
+        (
+            "the address the machine is pointed at is discovered from the runtime and threaded once",
+            # ADR-0071. `127.0.0.1:53` is the right answer only where the container runtime binds the
+            # published port on this machine; on macOS the runtime is a virtual machine, and the
+            # address the host reaches it at is that machine's own. The three markers below are the
+            # three halves of the property: the discovery exists and reads the runtime's own answer,
+            # the transaction asks for it rather than reading a constant, and a test fails if the
+            # apply is ever given anything but the reported endpoint.
+            "pub async fn publish_address" in dns_endpoint
+            and "parse_colima_status" in dns_endpoint
+            and "is_publishable_endpoint" in dns_endpoint
+            and "async fn resolver_endpoint" in dns_control
+            and "forget_publish_address" in dns_control
+            and "effects.apply_system(&[endpoint.ip()], prompt)" in dns_control
+            and "the_machine_is_pointed_at_the_address_the_effects_report_and_not_a_constant"
+            in dns_control
+            and "coverage_follows_the_address_it_is_judged_against_and_not_a_constant" in dns_control,
+        ),
+        (
+            "a health observation spends its budget on more than one question",
+            # ADR-0072. The first datagram through a newly created UDP mapping is lost (measured three
+            # times out of three), and a health observation is the single probe behind both the status
+            # line and the guard's rollback rule — so one dropped packet must not be read as a dead
+            # resolver. The budget is the *same* as the probe it replaces, which is the part that keeps
+            # this from being a new cost on the status-refresh path.
+            "HEALTH_BUDGET: Duration = SWEEP_TIMEOUT" in dns_engine
+            and "HEALTH_PROBE_SLICE" in dns_engine
+            and "HEALTH_PROBE_PAUSE" in dns_engine
+            and "async fn probe_until_answered" in dns_engine
+            and "a_first_question_that_was_lost_is_not_the_answer" in dns_engine,
+        ),
+        (
+            "an honest empty answer is an answer, and the two questions that need addresses still get them",
+            # ADR-0073. The canary rolled a *working* resolver back, because `discord.com` has `A`
+            # records and no `AAAA` records at all: a resolver that says so is right, and calling the
+            # empty `NOERROR` unusable failed it. The invariant is the distinction itself — `NoData`
+            # exists, a SOA in AUTHORITY is what separates it from `Unusable`, and the demand for real
+            # addresses has not moved: it is still made of every positive name's `A` and of the control.
+            "CanaryVerdict::NoData" in dns_probe
+            and "pub const fn is_honest" in dns_probe
+            and "enum Acceptance" in dns_control
+            and "Acceptance::Records" in dns_control
+            and "Acceptance::Exists" in dns_control
+            and "Acceptance::Absent" in dns_control
+            and "a_name_with_no_records_of_this_type_is_an_answer_and_not_a_failure" in dns_probe
+            and "an_empty_noerror_without_a_soa_is_still_unusable" in dns_probe
+            and "an_empty_noerror_with_a_soa_is_an_honest_negative_answer" in dns_probe,
+        ),
+        (
+            "a pass that did not read the machine does not report what it would have found",
+            # Found live, with the resolver armed and answering: `nekotui dns guard --once` printed
+            # `Ready` and "the system resolver is not pointed at us", while `dns status` — two seconds
+            # later — printed `On` at 192.168.64.2:53 with 5/5 coverage. The guard's pass decides from
+            # the journal and the engine's health and never reads the OS resolver configuration (it runs
+            # on nekotuid's five-second tick), so it may report `On` from ownership and health, and it
+            # must not print a sentence about the machine that nobody checked. The invariant is the
+            # third case: an endpoint line that distinguishes "not observed" from "not pointed at us",
+            # keyed on `checked_at_ms`.
+            "(true, true) => DnsState::On" in dns_control
+            and "a_guard_pass_with_nothing_to_do_still_names_the_state_the_machine_is_in" in dns_control
+            and "fn describe_endpoint" in dns_cli
+            and "not observed by this command" in dns_cli
+            and "an_unobserved_snapshot_does_not_claim_the_machine_is_not_pointed_at_us" in dns_cli,
+        ),
+    ]
+    for name, condition in checks:
+        require(name, condition, "expected invariant marker not found")
+
+    # ── The records ─────────────────────────────────────────────────────────────────────────────
+    adr_dir = ROOT / "docs" / "adr"
+    for number in ("0066", "0067", "0068", "0069", "0070", "0071", "0072", "0073"):
+        matches = sorted(adr_dir.glob(f"ADR-{number}-*.md"))
+        require(
+            f"ADR-{number} exists exactly once",
+            len(matches) == 1,
+            f"expected one ADR-{number}-*.md, found {len(matches)}",
+        )
+
+
 def check_rust_delimiters() -> None:
     # Lightweight scanner. It intentionally checks only gross delimiter balance; rustc remains mandatory.
     pairs = {')': '(', ']': '[', '}': '{'}
@@ -1147,6 +1425,7 @@ def main() -> int:
     check_yaml()
     check_no_placeholders_or_shell()
     check_architecture_constants()
+    check_dns_subsystem()
     check_rust_delimiters()
     check_sqlite_100k()
     check_archive_hygiene()

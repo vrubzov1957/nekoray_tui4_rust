@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod build_meta;
+pub mod dns;
 pub mod dto;
 pub mod error;
 pub mod event;
@@ -14,6 +15,7 @@ pub mod server;
 pub mod zapret;
 
 pub use build_meta::*;
+pub use dns::*;
 pub use dto::*;
 pub use error::*;
 pub use event::*;

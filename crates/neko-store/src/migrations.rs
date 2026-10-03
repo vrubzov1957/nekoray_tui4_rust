@@ -13,10 +13,11 @@ const MIGRATION_5: &str = include_str!("../migrations/0005_runtime_journal_zapre
 const MIGRATION_6: &str = include_str!("../migrations/0006_zapret_test_degree.sql");
 const MIGRATION_7: &str = include_str!("../migrations/0007_zapret_last_strategy.sql");
 const MIGRATION_8: &str = include_str!("../migrations/0008_zapret_armed_status.sql");
+const MIGRATION_10: &str = include_str!("../migrations/0010_dns_journal.sql");
 /// A **repair**, not a schema step — see the block in [`migrate`] and the file's own header for why
 /// it lives outside `migrations/`.
 const REPAIR_9: &str = include_str!("../repairs/0009_zapret_last_strategy_restored.sql");
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 9;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 10;
 
 pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
@@ -229,6 +230,21 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         )?;
         tx.commit()?;
     }
+    if current < 10 {
+        // `0010` is a plain `CREATE TABLE IF NOT EXISTS` — the whole of the DNS journal, and the
+        // simplest migration in this file. It carries no data because it has no predecessor: nothing
+        // references the table and it references nothing, so unlike `0004` and `0005` there is no
+        // cascade to avoid, no table to rebuild and no rows to move. The seed row is inserted with the
+        // others in [`ensure_seed_data`], which is also what makes a database that reaches v10 by any
+        // route end up in the same shape.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_10)?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(10, ?1)",
+            [now_ms()],
+        )?;
+        tx.commit()?;
+    }
     ensure_seed_data(conn)?;
     Ok(())
 }
@@ -365,6 +381,18 @@ fn ensure_seed_data(conn: &Connection) -> rusqlite::Result<()> {
     if zapret_engine_count == 0 {
         conn.execute(
             "INSERT INTO zapret_engine_state(id,active_strategy_id,engine,generation,pid,status,last_error,updated_at) VALUES(1,NULL,NULL,0,NULL,'idle',NULL,?1)",
+            [now],
+        )?;
+    }
+    let dns_count: i64 =
+        conn.query_row("SELECT COUNT(1) FROM dns_journal WHERE id=1", [], |row| {
+            row.get(0)
+        })?;
+    if dns_count == 0 {
+        // `enabled_by_us = 0` is the load-bearing default: it says this row is not a claim on the
+        // machine, so a guard that starts before anything has ever been enabled restores nothing.
+        conn.execute(
+            "INSERT INTO dns_journal(id,generation,enabled_by_us,status,updated_at) VALUES(1,0,0,'idle',?1)",
             [now],
         )?;
     }
@@ -907,6 +935,137 @@ mod tests {
         // a second time.
         migrate(&conn).expect("a second migrate on the repaired database is idempotent");
         migrate(&fresh).expect("a second migrate on the fresh database is idempotent");
+
+        drop(fresh);
+        drop(conn);
+        let _ = std::fs::remove_file(fresh_path);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Build a database that is exactly at schema version 9 — the shape iteration 19 left behind — so
+    /// the v9 -> v10 upgrade is exercised against a database that has everything except the journal.
+    ///
+    /// `0008` is applied as `migrate` applies it, and `0009` behind the same guard: on a database built
+    /// in order the repair has nothing to do, and reproducing the *broken* v9 shape is what
+    /// [`rebuild_without_the_remembered_column`] and its own test are for.
+    fn open_v9(path: &Path) -> Connection {
+        let conn = open_v7(path);
+        conn.execute_batch(MIGRATION_8).expect("migration 8");
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(8, ?1)",
+            [now_ms()],
+        )
+        .expect("record applied version 8");
+        if !column_exists(&conn, "zapret_engine_state", "last_strategy_id").expect("probe") {
+            conn.execute_batch(REPAIR_9).expect("repair 9");
+        }
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(9, ?1)",
+            [now_ms()],
+        )
+        .expect("record applied version 9");
+        conn
+    }
+
+    /// The DNS journal appears on a database that predates it, and nothing else moves.
+    ///
+    /// The `CREATE TABLE` is one statement, so the interesting assertions are the ones a table
+    /// addition can fail silently:
+    ///
+    /// * **the seed row has to exist, and has to not claim the machine.** A guard that reads a missing
+    ///   row cannot tell "nothing was ever enabled" from "the journal is broken", and
+    ///   `enabled_by_us = 0` is the only thing standing between a first run and a rollback of a
+    ///   resolver this product never touched.
+    /// * **the rest of the catalog has to be untouched.** A v9 database has a populated engine row and
+    ///   a remembered strategy; a migration that ran a step twice, or out of order, would take them.
+    /// * **a database that arrives at v10 by upgrading must be indistinguishable from one built from
+    ///   empty.** Two schemas that differ only in how they were reached is exactly how a later
+    ///   migration comes to work on one of them.
+    #[test]
+    fn upgrading_a_v9_database_creates_the_dns_journal_without_disturbing_the_catalog() {
+        assert_eq!(
+            CURRENT_SCHEMA_VERSION, 10,
+            "this test is about the step that adds the journal; if the version moved, the step below \
+             it is no longer the one being exercised"
+        );
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-migrate-v9-dns-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let conn = open_v9(&path);
+        let group = seed_v3_catalog(&conn);
+        let strategy = seed_zapret_strategy(&conn, group);
+        conn.execute(
+            "INSERT INTO zapret_engine_state(id,active_strategy_id,engine,generation,pid,status,last_error,updated_at,last_strategy_id) VALUES(1,NULL,NULL,3,NULL,'armed',NULL,?1,?2)",
+            params![now_ms(), strategy.to_string()],
+        )
+        .expect("seed the engine row");
+
+        migrate(&conn).expect("upgrade to v10");
+
+        assert_eq!(
+            count(&conn, "SELECT MAX(version) FROM schema_migrations"),
+            CURRENT_SCHEMA_VERSION
+        );
+        assert_eq!(
+            count(&conn, "SELECT COUNT(1) FROM dns_journal"),
+            1,
+            "the journal must hold exactly the one row the guard reads"
+        );
+        let (generation, intent, enabled, status): (i64, i64, i64, String) = conn
+            .query_row(
+                "SELECT generation,intent,enabled_by_us,status FROM dns_journal WHERE id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("read the seed row");
+        assert_eq!(
+            (generation, intent, enabled, status.as_str()),
+            (0, 0, 0, "idle"),
+            "a journal that starts by claiming the machine would make the guard restore a state it \
+             never set — and one that starts with `intent` set would make the guard arm a resolver \
+             the user never asked for"
+        );
+        // Nothing else moved.
+        assert_eq!(count(&conn, "SELECT COUNT(1) FROM servers"), 2);
+        assert_eq!(count(&conn, "SELECT COUNT(1) FROM subscriptions"), 1);
+        assert_eq!(
+            conn.query_row(
+                "SELECT last_strategy_id FROM zapret_engine_state WHERE id=1",
+                [],
+                |row| row.get::<_, Option<String>>(0)
+            )
+            .expect("the remembered strategy survived the upgrade"),
+            Some(strategy.to_string())
+        );
+        assert!(
+            conn.prepare("PRAGMA foreign_key_check")
+                .expect("prepare")
+                .query([])
+                .expect("query")
+                .next()
+                .expect("no error")
+                .is_none(),
+            "the upgraded catalog must not have dangling references"
+        );
+
+        let fresh_path = std::env::temp_dir().join(format!(
+            "nekotui-migrate-v10-fresh-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let fresh = Connection::open(&fresh_path).expect("open a fresh database");
+        migrate(&fresh).expect("build the current schema from empty");
+        assert_eq!(
+            table_shape(&conn, "dns_journal"),
+            table_shape(&fresh, "dns_journal"),
+            "an upgraded journal must be indistinguishable from a freshly created one"
+        );
+
+        // Idempotence: the seed is guarded on the row's presence, so a second `migrate` must not add
+        // a second one — and the `id = 1` CHECK would turn that into a hard error rather than a
+        // duplicate, which is the point of the check.
+        migrate(&conn).expect("a second migrate is idempotent");
+        assert_eq!(count(&conn, "SELECT COUNT(1) FROM dns_journal"), 1);
 
         drop(fresh);
         drop(conn);

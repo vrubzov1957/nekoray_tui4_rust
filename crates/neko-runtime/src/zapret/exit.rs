@@ -1127,4 +1127,34 @@ nekotui-zapret-exit-2082\t2082\tgeneral-alt11\t200\t0\tprobe\tExited (1) 3 secon
         assert!(!bundle_dir.exists());
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn an_exits_resolver_is_an_address_so_it_never_needs_the_system_resolver() {
+        // The exit resolves through a DoT server named by **address**, not by name, and that is what
+        // makes the DNS subsystem's presence or absence irrelevant to it. A name here would have to be
+        // resolved by the very resolver the exit is trying to reach, and an exit that inherited the
+        // carrier's resolver would inherit the `NXDOMAIN` this whole track exists to get away from —
+        // which is why `carrier::run` writes `--dns <spec.resolver>` verbatim rather than letting the
+        // runtime choose.
+        let network = ExitNetwork::default();
+        assert!(
+            network.resolver.parse::<std::net::IpAddr>().is_ok(),
+            "the resolver must be an address, not a name: {}",
+            network.resolver
+        );
+        // 853 is outside the capture window (80/443/…), so the resolver's own connection is never
+        // desynchronised: the lookup has to work *before* anything can be desynchronised.
+        assert_eq!(network.resolver_port, 853);
+        // The document the container runs names the same server on the same port, so the field and the
+        // document cannot drift apart.
+        let document = network.singbox_document();
+        assert!(
+            document.contains(&format!("\"server\": \"{}\"", network.resolver)),
+            "{document}"
+        );
+        assert!(
+            document.contains(&format!("\"server_port\": {}", network.resolver_port)),
+            "{document}"
+        );
+    }
 }

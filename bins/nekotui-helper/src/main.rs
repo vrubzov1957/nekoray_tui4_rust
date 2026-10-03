@@ -91,6 +91,23 @@ enum Verb {
         #[arg(long)]
         anchor: String,
     },
+    /// Point one network service's resolver at the given servers, or clear it.
+    ///
+    /// The second verb that exists because the *rollback* has to work from a background process: the
+    /// DNS guard restores the resolver on a timer, and a timer has no terminal to be asked for a
+    /// password on. Like [`Verb::PfLoad`] this names no caller-supplied path and no program — only a
+    /// service name and addresses — so it adds no reach to the verb set.
+    DnsSet {
+        /// The service name, exactly as `networksetup -listallnetworkservices` prints it.
+        #[arg(long)]
+        service: String,
+        /// The resolvers to install. Passing no `--server` at all means "no servers configured",
+        /// which is what restoring a service that had none requires.
+        #[arg(long = "server")]
+        servers: Vec<String>,
+    },
+    /// Flush the resolver cache, so a change is visible to processes that already asked.
+    DnsFlush,
     /// Report what this helper is, so a caller can tell a broken install from a refused operation.
     ///
     /// Unprivileged on purpose: its whole job is to be answerable when something is wrong, which is
@@ -108,6 +125,8 @@ fn main() -> Result<()> {
             file,
         } => pf_load(&runtime, &anchor, &file),
         Verb::PfFlush { anchor } => pf_flush(&anchor),
+        Verb::DnsSet { service, servers } => dns_set(&service, &servers),
+        Verb::DnsFlush => dns_flush(),
     }
 }
 
@@ -180,6 +199,29 @@ fn pf_flush(anchor: &str) -> Result<()> {
     require_effective_root()?;
     anchor_name(anchor)?;
     pfctl(&["-a", anchor, "-F", "all"], None)
+}
+
+/// Point one network service's resolver at `servers`, or clear it when there are none.
+///
+/// The program is a constant of this file, and every caller string is validated before it becomes
+/// argv — the same two properties [`pf_load`] has, and the reason this verb is not a way to run
+/// something else as root.
+fn dns_set(service: &str, servers: &[String]) -> Result<()> {
+    require_effective_root()?;
+    service_name(service)?;
+    let servers = dns_servers(servers)?;
+    networksetup(&["-setdnsservers", service], &servers)
+}
+
+/// Flush the resolver cache.
+///
+/// Two programs, both constants, run in order: the cache is emptied and then `mDNSResponder` is asked
+/// to reload. They are one verb rather than two because half of this operation is worse than none of
+/// it — a cache that was emptied but whose responder still holds the old answer looks like a change
+/// that did not take.
+fn dns_flush() -> Result<()> {
+    require_effective_root()?;
+    flush_cache()
 }
 
 /// What this helper is and whether it is installed the way it needs to be.
@@ -366,6 +408,117 @@ fn anchor_name(anchor: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validate a network service name.
+///
+/// A **denylist**, where [`anchor_name`] is an allowlist, and the difference is not an oversight: an
+/// anchor is a token this product defines, so it can be held to the characters that token needs,
+/// while a service name is a label the operating system and the user chose. A machine whose services
+/// are named in a non-Latin script, or that has one containing an apostrophe, has a perfectly valid
+/// name this file has no business refusing.
+///
+/// What is left is the three refusals that mean something to `networksetup` itself: an empty name, a
+/// name it would read as a flag, and one carrying a control character that would end up in a
+/// diagnostic line. There is no shell between here and the tool — the name is one argv entry — so
+/// nothing else is needed to make this safe.
+fn service_name(service: &str) -> Result<()> {
+    if service.is_empty() {
+        bail!("the network service name must not be empty");
+    }
+    if service.starts_with('-') {
+        bail!(
+            "the network service name must not begin with a dash, which networksetup would read as a flag"
+        );
+    }
+    if service.chars().any(char::is_control) {
+        bail!("the network service name must not contain control characters");
+    }
+    Ok(())
+}
+
+/// Validate the resolvers, returning them ready to append as argv.
+///
+/// Addresses only. This verb exists to install *our* loopback resolver and to put back what was
+/// there, and both of those are addresses; a name would be a resolver the machine has to resolve,
+/// which is the situation the whole subsystem exists to end.
+fn dns_servers(servers: &[String]) -> Result<Vec<String>> {
+    for server in servers {
+        if server.parse::<std::net::IpAddr>().is_err() {
+            bail!("a DNS server must be an IP literal, not {server:?}");
+        }
+    }
+    Ok(servers.to_vec())
+}
+
+/// Run `networksetup` with a fixed argv, appending the servers.
+///
+/// An empty server list becomes the literal `Empty`, which is the only spelling `networksetup`
+/// accepts for "no servers configured": passing nothing at all is a *query*, so a caller restoring a
+/// service that never had servers would be answered instead of obeyed.
+#[cfg(target_os = "macos")]
+fn networksetup(leading: &[&str], servers: &[String]) -> Result<()> {
+    let tool = Path::new("/usr/sbin/networksetup");
+    if !tool.is_file() {
+        bail!("this platform has no {}", tool.display());
+    }
+    let mut command = std::process::Command::new(tool);
+    command.args(leading);
+    if servers.is_empty() {
+        command.arg("Empty");
+    } else {
+        command.args(servers);
+    }
+    run_tool(&mut command, tool)
+}
+
+/// Empty the resolver cache and ask `mDNSResponder` to reload.
+#[cfg(target_os = "macos")]
+fn flush_cache() -> Result<()> {
+    let dscacheutil = Path::new("/usr/bin/dscacheutil");
+    let killall = Path::new("/usr/bin/killall");
+    for tool in [dscacheutil, killall] {
+        if !tool.is_file() {
+            bail!("this platform has no {}", tool.display());
+        }
+    }
+    run_tool(
+        std::process::Command::new(dscacheutil).arg("-flushcache"),
+        dscacheutil,
+    )?;
+    run_tool(
+        std::process::Command::new(killall).args(["-HUP", "mDNSResponder"]),
+        killall,
+    )
+}
+
+/// Run one prepared command and turn a failure into a sentence.
+#[cfg(target_os = "macos")]
+fn run_tool(command: &mut std::process::Command, tool: &Path) -> Result<()> {
+    let status = command
+        .status()
+        .with_context(|| format!("run {}", tool.display()))?;
+    if !status.success() {
+        bail!("{} exited with {status}", tool.display());
+    }
+    Ok(())
+}
+
+/// A platform without `networksetup` has nothing for the DNS verbs to do.
+///
+/// Built anyway, so the packaging is one shape everywhere and the failure is a sentence rather than a
+/// missing binary — the same reason [`pfctl`] has a stub.
+#[cfg(not(target_os = "macos"))]
+fn networksetup(_leading: &[&str], _servers: &[String]) -> Result<()> {
+    bail!(
+        "the resolver is driven through networksetup only on macOS; this platform uses resolvectl"
+    )
+}
+
+/// See [`networksetup`].
+#[cfg(not(target_os = "macos"))]
+fn flush_cache() -> Result<()> {
+    bail!("the resolver cache is flushed through dscacheutil only on macOS")
+}
+
 /// Run `pfctl` with a fixed argv, optionally appending a file path.
 ///
 /// A separate function rather than a call at each site so the argv shape is in one place: every
@@ -470,6 +623,51 @@ mod tests {
         }
         assert!(anchor_name("com.apple/nekotui-tunbypass").is_ok());
         assert!(anchor_name("nekotui-test_1.0").is_ok());
+    }
+
+    /// The service-name rule refuses only what means something to `networksetup`, and it must not
+    /// refuse a name the operating system would accept: these are real `networksetup` service names,
+    /// including the ones with spaces, slashes and a trailing parenthesised interface.
+    #[test]
+    fn a_service_name_is_accepted_unless_networksetup_would_read_it_differently() {
+        for good in [
+            "Wi-Fi",
+            "USB 10/100/1000 LAN",
+            "Thunderbolt Bridge",
+            "Ethernet 2 (en7)",
+            "iPhone USB",
+            "wi-fi-домашний",
+        ] {
+            assert!(
+                service_name(good).is_ok(),
+                "{good:?} is a name networksetup prints and must be accepted"
+            );
+        }
+        assert!(service_name("").is_err(), "an empty name names nothing");
+        assert!(
+            service_name("-setdnsservers").is_err(),
+            "a leading dash is a flag to networksetup, not a service"
+        );
+        assert!(
+            service_name("Wi-Fi\nEthernet").is_err(),
+            "a control character would break the diagnostic line it is reported in"
+        );
+    }
+
+    /// The resolver list is addresses only, and a name is refused by name.
+    #[test]
+    fn a_dns_server_must_be_an_address_and_an_empty_list_means_no_servers() {
+        assert_eq!(dns_servers(&[]).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            dns_servers(&["127.0.0.1".to_owned(), "::1".to_owned()]).unwrap(),
+            vec!["127.0.0.1".to_owned(), "::1".to_owned()]
+        );
+        for bad in ["", "localhost", "1.1.1.1:53", "tls://1.1.1.1", "-x"] {
+            assert!(
+                dns_servers(&[bad.to_owned()]).is_err(),
+                "{bad:?} is not an address and must not become a resolver"
+            );
+        }
     }
 
     /// A private directory is accepted, and the canonical form is what comes back.

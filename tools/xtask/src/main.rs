@@ -55,6 +55,27 @@ struct Manifest {
     target: std::collections::HashMap<String, Target>,
 }
 
+/// An upstream artefact that is a **container image** rather than a per-platform archive.
+///
+/// A second struct rather than a `#[serde(default)]` on [`Manifest::target`], and the difference is
+/// not cosmetic. `sing-box.toml` and its neighbours *must* declare a target table — a fetch is
+/// per-architecture or it is nothing — while `adguardhome.toml` must not have one, because a
+/// multi-arch index digest already names every architecture's manifest and a target table would be a
+/// second copy of a fact the index owns. Making the field optional to accommodate one file would let
+/// a typo in a `[target]` heading in the *other* four go unnoticed: the manifest would parse, and the
+/// symptom would be "the target is missing" from the fetch rather than "the heading is misspelled"
+/// from the parse, which are two failures that look nothing alike.
+///
+/// So the shape is named twice and each shape stays strict. `image` and `digest` are read for the
+/// report and for no other reason — the runtime is what actually resolves the pin.
+#[derive(Debug, Deserialize)]
+struct ImageManifest {
+    version: String,
+    image: String,
+    digest: String,
+    github_repository: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct Target {
     url: String,
@@ -122,6 +143,12 @@ async fn main() -> Result<()> {
 }
 
 fn read_manifest(path: &str) -> Result<Manifest> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("read {path}"))?;
+    toml::from_str(&text).with_context(|| format!("parse {path}"))
+}
+
+/// The image-shaped counterpart of [`read_manifest`], strict in the same way.
+fn read_image_manifest(path: &str) -> Result<ImageManifest> {
     let text = std::fs::read_to_string(path).with_context(|| format!("read {path}"))?;
     toml::from_str(&text).with_context(|| format!("parse {path}"))
 }
@@ -660,6 +687,23 @@ async fn package(target: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// The latest release tag of a repository, as GitHub reports it.
+///
+/// Split out of [`upstream_check`] because the resolver's manifest is a different shape (see
+/// [`ImageManifest`]) and both halves have to ask the same question the same way.
+async fn latest_release(repository: &str) -> Result<String> {
+    let api = format!("https://api.github.com/repos/{repository}/releases/latest");
+    let json: serde_json::Value = reqwest::Client::new()
+        .get(api)
+        .header(reqwest::header::USER_AGENT, "nekotui-rs-xtask")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(json["tag_name"].as_str().unwrap_or("unknown").to_owned())
+}
+
 async fn upstream_check() -> Result<()> {
     for (name, path) in [
         ("sing-box", "upstream/sing-box.toml"),
@@ -668,31 +712,30 @@ async fn upstream_check() -> Result<()> {
         ("zapret-for-mac", "upstream/zapret-for-mac.toml"),
     ] {
         let manifest = read_manifest(path)?;
-        let api = format!(
-            "https://api.github.com/repos/{}/releases/latest",
-            manifest.github_repository
-        );
-        let json: serde_json::Value = reqwest::Client::new()
-            .get(api)
-            .header(reqwest::header::USER_AGENT, "nekotui-rs-xtask")
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        println!(
-            "{name}: pinned={} latest={}",
-            manifest.version,
-            json["tag_name"].as_str().unwrap_or("unknown")
-        );
+        let latest = latest_release(&manifest.github_repository).await?;
+        println!("{name}: pinned={} latest={latest}", manifest.version);
     }
+    // The DNS resolver, which is pinned as a **container image** rather than a per-platform archive,
+    // so it is read through its own struct and cannot go in the loop above — see `ImageManifest`.
+    //
+    // Reported here for the same reason as the others: the question this command answers is "is the
+    // pin behind upstream", and a pin nobody checks is a pin that quietly ages. The digest is printed
+    // beside the tag because the tag is a label and the digest is the thing that is actually held to:
+    // an upstream that re-tags the version we pin changes the label and not the bytes, and a reader
+    // who saw only the tag would not be able to tell that from a real drift.
+    let image: ImageManifest = read_image_manifest("upstream/adguardhome.toml")?;
+    let latest = latest_release(&image.github_repository).await?;
+    println!(
+        "adguardhome: pinned={} ({}@{}) latest={latest}",
+        image.version, image.image, image.digest
+    );
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Manifest, PLATFORM_TARGETS, Target, host_target, platform_for_target,
+        ImageManifest, Manifest, PLATFORM_TARGETS, Target, host_target, platform_for_target,
         select_asset_target_for_macos_major, wanted_members,
     };
 
@@ -748,6 +791,38 @@ mod tests {
         let xray: Manifest = toml::from_str(include_str!("../../../upstream/xray.toml"))
             .expect("Xray manifest must deserialize");
         assert!(xray.target.contains_key("x86_64-apple-darwin"));
+    }
+
+    /// The resolver's manifest is an **image pin**, and it is a different shape from the four
+    /// archives — which is the whole reason `upstream_check` reads it through its own struct.
+    ///
+    /// Asserted in both directions, and the second half is the one worth having: it parses as an
+    /// `ImageManifest`, and it does **not** parse as a `Manifest`, because that struct requires a
+    /// target table this file must not have. A test that only asserted the first half would pass just
+    /// as well after someone made `Manifest::target` optional to "simplify" the two structs into one —
+    /// and that change would make a misspelled `[target]` heading in `sing-box.toml` parse cleanly and
+    /// surface later as a missing target, which is a different bug in a different place.
+    #[test]
+    fn the_resolver_manifest_is_an_image_pin_and_not_an_archive_pin() {
+        let text = include_str!("../../../upstream/adguardhome.toml");
+        let image: ImageManifest =
+            toml::from_str(text).expect("the resolver manifest must deserialize");
+        assert_eq!(image.image, "adguard/adguardhome");
+        assert_eq!(
+            image.digest.len(),
+            "sha256:".len() + 64,
+            "the pin is a full sha256 digest, not a short or truncated one"
+        );
+        assert!(image.digest.starts_with("sha256:"));
+        assert!(
+            image.version.starts_with('v'),
+            "the version is the upstream tag as published: {}",
+            image.version
+        );
+        assert!(
+            toml::from_str::<Manifest>(text).is_err(),
+            "an image pin must not parse as an archive manifest"
+        );
     }
 
     #[test]
