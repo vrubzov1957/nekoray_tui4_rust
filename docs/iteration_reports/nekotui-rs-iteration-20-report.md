@@ -1,9 +1,11 @@
 # nekotui-rs — iteration 20 report
 
-**Status: COMPLETE (pending commit)**
-**Date:** 2026-10-03
+**Status: COMPLETE**
+**Date:** 2026-10-03, extended 2026-10-04
 **Project id:** `nekotui-rs`
 **Base commit:** `49fc81c` — `feat(zapret,carrier): prefer a native dockerd inside WSL2 as the Windows carrier`
+**Committed as:** `53f15f2` (the subsystem) and `5766c1e` (the control's label); the filtering pass of
+§2.10 is uncommitted on top of `5766c1e`
 **Scope:** a **bonus** subsystem built to `docs/architecture/dns-subsystem-decision-v1.md` — an AdGuard
 Home container as an encrypted DNS intermediary, with a `DNS` header control on `Z`, its own container
 lifecycle, a boot guard, and distribution that prepares the ecosystem without activating it. No zapret
@@ -47,10 +49,12 @@ measurement rather than listed as `not-run`, and §6 says per row what ran and w
 
 The subsystem's purpose is stated where a user meets it, and it is **not** a bypass:
 
-* It **resolves** names, it does not **filter** them: `filtering_enabled: false`, no safe browsing, no
-  parental control, no safe search, `--no-check-update`. §D9's argument is the reason — a filter whose
-  false positives are invisible produces "почему не открывается", and the button promises to *unblock*
-  DNS, not to curate it.
+* It **resolves** names, and refuses only what is **known to be malicious** (ADR-0074, §2.10): no ad
+  list, no tracker list, no parental control, no safe search, `--no-check-update`. §D9's argument is the
+  reason the scope is drawn there — a filter whose false positives are invisible produces "почему не
+  открывается", and the button promises to *unblock* DNS, not to curate it. A malware or phishing entry
+  is the one category that does not raise that objection, because the user it would inconvenience is the
+  one it protects.
 * Privacy posture by default: the query log is **in memory** (`file_enabled: false`), the control
   interface is published on **loopback only and with authentication** (a generated password, bcrypt
   hash in the seed config, file mode `0600`).
@@ -153,7 +157,7 @@ DNS"). `nekotuid`'s tick performs the re-arm half once the engine is healthy.
 ### 2.8 The static verifier grew a DNS invariant set
 
 `scripts/verify-static.py` gained `check_dns_subsystem()`: the digest agreement between `spec.rs` and
-`upstream/adguardhome.toml`, **thirty-two** named invariants, and the requirement that ADR-0066…0073 exist
+`upstream/adguardhome.toml`, **thirty-three** named invariants, and the requirement that ADR-0066…0074 exist
 exactly once. Three of the new assertions were **deliberately broken first** and observed to fail before
 being made to pass (the digest pair, the loopback set, the restore-before-stop ordering), and the same was
 done for each invariant added afterwards.
@@ -251,6 +255,56 @@ three cases rather than two, and the third reads `not observed by this command`.
 this iteration has found a message that named a component instead of a fact (ADR-0070, ADR-0073, and
 here), and it is the reason §5's decision 14 exists.
 
+### 2.10 The resolver blocks known-malicious names, and nothing else (ADR-0074)
+
+§D9 and ADR-0066 both said the resolver *resolves* and does not *filter*, and the argument was about
+**curation**: a false positive from an ad list is indistinguishable, from the user's side, from the blocking
+the subsystem exists to avoid. What that argument does not cover is a domain whose only purpose is to harm
+the machine. So the line moved to that category and stopped there.
+
+**The lists, and the measurement that allowed them.** The AdGuard Hostlists Registry publishes a
+machine-readable index (`assets/filters.json`); of its 64 lists, **17** carry `purpose:security`. Two were
+taken — `filter_11.txt` (URLHaus, abuse.ch's malware feed, 3 212 rules) and `filter_30.txt` (PhishTank and
+OpenPhish, 38 624 rules) — and both had to pass one test before they could be enabled, because the canary is
+step 4 *and* step 8 of the transaction and a list that blocked a canary name would make the resolver
+impossible to turn on:
+
+| List | `example.com` | `www.youtube.com` | `discord.com` | `youtu.be` |
+|---|---|---|---|---|
+| URLHaus (`filter_11`) | 0 | 0 | 0 | 0 |
+| PhishTank/OpenPhish (`filter_30`) | 0 | 0 | 0 | 0 |
+
+Exact matches only, on `||name^`, `||name` and `www.name`. The near-misses are the interesting part and they
+point the other way: the lists *do* contain `royoutube.com`, `sketchydiscord.com` and `youtube.com.pl`,
+which are typosquats registered against the names the canary uses. Three other security lists were rejected
+on this check rather than on size — `Dandelion Sprout's Anti-Malware List`, `ShadowWhisperer's Malware List`
+and `HaGeZi's Threat Intelligence Feeds`, the last at 2.4 million rules.
+
+**The YAML shape was read from the image, not from the docs.** One detail decides whether the lists are read
+at all: `filters` is a **top-level** key, and `filtering.Config.Filters` is tagged `yaml:"-"` in
+`internal/filtering/filtering.go`. Both facts are in the pinned `v0.107.79` source, and the documentation
+page does not state either.
+
+**The scope is pinned as an absence, not as a flag.** `check_dns_subsystem()` asserts the two registry URLs
+and asserts the absence of `assets/filter_1.txt` and `assets/filter_2.txt` — the two lists AdGuard Home
+enables on its own first run, one an ad filter and one the AdAway ad list — plus `parental_enabled`,
+`safebrowsing_enabled`, `safe_search` and `blocked_services`. A flag would not carry the property: an ad
+list swapped into the same table would leave every other test in the repository passing while changing what
+the button promises.
+
+**The switch is a variable, because the config is generated.** `AdGuardHome.yaml` is rewritten on every
+activation — a decision this subsystem already relies on and states in its own header — so a user who
+flipped `filtering_enabled` in that file would find it silently undone on the next press of `Z`.
+`NEKOTUI_DNS_FILTERING=off` is the switch; `security` is the default, and any unrecognised value keeps the
+default rather than failing an enable. The generated comment now states the state the machine is in, what is
+blocked, that nothing else is, and that editing the file does nothing — naming the variable instead. A
+comment inviting a hand edit would be the one instruction in this product that cannot work.
+
+**`seed_config` stayed pure.** `DnsFiltering` is an argument, not a global read: the environment is IO, and
+a pure function that reads it is one no test can pin. The parse is split into `parse_filtering` so it can be
+tested without writing to the process environment — which this workspace forbids anyway, since
+`unsafe_code = forbid` makes `std::env::set_var` unavailable.
+
 ## 3. Changed and new files
 
 Nothing was deleted except the roadmap's own previous location (`docs-working/nekotui-rs-iteration-17-working.md`
@@ -261,7 +315,7 @@ Nothing was deleted except the roadmap's own previous location (`docs-working/ne
 | `crates/neko-domain/src/dns.rs` | **new** — the vocabulary: `DnsState`, `DnsUpstream`/`DnsUpstream::parse`, `DnsIncident`/`DnsIncidentReason`, `DnsSnapshot`, the upstream preset; 14 tests |
 | `crates/neko-platform/src/system_dns.rs` | **new** — the OS backends (macOS `networksetup`, Linux `resolvectl`, Windows `netsh`) as **argv lists, never shell**; parsers on fixtures; 12 tests |
 | `crates/neko-platform/src/dns_probe.rs` | **new** — the direct UDP canary and the system-path canary, and the verdict vocabulary: `Ok`, `NoData`, `NxdomainAuthoritative`, `Nxdomain`, `Unusable`, `Rcode`, `Timeout`, `Transport`; 15 tests |
-| `crates/neko-runtime/src/dns/{mod,spec,presets,secret,control,engine}.rs` | **new** — the container spec (pinned digest, loopback-only publication, no capability), the seed config and its golden test, the bcrypt secret, the AGH HTTP control client, and the `DnsEngine` trait with `ContainerDnsEngine`; 32 tests |
+| `crates/neko-runtime/src/dns/{mod,spec,presets,secret,control,engine}.rs` | **new** — the container spec (pinned digest, loopback-only publication, no capability), the seed config and its golden test, the security filter table and the filtering switch (ADR-0074), the bcrypt secret, the AGH HTTP control client, and the `DnsEngine` trait with `ContainerDnsEngine`; 35 tests |
 | `crates/neko-runtime/src/zapret/carrier.rs` | `ContainerRun`, `PortPublish`, `Mount`, `RestartPolicy`, `ContainerState`, `run_container`, `start`, `state`, `remove`, `logs`, and **`pull()`** with `PULL_TIMEOUT = 600s`; `ExitRun::run` untouched; 4 tests |
 | `crates/neko-store/migrations/0010_dns_journal.sql` | **new** — the journal, with **two** flags: `enabled_by_us` (ownership) and `intent` (the user's wish) |
 | `crates/neko-store/src/migrations.rs` | `MIGRATION_10`, `CURRENT_SCHEMA_VERSION` 9 → **10**, the v9→v10 test; 1 test |
@@ -290,9 +344,9 @@ Nothing was deleted except the roadmap's own previous location (`docs-working/ne
 | `crates/neko-platform/src/dns_host_port.rs` | **new** — `HostPortState` (`Listening`/`Absent`/`Unknown`) and the host-port question the readiness wait asks before blaming the resolver (ADR-0070) |
 | `crates/neko-runtime/src/dns/endpoint.rs` | **new** — the discovery of the address the runtime publishes on: `publish_address()`, `parse_colima_status`, `is_publishable_endpoint`, the process-wide cache and `forget()` (ADR-0071) |
 | `scripts/verify-static.py` | `check_dns_subsystem()` |
-| `docs/adr/ADR-0066…ADR-0073` | **new** — eight ADRs |
+| `docs/adr/ADR-0066…ADR-0074` | **new** — nine ADRs |
 | `docs/architecture/dns-subsystem-decision-v1.md` | **new** — the input document, kept in the tree |
-| `docs/working/nekotui-rs-iteration-20-working.md` | **new** — the roadmap; §10.2 deviations, §10.5 the G3 measurement, §10.6 the address, §10.7 the dropped datagram, §10.8 the honest empty answer, §10.9 the button's label |
+| `docs/working/nekotui-rs-iteration-20-working.md` | **new** — the roadmap; §10.2 deviations, §10.5 the G3 measurement, §10.6 the address, §10.7 the dropped datagram, §10.8 the honest empty answer, §10.9 the button's label, §10.10 the filtering scope |
 | `CHANGELOG.md`, `project.json` | the iteration's record |
 
 Files changed **again** by the live pass (§2.9): `crates/neko-runtime/src/dns/{spec,engine,mod}.rs` (the
@@ -303,6 +357,13 @@ vocabulary), `crates/neko-domain/src/dns.rs` (`endpoint_at`, `is_publishable_end
 `is_pointed_at`), `crates/neko-tui/src/app.rs` (the flash names the observed endpoint),
 `scripts/verify-static.py`, `CHANGELOG.md`, `docs/working/…`, and `docs/adr/ADR-0070` (partly superseded).
 
+Files changed by the **filtering pass** (§2.10): `crates/neko-runtime/src/dns/spec.rs` (`DnsFiltering`,
+`SECURITY_FILTERS`, `FILTERING_ENV`, `filtering_from_env`, `parse_filtering`, the generator's third
+argument and the three comment constants), `crates/neko-runtime/src/dns/{engine,mod}.rs` (the one call
+site and the re-exports), `scripts/verify-static.py` (the invariant that replaced "the resolver is an
+intermediary and not a filter"), `README.md`, `CHANGELOG.md`, `project.json`, the roadmap's §10.10, and
+`docs/adr/ADR-0074` (new).
+
 ## 4. Checks
 
 Run after the last edit of the iteration, so these numbers are the tree's current state.
@@ -311,10 +372,10 @@ Run after the last edit of the iteration, so these numbers are the tree's curren
 |---|---|---|
 | `cargo fmt --all -- --check` | passed | clean, re-run after the last edit |
 | `cargo check --workspace --all-targets --all-features --locked` | passed | **zero warnings, and no `--exclude`.** Both halves are new: the command could not run at all without excluding `nekotui-win-helper`, and the two rustc warnings in `neko-runtime`'s `supervisor.rs` made it noisy when it did. See §8 |
-| `cargo test --workspace --locked --no-fail-fast` | **818 passed / 2 failed / 1 ignored** | **no `--exclude` needed** (see §8). The two failures are `neko-platform::identity::tests::{a_pid_no_process_can_hold_is_gone, the_running_process_has_a_creation_time_identity}`, and they fail with `ps failed: Operation not permitted` — an **environment** restriction on the machine this pass was run from (`/bin/ps` cannot be spawned at all there, with or without a sandbox), not a defect in the code. `identity.rs` is unmodified. Per target: `neko-runtime` lib **256**, `neko-import` lib **123**, `neko-tui` lib **121**, `neko-control` lib **100** (+1 ignored), `neko-platform` lib **85** (+2 failed), `neko-domain` lib **48**, `neko-store` lib **27**, `xtask` **16**, `nekotui` **11**, `nekotui-helper` **10**, `neko-api` lib **7**, `nekotui-win-helper` **0** on this host (its 7 tests are inside the `#[cfg(windows)]` module), `nekotuid` **0**, integration 3 + 3 + 7, doctest 1 |
+| `cargo test --workspace --locked --no-fail-fast` | **821 passed / 2 failed / 1 ignored** | **no `--exclude` needed** (see §8). The two failures are `neko-platform::identity::tests::{a_pid_no_process_can_hold_is_gone, the_running_process_has_a_creation_time_identity}`, and they fail with `ps failed: Operation not permitted` — an **environment** restriction on the machine this pass was run from (`/bin/ps` cannot be spawned at all there, with or without a sandbox), not a defect in the code. `identity.rs` is unmodified. Per target: `neko-runtime` lib **259**, `neko-import` lib **123**, `neko-tui` lib **121**, `neko-control` lib **100** (+1 ignored), `neko-platform` lib **85** (+2 failed), `neko-domain` lib **48**, `neko-store` lib **27**, `xtask` **16**, `nekotui` **11**, `nekotui-helper` **10**, `neko-api` lib **7**, `nekotui-win-helper` **0** on this host (its 7 tests are inside the `#[cfg(windows)]` module), `nekotuid` **0**, integration 3 + 3 + 7, doctest 1 |
 | `cargo clippy -p <crate> --all-targets --all-features --no-deps` | **0 on added lines** | see below — measured per **line**, not per crate |
 | `sh scripts/package.sh macos` | **passed** | `cargo build --workspace --release --locked` finishes and `xtask package` stages `dist/darwin-arm64` (`nekotui`, `nekotuid`, `nekotui-helper`, `bin/`, README, notices). **No `nekotui-win-helper` in the macOS bundle** — the packaging was already right; only the build was broken |
-| `scripts/verify-static.py` | **115 passed, 1 failed** | the failure is the pre-existing `check_archive_hygiene` (`dist`/`target` present in the working tree), unchanged and unrelated. `check_dns_subsystem()` alone contributes **32** assertions |
+| `scripts/verify-static.py` | **116 passed, 1 failed** | the failure is the pre-existing `check_archive_hygiene` (`dist`/`target` present in the working tree), unchanged and unrelated. `check_dns_subsystem()` alone contributes **33** assertions |
 | `sh scripts/zapret-ctr.sh help` | passed | the new `dns-setup` line renders |
 | `just --dry-run net-ctr-setup` | passed | emits `carrier`, `doctor`, `build`, `import` (home `package`), `status`, `dns-setup` (home `package`); `net-ctr-setup dev` forwards `dev` to **both** halves |
 | `docker run … adguard/adguardhome:v0.107.79` | **run** | the resolver was started from the seed config on a machine with Colima, with `NEKOTUI_CTR_RUNTIME=/usr/local/bin/docker`; the container reached `Up` with `192.168.64.2:53->53/tcp` and `/udp` published (G1, §6) |
@@ -354,19 +415,20 @@ FakeDns` block** with the reason stated (the signatures belong to the trait, not
 message rewrite uses `clone_into` — which is what the write actually is, a replacement of the text in an
 existing buffer.
 
-**Test functions added: 128** (measured, not estimated: `738` `#[test]`/`#[tokio::test]` attributes at
-`HEAD` against `866` in the working tree, and the per-file diff over every changed `.rs` file yields the
-same 128). The new DNS files carry **113**: `neko-control/src/dns.rs` 27, `neko-platform/src/dns_probe.rs`
-15, `neko-domain/src/dns.rs` 14, `neko-runtime/src/dns/spec.rs` 14, `neko-platform/src/system_dns.rs` 12,
-`neko-runtime/src/dns/engine.rs` 6, `neko-platform/src/dns_host_port.rs` 5,
-`neko-runtime/src/dns/secret.rs` 5, `neko-runtime/src/dns/endpoint.rs` 5, `neko-runtime/src/dns/presets.rs`
-4, `bins/nekotui/src/dns.rs` 3, `neko-runtime/src/dns/control.rs` 3. The remaining **15** are additions to
-files that already had tests — `crates/neko-runtime/src/zapret/carrier.rs` +4 (9 → 13),
-`neko-tui/src/app.rs` +3 (14 → 17), `bins/nekotui-helper/src/main.rs` +2 (8 → 10), and one each in
-`neko-runtime/src/zapret/exit.rs` (17 → 18), `neko-api/src/wire.rs` (6 → 7),
-`neko-store/src/migrations.rs` (5 → 6), `neko-tui/src/input.rs` (4 → 5), `neko-tui/src/render.rs` (9 → 10)
-and `tools/xtask/src/main.rs` (15 → 16). `bins/nekotui-win-helper`'s seven tests moved from `main.rs` into
-the `#[cfg(windows)] mod windows` without changing count, which is the fix §9 describes.
+**Test functions added: 131** (measured, not estimated: `738` `#[test]`/`#[tokio::test]` attributes at the
+base commit `49fc81c` against `869` in the working tree, and the per-file diff over every changed `.rs` file
+yields the same number). The new DNS files carry **116**: `neko-control/src/dns.rs` 27,
+`neko-platform/src/dns_probe.rs` 15, `neko-domain/src/dns.rs` 14, `neko-runtime/src/dns/spec.rs` 17,
+`neko-platform/src/system_dns.rs` 12, `neko-runtime/src/dns/engine.rs` 6,
+`neko-platform/src/dns_host_port.rs` 5, `neko-runtime/src/dns/secret.rs` 5,
+`neko-runtime/src/dns/endpoint.rs` 5, `neko-runtime/src/dns/presets.rs` 4, `bins/nekotui/src/dns.rs` 3,
+`neko-runtime/src/dns/control.rs` 3. The remaining **15** are additions to files that already had tests —
+`crates/neko-runtime/src/zapret/carrier.rs` +4 (9 → 13), `neko-tui/src/app.rs` +3 (14 → 17),
+`bins/nekotui-helper/src/main.rs` +2 (8 → 10), and one each in `neko-runtime/src/zapret/exit.rs` (17 → 18),
+`neko-api/src/wire.rs` (6 → 7), `neko-store/src/migrations.rs` (5 → 6), `neko-tui/src/input.rs` (4 → 5),
+`neko-tui/src/render.rs` (9 → 10) and `tools/xtask/src/main.rs` (15 → 16).
+`bins/nekotui-win-helper`'s seven tests moved from `main.rs` into the `#[cfg(windows)] mod windows` without
+changing count, which is the fix §8 describes.
 
 ## 5. Decisions
 
@@ -429,6 +491,20 @@ the `#[cfg(windows)] mod windows` without changing count, which is the fix §9 d
     an incident blamed a resolver that had answered correctly, and a status line called a working resolver
     `Degraded`. Each fix makes the product **ask** — the host about the port, the runtime about the
     address, the zone about whether the name has records of that type — instead of assuming.
+15. **The header control is named by its transports, because both are in use** (the roadmap's §10.9).
+    `DoT/DoH` rather than `DNS`: the label is the one fact the key and the colour cannot carry, and naming a
+    single protocol would be a claim the seed config does not make — every operator in
+    `presets::CANDIDATES` has a `tls://` and an `https://` candidate, `sweep` keeps **each** that answers
+    rather than picking one per operator, and `upstream_mode: parallel` asks them all. Measured: three DoT
+    upstreams and two DoH ones.
+16. **The resolver filters, and only what is known to be malicious** (ADR-0074, §2.10). ADR-0066's argument
+    against filtering was about **curation** — an ad list's false positive is indistinguishable from the
+    blocking the subsystem exists to avoid — and it does not reach a domain whose only purpose is harm. So
+    the scope is a table of two `purpose:security` lists and nothing else, pinned as an **absence** in the
+    verifier rather than as a flag, because a list swapped into the same table would leave every test in the
+    repository passing. The switch is `NEKOTUI_DNS_FILTERING=off`, not an edit to the generated config: that
+    file is rewritten on every activation, so the obvious edit would be silently undone — which is why the
+    generated comment names the variable instead.
 
 ## 6. Manual verification
 
@@ -533,6 +609,22 @@ iteration's item 3.
     canary fix, a user who had pressed `Z` before still sees the old `canary_failed` line until they press
     `Z` again — accurate as history, confusing as a status line. On the live machine the incident **is**
     clear, because the enable that followed succeeded.
+12. **A filter list that drifts into blocking a canary name would make the resolver un-enableable**
+    (ADR-0074). The canary is step 4 *and* step 8 of the transaction, so the enable fails closed and refuses
+    rather than pointing the machine at a resolver that cannot pass its own health check — the failure names
+    the blocked name, so it is diagnosable, but the cause is a list changing under the product rather than
+    anything the user did. Both lists were measured not to block `example.com`, `www.youtube.com` or
+    `discord.com`, and no allow-list guards against drift here: the canary's names live in `neko-control`,
+    which `neko-runtime` may not depend on, so an allow-list would mean moving the names down a crate.
+13. **The container must reach `adguardteam.github.io` to fetch the lists, and the product does not report
+    whether it did.** If the fetch fails, AdGuard Home starts with no rules and logs it — the degradation is
+    "filtering is off", which is the safe direction, but `nekotui dns doctor` does not yet report the loaded
+    rule count, so the state is invisible from the product's side.
+14. **The filtering scope is verified statically, not against a live list.** The two URLs and the absences
+    are pinned in `verify-static.py`, and the canary-safety measurement in §2.10 was taken by hand against
+    the lists as they stood on 2026-10-04. A test cannot re-take it: the lists change, and the repository
+    has no network in its test suite. What protects the enable path is the canary itself, which fails closed
+    (limitation 12).
 
 ## 8. What the iteration fixed in the repository itself
 

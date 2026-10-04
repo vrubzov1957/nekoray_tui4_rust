@@ -2,7 +2,8 @@
 
 ## Unreleased — iteration 20
 
-- **a bonus DNS subsystem, and nothing else touched** (ADR-0066, ADR-0067, ADR-0068, ADR-0069). An
+- **a bonus DNS subsystem, and nothing else touched** (ADR-0066, ADR-0067, ADR-0068, ADR-0069,
+  ADR-0074). An
   encrypted, IP-literal resolver — AdGuard Home pinned as a container **image by digest** — with a
   `DoT/DoH` control in the header beside `Zapret`, hotkey `Z`, lilac while it is on; its own ecosystem
   prepared by recipes and by both install scripts, which activate nothing. Store schema 9 → 10, one
@@ -26,13 +27,22 @@
     whether a middlebox sees the traffic. The successful enable says so in as many words — "the encrypted
     resolver's operator sees your names now, not your provider" — because that is the one instant it is a
     fact about a change rather than a paragraph in a manual.
-  - **it resolves names; it does not filter them.** `filtering_enabled: false`, and the test that pins it:
-    the promise of a control called "unblock DNS" is that lookups stop being rewritten, not that some of
-    them start being refused. An ad-blocking tier would be a second switch with its own false-positive
-    story ("why does this site not open"), and shipping it under the same button would make the first
-    promise unverifiable. The query log is **in memory only** (`querylog.file_enabled: false`), because a
-    resolver that persists every name a machine looked up is a file worth seizing; safe browsing,
-    parental control and safe search are off, which is the filtering above under other names;
+  - **it resolves names, and refuses only what is known to be malicious** (ADR-0074). The promise of a
+    control called "unblock DNS" is that lookups stop being *rewritten*, and an ad-blocking tier under the
+    same button would make that promise unverifiable — a false positive there is indistinguishable from
+    the blocking the subsystem exists to avoid. So the line is drawn at the one category that survives the
+    objection: `SECURITY_FILTERS` enables two `purpose:security` lists from the AdGuard Hostlists Registry
+    — URLHaus (malware, 3 212 rules) and PhishTank/OpenPhish (phishing, 38 624 rules) — and nothing else.
+    Ad, tracker, parental-control and safe-search filtering stay off, and the static verifier pins their
+    **absence** rather than a flag, because an ad list swapped into the same table would leave every test
+    in the repository passing while changing what the button promises. Both lists were measured against
+    the canary's own names before being enabled: neither blocks `example.com`, `www.youtube.com` or
+    `discord.com`, and the near-misses are typosquats registered against them. The switch is
+    `NEKOTUI_DNS_FILTERING=off`, not an edit to the generated config — that file is rewritten on every
+    activation, so a hand edit would be silently undone, and its own comment now says so and names the
+    variable. `seed_config` stays a pure function: `DnsFiltering` is an argument, and the environment is
+    read by `filtering_from_env`. The query log is **in memory only** (`querylog.file_enabled: false`),
+    because a resolver that persists every name a machine looked up is a file worth seizing;
     `--no-check-update` comes from the image's own pinned `CMD`, so the container cannot reach out on its
     own behalf. The API and UI bind to **loopback only, with authentication** — a generated password
     stored as a bcrypt hash in the seed config — because a loopback service without a password is

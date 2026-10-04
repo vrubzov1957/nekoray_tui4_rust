@@ -241,7 +241,7 @@ impl ContainerDnsEngine {
     /// [`ErrorCode::IoError`] when a directory or the file cannot be written.
     pub fn write_config(&self, upstreams: &[DnsUpstream]) -> Result<String, PublicError> {
         let hash = crate::dns::secret::hash_password(&self.password)?;
-        let config = spec::seed_config(&hash, upstreams);
+        let config = spec::seed_config(&hash, upstreams, spec::filtering_from_env());
         for dir in spec::required_dirs(&self.run) {
             std::fs::create_dir_all(dir).map_err(|error| {
                 PublicError::new(

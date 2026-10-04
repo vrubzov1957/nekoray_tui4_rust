@@ -975,7 +975,7 @@ def _raw_string_end(text: str, i: int) -> int | None:
 
 
 def check_dns_subsystem() -> None:
-    """The DNS resolver's invariants, and the ones a compile cannot see (ADR-0066…ADR-0073).
+    """The DNS resolver's invariants, and the ones a compile cannot see (ADR-0066…ADR-0074).
 
     Structural for the same reason the rest of this file is: most of these are properties of *text*
     rather than of a program. One digest written in two files, a key that has to stay case-sensitive, a
@@ -1043,8 +1043,28 @@ def check_dns_subsystem() -> None:
             and "a_spec_that_exposes_the_resolver_is_refused_by_name" in dns_spec,
         ),
         (
-            "the resolver is an intermediary and not a filter",
-            "filtering_enabled: false" in dns_spec
+            "the resolver's filter lists are security lists, and it curates nothing else",
+            # ADR-0074. The line is drawn at *known-malicious* names, and a flag cannot carry that:
+            # an ad list swapped into the same table would leave every other test in the repository
+            # passing while changing what the button promises. So the invariant is the scope of the
+            # table — the two registry URLs, and the *absence* of every list and every feature that
+            # would make this resolver a curator rather than a resolver.
+            "SECURITY_FILTERS: &[(u32, &str, &str)]" in dns_spec
+            and "HostlistsRegistry/assets/filter_11.txt" in dns_spec
+            and "HostlistsRegistry/assets/filter_30.txt" in dns_spec
+            # The two lists AdGuard Home ships enabled on first run: `filter_1` is its ad filter and
+            # `filter_2` the AdAway ad list. The trailing quote is what makes these URL literals
+            # rather than the bare file names the tests mention while refusing them.
+            and 'assets/filter_1.txt"' not in dns_spec
+            and 'assets/filter_2.txt"' not in dns_spec
+            and "parental_enabled" not in dns_spec
+            and "safebrowsing_enabled" not in dns_spec
+            and "safe_search" not in dns_spec
+            and "blocked_services" not in dns_spec
+            # On by default, with the switch documented where a user reads the config.
+            and "protection_enabled" in dns_spec
+            and "NEKOTUI_DNS_FILTERING" in dns_spec
+            and "filtering_from_env" in dns_spec
             and "file_enabled: false" in dns_spec
             and "not a way to defeat DPI" in dns_module,
         ),
@@ -1243,7 +1263,7 @@ def check_dns_subsystem() -> None:
 
     # ── The records ─────────────────────────────────────────────────────────────────────────────
     adr_dir = ROOT / "docs" / "adr"
-    for number in ("0066", "0067", "0068", "0069", "0070", "0071", "0072", "0073"):
+    for number in ("0066", "0067", "0068", "0069", "0070", "0071", "0072", "0073", "0074"):
         matches = sorted(adr_dir.glob(f"ADR-{number}-*.md"))
         require(
             f"ADR-{number} exists exactly once",

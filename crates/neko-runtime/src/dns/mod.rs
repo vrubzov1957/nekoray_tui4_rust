@@ -42,7 +42,8 @@ pub use engine::{ContainerDnsEngine, DnsEngine, DnsHealth, SWEEP_TIMEOUT, sweep}
 pub use presets::{CANDIDATES, candidate_upstreams, candidates};
 pub use secret::{generate_password, hash_password, verify_password};
 pub use spec::{
-    CONF_FILE, CONF_MOUNT, CONTAINER_NAME, DnsRun, IMAGE_DIGEST, IMAGE_NAME, IMAGE_TAG, LABEL_MARK,
-    LABEL_UI_PORT, MARK_VALUE, UI_PORT, WORK_MOUNT, ensure_not_an_open_resolver, image_label,
-    image_reference, list_filter, seed_config,
+    CONF_FILE, CONF_MOUNT, CONTAINER_NAME, DnsFiltering, DnsRun, FILTERING_ENV, IMAGE_DIGEST,
+    IMAGE_NAME, IMAGE_TAG, LABEL_MARK, LABEL_UI_PORT, MARK_VALUE, SECURITY_FILTERS, UI_PORT,
+    WORK_MOUNT, ensure_not_an_open_resolver, filtering_from_env, image_label, image_reference,
+    list_filter, seed_config,
 };

@@ -267,31 +267,124 @@ impl DnsRun {
     }
 }
 
+/// Which filter lists the resolver is given — the one place that decision is made.
+///
+/// # Why the security lists are on and the ad lists are not
+///
+/// The subsystem's promise is that lookups stop being **rewritten**, and filtering is the one thing
+/// that can weaken it: a name that comes back refused looks, from the user's side, exactly like the
+/// blocking the subsystem exists to avoid. So the scope is drawn at the only line that survives that
+/// objection — **known-malicious names**. A malware or phishing entry is a domain whose purpose is to
+/// do the user harm, and refusing it is not curation: the false positive that makes an ad list
+/// unacceptable ("why does this site not open") is the *desired* outcome here.
+///
+/// Ad, tracker, parental-control and safe-search filtering stay off, and [`SECURITY_FILTERS`] is the
+/// only table the generator reads. See ADR-0074.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DnsFiltering {
+    /// The security lists in [`SECURITY_FILTERS`], and nothing else. The default.
+    #[default]
+    Security,
+    /// No filter lists at all, and no name refused.
+    Off,
+}
+
+/// The environment variable that chooses [`DnsFiltering`].
+///
+/// Read by [`filtering_from_env`] rather than inside [`seed_config`], which stays a pure function of
+/// its arguments: the environment is IO, and a pure function that reads it is one no test can pin.
+pub const FILTERING_ENV: &str = "NEKOTUI_DNS_FILTERING";
+
+/// The **security** filter lists, as `(id, name, url)`.
+///
+/// Both are entries of the AdGuard Hostlists Registry, re-hosted there rather than fetched from each
+/// maintainer, and both carry `purpose:security` in that registry's `filters.json`:
+///
+/// * `filter_11.txt` — URLHaus, abuse.ch's malware-distribution list.
+/// * `filter_30.txt` — PhishTank and OpenPhish, the two canonical phishing feeds.
+///
+/// # The two properties the choice has to keep
+///
+/// * **Not one of them may block a name the canary asks about.** The canary is step 4 *and* step 8 of
+///   the transaction, so a list that blocked `example.com`, `www.youtube.com` or `discord.com` would
+///   make the resolver impossible to enable — the transaction refuses rather than pointing the machine
+///   at a resolver that cannot answer its own health check. Measured against both lists: no entry
+///   blocks any of those names, and the near-misses are typosquats (`royoutube.com`,
+///   `sketchydiscord.com`), which is the opposite of a conflict.
+/// * **The ids are stable.** AdGuard Home keys a list's on-disk copy by id, so renumbering these
+///   would download the same list again under a second name instead of updating it.
+pub const SECURITY_FILTERS: &[(u32, &str, &str)] = &[
+    (
+        1,
+        "Malicious URL Blocklist (URLHaus)",
+        "https://adguardteam.github.io/HostlistsRegistry/assets/filter_11.txt",
+    ),
+    (
+        2,
+        "Phishing URL Blocklist (PhishTank and OpenPhish)",
+        "https://adguardteam.github.io/HostlistsRegistry/assets/filter_30.txt",
+    ),
+];
+
+/// [`DnsFiltering`] as the environment asks for it, defaulting to [`DnsFiltering::Security`].
+#[must_use]
+pub fn filtering_from_env() -> DnsFiltering {
+    parse_filtering(std::env::var(FILTERING_ENV).ok().as_deref())
+}
+
+/// The parse half of [`filtering_from_env`], split out so it can be tested without writing to the
+/// process environment.
+///
+/// Only `off` — trimmed and case-insensitive — turns filtering off. Anything else, including an
+/// unset variable and a value nobody recognises, keeps the default rather than being an error: this
+/// is read on the enable path, and failing an enable over a misspelled variable would be a worse
+/// outcome than the default the variable exists to override.
+fn parse_filtering(value: Option<&str>) -> DnsFiltering {
+    match value {
+        Some(value) if value.trim().eq_ignore_ascii_case("off") => DnsFiltering::Off,
+        _ => DnsFiltering::Security,
+    }
+}
+
 /// The seed config the resolver is handed, with `password_hash` for its HTTP account.
 ///
-/// A pure function of its arguments, and the reason is the golden test: the YAML is the *interface*
-/// between this product and an image we do not build, so a change to it should be a visible change
-/// to a committed expectation rather than a diff nobody reads.
+/// A pure function of its arguments — `filtering` included, which is why the environment is read in
+/// [`filtering_from_env`] and not here — and the reason is the golden test: the YAML is the
+/// *interface* between this product and an image we do not build, so a change to it should be a
+/// visible change to a committed expectation rather than a diff nobody reads.
 ///
-/// # The fields, and the three that carry a decision
+/// # The fields, and the four that carry a decision
 ///
-/// Most of this is the schema §4 of the decision document sketches. Three lines are decisions rather
+/// Most of this is the schema §4 of the decision document sketches. Four blocks are decisions rather
 /// than transcription:
 ///
-/// * `filtering_enabled: false` — the button promises "unblock DNS", not "filter". §D9: turning
-///   filtering on by default produces "why does this site not open" reports, and a false positive
-///   there is indistinguishable from the blocking the subsystem exists to avoid.
+/// * `filtering` — **security lists only**, and the whole argument is on [`DnsFiltering`]. The one
+///   sentence worth repeating here is what is *not* in [`SECURITY_FILTERS`]: no ad list, no tracker
+///   list, no parental control, no safe search. ADR-0074.
 /// * `querylog.file_enabled: false` — the log is in memory only. A resolver that persists every name
 ///   the machine looked up has built the exact record this subsystem exists to stop the *provider*
 ///   from having.
 /// * `upstream_mode: parallel` — safe **only** because every upstream is encrypted and authenticated.
 ///   With plain UDP the first answer would be the forged one, which is the dnsmasq failure the wiki
 ///   describes; §D2 records why this line and that policy have to move together.
+/// * `serve_plain_dns: true` — the machine talks plain DNS to the container and the container talks
+///   encrypted DNS outwards. That asymmetry is the mechanism rather than an oversight.
 ///
 /// `bootstrap_dns` is written even though IP-literal upstreams never use it: it is a formality that
 /// costs one line, and leaving it out would make the config read as if names were in play.
+///
+/// # The comment beside the filtering block is load-bearing
+///
+/// The generated file says, next to the block it describes, that editing it is lost and which
+/// variable is the real switch. That is not decoration: the file **is** rewritten on every
+/// activation, so a comment inviting a hand edit would be the one instruction in this product that
+/// cannot work.
 #[must_use]
-pub fn seed_config(password_hash: &str, upstreams: &[DnsUpstream]) -> String {
+pub fn seed_config(
+    password_hash: &str,
+    upstreams: &[DnsUpstream],
+    filtering: DnsFiltering,
+) -> String {
     let mut yaml = String::with_capacity(1024);
     yaml.push_str(
         "# Generated by NekoTUI. Do not edit: the file is rewritten from the store on every\n\
@@ -327,8 +420,30 @@ pub fn seed_config(password_hash: &str, upstreams: &[DnsUpstream]) -> String {
     }
     yaml.push_str("  cache_enabled: true\n");
     yaml.push_str("  cache_optimistic: true\n");
+    yaml.push_str(filtering_header(filtering));
+    match filtering {
+        DnsFiltering::Security => {
+            yaml.push_str("filters:\n");
+            for (id, name, url) in SECURITY_FILTERS {
+                yaml.push_str("  - enabled: true\n");
+                let _ = writeln!(yaml, "    url: {url}");
+                let _ = writeln!(yaml, "    name: {name}");
+                let _ = writeln!(yaml, "    id: {id}");
+            }
+        }
+        // Written out rather than left out. A missing `filters` key is a different statement from an
+        // empty one — the first lets the image's own default list stand, the second says there is
+        // none — and this file exists to be unambiguous about which of the two is meant.
+        DnsFiltering::Off => yaml.push_str("filters: []\n"),
+    }
+    let enabled = filtering == DnsFiltering::Security;
     yaml.push_str("filtering:\n");
-    yaml.push_str("  filtering_enabled: false\n");
+    let _ = writeln!(yaml, "  protection_enabled: {enabled}");
+    let _ = writeln!(yaml, "  filtering_enabled: {enabled}");
+    if enabled {
+        yaml.push_str("  filters_update_interval: 24\n");
+    }
+    yaml.push_str(FILTERING_FOOTER);
     yaml.push_str("querylog:\n");
     yaml.push_str("  enabled: true\n");
     yaml.push_str("  file_enabled: false\n");
@@ -337,6 +452,43 @@ pub fn seed_config(password_hash: &str, upstreams: &[DnsUpstream]) -> String {
     yaml.push_str("  interval: 24h\n");
     yaml
 }
+
+/// The `#`-comment the generated config carries above its filtering block.
+///
+/// Conditional on `filtering`, because the first thing a reader needs from this comment is the state
+/// they are actually in: a header that said "filtering is on" over `filtering_enabled: false` would
+/// be a lie in the one place a user is most likely to look for the truth.
+fn filtering_header(filtering: DnsFiltering) -> &'static str {
+    match filtering {
+        DnsFiltering::Security => FILTERING_HEADER_ON,
+        DnsFiltering::Off => FILTERING_HEADER_OFF,
+    }
+}
+
+/// The header for [`DnsFiltering::Security`].
+const FILTERING_HEADER_ON: &str = "\
+# Filtering is ON, scoped to **known-malicious names only**: malware (URLHaus) and phishing
+# (PhishTank and OpenPhish). No ad, tracker, parental-control or safe-search list is enabled here or
+# anywhere else — the button promises to unblock DNS, not to curate it.
+";
+
+/// The header for [`DnsFiltering::Off`].
+const FILTERING_HEADER_OFF: &str = "\
+# Filtering is OFF: no filter list is loaded and no name is refused.
+";
+
+/// The tail every filtering block ends with — the part that says how to change it.
+///
+/// It has to say that the lines above are generated, because they are: this file is rewritten from
+/// the store on every activation, so the obvious edit — flipping `filtering_enabled` here — is
+/// silently undone the next time the resolver is enabled. Naming the variable instead is the only
+/// instruction that survives.
+const FILTERING_FOOTER: &str = "\
+#
+# Everything above is generated and is rewritten on every activation, so editing it does nothing.
+# The switch is NEKOTUI_DNS_FILTERING in the environment of the process that enables the resolver:
+# `off` disables filtering entirely, `security` (the default) enables it.
+";
 
 /// The `schema_version` the seed config declares.
 const SCHEMA_VERSION: u32 = 34;
@@ -638,7 +790,7 @@ mod tests {
         // build: a change here should be a visible change to this expectation rather than a diff
         // nobody reads. The `$` and `/` in the hash are why the password is quoted.
         let hash = "$2b$12$abcdefghijklmnopqrstuvABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
-        let config = seed_config(hash, &upstreams());
+        let config = seed_config(hash, &upstreams(), DnsFiltering::Security);
         let expected = "\
 # Generated by NekoTUI. Do not edit: the file is rewritten from the store on every
 # activation, and a hand edit is lost the next time the subsystem is enabled.
@@ -663,8 +815,26 @@ dns:
     - 9.9.9.9
   cache_enabled: true
   cache_optimistic: true
+# Filtering is ON, scoped to **known-malicious names only**: malware (URLHaus) and phishing
+# (PhishTank and OpenPhish). No ad, tracker, parental-control or safe-search list is enabled here or
+# anywhere else — the button promises to unblock DNS, not to curate it.
+filters:
+  - enabled: true
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_11.txt
+    name: Malicious URL Blocklist (URLHaus)
+    id: 1
+  - enabled: true
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_30.txt
+    name: Phishing URL Blocklist (PhishTank and OpenPhish)
+    id: 2
 filtering:
-  filtering_enabled: false
+  protection_enabled: true
+  filtering_enabled: true
+  filters_update_interval: 24
+#
+# Everything above is generated and is rewritten on every activation, so editing it does nothing.
+# The switch is NEKOTUI_DNS_FILTERING in the environment of the process that enables the resolver:
+# `off` disables filtering entirely, `security` (the default) enables it.
 querylog:
   enabled: true
   file_enabled: false
@@ -676,11 +846,28 @@ statistics:
     }
 
     #[test]
-    fn the_seed_config_turns_filtering_off_and_keeps_the_query_log_in_memory() {
-        // The three lines that are decisions rather than transcription, asserted separately from the
-        // golden text so that a deliberate change to one of them has to change a *named* expectation.
-        let config = seed_config("$2b$12$x", &upstreams());
-        assert!(config.contains("filtering_enabled: false"));
+    fn the_seed_config_can_be_generated_with_filtering_off() {
+        // The other half of the golden pair. `filters: []` is written rather than omitted: a missing
+        // key would let the image's own default list stand, and this file exists to say which of the
+        // two is meant. The tail comment is the same in both states, because it is about the switch
+        // rather than about the state.
+        let config = seed_config("$2b$12$x", &upstreams(), DnsFiltering::Off);
+        assert!(config.contains("filters: []\n"));
+        assert!(config.contains("  protection_enabled: false\n"));
+        assert!(config.contains("  filtering_enabled: false\n"));
+        assert!(!config.contains("filters_update_interval"));
+        assert!(!config.contains("HostlistsRegistry"));
+        assert!(
+            config.contains("# Filtering is OFF: no filter list is loaded and no name is refused.")
+        );
+        assert!(config.contains(FILTERING_ENV));
+    }
+
+    #[test]
+    fn the_seed_config_keeps_the_query_log_in_memory_and_the_upstreams_parallel() {
+        // The decisions that are *not* about filtering, asserted separately from the golden text so
+        // that a deliberate change to one of them has to change a *named* expectation.
+        let config = seed_config("$2b$12$x", &upstreams(), DnsFiltering::Security);
         assert!(config.contains("file_enabled: false"));
         assert!(config.contains("upstream_mode: parallel"));
         // And the address is the container's, not the host's: binding loopback inside would be
@@ -689,9 +876,61 @@ statistics:
     }
 
     #[test]
+    fn every_filter_list_is_a_security_list_and_none_is_an_ad_or_parental_one() {
+        // The invariant ADR-0074 draws its line at. `filtering_enabled` alone would not carry it: the
+        // lists are what decide whether a name is refused, and an ad list swapped in here would keep
+        // every other test in this file passing while changing what the button promises.
+        for (_, name, url) in SECURITY_FILTERS {
+            assert!(
+                url.starts_with("https://adguardteam.github.io/HostlistsRegistry/assets/filter_"),
+                "{url} is not a registry list"
+            );
+            // The two AdGuard Home ships enabled on first run: `filter_1` is the ad filter and
+            // `filter_2` the AdAway ad list. Neither may appear here.
+            assert_ne!(url.rsplit('/').next(), Some("filter_1.txt"));
+            assert_ne!(url.rsplit('/').next(), Some("filter_2.txt"));
+            assert!(
+                !name.to_lowercase().contains("ad "),
+                "{name} names an ad list"
+            );
+            assert!(
+                !name.to_lowercase().contains("tracker"),
+                "{name} names a tracker list"
+            );
+        }
+        // And the ids are distinct, because AdGuard Home keys a list's on-disk copy by id.
+        let mut ids: Vec<u32> = SECURITY_FILTERS.iter().map(|(id, _, _)| *id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), SECURITY_FILTERS.len());
+    }
+
+    #[test]
+    fn the_filtering_switch_reads_only_off_as_off() {
+        // The variable is read on the enable path, so an unrecognised value keeps the default rather
+        // than failing an enable: a typo must not be able to stop the machine from resolving. The
+        // parse is tested through its own function rather than by setting the variable, because the
+        // environment is process-wide and this crate forbids `unsafe`.
+        for value in ["off", "OFF", "  off  ", "Off", "oFf"] {
+            assert_eq!(parse_filtering(Some(value)), DnsFiltering::Off, "{value:?}");
+        }
+        for value in ["security", "SECURITY", "on", "true", "", "  ", "no"] {
+            assert_eq!(
+                parse_filtering(Some(value)),
+                DnsFiltering::Security,
+                "{value:?}"
+            );
+        }
+        // Unset keeps the default, which is the state a machine with no configuration is in.
+        assert_eq!(parse_filtering(None), DnsFiltering::Security);
+        // And the variable the parse is wired to is the one the docs and the generated config name.
+        assert_eq!(FILTERING_ENV, "NEKOTUI_DNS_FILTERING");
+    }
+
+    #[test]
     fn the_bootstrap_list_names_each_host_once_in_the_order_it_was_chosen() {
         // Two upstreams of one operator are one server written twice; the list is servers, not lines.
-        let config = seed_config("$2b$12$x", &upstreams());
+        let config = seed_config("$2b$12$x", &upstreams(), DnsFiltering::Security);
         let bootstrap = config
             .split("bootstrap_dns:\n")
             .nth(1)
