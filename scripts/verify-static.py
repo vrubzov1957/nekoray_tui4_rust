@@ -51,6 +51,38 @@ def read(path: str) -> str:
     return (ROOT / path).read_text(encoding="utf-8")
 
 
+def golden_config(spec_rs: str) -> str:
+    """The generated resolver config as committed — read out of `spec.rs`'s golden expectation.
+
+    The verifier cannot run the generator, and the golden literal *is* what the generator produces:
+    `the_seed_config_is_exactly_the_document_it_is_expected_to_be` fails the moment the two differ.
+    Reading it back is what lets the manifest's `[config_schema]` be checked against the real
+    document rather than against a second list of key names somebody also has to keep in step.
+
+    Returns "" when there is no golden literal, so a missing one is a failing check rather than a
+    traceback from deep inside a string index.
+    """
+    opening = 'let expected = "\\\n'
+    if opening not in spec_rs:
+        return ""
+    start = spec_rs.index(opening) + len(opening)
+    end = spec_rs.index('";', start)
+    # The only escapes in the golden are the quotes around the bcrypt hash.
+    return spec_rs[start:end].replace('\\"', '"')
+
+
+def filter_url(entry: dict, source: dict) -> str:
+    """The URL a catalog entry is fetched from.
+
+    A list is named by its AdGuard number and its URL is the manifest's `[filters_source]` pattern
+    applied to it; an explicit `url` on the entry is the escape hatch for a list that does not fit.
+    """
+    if entry.get("url"):
+        return str(entry["url"])
+    file = str(source["file"]).replace("{id}", str(entry["id"]))
+    return f"{str(source['registry']).rstrip('/')}/{file}"
+
+
 def check_toml() -> None:
     files = sorted(ROOT.rglob("*.toml"))
     try:
@@ -975,7 +1007,7 @@ def _raw_string_end(text: str, i: int) -> int | None:
 
 
 def check_dns_subsystem() -> None:
-    """The DNS resolver's invariants, and the ones a compile cannot see (ADR-0066…ADR-0074).
+    """The DNS resolver's invariants, and the ones a compile cannot see (ADR-0066…ADR-0075).
 
     Structural for the same reason the rest of this file is: most of these are properties of *text*
     rather than of a program. One digest written in two files, a key that has to stay case-sensitive, a
@@ -1023,6 +1055,122 @@ def check_dns_subsystem() -> None:
         f"spec.rs says {digests[0]!r}, upstream/adguardhome.toml says {digests[1]!r}",
     )
 
+    # ── The filter catalog, and the manifest it is written against (ADR-0075) ───────────────────
+    #
+    # The lists are no longer a constant in the Rust source: they are a file, and the file is the
+    # switch. So the properties that decide what the resolver blocks are properties of the *file*,
+    # and they are checked by parsing it rather than by matching text — a swapped list would keep
+    # every substring test in the repository passing.
+    #
+    # The manifest is read for the same reason. It is where the schema version and the registry
+    # pattern are stated **once**, and a statement nothing reads is only a comment; this is what makes
+    # it a contract. The Rust side embeds the same two files and joins them in
+    # `the_generator_writes_every_key_the_manifest_names`; the checks below are that join seen from
+    # outside the compiler.
+    manifest = tomllib.loads(read("upstream/adguardhome.toml"))
+    schema = manifest["config_schema"]
+    source = manifest["filters_source"]
+
+    # The generator writes its keys as literals — a document assembled from a lookup table is one
+    # nobody can read — so the manifest's table and the output are joined here instead.
+    generated = golden_config(dns_spec)
+    require(
+        "the golden config is readable out of spec.rs",
+        bool(generated),
+        "spec.rs has no `let expected` golden literal",
+    )
+    require(
+        "the manifest's schema version is the one the generated config declares",
+        f"schema_version: {schema['version']}" in generated,
+        f"the manifest says {schema['version']} and the golden config does not declare it",
+    )
+    missing = [
+        key
+        for key in schema["top_level"]
+        if not any(line.startswith(f"{key}:") for line in generated.splitlines())
+    ]
+    require(
+        "every top-level key the manifest names is written by the generator",
+        not missing,
+        f"the generated config has no {missing}",
+    )
+    missing = [key for key in schema["filtering_keys"] if f"  {key}: " not in generated]
+    require(
+        "every filtering key the manifest names is written by the generator",
+        not missing,
+        f"the generated config has no {missing}",
+    )
+    missing = [key for key in schema["filter_entry"] if f"{key}: " not in generated]
+    require(
+        "every filters-entry key the manifest names is written by the generator",
+        not missing,
+        f"the generated config has no {missing}",
+    )
+
+    catalog_file = ROOT / "upstream" / "adguardhome-filters.toml"
+    require(
+        "the filter catalog is a file in the tree",
+        catalog_file.is_file(),
+        "upstream/adguardhome-filters.toml is missing",
+    )
+    catalog = tomllib.loads(catalog_file.read_text(encoding="utf-8")).get("filters", [])
+    require(
+        "the filter catalog declares at least one list",
+        bool(catalog),
+        "the catalog is empty",
+    )
+    # AdGuard Home keys a list's on-disk copy by id, and `idGenerator.fix` reassigns a duplicate or a
+    # zero — which orphans the cache file. Both are the file's job to get right.
+    catalog_ids = [entry.get("id") for entry in catalog]
+    require(
+        "every catalog entry has a unique, non-zero id",
+        all(isinstance(i, int) and i > 0 for i in catalog_ids)
+        and len(set(catalog_ids)) == len(catalog_ids),
+        f"ids are {catalog_ids}",
+    )
+    # The catalog carries no URLs — that is the whole point of `[filters_source]` — so this checks
+    # the *derived* one, which is the URL the resolver will actually fetch.
+    insecure = [entry.get("name") for entry in catalog if not filter_url(entry, source).startswith("https://")]
+    require(
+        "every catalog entry resolves to an https url",
+        not insecure,
+        f"these do not: {insecure}",
+    )
+    # A refusal recorded without its reason is one the next person re-litigates.
+    unreasoned = [
+        entry.get("name", "?") for entry in catalog if not str(entry.get("why", "")).strip()
+    ]
+    require(
+        "every catalog entry says why it is in the state it is in",
+        not unreasoned,
+        f"entries with no reason: {unreasoned}",
+    )
+    catalog_enabled = [entry for entry in catalog if entry.get("enabled")]
+    require(
+        "the catalog enables exactly the two security lists",
+        [entry.get("id") for entry in catalog_enabled] == [11, 30],
+        f"enabled ids are {[entry.get('id') for entry in catalog_enabled]}",
+    )
+    # The line ADR-0074 draws, now carried by the file rather than by a constant: what is enabled must
+    # be a `purpose:security` list. The registry's own tag is *necessary and not sufficient* — it also
+    # tags lists that would fight this subsystem (52) or refuse whole TLDs (56) — so the tag is the
+    # floor and the named set above is the decision.
+    require(
+        "every enabled list is a purpose:security list",
+        all(entry.get("purpose") == "security" for entry in catalog_enabled),
+        f"enabled purposes are {[entry.get('purpose') for entry in catalog_enabled]}",
+    )
+    # The two lists AdGuard Home gives a resolver nobody configured — one an ad filter, one the AdAway
+    # ad list — are *in the file*, disabled. The refusal is a statement rather than an omission, and
+    # AdGuard Home's own documentation says a removed entry "will reset it to the default value".
+    disabled_ids = {entry.get("id") for entry in catalog if not entry.get("enabled")}
+    for ad_id, ad in ((1, "AdGuard DNS filter"), (2, "AdAway Default Blocklist")):
+        require(
+            f"the ad list {ad} is named in the catalog as a refusal",
+            ad_id in disabled_ids,
+            f"id {ad_id} ({ad}) is not a disabled entry in the catalog",
+        )
+
     # ── The four decisions, each as the property that would be lost first ───────────────────────
     #
     # Two of these read a *test name* rather than the code it exercises, deliberately. The DNS module
@@ -1043,29 +1191,37 @@ def check_dns_subsystem() -> None:
             and "a_spec_that_exposes_the_resolver_is_refused_by_name" in dns_spec,
         ),
         (
-            "the resolver's filter lists are security lists, and it curates nothing else",
-            # ADR-0074. The line is drawn at *known-malicious* names, and a flag cannot carry that:
-            # an ad list swapped into the same table would leave every other test in the repository
-            # passing while changing what the button promises. So the invariant is the scope of the
-            # table — the two registry URLs, and the *absence* of every list and every feature that
-            # would make this resolver a curator rather than a resolver.
-            "SECURITY_FILTERS: &[(u32, &str, &str)]" in dns_spec
-            and "HostlistsRegistry/assets/filter_11.txt" in dns_spec
-            and "HostlistsRegistry/assets/filter_30.txt" in dns_spec
-            # The two lists AdGuard Home ships enabled on first run: `filter_1` is its ad filter and
-            # `filter_2` the AdAway ad list. The trailing quote is what makes these URL literals
-            # rather than the bare file names the tests mention while refusing them.
-            and 'assets/filter_1.txt"' not in dns_spec
-            and 'assets/filter_2.txt"' not in dns_spec
-            and "parental_enabled" not in dns_spec
-            and "safebrowsing_enabled" not in dns_spec
-            and "safe_search" not in dns_spec
-            and "blocked_services" not in dns_spec
-            # On by default, with the switch documented where a user reads the config.
+            "the filter catalog is the switch, and the Rust source reads it rather than restating it",
+            # ADR-0075. The scope of the filtering — which is what decides whether a name is refused —
+            # is a property of the catalog file, checked by parsing it above. What is left to check
+            # here is the *join*: that the source derives the lists from the file, and that no second
+            # copy of the decision has crept back into Rust. A constant table would give the enabled
+            # set two homes, which is the failure this replaced.
+            "pub struct FilterList" in dns_spec
+            and "#[serde(deny_unknown_fields)]" in dns_spec
+            and 'include_str!("../../../../upstream/adguardhome-filters.toml")' in dns_spec
+            and "pub fn filter_catalog()" in dns_spec
+            and "for list in filter_catalog()" in dns_spec
+            and "SECURITY_FILTERS" not in dns_spec
+            # The manifest is embedded too, because the two facts read from it are the ones a stale
+            # copy would be worst for: the schema version AdGuard Home *acts* on, and the registry the
+            # lists come from. Both are read, never restated.
+            and 'include_str!("../../../../upstream/adguardhome.toml")' in dns_spec
+            and "pub fn schema_version()" in dns_spec
+            and '"schema_version: {}", schema_version()' in dns_spec
+            and "fn url_for(&self, id: u32)" in dns_spec
+            and "list.url()" in dns_spec
+            # And the rest of the filtering block is unchanged: on by default, switched by one
+            # variable, the query log in memory, and no parental-control, safe-browsing or
+            # blocked-services feature written into the generated config.
             and "protection_enabled" in dns_spec
             and "NEKOTUI_DNS_FILTERING" in dns_spec
             and "filtering_from_env" in dns_spec
             and "file_enabled: false" in dns_spec
+            and "parental_enabled" not in dns_spec
+            and "safebrowsing_enabled" not in dns_spec
+            and "safe_search" not in dns_spec
+            and "blocked_services" not in dns_spec
             and "not a way to defeat DPI" in dns_module,
         ),
         (
@@ -1263,13 +1419,30 @@ def check_dns_subsystem() -> None:
 
     # ── The records ─────────────────────────────────────────────────────────────────────────────
     adr_dir = ROOT / "docs" / "adr"
-    for number in ("0066", "0067", "0068", "0069", "0070", "0071", "0072", "0073", "0074"):
+    for number in ("0066", "0067", "0068", "0069", "0070", "0071", "0072", "0073", "0074", "0075"):
         matches = sorted(adr_dir.glob(f"ADR-{number}-*.md"))
         require(
             f"ADR-{number} exists exactly once",
             len(matches) == 1,
             f"expected one ADR-{number}-*.md, found {len(matches)}",
         )
+
+    # The operational companion. The ADRs record what was decided and why; this is the file a person
+    # reads to find out *how to actually do it* — turn the subsystem on, and change which lists it
+    # blocks. A rename that left the ADRs pointing at nothing would lose the only "how" record there
+    # is, and it would be silent: the code and the catalog would still be correct.
+    ops = ROOT / "docs" / "architecture" / "adguard-home-operations.md"
+    ops_text = ops.read_text(encoding="utf-8") if ops.is_file() else ""
+    require(
+        "the AdGuard Home operations document exists",
+        ops.is_file(),
+        "expected docs/architecture/adguard-home-operations.md",
+    )
+    require(
+        "the operations document names the catalog as the switch and the variable that disables it",
+        "upstream/adguardhome-filters.toml" in ops_text and "NEKOTUI_DNS_FILTERING" in ops_text,
+        "expected the catalog path and the filtering variable to be named in the operations document",
+    )
 
 
 def check_rust_delimiters() -> None:

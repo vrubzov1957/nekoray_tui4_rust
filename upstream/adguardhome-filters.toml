@@ -1,0 +1,159 @@
+# The filter lists the DNS resolver is given, and the ones it is deliberately not given.
+#
+# **This file is the switch.** `neko_runtime::dns::spec` embeds it at compile time and derives the
+# resolver's `filters:` block from it, so flipping `enabled` here changes what the resolver blocks and
+# nothing else does. `scripts/verify-static.py` holds the file to the rules written below, and the
+# golden test in `spec.rs` holds the generated YAML to the file.
+#
+# # There are no URLs in this file, on purpose
+#
+# A list is named by its **AdGuard number**, and its URL is derived from the one pattern in
+# `upstream/adguardhome.toml` (`[filters_source]`). That file is the single place where "where the
+# lists come from" is written down, so a registry that moves — a new host, a new path, a new file
+# naming — is one line there and not nine URLs here. A list that does not fit the pattern can carry an
+# explicit `url` of its own, which is the escape hatch rather than the norm.
+#
+# This is also why the number below is the *upstream's* number and not a sequence of ours: `id` is at
+# once the AdGuard Hostlists Registry display number, the id AdGuard Home's own first-run defaults use
+# (its `filter_1.txt` is id 1), and the key it writes the cached list under. One number, three facts.
+#
+# # Why the lists live here and not in `upstream/adguardhome.toml`
+#
+# That manifest records an **upstream fact** — which image, at which digest, under which licence, and
+# where its lists come from. Which lists to load is a **product decision**, and it is the one thing
+# about this subsystem a user may reasonably want to change without reading Rust. Keeping the two apart
+# is why there is a second file rather than a `[[filters]]` table in the manifest.
+#
+# # What `enabled = false` costs: nothing
+#
+# Measured against the pinned image's own source (`v0.107.79`), because the documentation does not
+# answer it. `internal/filtering/filter.go`:
+#
+#   * `listsToUpdate` — `if !flt.Enabled { continue }` — so a disabled list is **never downloaded or
+#     refreshed**. It costs no bytes on the wire and no entry in the update loop.
+#   * `enableFiltersLocked` — `if !filter.Enabled { continue }` — so its rules are **never loaded**
+#     into the rule engine either. It filters nothing.
+#
+# An entry that is present and disabled is therefore a *statement*: "this list exists, we know about
+# it, and we are not using it." An entry that is simply absent is silence — and AdGuard Home's own
+# documentation says of a removed entry that it "will reset it to the default value", which is not a
+# property to rely on when the default is the ad list this subsystem refuses.
+#
+# # The rules every entry is held to
+#
+#   * `id` is the AdGuard list number, and it must be unique and non-zero. AdGuard Home writes the list
+#     to `<work>/data/filters/<id>.txt` and reassigns a duplicate or a missing id on load
+#     (`idGenerator.fix`), which would orphan the cache file. It is stable: the work directory is a
+#     bind mount, so renumbering a list would download it again under a second name.
+#   * `purpose` is the registry's own `purpose:` keyword with the prefix stripped. Every **enabled**
+#     entry must be `security` — but `security` is *necessary and not sufficient*: the registry tags
+#     lists that would fight this subsystem (52) or refuse whole top-level domains (56), and both are
+#     in this file as refusals rather than as omissions.
+#   * `why` is required on every entry, enabled or not, and says what the list does and why it is in the
+#     state it is in. A decision recorded without its reason is one the next person re-litigates.
+#
+# Rule counts are deliberately **not** recorded here: they change every time a list is updated, and a
+# number in this file that nothing can check is a claim that goes stale. Sizes appear in a `why` only
+# where the order of magnitude is the argument, with the date it was measured.
+
+# ---------------------------------------------------------------------------------------------
+# ENABLED — known-malicious names, and nothing else. ADR-0074, ADR-0075.
+# ---------------------------------------------------------------------------------------------
+
+[[filters]]
+id = 11
+name = "Malicious URL Blocklist (URLHaus)"
+purpose = "security"
+enabled = true
+why = """\
+abuse.ch's malware-distribution feed — the canonical list of domains that serve malware. \
+Measured canary-clean: no entry blocks example.com, www.youtube.com or discord.com."""
+
+[[filters]]
+id = 30
+name = "Phishing URL Blocklist (PhishTank and OpenPhish)"
+purpose = "security"
+enabled = true
+why = """\
+The two canonical phishing feeds, published as one list. Measured canary-clean: no entry blocks \
+example.com, www.youtube.com or discord.com."""
+
+# ---------------------------------------------------------------------------------------------
+# DISABLED — the curation this subsystem refuses. Both are AdGuard Home's own first-run lists, which
+# is the point: these are what the resolver would be given if this file did not exist.
+# ---------------------------------------------------------------------------------------------
+
+[[filters]]
+id = 1
+name = "AdGuard DNS filter"
+purpose = "general"
+enabled = false
+why = """\
+Ads, trackers and social widgets. This is AdGuard Home's own first-run default and the list a \
+resolver gets if nobody decides — and it is exactly the curation this subsystem refuses: its false \
+positive is indistinguishable from the blocking the resolver exists to escape."""
+
+[[filters]]
+id = 2
+name = "AdAway Default Blocklist"
+purpose = "general"
+enabled = false
+why = """\
+Ad blocking. AdGuard Home ships this one present and disabled itself (`internal/home/config.go` sets \
+`Enabled: false`), and it is not in the Hostlists Registry index — so it is listed here to say we \
+have seen it, not because it is a candidate."""
+
+# ---------------------------------------------------------------------------------------------
+# DISABLED — security-tagged, considered, and refused for a reason that is not the tag.
+# ---------------------------------------------------------------------------------------------
+
+[[filters]]
+id = 12
+name = "Dandelion Sprout's Anti-Malware List"
+purpose = "security"
+enabled = false
+why = """\
+Malware and scam domains. Canary-checked by exact match and clean — its two mentions of a canary name \
+are typosquats (`||royoutube.com^`, `||sketchydiscord.com^`), never the name itself. Not enabled \
+because the check was done by reading rather than by the count the other two passed; enable it here if \
+you want a third list."""
+
+[[filters]]
+id = 42
+name = "ShadowWhisperer's Malware List"
+purpose = "security"
+enabled = false
+why = """\
+Malware, scam and phishing domains. Canary-checked by exact match and clean — all seven mentions are \
+typosquats or lookalikes (`||adblock-for-youtube.com^`, `||sketchydiscord.com^`). Refused for the same \
+reason as 12."""
+
+[[filters]]
+id = 44
+name = "HaGeZi's Threat Intelligence Feeds"
+purpose = "security"
+enabled = false
+why = """\
+Threat-intelligence aggregation. Canary-clean by exact match (114 mentions, every one a typosquat), but \
+it is 2.4 million rules and 46 MB — measured 2026-10-04 — which a resolver that caches in memory pays \
+for on every start, for domains largely covered by the two lists above."""
+
+[[filters]]
+id = 52
+name = "HaGeZi's Encrypted DNS/VPN/TOR/Proxy Bypass"
+purpose = "security"
+enabled = false
+why = """\
+Security-tagged, and it would fight this feature. Its own description: 'Prevent methods to bypass your \
+DNS, blocks encrypted DNS, VPN, TOR, Proxies.' This subsystem exists to move name resolution to an \
+encrypted resolver; enabling this list means loading a list whose purpose is to stop that."""
+
+[[filters]]
+id = 56
+name = "HaGeZi's The World's Most Abused TLDs"
+purpose = "security"
+enabled = false
+why = """\
+Security-tagged, and too blunt: it refuses whole top-level domains (`||*.actor^`, `||*.army^`). The \
+false-positive class is 'a legitimate site does not open', which is the curation this subsystem \
+refuses — one abused TLD is not a reason to refuse every name under it."""

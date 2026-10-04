@@ -35,3 +35,48 @@ github_repository = "AdguardTeam/AdGuardHome"
 # GPL-3.0, which is why this image is **pulled by the owner and never redistributed by us** — the same
 # licensing posture as ADR-0028/0031, and the reason `install.sh` still acquires nothing of this.
 license = "GPL-3.0"
+
+# ---------------------------------------------------------------------------------------------
+# The config schema we write against, and the keys we depend on
+# ---------------------------------------------------------------------------------------------
+#
+# `neko_runtime::dns::spec` writes `AdGuardHome.yaml` from scratch on every activation, so that file is
+# only as durable as this table is accurate. Recording it here makes a **digest bump** a task with a
+# checklist rather than an archaeology dig: the version below must equal `configmigrate.LastSchemaVersion`
+# for the pinned tag, and every key named here must still be the key the generator writes.
+#
+# What makes getting it wrong survivable rather than fatal:
+#
+#   * The pin is a **digest**, so the image cannot change under a running install. This table and the
+#     generator can only disagree because *we* changed one of them, deliberately — and `schema_version`
+#     is the one field AdGuard Home acts on: a version behind `LastSchemaVersion` makes it **rewrite our
+#     config** through its own migration, which is a silent divergence from what we generated.
+#   * `scripts/verify-static.py` reads this table and fails if a key named here is absent from the config
+#     the generator produces, or if the version here is not the version the generator writes. Drift is a
+#     failing check rather than a resolver that starts with a config nobody read.
+#
+# Verified against `v0.107.79` on 2026-10-04:
+#   * `internal/configmigrate/configmigrate.go` — `LastSchemaVersion uint = 34`, which is `version` below.
+#   * `internal/home/config.go` — `type configuration`, whose yaml tags are `top_level`, and
+#     `FilterYAML` + the inlined `Filter`, whose tags are `filter_entry`.
+#   * `internal/filtering/filtering.go` — `type Config`, whose tags include `filtering_keys`.
+[config_schema]
+version = 34
+top_level = ["schema_version", "http", "users", "dns", "filters", "filtering", "querylog", "statistics"]
+filter_entry = ["enabled", "url", "name", "id"]
+filtering_keys = ["protection_enabled", "filtering_enabled", "filters_update_interval"]
+
+# ---------------------------------------------------------------------------------------------
+# Where the filter lists come from
+# ---------------------------------------------------------------------------------------------
+#
+# Stated **once**, so that a registry that moves — a new host, a new path, a new file naming — is one
+# line here rather than nine URLs spread through the catalog. `adguardhome-filters.toml` therefore
+# carries no URLs at all: a list is named by its AdGuard number, and its URL is this pattern applied to
+# it. A list that does not fit the pattern can still carry an explicit `url` of its own there.
+#
+# The shape was checked against the registry's own index (`assets/filters.json`) on 2026-10-04: every
+# entry's `downloadUrl` is this host, this path, and `filter_<filterId>.txt`.
+[filters_source]
+registry = "https://adguardteam.github.io/HostlistsRegistry/assets"
+file = "filter_{id}.txt"

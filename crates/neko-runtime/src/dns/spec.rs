@@ -40,11 +40,13 @@
 
 use crate::zapret::carrier::{ContainerRun, Mount, PortProtocol, PortPublish, RestartPolicy};
 use neko_domain::{DnsUpstream, PublicError};
+use serde::Deserialize;
 use std::{
     collections::BTreeSet,
     fmt::Write as _,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 /// The container's name.
@@ -278,14 +280,15 @@ impl DnsRun {
 /// do the user harm, and refusing it is not curation: the false positive that makes an ad list
 /// unacceptable ("why does this site not open") is the *desired* outcome here.
 ///
-/// Ad, tracker, parental-control and safe-search filtering stay off, and [`SECURITY_FILTERS`] is the
-/// only table the generator reads. See ADR-0074.
+/// Ad, tracker, parental-control and safe-search filtering stay off, and the catalog — not this
+/// module — is where that is decided: [`filter_catalog`] names both the lists that are given and the
+/// lists that are refused, each with its reason. See ADR-0074 and ADR-0075.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DnsFiltering {
-    /// The security lists in [`SECURITY_FILTERS`], and nothing else. The default.
+    /// The catalog's enabled lists, and nothing else. The default.
     #[default]
     Security,
-    /// No filter lists at all, and no name refused.
+    /// No list enabled at all, and no name refused.
     Off,
 }
 
@@ -295,36 +298,186 @@ pub enum DnsFiltering {
 /// its arguments: the environment is IO, and a pure function that reads it is one no test can pin.
 pub const FILTERING_ENV: &str = "NEKOTUI_DNS_FILTERING";
 
-/// The **security** filter lists, as `(id, name, url)`.
+/// Where the filter catalog lives, as a human would name it.
 ///
-/// Both are entries of the AdGuard Hostlists Registry, re-hosted there rather than fetched from each
-/// maintainer, and both carry `purpose:security` in that registry's `filters.json`:
+/// The file is **embedded** at compile time rather than read, so this constant is documentation
+/// rather than a path anything opens — see [`filter_catalog`] for why.
+pub const FILTER_CATALOG_PATH: &str = "upstream/adguardhome-filters.toml";
+
+/// Where the manifest that pins the resolver lives — the contract this module writes against.
 ///
-/// * `filter_11.txt` — URLHaus, abuse.ch's malware-distribution list.
-/// * `filter_30.txt` — PhishTank and OpenPhish, the two canonical phishing feeds.
+/// Also embedded, and for a stronger reason than the catalog: the manifest is where the **schema
+/// version** and the **registry pattern** are stated once, so a binary that read it from disk could be
+/// told a different schema version by whatever file happened to be on the machine.
+pub const MANIFEST_PATH: &str = "upstream/adguardhome.toml";
+
+/// The manifest, embedded. Four levels up from `crates/neko-runtime/src/dns/` is the repository root,
+/// the same way `neko-platform`'s DNS fixtures are reached from their crate.
+const MANIFEST_TOML: &str = include_str!("../../../../upstream/adguardhome.toml");
+
+/// The catalog, embedded.
+const FILTER_CATALOG_TOML: &str = include_str!("../../../../upstream/adguardhome-filters.toml");
+
+/// The part of [`MANIFEST_PATH`] this module reads.
 ///
-/// # The two properties the choice has to keep
+/// Deliberately **not** strict at this level: the manifest also carries facts for other readers (the
+/// digest for the release tooling, the licence, the repositories), and a field this module does not
+/// read is not a mistake. The two tables below *are* strict, because a misspelled key inside one of
+/// them is exactly the mistake that would otherwise go unnoticed.
+#[derive(Debug, Deserialize)]
+struct Manifest {
+    /// The schema the generated config is written against.
+    config_schema: ConfigSchema,
+    /// Where the filter lists come from.
+    filters_source: FiltersSource,
+}
+
+/// The config schema this module writes against — the checklist for a digest bump.
 ///
-/// * **Not one of them may block a name the canary asks about.** The canary is step 4 *and* step 8 of
-///   the transaction, so a list that blocked `example.com`, `www.youtube.com` or `discord.com` would
-///   make the resolver impossible to enable — the transaction refuses rather than pointing the machine
-///   at a resolver that cannot answer its own health check. Measured against both lists: no entry
-///   blocks any of those names, and the near-misses are typosquats (`royoutube.com`,
-///   `sketchydiscord.com`), which is the opposite of a conflict.
-/// * **The ids are stable.** AdGuard Home keys a list's on-disk copy by id, so renumbering these
-///   would download the same list again under a second name instead of updating it.
-pub const SECURITY_FILTERS: &[(u32, &str, &str)] = &[
-    (
-        1,
-        "Malicious URL Blocklist (URLHaus)",
-        "https://adguardteam.github.io/HostlistsRegistry/assets/filter_11.txt",
-    ),
-    (
-        2,
-        "Phishing URL Blocklist (PhishTank and OpenPhish)",
-        "https://adguardteam.github.io/HostlistsRegistry/assets/filter_30.txt",
-    ),
-];
+/// Nothing here is *read* by the generator: the keys stay literals in [`seed_config`], because a
+/// generated document assembled from a lookup table is one nobody can read. What this table buys is
+/// that the dependency set is written down in one place, next to the digest, and that
+/// `the_generator_writes_every_key_the_manifest_names` fails if the two drift apart.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigSchema {
+    /// The `schema_version` the generated config declares.
+    pub version: u32,
+    /// The top-level keys the generator writes.
+    pub top_level: Vec<String>,
+    /// The keys of one `filters` entry.
+    pub filter_entry: Vec<String>,
+    /// The keys the generator writes inside `filtering`.
+    pub filtering_keys: Vec<String>,
+}
+
+/// Where the filter lists come from, stated once so the catalog needs no URLs.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FiltersSource {
+    /// The registry's base URL.
+    registry: String,
+    /// The file-name pattern, with `{id}` standing for the list's number.
+    file: String,
+}
+
+impl FiltersSource {
+    /// The URL of list `id`.
+    ///
+    /// One substitution, because the whole point of the pattern is that a registry that moves is one
+    /// line in the manifest rather than one line per list.
+    fn url_for(&self, id: u32) -> String {
+        let file = self.file.replace("{id}", &id.to_string());
+        format!("{}/{}", self.registry.trim_end_matches('/'), file)
+    }
+}
+
+/// The manifest, parsed once.
+fn manifest() -> &'static Manifest {
+    static MANIFEST: OnceLock<Manifest> = OnceLock::new();
+    MANIFEST.get_or_init(|| {
+        toml::from_str::<Manifest>(MANIFEST_TOML)
+            .expect("upstream/adguardhome.toml is embedded and must parse")
+    })
+}
+
+/// The config schema this module writes against, as [`MANIFEST_PATH`] records it.
+///
+/// Exposed rather than kept internal because it *is* the contract: it is what a person bumping the
+/// image's digest reads to find out which facts have to be re-checked, and what a caller can report
+/// without parsing the manifest itself.
+#[must_use]
+pub fn config_schema() -> &'static ConfigSchema {
+    &manifest().config_schema
+}
+
+/// The `schema_version` the generated config declares.
+///
+/// Read from the manifest rather than kept as a second constant here, because this is the one field
+/// AdGuard Home **acts** on: a version behind `configmigrate.LastSchemaVersion` makes it rewrite our
+/// config through its own migration, so a copy that could disagree with the manifest is a copy that
+/// could silently start a migration.
+#[must_use]
+pub fn schema_version() -> u32 {
+    config_schema().version
+}
+
+/// One entry of [`FILTER_CATALOG_PATH`] — a list the resolver may be given, or may not.
+///
+/// `deny_unknown_fields` on purpose: a misspelled key in a hand-edited catalog is otherwise a silently
+/// ignored line, and the one field whose silence would matter is `enabled`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilterList {
+    /// The AdGuard list number — the registry's display number, the id AdGuard Home's own first-run
+    /// defaults use, and the key it writes the cached list under.
+    ///
+    /// Must be unique and non-zero: the image writes the list to `<work>/data/filters/<id>.txt` and
+    /// reassigns a duplicate or a missing id on load (`idGenerator.fix`), which orphans the cache file.
+    pub id: u32,
+    /// The list's name, as the registry (or the image) writes it.
+    pub name: String,
+    /// The registry's own `purpose:` keyword with the prefix stripped — `security` or `general`.
+    pub purpose: String,
+    /// Whether the resolver is given this list. **This is the switch.**
+    pub enabled: bool,
+    /// What the list does and why it is in the state it is in. Required on every entry.
+    pub why: String,
+    /// An explicit URL, for a list that does not fit the manifest's pattern. `None` is the norm.
+    pub url: Option<String>,
+}
+
+impl FilterList {
+    /// The URL the image downloads this list from — the catalog's own, or the manifest's pattern.
+    #[must_use]
+    pub fn url(&self) -> String {
+        self.url
+            .clone()
+            .unwrap_or_else(|| manifest().filters_source.url_for(self.id))
+    }
+}
+
+/// The catalog's root table.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FilterCatalog {
+    /// The lists, in the order the file lists them.
+    filters: Vec<FilterList>,
+}
+
+/// Every list the catalog names, in the order the file lists them — enabled and disabled alike.
+///
+/// # Why the whole catalog and not only the enabled ones
+///
+/// The generated config writes **every** entry, with its `enabled` flag, rather than writing the
+/// enabled ones and staying silent about the rest. Two reasons, and the first is the user's:
+///
+/// * The generated file is the artifact a user reads to find out what the resolver blocks. A list that
+///   is refused and named is a decision; a list that is merely absent is a question — and this product
+///   already had one place where "we deliberately do not do this" was expressed as silence.
+/// * AdGuard Home's documentation says of a removed entry that it "will reset it to the default
+///   value". An entry that is present and disabled cannot be reinterpreted; an absent one can.
+///
+/// It costs nothing to say: measured against the pinned image's source, `listsToUpdate` and
+/// `enableFiltersLocked` both `continue` on a disabled filter, so it is never downloaded, never
+/// refreshed and never loaded into the rule engine.
+///
+/// # Why a panic here is the right failure
+///
+/// The file is embedded, so a malformed catalog is caught by the tests and by `verify-static.py` before
+/// a binary exists. If it were somehow reached anyway, the alternative to stopping is a resolver that
+/// starts with no lists at all — filtering silently off, which is the one failure direction this
+/// subsystem must not have. Failing loudly is the only defensible choice, and
+/// `the_filter_catalog_parses_and_holds_its_invariants` is what makes it unreachable.
+#[must_use]
+pub fn filter_catalog() -> &'static [FilterList] {
+    static CATALOG: OnceLock<Vec<FilterList>> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        toml::from_str::<FilterCatalog>(FILTER_CATALOG_TOML)
+            .expect("upstream/adguardhome-filters.toml is embedded and must parse")
+            .filters
+    })
+}
 
 /// [`DnsFiltering`] as the environment asks for it, defaulting to [`DnsFiltering::Security`].
 #[must_use]
@@ -353,14 +506,18 @@ fn parse_filtering(value: Option<&str>) -> DnsFiltering {
 /// *interface* between this product and an image we do not build, so a change to it should be a
 /// visible change to a committed expectation rather than a diff nobody reads.
 ///
+/// The one thing it reads besides its arguments is [`filter_catalog`], which is a compiled-in
+/// constant and not IO: same binary, same answer, and the golden test below pins the two together.
+///
 /// # The fields, and the four that carry a decision
 ///
 /// Most of this is the schema §4 of the decision document sketches. Four blocks are decisions rather
 /// than transcription:
 ///
-/// * `filtering` — **security lists only**, and the whole argument is on [`DnsFiltering`]. The one
-///   sentence worth repeating here is what is *not* in [`SECURITY_FILTERS`]: no ad list, no tracker
-///   list, no parental control, no safe search. ADR-0074.
+/// * `filtering` — the catalog's enabled lists, and the whole argument is on [`DnsFiltering`]. The one
+///   sentence worth repeating here is what is *not* in it: no ad list, no tracker list, no parental
+///   control, no safe search — and the catalog names each refusal rather than leaving it out.
+///   ADR-0074, ADR-0075.
 /// * `querylog.file_enabled: false` — the log is in memory only. A resolver that persists every name
 ///   the machine looked up has built the exact record this subsystem exists to stop the *provider*
 ///   from having.
@@ -390,10 +547,12 @@ pub fn seed_config(
         "# Generated by NekoTUI. Do not edit: the file is rewritten from the store on every\n\
          # activation, and a hand edit is lost the next time the subsystem is enabled.\n",
     );
-    // The schema this document is written against. §4 of the decision document names 34 for
-    // `v0.107.79`; gate G1 is the spike that confirms the pinned image accepts it, and the digest pin
-    // is what keeps the answer from changing under us.
-    let _ = writeln!(yaml, "schema_version: {SCHEMA_VERSION}");
+    // The schema this document is written against, **read from the manifest** rather than kept as a
+    // second constant here: it is the one field AdGuard Home acts on, and a version behind
+    // `configmigrate.LastSchemaVersion` makes it rewrite this file through its own migration. Gate G1
+    // is the spike that confirms the pinned image accepts it, and the digest pin is what keeps the
+    // answer from changing under us.
+    let _ = writeln!(yaml, "schema_version: {}", schema_version());
     yaml.push_str("http:\n");
     // `0.0.0.0` **inside** the container, which is not the same statement as the host's publication:
     // the container has one interface, and the host's `-p 127.0.0.1:…` is what decides who can reach
@@ -421,20 +580,16 @@ pub fn seed_config(
     yaml.push_str("  cache_enabled: true\n");
     yaml.push_str("  cache_optimistic: true\n");
     yaml.push_str(filtering_header(filtering));
-    match filtering {
-        DnsFiltering::Security => {
-            yaml.push_str("filters:\n");
-            for (id, name, url) in SECURITY_FILTERS {
-                yaml.push_str("  - enabled: true\n");
-                let _ = writeln!(yaml, "    url: {url}");
-                let _ = writeln!(yaml, "    name: {name}");
-                let _ = writeln!(yaml, "    id: {id}");
-            }
-        }
-        // Written out rather than left out. A missing `filters` key is a different statement from an
-        // empty one — the first lets the image's own default list stand, the second says there is
-        // none — and this file exists to be unambiguous about which of the two is meant.
-        DnsFiltering::Off => yaml.push_str("filters: []\n"),
+    yaml.push_str("filters:\n");
+    // Every catalog entry, enabled and disabled alike, with the flag it is in. `Off` does not empty
+    // this block: it turns every flag off, which is the same statement made in a way AdGuard Home
+    // cannot read as "no opinion" — see `filter_catalog`.
+    for list in filter_catalog() {
+        let enabled = filtering == DnsFiltering::Security && list.enabled;
+        let _ = writeln!(yaml, "  - enabled: {enabled}");
+        let _ = writeln!(yaml, "    url: {}", list.url());
+        let _ = writeln!(yaml, "    name: {}", list.name);
+        let _ = writeln!(yaml, "    id: {}", list.id);
     }
     let enabled = filtering == DnsFiltering::Security;
     yaml.push_str("filtering:\n");
@@ -468,30 +623,31 @@ fn filtering_header(filtering: DnsFiltering) -> &'static str {
 /// The header for [`DnsFiltering::Security`].
 const FILTERING_HEADER_ON: &str = "\
 # Filtering is ON, scoped to **known-malicious names only**: malware (URLHaus) and phishing
-# (PhishTank and OpenPhish). No ad, tracker, parental-control or safe-search list is enabled here or
-# anywhere else — the button promises to unblock DNS, not to curate it.
+# (PhishTank and OpenPhish). The lists below are the whole of it — the disabled ones are lists this
+# product has seen and refused, and the file that decides between the two is
+# `upstream/adguardhome-filters.toml`. No ad, tracker, parental-control or safe-search list is
+# enabled here or anywhere else: the button promises to unblock DNS, not to curate it.
 ";
 
 /// The header for [`DnsFiltering::Off`].
 const FILTERING_HEADER_OFF: &str = "\
-# Filtering is OFF: no filter list is loaded and no name is refused.
+# Filtering is OFF: every list below is disabled, and no name is refused. The lists are named rather
+# than omitted so that this file says what was declined, not merely that nothing is on.
 ";
 
 /// The tail every filtering block ends with — the part that says how to change it.
 ///
 /// It has to say that the lines above are generated, because they are: this file is rewritten from
-/// the store on every activation, so the obvious edit — flipping `filtering_enabled` here — is
-/// silently undone the next time the resolver is enabled. Naming the variable instead is the only
-/// instruction that survives.
+/// the store on every activation, so the obvious edit — flipping `filtering_enabled` here, or an
+/// `enabled` flag — is silently undone the next time the resolver is enabled. Naming the two real
+/// switches instead is the only instruction that survives.
 const FILTERING_FOOTER: &str = "\
 #
 # Everything above is generated and is rewritten on every activation, so editing it does nothing.
-# The switch is NEKOTUI_DNS_FILTERING in the environment of the process that enables the resolver:
-# `off` disables filtering entirely, `security` (the default) enables it.
+# Which lists are enabled comes from `upstream/adguardhome-filters.toml` in the source tree; the
+# switch for filtering as a whole is NEKOTUI_DNS_FILTERING in the environment of the process that
+# enables the resolver: `off` disables filtering entirely, `security` (the default) enables it.
 ";
-
-/// The `schema_version` the seed config declares.
-const SCHEMA_VERSION: u32 = 34;
 
 /// The distinct upstream hosts, in the order they were first seen.
 ///
@@ -816,25 +972,56 @@ dns:
   cache_enabled: true
   cache_optimistic: true
 # Filtering is ON, scoped to **known-malicious names only**: malware (URLHaus) and phishing
-# (PhishTank and OpenPhish). No ad, tracker, parental-control or safe-search list is enabled here or
-# anywhere else — the button promises to unblock DNS, not to curate it.
+# (PhishTank and OpenPhish). The lists below are the whole of it — the disabled ones are lists this
+# product has seen and refused, and the file that decides between the two is
+# `upstream/adguardhome-filters.toml`. No ad, tracker, parental-control or safe-search list is
+# enabled here or anywhere else: the button promises to unblock DNS, not to curate it.
 filters:
   - enabled: true
     url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_11.txt
     name: Malicious URL Blocklist (URLHaus)
-    id: 1
+    id: 11
   - enabled: true
     url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_30.txt
     name: Phishing URL Blocklist (PhishTank and OpenPhish)
+    id: 30
+  - enabled: false
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt
+    name: AdGuard DNS filter
+    id: 1
+  - enabled: false
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_2.txt
+    name: AdAway Default Blocklist
     id: 2
+  - enabled: false
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_12.txt
+    name: Dandelion Sprout's Anti-Malware List
+    id: 12
+  - enabled: false
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_42.txt
+    name: ShadowWhisperer's Malware List
+    id: 42
+  - enabled: false
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_44.txt
+    name: HaGeZi's Threat Intelligence Feeds
+    id: 44
+  - enabled: false
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_52.txt
+    name: HaGeZi's Encrypted DNS/VPN/TOR/Proxy Bypass
+    id: 52
+  - enabled: false
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_56.txt
+    name: HaGeZi's The World's Most Abused TLDs
+    id: 56
 filtering:
   protection_enabled: true
   filtering_enabled: true
   filters_update_interval: 24
 #
 # Everything above is generated and is rewritten on every activation, so editing it does nothing.
-# The switch is NEKOTUI_DNS_FILTERING in the environment of the process that enables the resolver:
-# `off` disables filtering entirely, `security` (the default) enables it.
+# Which lists are enabled comes from `upstream/adguardhome-filters.toml` in the source tree; the
+# switch for filtering as a whole is NEKOTUI_DNS_FILTERING in the environment of the process that
+# enables the resolver: `off` disables filtering entirely, `security` (the default) enables it.
 querylog:
   enabled: true
   file_enabled: false
@@ -847,20 +1034,24 @@ statistics:
 
     #[test]
     fn the_seed_config_can_be_generated_with_filtering_off() {
-        // The other half of the golden pair. `filters: []` is written rather than omitted: a missing
-        // key would let the image's own default list stand, and this file exists to say which of the
-        // two is meant. The tail comment is the same in both states, because it is about the switch
-        // rather than about the state.
+        // The other half of the golden pair. `Off` is not an empty `filters:` block: it is the same
+        // catalog with every flag down. A list that is named and disabled is a statement; an omitted
+        // one is a question — and AdGuard Home's own documentation says that removing an entry "will
+        // reset it to the default value", which is not a property to hand the ad list we refuse. The
+        // tail comment is identical in both states, because it is about the switches, not the state.
         let config = seed_config("$2b$12$x", &upstreams(), DnsFiltering::Off);
-        assert!(config.contains("filters: []\n"));
+        assert!(config.contains("  - enabled: false\n"));
+        assert!(!config.contains("  - enabled: true\n"));
         assert!(config.contains("  protection_enabled: false\n"));
         assert!(config.contains("  filtering_enabled: false\n"));
         assert!(!config.contains("filters_update_interval"));
-        assert!(!config.contains("HostlistsRegistry"));
-        assert!(
-            config.contains("# Filtering is OFF: no filter list is loaded and no name is refused.")
-        );
+        assert!(config.contains(FILTER_CATALOG_PATH));
         assert!(config.contains(FILTERING_ENV));
+        assert!(
+            config.contains(
+                "# Filtering is OFF: every list below is disabled, and no name is refused."
+            )
+        );
     }
 
     #[test]
@@ -876,33 +1067,189 @@ statistics:
     }
 
     #[test]
-    fn every_filter_list_is_a_security_list_and_none_is_an_ad_or_parental_one() {
-        // The invariant ADR-0074 draws its line at. `filtering_enabled` alone would not carry it: the
-        // lists are what decide whether a name is refused, and an ad list swapped in here would keep
-        // every other test in this file passing while changing what the button promises.
-        for (_, name, url) in SECURITY_FILTERS {
-            assert!(
-                url.starts_with("https://adguardteam.github.io/HostlistsRegistry/assets/filter_"),
-                "{url} is not a registry list"
-            );
-            // The two AdGuard Home ships enabled on first run: `filter_1` is the ad filter and
-            // `filter_2` the AdAway ad list. Neither may appear here.
-            assert_ne!(url.rsplit('/').next(), Some("filter_1.txt"));
-            assert_ne!(url.rsplit('/').next(), Some("filter_2.txt"));
-            assert!(
-                !name.to_lowercase().contains("ad "),
-                "{name} names an ad list"
-            );
-            assert!(
-                !name.to_lowercase().contains("tracker"),
-                "{name} names a tracker list"
-            );
-        }
-        // And the ids are distinct, because AdGuard Home keys a list's on-disk copy by id.
-        let mut ids: Vec<u32> = SECURITY_FILTERS.iter().map(|(id, _, _)| *id).collect();
+    fn the_filter_catalog_parses_and_holds_its_invariants() {
+        // ADR-0075. The catalog is the switch, so the properties that make a list admissible have to
+        // hold for the *file* rather than for a constant somebody remembers to keep in two places.
+        let catalog = filter_catalog();
+        assert!(!catalog.is_empty(), "the catalog is empty");
+
+        // AdGuard Home keys a list's on-disk copy by id, and `idGenerator.fix` reassigns a duplicate
+        // or a zero — which orphans the cache file. Both are this file's job to get right.
+        let mut ids: Vec<u32> = catalog.iter().map(|list| list.id).collect();
+        let named = ids.len();
         ids.sort_unstable();
         ids.dedup();
-        assert_eq!(ids.len(), SECURITY_FILTERS.len());
+        assert_eq!(ids.len(), named, "two entries share an id");
+        assert!(catalog.iter().all(|list| list.id != 0), "an id is zero");
+
+        // Every entry is reasoned, enabled or not: a refusal recorded without its reason is one the
+        // next person has to re-litigate.
+        for list in catalog {
+            assert!(!list.why.trim().is_empty(), "{} has no reason", list.name);
+            assert!(
+                list.url()
+                    .starts_with("https://adguardteam.github.io/HostlistsRegistry/assets/filter_"),
+                "{} is not a registry list",
+                list.url()
+            );
+            assert!(
+                matches!(list.purpose.as_str(), "security" | "general"),
+                "{} has an unclassified purpose {:?}",
+                list.name,
+                list.purpose
+            );
+        }
+
+        // The enabled set *is* the decision, so it is named rather than counted.
+        let enabled: Vec<String> = catalog
+            .iter()
+            .filter(|list| list.enabled)
+            .map(FilterList::url)
+            .collect();
+        assert_eq!(
+            enabled,
+            vec![
+                "https://adguardteam.github.io/HostlistsRegistry/assets/filter_11.txt".to_owned(),
+                "https://adguardteam.github.io/HostlistsRegistry/assets/filter_30.txt".to_owned(),
+            ]
+        );
+        // ... and every one of them is a security list.
+        for list in catalog.iter().filter(|list| list.enabled) {
+            assert_eq!(
+                list.purpose, "security",
+                "{} is enabled and is not a security list",
+                list.name
+            );
+        }
+
+        // The two lists AdGuard Home gives a resolver nobody configured — one an ad filter, one the
+        // AdAway ad list — are *in the file*, disabled. The refusal is a statement, not an omission.
+        let refused: Vec<String> = catalog
+            .iter()
+            .filter(|list| !list.enabled)
+            .map(FilterList::url)
+            .collect();
+        for ad in [
+            "https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt",
+            "https://adguardteam.github.io/HostlistsRegistry/assets/filter_2.txt",
+        ] {
+            assert!(
+                refused.iter().any(|url| url == ad),
+                "{ad} is not named as a refusal"
+            );
+        }
+    }
+
+    #[test]
+    fn the_generated_config_enables_exactly_the_catalogs_enabled_lists() {
+        // The join between the file and the artifact. The golden test pins the *text*; this pins the
+        // rule, so a catalog change that somebody regenerated the golden text for still has to pass.
+        let catalog = filter_catalog();
+
+        let security = filter_entries(&seed_config(
+            "$2b$12$x",
+            &upstreams(),
+            DnsFiltering::Security,
+        ));
+        assert_eq!(security.len(), catalog.len(), "the block names every entry");
+        for ((enabled, url), list) in security.iter().zip(catalog) {
+            assert_eq!(url, &list.url());
+            assert_eq!(*enabled, list.enabled, "{}", list.name);
+        }
+        assert!(
+            security.iter().any(|(enabled, _)| *enabled),
+            "nothing is on"
+        );
+
+        // `Off` is the same block with every flag down — the same lists, not fewer.
+        let off = filter_entries(&seed_config("$2b$12$x", &upstreams(), DnsFiltering::Off));
+        assert_eq!(off.len(), catalog.len());
+        assert!(
+            off.iter().all(|(enabled, _)| !*enabled),
+            "Off left a list enabled"
+        );
+        assert_eq!(
+            off.iter().map(|(_, url)| url.as_str()).collect::<Vec<_>>(),
+            security
+                .iter()
+                .map(|(_, url)| url.as_str())
+                .collect::<Vec<_>>(),
+            "Off must name the same lists"
+        );
+    }
+
+    #[test]
+    fn the_generator_writes_every_key_the_manifest_names() {
+        // The other half of the contract. `upstream/adguardhome.toml` records the schema facts this
+        // module depends on, so that a **digest bump** is a task with a checklist rather than an
+        // archaeology dig. A key recorded there that the generator no longer writes is a stale
+        // checklist entry — exactly what the next person would trust and be misled by. This is what
+        // makes the record non-vacuous; `verify-static.py` checks the same thing from the outside.
+        let schema = config_schema();
+        assert_eq!(
+            schema.version,
+            schema_version(),
+            "the manifest's schema version is not the one the generator declares"
+        );
+
+        let config = seed_config("$2b$12$x", &upstreams(), DnsFiltering::Security);
+        for key in &schema.top_level {
+            assert!(
+                config
+                    .lines()
+                    .any(|line| line.starts_with(&format!("{key}:"))),
+                "the manifest names the top-level key {key:?}, which the generator does not write"
+            );
+        }
+        for key in &schema.filtering_keys {
+            assert!(
+                config.contains(&format!("  {key}: ")),
+                "the manifest names the filtering key {key:?}, which the generator does not write"
+            );
+        }
+
+        // The entry shape is asserted as a whole, so that "the key appears somewhere" cannot be
+        // satisfied by an unrelated line: `users:` also has a `name:`.
+        let first = filter_catalog().first().expect("a catalog entry");
+        let entry = format!(
+            "  - enabled: {}\n    url: {}\n    name: {}\n    id: {}\n",
+            first.enabled,
+            first.url(),
+            first.name,
+            first.id
+        );
+        assert!(
+            config.contains(&entry),
+            "the shape of a filters entry changed:\n{entry}"
+        );
+        for key in &schema.filter_entry {
+            assert!(
+                entry.contains(&format!("{key}: ")),
+                "the manifest names the filters key {key:?}, which the generator does not write"
+            );
+        }
+    }
+
+    /// The `(enabled, url)` pairs of the generated `filters:` block, in the order they were written.
+    fn filter_entries(config: &str) -> Vec<(bool, String)> {
+        let block = config
+            .split("filters:\n")
+            .nth(1)
+            .expect("the config has a filters block");
+        let mut entries: Vec<(bool, String)> = Vec::new();
+        for line in block.lines() {
+            if let Some(rest) = line.strip_prefix("  - enabled: ") {
+                entries.push((rest == "true", String::new()));
+            } else if let Some(rest) = line.strip_prefix("    url: ") {
+                entries
+                    .last_mut()
+                    .expect("a url follows its enabled flag")
+                    .1 = rest.to_owned();
+            } else if !line.starts_with("    ") {
+                break;
+            }
+        }
+        entries
     }
 
     #[test]

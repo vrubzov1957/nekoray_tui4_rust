@@ -31,17 +31,29 @@
     control called "unblock DNS" is that lookups stop being *rewritten*, and an ad-blocking tier under the
     same button would make that promise unverifiable — a false positive there is indistinguishable from
     the blocking the subsystem exists to avoid. So the line is drawn at the one category that survives the
-    objection: `SECURITY_FILTERS` enables two `purpose:security` lists from the AdGuard Hostlists Registry
-    — URLHaus (malware, 3 212 rules) and PhishTank/OpenPhish (phishing, 38 624 rules) — and nothing else.
-    Ad, tracker, parental-control and safe-search filtering stay off, and the static verifier pins their
-    **absence** rather than a flag, because an ad list swapped into the same table would leave every test
-    in the repository passing while changing what the button promises. Both lists were measured against
-    the canary's own names before being enabled: neither blocks `example.com`, `www.youtube.com` or
-    `discord.com`, and the near-misses are typosquats registered against them. The switch is
-    `NEKOTUI_DNS_FILTERING=off`, not an edit to the generated config — that file is rewritten on every
-    activation, so a hand edit would be silently undone, and its own comment now says so and names the
-    variable. `seed_config` stays a pure function: `DnsFiltering` is an argument, and the environment is
-    read by `filtering_from_env`. The query log is **in memory only** (`querylog.file_enabled: false`),
+    objection: two `purpose:security` lists from the AdGuard Hostlists Registry — URLHaus (malware) and
+    PhishTank/OpenPhish (phishing) — and nothing else. Which lists those are is now **a file in the
+    repository**, `upstream/adguardhome-filters.toml`, and that file is the switch (ADR-0075): every entry
+    carries `enabled` and a `why`, so the refusals are *named* rather than left out — AdGuard Home's own
+    two first-run ad lists, and four security-tagged lists that would fight this subsystem or refuse whole
+    TLDs. Ad, tracker, parental-control and safe-search filtering stay off, and the static verifier parses
+    the catalog to pin it: an enabled entry must be `purpose:security`, and a list swapped into the table
+    fails a named check instead of quietly changing what the button promises. A list is named by its
+    **AdGuard number** and its URL is derived from one pattern in `upstream/adguardhome.toml`, so a
+    registry that moves is one line rather than nine. A disabled entry costs nothing, which is what makes
+    naming the refusals free — measured on a live container: the pinned image loaded exactly the two
+    enabled lists (3 173 and 38 206 rules), left all seven disabled ones at **0 rules**, and put exactly
+    two files in its cache. Both enabled lists were measured against the canary's own names before being
+    enabled: neither blocks `example.com`, `www.youtube.com` or `discord.com`, and the near-misses are
+    typosquats registered against them. The switch for filtering as a whole is `NEKOTUI_DNS_FILTERING=off`,
+    not an edit to the generated config — that file is rewritten on every activation, so a hand edit would
+    be silently undone, and its own comment now says so and names both the variable and the catalog. The
+    operational side — what actually runs, how to turn it on, **how to change which lists it blocks**, and
+    the peculiarities that are only visible on a real machine — is written down in
+    `docs/architecture/adguard-home-operations.md`, and the decision document that started the subsystem
+    now carries a §0.1 saying what was built as decided and where the outcome differs from its letter.
+    `seed_config` stays a pure function: `DnsFiltering` is an argument, and the environment is read by
+    `filtering_from_env`. The query log is **in memory only** (`querylog.file_enabled: false`),
     because a resolver that persists every name a machine looked up is a file worth seizing;
     `--no-check-update` comes from the image's own pinned `CMD`, so the container cannot reach out on its
     own behalf. The API and UI bind to **loopback only, with authentication** — a generated password
@@ -147,7 +159,11 @@
     spends its budget on more than one question, that an honest empty answer is an answer while an empty
     answer with no zone behind it is not, that no per-container filter appeared in the bypass, that the
     restore precedes the stop in the path that restores, and that the eight ADRs exist — and each new
-    assertion was made to **fail** deliberately before it was made to pass.
+    assertion was made to **fail** deliberately before it was made to pass. **This paragraph was true
+    when it was written and is not true of the iteration as a whole:** the pinned image was pulled and run,
+    the saga was observed on a real machine, and the whole enable/disable cycle was performed — see the
+    entries below, and the report's §6.1. The numbers here are the state at this point in the iteration,
+    not the final ones.
 - **closed gate G3 with a measurement, and made a canary timeout say which layer failed** (ADR-0070). The
   DNS subsystem was enabled on a machine that has Colima, and it did not work: the resolver started, its
   container was healthy, and the TUI reported *"the resolver started but did not answer a DNS query in

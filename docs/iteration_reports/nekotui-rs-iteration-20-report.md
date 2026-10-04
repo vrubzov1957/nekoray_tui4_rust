@@ -157,10 +157,14 @@ DNS"). `nekotuid`'s tick performs the re-arm half once the engine is healthy.
 ### 2.8 The static verifier grew a DNS invariant set
 
 `scripts/verify-static.py` gained `check_dns_subsystem()`: the digest agreement between `spec.rs` and
-`upstream/adguardhome.toml`, **thirty-three** named invariants, and the requirement that ADR-0066…0074 exist
-exactly once. Three of the new assertions were **deliberately broken first** and observed to fail before
-being made to pass (the digest pair, the loopback set, the restore-before-stop ordering), and the same was
-done for each invariant added afterwards.
+`upstream/adguardhome.toml`, the filter catalog parsed as a document with its derived URLs, the manifest's
+`[config_schema]` joined against the golden config read out of `spec.rs`, the requirement that
+ADR-0066…0075 exist exactly once, and — because the ADRs record *what was decided* and nothing records *how
+to actually do it* — that `adguard-home-operations.md` exists and still names the catalog and the variable
+that disables filtering. **Fifty** named invariants in all. Three of them were **deliberately broken first**
+and observed to fail before being made to pass (the digest pair, the loopback set, the restore-before-stop
+ordering), and the same was done for each invariant added afterwards — including the two that pin the
+operations document, which were run against a renamed file and watched to fail.
 
 Two of them had to be written against **test names** rather than substrings, and that is worth recording:
 `0.0.0.0` and `NET_ADMIN` *do* appear in `spec.rs` — inside comments that refuse them. A substring test for
@@ -255,7 +259,7 @@ three cases rather than two, and the third reads `not observed by this command`.
 this iteration has found a message that named a component instead of a fact (ADR-0070, ADR-0073, and
 here), and it is the reason §5's decision 14 exists.
 
-### 2.10 The resolver blocks known-malicious names, and nothing else (ADR-0074)
+### 2.10 The resolver blocks known-malicious names, and nothing else (ADR-0074, ADR-0075)
 
 §D9 and ADR-0066 both said the resolver *resolves* and does not *filter*, and the argument was about
 **curation**: a false positive from an ad list is indistinguishable, from the user's side, from the blocking
@@ -264,10 +268,9 @@ the machine. So the line moved to that category and stopped there.
 
 **The lists, and the measurement that allowed them.** The AdGuard Hostlists Registry publishes a
 machine-readable index (`assets/filters.json`); of its 64 lists, **17** carry `purpose:security`. Two were
-taken — `filter_11.txt` (URLHaus, abuse.ch's malware feed, 3 212 rules) and `filter_30.txt` (PhishTank and
-OpenPhish, 38 624 rules) — and both had to pass one test before they could be enabled, because the canary is
-step 4 *and* step 8 of the transaction and a list that blocked a canary name would make the resolver
-impossible to turn on:
+taken — `filter_11.txt` (URLHaus, abuse.ch's malware feed) and `filter_30.txt` (PhishTank and OpenPhish) —
+and both had to pass one test before they could be enabled, because the canary is step 4 *and* step 8 of the
+transaction and a list that blocked a canary name would make the resolver impossible to turn on:
 
 | List | `example.com` | `www.youtube.com` | `discord.com` | `youtu.be` |
 |---|---|---|---|---|
@@ -276,21 +279,69 @@ impossible to turn on:
 
 Exact matches only, on `||name^`, `||name` and `www.name`. The near-misses are the interesting part and they
 point the other way: the lists *do* contain `royoutube.com`, `sketchydiscord.com` and `youtube.com.pl`,
-which are typosquats registered against the names the canary uses. Three other security lists were rejected
-on this check rather than on size — `Dandelion Sprout's Anti-Malware List`, `ShadowWhisperer's Malware List`
-and `HaGeZi's Threat Intelligence Feeds`, the last at 2.4 million rules.
+which are typosquats registered against the names the canary uses. Three other security lists were set aside
+here — `Dandelion Sprout's Anti-Malware List`, `ShadowWhisperer's Malware List` and `HaGeZi's Threat
+Intelligence Feeds`, the last at 2.4 million rules — and were re-measured when they became catalog entries:
+all three are canary-clean by the same exact-match standard (2, 7 and 114 mentions, every one a domain
+*containing* a canary name rather than the name itself), so what this paragraph originally recorded as a
+rejection was the cost of establishing that rather than a conflict. They are in the catalog, disabled, with
+that written down next to them.
 
 **The YAML shape was read from the image, not from the docs.** One detail decides whether the lists are read
 at all: `filters` is a **top-level** key, and `filtering.Config.Filters` is tagged `yaml:"-"` in
 `internal/filtering/filtering.go`. Both facts are in the pinned `v0.107.79` source, and the documentation
 page does not state either.
 
-**The scope is pinned as an absence, not as a flag.** `check_dns_subsystem()` asserts the two registry URLs
-and asserts the absence of `assets/filter_1.txt` and `assets/filter_2.txt` — the two lists AdGuard Home
-enables on its own first run, one an ad filter and one the AdAway ad list — plus `parental_enabled`,
-`safebrowsing_enabled`, `safe_search` and `blocked_services`. A flag would not carry the property: an ad
-list swapped into the same table would leave every other test in the repository passing while changing what
-the button promises.
+**The scope is a property of a file, not a flag and not an absence.** The lists live in
+`upstream/adguardhome-filters.toml` (ADR-0075), which the crate embeds and from which the generator derives
+its whole `filters:` block — so "which lists does this resolver load, and which does it refuse" is answered
+by reading one file, and the refusals are *named* in it rather than left out: AdGuard Home's own two
+first-run ad lists, and the security-tagged lists that are wrong for this subsystem (`filter_52` blocks
+encrypted DNS and DNS-bypass methods, which is what this feature *is*; `filter_56` refuses whole TLDs).
+`check_dns_subsystem()` parses that file and pins the properties: the enabled set is exactly ids 11 and 30,
+every enabled entry is `purpose:security`, every entry carries a reason, ids are unique and non-zero, and the
+two ad lists are present **and disabled**. A flag would carry none of it, and an absence carried only half —
+the half that stops existing the moment someone stops checking.
+
+**The claim that a refusal costs nothing was measured, not inferred.** The pinned image was started under
+Colima against a config from the real generator and asked what it had loaded: `GET /control/filtering/status`
+returned **all nine** entries with the right flags, `rules_count` **3 173** and **38 206** for the two enabled
+lists and **0** for all seven disabled ones, and `<work>/data/filters/` held exactly two files. Those two
+counts are also what the registry originals measure (82 267 B and 1 205 619 B), and the only difference
+between the container's copy and the registry's is the `!` comment header AdGuard Home strips — same rule
+count, both times. ADR-0074 recorded **3 212** and **38 624** for the same two lists, and those figures do not
+reproduce against the registry today; that is precisely why the catalog records no counts at all (ADR-0075
+decision 10). A number that moves whenever a feed is updated and that nothing in the repository can check is
+a number that will be wrong, and the honest place for it is a measurement with a date beside it.
+
+**The id was an ordinal, and the running machine showed what that costs.** ADR-0074's generator numbered
+its two entries `id: 1` and `id: 2` while their URLs pointed at `filter_11.txt` and `filter_30.txt`. AdGuard
+Home keys its on-disk cache by **id**, and `1.txt` already existed — written when the image first ran with no
+`filters` key and applied its own default, `filter_1` the AdGuard DNS filter. Changing the entry's URL did not
+change its id, so the file was not replaced. Read out of the live container:
+
+| Cache file | Age | Lines | What it actually is |
+|---|---|---|---|
+| `1.txt` | one day older | 177 968 | **`filter_1.txt`, the AdGuard DNS filter — an ad list** |
+| `2.txt` | current | 38 206 | `filter_30.txt`, PhishTank/OpenPhish — correct content, wrong id |
+
+So the entry named `Malicious URL Blocklist (URLHaus)` was loading the ad list: `1.txt` begins
+`||affectionatestorage.com^`, contains no URLHaus domain, and the live resolver answered
+`dig @192.168.64.2 affectionatestorage.com A` with **`0.0.0.0`**. That is precisely the outcome ADR-0074
+exists to prevent, and it was produced not by a wrong decision but by a cache key that is not the URL. The
+catalog's rule — `id` **is** the AdGuard number — is the fix, and it is why ADR-0075 decision 3 is written
+as strongly as it is: the number is the identity AdGuard Home uses, so a number chosen as a convenience is
+an identity nobody chose. The new config writes `id: 11` and `id: 30`, so the image caches `11.txt` and
+`30.txt` and the stale pair is simply unreferenced.
+
+**The schema the config is written against is recorded beside the digest.** `upstream/adguardhome.toml`
+gained `[config_schema]` — the version and the key sets, checked against `configmigrate.LastSchemaVersion`
+and the `v0.107.79` yaml tags — and `[filters_source]`, the registry base and the `filter_{id}.txt` pattern
+that lets the catalog name a list by number instead of by URL. The join is made from both sides:
+`the_generator_writes_every_key_the_manifest_names` in Rust, and the same checks in `verify-static.py`, which
+reads the golden config straight out of `spec.rs`. `schema_version()` now *reads* the manifest rather than
+restating it, because it is the one field AdGuard Home acts on — a version behind `LastSchemaVersion` makes
+it rewrite our config through its own migration.
 
 **The switch is a variable, because the config is generated.** `AdGuardHome.yaml` is rewritten on every
 activation — a decision this subsystem already relies on and states in its own header — so a user who
@@ -315,7 +366,7 @@ Nothing was deleted except the roadmap's own previous location (`docs-working/ne
 | `crates/neko-domain/src/dns.rs` | **new** — the vocabulary: `DnsState`, `DnsUpstream`/`DnsUpstream::parse`, `DnsIncident`/`DnsIncidentReason`, `DnsSnapshot`, the upstream preset; 14 tests |
 | `crates/neko-platform/src/system_dns.rs` | **new** — the OS backends (macOS `networksetup`, Linux `resolvectl`, Windows `netsh`) as **argv lists, never shell**; parsers on fixtures; 12 tests |
 | `crates/neko-platform/src/dns_probe.rs` | **new** — the direct UDP canary and the system-path canary, and the verdict vocabulary: `Ok`, `NoData`, `NxdomainAuthoritative`, `Nxdomain`, `Unusable`, `Rcode`, `Timeout`, `Transport`; 15 tests |
-| `crates/neko-runtime/src/dns/{mod,spec,presets,secret,control,engine}.rs` | **new** — the container spec (pinned digest, loopback-only publication, no capability), the seed config and its golden test, the security filter table and the filtering switch (ADR-0074), the bcrypt secret, the AGH HTTP control client, and the `DnsEngine` trait with `ContainerDnsEngine`; 35 tests |
+| `crates/neko-runtime/src/dns/{mod,spec,presets,secret,control,engine}.rs` | **new** — the container spec (pinned digest, loopback-only publication, no capability), the seed config and its golden test, the filter catalog and the filtering switch (ADR-0074, ADR-0075), the bcrypt secret, the AGH HTTP control client, and the `DnsEngine` trait with `ContainerDnsEngine`; 35 tests |
 | `crates/neko-runtime/src/zapret/carrier.rs` | `ContainerRun`, `PortPublish`, `Mount`, `RestartPolicy`, `ContainerState`, `run_container`, `start`, `state`, `remove`, `logs`, and **`pull()`** with `PULL_TIMEOUT = 600s`; `ExitRun::run` untouched; 4 tests |
 | `crates/neko-store/migrations/0010_dns_journal.sql` | **new** — the journal, with **two** flags: `enabled_by_us` (ownership) and `intent` (the user's wish) |
 | `crates/neko-store/src/migrations.rs` | `MIGRATION_10`, `CURRENT_SCHEMA_VERSION` 9 → **10**, the v9→v10 test; 1 test |
@@ -337,16 +388,18 @@ Nothing was deleted except the roadmap's own previous location (`docs-working/ne
 | `packaging/linux/systemd/nekotui-dns-guard.service.in` | **new** |
 | `packaging/macos/launchd/app.nekotui.dns-guard.plist.in` | **new** — verified with `plutil -lint` |
 | `packaging/windows/README.md` | the `schtasks` line, and why `LIMITED` rather than `HIGHEST` |
-| `upstream/adguardhome.toml` | **new** — the image pin (digest verified against the registry) |
+| `upstream/adguardhome.toml` | **new** — the image pin (digest verified against the registry), and later `[config_schema]` + `[filters_source]` |
+| `upstream/adguardhome-filters.toml` | **new** — the filter catalog: nine lists, two enabled, every one reasoned (ADR-0075) |
 | `tools/xtask/src/main.rs` | `latest_release` split out; the image half of `upstream_check`; `ImageManifest` + reader; 1 test |
 | `clippy.toml` | `doc-valid-idents` for the DNS prose (`DoH`, `DoT`, `DoQ`, `DNSSEC`, `AdGuard`, …) and `GitHub` |
 | `fixtures/dns/**` | **new** — the OS-backend fixtures |
 | `crates/neko-platform/src/dns_host_port.rs` | **new** — `HostPortState` (`Listening`/`Absent`/`Unknown`) and the host-port question the readiness wait asks before blaming the resolver (ADR-0070) |
 | `crates/neko-runtime/src/dns/endpoint.rs` | **new** — the discovery of the address the runtime publishes on: `publish_address()`, `parse_colima_status`, `is_publishable_endpoint`, the process-wide cache and `forget()` (ADR-0071) |
 | `scripts/verify-static.py` | `check_dns_subsystem()` |
-| `docs/adr/ADR-0066…ADR-0074` | **new** — nine ADRs |
-| `docs/architecture/dns-subsystem-decision-v1.md` | **new** — the input document, kept in the tree |
-| `docs/working/nekotui-rs-iteration-20-working.md` | **new** — the roadmap; §10.2 deviations, §10.5 the G3 measurement, §10.6 the address, §10.7 the dropped datagram, §10.8 the honest empty answer, §10.9 the button's label, §10.10 the filtering scope |
+| `docs/adr/ADR-0066…ADR-0075` | **new** — ten ADRs |
+| `docs/architecture/dns-subsystem-decision-v1.md` | **new** — the input document, kept in the tree; later gained **§0.1**, the implementation status: what was built as decided, and the three places the outcome differs from the letter (D9's filtering, the list layer, and G3 turning out to be about the address) |
+| `docs/architecture/adguard-home-operations.md` | **new** — the operational companion: what runs, how to enable it, **how to manage the lists**, and the measured peculiarities. Pinned by the verifier so a rename cannot silently lose the only "how do I actually do this" record |
+| `docs/working/nekotui-rs-iteration-20-working.md` | **new** — the roadmap; §10.2 deviations, §10.5 the G3 measurement, §10.6 the address, §10.7 the dropped datagram, §10.8 the honest empty answer, §10.9 the button's label, §10.10 the filtering scope, §10.11 the catalog |
 | `CHANGELOG.md`, `project.json` | the iteration's record |
 
 Files changed **again** by the live pass (§2.9): `crates/neko-runtime/src/dns/{spec,engine,mod}.rs` (the
@@ -358,11 +411,22 @@ vocabulary), `crates/neko-domain/src/dns.rs` (`endpoint_at`, `is_publishable_end
 `scripts/verify-static.py`, `CHANGELOG.md`, `docs/working/…`, and `docs/adr/ADR-0070` (partly superseded).
 
 Files changed by the **filtering pass** (§2.10): `crates/neko-runtime/src/dns/spec.rs` (`DnsFiltering`,
-`SECURITY_FILTERS`, `FILTERING_ENV`, `filtering_from_env`, `parse_filtering`, the generator's third
-argument and the three comment constants), `crates/neko-runtime/src/dns/{engine,mod}.rs` (the one call
-site and the re-exports), `scripts/verify-static.py` (the invariant that replaced "the resolver is an
-intermediary and not a filter"), `README.md`, `CHANGELOG.md`, `project.json`, the roadmap's §10.10, and
-`docs/adr/ADR-0074` (new).
+`FILTERING_ENV`, `filtering_from_env`, `parse_filtering`, the generator's third argument and the three
+comment constants), `crates/neko-runtime/src/dns/{engine,mod}.rs` (the one call site and the re-exports),
+`scripts/verify-static.py` (the invariant that replaced "the resolver is an intermediary and not a filter"),
+`README.md`, `CHANGELOG.md`, `project.json`, the roadmap's §10.10, and `docs/adr/ADR-0074` (new). That pass
+introduced a Rust constant, `SECURITY_FILTERS`, to hold the two lists; the next pass removed it.
+
+Files changed by the **filter-catalog pass** (§2.10, ADR-0075): `upstream/adguardhome-filters.toml`
+(**new** — the catalog, and the switch), `upstream/adguardhome.toml` (the `[config_schema]` and
+`[filters_source]` tables), `crates/neko-runtime/src/dns/spec.rs` (`FilterList`, `Manifest`, `ConfigSchema`,
+`FiltersSource`, `manifest`, `filter_catalog`, `schema_version`, `FILTER_CATALOG_PATH`, `MANIFEST_PATH`,
+the two `include_str!`s, the `filters:` block as a loop over the catalog, `SECURITY_FILTERS` **deleted**,
+the rewritten filtering headers and footer, and the new
+`the_generator_writes_every_key_the_manifest_names` test), `crates/neko-runtime/src/dns/mod.rs` (the
+re-exports), `scripts/verify-static.py` (twelve catalog assertions in place of the two URL assertions),
+`bins/nekotui/src/dns.rs` (the `setup` hint named the control's old label), `README.md`, `CHANGELOG.md`,
+`project.json`, the roadmap's §10.11, and `docs/adr/{ADR-0074,ADR-0075}`.
 
 ## 4. Checks
 
@@ -372,10 +436,10 @@ Run after the last edit of the iteration, so these numbers are the tree's curren
 |---|---|---|
 | `cargo fmt --all -- --check` | passed | clean, re-run after the last edit |
 | `cargo check --workspace --all-targets --all-features --locked` | passed | **zero warnings, and no `--exclude`.** Both halves are new: the command could not run at all without excluding `nekotui-win-helper`, and the two rustc warnings in `neko-runtime`'s `supervisor.rs` made it noisy when it did. See §8 |
-| `cargo test --workspace --locked --no-fail-fast` | **821 passed / 2 failed / 1 ignored** | **no `--exclude` needed** (see §8). The two failures are `neko-platform::identity::tests::{a_pid_no_process_can_hold_is_gone, the_running_process_has_a_creation_time_identity}`, and they fail with `ps failed: Operation not permitted` — an **environment** restriction on the machine this pass was run from (`/bin/ps` cannot be spawned at all there, with or without a sandbox), not a defect in the code. `identity.rs` is unmodified. Per target: `neko-runtime` lib **259**, `neko-import` lib **123**, `neko-tui` lib **121**, `neko-control` lib **100** (+1 ignored), `neko-platform` lib **85** (+2 failed), `neko-domain` lib **48**, `neko-store` lib **27**, `xtask` **16**, `nekotui` **11**, `nekotui-helper` **10**, `neko-api` lib **7**, `nekotui-win-helper` **0** on this host (its 7 tests are inside the `#[cfg(windows)]` module), `nekotuid` **0**, integration 3 + 3 + 7, doctest 1 |
+| `cargo test --workspace --locked --no-fail-fast` | **823 passed / 2 failed / 1 ignored** | **no `--exclude` needed** (see §8). The two failures are `neko-platform::identity::tests::{a_pid_no_process_can_hold_is_gone, the_running_process_has_a_creation_time_identity}`, and they fail with `ps failed: Operation not permitted` — an **environment** restriction on the machine this pass was run from (`/bin/ps` cannot be spawned at all there, with or without a sandbox), not a defect in the code. `identity.rs` is unmodified. Per target: `neko-runtime` lib **261**, `neko-import` lib **123**, `neko-tui` lib **121**, `neko-control` lib **100** (+1 ignored), `neko-platform` lib **85** (+2 failed), `neko-domain` lib **48**, `neko-store` lib **27**, `xtask` **16**, `nekotui` **11**, `nekotui-helper` **10**, `neko-api` lib **7**, `nekotui-win-helper` **0** on this host (its 7 tests are inside the `#[cfg(windows)]` module), `nekotuid` **0**, integration 3 + 3 + 7, doctest 1 |
 | `cargo clippy -p <crate> --all-targets --all-features --no-deps` | **0 on added lines** | see below — measured per **line**, not per crate |
 | `sh scripts/package.sh macos` | **passed** | `cargo build --workspace --release --locked` finishes and `xtask package` stages `dist/darwin-arm64` (`nekotui`, `nekotuid`, `nekotui-helper`, `bin/`, README, notices). **No `nekotui-win-helper` in the macOS bundle** — the packaging was already right; only the build was broken |
-| `scripts/verify-static.py` | **116 passed, 1 failed** | the failure is the pre-existing `check_archive_hygiene` (`dist`/`target` present in the working tree), unchanged and unrelated. `check_dns_subsystem()` alone contributes **33** assertions |
+| `scripts/verify-static.py` | **133 passed, 1 failed** | the failure is the pre-existing `check_archive_hygiene` (`dist`/`target` present in the working tree), unchanged and unrelated. `check_dns_subsystem()` alone contributes **50** assertions |
 | `sh scripts/zapret-ctr.sh help` | passed | the new `dns-setup` line renders |
 | `just --dry-run net-ctr-setup` | passed | emits `carrier`, `doctor`, `build`, `import` (home `package`), `status`, `dns-setup` (home `package`); `net-ctr-setup dev` forwards `dev` to **both** halves |
 | `docker run … adguard/adguardhome:v0.107.79` | **run** | the resolver was started from the seed config on a machine with Colima, with `NEKOTUI_CTR_RUNTIME=/usr/local/bin/docker`; the container reached `Up` with `192.168.64.2:53->53/tcp` and `/udp` published (G1, §6) |
@@ -415,10 +479,10 @@ FakeDns` block** with the reason stated (the signatures belong to the trait, not
 message rewrite uses `clone_into` — which is what the write actually is, a replacement of the text in an
 existing buffer.
 
-**Test functions added: 131** (measured, not estimated: `738` `#[test]`/`#[tokio::test]` attributes at the
-base commit `49fc81c` against `869` in the working tree, and the per-file diff over every changed `.rs` file
-yields the same number). The new DNS files carry **116**: `neko-control/src/dns.rs` 27,
-`neko-platform/src/dns_probe.rs` 15, `neko-domain/src/dns.rs` 14, `neko-runtime/src/dns/spec.rs` 17,
+**Test functions added: 133** (measured, not estimated: `739` `#[test]`/`#[tokio::test]` attributes at the
+base commit `49fc81c` against `872` in the working tree, and the per-file diff over every changed `.rs` file
+yields the same number). The new DNS files carry **118**: `neko-control/src/dns.rs` 27,
+`neko-platform/src/dns_probe.rs` 15, `neko-domain/src/dns.rs` 14, `neko-runtime/src/dns/spec.rs` 19,
 `neko-platform/src/system_dns.rs` 12, `neko-runtime/src/dns/engine.rs` 6,
 `neko-platform/src/dns_host_port.rs` 5, `neko-runtime/src/dns/secret.rs` 5,
 `neko-runtime/src/dns/endpoint.rs` 5, `neko-runtime/src/dns/presets.rs` 4, `bins/nekotui/src/dns.rs` 3,
@@ -500,11 +564,26 @@ changing count, which is the fix §8 describes.
 16. **The resolver filters, and only what is known to be malicious** (ADR-0074, §2.10). ADR-0066's argument
     against filtering was about **curation** — an ad list's false positive is indistinguishable from the
     blocking the subsystem exists to avoid — and it does not reach a domain whose only purpose is harm. So
-    the scope is a table of two `purpose:security` lists and nothing else, pinned as an **absence** in the
-    verifier rather than as a flag, because a list swapped into the same table would leave every test in the
-    repository passing. The switch is `NEKOTUI_DNS_FILTERING=off`, not an edit to the generated config: that
-    file is rewritten on every activation, so the obvious edit would be silently undone — which is why the
-    generated comment names the variable instead.
+    the scope is two `purpose:security` lists and nothing else. The switch is `NEKOTUI_DNS_FILTERING=off`,
+    not an edit to the generated config: that file is rewritten on every activation, so the obvious edit
+    would be silently undone — which is why the generated comment names the variable instead.
+17. **The lists are a file, and a refusal is named rather than omitted** (ADR-0075, §2.10). ADR-0074 drew
+    the line and left it in a Rust constant, with the refusals expressed as **absences** the verifier
+    pinned — a negative that exists only while someone remembers to check it, and one that answers the
+    wrong question: "we do not use the AdGuard DNS filter" is a decision, "the string `filter_1.txt` does
+    not appear here" is a side effect of one. `upstream/adguardhome-filters.toml` holds both, each entry
+    with an `enabled` and a `why`. That is affordable because a disabled entry is **never downloaded,
+    never refreshed and never loaded** — read out of the pinned image's `filter.go`, not out of its wiki,
+    and then confirmed on a live container (two lists loaded, two cache files, zero rules for the seven
+    refusals).
+18. **One home for every fact that would otherwise be duplicated nine times** (ADR-0075). The catalog
+    carries **no URLs**: `[filters_source]` in `upstream/adguardhome.toml` states the registry base and the
+    `filter_{id}.txt` pattern once, and `FilterList::url` applies it — so a registry that moves is one line
+    rather than nine. `schema_version()` **reads** `[config_schema].version` rather than restating it,
+    because that is the one field AdGuard Home acts on: a value behind `configmigrate.LastSchemaVersion`
+    makes it rewrite our config through its own migration, which is a silent divergence from what we
+    generated. And the key sets the generator writes are recorded as a checklist joined by a test on each
+    side — so a digest bump is a checklist to walk rather than a hunt for hardcoded points.
 
 ## 6. Manual verification
 
@@ -565,6 +644,30 @@ no `app.nekotui.dns-guard.plist`, so after a reboot the periodic re-arm is `neko
 guard never runs at login. That is exactly the open question `project.json` carries as its next
 iteration's item 3.
 
+### 6.2 The filter catalog, measured on a second container
+
+The claim ADR-0075 rests on — a disabled list is never downloaded, never refreshed and never loaded — was
+read out of the pinned image's `filter.go`, and then checked rather than believed. The golden config was
+extracted from `spec.rs`'s own test into a scratch conf directory under `$HOME` (not `/tmp`: Colima shares
+only `$HOME`, and a `/tmp` bind mount silently becomes an *empty directory*, on which AdGuard Home serves its
+install wizard and looks healthy while loading nothing), a second container `nekotui-dns-catalog-check` was
+started from it, and it was asked what it had loaded.
+
+| What was asked | Result |
+|---|---|
+| `GET /control/filtering/status` | **all nine** entries, `enabled` true for ids 11 and 30 and false for the other seven |
+| `rules_count` | **3 173** and **38 206** for the two enabled lists, **0** for every disabled one |
+| `<work>/data/filters/` | exactly **two** files, `11.txt` and `30.txt` — none of the seven disabled ids |
+| `11.txt` vs the registry's `filter_11.txt` | same rule count (3 173); the container's copy is 322 B smaller, which is the `!` comment header AdGuard Home strips |
+| a URLHaus-only domain in `11.txt` | present (`0.232.205.92.host.secureserver.net`) |
+| an ad-only domain in `11.txt` | absent (`affectionatestorage.com` is in `filter_1.txt`, not in `filter_11.txt`) |
+
+The same inspection was then run against the **live** container, and it is where the id defect of §2.10 was
+found: `docker exec nekotui-dns` showed `id: 1` on the entry whose URL is `filter_11.txt`, and the cache held
+`1.txt` at 177 968 lines beginning `||affectionatestorage.com^` — the AdGuard DNS filter, an ad list —
+answering `dig @192.168.64.2 affectionatestorage.com A` with `0.0.0.0`. Both containers were removed and the
+scratch directory deleted after the measurement; the live one was left running and is limitation 15.
+
 ## 7. Known limitations
 
 1. **The whole transaction has now run, but not from *this* process.** The user enabled the resolver from
@@ -620,11 +723,24 @@ iteration's item 3.
     whether it did.** If the fetch fails, AdGuard Home starts with no rules and logs it — the degradation is
     "filtering is off", which is the safe direction, but `nekotui dns doctor` does not yet report the loaded
     rule count, so the state is invisible from the product's side.
-14. **The filtering scope is verified statically, not against a live list.** The two URLs and the absences
-    are pinned in `verify-static.py`, and the canary-safety measurement in §2.10 was taken by hand against
-    the lists as they stood on 2026-10-04. A test cannot re-take it: the lists change, and the repository
-    has no network in its test suite. What protects the enable path is the canary itself, which fails closed
-    (limitation 12).
+14. **The filtering scope is verified statically, not against a live list.** The catalog's enabled set and
+    its properties are pinned in `verify-static.py`, and the canary-safety measurement in §2.10 was taken by
+    hand against the lists as they stood on 2026-10-04. A test cannot re-take it: the lists change, and the
+    repository has no network in its test suite. What protects the enable path is the canary itself, which
+    fails closed (limitation 12).
+15. **A resolver already running on the old numbering stays ad-blocking until it is re-enabled.** §2.10
+    found the live container loading `filter_1` (an ad list) under the label "URLHaus", because ADR-0074's
+    config gave that entry `id: 1` and AdGuard Home caches by id. The fix is in the generator, but the
+    container's config file is written **on activation** — so a machine that already has the resolver on
+    keeps the old file, and therefore the old list, until `Z` is cycled off and on again. Nothing here
+    restarted it: pointing the operating system's resolver needs elevation, and doing it unasked would
+    change a working machine's DNS. The stale cache files are unreferenced rather than deleted, so they cost
+    disk until the work directory is cleaned.
+16. **A catalog entry cannot be changed without a rebuild, and `id` cannot be changed at all without a
+    re-download.** Both files are `include_str!`-embedded, which is the trade ADR-0075 records: an
+    editable-at-run-time file that decides what a resolver refuses is one an attacker with write access to
+    the install directory can turn into an allow-list. And because the id names the cache file, renaming an
+    entry's id re-downloads it under a second name and leaves the first behind.
 
 ## 8. What the iteration fixed in the repository itself
 
