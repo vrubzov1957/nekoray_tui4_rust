@@ -18,6 +18,9 @@ pub mod traffic;
 // helper is setuid and the slot is an ordinary process, and on Linux a capability-granted copy is.
 #[cfg(windows)]
 pub mod tun_helper;
+// The WARP subsystem's runtime half. Its own module because it is a separate subsystem with a
+// different job than every other one here: it holds secrets, and nothing else in this crate does.
+pub mod warp;
 mod xray;
 pub mod zapret;
 

@@ -44,6 +44,15 @@ pub struct AppConfig {
     pub update_channel: UpdateChannel,
     pub sing_box_path: Option<String>,
     pub xray_path: Option<String>,
+    /// Where the WARP engine (`usque`) is, when it is not the bundled one.
+    ///
+    /// `serde-default`, so a configuration file written before WARP existed loads unchanged. The
+    /// resolution order is this field, then `<install_root>/bin/usque[.exe]`, then — in development
+    /// builds only — `NEKOTUI_USQUE`; a release build does not search `PATH`, for the same reason
+    /// ADR-0015 decision 7 gives for Xray: a binary that happens to be on `PATH` is not a binary whose
+    /// digest was pinned in `upstream/usque.toml`.
+    #[serde(default)]
+    pub usque_path: Option<String>,
     pub linux_tun_auto_redirect: bool,
     pub subscription_http_warning: bool,
 }
@@ -58,6 +67,7 @@ impl Default for AppConfig {
             update_channel: UpdateChannel::Stable,
             sing_box_path: None,
             xray_path: None,
+            usque_path: None,
             linux_tun_auto_redirect: true,
             subscription_http_warning: true,
         }

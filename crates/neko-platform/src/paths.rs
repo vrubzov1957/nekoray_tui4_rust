@@ -325,6 +325,54 @@ impl AppPaths {
     pub fn dns_ui_password_file(&self) -> PathBuf {
         self.state_dir.join("dns-ui-password")
     }
+
+    /// The WARP account file's directory — the **only** place a WARP secret is ever stored.
+    ///
+    /// Under `data_dir`, and the placement is the security argument rather than a convention
+    /// (handbook W4, rule §22.11). `data_dir` is already the owner-only tree this file's mode assumes,
+    /// so a new file inside it is `0600` by the same mechanism as `config.json` and
+    /// `owner-lock.json`, and — unlike a file under `state_dir` — it is not something a backup of
+    /// *machine state* sweeps up. `backup.rs` copies `warp_state` as an ordinary table and never
+    /// touches this directory, and the export path walks the database, so the secrets are absent from
+    /// both by construction rather than by a filter somebody can forget to extend.
+    #[must_use]
+    pub fn warp_data_dir(&self) -> PathBuf {
+        self.data_dir.join("warp")
+    }
+
+    /// The WARP account file itself, mode `0600`.
+    ///
+    /// The name `account.json` is usque's, because this file is not ours to read: `usque socks -c`
+    /// parses it, and its field names are the wire format this product has to reproduce exactly
+    /// (`ADR-0078` decision 1). We write it; the engine reads it.
+    #[must_use]
+    pub fn warp_account_file(&self) -> PathBuf {
+        self.warp_data_dir().join("account.json")
+    }
+
+    /// Where the WARP sidecar's **transient** files live: the rendered `config.json`, the pid file and
+    /// the engine's own log.
+    ///
+    /// Under `runtime_dir`, and the split from [`AppPaths::warp_data_dir`] is the point. Everything
+    /// here is derived from the account and can be thrown away and re-rendered (handbook §13.4:
+    /// `config.json` exists only while the sidecar lives); everything there cannot be re-derived without
+    /// a network round trip that may be exactly what is unavailable. Mixing them would mean either
+    /// throwing away the account on a routine wipe or shipping a secret in a runtime directory that
+    /// diagnostics copy around.
+    #[must_use]
+    pub fn warp_runtime_dir(&self) -> PathBuf {
+        self.runtime_dir.join("warp")
+    }
+
+    /// The `config.json` handed to `usque socks -c`, mode `0600`.
+    ///
+    /// A fixed name in a runtime directory rather than a per-run name: `usque` is given an explicit
+    /// path, so the file's name is ours to choose, and a stable one means an orphaned file from a
+    /// killed process is recognisable instead of accumulating.
+    #[must_use]
+    pub fn warp_sidecar_config_file(&self) -> PathBuf {
+        self.warp_runtime_dir().join("config.json")
+    }
 }
 
 #[cfg(unix)]

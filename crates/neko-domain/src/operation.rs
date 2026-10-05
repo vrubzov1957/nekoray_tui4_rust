@@ -14,6 +14,15 @@ pub enum OperationKind {
     ZapretApply,
     /// Connectivity probe of a zapret strategy (handbook §9.4).
     ZapretTest,
+    /// Registering the WARP account: the network round trip plus the atomic write of the secret file
+    /// (handbook §6.3). Its own kind rather than a flag on a generic one, because it is the only
+    /// operation in the product that writes a secret and the only one whose result cannot be undone by
+    /// `down`.
+    WarpSetup,
+    /// Bringing the WARP sidecar up or down, and the `w` toggle that moves the Primary role.
+    WarpApply,
+    /// Probing WARP transport variants.
+    WarpTest,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

@@ -27,6 +27,15 @@ reqwest.workspace = true
 # sing-box or TUN path touches it.
 bcrypt.workspace = true
 rand.workspace = true
+# The WARP account's MASQUE key pair. See the workspace manifest for why this feature set is what it
+# is and why `x25519-dalek` is not a dependency at all (`ADR-0078` decisions 2 and 3).
+p256.workspace = true
+# Base64 for the two DER encodings the account and the API exchange. Already in the workspace graph
+# (`bcrypt` pulls it), so naming it here adds no crate to `Cargo.lock`.
+base64.workspace = true
+# For validating the `--via` proxy address before handing it to `reqwest`. Already in the workspace
+# graph (`neko-platform`, `neko-import`), so this names an existing crate rather than adding one.
+url.workspace = true
 
 [dev-dependencies]
 # Only the golden test needs the input half: it converts the committed `.bat` fixtures to IR and
@@ -34,3 +43,7 @@ rand.workspace = true
 # `zapret-for-mac` files. `neko-import` depends on `neko-domain` alone, so this adds no cycle and
 # nothing to the production graph.
 neko-import = { path = "../neko-import" }
+# The WARP registration tests answer their own requests from a loopback server, which is what lets the
+# whole two-step protocol — failover, refusals, malformed bodies, redaction — be exercised without a
+# network and without creating a device on somebody else's service (`ADR-0078`).
+axum.workspace = true

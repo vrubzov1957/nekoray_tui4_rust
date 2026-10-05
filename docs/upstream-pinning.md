@@ -29,7 +29,7 @@ you are bumping.
 | zapret2 (bol-van) | `upstream/zapret2.toml` | MIT (`docs/LICENSE.txt` inside the pinned release) | **no** — fetched at **image build** time, together with its `lua/` directory |
 | zapret-for-mac | `upstream/zapret-for-mac.toml` | MIT | **no** — fetched at install time |
 | Flowseal strategy corpus | committed bytes + digest tables in `fixtures/zapret/README.md` | MIT (see `LICENSES/`) | **no** — test data only |
-| usque (Diniboy1123) | not yet pinned — W-1 | MIT | planned: **yes** — `bin/usque`, unlike every row above (handbook §2.2 W1) |
+| usque (Diniboy1123) | `upstream/usque.toml` | MIT (`LICENSE.md` inside each pinned asset) | planned: **yes** — `bin/usque`, unlike every row above (handbook §2.2 W1, rule §22.20). The fetch is in place (`just usque`); the archive wiring is W-2's, when something consumes the binary. |
 
 > **DEPRECATED (ADR-0044): the host-engine pins.** The raw tier's main path is a Linux container
 > exit, so nothing acquires a **host** engine any more: `zapret-for-mac` (macOS `zapretd`) and the
@@ -126,6 +126,26 @@ The engine and its Lua modules move as one unit, so this procedure is longer tha
    the Lua lives in the image; a mismatch between them means every `--lua-desync` name this product
    compiled resolves against a different Lua than the one present, and `nfqws2` treats a missing
    function as "no such function" rather than as an error.
+
+### usque (the WARP engine)
+
+1. `just upstream-check` — the tag line reads `usque: pinned=… latest=…`.
+2. Read the digests from the release API, and **take the asset digest and the member digest separately**.
+   The asset digest is what `sha256` carries; the member digest is `sha256sum <extracted file>`, because
+   `member_sha256` is what proves the bytes that will run are the bytes the manifest names. Every asset
+   of v4.2.1 also carries `LICENSE.md`, so the licence does not have to be remembered.
+3. Edit `upstream/usque.toml`: `version`, and for each of the five staged targets the `url`, `sha256`
+   and `member_sha256`. A platform nothing stages is not pinned — `cargo test -p xtask` fails if the
+   manifest's target count stops matching `PLATFORM_TARGETS`, because an unverifiable pin is not a pin.
+4. `just usque`, then run `target/nekotui-tools/bin/usque version` and check it prints the version you
+   pinned. **It is the `version` subcommand, not `--version`**: the latter exits 1 with
+   `unknown flag`, measured on v4.2.1.
+5. **A changed registration protocol is an ADR, not a bump.** This client is the one that speaks to
+   Cloudflare (`ADR-0078`), and it speaks the protocol of whatever `usque` release the measurement in
+   `docs/architecture/warp-w0-findings.md` was taken from. If a release renames a field in
+   `config.json`, changes `key_type`, or changes the `config.Config` shape, re-read its source and
+   re-measure before editing the manifest: an account file written for the old shape parses as nothing
+   at all, and the engine says so only by not connecting.
 
 ### zapret (Linux `nfqws`, Windows `winws`)
 
@@ -244,7 +264,7 @@ digest. A digest in the wrong script also fails, because the split is by platfor
 
 | Guard | Protects |
 |---|---|
-| `cargo test -p xtask` | manifest schema and pin shape; every member pinned; install scripts agree with the manifests |
+| `cargo test -p xtask` | manifest schema and pin shape; every member pinned; install scripts agree with the manifests; the WARP engine is pinned twice on all five staged platforms |
 | `scripts/verify-static.py` | sing-box/Xray manifest schema and target coverage; the literal legacy-macOS and Xray pins |
 | `cargo test -p neko-runtime -p neko-import` | the corpus digests, the parity comparison, the fixture count assertions |
 | `just upstream-check` | pinned vs latest, for the four fetched inputs (needs network) |

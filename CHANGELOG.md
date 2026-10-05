@@ -1,5 +1,66 @@
 # Changelog
 
+## Unreleased — iteration 23
+
+- **the WARP account is ten measured fields, and the registration that writes it is tested against a
+  mock rather than against a third party's account** (ADR-0078; the zapret2 + WARP foundation handbook
+  §5 W-1). Iteration 22 read the pinned `usque` source and reported what `config.json` really holds.
+  This iteration turns that report into code — the account type, the port it needs, the file, and the
+  two-step registration — without the one action nobody here is authorised to take.
+  - **`WarpAccount` is the file `usque` actually writes**: ten fields, **no `license`**, plus the four
+    `endpoint_*` values — two of which are *client constants* (`162.159.198.2` and `""`), not answers
+    from the API, and are named as such in code so a reader does not go looking for the request that
+    produced them. `is_usable()`/`unusable_because()` answer "what stops this account from working",
+    which is a different question from "does the file exist": `WarpSnapshot::is_absent_without_account`
+    keeps the two apart, because the first is answered by setup and the second by a key rotation.
+  - **`upstream/usque.toml` pins usque v4.2.1 twice over, on five platforms** — archive digest *and*
+    member digest, each cross-checked against what the GitHub API independently reports. `xtask usque`
+    fetches and verifies it, `upstream-check` reports `usque: pinned=4.2.1 latest=v4.2.1`, and
+    `just upstreams` now fetches sing-box, xray and usque in one recipe. **W-2 must still add
+    `bin/usque` to the release archive** (`archive-release.py`, `verify-release-bundle.py`,
+    `install.sh` — three files, one change); until it does, a packaged install cannot register, and
+    this changelog is claiming a feature the installer never unpacks.
+  - **the registration protocol runs against an axum mock, not against Cloudflare.** Success, host
+    failover on timeout, a 400, a body that is not JSON, a token that must not appear in any error, and
+    `--via` through a SOCKS5 stub — six cases, none of which touches a third party's service. The TOS
+    gate is checked **before a single byte leaves the machine**, so a refused TOS cannot produce a
+    device registration even by accident.
+  - **the host order is a decision, and it costs 5 seconds per request.** `usque` knows one host;
+    handbook X5 specifies a failover starting at `api.devices.cloudflare.com`. Both were measured
+    reachable. ADR-0078 picks the two-host chain and states the cost plainly, because a failover that
+    hides behind "it retries" is a failover nobody budgets for.
+
+- **fix: `p256`'s SEC1 encoder writes a key Go refuses to parse, which would have produced an account
+  file our own code read and the engine rejected.** `p256::SecretKey::to_sec1_der()` emits SEC1
+  *without* the `[0] parameters` element naming the curve, and `x509.ParseECPrivateKey` — the exact
+  call `usque` makes when it loads this file — answers `x509: unknown elliptic curve`. Measured by
+  running Go 1.27 against the crate's own output. `sec1_der_p256` now assembles the structure itself
+  and is pinned byte-for-byte against a vector produced by `x509.MarshalECPrivateKey`; the negative
+  control (deleting the `[0]` element) was made to fail before it was made to pass. Every test in this
+  project would have passed with the defect in place, because every test in this project is our code
+  reading our code — the check that caught it is a *foreign program parsing our bytes*.
+
+- **the handbook asks for a crypto dependency to produce a value nobody checks.** X5 specifies
+  `x25519-dalek` for the step-1 `key`. `internal.GenerateRandomWgPubkey` is `base64(rand(32))` with no
+  Curve25519 arithmetic — `curve25519` appears exactly once in the whole tree, as the string constant
+  `KeyTypeWg`. Generating a *real* public key would send something different from what every working
+  client sends, so the dependency is not added and the field is random bytes. `docs/architecture/
+  warp-w0-findings.md` §7 records this and four other corrections (the field is `serial_number`, not
+  `serial`; `endpoint_h2_v4` is a client constant; `usque version`, not `usque --version`, which
+  exits 1; `cf_timestamp` is rendered in UTC and that is *unverified* against the API), each with a
+  pointer to the code it landed in.
+
+- **`redact()` scans the raw text instead of re-serialising the JSON.** `serde_json` sorts keys, which
+  would reorder every diagnostic that mentions an account — a redaction feature that scrambles the
+  thing it is redacting is worse than none. It masks the three secret fields, bearer tokens and long
+  base64 runs, and deliberately does **not** mask hex digests: a redactor that hides the pin it just
+  verified has removed the evidence instead of the secret.
+
+- **the WARP port cannot collide with the exit's own aux range.** `ports::warp_port()` is
+  `base + AUX_SLOTS + 1` and `MAX_BASE_PORT` dropped by one. The test that pinned the old ceiling was
+  **corrected** rather than deleted — it was asserting a value that is now wrong, and deleting it would
+  have hidden that the reserved range moved.
+
 ## Unreleased — iteration 22
 
 - **the zapret2 engine actually runs: one exit image carries both engines, and the Lua the second one

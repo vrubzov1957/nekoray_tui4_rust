@@ -59,7 +59,7 @@ yet determined by evidence.
 | `fcm_token` | `""` | literal |
 | `os_version` | `""` | literal |
 | `model` | `PC` by default (`--model`) | `internal.DefaultModel` |
-| `serial` | random Android-style serial | `internal.GenerateRandomAndroidSerial()` |
+| `serial_number` | random Android-style serial | `internal.GenerateRandomAndroidSerial()` (tag `serial_number`, see §7.1) |
 | `locale` | `en_US` default | `internal.DefaultLocale` |
 | `tos` | Cloudflare timestamp string | `internal.TimeAsCfString(time.Now())` |
 
@@ -218,15 +218,73 @@ Record the result here.
 
 ## 6. Summary for W-1
 
-| Question | Answer | Confidence |
-|---|---|---|
-| API hosts | `api.cloudflareclient.com` only, in `usque`; both hosts reachable here | source + live |
+Rows corrected by W-1 are marked; §7 says what the correction was.
+
+| Question | Answer | Basis |
+| --- | --- | --- |
+| API hosts | `api.devices.cloudflare.com` → `api.cloudflareclient.com`; both reachable from this machine | source + live |
 | Headers | `WARP for Android`, `a-6.35-4471`, JSON, keep-alive | source |
-| Step 1 body | X25519 `key`, `curve25519`/`wireguard`, `model`/`serial`/`locale`/`tos` | source |
-| X25519 needed in step 1 | **yes** | source |
-| Step 2 | `PATCH /reg/<id>`, Bearer token, `secp256r1`/`masque` | source |
-| `config.json` fields | 10, **no `license`**, four endpoint fields | source |
+| Step 1 body | `key` (32 random bytes, base64), `curve25519`/`wireguard`, `model`/`serial_number`/`locale`/`tos` | source |
+| Real X25519 key needed in step 1 | **no** — a base64 random 32 bytes is what is sent (§7.4) | source |
+| Step 2 | `PATCH /reg/<id>`, Bearer token, `secp256r1`/`masque`, PKIX public key | source |
+| `config.json` fields | 10, **no `license`**, four endpoint fields, two of them client constants (§7.2) | source |
+| Account private key encoding | SEC1 **with** the `[0] parameters` element; `p256`'s own SEC1 encoder is rejected by Go (§7.4) | source + measured |
 | `socks` argv | `socks -b … -p … -c … [--http2]`; `-c` is a root persistent flag | source |
 | Transports | h3 default, `--http2` for TCP; same SNI for both | source |
+| Version query | `usque version`, not `usque --version` (§7.3) | measured |
 | Registration succeeds | **not verified** | — |
 | `warp=on` reachable | **not verified** | — |
+
+---
+
+## 7. Corrections found by implementing W-1 (iteration 23)
+
+Everything above was written from a read of the source. Re-reading it while writing code against it
+found three places where the note — and in two cases the handbook — was wrong. All three are corrected
+here because this file is what W-2 will be written against, and a wrong fact in a reference document
+is worse than a missing one.
+
+**7.1 The step-1 field is `serial_number`, not `serial`.** `models.Registration` declares
+`Serial string \`json:"serial_number"\``. §1.2 of this file lists the field as `serial`, which is the
+Go field name rather than the wire name. The API reads the tag, so a body carrying `serial` registers
+a device with no serial number and nothing says so.
+
+**7.2 `endpoint_h2_v4` is a client constant, not an API answer.** `cmd/register.go` writes
+`config.DefaultEndpointH2V4` (`"162.159.198.2"`, `config/endpoints.go`) and `DefaultEndpointH2V6`
+(`""`) into the file; the response's peer carries only `v4`, `v6`, `host` and `ports`. §2 of this file
+lists the four endpoint fields but does not say where two of them come from, and `config.SelectEndpointFromConfig`
+falls back to the same constant when `endpoint_h2_v4` is empty.
+
+**7.3 `usque version`, not `usque --version`.** Measured on the pinned `darwin/arm64` binary:
+`usque --version` prints `Error: unknown flag: --version` and exits 1; `usque version` prints
+`usque version: v4.2.1`. §4 of this file documents the command line of `socks` and says nothing about
+how to ask the binary its version. `ADR-0078` records it so it is not re-learned by running the wrong
+flag.
+
+**7.4 The masking "WireGuard" key is 32 random bytes, and Go rejects `p256`'s SEC1.** Two findings
+that change the implementation rather than a description of it:
+
+* `internal.GenerateRandomWgPubkey` is `base64(rand(32))` with no Curve25519 arithmetic, and
+  `curve25519` appears exactly once in the whole tree — as the string constant `KeyTypeWg`. Handbook
+  X5 requires `x25519-dalek` for this field; the field does not need it, and generating a real public
+  key would send something *different* from what every working client sends. Not added; see
+  `ADR-0078` decision 3.
+* The account file's `private_key` must be **SEC1** DER, and Go's `x509.ParseECPrivateKey` — the call
+  `usque` makes on this file — **rejects** what `p256::SecretKey::to_sec1_der()` produces, with
+  `x509: unknown elliptic curve`, because that encoder omits the `[0] parameters` element naming the
+  curve. Measured by running Go 1.27 against the crate's own output. `neko-runtime::warp::register`
+  therefore writes the SEC1 structure itself and pins it byte-for-byte against a vector produced by
+  `x509.MarshalECPrivateKey`.
+
+**7.5 `cf_timestamp` is written in UTC, and that is unverified.** `internal.TimeAsCfString` renders
+the local offset; this product renders `+00:00`, because the dependency set X5 permits has no source
+of a local UTC offset. RFC 3339 with an explicit offset is the same instant, and **whether the
+registration API is equally happy has not been measured** — the live registration W-0 could not run is
+the only thing that would settle it. If step 1 ever comes back rejecting a well-formed body, this is
+the first line to look at.
+
+**Where these landed in the code**, so a reader of §7 can check the claim rather than take it:
+7.1 and 7.2 in `neko-runtime::warp::register` (`RegistrationRequest`, `build_account`) and
+`neko-runtime::warp::account` (`DEFAULT_ENDPOINT_H2_V4`/`_V6`); 7.3 in `tools/xtask`
+(`version_flag("usque")`); 7.4 in `RegistrationKeys::{generate, public_pkix, private_sec1}` and
+`sec1_der_p256`, each pinned by a test; 7.5 in `cf_timestamp`.

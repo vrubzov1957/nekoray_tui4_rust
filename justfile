@@ -60,7 +60,19 @@ zapret-lua-index:
 zapret-lua-index-check:
     cargo run -p xtask --locked -- zapret-lua-index --check
 
-upstreams: sing-box xray
+# The WARP engine, `usque`, from its pinned release and verified twice: the archive digest and the
+# extracted member's own.
+#
+# It is the one engine that is meant to end up **inside** the release bundle, because WARP is the
+# emergency channel and the moment it is needed is the moment nothing can be downloaded (ADR-0078).
+# It goes to the host tier's tools root — `target/nekotui-tools`, beside `xray` — because it is a host
+# process, not something the exit image carries.
+#
+# Its version banner is the `version` **subcommand**: `usque --version` exits 1 with `unknown flag`.
+usque:
+    cargo run -p xtask --locked -- usque
+
+upstreams: sing-box xray usque
 
 # ── The container exit's raw tier (`zapret-ctr-*`) ──────────────────────────────────────────────
 #
@@ -383,6 +395,12 @@ test-e2e:
 # crate so a new crate that grows zapret tests is covered without editing this recipe.
 test-zapret:
     cargo test --workspace --locked zapret
+
+# The WARP subsystem's own tests: the account file, the redaction rule and the registration protocol
+# against a loopback server. None of them touches the network or creates a device on Cloudflare's
+# service, so this is a unit recipe rather than one of the opt-in family.
+warp-check:
+    cargo test --workspace --locked warp
 
 # Only the golden comparison against the published `zapret-for-mac` documents.
 #

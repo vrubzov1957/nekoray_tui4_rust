@@ -1035,6 +1035,9 @@ def check_dns_subsystem() -> None:
     tun_bypass = read("crates/neko-platform/src/tun_bypass.rs")
     net = read("crates/neko-platform/src/net.rs")
     zapret_exit = read("crates/neko-runtime/src/zapret/exit.rs")
+    warp_account = read("crates/neko-runtime/src/warp/account.rs")
+    warp_register = read("crates/neko-runtime/src/warp/register.rs")
+    warp_redact = read("crates/neko-runtime/src/warp/redact.rs")
     tui_input = read("crates/neko-tui/src/input.rs")
     tui_render = read("crates/neko-tui/src/render.rs")
     migrations = read("crates/neko-store/src/migrations.rs")
@@ -1351,6 +1354,63 @@ def check_dns_subsystem() -> None:
             "pub enum DnsState" in dns_domain
             and "pub struct DnsSnapshot" in dns_domain
             and "pub struct DnsIncident" in dns_domain,
+        ),
+        # ADR-0078 / handbook §18.2. Six assertions, each failing for its own reason: the pin, the
+        # account file's shape, the redaction rule, the registration's refusal to run without consent,
+        # and the boundary rule that keeps the store and the control layer away from the secrets.
+        (
+            "the WARP engine is pinned twice on every staged platform (ADR-0078)",
+            (ROOT / "upstream/usque.toml").exists()
+            and read("upstream/usque.toml").count("member_sha256 = ") == 5
+            and read("upstream/usque.toml").count("sha256 = ") >= 5,
+        ),
+        (
+            "the account file is the engine's own wire format, secrets wrapped and Debug written by hand",
+            "impl std::fmt::Debug for WarpAccount" in warp_account
+            and "REDACTED_ACCOUNT_FIELD" in warp_account
+            and "0o600" in warp_account
+            # The two secrets, and the two names upstream spells for the device identity. A field this
+            # product invented would be a field the engine's Go decoder has to survive.
+            and "private_key" in warp_account
+            and "access_token" in warp_account
+            and "endpoint_h2_v4" in warp_account
+            and "license:" not in warp_account,
+        ),
+        (
+            "every WARP secret passes one redaction rule",
+            "pub fn redact(" in warp_redact
+            # All three places the rule has to reach, spelled as what they are rather than as a
+            # comment: the failure bodies, the sidecar log and the account's own formatting.
+            and "describe_failure" in warp_register
+            and "redact::redact" in warp_register,
+        ),
+        (
+            "registration cannot start without an explicit acceptance of Cloudflare's terms",
+            # The refusal has to come **before** the client is even built, so no request can leave.
+            "if !options.accept_tos" in warp_register
+            and "ErrorCode::WarpTosRequired" in warp_register,
+        ),
+        (
+            "the WARP runtime never reaches into the store or the control layer",
+            # Handbook rule §22.14. `neko-store` has no mention of a WARP secret at all, and the
+            # runtime must not be able to import the store to put one there.
+            "private_key" not in read("crates/neko-store/src/zapret.rs")
+            and "access_token" not in read("crates/neko-store/src/zapret.rs")
+            and "neko_store" not in warp_account
+            and "neko_store" not in warp_register
+            and "neko_control" not in warp_account
+            and "neko_control" not in warp_register,
+        ),
+        (
+            "the SEC1 key encoding is the one Go's decoder accepts",
+            # Measured: `p256::SecretKey::to_sec1_der` omits the `[0]` curve element and
+            # `x509.ParseECPrivateKey` rejects the result with "unknown elliptic curve". The assertion
+            # is on the encoder's own call, not on the golden vector — the vector necessarily contains
+            # the same bytes, so a check on the file's text would pass with the element removed from
+            # the code that writes it.
+            "sec1_der_p256" in warp_register
+            and "der_tlv(0xa0, &der_tlv(0x06, &P256_OID))" in warp_register
+            and "sec1_matches_go_byte_for_byte" in warp_register,
         ),
         (
             "the upstream table is a linted table and not a free list",

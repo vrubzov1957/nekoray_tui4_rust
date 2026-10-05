@@ -51,6 +51,20 @@ pub enum ErrorCode {
     /// A `nfqws2` strategy names a Lua function that is not in the pinned zapret2 index (handbook
     /// §6.3 X3, §9.2 rule 4). Without the index the engine would start and silently do nothing.
     ZapretLuaUnknownFunction,
+    /// There is no WARP account file, so there is nothing to bring the emergency channel up with
+    /// (handbook §6.3 X3). The remedy is `nekotui warp setup`, which needs a working connection or an
+    /// explicit `--via` proxy.
+    WarpNotRegistered,
+    /// Cloudflare's terms have not been accepted, and accepting them is an explicit act. Checked
+    /// *before* the registration request is made, so a refused setup never creates a device.
+    WarpTosRequired,
+    /// The `usque` binary is not where the resolver looked, or it could not be started. Reported the
+    /// way Xray's absence is: with the places that were searched, so the fix is a path rather than a
+    /// guess.
+    WarpEngineUnavailable,
+    /// No transport variant produced `warp=on|plus`. The detail carries the per-variant probe table,
+    /// because "it did not work" and "it worked on the third variant" are different facts.
+    WarpUnreachable,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

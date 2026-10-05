@@ -26,6 +26,18 @@ enum Command {
         #[arg(long)]
         target: Option<String>,
     },
+    /// Fetch the WARP engine (`usque`) for a target (handbook §17.1, §17.2).
+    ///
+    /// Unlike the two zapret engines this one is **shipped inside the release archive**, because WARP is
+    /// the emergency channel and the moment it is needed is the moment nothing can be downloaded
+    /// (`ADR-0078`). It is still fetched from a pinned archive and verified twice — the archive digest
+    /// and the extracted member's own — exactly as `xray` is, and its version is reported by the
+    /// `version` **subcommand**: `usque --version` exits 1 with `unknown flag` (measured on the pinned
+    /// v4.2.1 binary).
+    Usque {
+        #[arg(long)]
+        target: Option<String>,
+    },
     /// Fetch the raw-tier zapret engine for a target (handbook §18.1, §22.1).
     ///
     /// Nothing is compiled: every platform's engine is taken from a pinned upstream release. See
@@ -196,6 +208,10 @@ async fn main() -> Result<()> {
             let path = fetch_xray(target.as_deref()).await?;
             println!("{}", path.display());
         }
+        Command::Usque { target } => {
+            let path = fetch_usque(target.as_deref()).await?;
+            println!("{}", path.display());
+        }
         Command::ZapretEngine { target, family } => match family {
             1 => {
                 for path in fetch_zapret_engine(target.as_deref()).await? {
@@ -325,6 +341,18 @@ async fn fetch_sing_box(target: Option<&str>) -> Result<PathBuf> {
 
 async fn fetch_xray(target: Option<&str>) -> Result<PathBuf> {
     fetch_upstream("xray", "upstream/xray.toml", "xray", target).await
+}
+
+/// Fetch the WARP engine for `target`.
+///
+/// The same single-member fetch `xray` uses, for a reason worth stating rather than inheriting
+/// silently: `usque`'s release archives carry one executable (plus its README and licence), so `member`
+/// suffices and the multi-member path is not needed. `member_sha256` is pinned per platform, which
+/// means `fetch_upstream_members` treats the binary as identified by content and skips the banner probe —
+/// a content digest is a stronger statement about the bytes than parsing a version line out of them
+/// (see the comment there).
+async fn fetch_usque(target: Option<&str>) -> Result<PathBuf> {
+    fetch_upstream("usque", "upstream/usque.toml", "usque", target).await
 }
 
 /// Fetch the raw-tier zapret engine for `target`.
@@ -1128,6 +1156,7 @@ async fn upstream_check() -> Result<()> {
         ("zapret", "upstream/zapret.toml"),
         ("zapret-for-mac", "upstream/zapret-for-mac.toml"),
         ("zapret2", "upstream/zapret2.toml"),
+        ("usque", "upstream/usque.toml"),
     ] {
         let manifest = read_manifest(path)?;
         let latest = latest_release(&manifest.github_repository).await?;
@@ -1325,6 +1354,67 @@ mod tests {
                 "cygwin1.dll"
             ],
             "the Windows engine is four files and all four are needed to load"
+        );
+    }
+
+    #[test]
+    fn the_warp_engine_is_pinned_twice_on_every_platform_we_stage() {
+        // `usque` is the one engine that ships *inside* the release archive (`ADR-0078`), so every
+        // platform the pipeline stages has to carry both pins: the archive, because that is what is
+        // downloaded, and the extracted member, because that is what will run.
+        let manifest: Manifest = toml::from_str(include_str!("../../../upstream/usque.toml"))
+            .expect("usque manifest must deserialize");
+        assert_eq!(manifest.license, "MIT");
+        assert!(
+            manifest.lua.is_none(),
+            "the Lua level belongs to zapret2's manifest, not to every manifest"
+        );
+        for (target, _) in PLATFORM_TARGETS.iter().copied() {
+            let spec = manifest
+                .target
+                .get(target)
+                .unwrap_or_else(|| panic!("usque manifest has no {target}"));
+            assert_eq!(
+                spec.archive, "zip",
+                "{target}: usque publishes per-platform zip archives"
+            );
+            let archive = spec
+                .sha256
+                .as_deref()
+                .unwrap_or_else(|| panic!("{target}: the archive is not pinned"));
+            assert_eq!(archive.len(), 64, "{target}: archive digest length");
+            assert!(
+                archive.chars().all(|ch| ch.is_ascii_hexdigit()),
+                "{target}: archive digest is not hexadecimal"
+            );
+            let wanted = wanted_members(spec, "usque", target).expect("members");
+            assert_eq!(wanted.len(), 1, "{target}: usque ships one executable");
+            // The written name is what the resolver and the release bundle look for, so it is derived
+            // from the target rather than declared: a Windows fetch that wrote `usque` would produce an
+            // archive no launcher can invoke, and one that declared `to` could disagree with the stem.
+            assert_eq!(
+                wanted[0].name,
+                if target.contains("windows") {
+                    "usque.exe"
+                } else {
+                    "usque"
+                }
+            );
+            let member = wanted[0]
+                .sha256
+                .as_deref()
+                .unwrap_or_else(|| panic!("{target}: the executable is not pinned by content"));
+            assert_eq!(member.len(), 64, "{target}: member digest length");
+            assert!(
+                member.chars().all(|ch| ch.is_ascii_hexdigit()),
+                "{target}: member digest is not hexadecimal"
+            );
+            assert_ne!(member, archive, "{target}: two pins of different things");
+        }
+        assert_eq!(
+            manifest.target.len(),
+            PLATFORM_TARGETS.len(),
+            "a target nothing stages would be a pin that is never verified"
         );
     }
 

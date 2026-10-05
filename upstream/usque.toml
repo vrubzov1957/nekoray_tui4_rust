@@ -1,0 +1,83 @@
+version = "4.2.1"
+source_repository = "https://github.com/Diniboy1123/usque"
+github_repository = "Diniboy1123/usque"
+license = "MIT"
+
+# The WARP engine. **Fetched, and shipped inside the release archive** — which is the opposite of how
+# the two zapret engines are treated, and the reason is a property of the subsystem rather than of the
+# licence (ADR-0078, handbook rule §22.20).
+#
+# `nfqws`/`nfqws2` are deliberately absent from the release bundle: the exit image is built by the user
+# from binaries they download themselves, so the licence stays between them and bol-van (ADR-0028,
+# ADR-0076 decision 7). `usque` cannot be handled that way, because WARP is the *emergency* channel —
+# the moment it is needed is precisely the moment there is no working exit to build an image with, and no
+# working connection to download anything over. A user who discovers at that moment that the engine was
+# not in the archive has no way to obtain it. So this one binary is distributed with the product.
+#
+# The licence is read out of the pinned archives rather than asserted from memory: every asset of
+# `usque` v4.2.1 carries `LICENSE.md`, whose first line is "The MIT License (MIT)". See
+# THIRD_PARTY_NOTICES.
+#
+# Why usque at all, and why pinned to a digest rather than tracked as a dependency: it is a Go binary
+# with no library surface, it is the client Cloudflare's own clients speak to, and the entire protocol it
+# implements — registration, key enrolment, the MASQUE tunnel — is roughly 400 lines of Go that
+# `neko-runtime::warp` re-implements in Rust (handbook §2.2 W5 and rule §22.21). Re-implementing the
+# registration is not redundancy: the upstream client's own registration is hard-wired to one API host,
+# so it fails exactly in the network this subsystem exists to survive. `ADR-0078` decision 4 keeps the
+# host `usque` does not know as the first one tried for that reason.
+#
+# **Why the digests are here twice.** `sha256` pins the archive and `member_sha256` pins the executable
+# that will actually run, after extraction. The second pin is the one that matters: an archive digest
+# proves we fetched what the manifest says, and a member digest proves the bytes handed to the operating
+# system are those bytes. This is the same double pin ADR-0028 established for `zapret.toml`, and it is
+# also what lets `xtask` skip running the binary's banner as a proxy for identity.
+#
+# Every digest below was measured twice — from the GitHub release API's `digest` field and from the
+# downloaded asset — and the two agree for all five targets.
+
+# `usque` reports its version through a **subcommand**, `usque version`; `--version` is not a flag and
+# exits 1 with "unknown flag" (measured on the pinned darwin/arm64 binary). `xtask`'s `version_flag`
+# resolves to the bare word `version` for every tool that is not `zapret`, which is correct here, and
+# `neko-runtime::warp`'s resolver uses the same spelling. `ADR-0078` records the measurement so it is
+# not re-learned by running the wrong flag later.
+
+[target.x86_64-unknown-linux-gnu]
+url = "https://github.com/Diniboy1123/usque/releases/download/v4.2.1/usque_4.2.1_linux_amd64.zip"
+sha256 = "4117e20695078af9c11edecd1a826c009bbc7ea0b7f64458612b4198910bc313"
+archive = "zip"
+member = "usque"
+member_sha256 = "a3ad4dce52cc33825fd8bfab520bb2a03f80891b69920819aa391d6a42c6bf10"
+
+[target.aarch64-unknown-linux-gnu]
+url = "https://github.com/Diniboy1123/usque/releases/download/v4.2.1/usque_4.2.1_linux_arm64.zip"
+sha256 = "c88b061c2a567f30813d7505637d1fb6fe7ec5898b5b61fd05122409fa5ad925"
+archive = "zip"
+member = "usque"
+member_sha256 = "8e8b0e141b59088eb1331876ad67a24e7ed4eb23ea6174bf63452d7545e2d002"
+
+[target.x86_64-apple-darwin]
+url = "https://github.com/Diniboy1123/usque/releases/download/v4.2.1/usque_4.2.1_darwin_amd64.zip"
+sha256 = "1eb41e34bf4cd0b81e06222ef844cea75eb56229a62fe29c07cf8e7bd253357d"
+archive = "zip"
+member = "usque"
+member_sha256 = "d76623b811342ed26f0e3ab918fbb1c975ad5d728b0d646074794aa563300aff"
+
+[target.aarch64-apple-darwin]
+url = "https://github.com/Diniboy1123/usque/releases/download/v4.2.1/usque_4.2.1_darwin_arm64.zip"
+sha256 = "762e2dc875669566207a3c776a53dc6bb50770da25f90e1ab69fbc53e91f8da1"
+archive = "zip"
+member = "usque"
+member_sha256 = "4ed783d8e3a404a35503a20e9d9281750ef25d4cac0e58270afe882c5b071e78"
+
+[target.x86_64-pc-windows-msvc]
+url = "https://github.com/Diniboy1123/usque/releases/download/v4.2.1/usque_4.2.1_windows_amd64.zip"
+sha256 = "f6f7f0a1a2bc9bcc15cf563ec1f892d00690a92c086b23ed3211b802209099e7"
+archive = "zip"
+member = "usque.exe"
+member_sha256 = "122f2e40208e81bb814fcb4be4fbbbdc9246860f1f3784f72ae4512b97667e91"
+
+# No Windows arm64 target, and the absence is a decision rather than an oversight: the release pipeline
+# stages `windows-amd64` only (`PLATFORM_TARGETS` in `tools/xtask`, mirrored in
+# `scripts/archive-release.py`, and `cargo test -p xtask` fails when the two tables disagree). `usque`
+# publishes a `windows_arm64` asset and it would be a two-line manifest change when the pipeline grows
+# that platform; pinning an artefact nothing can stage would be a pin that never gets verified.

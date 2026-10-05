@@ -1087,8 +1087,16 @@ mod tests {
             CONTAINER_SOCKS_PORT < ports::first_aux_port(ports::DEFAULT_BASE_PORT),
             "the container's own listener must sit below every AUX slot"
         );
-        // A base at the top of the range still yields a block that does not wrap.
-        assert_eq!(ports::last_aux_port(ports::MAX_BASE_PORT), u16::MAX);
+        // A base at the top of the range still yields a block that does not wrap. The ceiling covers the WARP
+        // port above the run as well, so the last AUX port is one below `u16::MAX` — see
+        // `neko_domain::ports::MAX_BASE_PORT`.
+        assert_eq!(ports::last_aux_port(ports::MAX_BASE_PORT), u16::MAX - 1);
+        assert_eq!(ports::warp_port(ports::MAX_BASE_PORT), u16::MAX);
+        // And an exit is still allocated strictly from the AUX run, never from the port above it.
+        assert!(!ports::is_aux_port(
+            ports::MAX_BASE_PORT,
+            ports::warp_port(ports::MAX_BASE_PORT)
+        ));
     }
 
     #[test]
