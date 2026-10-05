@@ -11,6 +11,8 @@ use crate::{
         DnsPersistedState, RuntimePersistedState, RuntimeSlotPersistedState,
         SystemProxyPersistedState,
     },
+    warp::WarpPersistedState,
+    warp::WarpRowEnsure,
     zapret::{
         ZAPRET_SUMMARY_COLUMNS, asset_kind_to_db, asset_source_to_db, clear_groups_to_db,
         engine_family_to_db, engine_status_to_db, engine_to_db, row_engine_state,
@@ -268,6 +270,39 @@ enum DbMsg {
     SaveDnsJournal {
         state: DnsPersistedState,
         reply: Reply<()>,
+    },
+    /// The WARP subsystem's single state row, read and written whole (`ADR-0080` decision 3).
+    ///
+    /// One pair of messages rather than one per column, because `warp_server_id` and
+    /// `previous_primary` are a pair that must not be half-written: §7.3 п.4 is write-ahead, so a
+    /// window between the two columns is a window in which Primary is the WARP row and there is
+    /// nothing recorded to go back to.
+    LoadWarpState(Reply<WarpPersistedState>),
+    SaveWarpState {
+        state: WarpPersistedState,
+        reply: Reply<()>,
+    },
+    /// `forget`'s "clear the columns" step, as one statement that names every column.
+    WarpClearState {
+        generation: u64,
+        reply: Reply<()>,
+    },
+    /// Whether any of these ids is still a row — asked before restoring `previous_primary`, because
+    /// the id in `warp_state` is deliberately not a foreign key (§8.2).
+    WarpRowSurvives {
+        ids: Vec<ServerId>,
+        reply: Reply<bool>,
+    },
+    /// Bring WARP's SOCKS row to its contract — create it, or repair the user's edit of it.
+    ///
+    /// A store operation rather than a service loop, so that the row's contract (loopback, the
+    /// computed WARP port, SOCKS v5, no credentials) has exactly one owner. `ADR-0080` decision 4
+    /// explains why the generic import path cannot do this job.
+    WarpEnsureRow {
+        group_id: GroupId,
+        expected_revision: u64,
+        port: u16,
+        reply: Reply<WarpRowEnsure>,
     },
     ExplainSummaryQuery {
         group_id: GroupId,
@@ -953,6 +988,69 @@ impl DbHandle {
         recv(rx).await
     }
 
+    /// The WARP subsystem's state row.
+    ///
+    /// Never fails for a fresh installation: `0012` seeds the row, so the answer on a machine that
+    /// has never run WARP is a struct of `None`s rather than a `NotFound` the caller has to treat as
+    /// an ordinary state.
+    pub async fn load_warp_state(&self) -> Result<WarpPersistedState, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::LoadWarpState(tx)).await?;
+        recv(rx).await
+    }
+
+    /// Write the WARP state row, whole.
+    pub async fn save_warp_state(&self, state: WarpPersistedState) -> Result<(), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::SaveWarpState { state, reply: tx }).await?;
+        recv(rx).await
+    }
+
+    /// Clear every remembered WARP column, keeping the generation counter moving.
+    pub async fn clear_warp_state(&self, generation: u64) -> Result<(), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::WarpClearState {
+            generation,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    /// Whether any of `ids` is still a row in the catalog.
+    ///
+    /// The question `warp down` and `forget` must ask before restoring `previous_primary`: the id in
+    /// `warp_state` is not a foreign key on purpose (§8.2 — the user may delete the WARP row), so a
+    /// stored id can name a server that no longer exists, and handing it to `connect_primary` would
+    /// ask the runtime to apply a plan it cannot satisfy.
+    pub async fn warp_row_survives(&self, ids: Vec<ServerId>) -> Result<bool, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::WarpRowSurvives { ids, reply: tx }).await?;
+        recv(rx).await
+    }
+
+    /// Bring WARP's SOCKS row to its contract, creating it when it is gone.
+    ///
+    /// Idempotent by construction: the same call on a compliant row answers the same id with
+    /// `created = false, repaired = false` and writes nothing, which is what makes "the next `up`
+    /// heals a row the user deleted" (§11.3) the same operation as "the first `up` creates it".
+    pub async fn warp_ensure_row(
+        &self,
+        group_id: GroupId,
+        expected_revision: u64,
+        port: u16,
+    ) -> Result<WarpRowEnsure, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::WarpEnsureRow {
+            group_id,
+            expected_revision,
+            port,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
     pub async fn explain_summary_query(
         &self,
         group_id: GroupId,
@@ -1389,6 +1487,25 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
         DbMsg::SaveDnsJournal { state, reply } => {
             send_reply(reply, save_dns_journal(conn, &state));
         }
+        DbMsg::LoadWarpState(reply) => send_reply(reply, crate::warp::load_warp_state(conn)),
+        DbMsg::SaveWarpState { state, reply } => {
+            send_reply(reply, crate::warp::save_warp_state(conn, &state));
+        }
+        DbMsg::WarpClearState { generation, reply } => {
+            send_reply(reply, crate::warp::clear_warp_state(conn, generation));
+        }
+        DbMsg::WarpRowSurvives { ids, reply } => {
+            send_reply(reply, crate::warp::any_survives(conn, &ids));
+        }
+        DbMsg::WarpEnsureRow {
+            group_id,
+            expected_revision,
+            port,
+            reply,
+        } => send_reply(
+            reply,
+            crate::warp::ensure_row(conn, group_id, expected_revision, port),
+        ),
         DbMsg::ExplainSummaryQuery { group_id, reply } => {
             send_reply(reply, explain_summary_query(conn, group_id));
         }
@@ -1433,7 +1550,7 @@ fn send_reply<T>(reply: Reply<T>, value: Result<T, PublicError>) {
     let _ = reply.send(value);
 }
 
-fn db_error(err: rusqlite::Error) -> PublicError {
+pub(crate) fn db_error(err: rusqlite::Error) -> PublicError {
     PublicError::new(ErrorCode::DatabaseError, "SQLite operation failed").detail(err.to_string())
 }
 
@@ -1474,7 +1591,7 @@ fn protocol_from_db(value: &str) -> rusqlite::Result<neko_domain::ProtocolKind> 
     }
 }
 
-fn backend_to_db(value: RequiredBackend) -> &'static str {
+pub(crate) fn backend_to_db(value: RequiredBackend) -> &'static str {
     match value {
         RequiredBackend::SingBox => "sing_box",
         RequiredBackend::Xray => "xray",
@@ -1489,7 +1606,7 @@ fn backend_from_db(value: &str) -> rusqlite::Result<RequiredBackend> {
     }
 }
 
-fn protocol_to_db(value: neko_domain::ProtocolKind) -> &'static str {
+pub(crate) fn protocol_to_db(value: neko_domain::ProtocolKind) -> &'static str {
     use neko_domain::ProtocolKind;
     match value {
         ProtocolKind::Vless => "vless",
@@ -1514,7 +1631,7 @@ fn test_status_from_db(value: &str) -> rusqlite::Result<TestStatus> {
     }
 }
 
-fn test_status_to_db(value: TestStatus) -> &'static str {
+pub(crate) fn test_status_to_db(value: TestStatus) -> &'static str {
     match value {
         TestStatus::Unknown => "unknown",
         TestStatus::Running => "running",
@@ -1525,7 +1642,7 @@ fn test_status_to_db(value: TestStatus) -> &'static str {
     }
 }
 
-fn group_revision(conn: &Connection, group_id: GroupId) -> Result<u64, PublicError> {
+pub(crate) fn group_revision(conn: &Connection, group_id: GroupId) -> Result<u64, PublicError> {
     let value: Option<i64> = conn
         .query_row(
             "SELECT revision FROM groups WHERE id=?1",
@@ -1539,7 +1656,11 @@ fn group_revision(conn: &Connection, group_id: GroupId) -> Result<u64, PublicErr
         .map_err(|_| PublicError::new(ErrorCode::DatabaseError, "invalid group revision"))
 }
 
-fn check_revision(conn: &Connection, group_id: GroupId, expected: u64) -> Result<u64, PublicError> {
+pub(crate) fn check_revision(
+    conn: &Connection,
+    group_id: GroupId,
+    expected: u64,
+) -> Result<u64, PublicError> {
     let current = group_revision(conn, group_id)?;
     if current != expected {
         return Err(
@@ -2073,7 +2194,9 @@ fn get_server(conn: &Connection, server_id: ServerId) -> Result<Option<StoredSer
     .map_err(db_error)
 }
 
-fn compatibility_json(compatibility: &RuntimeCompatibility) -> Result<String, PublicError> {
+pub(crate) fn compatibility_json(
+    compatibility: &RuntimeCompatibility,
+) -> Result<String, PublicError> {
     serde_json::to_string(&serde_json::json!({"compatibility": compatibility})).map_err(|err| {
         PublicError::new(
             ErrorCode::Internal,
@@ -2090,7 +2213,10 @@ fn read_compatibility(raw: &str) -> Option<RuntimeCompatibility> {
         .and_then(|v| serde_json::from_value(v).ok())
 }
 
-fn insert_server(tx: &Transaction<'_>, server: &StoredServer) -> Result<usize, PublicError> {
+pub(crate) fn insert_server(
+    tx: &Transaction<'_>,
+    server: &StoredServer,
+) -> Result<usize, PublicError> {
     let spec_json = serde_json::to_string(&server.spec).map_err(|err| {
         PublicError::new(ErrorCode::Internal, "could not serialize server spec")
             .detail(err.to_string())

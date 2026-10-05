@@ -7,6 +7,7 @@ use neko_platform::{
     AppConfig, AppPaths, LogComponent, OwnerLock, ProcessIdentity, init_logging,
     owner_lock::OwnerKind,
 };
+use neko_runtime::warp::resolver::UsqueResolver;
 use neko_runtime::{
     RuntimeManager, SingBoxResolver, XrayResolver, ZapretEngineResolver, ZapretPlacement,
 };
@@ -324,10 +325,22 @@ async fn embedded(
             None
         }
     };
+    // Resolved once, here, for the same reason Xray is: the coordinator must not search for a
+    // binary per apply (handbook §13.2). `None` is an ordinary state — nothing is installed.
+    let usque = UsqueResolver {
+        install_root: install_root(),
+        release_mode: false,
+    }
+    .resolve_optional(&cfg)
+    .unwrap_or_else(|error| {
+        tracing::warn!(message=%error.message, detail=?error.detail, "the WARP engine is unavailable");
+        None
+    });
     let runtime = RuntimeManager::spawn(
         paths.clone(),
         sing.clone(),
         xray.clone(),
+        usque.clone(),
         // See `nekotuid`: the raw-tier engine is searched for lazily, on the first `ZapretApply`.
         ZapretEngineResolver {
             install_root: install_root(),
@@ -352,6 +365,10 @@ async fn embedded(
             instance_id: instance,
             paths: paths.clone(),
             app_config: cfg,
+            warp_resolver: UsqueResolver {
+                install_root: install_root(),
+                release_mode: false,
+            },
             recover_runtime,
         },
         db,

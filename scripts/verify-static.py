@@ -21,6 +21,10 @@ ROOT = Path(__file__).resolve().parents[1]
 FAILURES: list[str] = []
 PASSES: list[str] = []
 
+# One character, one escape, or a `\\u{…}` escape — see `_char_literal_end`. The trailing `'` and the
+# exclusion of a bare newline are what keep a lifetime (`'a`) from matching.
+_CHAR_LITERAL = re.compile(r"'(?:\\(?:u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'")
+
 # The five published platform directories. `tools/xtask/src/main.rs` owns this table and
 # `scripts/archive-release.py` mirrors it, because one is Rust and the other is Python; the release
 # bundle check below fails the moment the two disagree instead of shipping the wrong directory name.
@@ -979,6 +983,35 @@ def check_architecture_constants() -> None:
         require(name, condition, "expected invariant marker not found")
 
 
+def _without_tests(text: str) -> str:
+    """Return ``text`` with a trailing ``#[cfg(test)] mod tests { … }`` block removed.
+
+    Rule checks read source text, and a test is allowed to say the thing the rule forbids in order
+    to assert its absence. Cutting at the first `#[cfg(test)]` is exact here rather than
+    approximate because the convention this repository follows is that the test module is the last
+    item in its file — a file that grows code after it fails this silently, so the convention is
+    what makes the cut safe, and it is worth a look when a rule check suddenly starts passing.
+    """
+    head, marker, _tests = text.partition("#[cfg(test)]")
+    return head if marker else text
+
+
+def _char_literal_end(text: str, i: int) -> int | None:
+    """Return the index just past a character literal whose opening quote is at ``i``.
+
+    Returns None when the quote starts a *lifetime*, because the two are the same character to
+    this scan and guessing wrong silently eats delimiters. The heuristic that looked ahead for
+    another quote on the same line turned `fn up<'a>(&'a self, …)` into one quoted literal, so the
+    `(` that opens the argument list vanished and the matching `)` was reported as unbalanced — a
+    false failure on code `rustc` accepts, and a false *pass* on the rest of the file. Rust itself
+    cannot disambiguate the general case either, so this matches only the shapes a character
+    literal actually has: one character, one escape, or a `\\u{…}` escape between the quotes. A
+    lifetime is never one of those, so it is skipped and the delimiters around it stay counted.
+    """
+    match = _CHAR_LITERAL.match(text, i)
+    return None if match is None else match.end()
+
+
 def _raw_string_end(text: str, i: int) -> int | None:
     """Return the index just past a raw string starting at ``i``, or None if there is none.
 
@@ -1048,6 +1081,15 @@ def check_dns_subsystem() -> None:
     warp_engine = read("crates/neko-runtime/src/warp/engine.rs")
     warp_probe = read("crates/neko-runtime/src/warp/probe.rs")
     warp_resolver = read("crates/neko-runtime/src/warp/resolver.rs")
+    # W-3 (handbook §18.2): the control layer, the row's single writer, and the one line the
+    # coordinator is allowed to carry. Read for the same reason as the W-2 set: every claim below is a
+    # property of *text* — a boundary, an ordering, a table that must not be able to hold a secret.
+    warp_control = read("crates/neko-control/src/warp.rs")
+    warp_store = read("crates/neko-store/src/warp.rs")
+    warp_migration = read("crates/neko-store/migrations/0012_warp_state.sql")
+    coordinator = read("crates/neko-runtime/src/coordinator.rs")
+    app_service = read("crates/neko-control/src/app.rs")
+    warp_slice = read("crates/neko-control/tests/warp_slice.rs")
     archive_release = read("scripts/archive-release.py")
     verify_release = read("scripts/verify-release-bundle.py")
     install_sh = read("scripts/install.sh")
@@ -1296,7 +1338,10 @@ def check_dns_subsystem() -> None:
         (
             "the zapret engine-family step is numbered, registered and current",
             "MIGRATION_11" in migrations
-            and "CURRENT_SCHEMA_VERSION: i64 = 11" in migrations
+            and "MIGRATION_12" in migrations
+            # The step is registered; the *current* version is a moving number, so it is read from the
+            # source rather than restated here — a hard-coded 11 would fail on every later step.
+            and "pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 12" in migrations
             and (ROOT / "crates/neko-store/migrations/0011_zapret_engine_family.sql").exists()
             and "engine_family" in migrations,
         ),
@@ -1467,10 +1512,14 @@ def check_dns_subsystem() -> None:
                 for p in warp_sources
             )
             # …and the other direction: the store must not name a WARP secret at all, in any file.
+            # The test modules are excluded because naming a column in order to assert its *absence*
+            # is this rule being enforced, not broken — `migrations.rs` lists `private_key` in
+            # exactly that way. Every `#[cfg(test)]` module in the store is the last item in its
+            # file, so the cut is exact rather than approximate.
             and len(store_sources) >= 8
             and all(
-                "private_key" not in p.read_text(encoding="utf-8")
-                and "access_token" not in p.read_text(encoding="utf-8")
+                "private_key" not in _without_tests(p.read_text(encoding="utf-8"))
+                and "access_token" not in _without_tests(p.read_text(encoding="utf-8"))
                 for p in store_sources
             ),
         ),
@@ -1516,6 +1565,109 @@ def check_dns_subsystem() -> None:
                     ROOT / "docs/adr/ADR-0079-warp-variant-is-a-transport-not-a-host.md",
                 )
             ),
+        ),
+        (
+            "ADR-0080 exists and carries a status (handbook §18.2, §5 W-3)",
+            # The handbook reserved ADR-0078 and ADR-0079 for W-3's decisions, and both numbers were
+            # already taken by W-1 and W-2. The decisions themselves are real and have to live
+            # somewhere citable, so they are ADR-0080 — and this check is what stops the next step from
+            # inventing a fifth place to record them.
+            (ROOT / "docs/adr/ADR-0080-warp-is-a-loopback-socks-row-and-a-sidecar-the-control-layer-owns.md").exists()
+            and (
+                "Status: Accepted"
+                in (ROOT / "docs/adr/ADR-0080-warp-is-a-loopback-socks-row-and-a-sidecar-the-control-layer-owns.md").read_text(encoding="utf-8")
+                or "**Status:** Accepted"
+                in (ROOT / "docs/adr/ADR-0080-warp-is-a-loopback-socks-row-and-a-sidecar-the-control-layer-owns.md").read_text(encoding="utf-8")
+            ),
+        ),
+        (
+            "the WARP state row can hold no secret, and its migration is registered (rule §22.11)",
+            # Asserted against the SQL rather than against the code that writes it: a later migration
+            # that added a `token` column would otherwise ship into every backup silently.
+            "CREATE TABLE IF NOT EXISTS warp_state" in warp_migration
+            and "CHECK(id = 1)" in warp_migration
+            and "MIGRATION_12" in migrations
+            and "CURRENT_SCHEMA_VERSION: i64 = 12" in migrations
+            and all(
+                secret not in warp_migration.lower()
+                for secret in ("access_token", "private_key", "license", "password")
+            )
+            and "upgrading_a_v11_database_creates_the_warp_state_row_without_a_secret" in migrations,
+        ),
+        (
+            "the WARP row is written in one place and brought back to its contract",
+            # §11.3: the user may delete the row, and an edit to its port has to be undone. Both are
+            # the same operation only if there is exactly one writer of the contract — hence this
+            # check on `neko_store`, and the absence of any catalog write in the control layer.
+            "fn ensure_row(" in warp_store
+            and "fn matches_contract" in warp_store
+            and "fn repair_row" in warp_store
+            and "WARP_ROW_NAME" in warp_store
+            # The control layer reaches the row through exactly this call, and never through the
+            # generic import path — a second writer is how the contract drifts. Asserted on the
+            # call and its three arguments rather than on `self.db.`, because rustfmt is free to
+            # break a method chain across lines and a reformat is not a second writer.
+            and ".warp_ensure_row(group.id, group.revision, self.port)" in warp_control
+            and "apply_import" not in warp_control,
+        ),
+        (
+            "OFF restores the Primary before the sidecar stops (rule §22.16)",
+            # The ordering is the rule, and a compiler cannot see an ordering: a `down` that stopped the
+            # engine first would still type-check. Asserted on the text **and** on the test that
+            # proves the behaviour, because the text can be satisfied by a comment.
+            warp_control.index("async fn restore_previous") > warp_control.index("async fn down")
+            and "if holding {" in warp_control
+            and "self.restore_previous(primary, state.previous_primary)" in warp_control
+            and "a_failed_restore_leaves_the_sidecar_running" in warp_slice
+            and "forget_keeps_the_account_when_the_primary_could_not_be_restored" in warp_slice,
+        ),
+        (
+            "the `w` algorithm is written against two seams, not against the runtime",
+            # `ADR-0080` decision 1. The empty `VARIANTS` table is what makes this necessary, and a
+            # future edit that reaches for `RuntimeHandle` inside `WarpService` would make the
+            # sequence untestable again — so the seam is checked as text.
+            "pub trait TunnelEngine" in warp_control
+            and "pub trait PrimarySwitch" in warp_control
+            and "impl PrimarySwitch for AppService" in app_service
+            # The service reads the Primary only through the handle it is given, which the actor owns
+            # for reads and the trait owns for writes.
+            and "runtime: Option<RuntimeHandle>" in warp_control
+            and "fn current_primary(&self) -> Option<ServerId>;" in warp_control,
+        ),
+        (
+            "the coordinator carries exactly one line of WARP (rule §22.15)",
+            # The whole WARP presence in `coordinator.rs` is the sidecar's path in the TUN rule's
+            # `process_path`. Anything else — a WARP-specific branch, a second push, a check on the
+            # variant — is an ADR, so the count of WARP mentions in the file's own code is the check.
+            "runtime_process_paths.push(warp.path.to_string_lossy().into_owned());" in coordinator
+            and "warp: Option<&UsqueInfo>," in coordinator
+            and coordinator.count("UsqueInfo") <= 4,
+        ),
+        (
+            "the `w` sequence and the empty-table refusal are covered by named tests",
+            # §5 W-3's pass criterion is a sequence, and a sequence nobody drives is a comment. Test
+            # names are asserted because a deleted test is otherwise indistinguishable from a passing
+            # one.
+            "the_w_key_walks_primary_a_to_warp_and_back" in warp_slice
+            and "an_empty_variant_table_refuses_and_creates_nothing" in warp_slice
+            and "up_creates_the_row_once_and_heals_a_deleted_one" in warp_slice
+            and "w_off_does_not_restore_a_primary_the_user_has_moved_away_from" in warp_slice
+            and "a_failed_up_creates_nothing_and_moves_no_primary" in warp_slice
+            and "a_first_w_with_no_primary_disconnects_instead_of_inventing_one" in warp_slice
+            and "failed_does_not_move_the_primary_and_a_restart_still_remembers_a" in warp_slice
+            and "the_doctor_does_not_call_a_failed_channel_available" in warp_slice
+            and "the_warp_sidecar_is_excluded_from_the_tun_route_by_process_path"
+            in read("crates/neko-runtime/src/singbox/compiler.rs"),
+        ),
+        (
+            "`Failed` is never a reason to move the Primary, and a restart does not forget (rule §22.17)",
+            # The failure is the one state where the fallback is already carrying the user, so anything
+            # that treats it as an event to react to would move them off it. The second half is the
+            # subtle one: §7.3 п.4 skips the write-ahead when the Primary is already the WARP row, and
+            # "skips" has to mean "leaves the remembered server alone" rather than "erases it" —
+            # otherwise a `w` after a failure would forget where the user came from.
+            "matches!(current, Some(id) if id == row)" in warp_control
+            and "failed_does_not_move_the_primary_and_a_restart_still_remembers_a" in warp_slice,
         ),
         (
             "the upstream table is a linted table and not a free list",
@@ -1716,21 +1868,8 @@ def check_rust_delimiters() -> None:
                     i = raw_end; continue
                 if c == '"':
                     state = "string"; i += 1; continue
-                if c == "'":
-                    # Distinguish common lifetimes from character literals heuristically.
-                    j = i + 1
-                    escaped = False
-                    found = False
-                    while j < min(len(text), i + 8) and text[j] != "\n":
-                        if not escaped and text[j] == "'":
-                            found = True; break
-                        if not escaped and text[j] == "\\":
-                            escaped = True
-                        else:
-                            escaped = False
-                        j += 1
-                    if found:
-                        state = "char"; i += 1; continue
+                if c == "'" and _char_literal_end(text, i) is not None:
+                    state = "char"; i += 1; continue
                 if c in "([{":
                     stack.append((c, line))
                 elif c in ")]}":

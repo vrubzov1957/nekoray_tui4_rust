@@ -1,3 +1,7 @@
+use crate::warp::{
+    BoxFuture as WarpBoxFuture, PrimarySwitch, WarpDoctor, WarpEngineContext, WarpEngineHandle,
+    WarpService, WarpSetup,
+};
 use crate::{
     backup::{
         BACKUP_APP, BACKUP_FORMAT, BACKUP_SCHEMA, BACKUP_VERSION, BackupGroup, BackupProfile,
@@ -15,6 +19,7 @@ use crate::{
     },
 };
 use futures_util::{StreamExt, stream};
+use neko_domain::warp::{WarpProbeReport, WarpSnapshot};
 use neko_domain::{
     BackendMode, BootstrapSnapshot, CatalogReason, CatalogSnapshot, ConfigImportResult,
     DesiredRuntime, DiagnosticsSnapshot, DnsSnapshot, ErrorCode, Event, GroupId, GroupKind,
@@ -28,6 +33,8 @@ use neko_domain::{
 };
 use neko_import::{preview_text, source::SourceLimits};
 use neko_platform::{AppConfig, AppPaths, NativeSystemProxy, ProxySnapshot, SystemProxyBackend};
+use neko_runtime::warp::account::AccountStore;
+use neko_runtime::warp::resolver::UsqueResolver;
 use neko_runtime::{RuntimeHandle, ServerTestMode, ports};
 use neko_store::{DbHandle, StoredServer, SystemProxyPersistedState};
 use sha2::{Digest, Sha256};
@@ -133,6 +140,12 @@ pub struct AppServiceConfig {
     pub paths: AppPaths,
     pub app_config: AppConfig,
     pub recover_runtime: bool,
+    /// How `usque` is found (handbook §13.2).
+    ///
+    /// Passed in rather than built here for the same reason `RuntimeManager::spawn` takes
+    /// `sing_box`/`xray`: the install root and `release_mode` are properties of the **binary**, and a
+    /// control layer that re-derived them would be a second source of truth for "is this a release".
+    pub warp_resolver: UsqueResolver,
 }
 
 #[derive(Clone)]
@@ -145,6 +158,10 @@ struct Inner {
     db: DbHandle,
     catalog: CatalogHandle,
     runtime: RuntimeHandle,
+    /// The WARP sidecar's owner (handbook §12.1). One per process, spawned in [`AppService::new`]:
+    /// an actor built per call would be two actors on one port. It is a handle, not the service —
+    /// [`WarpService`] is built per call the way every other service here is.
+    warp: WarpEngineHandle,
     events: EventHub,
     imports: ImportRegistry,
     operations: OperationRegistry,
@@ -167,12 +184,25 @@ impl AppService {
         runtime: RuntimeHandle,
     ) -> Result<Self, PublicError> {
         let events = EventHub::spawn(cfg.instance_id);
+        // The WARP engine's context needs the paths, the database and the configuration, all of which
+        // the caller has already resolved — so it is built here, where the one owner of those facts
+        // lives, rather than being re-derived by every service that needs it.
+        let warp = WarpEngineHandle::spawn(WarpEngineContext {
+            accounts: AccountStore::new(cfg.paths.warp_account_file()),
+            paths: cfg.paths.clone(),
+            port: neko_domain::ports::warp_port(cfg.app_config.socks_port),
+            db: db.clone(),
+            runtime: Some(runtime.clone()),
+            resolver: cfg.warp_resolver.clone(),
+            cfg: cfg.app_config.clone(),
+        });
         let this = Self {
             inner: Arc::new(Inner {
                 cfg,
                 db,
                 catalog: CatalogHandle::spawn(),
                 runtime,
+                warp,
                 events,
                 imports: ImportRegistry::spawn(),
                 operations: OperationRegistry::spawn(),
@@ -184,6 +214,7 @@ impl AppService {
         // lost between process spawn and the TUI event subscription.
         this.spawn_runtime_log_bridge();
         this.spawn_runtime_journal_bridge();
+        this.spawn_warp_event_bridge();
         if let Some(group) = this.inner.db.current_group().await? {
             this.reload_catalog(group, CatalogReason::GroupSwitch)
                 .await?;
@@ -3551,6 +3582,25 @@ impl AppService {
         });
     }
 
+    /// Push every published WARP snapshot into the event hub (handbook §12.2).
+    ///
+    /// Best-effort by design: a dropped event is compensated by `GET /v1/warp` (W-4), which reads the
+    /// same `watch` channel. The alternative — a broadcast with a backlog — would let a stalled
+    /// interface grow an unbounded queue of snapshots nobody asked for.
+    fn spawn_warp_event_bridge(&self) {
+        let mut rx = self.inner.warp.subscribe();
+        let this = self.clone();
+        tokio::spawn(async move {
+            while rx.changed().await.is_ok() {
+                let snapshot = rx.borrow_and_update().clone();
+                this.inner
+                    .events
+                    .emit(Event::WarpStateChanged { snapshot })
+                    .await;
+            }
+        });
+    }
+
     fn spawn_runtime_event_bridge(&self) {
         let mut rx = self.inner.runtime.subscribe();
         let this = self.clone();
@@ -4042,6 +4092,172 @@ impl AppService {
                 snapshot: snapshot.clone(),
             })
             .await;
+    }
+}
+
+/// The WARP surface — handbook §11.1, §11.2 and §13.5.
+///
+/// Every method builds a [`WarpService`] over the same handles the rest of `AppService` uses. The
+/// actor that owns the process is **not** rebuilt: [`WarpEngineHandle`] lives in [`Inner`] for the
+/// life of the process (`ADR-0080` decision 2), and the service is a thin set of operations over it.
+///
+/// The eight methods below are the product's WARP vocabulary — the ones the CLI, the API (W-4) and
+/// the `W` window will call. None of them reaches past this boundary: the row is written by
+/// `neko_store::warp::ensure_row`, the account by the actor's store, and Primary by the two public
+/// methods behind [`PrimarySwitch`] (rule §22.14).
+impl AppService {
+    /// Build the WARP service over this instance's handles.
+    #[must_use]
+    fn warp_service(&self) -> WarpService {
+        WarpService::new(
+            self.inner.cfg.paths.clone(),
+            self.inner.db.clone(),
+            Arc::new(self.inner.warp.clone()),
+            Some(self.inner.warp.clone()),
+            self.inner.cfg.warp_resolver.clone(),
+            self.inner.cfg.app_config.clone(),
+        )
+    }
+
+    /// The WARP subsystem's state, as the interface reports it.
+    ///
+    /// Never fails: the header reads it on every frame, and a status line that can fail is a status
+    /// line every caller has to handle. A snapshot the engine cannot compose reads as `Absent` with
+    /// the reason in the message.
+    #[must_use]
+    pub fn warp_status(&self) -> WarpSnapshot {
+        self.warp_service().status()
+    }
+
+    /// Register a device and write `account.json` (handbook §11.2 `setup`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::WarpTosRequired`] when the terms were not accepted — **before any request leaves
+    /// the machine**; [`ErrorCode::Conflict`] when an account already exists; whatever the
+    /// registration reports otherwise.
+    pub async fn warp_setup(&self, via: Option<&str>) -> Result<WarpSetup, PublicError> {
+        self.warp_service().setup(via).await
+    }
+
+    /// Bring the tunnel up and make sure the SOCKS row exists (handbook §11.2 `up`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::WarpNotRegistered`], [`ErrorCode::WarpTosRequired`] and
+    /// [`ErrorCode::WarpEngineUnavailable`] in that order, each before anything is created; plus
+    /// [`ErrorCode::WarpUnreachable`] when no variant tunnelled, [`ErrorCode::PortBusy`] when the
+    /// computed WARP port is taken, and [`ErrorCode::RuntimeOwnedElsewhere`] when another runtime
+    /// owns the sidecar.
+    pub async fn warp_up(&self, variant: Option<&str>) -> Result<WarpSnapshot, PublicError> {
+        self.warp_service().up(variant).await
+    }
+
+    /// Take the tunnel down, putting the Primary back first (handbook §11.2 `down`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::Conflict`] when the previous Primary could not be restored — **and the sidecar
+    /// keeps running**, which is the point (rule §22.16).
+    pub async fn warp_down(&self) -> Result<WarpSnapshot, PublicError> {
+        self.warp_service().down(self).await
+    }
+
+    /// The `w` key: on when the phase is not `Up`, off when it is (handbook §7.3).
+    ///
+    /// # Errors
+    ///
+    /// The union of [`Self::warp_up`] and [`Self::warp_down`].
+    pub async fn warp_toggle(&self) -> Result<WarpSnapshot, PublicError> {
+        self.warp_service().toggle(self).await
+    }
+
+    /// Probe every variant and remember the best (handbook §11.2 `test`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::WarpNotRegistered`], [`ErrorCode::WarpEngineUnavailable`] and the empty-table
+    /// [`ErrorCode::WarpUnreachable`], which says that nothing was tried.
+    pub async fn warp_test(&self) -> Result<Vec<WarpProbeReport>, PublicError> {
+        self.warp_service().test().await
+    }
+
+    /// What `nekotui doctor` says about WARP (handbook §15.3).
+    pub async fn warp_doctor(&self) -> WarpDoctor {
+        self.warp_service().doctor().await
+    }
+
+    /// Forget this machine's WARP device (handbook §11.2 `forget`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::Conflict`] when the Primary could not be restored, in which case **nothing** is
+    /// deleted and the sidecar keeps running.
+    pub async fn warp_forget(&self) -> Result<WarpSnapshot, PublicError> {
+        self.warp_service().forget(self).await
+    }
+}
+
+/// The one place WARP is allowed to move the Primary role (rule §22.14).
+///
+/// Three methods, each of which is a thin delegation to a **public** `AppService` method. The impl
+/// exists so [`WarpService::toggle`] can be tested without a runtime — and so that "Primary is
+/// touched only through the public surface" is a property of this file rather than a promise in a
+/// review comment.
+impl PrimarySwitch for AppService {
+    fn current_primary(&self) -> Option<ServerId> {
+        AppService::current_primary(self)
+    }
+
+    fn connect_primary(&self, server_id: ServerId) -> WarpBoxFuture<'_, Result<(), PublicError>> {
+        Box::pin(async move {
+            AppService::connect_primary(self, server_id)
+                .await
+                .map(|_| ())
+        })
+    }
+
+    fn disconnect_primary(&self) -> WarpBoxFuture<'_, Result<(), PublicError>> {
+        Box::pin(async move { AppService::disconnect_primary(self).await })
+    }
+}
+
+impl AppService {
+    /// `disconnect_primary`: drop the Primary role and keep everything else (handbook §7.3 OFF п.1,
+    /// ADR-0064).
+    ///
+    /// Exists because the handbook's `OFF` needs the alternative to "restore the previous Primary" to
+    /// be *drop the role*, and the product had no such method: `stop_runtime` tears the whole plan
+    /// down, AUX listeners included, which is a coarser operation than "stop pointing the user at
+    /// this one server".
+    ///
+    /// Implemented as [`Self::toggle_aux`] with no slot for the current Primary, because that is
+    /// exactly what that method already does to a connection: it leaves the member out of the set
+    /// and — by `DesiredRuntime::normalize` — a plan with no Primary is an admissible state.
+    /// Auxiliary listeners pointed at other servers survive, which is what the handbook's `OFF`
+    /// wants: `w` is about the Primary, not about the user's other channels.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::toggle_aux`]. A machine that has no Primary is not a failure: it answers with the
+    /// current snapshot.
+    pub async fn disconnect_primary(&self) -> Result<(), PublicError> {
+        let Some(current) = self.current_primary() else {
+            return Ok(());
+        };
+        self.toggle_aux(current, None).await.map(|_| ())
+    }
+
+    /// The server holding the Primary role, if any — the one place this answer is produced.
+    #[must_use]
+    pub fn current_primary(&self) -> Option<ServerId> {
+        self.inner
+            .runtime
+            .snapshot()
+            .desired
+            .as_ref()
+            .and_then(|desired| desired.primary())
+            .map(|connection| connection.server_id)
     }
 }
 

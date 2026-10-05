@@ -20,6 +20,11 @@ pub use event_hub::EventSubscription;
 // re-exported: it is how a reorder of the visible list reaches the store, which is `AppService`'s
 // business and nobody else's.
 pub use groups::user_groups;
+// The WARP subsystem's control layer (handbook §5W-3). `WarpService` is re-exported with the rest
+// because it is one of the four subsystems the interface drives; `TunnelEngine` and `PrimarySwitch`
+// are not re-exported, because they exist for `AppService`'s `impl` and for tests, and a caller that
+// needs them is a caller that has bypassed the service.
+pub use warp::{WarpDoctor, WarpEngineHandle, WarpService, WarpSetup};
 
 // The runtime facts the interface has to be able to state for itself. A TUN that captures the
 // container's traffic makes an exit a tunnel path rather than a strategy path, and the surface that
@@ -28,6 +33,7 @@ pub use groups::user_groups;
 pub use neko_runtime::singbox::{BypassMechanism, is_in_force, mechanism};
 
 pub mod runtime_recovery;
+pub mod warp;
 pub mod zapret;
 
 pub use zapret::{

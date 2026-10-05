@@ -101,6 +101,18 @@ pub enum Event {
     DnsStateChanged {
         snapshot: DnsSnapshot,
     },
+    /// Full snapshot of the WARP subsystem's observable state (handbook §12.2).
+    ///
+    /// Pushed rather than polled, for the same reason as `DnsStateChanged`: the sidecar can stop on
+    /// its own — the process died, or two background probes did not tunnel — and an interface that
+    /// only learned of changes it had itself caused would keep painting `w ●` over a machine whose
+    /// emergency channel has already gone.
+    ///
+    /// A whole snapshot, and a type that cannot hold a secret (rule §22.11): the event crosses into
+    /// the interface and, from W-4, into an API response, so what it carries is the property.
+    WarpStateChanged {
+        snapshot: crate::warp::WarpSnapshot,
+    },
     OperationProgress {
         snapshot: OperationSnapshot,
     },

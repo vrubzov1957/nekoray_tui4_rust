@@ -1,3 +1,4 @@
+use crate::warp::UsqueInfo;
 use crate::{
     plan::RuntimePlan,
     recovery::RuntimeJournalRecord,
@@ -108,6 +109,10 @@ impl RuntimeManager {
         paths: AppPaths,
         sing_box: SingBoxInfo,
         xray: Option<XrayInfo>,
+        // The WARP engine, resolved once by the binary exactly as Xray is (handbook §13.2). `None`
+        // when nothing is installed, which is an ordinary state: the TUN rule then names one process
+        // fewer, and `warp up` answers `WarpEngineUnavailable` with its own remedy.
+        warp: Option<UsqueInfo>,
         zapret_engines: ZapretEngineResolver,
         // Where the raw-tier engine lives on the one platform that has a choice (D1): an embedded
         // runtime's daemon is its child, a daemon runtime's is the installed service. Ignored off
@@ -159,6 +164,7 @@ impl RuntimeManager {
                                     &paths,
                                     &sing_box,
                                     xray.as_ref(),
+                                    warp.as_ref(),
                                     &mut primary,
                                     &mut primary_xray,
                                     &mut tun,
@@ -1040,6 +1046,7 @@ async fn apply(
     paths: &AppPaths,
     sing: &SingBoxInfo,
     xray: Option<&XrayInfo>,
+    warp: Option<&UsqueInfo>,
     primary: &mut Option<RunningSlot>,
     primary_xray: &mut Option<RunningXray>,
     tun: &mut Option<RunningSlot>,
@@ -1202,6 +1209,13 @@ async fn apply(
     let mut runtime_process_paths = vec![sing.path.to_string_lossy().into_owned()];
     if let Some(info) = xray {
         runtime_process_paths.push(info.path.to_string_lossy().into_owned());
+    }
+    // Handbook §13.3, and the **only** WARP code in this file (rule §22.15): the sidecar dials out
+    // directly, so it must be in the TUN rule's `process_path` list beside sing-box, xray and this
+    // process. Without it, `Primary = WARP` with TUN on would route the tunnel's own packets back
+    // into the tunnel.
+    if let Some(warp) = warp {
+        runtime_process_paths.push(warp.path.to_string_lossy().into_owned());
     }
     if let Ok(current_exe) = std::env::current_exe() {
         runtime_process_paths.push(current_exe.to_string_lossy().into_owned());

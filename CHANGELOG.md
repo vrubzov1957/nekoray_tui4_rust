@@ -1,5 +1,63 @@
 # Changelog
 
+## Unreleased — iteration 25
+
+- **`w` is now a feature rather than a plan: the WARP control layer, the `w`/Primary algorithm, and
+  exactly one line in the coordinator** (ADR-0080; the zapret2 + WARP foundation handbook §5, W-3).
+  W-1 and W-2 built the account and the sidecar. What was missing is the layer that owns them — and
+  with it, the first place WARP is visible in the product at all.
+  - **The `w` sequence is driven end to end by a test**: Primary A → WARP → A, with
+    `previous_primary` never holding the WARP row, a failed restore leaving the **sidecar running**
+    (rule §22.16 — the emergency channel is never removed from under the only path to the internet),
+    and a user who moved Primary by hand not being dragged back (handbook §7.3's last paragraph).
+  - **Two seams instead of a weakened rule.** `TunnelEngine` and `PrimarySwitch` are traits, and
+    `impl PrimarySwitch for AppService` delegates to the **public** `AppService` methods, so rule
+    §22.14 (“WARP reaches the Primary only through the public surface”) holds literally rather than by
+    review comment. `VARIANTS` is still empty by the W-0 rule, so a production `w` still refuses —
+    and a test drives that refusal too, so the seam is not a way to quietly succeed.
+  - **`warp_state` is a singleton with no secret in it** (migration `0012`, schema `11` → `12`,
+    `CHECK(id = 1)`). Rule §22.11 is asserted against the **schema**: a later migration that added a
+    `token` column would otherwise ship into every backup silently. An upgrade from v11 creates the
+    row and nothing else.
+  - **One writer of the row.** `ensure_row` lives in `neko-store`, is idempotent, heals a row the
+    user deleted, and repairs a hand-edited port **while keeping the row's id and its traffic
+    counters** — a re-created row would lose the accounting the user can see. The WARP row is an
+    ordinary row in an ordinary group, which is what makes rule §22.13 true by construction instead of
+    by discipline.
+  - **The sidecar keeps out of the TUN route it exists to rescue** — the whole of WARP in
+    `coordinator.rs` is `runtime_process_paths.push(warp.path…)`, and the count is a static assertion,
+    because a second WARP branch there would be an ADR rather than an edit (rule §22.15).
+  - **Three defects the gates found, all fixed rather than worked around.** (1) `verify-static.py`'s
+    Rust delimiter scanner could not parse a lifetime — its lookahead treated `fn up<'a>(&'a self…`
+    as a character literal, swallowed the `(`, and reported valid code as unbalanced; it now matches
+    only real literal shapes and still catches a deliberately broken file. (2) The §22.14 store scan
+    flagged the rule's **own** guard test, which names `private_key` in order to assert its absence.
+    (3) Handbook §7.3 п.4's write-ahead was implemented as an **erase**, so a `w` after a `Failed`
+    phase forgot where the user came from and the following `w` OFF disconnected them instead of
+    restoring their server. “Skip the write” now means skip, not forget, and a test pins it — the same
+    test that proves rule §22.17 (`Failed` never moves the Primary).
+  - **A precondition was re-measured and iteration 24's number was wrong.** ZapretGUI presets resolve
+    **129/129** for their lists and **23/129** for their blobs, not “0 of 129”: the earlier figure
+    matched on basename where presets reference `lists/amazon.txt`. The 42 missing blobs exist only in
+    the published release archive, not in the sources repository — so Z2-3 is **no longer blocked
+    outright**, though which source supplies the preset lists is a maintainer decision and is recorded
+    as one rather than chosen quietly. The upstream host `git.zapret.moe` answers from here
+    (API 200 in 0.66 s, `main` at `77692524…`), and it is **not** GitHub: any future fetcher must
+    probe availability first and pin the archive by tag **and** sha256, so a blocked host blocks a
+    refresh rather than a build.
+
+- **Not verified, and said so:** a live registration and `warp=on` — unchanged since iteration 22.
+  `VARIANTS` stays empty, so **every production `w` still answers `WarpUnreachable`** before anything
+  is created, and the golden config fixture still does not exist. The WARP UI, the `w`/`W` keys and
+  the notices are W-4.
+
+- **Gates:** `fmt` clean; workspace `check` clean; **954 tests pass** with one failure that is
+  environmental and pre-existing (`tun_bypass` needs a container-router interface; `colima` is down);
+  the three touched crates report **zero** clippy findings in this iteration's files (workspace-wide
+  `-D warnings` was already red at the base commit); `verify-static.py` **160 passed / 1
+  pre-existing** (“generated build caches” flags `dist/`, `target/` and `.git`, which exist in any
+  working tree); `upstream-check` reports every pin current; both packaging smokes PASS.
+
 ## Unreleased — iteration 24
 
 - **`bin/usque` ships in the release archive, and the launch that reads it was run against the pinned

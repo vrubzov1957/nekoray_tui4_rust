@@ -15,10 +15,11 @@ const MIGRATION_7: &str = include_str!("../migrations/0007_zapret_last_strategy.
 const MIGRATION_8: &str = include_str!("../migrations/0008_zapret_armed_status.sql");
 const MIGRATION_10: &str = include_str!("../migrations/0010_dns_journal.sql");
 const MIGRATION_11: &str = include_str!("../migrations/0011_zapret_engine_family.sql");
+const MIGRATION_12: &str = include_str!("../migrations/0012_warp_state.sql");
 /// A **repair**, not a schema step — see the block in [`migrate`] and the file's own header for why
 /// it lives outside `migrations/`.
 const REPAIR_9: &str = include_str!("../repairs/0009_zapret_last_strategy_restored.sql");
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 11;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 12;
 
 pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
@@ -255,6 +256,22 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         tx.execute_batch(MIGRATION_11)?;
         tx.execute(
             "INSERT INTO schema_migrations(version, applied_at) VALUES(11, ?1)",
+            [now_ms()],
+        )?;
+        tx.commit()?;
+    }
+    if current < 12 {
+        // `0012` is `CREATE TABLE IF NOT EXISTS` plus its own seed row — the same shape as `0010`,
+        // and for the same reason it is the simplest kind of step: nothing references `warp_state`
+        // and it references nothing, so there is no cascade to dodge and no table to rebuild. The
+        // difference from `0010` is that the seed row ships **with** the migration instead of in
+        // [`ensure_seed_data`]: this table is read on the first status line of a fresh installation,
+        // and a row that only appeared during seeding would make "the row is missing" a state the
+        // reader has to handle for no reason.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_12)?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(12, ?1)",
             [now_ms()],
         )?;
         tx.commit()?;
@@ -1166,6 +1183,159 @@ mod tests {
             "an upgraded strategies table must be indistinguishable from a freshly created one"
         );
         migrate(&conn).expect("a second migrate is idempotent");
+
+        drop(fresh);
+        drop(conn);
+        let _ = std::fs::remove_file(fresh_path);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Build a database that is exactly at schema version 11 — the shape iteration 24 left behind — so
+    /// the v11 -> v12 step is exercised against a database that has everything except the WARP row.
+    fn open_v11(path: &Path) -> Connection {
+        let conn = open_v9(path);
+        conn.execute_batch(MIGRATION_10).expect("migration 10");
+        conn.execute_batch(MIGRATION_11).expect("migration 11");
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(10, ?1), (11, ?1)",
+            [now_ms()],
+        )
+        .expect("record applied versions 10-11");
+        conn
+    }
+
+    /// The WARP state row appears on a database that predates it, and it carries no secret.
+    ///
+    /// Three assertions, one per thing this step can get wrong:
+    ///
+    /// * **the row exists and claims nothing.** `0012` ships its own `INSERT OR IGNORE` rather than
+    ///   relying on [`ensure_seed_data`], because the row is read by the very first status line of a
+    ///   fresh installation; a database whose row is missing would make "not registered" and "the
+    ///   table is broken" indistinguishable at exactly the moment the user asks what is wrong.
+    /// * **no column can hold a secret** (rule §22.11). The account lives in `account.json` at mode
+    ///   0600; this is asserted against the *declared* column list, so a later migration that adds a
+    ///   `token` column fails here rather than shipping in a backup.
+    /// * **the rest of the catalog is untouched**, and an upgraded table is indistinguishable from a
+    ///   freshly created one — the property every `0010`/`0011` test asserts for its own step, kept
+    ///   for the step that follows them.
+    #[test]
+    fn upgrading_a_v11_database_creates_the_warp_state_row_without_a_secret() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-migrate-v11-warp-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let conn = open_v11(&path);
+        let group = seed_v3_catalog(&conn);
+        let strategy = seed_zapret_strategy(&conn, group);
+        conn.execute(
+            "INSERT INTO zapret_engine_state(id,active_strategy_id,engine,generation,pid,status,last_error,updated_at,last_strategy_id) VALUES(1,NULL,NULL,3,NULL,'armed',NULL,?1,?2)",
+            params![now_ms(), strategy.to_string()],
+        )
+        .expect("seed the engine row");
+        assert!(!column_exists(&conn, "warp_state", "generation").expect("probe"));
+
+        migrate(&conn).expect("upgrade to the current schema");
+
+        assert_eq!(
+            count(&conn, "SELECT MAX(version) FROM schema_migrations"),
+            CURRENT_SCHEMA_VERSION
+        );
+        assert_eq!(
+            count(&conn, "SELECT COUNT(1) FROM warp_state"),
+            1,
+            "the subsystem is a singleton; the row must exist from the first read"
+        );
+        let (generation, registered, tos, server_id, previous, updated): (
+            i64,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            i64,
+        ) = conn
+            .query_row(
+                "SELECT generation,registered_at,tos_accepted_at,warp_server_id,previous_primary,updated_at FROM warp_state WHERE id=1",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .expect("read the seed row");
+        assert_eq!(
+            (generation, registered, tos, server_id, previous, updated),
+            (0, None, None, None, None, 0),
+            "a fresh row must not claim a registration, a device, a row or a previous Primary"
+        );
+        // Rule §22.11 asserted against the schema itself, not against the code that writes it.
+        let columns: Vec<String> = table_shape(&conn, "warp_state")
+            .into_iter()
+            .map(|(name, ..)| name)
+            .collect();
+        for forbidden in [
+            "access_token",
+            "private_key",
+            "license",
+            "password",
+            "token",
+            "endpoint_v4",
+            "ipv4",
+            "ipv6",
+        ] {
+            assert!(
+                !columns.iter().any(|name| name == forbidden),
+                "warp_state must not be able to hold `{forbidden}` (it has {columns:?})"
+            );
+        }
+        // The `id = 1` CHECK is what makes the singleton a guarantee rather than a convention.
+        assert!(
+            conn.execute("INSERT INTO warp_state(id,updated_at) VALUES(2,0)", [])
+                .is_err(),
+            "a second WARP state row must be refused by the schema"
+        );
+        // The catalog is untouched.
+        assert_eq!(count(&conn, "SELECT COUNT(1) FROM servers"), 2);
+        assert_eq!(count(&conn, "SELECT COUNT(1) FROM subscriptions"), 1);
+        assert_eq!(
+            conn.query_row(
+                "SELECT last_strategy_id FROM zapret_engine_state WHERE id=1",
+                [],
+                |row| row.get::<_, Option<String>>(0)
+            )
+            .expect("the remembered strategy survived the upgrade"),
+            Some(strategy.to_string())
+        );
+        assert!(
+            conn.prepare("PRAGMA foreign_key_check")
+                .expect("prepare")
+                .query([])
+                .expect("query")
+                .next()
+                .expect("no error")
+                .is_none(),
+            "the upgraded catalog must not have dangling references"
+        );
+
+        let fresh_path = std::env::temp_dir().join(format!(
+            "nekotui-migrate-v12-fresh-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let fresh = Connection::open(&fresh_path).expect("open a fresh database");
+        migrate(&fresh).expect("build the current schema from empty");
+        assert_eq!(
+            table_shape(&conn, "warp_state"),
+            table_shape(&fresh, "warp_state"),
+            "an upgraded warp_state must be indistinguishable from a freshly created one"
+        );
+        // Idempotence: the seed is `OR IGNORE`, so a second `migrate` must not add a second row.
+        migrate(&conn).expect("a second migrate is idempotent");
+        assert_eq!(count(&conn, "SELECT COUNT(1) FROM warp_state"), 1);
 
         drop(fresh);
         drop(conn);

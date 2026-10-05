@@ -997,6 +997,83 @@ mod tests {
         );
     }
 
+    /// Handbook §13.3, criterion W-3 п.3: the WARP sidecar is in the TUN rule's `process_path`.
+    ///
+    /// The failure this prevents is silent and total: with `Primary = WARP` and TUN on, sing-box
+    /// captures the sidecar's own packets, the sidecar's packets are captured again, and the
+    /// emergency channel becomes a loop that carries nothing — while every process in the chain is
+    /// alive and reporting healthy. The rule is one `push` in the coordinator (rule §22.15), and this
+    /// is the test that says where it has to land.
+    #[test]
+    fn the_warp_sidecar_is_excluded_from_the_tun_route_by_process_path() {
+        let profile = Profile {
+            id: ProfileId::new(),
+            name: "p".into(),
+            mode: ProfileMode::GlobalProxy,
+            selected_group_id: None,
+            selected_server_id: None,
+            final_outbound: RuleAction::Proxy,
+            active: true,
+        };
+        let with_usque = tun_config(
+            &profile,
+            &[],
+            9098,
+            true,
+            TUN_BRIDGE_PORT,
+            &[
+                "/opt/nekotui/bin/sing-box".into(),
+                "/opt/nekotui/bin/xray".into(),
+                "/opt/nekotui/bin/usque".into(),
+            ],
+            &[],
+        );
+        let rule = &with_usque["route"]["rules"][1];
+        assert_eq!(rule["outbound"], "direct");
+        let paths: Vec<&str> = rule["process_path"]
+            .as_array()
+            .expect("process_path")
+            .iter()
+            .map(|value| value.as_str().expect("a string"))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "/opt/nekotui/bin/sing-box",
+                "/opt/nekotui/bin/usque",
+                "/opt/nekotui/bin/xray",
+            ],
+            "the list is sorted and deduplicated, so a missing path changes the whole vector"
+        );
+
+        // The other half: a machine with no WARP engine installed must produce exactly the rule it
+        // produced before this step. `None` is an ordinary state (handbook §13.2), and it must not
+        // add a placeholder or an empty string to a rule sing-box would reject.
+        let without_usque = tun_config(
+            &profile,
+            &[],
+            9098,
+            true,
+            TUN_BRIDGE_PORT,
+            &[
+                "/opt/nekotui/bin/sing-box".into(),
+                "/opt/nekotui/bin/xray".into(),
+            ],
+            &[],
+        );
+        let before: Vec<String> = without_usque["route"]["rules"][1]["process_path"]
+            .as_array()
+            .expect("process_path")
+            .iter()
+            .map(|value| value.as_str().expect("a string").to_owned())
+            .collect();
+        assert_eq!(
+            before,
+            ["/opt/nekotui/bin/sing-box", "/opt/nekotui/bin/xray"],
+            "no engine must mean one fewer path, not a different rule"
+        );
+    }
+
     /// The edge container's interfaces reach `exclude_interface`, and nothing else does.
     ///
     /// Two assertions, because the pair is the contract: the exclusions the caller resolved must

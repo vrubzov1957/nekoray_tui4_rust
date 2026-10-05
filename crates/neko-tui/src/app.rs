@@ -3345,6 +3345,14 @@ fn apply_backend_event(
             state.set_dns(snapshot);
             UiInvalidation::Full
         }
+        Event::WarpStateChanged { .. } => {
+            // The sidecar's own report. It is matched here so this match stays exhaustive while the
+            // WARP window does not exist yet: handbook §14.1–§14.6 (the `w` key, the `W` modal, the
+            // header indicator) are step W-4, and until then there is nothing on screen that would
+            // change. Not "ignored" — the event is delivered, and the interface for it is the next
+            // step; `AppService::warp_status` is what the W-4 header will read.
+            UiInvalidation::None
+        }
         Event::OperationProgress { snapshot } => {
             upsert_operation(state, snapshot);
             UiInvalidation::Full
