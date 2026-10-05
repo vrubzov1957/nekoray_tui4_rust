@@ -7,8 +7,8 @@
 #   sh scripts/package.sh windows
 #
 # The staged directory carries everything the application needs at runtime: `nekotui`,
-# `nekotuid`, the Windows TUN helper on Windows, and the digest-verified sing-box + Xray pair in
-# `bin/`. Cross-compiling to another OS needs a real toolchain, so that stays on
+# `nekotuid`, the Windows TUN helper on Windows, and the digest-verified sing-box + Xray + WARP
+# (`usque`) trio in `bin/`. Cross-compiling to another OS needs a real toolchain, so that stays on
 # `just package-target <rust-triple>`.
 set -eu
 

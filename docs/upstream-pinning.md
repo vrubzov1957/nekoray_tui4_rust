@@ -29,7 +29,7 @@ you are bumping.
 | zapret2 (bol-van) | `upstream/zapret2.toml` | MIT (`docs/LICENSE.txt` inside the pinned release) | **no** — fetched at **image build** time, together with its `lua/` directory |
 | zapret-for-mac | `upstream/zapret-for-mac.toml` | MIT | **no** — fetched at install time |
 | Flowseal strategy corpus | committed bytes + digest tables in `fixtures/zapret/README.md` | MIT (see `LICENSES/`) | **no** — test data only |
-| usque (Diniboy1123) | `upstream/usque.toml` | MIT (`LICENSE.md` inside each pinned asset) | planned: **yes** — `bin/usque`, unlike every row above (handbook §2.2 W1, rule §22.20). The fetch is in place (`just usque`); the archive wiring is W-2's, when something consumes the binary. |
+| usque (Diniboy1123) | `upstream/usque.toml` | MIT (`LICENSE.md` inside each pinned asset) | **yes** — `bin/usque`, the only engine shipped besides sing-box and Xray (handbook §2.2 W1, rule §22.20). Fetched by `just usque`, staged by `cargo run -p xtask -- package`, and required by `scripts/archive-release.py`, `scripts/verify-release-bundle.py` and both installers since iteration 24. |
 
 > **DEPRECATED (ADR-0044): the host-engine pins.** The raw tier's main path is a Linux container
 > exit, so nothing acquires a **host** engine any more: `zapret-for-mac` (macOS `zapretd`) and the
@@ -51,9 +51,9 @@ two scripts repeat the engine pins (see *The one deliberate duplication* below).
 just upstream-check
 ```
 
-It asks the GitHub releases API for each of the four manifests' `releases/latest` and prints
-`pinned=` against `latest=`. It covers the four fetched inputs only — the Flowseal corpus is committed
-test data, so nothing fetches it and nothing reports on it.
+It asks the GitHub releases API for each of the six manifests' `releases/latest` and prints
+`pinned=` against `latest=`, then the AdGuard Home image line. It covers the fetched inputs only —
+the Flowseal corpus is committed test data, so nothing fetches it and nothing reports on it.
 
 At the time of writing it reports:
 
@@ -63,6 +63,7 @@ xray: pinned=26.3.27 latest=v26.3.27
 zapret: pinned=72.13 latest=v72.13
 zapret-for-mac: pinned=0.2.0 latest=v0.2.0
 zapret2: pinned=1.0.5.2 lua_compat=6 latest=v1.0.5.2
+usque: pinned=4.2.1 latest=v4.2.1
 adguardhome: pinned=v0.107.79 (adguard/adguardhome@sha256:aba9e3bf…) latest=v0.107.79
 ```
 
@@ -265,9 +266,10 @@ digest. A digest in the wrong script also fails, because the split is by platfor
 | Guard | Protects |
 |---|---|
 | `cargo test -p xtask` | manifest schema and pin shape; every member pinned; install scripts agree with the manifests; the WARP engine is pinned twice on all five staged platforms |
-| `scripts/verify-static.py` | sing-box/Xray manifest schema and target coverage; the literal legacy-macOS and Xray pins |
+| `scripts/verify-static.py` | sing-box/Xray manifest schema and target coverage; the literal legacy-macOS and Xray pins; the `bin/usque` member list agreeing across `xtask`, the archivist, the bundle checker and both installers |
+| `sh scripts/test-release-packaging.sh` | the five archives really carry every required member (`bin/usque` among them), `checksums.txt` covers exactly the published assets, and the generated installer unpacks a complete bundle |
 | `cargo test -p neko-runtime -p neko-import` | the corpus digests, the parity comparison, the fixture count assertions |
-| `just upstream-check` | pinned vs latest, for the four fetched inputs (needs network) |
+| `just upstream-check` | pinned vs latest, for the six fetched inputs (needs network) |
 
 ## Verification sequence after any bump
 
@@ -283,5 +285,5 @@ The engine cache stamp is `{manifest.version}\n{target}\n{asset_target}`, so bum
 enough to force a re-fetch — a stale binary cannot survive a bump by being cached.
 
 `THIRD_PARTY_NOTICES` is copied into every release bundle (`dist/<platform>/THIRD_PARTY_NOTICES`), so a
-version bump that skips it ships a notice naming the wrong version. It currently records sing-box and
-Xray; the two zapret engines are recorded there too, which is what ADR-0028 refers to.
+version bump that skips it ships a notice naming the wrong version. It records sing-box, Xray and the
+WARP engine; the two zapret engines are recorded there too, which is what ADR-0028 refers to.

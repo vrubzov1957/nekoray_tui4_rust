@@ -288,3 +288,88 @@ the first line to look at.
 `neko-runtime::warp::account` (`DEFAULT_ENDPOINT_H2_V4`/`_V6`); 7.3 in `tools/xtask`
 (`version_flag("usque")`); 7.4 in `RegistrationKeys::{generate, public_pkix, private_sec1}` and
 `sec1_der_p256`, each pinned by a test; 7.5 in `cf_timestamp`.
+
+---
+
+## 8. What implementing W-2 showed (iteration 24)
+
+W-2 wrote `spec::render`, and the whole point of a renderer is that something else reads what it
+produces. So the rendered file was handed to the pinned `usque` v4.2.1 binary and the binary was
+listened to. Every claim below is an observation of that run, not a reading of the source. The account
+used was built by hand for the test — a locally generated secp256r1 key, a token nobody has seen, an
+address from the fixtures — so **nothing here is evidence about a tunnel**: no registration was made
+and no packet went anywhere. What is established is what the engine does with *our document*.
+
+### 8.1 The ten-field document is accepted, and our extra key is ignored
+
+```text
+$ usque socks -b 127.0.0.1 -p 19999 -c <rendered config.json>
+2026/10/05 ... Hint: l4-socks is faster for TCP-only SOCKS use cases.
+2026/10/05 ... SOCKS proxy listening on 127.0.0.1:19999
+2026/10/05 ... Tunnel idle. Waiting for outbound activity before reconnecting...
+$ lsof -nP -iTCP:19999 -sTCP:LISTEN
+usque ... TCP 127.0.0.1:19999 (LISTEN)
+```
+
+Gate H2 / G-2 in iteration 24's working notes is settled: the file this product writes is the file the
+pinned engine reads. Two details worth keeping:
+
+* the eleventh key, our `created_at_ms`, is **not** rejected — the engine parses the document it is
+  given and ignores what it does not know. That is measured here rather than assumed, because the
+  alternative (strict decoding) would have shown up as an exit before the listener appeared;
+* the key had to be a *real* secp256r1 SEC1. With a truncated one the engine stops at
+  `failed to parse EC private key: asn1: syntax error: data truncated`, which confirms iteration 23's
+  SEC1 finding from the other end: this is the exact `x509.ParseECPrivateKey` call that rejects
+  `p256`'s own encoder.
+
+### 8.2 Both tunnel addresses are parsed before the listener, and one empty value is a dead start
+
+`config.Config`'s `ipv4` and `ipv6` are not carried around for later use — they are parsed at start.
+Measured, on the pinned darwin/arm64 binary, six runs:
+
+| `ipv4` | `ipv6` | argv beyond `-b/-p/-c` | what happened |
+|---|---|---|---|
+| address | address | — | **started**, bound the port |
+| address | `""` | — | exit: `Failed to parse IPv6 address: ParseAddr("")` |
+| address | `""` | `-S` | **started**, bound the port |
+| `""` | address | — | exit: `Failed to parse IPv4 address: ParseAddr("")` |
+| `""` | `""` | `-F -S` | **started**, bound the port |
+| `""` | `""` | — | exit: `Failed to parse IPv4 address: ParseAddr("")` |
+
+`-F/--no-tunnel-ipv4` and `-S/--no-tunnel-ipv6` are the engine's own switches for exactly this, and
+`-S` **was not in §4's flag list** — that list is a paraphrase of `cmd/socks.go`, and the help output
+below is what a launch contract should be written against:
+
+```text
+$ usque socks --help
+      --http2                        Use HTTP/2 over TCP+TLS instead of HTTP/3 over QUIC.
+  -6, --ipv6                         Use IPv6 for MASQUE connection.
+  -F, --no-tunnel-ipv4               Disable IPv4 inside the MASQUE tunnel.
+  -S, --no-tunnel-ipv6               Disable IPv6 inside the MASQUE tunnel.
+  -s, --sni-address string           SNI address to use for MASQUE connection
+```
+
+(`-s/--sni-address` is the flag §4 said did not exist; `ADR-0079` records that correction.)
+
+**The consequence for `spec::render`.** An account whose registration answered with an empty family
+would, under the handbook's argv formula alone, produce a process that exits with a message about an
+address three layers away from the reason — the exact failure `render` exists to prevent at the
+endpoint checks. So `render` now emits `-F` for a missing IPv4 and `-S` for a missing IPv6, in that
+order, before `--http2`; a family is **disabled, never invented**, and the config still carries the
+account exactly as it is (asserted). An account with neither family is refused with
+`WarpNotRegistered`, because `-F -S` starts a listener over a connection that cannot be made and
+would report `Ready`. Handbook §6.2's base formula is unchanged for an account that carries both
+families; `ADR-0079` carries the amendment.
+
+### 8.3 Still not verified, after W-2
+
+* **A live registration and `warp=on`** — unchanged from §5, and unchanged in consequence: `VARIANTS`
+  is empty and `fixtures/warp/usque-config.golden.json` does not exist, so `spec::render`'s goldens
+  are the inline accounts in the test module with their provenance stated, not a fixture file.
+* **Whether Cloudflare ever answers with an empty `ipv6`.** The step-1 mock in `register.rs` does
+  (`"v6":""`); the step-2 response carries an address. Whether the real PATCH can return an empty one
+  is a question only a live registration answers — which is why §8.2's handling is "disable the
+  family" and not "refuse".
+* **Whether the engine accepts the config *and* completes a handshake.** It did not get that far:
+  the run above was stopped while idle, and without a real token the first outbound would have failed
+  anyway. This file is where that result goes when someone runs it.

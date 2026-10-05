@@ -1053,6 +1053,12 @@ async fn package(target: Option<&str>) -> Result<()> {
     let platform = platform_for_target(target)?;
     let sing_box = fetch_sing_box(Some(target)).await?;
     let xray = fetch_xray(Some(target)).await?;
+    // The WARP engine ships in the archive (rule §22.20, decision W1): it is the emergency channel,
+    // and an emergency channel that has to be downloaded when the network is already gone is not an
+    // emergency channel. Its absence would otherwise only surface as `WarpEngineUnavailable` on the
+    // user's machine, so it is fetched here like the other two and required by
+    // `scripts/archive-release.py` afterwards.
+    let usque = fetch_usque(Some(target)).await?;
     // The staging directory is named after the published platform, not the Rust triple or the
     // workspace version: `scripts/archive-release.py`, the installers and the run-package recipe
     // all address a bundle as `dist/<platform>/`, and the version travels separately in
@@ -1118,6 +1124,14 @@ async fn package(target: Option<&str>) -> Result<()> {
             "xray.exe"
         } else {
             "xray"
+        }),
+    )?;
+    std::fs::copy(
+        usque,
+        root.join("bin").join(if target.contains("windows") {
+            "usque.exe"
+        } else {
+            "usque"
         }),
     )?;
     for name in ["THIRD_PARTY_NOTICES", "README.md"] {
@@ -1480,7 +1494,7 @@ mod tests {
     /// Every 64-character hexadecimal run in `text`, which is the shape of a SHA-256 pin.
     ///
     /// Deliberately shape-based rather than syntax-based: the two installers are a POSIX shell
-    /// script and a PowerShell script, and parsing either would couple this guard to their syntax.
+    /// script and a `PowerShell` script, and parsing either would couple this guard to their syntax.
     /// What it has to catch is a digest that was copied, edited or dropped.
     fn hex_digests(text: &str) -> std::collections::BTreeSet<String> {
         let mut found = std::collections::BTreeSet::new();
@@ -1533,7 +1547,7 @@ mod tests {
     /// a version bump, which is how a stale digest survives).
     ///
     /// The split is by platform, not by convenience: the shell script serves Linux and macOS, the
-    /// PowerShell one serves Windows. A digest in the wrong script fails here.
+    /// `PowerShell` one serves Windows. A digest in the wrong script fails here.
     #[test]
     fn the_install_scripts_pin_exactly_what_the_manifests_pin() {
         let zapret = zapret_manifest();

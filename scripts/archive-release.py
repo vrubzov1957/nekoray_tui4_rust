@@ -26,9 +26,11 @@ PLATFORMS = {
     "aarch64-apple-darwin": "darwin-arm64",
     "x86_64-pc-windows-msvc": "windows-amd64",
 }
-# Members every bundle must carry. `scripts/install.sh` refuses a release missing any of the first
-# four, so an incomplete staging directory is rejected here instead of by end users.
-REQUIRED_MEMBERS = ("nekotui", "nekotuid", "bin/sing-box", "bin/xray")
+# Members every bundle must carry. `scripts/install.sh` refuses a release missing any of them, so an
+# incomplete staging directory is rejected here instead of by end users. `bin/usque` is the WARP
+# engine and is required for the same reason the two runtimes are: it ships in the archive (rule
+# §22.20) and a bundle without it installs an emergency channel that cannot start.
+REQUIRED_MEMBERS = ("nekotui", "nekotuid", "bin/sing-box", "bin/xray", "bin/usque")
 # Members no bundle may carry. A local preflight may stage these for a local
 # run, and this script archives the directory verbatim, so a staging directory that still holds an
 # engine would publish it — the one act ADR-0031 exists to avoid. Missing is fine, present is not.

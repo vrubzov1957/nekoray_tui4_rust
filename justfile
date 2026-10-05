@@ -396,11 +396,21 @@ test-e2e:
 test-zapret:
     cargo test --workspace --locked zapret
 
-# The WARP subsystem's own tests: the account file, the redaction rule and the registration protocol
-# against a loopback server. None of them touches the network or creates a device on Cloudflare's
-# service, so this is a unit recipe rather than one of the opt-in family.
+# The WARP subsystem's own tests: the account file, the redaction rule, the registration protocol
+# against a loopback server, and W-2's sidecar half — a `config.json` the pinned engine reads, an
+# argv pinned token by token, a fake engine that reaches `Ready`, and the pid sweep. None of them
+# touches the network or creates a device on Cloudflare's service, so this is a unit recipe rather
+# than one of the opt-in family.
 warp-check:
     cargo test --workspace --locked warp
+
+# The release-side smokes, network-free: five fabricated platform bundles through the real archivist
+# and metadata script (which is where `bin/usque` is required), then the generated installer
+# unpacking one of them and launching the stub. Runs in a temp directory, so a real `dist/` produced
+# by `just package` is never touched.
+smoke-packaging:
+    sh scripts/test-release-packaging.sh
+    sh scripts/test-install-sh.sh
 
 # Only the golden comparison against the published `zapret-for-mac` documents.
 #

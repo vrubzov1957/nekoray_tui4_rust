@@ -843,9 +843,9 @@ pub enum Technique {
     IpFrag1,
     /// Second IP fragmentation scheme.
     IpFrag2,
-    /// Hop-by-hop IPv6 header.
+    /// Hop-by-hop `IPv6` header.
     HopByHop,
-    /// Destination-options IPv6 header.
+    /// Destination-options `IPv6` header.
     DestOpt,
     /// Window-size hint.
     WsSize {

@@ -17,6 +17,11 @@ fi
 
 sing_box="$root/target/nekotui-tools/bin/sing-box"
 xray="$root/target/nekotui-tools/bin/xray"
+# The WARP engine is the one optional tool of the three: `just usque` fetches it, but a development
+# run that never touches WARP must not require the fetch. So it is exported only when it is there —
+# a `NEKOTUI_USQUE` naming a path that does not exist is a `NotFound` from the resolver, not the
+# "no engine installed" state the product reports for an absent one.
+usque="$root/target/nekotui-tools/bin/usque"
 daemon_bin="$root/target/debug/nekotuid"
 launcher="$root/target/nekotui-dev/bin/nekotuid"
 
@@ -24,6 +29,7 @@ case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*)
         sing_box="$root/target/nekotui-tools/bin/sing-box.exe"
         xray="$root/target/nekotui-tools/bin/xray.exe"
+        usque="$root/target/nekotui-tools/bin/usque.exe"
         daemon_bin="$root/target/debug/nekotuid.exe"
         launcher="$daemon_bin"
         ;;
@@ -57,6 +63,9 @@ root="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
 export NEKOTUI_HOME
 export NEKOTUI_SING_BOX="$root/target/nekotui-tools/bin/sing-box"
 export NEKOTUI_XRAY="$root/target/nekotui-tools/bin/xray"
+if [ -f "$root/target/nekotui-tools/bin/usque" ]; then
+    export NEKOTUI_USQUE="$root/target/nekotui-tools/bin/usque"
+fi
 exec "$root/target/debug/nekotuid" "$@"
 LAUNCHER
         chmod 0755 "$launcher"
@@ -73,6 +82,9 @@ esac
 export NEKOTUI_HOME
 export NEKOTUI_SING_BOX="$sing_box"
 export NEKOTUI_XRAY="$xray"
+if [ -f "$usque" ]; then
+    export NEKOTUI_USQUE="$usque"
+fi
 export NEKOTUI_DAEMON_EXE="$launcher"
 if [ "$daemon_foreground" -eq 1 ]; then
     exec "$daemon_bin" run "$@"

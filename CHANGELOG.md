@@ -1,5 +1,63 @@
 # Changelog
 
+## Unreleased — iteration 24
+
+- **`bin/usque` ships in the release archive, and the launch that reads it was run against the pinned
+  binary** (ADR-0079; the zapret2 + WARP foundation handbook §5, W-2). Iteration 23 left the engine
+  pinned but unpackable — it said so itself, in this file. A packaged install could not register, and
+  the changelog was advertising a WARP feature the installer never opened.
+  - **The member list is one fact in five places, and all five now agree**: `xtask package` stages it,
+    `scripts/archive-release.py`'s `REQUIRED_MEMBERS` and `scripts/verify-release-bundle.py` require
+    it, `scripts/install.sh`/`install.ps1` copy and `chmod 0755` it and export `NEKOTUI_USQUE` beside
+    `NEKOTUI_XRAY`, and `scripts/run-package.sh`/`.ps1` refuse a bundle without it. `scripts/test-release-packaging.sh`
+    proves it end to end — five fabricated platform bundles through the real archivist, then the
+    generated installer unpacking one and launching the stub with `usque=` set. `verify-static.py`
+    holds the same five-way agreement as a named assertion, so removing it from any one of them fails
+    the static gate instead of the release.
+  - **A release-blocking defect that was already there.** That smoke failed on its first run, and not
+    on `bin/usque`: `verify-release-bundle.py`'s `METADATA_FILES` never learned about
+    `install-zapret{,.sh,.ps1}` when they were added, so `checksums.txt` had three entries the checker
+    did not expect and **the release workflow's assembly job would have failed on every release** —
+    a `required`-list check that only ran on the assembled bundle, i.e. never in CI. Fixed by naming
+    the seven assets `prepare-release-metadata.sh` actually hashes.
+
+- **`spec::render` is a pure function, and the file it writes was read by the engine it is for.**
+  The gate that mattered here is not ours: our tests read our own code. So the rendered `config.json`
+  was handed to the pinned `usque` v4.2.1 —
+  `SOCKS proxy listening on 127.0.0.1:19999`, `lsof` confirms the bind, `Tunnel idle. Waiting for
+  outbound activity…`. The document is ten fields plus this product's `created_at_ms`, and the extra
+  key is ignored rather than rejected (measured: strict decoding would have exited before the
+  listener appeared). `warp-w0-findings.md` §8 records the run, including that a truncated SEC1 key
+  dies in `x509.ParseECPrivateKey` — iteration 23's finding seen from the other end.
+  - **Both tunnel addresses are parsed before the listener, and an empty one is a dead start**, six
+    runs recorded as a matrix in `warp-w0-findings.md` §8.2: `Failed to parse IPv6 address:
+    ParseAddr("")` and the IPv4 twin. `-F/--no-tunnel-ipv4` and `-S/--no-tunnel-ipv6` are what the
+    engine itself offers for a family an account has no address in, and they were **not** in the flag
+    list §4 wrote down from the source. `render` now emits them for the missing family — disabled,
+    never invented — and refuses an account that has neither, because `-F -S` starts a listener over a
+    connection that cannot be made and would call itself ready. The argv for an account with both
+    families is still exactly handbook §6.2's formula; ADR-0079 carries the amendment.
+
+- **The sidecar half of W-2, and the two rules it holds.** `engine.rs` owns the process:
+  `config.json` (mode `0600`, holding the private key) is removed on every exit including the error
+  paths, and `run.pid` records the pid **and** the process's creation identity — a start-up sweep
+  kills a recorded process only when both match, because a recycled pid belongs to something else on
+  the machine. Readiness is deliberately two questions: `wait_ready` answers "alive and the port
+  accepts a connection", `probe` answers "tunnelled", and neither says `Up` alone (rule §22.18).
+  `probe::parse_trace` keeps `off` (Cloudflare's honest "you are not on WARP") separate from `Error`
+  (a body nobody can read), because collapsing them reports "not working" where the truth is "not
+  measurable". `resolver.rs` searches the configured path, then `<install_root>/bin/usque`, then the
+  `NEKOTUI_USQUE` override **only** when the binary is not a release build (ADR-0015 decision 7) —
+  and `scripts/run-dev.sh` exports that override only when the file is there, since a `NEKOTUI_USQUE`
+  naming a missing path is an error rather than "no engine".
+
+- **`VARIANTS` is empty, and that is the measured state rather than an oversight.** The table holds
+  only transports that reported `warp=on` at least once; no live registration has ever run, because
+  running one creates a device on a third party's service. `variants_for` explains the emptiness,
+  `warp up` answers `WarpUnreachable` with a detail that says why (gate G-8), and a test fails the
+  moment an entry appears without a recorded measurement. ADR-0079 is what makes that table possible:
+  a variant is a transport, so an entry can never carry a stale address of its own.
+
 ## Unreleased — iteration 23
 
 - **the WARP account is ten measured fields, and the registration that writes it is tested against a

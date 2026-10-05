@@ -39,7 +39,7 @@ if (-not (Test-Path $bundle)) {
     throw "No staged release bundle for $platform ($bundle). Run: powershell -NoProfile -File scripts\package.ps1"
 }
 
-foreach ($file in @("nekotui.exe", "nekotuid.exe", "bin\sing-box.exe", "bin\xray.exe")) {
+foreach ($file in @("nekotui.exe", "nekotuid.exe", "bin\sing-box.exe", "bin\xray.exe", "bin\usque.exe")) {
     if (-not (Test-Path (Join-Path $bundle $file))) {
         throw "Staged bundle is incomplete: missing $file. Re-run: powershell -NoProfile -File scripts\package.ps1"
     }
@@ -53,6 +53,7 @@ foreach ($file in @("nekotui.exe", "nekotuid.exe", "bin\sing-box.exe", "bin\xray
 Remove-Item Env:NEKOTUI_HOME -ErrorAction SilentlyContinue
 $env:NEKOTUI_SING_BOX = Join-Path $bundle "bin\sing-box.exe"
 $env:NEKOTUI_XRAY = Join-Path $bundle "bin\xray.exe"
+$env:NEKOTUI_USQUE = Join-Path $bundle "bin\usque.exe"
 Remove-Item Env:NEKOTUI_DAEMON_EXE -ErrorAction SilentlyContinue
 
 & (Join-Path $bundle "nekotui.exe") @Arguments

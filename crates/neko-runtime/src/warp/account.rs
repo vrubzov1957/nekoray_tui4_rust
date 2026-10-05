@@ -350,7 +350,10 @@ fn write_private(path: &Path, body: &[u8]) -> Result<(), PublicError> {
 /// Windows has no `0700`, and the handbook says so rather than pretending: `std::fs::Permissions` on
 /// Windows carries only a read-only bit, so the file lands in the user profile with the profile's own
 /// ACL and `doctor` reports that sentence instead of `0600` (§13.4).
-fn set_private_dir(dir: &Path) -> Result<(), PublicError> {
+///
+/// `pub(super)` because the sidecar's runtime directory needs the same treatment: `config.json`,
+/// `run.pid` and `usque.log` live beside it and all three hold or describe a secret.
+pub(super) fn set_private_dir(dir: &Path) -> Result<(), PublicError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;

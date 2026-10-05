@@ -373,6 +373,26 @@ impl AppPaths {
     pub fn warp_sidecar_config_file(&self) -> PathBuf {
         self.warp_runtime_dir().join("config.json")
     }
+
+    /// The sidecar's recorded process identity, mode `0600`.
+    ///
+    /// A pid *and* a start identity, not a pid alone — an operating system recycles pids, and a
+    /// file that carried only the number would let a start-up sweep kill whatever now holds it.
+    /// Written by `neko-runtime::warp::engine` and read only by the same module's reconciliation.
+    #[must_use]
+    pub fn warp_run_pid_file(&self) -> PathBuf {
+        self.warp_runtime_dir().join("run.pid")
+    }
+
+    /// The sidecar's own output, mode `0600`, written through redaction.
+    ///
+    /// Deliberately **not** the main journal: the engine can echo a token from a failed handshake,
+    /// and the main journal is copied around by diagnostics and support bundles in a way this file is
+    /// not. `neko-runtime::warp::engine` redacts every line on the way in (handbook §15.1).
+    #[must_use]
+    pub fn warp_sidecar_log_file(&self) -> PathBuf {
+        self.warp_runtime_dir().join("usque.log")
+    }
 }
 
 #[cfg(unix)]

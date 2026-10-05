@@ -89,8 +89,10 @@ Runtime model: external executable; not linked into the Rust application. A loop
          AUX, TUN and the system proxy through paths that already exist and need no WARP-specific
          code.
 
-Unlike every other row above, this engine is meant to be **shipped inside the release bundle** as
-`bin/usque[.exe]`. The reason is not the licence and it is not convenience: WARP is the emergency
+Unlike every other row above, this engine is **shipped inside the release bundle** as `bin/usque[.exe]`
+(since iteration 24: staged by `xtask package`, required by `scripts/archive-release.py` and
+`scripts/verify-release-bundle.py`, copied and `chmod 0755` by `scripts/install.sh`). The reason is
+not the licence and it is not convenience: WARP is the emergency
 channel, and the moment it is needed is the moment there is no working exit to build an image with and
 no working connection to download anything over. See `docs/adr/ADR-0078-warp-account-is-ten-measured-fields.md`.
 

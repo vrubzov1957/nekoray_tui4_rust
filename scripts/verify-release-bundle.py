@@ -7,8 +7,8 @@ This script adds the content contract the generated installers depend on:
 * every archive holds exactly one top-level ``nekotui-<platform>`` directory — that is the
   directory ``install.sh`` / ``install.ps1`` unpack into, so a rename here would break ``curl | sh``
   for every user while every other check stayed green;
-* that directory carries ``nekotui``, ``nekotuid``, both digest-verified runtimes and, on Windows,
-  the elevated TUN helper;
+* that directory carries ``nekotui``, ``nekotuid``, all three digest-verified runtimes — sing-box,
+  Xray and the WARP engine ``usque`` — and, on Windows, the elevated TUN helper;
 * ``version.txt`` is a ``vX.Y.Z`` tag matching the workspace version;
 * ``checksums.txt`` covers exactly the archives plus the installer assets, and every recorded
   digest matches the file on disk.
@@ -33,8 +33,18 @@ ARCHIVE_PLATFORMS = {
     "linux-arm64": "tar.gz",
     "windows-amd64": "zip",
 }
-# Every non-archive asset `prepare-release-metadata.sh` writes into checksums.txt.
-METADATA_FILES = ("install", "install.sh", "install.ps1", "version.txt")
+# Every non-archive asset `prepare-release-metadata.sh` writes into checksums.txt. The zapret
+# installer trio is in the list because that script hashes it too: `checksums.txt` is the set of
+# published assets, and a release whose assembly job rejected its own file would never upload.
+METADATA_FILES = (
+    "install",
+    "install.sh",
+    "install.ps1",
+    "install-zapret",
+    "install-zapret.sh",
+    "install-zapret.ps1",
+    "version.txt",
+)
 
 
 def workspace_version() -> str:
@@ -76,7 +86,7 @@ def verify_archive(dist: Path, platform: str, extension: str) -> None:
         raise RuntimeError(
             f"{archive.name}: expected one top-level directory {bundle}, found {sorted(roots)}"
         )
-    required = ["nekotui", "nekotuid", "bin/sing-box", "bin/xray"]
+    required = ["nekotui", "nekotuid", "bin/sing-box", "bin/xray", "bin/usque"]
     if suffix:
         required.append("nekotui-win-helper")
     missing = [member for member in required if f"{bundle}/{member}{suffix}" not in names]

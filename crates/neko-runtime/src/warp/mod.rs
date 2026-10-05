@@ -1,16 +1,14 @@
-//! The WARP subsystem's runtime half (handbook §4, W1).
+//! The WARP subsystem's runtime half (handbook §4, W-1 and W-2).
 //!
-//! # What is here in W-1, and what is not
+//! # What is here, and what is not
 //!
-//! This slice is the part of WARP that does not run anything: the account file and the registration
-//! client. The sidecar — the resolver that finds `usque`, the compile-time variant table, the rendered
-//! `config.json`, the process and the probe that decides whether traffic is really going through the
-//! tunnel — is W-2, and the `w`/Primary algorithm is W-3 (`ADR-0079`). The split is not arbitrary: the
-//! two halves here are the halves that can be **tested without a network and without a third party's
-//! account**, and the halves that cannot are the ones that will be measured against a real tunnel in
-//! W-2.
+//! **W-1** brought the account file and the registration client. **W-2** brings the sidecar: the
+//! resolver that finds `usque`, the compile-time variant table, the rendered `config.json`, the process
+//! that runs it, and the probe that decides whether traffic is really going through the tunnel. What
+//! remains is W-3 — `WarpService` in the control layer, the `warp_state` table, and the `w`/Primary
+//! algorithm — and W-4/W-5 after that.
 //!
-//! # The two rules this module exists to hold
+//! # The four rules this module exists to hold
 //!
 //! **Secrets live in one file.** [`account::WarpAccount`] is written to exactly one path, at mode
 //! `0600`, and is not in `SQLite`, a backup, an export, an event or an API response (rule §22.11). Its
@@ -19,11 +17,71 @@
 //! **Everything that could carry a secret passes through [`redact::redact`].** One function, four
 //! fixtures, one boundary — handbook §15.2 asks for a rule that is *testable*, and a rule that lives in
 //! review comments is not.
+//!
+//! **The engine's config outlives nothing.** [`spec::write_config`] writes the private key to disk
+//! before the spawn, and [`engine::RunningWarp`] removes it on every exit including the error paths
+//! (handbook §13.4).
+//!
+//! **`Up` is never claimed from a listening port.** [`engine::RunningWarp::wait_ready`] answers
+//! "alive and bound"; [`probe::probe`] answers "tunnelled"; the phase that means `Up` requires both
+//! (rule §22.18, and the same discipline as `ADR-0037`/`0052`).
+//!
+//! # A table that is empty on purpose
+//!
+//! [`variants::VARIANTS`] holds only variants that reported `warp=on` at least once, and none has been
+//! measured — the live registration that would measure it creates a device on a third party's service,
+//! which no iteration here is authorised to do. So it is empty, [`variants::variants_for`] explains that
+//! rather than inventing a default, and a test fails the moment an entry appears without a recorded
+//! measurement. See `ADR-0079` for why a variant is a transport and not a host.
 
 pub mod account;
+pub mod engine;
+pub mod probe;
 pub mod redact;
 pub mod register;
+pub mod resolver;
+pub mod spec;
+pub mod variants;
 
 pub use account::{AccountStore, WarpAccount};
+pub use engine::{RunningWarp, WarpRuntimePaths, sweep_orphans};
+pub use probe::{parse_trace, probe};
 pub use redact::redact;
 pub use register::{RegisterOptions, register};
+pub use resolver::{UsqueInfo, UsqueResolver};
+pub use spec::{WarpLaunch, render};
+pub use variants::{VARIANTS, WarpTransport, WarpVariant, variants_for};
+
+/// Test-only: build a `SecretString` for a fixture account.
+///
+/// A function rather than an import because `SecretString` is `neko_domain`'s, not this module's, and
+/// three test modules each needing a two-line wrapper is a wrapper that eventually gets inlined into
+/// a field assignment and bypasses whatever check it stood for.
+#[cfg(test)]
+fn secret(text: &str) -> neko_domain::SecretString {
+    neko_domain::SecretString::new(text)
+}
+
+/// Test-only: write a stand-in for the `usque` binary and return its path.
+///
+/// Shared because "a fake engine" is needed by the resolver's version parsing, by the engine's
+/// lifecycle tests and by anything added later that has to start a process. It writes a shell (or
+/// batch) script, so it is portable to whatever shell the host has and needs no build step.
+#[cfg(test)]
+fn fake_usque(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+    std::fs::create_dir_all(dir).expect("the fake engine's directory");
+    let path = dir.join(if cfg!(windows) { "usque.cmd" } else { "usque" });
+    let script = if cfg!(windows) {
+        format!("@echo off\r\n{body}\r\n")
+    } else {
+        format!("#!/bin/sh\n{body}\n")
+    };
+    std::fs::write(&path, script).expect("the fake engine");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("the fake engine must be executable");
+    }
+    path
+}

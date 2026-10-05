@@ -42,10 +42,10 @@ stage_target() {
     for name in nekotui nekotuid; do
         cat > "$stage/$name$suffix" <<EOF_BIN
 #!/bin/sh
-printf '$name fake %s sing=%s xray=%s daemon=%s\n' "v$version" "\${NEKOTUI_SING_BOX:-}" "\${NEKOTUI_XRAY:-}" "\${NEKOTUI_DAEMON_EXE:-}"
+printf '$name fake %s sing=%s xray=%s usque=%s daemon=%s\n' "v$version" "\${NEKOTUI_SING_BOX:-}" "\${NEKOTUI_XRAY:-}" "\${NEKOTUI_USQUE:-}" "\${NEKOTUI_DAEMON_EXE:-}"
 EOF_BIN
     done
-    for name in sing-box xray; do
+    for name in sing-box xray usque; do
         cat > "$stage/bin/$name$suffix" <<EOF_BIN
 #!/bin/sh
 printf '$name fake %s\n' "v$version"
@@ -59,7 +59,7 @@ EOF_BIN
         chmod 0755 "$stage/nekotui-win-helper.exe"
     fi
     chmod 0755 "$stage/nekotui$suffix" "$stage/nekotuid$suffix" \
-        "$stage/bin/sing-box$suffix" "$stage/bin/xray$suffix"
+        "$stage/bin/sing-box$suffix" "$stage/bin/xray$suffix" "$stage/bin/usque$suffix"
 
     python3 scripts/archive-release.py "$target" "$work" >/dev/null
 
@@ -111,13 +111,14 @@ NEKOTUI_DOWNLOAD_BASE="file://$mirror_root" \
 sh "$work/install" --force >/dev/null
 
 installed="$smoke_home/app/versions/v$version"
-for file in nekotui nekotuid bin/sing-box bin/xray; do
+for file in nekotui nekotuid bin/sing-box bin/xray bin/usque; do
     [ -x "$installed/$file" ] || { echo "installed bundle is incomplete: $file" >&2; exit 1; }
 done
 [ "$(tr -d '\r\n ' < "$smoke_home/app/current")" = "v$version" ]
 output="$(HOME="$smoke_home" "$smoke_home/bin/nekotui")"
 printf '%s\n' "$output" | grep -Fq "sing=$installed/bin/sing-box"
 printf '%s\n' "$output" | grep -Fq "xray=$installed/bin/xray"
+printf '%s\n' "$output" | grep -Fq "usque=$installed/bin/usque"
 printf '%s\n' "$output" | grep -Fq "daemon=$smoke_home/bin/nekotuid"
 
 echo "release packaging smoke: PASS"

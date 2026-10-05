@@ -903,8 +903,10 @@ def check_architecture_constants() -> None:
         ),
         (
             "packaging refuses incomplete bundles and the smoke cannot destroy a real dist",
-            'REQUIRED_MEMBERS = ("nekotui", "nekotuid", "bin/sing-box", "bin/xray")'
+            'REQUIRED_MEMBERS = ("nekotui", "nekotuid", "bin/sing-box", "bin/xray", "bin/usque")'
             in archive_release
+            and '"bin/usque"' in archive_release
+            and '"bin/usque"' in read("scripts/verify-release-bundle.py")
             and "verify_staging" in archive_release
             and "nekotui-win-helper.exe" in archive_release
             and 'work="$tmp/dist"' in packaging_smoke
@@ -1038,6 +1040,23 @@ def check_dns_subsystem() -> None:
     warp_account = read("crates/neko-runtime/src/warp/account.rs")
     warp_register = read("crates/neko-runtime/src/warp/register.rs")
     warp_redact = read("crates/neko-runtime/src/warp/redact.rs")
+    # W-2 (handbook §18.2): the sidecar half of the subsystem, read for the same reason as the
+    # account half — the invariants below are properties of text (a sweep on an error path, a table
+    # that must stay empty, a member list three scripts have to agree on).
+    warp_variants = read("crates/neko-runtime/src/warp/variants.rs")
+    warp_spec = read("crates/neko-runtime/src/warp/spec.rs")
+    warp_engine = read("crates/neko-runtime/src/warp/engine.rs")
+    warp_probe = read("crates/neko-runtime/src/warp/probe.rs")
+    warp_resolver = read("crates/neko-runtime/src/warp/resolver.rs")
+    archive_release = read("scripts/archive-release.py")
+    verify_release = read("scripts/verify-release-bundle.py")
+    install_sh = read("scripts/install.sh")
+    install_ps1 = read("scripts/install.ps1")
+    run_package = read("scripts/run-package.sh")
+    run_package_ps1 = read("scripts/run-package.ps1")
+    xtask_src = read("tools/xtask/src/main.rs")
+    warp_sources = sorted((ROOT / "crates/neko-runtime/src/warp").glob("*.rs"))
+    store_sources = sorted((ROOT / "crates/neko-store/src").glob("*.rs"))
     tui_input = read("crates/neko-tui/src/input.rs")
     tui_render = read("crates/neko-tui/src/render.rs")
     migrations = read("crates/neko-store/src/migrations.rs")
@@ -1411,6 +1430,92 @@ def check_dns_subsystem() -> None:
             "sec1_der_p256" in warp_register
             and "der_tlv(0xa0, &der_tlv(0x06, &P256_OID))" in warp_register
             and "sec1_matches_go_byte_for_byte" in warp_register,
+        ),
+        # W-2 / handbook §18.2. Four groups, each failing for its own reason: the archive member
+        # three scripts must agree on, the boundary rule over *every* file of the subsystem, the
+        # sidecar's own lifecycle assertions, and the ADRs this handbook's steps introduced.
+        (
+            "the WARP engine ships in the release archive, from the fetch to the installer",
+            # Rule §22.20 and handbook §20.1. One member, five places: `xtask package` stages it,
+            # the archivist and the bundle verifier require it, the installers copy and chmod it, and
+            # `run-package` refuses a bundle without it. A change that drops any one of them produces
+            # an install where `warp up` answers `WarpEngineUnavailable` while the archive still looks
+            # complete to the other four.
+            "let usque = fetch_usque(Some(target)).await?" in xtask_src
+            and '"usque.exe"' in xtask_src
+            and '"bin/usque"' in archive_release
+            and '"bin/usque"' in verify_release
+            and "bin/usque" in install_sh
+            and 'bin\\usque.exe' in install_ps1
+            and "NEKOTUI_USQUE" in install_sh
+            and "NEKOTUI_USQUE" in install_ps1
+            and "bin/usque" in run_package
+            and 'bin\\usque.exe' in run_package_ps1
+            and "NEKOTUI_USQUE" in run_package
+            and "NEKOTUI_USQUE" in run_package_ps1,
+        ),
+        (
+            "no file in the WARP runtime reaches for the store or the control layer (rule §22.14)",
+            # The rule names the directory, not two files of it: a new module under `warp/` that
+            # imported the store to remember a secret would be the exact breach the rule exists to
+            # prevent, and the two-file version of this check would not notice. Both globs are
+            # required to be non-empty so a renamed directory fails instead of passing vacuously.
+            len(warp_sources) >= 9
+            and all(
+                "neko_store" not in p.read_text(encoding="utf-8")
+                and "neko_control" not in p.read_text(encoding="utf-8")
+                for p in warp_sources
+            )
+            # …and the other direction: the store must not name a WARP secret at all, in any file.
+            and len(store_sources) >= 8
+            and all(
+                "private_key" not in p.read_text(encoding="utf-8")
+                and "access_token" not in p.read_text(encoding="utf-8")
+                for p in store_sources
+            ),
+        ),
+        (
+            "the sidecar sweeps its files, refuses a recycled pid and reports an empty table honestly",
+            # The three claims handbook §5 W-2 makes that a compile cannot see: the secret is
+            # removed on the error path (`an_engine_that_exits_during_startup_leaves_nothing_behind`),
+            # a pid whose identity does not match is left alone, and `warp up` with nothing measured
+            # refuses rather than picking a first entry. Each test name is asserted because a deleted
+            # test is otherwise indistinguishable from a passing one.
+            "an_engine_that_exits_during_startup_leaves_nothing_behind" in warp_engine
+            and "a_pid_file_whose_identity_does_not_match_is_left_alone" in warp_engine
+            and "an_orphan_with_our_own_identity_is_terminated" in warp_engine
+            and "a_fake_engine_that_binds_the_port_reaches_ready" in warp_engine
+            and "the_table_holds_only_variants_that_were_measured_and_none_were" in warp_variants
+            and "an_empty_table_is_an_explained_refusal_not_a_silent_first_variant" in warp_variants
+            and "rendering_is_pure" in warp_spec
+            and "the_config_carries_exactly_the_ten_fields_usque_reads" in warp_spec
+            # Readiness is not `Up` (rule §22.18): the engine answers "bound", the probe answers
+            # "tunnelled", and the module docs must keep the two apart.
+            and "readiness is not up" in warp_engine.lower()
+            and "only_on_and_plus_are_a_tunnel" in warp_probe
+            and "a_body_without_a_warp_line_is_an_error_and_not_off" in warp_probe
+            # The search order stops where ADR-0015 decision 7 says it stops: no `PATH` in release.
+            and "ENV_OVERRIDE" in warp_resolver
+            and "release_mode_never_reads_the_environment" in warp_resolver,
+        ),
+        (
+            "ADR-0076 through ADR-0079 exist and carry a status (handbook §18.2)",
+            # A decision that exists only in a report is a decision nothing links to, and an ADR
+            # without a status cannot be cited as accepted by the step that introduced it.
+            all(
+                (path.exists())
+                and (
+                    "Status: Accepted" in path.read_text(encoding="utf-8")
+                    or "**Status:** Accepted" in path.read_text(encoding="utf-8")
+                )
+                for path in (
+                    ROOT / "docs/adr/ADR-0076-one-exit-image-carries-both-engines.md",
+                    ROOT
+                    / "docs/adr/ADR-0077-the-zapret2-strategy-is-an-additive-ir-v2-gated-by-the-pinned-lua-index.md",
+                    ROOT / "docs/adr/ADR-0078-warp-account-is-ten-measured-fields.md",
+                    ROOT / "docs/adr/ADR-0079-warp-variant-is-a-transport-not-a-host.md",
+                )
+            ),
         ),
         (
             "the upstream table is a linted table and not a free list",

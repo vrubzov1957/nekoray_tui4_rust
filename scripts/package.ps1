@@ -7,9 +7,9 @@
     `just` recipes run under is not available (Git Bash / MSYS).
 
     The staged directory carries everything the application needs at runtime: `nekotui.exe`,
-    `nekotuid.exe`, the elevated TUN helper, and the digest-verified sing-box + Xray pair in
-    `bin\`. `xtask` resolves the platform directory name, and this script asserts the resulting
-    bundle is complete before reporting success.
+    `nekotuid.exe`, the elevated TUN helper, and the digest-verified sing-box + Xray + WARP
+    (`usque.exe`) trio in `bin\`. `xtask` resolves the platform directory name, and this script
+    asserts the resulting bundle is complete before reporting success.
 
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
@@ -39,7 +39,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "xtask package failed with exit code $LASTEXITCODE" }
 
     $bundle = Join-Path $root "dist\$platform"
-    foreach ($file in @("nekotui.exe", "nekotuid.exe", "nekotui-win-helper.exe", "bin\sing-box.exe", "bin\xray.exe")) {
+    foreach ($file in @("nekotui.exe", "nekotuid.exe", "nekotui-win-helper.exe", "bin\sing-box.exe", "bin\xray.exe", "bin\usque.exe")) {
         if (-not (Test-Path (Join-Path $bundle $file))) {
             throw "Staging is incomplete: missing $file in $bundle"
         }
