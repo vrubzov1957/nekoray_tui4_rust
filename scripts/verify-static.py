@@ -1267,10 +1267,29 @@ def check_dns_subsystem() -> None:
             and "dns guard --once" in read("packaging/windows/README.md"),
         ),
         (
-            "the schema step is numbered, registered and current",
+            "the DNS journal schema step is numbered and registered",
             "MIGRATION_10" in migrations
-            and "CURRENT_SCHEMA_VERSION: i64 = 10" in migrations
             and (ROOT / "crates/neko-store/migrations/0010_dns_journal.sql").exists(),
+        ),
+        (
+            "the zapret engine-family step is numbered, registered and current",
+            "MIGRATION_11" in migrations
+            and "CURRENT_SCHEMA_VERSION: i64 = 11" in migrations
+            and (ROOT / "crates/neko-store/migrations/0011_zapret_engine_family.sql").exists()
+            and "engine_family" in migrations,
+        ),
+        (
+            "the zapret2 IR v2 types and their validator exist in the domain",
+            "pub enum EngineFamily" in read("crates/neko-domain/src/zapret.rs")
+            and "pub struct Nfqws2Program" in read("crates/neko-domain/src/zapret.rs")
+            and "pub fn validate" in read("crates/neko-domain/src/zapret.rs"),
+        ),
+        (
+            "the nfqws2 compiler checks every Lua name against the embedded index",
+            "ZapretLuaUnknownFunction"
+            in read("crates/neko-runtime/src/zapret/compile_nfqws2.rs")
+            and "lua_compat=" in read("packaging/zapret-pack/lua-index.txt")
+            and (ROOT / "packaging/zapret-pack/lua-index.txt").exists(),
         ),
         (
             "the resolver's vocabulary and its own snapshot exist where the decision says",
@@ -1419,7 +1438,7 @@ def check_dns_subsystem() -> None:
 
     # ── The records ─────────────────────────────────────────────────────────────────────────────
     adr_dir = ROOT / "docs" / "adr"
-    for number in ("0066", "0067", "0068", "0069", "0070", "0071", "0072", "0073", "0074", "0075"):
+    for number in ("0066", "0067", "0068", "0069", "0070", "0071", "0072", "0073", "0074", "0075", "0077"):
         matches = sorted(adr_dir.glob(f"ADR-{number}-*.md"))
         require(
             f"ADR-{number} exists exactly once",

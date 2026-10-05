@@ -116,6 +116,8 @@ pub(crate) fn spec_fixture() -> ZapretStrategySpec {
             source_file: "general (ALT11).bat".into(),
             upstream_tag: "1.10.3".into(),
         },
+        engine: neko_domain::EngineFamily::Nfqws1,
+        nfqws2: None,
         engine_compat: Vec::new(),
         ir_schema_version: neko_domain::IR_SCHEMA_VERSION,
     }

@@ -634,6 +634,7 @@ mod zapret_table_tests {
             tier: CapabilityTier::RawRequired,
             platforms: PlatformMask::ALL,
             active: false,
+            engine: neko_domain::EngineFamily::Nfqws1,
             last_test: outcome,
             last_test_at_ms: outcome.map(|_| 1),
             last_test_degree: degree,

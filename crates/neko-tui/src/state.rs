@@ -2368,6 +2368,7 @@ pub(crate) fn test_zapret_catalog(names: &[(&str, bool)]) -> neko_control::Zapre
                     tier: CapabilityTier::RawRequired,
                     platforms: PlatformMask::ALL,
                     active: *active,
+                    engine: neko_domain::EngineFamily::Nfqws1,
                     last_test: None,
                     last_test_at_ms: None,
                     last_test_degree: None,

@@ -5426,6 +5426,7 @@ mod tests {
                         tier: neko_domain::CapabilityTier::RawRequired,
                         platforms: neko_domain::PlatformMask::ALL,
                         active: false,
+                        engine: neko_domain::EngineFamily::Nfqws1,
                         last_test: None,
                         last_test_at_ms: None,
                         last_test_degree: None,
@@ -5503,6 +5504,7 @@ mod tests {
             tier: neko_domain::CapabilityTier::RawRequired,
             platforms: neko_domain::PlatformMask::ALL,
             active: false,
+            engine: neko_domain::EngineFamily::Nfqws1,
             last_test: Some(neko_domain::TestOutcome::Reachable),
             last_test_at_ms: Some(1_700_000_000_000),
             last_test_degree: Some(neko_domain::ZapretTestDegree {

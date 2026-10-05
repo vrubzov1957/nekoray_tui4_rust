@@ -392,6 +392,9 @@ const fn target_tag(target: CompileTarget) -> [u8; 1] {
     match target {
         CompileTarget::WinwsArgv => *b"w",
         CompileTarget::NfqwsArgv => *b"n",
+        // `2` for the second nfqueue engine; distinct from `n` so a cached z1 artifact is never
+        // mistaken for a z2 one.
+        CompileTarget::Nfqws2Argv => *b"2",
         CompileTarget::ZapretdToml => *b"t",
     }
 }

@@ -15,7 +15,7 @@ use rusqlite::Row;
 ///
 /// `ir_json` and `provenance_json` are absent on purpose: the list path must never materialise the
 /// full strategy, exactly as `SUMMARY_COLUMNS` for servers never selects `spec_json`.
-pub(crate) const ZAPRET_SUMMARY_COLUMNS: &str = "id,group_id,name,tier,platform_mask,active,test_outcome,last_test_at,update_rev,test_answered,test_total,test_clear_groups";
+pub(crate) const ZAPRET_SUMMARY_COLUMNS: &str = "id,group_id,name,tier,platform_mask,active,test_outcome,last_test_at,update_rev,test_answered,test_total,test_clear_groups,engine_family";
 
 /// Lowercased strategy name, the only user-searchable field of a summary row.
 pub(crate) fn search_key(name: &str) -> String {
@@ -40,6 +40,9 @@ pub(crate) fn row_zapret_summary(row: &Row<'_>) -> rusqlite::Result<ZapretStrate
     let answered = u32::try_from(row.get::<_, i64>(9)?).unwrap_or(0);
     let total = u32::try_from(row.get::<_, i64>(10)?).unwrap_or(0);
     let clear_groups_text: String = row.get(11)?;
+    let engine_text: String = row.get(12)?;
+    let engine = engine_family_from_db(&engine_text)
+        .ok_or_else(|| invalid_db("invalid zapret engine family"))?;
     Ok(ZapretStrategySummary {
         id,
         group_id,
@@ -47,6 +50,7 @@ pub(crate) fn row_zapret_summary(row: &Row<'_>) -> rusqlite::Result<ZapretStrate
         tier,
         platforms: PlatformMask::from_bits_truncate(platform_bits),
         active,
+        engine,
         // `test_outcome` is never NULL, but `last_test_at` is: an outcome only counts as an
         // observation once a probe actually ran.
         last_test: last_test_at.map(|_| outcome),
@@ -156,6 +160,22 @@ pub(crate) fn engine_from_db(value: &str) -> Option<RawEngineKind> {
     }
 }
 
+/// The `zapret_strategies.engine_family` column, which is [`EngineFamily::column_value`].
+///
+/// The mapping lives in the domain type and is only *applied* here, so the SQL value and the value a
+/// caller sees cannot drift. The tests below pin the round trip.
+pub(crate) fn engine_family_to_db(engine: neko_domain::EngineFamily) -> &'static str {
+    engine.column_value()
+}
+
+pub(crate) fn engine_family_from_db(value: &str) -> Option<neko_domain::EngineFamily> {
+    match value {
+        "nfqws1" => Some(neko_domain::EngineFamily::Nfqws1),
+        "nfqws2" => Some(neko_domain::EngineFamily::Nfqws2),
+        _ => None,
+    }
+}
+
 pub(crate) fn engine_status_to_db(status: ZapretEngineStatus) -> &'static str {
     match status {
         ZapretEngineStatus::Idle => "idle",
@@ -250,6 +270,24 @@ mod tests {
                 Some(status)
             );
         }
+        for family in [
+            neko_domain::EngineFamily::Nfqws1,
+            neko_domain::EngineFamily::Nfqws2,
+        ] {
+            assert_eq!(
+                engine_family_from_db(engine_family_to_db(family)),
+                Some(family)
+            );
+        }
+        assert_eq!(
+            engine_family_to_db(neko_domain::EngineFamily::Nfqws1),
+            "nfqws1"
+        );
+        assert_eq!(
+            engine_family_to_db(neko_domain::EngineFamily::Nfqws2),
+            "nfqws2"
+        );
+        assert_eq!(engine_family_from_db("nonsense"), None);
         assert_eq!(tier_from_db("nonsense"), None);
         assert_eq!(engine_from_db("nonsense"), None);
     }

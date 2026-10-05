@@ -75,6 +75,7 @@ pub mod assets;
 pub mod capabilities;
 pub mod capture;
 pub mod carrier;
+pub mod compile_nfqws2;
 pub mod compiler;
 // DEPRECATED (ADR-0044): the `zapretd` control-socket client. The macOS daemon path is off the
 // tree's active path; the file sits beside this as `ctl.rs.deprecated` until green, then goes.
@@ -83,6 +84,7 @@ pub mod compiler;
 pub mod engines;
 pub mod exit;
 pub mod host;
+pub mod lua_index;
 pub mod proxy;
 pub mod supervisor;
 pub mod tester;

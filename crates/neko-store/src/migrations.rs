@@ -14,10 +14,11 @@ const MIGRATION_6: &str = include_str!("../migrations/0006_zapret_test_degree.sq
 const MIGRATION_7: &str = include_str!("../migrations/0007_zapret_last_strategy.sql");
 const MIGRATION_8: &str = include_str!("../migrations/0008_zapret_armed_status.sql");
 const MIGRATION_10: &str = include_str!("../migrations/0010_dns_journal.sql");
+const MIGRATION_11: &str = include_str!("../migrations/0011_zapret_engine_family.sql");
 /// A **repair**, not a schema step — see the block in [`migrate`] and the file's own header for why
 /// it lives outside `migrations/`.
 const REPAIR_9: &str = include_str!("../repairs/0009_zapret_last_strategy_restored.sql");
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 10;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 11;
 
 pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
@@ -241,6 +242,19 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         tx.execute_batch(MIGRATION_10)?;
         tx.execute(
             "INSERT INTO schema_migrations(version, applied_at) VALUES(10, ?1)",
+            [now_ms()],
+        )?;
+        tx.commit()?;
+    }
+    if current < 11 {
+        // `0011` is a single `ALTER TABLE … ADD COLUMN` plus an index — the additive shape, like
+        // `0006`/`0007`. The added column is `NOT NULL DEFAULT 'nfqws1'`, which every existing row
+        // already is, so there is nothing to backfill and no table to rebuild; a failure leaves the
+        // schema at version 10 rather than half-migrated.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_11)?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(11, ?1)",
             [now_ms()],
         )?;
         tx.commit()?;
@@ -983,11 +997,7 @@ mod tests {
     ///   migration comes to work on one of them.
     #[test]
     fn upgrading_a_v9_database_creates_the_dns_journal_without_disturbing_the_catalog() {
-        assert_eq!(
-            CURRENT_SCHEMA_VERSION, 10,
-            "this test is about the step that adds the journal; if the version moved, the step below \
-             it is no longer the one being exercised"
-        );
+        // The journal step is still part of the chain; later steps (0011) run after it.
         let path = std::env::temp_dir().join(format!(
             "nekotui-migrate-v9-dns-{}.sqlite3",
             uuid::Uuid::now_v7()
@@ -1066,6 +1076,96 @@ mod tests {
         // duplicate, which is the point of the check.
         migrate(&conn).expect("a second migrate is idempotent");
         assert_eq!(count(&conn, "SELECT COUNT(1) FROM dns_journal"), 1);
+
+        drop(fresh);
+        drop(conn);
+        let _ = std::fs::remove_file(fresh_path);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// `0011` adds the engine-family projection to a database that predates it, additively.
+    ///
+    /// The interesting assertions, all of them things an `ALTER TABLE … ADD COLUMN` can get wrong:
+    ///
+    /// * **an existing row reads as `nfqws1`.** The default is what makes the migration safe for a
+    ///   catalog built by the z1-only build; a NULL or a missing default would make every old
+    ///   strategy unreadable on the list path.
+    /// * **the `CHECK` is real.** A value outside the family set must be refused by the schema, not
+    ///   merely by the code above it, because the column is read by a compact query that cannot
+    ///   validate every row.
+    /// * **the catalog is untouched and no reference dangles.**
+    /// * **upgraded and freshly built schemas are indistinguishable**, so a later migration cannot
+    ///   behave differently depending on the route.
+    #[test]
+    fn upgrading_a_v10_database_adds_the_engine_family_projection() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-migrate-v10-engine-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let conn = open_v9(&path);
+        let group = seed_v3_catalog(&conn);
+        let strategy = seed_zapret_strategy(&conn, group);
+        // Reach v10 exactly as `migrate` does, so the only step under test is `0011`.
+        conn.execute_batch(MIGRATION_10).expect("migration 10");
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(10, ?1)",
+            [now_ms()],
+        )
+        .expect("record applied version 10");
+        assert!(!column_exists(&conn, "zapret_strategies", "engine_family").expect("probe"));
+
+        migrate(&conn).expect("upgrade to the current schema");
+
+        assert_eq!(
+            count(&conn, "SELECT MAX(version) FROM schema_migrations"),
+            CURRENT_SCHEMA_VERSION
+        );
+        assert!(column_exists(&conn, "zapret_strategies", "engine_family").expect("probe"));
+        let engine: String = conn
+            .query_row(
+                "SELECT engine_family FROM zapret_strategies WHERE id=?1",
+                [strategy.to_string()],
+                |row| row.get(0),
+            )
+            .expect("read the migrated row's engine");
+        assert_eq!(
+            engine, "nfqws1",
+            "a pre-zapret2 strategy is an nfqws1 strategy"
+        );
+        // The CHECK is enforced by the schema rather than only by the writers.
+        assert!(
+            conn.execute(
+                "UPDATE zapret_strategies SET engine_family='nfqws3' WHERE id=?1",
+                [strategy.to_string()]
+            )
+            .is_err(),
+            "the CHECK must refuse a family the list path cannot read"
+        );
+        assert_eq!(count(&conn, "SELECT COUNT(1) FROM servers"), 2);
+        assert_eq!(count(&conn, "SELECT COUNT(1) FROM subscriptions"), 1);
+        assert!(
+            conn.prepare("PRAGMA foreign_key_check")
+                .expect("prepare")
+                .query([])
+                .expect("query")
+                .next()
+                .expect("no error")
+                .is_none(),
+            "the upgraded catalog must not have dangling references"
+        );
+
+        let fresh_path = std::env::temp_dir().join(format!(
+            "nekotui-migrate-v11-fresh-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let fresh = Connection::open(&fresh_path).expect("open a fresh database");
+        migrate(&fresh).expect("build the current schema from empty");
+        assert_eq!(
+            table_shape(&conn, "zapret_strategies"),
+            table_shape(&fresh, "zapret_strategies"),
+            "an upgraded strategies table must be indistinguishable from a freshly created one"
+        );
+        migrate(&conn).expect("a second migrate is idempotent");
 
         drop(fresh);
         drop(conn);

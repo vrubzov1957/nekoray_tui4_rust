@@ -1557,13 +1557,13 @@ impl ZapretService {
     ) -> Result<ZapretExitExport, PublicError> {
         let strategy = self.resolve(selector).await?;
         let spec = self.db.zapret_get_spec(strategy.id).await?;
-        let target = exit_target();
+        let target = exit_target_for(&spec);
         let config = compile(&spec, target).map_err(|error| {
             PublicError::new(
-                ErrorCode::ZapretCapabilityUnsupported,
+                error.code,
                 format!(
                     "{} cannot run {:?} in a container",
-                    target.engine().display_name(),
+                    spec.engine.display_name(),
                     strategy.name
                 ),
             )
@@ -2607,6 +2607,17 @@ pub const fn host_engine() -> RawEngineKind {
 /// A named function rather than a literal at the call site so that the decision has one home and the
 /// test that guards it (`the_export_target_is_the_containers_not_the_hosts`) cannot drift from it.
 #[must_use]
+/// The compile target for a strategy: the engine follows the strategy, not the host (handbook X2).
+///
+/// A zapret2 strategy compiles to [`CompileTarget::Nfqws2Argv`] and a zapret one to
+/// [`CompileTarget::NfqwsArgv`]; both run in the same container image, which carries both engines.
+pub fn exit_target_for(spec: &neko_domain::ZapretStrategySpec) -> CompileTarget {
+    match spec.engine {
+        neko_domain::EngineFamily::Nfqws2 => CompileTarget::Nfqws2Argv,
+        neko_domain::EngineFamily::Nfqws1 => CompileTarget::NfqwsArgv,
+    }
+}
+
 pub const fn exit_target() -> CompileTarget {
     CompileTarget::NfqwsArgv
 }
@@ -2625,6 +2636,7 @@ mod tests {
             tier: CapabilityTier::RawRequired,
             platforms: PlatformMask::ALL,
             active: false,
+            engine: neko_domain::EngineFamily::Nfqws1,
             last_test: None,
             last_test_at_ms: None,
             last_test_degree: None,
@@ -2684,6 +2696,43 @@ mod tests {
             exit_target(),
             CompileTarget::host(),
             "the host compiles for its own engine here, which a Linux container cannot run"
+        );
+    }
+
+    /// The exit's compile target follows the **strategy's** engine family, not the host (handbook
+    /// X2): a zapret2 strategy must reach the container as an `nfqws2` argv, and a zapret one as an
+    /// `nfqws` argv, in the same image.
+    #[test]
+    fn the_exit_target_follows_the_strategy_engine() {
+        fn spec(engine: neko_domain::EngineFamily) -> neko_domain::ZapretStrategySpec {
+            let program =
+                (engine == neko_domain::EngineFamily::Nfqws2).then(|| neko_domain::Nfqws2Program {
+                    globals: Vec::new(),
+                    blobs: Vec::new(),
+                    profiles: Vec::new(),
+                });
+            neko_domain::ZapretStrategySpec {
+                id: neko_domain::ZapretStrategyId::new(),
+                name: "s".into(),
+                description: None,
+                window: neko_domain::WindowSpec::default(),
+                profiles: Vec::new(),
+                hostlists: Vec::new(),
+                payloads: Vec::new(),
+                provenance: neko_domain::StrategyProvenance::Manual,
+                engine_compat: Vec::new(),
+                engine,
+                nfqws2: program,
+                ir_schema_version: neko_domain::IR_SCHEMA_VERSION,
+            }
+        }
+        assert_eq!(
+            exit_target_for(&spec(neko_domain::EngineFamily::Nfqws1)),
+            CompileTarget::NfqwsArgv
+        );
+        assert_eq!(
+            exit_target_for(&spec(neko_domain::EngineFamily::Nfqws2)),
+            CompileTarget::Nfqws2Argv
         );
     }
 

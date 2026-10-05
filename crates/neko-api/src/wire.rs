@@ -352,6 +352,7 @@ mod tests {
                     tier: neko_domain::CapabilityTier::RawRequired,
                     platforms: neko_domain::PlatformMask::default(),
                     active: true,
+                    engine: neko_domain::EngineFamily::Nfqws1,
                     last_test: None,
                     last_test_at_ms: None,
                     last_test_degree: None,

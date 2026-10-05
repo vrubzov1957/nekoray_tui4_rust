@@ -341,6 +341,8 @@ mod tests {
                 cutoff: Some("n4".into()),
             }],
             provenance: StrategyProvenance::Imported,
+            engine: neko_domain::EngineFamily::Nfqws1,
+            nfqws2: None,
             ..spec_fixture()
         };
         let decoded = decode(&encode(&spec).expect("encode")).expect("decode");

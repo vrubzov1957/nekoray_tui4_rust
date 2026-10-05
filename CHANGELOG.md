@@ -1,5 +1,49 @@
 # Changelog
 
+## Unreleased — iteration 21
+
+- **the zapret2 vertical's foundation: IR v2, a store projection, and a compiler that refuses what the
+  pinned engine cannot run** (ADR-0077; the zapret2 foundation handbook). This is the first slice of the
+  zapret2 work — `Z2-1` and `Z2-2` of the handbook's bootstrap sequence — and it is deliberately
+  **additive**: nothing about the existing `nfqws`/`winws`/`zapretd` paths changes behaviour.
+  - **a zapret2 strategy is an additive IR v2** (handbook §6.1). `ZapretStrategySpec` gains
+    `engine: EngineFamily` (serde-default `Nfqws1`) and `nfqws2: Option<Nfqws2Program>`; the program is an
+    ordered `--new` chain of profiles whose steps are `--payload`, `--out-range`, `--in-range` and
+    `--lua-desync=<func>[:key[=value]]…`. `IR_SCHEMA_VERSION` is **not** bumped: a spec persisted before
+    this change deserialises as the `nfqws1` strategy it was, and no stored `ir_json` is rewritten. The
+    engine is a property of the strategy, not the machine — there is no global engine switch.
+  - **the engine is a projection column, and the list path never parses the IR** (handbook §8.1).
+    Migration `0011` adds `zapret_strategies.engine_family TEXT NOT NULL DEFAULT 'nfqws1'
+    CHECK(engine_family IN ('nfqws1','nfqws2'))` and an index `(group_id, engine_family, sort_order,
+    id)`. It is a plain `ALTER TABLE … ADD COLUMN`: the table is not rebuilt, foreign-key enforcement is
+    not toggled, and an existing row reads as `nfqws1`. Schema version 10 → 11.
+  - **`validate()` is the structural gate, on the write path** (handbook §6.1 V1–V6). Engine and shape
+    agree in both directions; identifiers are `[A-Za-z0-9_]+`; an argument value carries no whitespace,
+    `:` or `"` (the `argv.txt` word-split and the Lua `:` separator — the same constraint z1 already
+    lives under); blob names are unique; the `blob`/`pattern`/`seqovl_pattern` arguments resolve to a
+    declared blob or a `0x…` literal; and `--out-range`/`--in-range` match the manual's grammar.
+  - **the compiler checks every Lua name against the pinned index** (handbook §9.2, decision Z9).
+    `nfqws2 --dry-run` does **not** validate `--lua-desync` names, so a typo is an engine that starts,
+    binds the queue and desynchronises nothing. `packaging/zapret-pack/lua-index.txt` is generated from
+    the **pinned** zapret2 Lua (235 functions across six modules, `lua_compat=6`), committed, and embedded
+    in the binary; the compiler adds `--lua-init` for `lib` and `antidpi` always and for `auto`/`obfs`
+    only when used, in the fixed order upstream requires. A name absent from the index is
+    `ErrorCode::ZapretLuaUnknownFunction` — its own code and its own hint — and a name from the `tests`/
+    `pcap` debug modules is a plain refusal.
+  - **the compile target follows the strategy, and one place writes the `engine` file.** `compile()`
+    refuses a z2 strategy for any non-`Nfqws2Argv` target and a z1 strategy for `Nfqws2Argv`; `exit::plan`
+    takes its target from the compiled config; and `exit::write` writes an `engine` file (`nfqws` or
+    `nfqws2`, no newline) for **every** exit, z1 included, so the container has one format to read.
+    `neko-control::zapret::exit_target_for(spec)` is the one place the choice is made from the strategy.
+  - **what is checked, and what is not.** `cargo check --workspace` (excluding the pre-existing
+    macOS-only `nekotui-win-helper`) is clean; the affected crates' tests pass (domain 52, store 29,
+    runtime 188 in `zapret::`, import/control/api/tui green); `cargo fmt` clean; clippy reports no new
+    warning on the added lines; `python3 scripts/verify-static.py` is 136 passed / 1 failed, the one
+    failure being the pre-existing environment check that names `dist/` and `target/`. **Not done in this
+    slice:** the container image does not yet install `nfqws2`/`lua/` (handbook `Z2-0`, ADR-0076, still
+    open), the preset parser and pack (`Z2-3`), and the UI badge/filter (`Z2-4`). The WARP vertical is
+    untouched and is the next iteration.
+
 ## Unreleased — iteration 20
 
 - **a bonus DNS subsystem, and nothing else touched** (ADR-0066, ADR-0067, ADR-0068, ADR-0069,

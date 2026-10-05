@@ -48,6 +48,9 @@ pub enum ErrorCode {
     /// refused rather than emitting an artifact that silently means something else (handbook §11.2,
     /// which names this failure mode `IncompatibleField`).
     ZapretIncompatibleField,
+    /// A `nfqws2` strategy names a Lua function that is not in the pinned zapret2 index (handbook
+    /// §6.3 X3, §9.2 rule 4). Without the index the engine would start and silently do nothing.
+    ZapretLuaUnknownFunction,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

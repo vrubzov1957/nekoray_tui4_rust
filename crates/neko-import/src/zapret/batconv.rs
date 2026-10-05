@@ -1394,6 +1394,8 @@ fn project(
             source_file: options.source_file.to_owned(),
             upstream_tag: options.upstream_tag.to_owned(),
         },
+        engine: neko_domain::EngineFamily::Nfqws1,
+        nfqws2: None,
         engine_compat: Vec::new(),
         ir_schema_version: IR_SCHEMA_VERSION,
     };

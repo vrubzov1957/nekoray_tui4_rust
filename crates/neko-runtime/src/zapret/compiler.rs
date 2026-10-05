@@ -100,6 +100,10 @@ pub enum CompileTarget {
     /// Linux: `nfqws`, argv-shaped. The capture window is an nftables rule the supervisor installs,
     /// so it is deliberately absent from the argv — see [`CompiledArgv`].
     NfqwsArgv,
+    /// Linux container: `nfqws2`, argv-shaped (handbook §9). A Lua program rather than a `Technique`
+    /// list, and like [`Self::NfqwsArgv`] its capture window travels in the nftables rule, not the
+    /// argv.
+    Nfqws2Argv,
     /// macOS: a `zapretd` strategy TOML document.
     ZapretdToml,
 }
@@ -145,7 +149,10 @@ impl CompileTarget {
     pub const fn engine(self) -> RawEngineKind {
         match self {
             Self::WinwsArgv => RawEngineKind::Winws,
-            Self::NfqwsArgv => RawEngineKind::Nfqws,
+            // `nfqws` and `nfqws2` are both the Linux raw tier; `RawEngineKind` names the tier, not
+            // the handler binary, so both map here. The engine a container exit starts is chosen
+            // from the strategy's `EngineFamily` (handbook decision X2), not from this method.
+            Self::NfqwsArgv | Self::Nfqws2Argv => RawEngineKind::Nfqws,
             Self::ZapretdToml => RawEngineKind::Zapretd,
         }
     }
@@ -153,7 +160,13 @@ impl CompileTarget {
     /// `true` when the target is fed a command line rather than a document.
     #[must_use]
     pub const fn is_argv(self) -> bool {
-        matches!(self, Self::WinwsArgv | Self::NfqwsArgv)
+        matches!(self, Self::WinwsArgv | Self::NfqwsArgv | Self::Nfqws2Argv)
+    }
+
+    /// `true` when the target runs the nfqueue engine (either family).
+    #[must_use]
+    pub const fn is_nfqueue(self) -> bool {
+        matches!(self, Self::NfqwsArgv | Self::Nfqws2Argv)
     }
 }
 
@@ -193,6 +206,13 @@ pub struct CompileError {
     /// only case being a TOML document that will not serialise, which would mean a mirror below has
     /// become unserialisable. Kept separate so the caller can answer `500` rather than `422`.
     pub internal: Option<String>,
+    /// The wire error code the caller should report.
+    ///
+    /// Always [`ErrorCode::ZapretIncompatibleField`] except for a `nfqws2` strategy naming a Lua
+    /// function the pinned index does not hold, which is [`ErrorCode::ZapretLuaUnknownFunction`]
+    /// (handbook §6.3 X3) — a distinct hint (`run nekotui doctor`, rebuild the image) rather than
+    /// the generic "this engine cannot express that".
+    pub code: ErrorCode,
 }
 
 impl CompileError {
@@ -202,6 +222,17 @@ impl CompileError {
         Self {
             incompatible,
             internal: None,
+            code: ErrorCode::ZapretIncompatibleField,
+        }
+    }
+
+    /// A refusal caused by the input with a specific wire code.
+    #[must_use]
+    fn refused_as(code: ErrorCode, incompatible: Vec<IncompatibleField>) -> Self {
+        Self {
+            incompatible,
+            internal: None,
+            code,
         }
     }
 
@@ -210,6 +241,7 @@ impl CompileError {
         Self {
             incompatible: Vec::new(),
             internal: Some(detail.into()),
+            code: ErrorCode::Internal,
         }
     }
 
@@ -255,7 +287,7 @@ impl From<CompileError> for PublicError {
             .collect::<Vec<_>>()
             .join("; ");
         Self::new(
-            ErrorCode::ZapretIncompatibleField,
+            error.code,
             format!(
                 "this strategy cannot be expressed for the selected engine: {} field(s)",
                 error.incompatible.len()
@@ -429,8 +461,57 @@ pub fn compile(
     spec: &ZapretStrategySpec,
     target: CompileTarget,
 ) -> Result<CompiledZapretConfig, CompileError> {
+    // The engine is a property of the strategy, and the two families are not interchangeable: a z1
+    // strategy cannot be handed a Lua program it does not have, and a z2 strategy cannot be handed a
+    // `Technique` list it does not have. Refusing here, once, keeps the two backends from having to
+    // defend against each other's specs (handbook §9.1).
+    match (spec.engine, target) {
+        (neko_domain::EngineFamily::Nfqws2, CompileTarget::Nfqws2Argv) => {}
+        (neko_domain::EngineFamily::Nfqws1, CompileTarget::Nfqws2Argv) => {
+            return Err(CompileError::refused(vec![IncompatibleField {
+                profile: spec.name.clone(),
+                op: String::new(),
+                reason: "a zapret (nfqws1) strategy cannot be compiled as an nfqws2 program"
+                    .to_owned(),
+            }]));
+        }
+        (neko_domain::EngineFamily::Nfqws2, other) => {
+            return Err(CompileError::refused(vec![IncompatibleField {
+                profile: spec.name.clone(),
+                op: String::new(),
+                reason: format!(
+                    "a zapret2 (nfqws2) strategy does not compile for {other:?}; it runs only in \
+                     the container exit"
+                ),
+            }]));
+        }
+        (neko_domain::EngineFamily::Nfqws1, _) => {}
+    }
     let mut report = Report::default();
     let payload = match target {
+        CompileTarget::Nfqws2Argv => {
+            let argv = crate::zapret::compile_nfqws2::compile(
+                spec,
+                crate::zapret::lua_index::LuaIndex::embedded(),
+                &mut report,
+            );
+            if !report.fatal.is_empty() {
+                return Err(CompileError::refused_as(
+                    report.code.unwrap_or(ErrorCode::ZapretIncompatibleField),
+                    report.fatal,
+                ));
+            }
+            CompiledZapretConfig::Argv(CompiledArgv {
+                target,
+                argv,
+                window: spec.window.clone(),
+                assets: crate::zapret::referenced_assets(spec)
+                    .into_iter()
+                    .cloned()
+                    .collect(),
+                dropped: report.dropped,
+            })
+        }
         CompileTarget::ZapretdToml => {
             let file = compile_toml(spec, &mut report);
             if !report.fatal.is_empty() {
@@ -605,17 +686,19 @@ fn rebase_fake(root: &Path, value: &str) -> String {
 /// `fatal` makes [`compile`] fail; `dropped` rides along with a usable configuration. Keeping them
 /// apart is what lets a target be "narrower than the IR" without being "unable to run it".
 #[derive(Debug, Default)]
-struct Report {
-    fatal: Vec<IncompatibleField>,
-    dropped: Vec<IncompatibleField>,
+pub(super) struct Report {
+    pub(super) fatal: Vec<IncompatibleField>,
+    pub(super) dropped: Vec<IncompatibleField>,
+    /// The wire code to report when `fatal` is non-empty; `None` means `ZapretIncompatibleField`.
+    pub(super) code: Option<ErrorCode>,
 }
 
 impl Report {
-    fn fatal(&mut self, field: IncompatibleField) {
+    pub(super) fn fatal(&mut self, field: IncompatibleField) {
         self.fatal.push(field);
     }
 
-    fn drop_field(&mut self, field: IncompatibleField) {
+    pub(super) fn drop_field(&mut self, field: IncompatibleField) {
         self.dropped.push(field);
     }
 }
@@ -631,15 +714,24 @@ struct Refused;
 
 /// Where a field sits, so a report can point at it instead of at the whole strategy.
 #[derive(Debug, Clone, Copy)]
-struct ProfileAt<'a> {
+pub(super) struct ProfileAt<'a> {
     strategy: &'a str,
     index: usize,
     name: &'a str,
 }
 
-impl ProfileAt<'_> {
+impl<'a> ProfileAt<'a> {
+    /// Locate a field in `strategy`'s profile `index`.
+    pub(super) fn new(strategy: &'a str, index: usize, name: &'a str) -> Self {
+        Self {
+            strategy,
+            index,
+            name,
+        }
+    }
+
     /// A field-level report. `op` is empty for a profile-level field.
-    fn field(&self, op: &str, reason: impl Into<String>) -> IncompatibleField {
+    pub(super) fn field(&self, op: &str, reason: impl Into<String>) -> IncompatibleField {
         IncompatibleField {
             profile: format!("{} / profile {} ({})", self.strategy, self.index, self.name),
             op: op.to_owned(),
@@ -647,11 +739,11 @@ impl ProfileAt<'_> {
         }
     }
 
-    fn fatal(&self, report: &mut Report, op: &str, reason: impl Into<String>) {
+    pub(super) fn fatal(&self, report: &mut Report, op: &str, reason: impl Into<String>) {
         report.fatal(self.field(op, reason));
     }
 
-    fn drop_field(&self, report: &mut Report, op: &str, reason: impl Into<String>) {
+    pub(super) fn drop_field(&self, report: &mut Report, op: &str, reason: impl Into<String>) {
         report.drop_field(self.field(op, reason));
     }
 }
@@ -1280,7 +1372,11 @@ fn compile_argv(
 ) -> Vec<OsString> {
     let window = match target {
         CompileTarget::WinwsArgv => CaptureWindow::Windivert,
-        CompileTarget::NfqwsArgv | CompileTarget::ZapretdToml => CaptureWindow::Nfqueue,
+        // `Nfqws2Argv` never reaches this function (its arm dispatches to `compile_nfqws2`), but the
+        // match over `CompileTarget` is exhaustive and an nfqueue answer is the correct reading of it.
+        CompileTarget::NfqwsArgv | CompileTarget::Nfqws2Argv | CompileTarget::ZapretdToml => {
+            CaptureWindow::Nfqueue
+        }
     };
 
     let mut argv = Vec::new();
@@ -1342,13 +1438,18 @@ fn emit_profile(
 /// The IR models exactly that with its single [`Proto`], so the two map onto each other without a
 /// translation table — and `Proto::Any` emits neither flag, which leaves both filter lists empty and
 /// makes `port_filters_in_range` return `true` for every port.
-fn emit_filter(
+/// Emit a profile's [`FilterSet`] as engine flags and return the flag names emitted.
+///
+/// Shared by both argv backends (`nfqws` and `nfqws2`, handbook §9.2 rule 3): the filter surface is
+/// identical between them, and a second copy would be free to drift. The returned names let the z1
+/// backend keep its collision check without this function knowing about [`ProfileArgv`].
+pub(super) fn filter_flags(
     argv: &mut Vec<OsString>,
     filter: &FilterSet,
     at: ProfileAt<'_>,
     report: &mut Report,
-    flags: &mut ProfileArgv,
-) {
+) -> Vec<&'static str> {
+    let mut flags = Vec::new();
     match (filter.proto, filter.ports.is_empty()) {
         (Proto::Tcp, empty) => {
             let value = if empty {
@@ -1357,7 +1458,7 @@ fn emit_filter(
                 port_csv(&filter.ports)
             };
             push_value(argv, "--filter-tcp", &value);
-            flags.note("--filter-tcp");
+            flags.push("--filter-tcp");
         }
         (Proto::Udp, empty) => {
             let value = if empty {
@@ -1366,7 +1467,7 @@ fn emit_filter(
                 port_csv(&filter.ports)
             };
             push_value(argv, "--filter-udp", &value);
-            flags.note("--filter-udp");
+            flags.push("--filter-udp");
         }
         // Both filter lists stay empty: every port of both transports matches.
         (Proto::Any, true) => {}
@@ -1385,44 +1486,63 @@ fn emit_filter(
 
     if let Some(l3) = &filter.l3 {
         push_value(argv, "--filter-l3", l3);
-        flags.note("--filter-l3");
+        flags.push("--filter-l3");
     }
     if !filter.l7.is_empty() {
         push_value(argv, "--filter-l7", &filter.l7.join(","));
-        flags.note("--filter-l7");
+        flags.push("--filter-l7");
     }
-    emit_assets(argv, "--hostlist", &filter.hostlist, flags);
+    push_assets(argv, "--hostlist", &filter.hostlist, &mut flags);
     if !filter.hostlist_domains.is_empty() {
         push_value(
             argv,
             "--hostlist-domains",
             &filter.hostlist_domains.join(","),
         );
-        flags.note("--hostlist-domains");
+        flags.push("--hostlist-domains");
     }
-    emit_assets(argv, "--hostlist-exclude", &filter.hostlist_exclude, flags);
+    push_assets(
+        argv,
+        "--hostlist-exclude",
+        &filter.hostlist_exclude,
+        &mut flags,
+    );
     if !filter.hostlist_exclude_domains.is_empty() {
         push_value(
             argv,
             "--hostlist-exclude-domains",
             &filter.hostlist_exclude_domains.join(","),
         );
-        flags.note("--hostlist-exclude-domains");
+        flags.push("--hostlist-exclude-domains");
     }
-    emit_assets(argv, "--ipset", &filter.ipset, flags);
-    emit_assets(argv, "--ipset-exclude", &filter.ipset_exclude, flags);
+    push_assets(argv, "--ipset", &filter.ipset, &mut flags);
+    push_assets(argv, "--ipset-exclude", &filter.ipset_exclude, &mut flags);
+    flags
+}
+
+/// Emit a z1 profile's [`FilterSet`] into `flags`, recording the flag names for its collision check.
+fn emit_filter(
+    argv: &mut Vec<OsString>,
+    filter: &FilterSet,
+    at: ProfileAt<'_>,
+    report: &mut Report,
+    flags: &mut ProfileArgv,
+) {
+    for flag in filter_flags(argv, filter, at, report) {
+        flags.note(flag);
+    }
 }
 
 /// A repeatable file-list flag: the engine takes one `--hostlist=`/`--ipset=` per file.
-fn emit_assets(
+fn push_assets(
     argv: &mut Vec<OsString>,
     flag: &'static str,
     assets: &[AssetRef],
-    flags: &mut ProfileArgv,
+    flags: &mut Vec<&'static str>,
 ) {
     for asset in assets {
         push_value(argv, flag, &asset.name);
-        flags.note(flag);
+        flags.push(flag);
     }
 }
 
@@ -2023,6 +2143,9 @@ fn asset_names(assets: &[AssetRef]) -> Vec<String> {
 fn source_of(spec: &ZapretStrategySpec) -> Option<String> {
     match &spec.provenance {
         StrategyProvenance::BatConvert { source_file, .. } => Some(source_file.clone()),
+        // A pack row names its origin as `zapretgui@<commit>`, which is the closest thing a
+        // pack-installed strategy has to a source file — it is where the preset came from.
+        StrategyProvenance::Pack { source, .. } => Some(source.clone()),
         StrategyProvenance::Manual | StrategyProvenance::Imported => None,
     }
 }
@@ -2336,6 +2459,8 @@ mod tests {
             hostlists: Vec::new(),
             payloads: Vec::new(),
             provenance: StrategyProvenance::Manual,
+            engine: neko_domain::EngineFamily::Nfqws1,
+            nfqws2: None,
             engine_compat: Vec::new(),
             ir_schema_version: 1,
         }

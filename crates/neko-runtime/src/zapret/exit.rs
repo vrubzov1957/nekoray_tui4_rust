@@ -108,6 +108,14 @@ pub const RULE_FILE: &str = "rule.nft";
 /// [`ARGV_FILE`].
 pub const SINGBOX_FILE: &str = "singbox.json";
 
+/// The file naming which engine the entrypoint must start (handbook §9.3).
+///
+/// Written for **every** exit, z1 included (`nfqws`), so the entrypoint has one format to read and
+/// an older container image that does not know this file still starts `nfqws` by default. It is
+/// deliberately tiny and newline-free: the entrypoint reads it with `cat`, and a newline would come
+/// back as part of the shell word.
+pub const ENGINE_FILE: &str = "engine";
+
 /// The subdirectory holding the materialised assets, which the container mounts as the engine's
 /// working directory.
 pub const ASSETS_DIR: &str = "assets";
@@ -232,6 +240,13 @@ impl ZapretExitRole {
 
 /// The label carrying the queue the exit's rule feeds.
 pub const LABEL_QUEUE: &str = "nekotui.zapret.queue";
+
+/// The label carrying which engine family a running exit executes (`nfqws`/`nfqws2`, handbook §9.3).
+///
+/// A label rather than a host-side field for the same reason [`LABEL_LAN`] is: the container is the
+/// state, so the engine a running exit uses survives a restart and cannot drift from the bundle it
+/// was started from.
+pub const LABEL_ENGINE: &str = "dev.nekotui.zapret.engine";
 
 /// The label that marks a container as ours.
 ///
@@ -471,10 +486,22 @@ impl ExitPlan {
         &self.dropped
     }
 
-    /// The target this plan was built for, which is always [`CompileTarget::NfqwsArgv`].
+    /// The target this plan was built for — [`CompileTarget::NfqwsArgv`] for a z1 strategy or
+    /// [`CompileTarget::Nfqws2Argv`] for a zapret2 one (handbook §9.3).
     #[must_use]
     pub const fn target(&self) -> CompileTarget {
         self.target
+    }
+
+    /// The engine binary the entrypoint must start, as [`ENGINE_FILE`] spells it.
+    #[must_use]
+    pub const fn engine_name(&self) -> &'static str {
+        match self.target {
+            CompileTarget::Nfqws2Argv => "nfqws2",
+            // `plan` refuses every non-nfqueue target before constructing a plan, so this is the
+            // answer the entrypoint wants for anything that can get here.
+            _ => "nfqws",
+        }
     }
 }
 
@@ -494,6 +521,8 @@ pub struct ExitBundle {
     /// The asset names materialised into [`Self::assets_dir`], in the order the strategy references
     /// them.
     pub assets: Vec<String>,
+    /// The `engine` file naming the binary the entrypoint starts.
+    pub engine: PathBuf,
 }
 
 impl ExitBundle {
@@ -526,9 +555,7 @@ pub fn argv_with_queue(
     queue: u16,
 ) -> Result<Vec<OsString>, PublicError> {
     let strategy = match config {
-        CompiledZapretConfig::Argv(compiled) if compiled.target == CompileTarget::NfqwsArgv => {
-            &compiled.argv
-        }
+        CompiledZapretConfig::Argv(compiled) if compiled.target.is_nfqueue() => &compiled.argv,
         other => {
             return Err(PublicError::new(
                 ErrorCode::InvalidArgument,
@@ -555,7 +582,9 @@ pub fn argv_with_queue(
 pub fn plan(config: &CompiledZapretConfig, queue: u16) -> Result<ExitPlan, PublicError> {
     let argv = argv_with_queue(config, queue)?;
     Ok(ExitPlan {
-        target: CompileTarget::NfqwsArgv,
+        // The engine follows the strategy, not the host (handbook X2): a z1 spec plans an `nfqws`
+        // exit, a z2 spec an `nfqws2` one.
+        target: config.target(),
         queue,
         argv,
         rule: capture::ruleset(queue, config.window().unwrap_or(&Default::default())),
@@ -600,6 +629,7 @@ pub fn write(
     let argv_path = dir.join(ARGV_FILE);
     let rule_path = dir.join(RULE_FILE);
     let singbox_path = dir.join(SINGBOX_FILE);
+    let engine_path = dir.join(ENGINE_FILE);
 
     check_tokens(plan.argv())?;
 
@@ -621,6 +651,11 @@ pub fn write(
             &error,
         )
     })?;
+
+    // Which engine the entrypoint starts. No trailing newline: the entrypoint reads it with `cat`
+    // and a newline would become part of the shell word.
+    fs::write(&engine_path, plan.engine_name())
+        .map_err(|error| io_error("cannot write the exit's engine name", &engine_path, &error))?;
 
     let rule = match plan.rule() {
         Some(batch) => {
@@ -649,6 +684,7 @@ pub fn write(
             .into_iter()
             .map(str::to_owned)
             .collect(),
+        engine: engine_path,
     })
 }
 
@@ -858,6 +894,12 @@ mod tests {
             "--qnum=200\n--filter-tcp=443\n--hostlist=list-general.txt\n"
         );
         assert_eq!(bundle.tokens(), 3);
+        // The engine file is written for z1 too, so the container has one format to read.
+        assert_eq!(
+            fs::read_to_string(&bundle.engine).expect("read the engine file"),
+            "nfqws"
+        );
+        assert_eq!(plan.engine_name(), "nfqws");
         let rule = bundle.rule.expect("a rule");
         assert!(
             fs::read_to_string(rule)
@@ -868,6 +910,76 @@ mod tests {
         assert_eq!(
             fs::read_to_string(bundle.assets_dir.join("list-general.txt")).expect("read the asset"),
             "1.2.3.4\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_zapret2_plan_names_nfqws2_in_the_engine_file() {
+        use neko_domain::{
+            EngineFamily, FilterSet, Nfqws2Call, Nfqws2Profile, Nfqws2Program, Nfqws2Step, Proto,
+            ZapretStrategyId, ZapretStrategySpec,
+        };
+        let spec = ZapretStrategySpec {
+            id: ZapretStrategyId::new(),
+            name: "flowseal-z2".to_owned(),
+            description: None,
+            window: window(&["443"], &[]),
+            profiles: Vec::new(),
+            hostlists: Vec::new(),
+            payloads: Vec::new(),
+            provenance: neko_domain::StrategyProvenance::Manual,
+            engine_compat: Vec::new(),
+            engine: EngineFamily::Nfqws2,
+            nfqws2: Some(Nfqws2Program {
+                globals: Vec::new(),
+                blobs: Vec::new(),
+                profiles: vec![Nfqws2Profile {
+                    name: "tcp443".to_owned(),
+                    filter: FilterSet {
+                        proto: Proto::Tcp,
+                        ports: vec![neko_domain::PortSpec::new("443").expect("port")],
+                        l3: None,
+                        l7: Vec::new(),
+                        hostlist: Vec::new(),
+                        hostlist_exclude: Vec::new(),
+                        hostlist_domains: Vec::new(),
+                        hostlist_exclude_domains: Vec::new(),
+                        ipset: Vec::new(),
+                        ipset_exclude: Vec::new(),
+                    },
+                    steps: vec![Nfqws2Step::Desync {
+                        call: Nfqws2Call {
+                            func: "multisplit".to_owned(),
+                            args: Vec::new(),
+                        },
+                    }],
+                }],
+            }),
+            ir_schema_version: neko_domain::IR_SCHEMA_VERSION,
+        };
+        let config =
+            crate::zapret::compile(&spec, CompileTarget::Nfqws2Argv).expect("compile the z2 spec");
+        let plan = plan(&config, 200).expect("a plan");
+        assert_eq!(plan.target(), CompileTarget::Nfqws2Argv);
+        assert_eq!(plan.engine_name(), "nfqws2");
+        // `--qnum` precedes the strategy's own tokens — the `--qnum`-first contract.
+        assert_eq!(
+            plan.argv()[0].to_string_lossy(),
+            "--qnum=200",
+            "the queue flag is added in exactly one place"
+        );
+        assert!(
+            plan.argv()
+                .iter()
+                .any(|token| token.to_string_lossy() == "--lua-desync=multisplit"),
+            "the compiled program is the strategy's argv"
+        );
+        let dir = temp_dir("engine-z2");
+        let bundle = write(&plan, &network(), &dir, &dir.join("exit")).expect("a bundle");
+        assert_eq!(
+            fs::read_to_string(&bundle.engine).expect("read the engine file"),
+            "nfqws2"
         );
         let _ = fs::remove_dir_all(&dir);
     }

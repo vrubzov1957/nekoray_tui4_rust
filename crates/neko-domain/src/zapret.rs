@@ -43,6 +43,289 @@ use thiserror::Error;
 pub const IR_SCHEMA_VERSION: u32 = 1;
 
 // ---------------------------------------------------------------------------------------------
+// Engine family (zapret2 foundation)
+// ---------------------------------------------------------------------------------------------
+
+/// Which engine family executes a strategy.
+///
+/// The engine is a property of the **strategy**, not of the machine (handbook §2.3 X2): an exit __TEXT__ running a strategy
+/// whose `engine` is [`EngineFamily::Nfqws2`] starts `nfqws2`, and one running an [`EngineFamily::Nfqws1`]
+/// strategy starts `nfqws`. There is no global engine switch.
+///
+/// The variant is additive in the JSON: a spec persisted before this field existed carries no
+/// `engine` key and deserialises as [`EngineFamily::Nfqws1`], which is exactly what it was
+/// (`IR_SCHEMA_VERSION` is deliberately unchanged, handbook §6.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineFamily {
+    /// The original zapret engine: `nfqws` on Linux, `winws` on Windows.
+    #[default]
+    Nfqws1,
+    /// The Lua-scripted zapret2 engine: `nfqws2`.
+    Nfqws2,
+}
+
+impl EngineFamily {
+    /// The engine's name as the diagnostics and the container's `engine` file spell it.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Nfqws1 => "nfqws",
+            Self::Nfqws2 => "nfqws2",
+        }
+    }
+
+    /// The badge the strategy list shows in the strategy column (`1`/`2`).
+    #[must_use]
+    pub const fn badge(self) -> char {
+        match self {
+            Self::Nfqws1 => '1',
+            Self::Nfqws2 => '2',
+        }
+    }
+
+    /// The value stored in the `zapret_strategies.engine_family` column.
+    #[must_use]
+    pub const fn column_value(self) -> &'static str {
+        match self {
+            Self::Nfqws1 => "nfqws1",
+            Self::Nfqws2 => "nfqws2",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// zapret2 program (IR v2)
+// ---------------------------------------------------------------------------------------------
+
+/// A global flag accepted at the top of a `nfqws2` command line.
+///
+/// A closed enum rather than a free string, because the pack builder has to reject any global it
+/// does not recognise (handbook §6.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Nfqws2GlobalKey {
+    /// `--ctrack-disable`.
+    CtrackDisable,
+    /// `--ipcache-lifetime`.
+    IpcacheLifetime,
+    /// `--ipcache-hostname`.
+    IpcacheHostname,
+}
+
+/// One global flag and its value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Nfqws2Global {
+    pub key: Nfqws2GlobalKey,
+    pub value: String,
+}
+
+/// Where a named `nfqws2` blob comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Nfqws2BlobSource {
+    /// Content-addressed bytes, materialised under `AssetRef::name` next to the argv (decision Z7).
+    Asset { asset: AssetRef },
+    /// Literal bytes spelled `0x…` (up to 64 bytes).
+    Hex { hex: String },
+}
+
+/// A named blob declared once and referenced by name from `--lua-desync` arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Nfqws2Blob {
+    pub name: String,
+    pub source: Nfqws2BlobSource,
+}
+
+/// One argument of a `--lua-desync` call: `key` or `key=value`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Nfqws2Arg {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+/// A single `--lua-desync=func[:k[=v]]…` call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Nfqws2Call {
+    pub func: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<Nfqws2Arg>,
+}
+
+/// One ordered token of a `nfqws2` profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+pub enum Nfqws2Step {
+    /// `--payload=a,b` — strings, not a closed enum, for forward compatibility.
+    Payload { types: Vec<String> },
+    /// `--out-range=` — an opaque token validated against the manual's grammar (V6).
+    OutRange { range: String },
+    /// `--in-range=` — an opaque token; only the literal `x` survives the MVP direction gate (G3).
+    InRange { range: String },
+    /// `--lua-desync=<call>`.
+    Desync { call: Nfqws2Call },
+}
+
+/// One `--new`-separated profile of a `nfqws2` program.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Nfqws2Profile {
+    /// `--name=`.
+    pub name: String,
+    /// Reuses the z1 [`FilterSet`] unchanged.
+    pub filter: FilterSet,
+    /// Ordered steps; the order is the order the source wrote them in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<Nfqws2Step>,
+}
+
+/// A whole `nfqws2` program: globals, blobs and an ordered `--new` chain of profiles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Nfqws2Program {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub globals: Vec<Nfqws2Global>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blobs: Vec<Nfqws2Blob>,
+    /// Order is the order of the `--new` chain.
+    pub profiles: Vec<Nfqws2Profile>,
+}
+
+/// Argument keys whose value is a blob name or a `0x…` literal (V5).
+///
+/// The parser and the pack builder both need this set, so it lives with the type rather than in
+/// either consumer, where a second copy could drift.
+pub const BLOB_ARG_KEYS: &[&str] = &["blob", "pattern", "seqovl_pattern"];
+
+/// Validation rule identifiers, named so a caller can point at the rule rather than at a sentence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrategyRule {
+    /// V1: engine and shape agree.
+    EngineShape,
+    /// V2: identifiers are `[A-Za-z0-9_]+`.
+    Identifier,
+    /// V3: argument values carry no whitespace, `:` or `"`.
+    ArgumentValue,
+    /// V4: blob names are unique.
+    BlobUnique,
+    /// V5: blob-referencing arguments resolve to a declared blob or `0x…`.
+    BlobReference,
+    /// V6: `--out-range`/`--in-range` match the manual's grammar.
+    RangeGrammar,
+}
+
+impl StrategyRule {
+    /// The rule's number as the handbook spells it (`V1`…`V8`).
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::EngineShape => "V1",
+            Self::Identifier => "V2",
+            Self::ArgumentValue => "V3",
+            Self::BlobUnique => "V4",
+            Self::BlobReference => "V5",
+            Self::RangeGrammar => "V6",
+        }
+    }
+
+    /// A short human name for the rule.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::EngineShape => "engine/shape",
+            Self::Identifier => "identifier",
+            Self::ArgumentValue => "argument value",
+            Self::BlobUnique => "blob uniqueness",
+            Self::BlobReference => "blob reference",
+            Self::RangeGrammar => "range grammar",
+        }
+    }
+}
+
+impl std::fmt::Display for StrategyRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// A rejected strategy, with the rule that rejected it and a human-readable reason.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("strategy violates {} ({}): {}", .rule, .rule.id(), .reason)]
+pub struct SpecInvalid {
+    pub rule: StrategyRule,
+    pub reason: String,
+}
+
+/// `true` when `value` is a non-empty `[A-Za-z0-9_]+` identifier (V2).
+#[must_use]
+pub fn is_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// `true` when `value` is a `0x…` literal of at most 64 bytes (V5).
+#[must_use]
+pub fn is_hex_bytes(value: &str) -> bool {
+    let Some(digits) = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+    else {
+        return false;
+    };
+    !digits.is_empty() && digits.len() <= 128 && digits.chars().all(|ch| ch.is_ascii_hexdigit())
+}
+
+/// `true` when `value` matches zapret2's `--out-range`/`--in-range` grammar (V6).
+///
+/// The manual spells it `[(n|a|d|s|p)<int>](-|<)[(n|a|d|s|p)<int>]`, plus the standalone literals `a`
+/// and `x`. A side may be empty (`-d10`, `d1-`), the separator may be `-` or `<`, and the unsigned
+/// integer may be absent (`d`).
+#[must_use]
+pub fn is_range_token(value: &str) -> bool {
+    let value = value.trim();
+    if value == "a" || value == "x" {
+        return true;
+    }
+    if value.is_empty() {
+        return false;
+    }
+    let (left, right) = if let Some((left, right)) = value.split_once('<') {
+        (left, Some(right))
+    } else if let Some(index) = value.find('-') {
+        (&value[..index], Some(&value[index + 1..]))
+    } else {
+        (value, None)
+    };
+    if left.is_empty() && right.is_none() {
+        return false;
+    }
+    if !left.is_empty() && !is_range_side(left) {
+        return false;
+    }
+    match right {
+        None => true,
+        Some(side) => side.is_empty() || is_range_side(side),
+    }
+}
+
+/// One side of a range token: a direction letter (`n`/`a`/`d`/`s`/`p`) and optional digits.
+fn is_range_side(side: &str) -> bool {
+    let mut chars = side.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !matches!(first, 'n' | 'a' | 'd' | 's' | 'p') {
+        return false;
+    }
+    let digits = &side[first.len_utf8()..];
+    if digits.is_empty() {
+        return true;
+    }
+    digits.chars().all(|ch| ch.is_ascii_digit())
+}
+
+// ---------------------------------------------------------------------------------------------
 // Capability model
 // ---------------------------------------------------------------------------------------------
 
@@ -754,6 +1037,22 @@ pub enum StrategyProvenance {
     Manual,
     /// Brought in as a `zapret://` link or a folder import.
     Imported,
+    /// Arrived in a pack built by `xtask zapret-pack` (handbook §6.1, §10.5).
+    ///
+    /// `slug` is the pack-unique identity an install reconciles against, so re-installing a newer
+    /// pack replaces the row rather than duplicating it. `superseded` marks a row the pack still
+    /// ships but no longer curates; the install path keeps it so a user's existing selection does
+    /// not vanish.
+    Pack {
+        pack_id: String,
+        slug: String,
+        /// `"zapretgui@<commit>"`.
+        source: String,
+        /// `"MIT"` for the pinned corpus.
+        license: String,
+        #[serde(default)]
+        superseded: bool,
+    },
 }
 
 /// The neutral strategy IR (handbook §6.3).
@@ -775,14 +1074,26 @@ pub struct ZapretStrategySpec {
     pub provenance: StrategyProvenance,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub engine_compat: Vec<EngineCompat>,
+    /// Which engine family executes this strategy (handbook §6.1, decision X2).
+    ///
+    /// Absent in every spec persisted before zapret2 existed; it then defaults to
+    /// [`EngineFamily::Nfqws1`], which is what those specs were.
+    #[serde(default)]
+    pub engine: EngineFamily,
+    /// The `nfqws2` program, present exactly when `engine` is [`EngineFamily::Nfqws2`] (V1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nfqws2: Option<Nfqws2Program>,
     pub ir_schema_version: u32,
 }
 
 impl ZapretStrategySpec {
     /// Capability tier implied by the technique set (handbook §6.4).
+    ///
+    /// An `nfqws2` strategy is always [`CapabilityTier::RawRequired`] (V8): it is a Lua program over
+    /// the raw queue, and the degraded proxy transport cannot run one.
     #[must_use]
     pub fn capability_tier(&self) -> CapabilityTier {
-        if self.needs_raw_tier() {
+        if self.engine == EngineFamily::Nfqws2 || self.needs_raw_tier() {
             CapabilityTier::RawRequired
         } else {
             CapabilityTier::RawSupported
@@ -798,6 +1109,11 @@ impl ZapretStrategySpec {
     /// manipulation, an unknown technique or whole-protocol matching.
     #[must_use]
     pub fn derived_platforms(&self) -> PlatformMask {
+        // An `nfqws2` strategy runs only in the Linux container exit (V8): zapret2 supports no
+        // macOS host engine and `winws2` is an explicit non-goal, so the mask is Linux alone.
+        if self.engine == EngineFamily::Nfqws2 {
+            return PlatformMask::LINUX;
+        }
         let base = PlatformMask::WINDOWS
             .union(PlatformMask::LINUX)
             .union(PlatformMask::MACOS_DIVERT);
@@ -806,6 +1122,162 @@ impl ZapretStrategySpec {
         } else {
             base
         }
+    }
+
+    /// Check every structural invariant the handbook fixes (§6.1, rules V1–V6).
+    ///
+    /// V7 (a non-empty window) is deliberately **not** checked here: an empty window is a legitimate
+    /// degraded strategy for the runtime, and only the pack builder refuses it (handbook §10.3 G4).
+    /// V8 is carried by [`Self::capability_tier`]/[`Self::derived_platforms`] rather than as a
+    /// rejection, because it is a derived answer rather than a malformed input.
+    ///
+    /// Called on the store write path and by the pack builder, so a malformed spec is refused before
+    /// it can be persisted or shipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first violated rule, named by [`SpecInvalid::rule`].
+    pub fn validate(&self) -> Result<(), SpecInvalid> {
+        let nfqws2 = self.nfqws2.as_ref();
+        // V1: engine and shape agree, in both directions.
+        match (self.engine, nfqws2) {
+            (EngineFamily::Nfqws2, Some(_)) if self.profiles.is_empty() => {}
+            (EngineFamily::Nfqws2, _) => {
+                return Err(SpecInvalid {
+                    rule: StrategyRule::EngineShape,
+                    reason:
+                        "engine is nfqws2, so `nfqws2` must be set and `profiles` must be empty"
+                            .to_owned(),
+                });
+            }
+            (EngineFamily::Nfqws1, None) => {}
+            (EngineFamily::Nfqws1, Some(_)) => {
+                return Err(SpecInvalid {
+                    rule: StrategyRule::EngineShape,
+                    reason: "engine is nfqws1, so `nfqws2` must be absent".to_owned(),
+                });
+            }
+        }
+        if let Some(program) = nfqws2 {
+            Self::validate_nfqws2(program)?;
+        }
+        Ok(())
+    }
+
+    fn validate_nfqws2(program: &Nfqws2Program) -> Result<(), SpecInvalid> {
+        let mut blob_names: Vec<&str> = Vec::with_capacity(program.blobs.len());
+        for blob in &program.blobs {
+            if !is_identifier(&blob.name) {
+                return Err(SpecInvalid {
+                    rule: StrategyRule::Identifier,
+                    reason: format!("blob name {:?} is not [A-Za-z0-9_]+", blob.name),
+                });
+            }
+            match &blob.source {
+                Nfqws2BlobSource::Hex { hex } if !is_hex_bytes(hex) => {
+                    return Err(SpecInvalid {
+                        rule: StrategyRule::BlobReference,
+                        reason: format!(
+                            "blob {:?} hex value {hex:?} is not a 0x… literal",
+                            blob.name
+                        ),
+                    });
+                }
+                _ => {}
+            }
+            blob_names.push(&blob.name);
+        }
+        // V4: unique blob names.
+        let mut seen = std::collections::BTreeSet::new();
+        for name in &blob_names {
+            if !seen.insert(*name) {
+                return Err(SpecInvalid {
+                    rule: StrategyRule::BlobUnique,
+                    reason: format!("blob name {name:?} is declared twice"),
+                });
+            }
+        }
+        for profile in &program.profiles {
+            if profile.name.is_empty() {
+                return Err(SpecInvalid {
+                    rule: StrategyRule::Identifier,
+                    reason: "a profile name is empty".to_owned(),
+                });
+            }
+            for step in &profile.steps {
+                match step {
+                    Nfqws2Step::Payload { types } => {
+                        if types.is_empty() {
+                            return Err(SpecInvalid {
+                                rule: StrategyRule::Identifier,
+                                reason: "a payload step lists no types".to_owned(),
+                            });
+                        }
+                    }
+                    Nfqws2Step::OutRange { range } | Nfqws2Step::InRange { range } => {
+                        // V6: the manual's grammar, or the literals `a`/`x`.
+                        if !is_range_token(range) {
+                            return Err(SpecInvalid {
+                                rule: StrategyRule::RangeGrammar,
+                                reason: format!("range token {range:?} is not valid"),
+                            });
+                        }
+                    }
+                    Nfqws2Step::Desync { call } => {
+                        if !is_identifier(&call.func) {
+                            return Err(SpecInvalid {
+                                rule: StrategyRule::Identifier,
+                                reason: format!(
+                                    "lua function {:?} is not [A-Za-z0-9_]+",
+                                    call.func
+                                ),
+                            });
+                        }
+                        for arg in &call.args {
+                            if !is_identifier(&arg.key) {
+                                return Err(SpecInvalid {
+                                    rule: StrategyRule::Identifier,
+                                    reason: format!(
+                                        "argument key {:?} is not [A-Za-z0-9_]+",
+                                        arg.key
+                                    ),
+                                });
+                            }
+                            if let Some(value) = &arg.value {
+                                // V3: what `argv.txt` and the Lua `:` separator can carry.
+                                if value.is_empty()
+                                    || value.chars().any(char::is_whitespace)
+                                    || value.contains(':')
+                                    || value.contains('"')
+                                {
+                                    return Err(SpecInvalid {
+                                        rule: StrategyRule::ArgumentValue,
+                                        reason: format!(
+                                            "argument value {value:?} may not be empty or contain whitespace, a colon or a double quote"
+                                        ),
+                                    });
+                                }
+                            }
+                            // V5: blob-referencing keys resolve to a declared blob or `0x…`.
+                            if BLOB_ARG_KEYS.contains(&arg.key.as_str()) {
+                                let value = arg.value.as_deref().unwrap_or("");
+                                let resolves = is_hex_bytes(value) || blob_names.contains(&value);
+                                if !resolves {
+                                    return Err(SpecInvalid {
+                                        rule: StrategyRule::BlobReference,
+                                        reason: format!(
+                                            "argument {:?} references unknown blob {value:?}",
+                                            arg.key
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `true` when at least one profile needs a raw-tier engine.
@@ -839,6 +1311,9 @@ pub struct ZapretStrategySummary {
     pub platforms: PlatformMask,
     /// Whether this strategy is the one currently active on this machine.
     pub active: bool,
+    /// Which engine family executes this strategy; drives the `1`/`2` badge and the engine filter.
+    #[serde(default)]
+    pub engine: EngineFamily,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_test: Option<TestOutcome>,
     /// When [`Self::last_test`] was observed, in Unix milliseconds.
@@ -1205,6 +1680,8 @@ mod tests {
                 source_file: "general (ALT11).bat".into(),
                 upstream_tag: "1.10.3".into(),
             },
+            engine: EngineFamily::Nfqws1,
+            nfqws2: None,
             engine_compat: vec![
                 EngineCompat {
                     engine: RawEngineKind::Winws,
@@ -1514,6 +1991,7 @@ mod tests {
             tier: CapabilityTier::RawRequired,
             platforms: PlatformMask::ALL,
             active: false,
+            engine: EngineFamily::Nfqws1,
             last_test: None,
             last_test_at_ms: None,
             last_test_degree: None,
@@ -1552,5 +2030,186 @@ mod tests {
                 serde_json::from_str(&encoded).expect("deserialize provenance");
             assert_eq!(provenance, decoded);
         }
+    }
+
+    fn z2_call(func: &str, args: &[(&str, Option<&str>)]) -> Nfqws2Call {
+        Nfqws2Call {
+            func: func.to_owned(),
+            args: args
+                .iter()
+                .map(|(key, value)| Nfqws2Arg {
+                    key: (*key).to_owned(),
+                    value: value.map(str::to_owned),
+                })
+                .collect(),
+        }
+    }
+
+    fn z2_spec(program: Nfqws2Program) -> ZapretStrategySpec {
+        ZapretStrategySpec {
+            id: ZapretStrategyId::new(),
+            name: "flowseal-z2".into(),
+            description: None,
+            window: WindowSpec::default(),
+            profiles: Vec::new(),
+            hostlists: Vec::new(),
+            payloads: Vec::new(),
+            provenance: StrategyProvenance::Pack {
+                pack_id: "2026.10.1".into(),
+                slug: "flowseal-z2-alt".into(),
+                source: "zapretgui@abc123".into(),
+                license: "MIT".into(),
+                superseded: false,
+            },
+            engine_compat: Vec::new(),
+            engine: EngineFamily::Nfqws2,
+            nfqws2: Some(program),
+            ir_schema_version: IR_SCHEMA_VERSION,
+        }
+    }
+
+    /// A spec persisted before zapret2 has no `engine`/`nfqws2` keys, and must deserialise as the
+    /// z1 strategy it was (handbook §6.1, `IR_SCHEMA_VERSION` unchanged).
+    #[test]
+    fn an_old_spec_round_trips_as_nfqws1() {
+        let mut value = serde_json::to_value(full_spec()).expect("serialize");
+        let object = value.as_object_mut().expect("an object");
+        object.remove("engine");
+        object.remove("nfqws2");
+        let decoded: ZapretStrategySpec =
+            serde_json::from_value(value).expect("deserialize without the new fields");
+        assert_eq!(decoded.engine, EngineFamily::Nfqws1);
+        assert!(decoded.nfqws2.is_none());
+    }
+
+    #[test]
+    fn engine_badges_and_platforms_follow_the_family() {
+        assert_eq!(EngineFamily::Nfqws1.badge(), '1');
+        assert_eq!(EngineFamily::Nfqws2.badge(), '2');
+        assert_eq!(EngineFamily::Nfqws2.column_value(), "nfqws2");
+        let spec = z2_spec(Nfqws2Program {
+            globals: Vec::new(),
+            blobs: Vec::new(),
+            profiles: vec![Nfqws2Profile {
+                name: "p".into(),
+                filter: FilterSet {
+                    proto: Proto::Tcp,
+                    ports: vec![port("443")],
+                    l3: None,
+                    l7: Vec::new(),
+                    hostlist: Vec::new(),
+                    hostlist_exclude: Vec::new(),
+                    hostlist_domains: Vec::new(),
+                    hostlist_exclude_domains: Vec::new(),
+                    ipset: Vec::new(),
+                    ipset_exclude: Vec::new(),
+                },
+                steps: vec![Nfqws2Step::Desync {
+                    call: z2_call("multisplit", &[]),
+                }],
+            }],
+        });
+        assert!(spec.validate().is_ok());
+        assert_eq!(spec.capability_tier(), CapabilityTier::RawRequired);
+        assert_eq!(spec.derived_platforms(), PlatformMask::LINUX);
+    }
+
+    #[test]
+    fn validate_refuses_each_shape_the_compiler_must_not_see() {
+        let program = || Nfqws2Program {
+            globals: Vec::new(),
+            blobs: Vec::new(),
+            profiles: vec![Nfqws2Profile {
+                name: "p".into(),
+                filter: FilterSet {
+                    proto: Proto::Tcp,
+                    ports: vec![port("443")],
+                    l3: None,
+                    l7: Vec::new(),
+                    hostlist: Vec::new(),
+                    hostlist_exclude: Vec::new(),
+                    hostlist_domains: Vec::new(),
+                    hostlist_exclude_domains: Vec::new(),
+                    ipset: Vec::new(),
+                    ipset_exclude: Vec::new(),
+                },
+                steps: vec![Nfqws2Step::Desync {
+                    call: z2_call("multisplit", &[]),
+                }],
+            }],
+        };
+
+        // V1: engine is nfqws2 but no program.
+        let mut spec = z2_spec(program());
+        spec.nfqws2 = None;
+        assert_eq!(spec.validate().unwrap_err().rule, StrategyRule::EngineShape);
+
+        // V1: engine is nfqws1 but a program is present.
+        let mut spec = z2_spec(program());
+        spec.engine = EngineFamily::Nfqws1;
+        assert_eq!(spec.validate().unwrap_err().rule, StrategyRule::EngineShape);
+
+        // V3: an argument value with a colon.
+        let mut program_v3 = program();
+        program_v3.profiles[0].steps = vec![Nfqws2Step::Desync {
+            call: z2_call("multisplit", &[("pos", Some("1:2"))]),
+        }];
+        assert_eq!(
+            z2_spec(program_v3).validate().unwrap_err().rule,
+            StrategyRule::ArgumentValue
+        );
+
+        // V4: duplicate blob names.
+        let mut program_v4 = program();
+        program_v4.blobs = vec![
+            Nfqws2Blob {
+                name: "b".into(),
+                source: Nfqws2BlobSource::Hex { hex: "0x00".into() },
+            },
+            Nfqws2Blob {
+                name: "b".into(),
+                source: Nfqws2BlobSource::Hex { hex: "0x01".into() },
+            },
+        ];
+        assert_eq!(
+            z2_spec(program_v4).validate().unwrap_err().rule,
+            StrategyRule::BlobUnique
+        );
+
+        // V5: `blob` names an undeclared blob.
+        let mut program_v5 = program();
+        program_v5.profiles[0].steps = vec![Nfqws2Step::Desync {
+            call: z2_call("fake", &[("blob", Some("missing"))]),
+        }];
+        assert_eq!(
+            z2_spec(program_v5).validate().unwrap_err().rule,
+            StrategyRule::BlobReference
+        );
+
+        // V6: `--out-range` outside the manual's grammar.
+        let mut program_v6 = program();
+        program_v6.profiles[0].steps = vec![Nfqws2Step::OutRange {
+            range: "nonsense".into(),
+        }];
+        assert_eq!(
+            z2_spec(program_v6).validate().unwrap_err().rule,
+            StrategyRule::RangeGrammar
+        );
+        // …and the valid spellings are accepted.
+        for range in ["a", "x", "d1", "-d10", "d1-", "d5<d25", "n1-n3"] {
+            assert!(is_range_token(range), "{range} should be accepted");
+        }
+        for range in ["", "q1", "1-2", "d1-d2-d3"] {
+            assert!(!is_range_token(range), "{range} should be refused");
+        }
+    }
+
+    #[test]
+    fn hex_bytes_are_bounded_and_typed() {
+        assert!(is_hex_bytes("0x00"));
+        assert!(is_hex_bytes("0Xff"));
+        assert!(!is_hex_bytes("0x"));
+        assert!(!is_hex_bytes("00"));
+        assert!(!is_hex_bytes(&format!("0x{}", "a".repeat(130))));
     }
 }

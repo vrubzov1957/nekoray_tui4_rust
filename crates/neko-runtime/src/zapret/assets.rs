@@ -352,6 +352,8 @@ mod tests {
             hostlists: Vec::new(),
             payloads: Vec::new(),
             provenance: StrategyProvenance::Manual,
+            engine: neko_domain::EngineFamily::Nfqws1,
+            nfqws2: None,
             engine_compat: Vec::new(),
             ir_schema_version: neko_domain::zapret::IR_SCHEMA_VERSION,
         }

@@ -13,8 +13,8 @@ use crate::{
     },
     zapret::{
         ZAPRET_SUMMARY_COLUMNS, asset_kind_to_db, asset_source_to_db, clear_groups_to_db,
-        engine_status_to_db, engine_to_db, row_engine_state, row_zapret_summary,
-        search_key as zapret_search_key, test_outcome_to_db, tier_to_db,
+        engine_family_to_db, engine_status_to_db, engine_to_db, row_engine_state,
+        row_zapret_summary, search_key as zapret_search_key, test_outcome_to_db, tier_to_db,
     },
 };
 use neko_domain::{
@@ -3625,7 +3625,7 @@ fn zapret_insert(
             let stored_json = spec_json(&stored)?;
             tx.execute(
                 "UPDATE zapret_strategies SET ir_json=?1,provenance_json=?2,tier=?3,platform_mask=?4,\
-                 ir_schema_version=?5,search_key=?6,\
+                 ir_schema_version=?5,search_key=?6,engine_family=?10,\
                  test_outcome=CASE WHEN ?7 THEN 'unknown' ELSE test_outcome END,\
                  last_test_at=CASE WHEN ?7 THEN NULL ELSE last_test_at END,\
                  update_rev=update_rev+1,updated_at=?8 WHERE id=?9",
@@ -3638,7 +3638,8 @@ fn zapret_insert(
                     zapret_search_key(name),
                     strategy_changed,
                     now,
-                    id.to_string()
+                    id.to_string(),
+                    engine_family_to_db(stored.engine)
                 ],
             )
             .map_err(db_error)?;
@@ -3653,7 +3654,7 @@ fn zapret_insert(
                 )
                 .map_err(db_error)?;
             tx.execute(
-                "INSERT INTO zapret_strategies(id,group_id,name,tier,platform_mask,active,test_outcome,last_test_at,sort_order,search_key,update_rev,ir_schema_version,ir_json,provenance_json,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,0,'unknown',NULL,?6,?7,1,?8,?9,?10,?11,?11)",
+                "INSERT INTO zapret_strategies(id,group_id,name,tier,platform_mask,active,test_outcome,last_test_at,sort_order,search_key,update_rev,ir_schema_version,engine_family,ir_json,provenance_json,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,0,'unknown',NULL,?6,?7,1,?8,?9,?10,?11,?12,?12)",
                 params![
                     spec.id.to_string(),
                     group_id.to_string(),
@@ -3663,6 +3664,7 @@ fn zapret_insert(
                     next_sort,
                     zapret_search_key(name),
                     i64::from(spec.ir_schema_version),
+                    engine_family_to_db(spec.engine),
                     ir_json,
                     provenance_json,
                     now
@@ -4380,9 +4382,104 @@ mod tests {
                 source_file: "general (ALT11).bat".into(),
                 upstream_tag: "1.10.3".into(),
             },
+            engine: neko_domain::EngineFamily::Nfqws1,
+            nfqws2: None,
             engine_compat: Vec::new(),
             ir_schema_version: neko_domain::IR_SCHEMA_VERSION,
         }
+    }
+
+    /// A zapret2 strategy stored in the same group reads back with its engine family, without the
+    /// list path ever materialising `ir_json` (handbook §8.1 rule 2).
+    #[tokio::test]
+    async fn a_zapret2_strategy_projects_its_engine_family() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-zapret2-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let group = db
+            .create_group("Zapret Strategies".into(), GroupKind::Zapret, None)
+            .await
+            .expect("create zapret group");
+
+        let spec = neko_domain::ZapretStrategySpec {
+            id: ZapretStrategyId::new(),
+            name: "general ALT".into(),
+            description: None,
+            window: neko_domain::WindowSpec {
+                tcp: vec![neko_domain::PortSpec::new("443").expect("port")],
+                udp: Vec::new(),
+            },
+            profiles: Vec::new(),
+            hostlists: Vec::new(),
+            payloads: Vec::new(),
+            provenance: neko_domain::StrategyProvenance::Pack {
+                pack_id: "2026.10.1".into(),
+                slug: "flowseal-z2-alt".into(),
+                source: "zapretgui@abc123".into(),
+                license: "MIT".into(),
+                superseded: false,
+            },
+            engine_compat: Vec::new(),
+            engine: neko_domain::EngineFamily::Nfqws2,
+            nfqws2: Some(neko_domain::Nfqws2Program {
+                globals: Vec::new(),
+                blobs: Vec::new(),
+                profiles: vec![neko_domain::Nfqws2Profile {
+                    name: "tcp443".into(),
+                    filter: neko_domain::FilterSet {
+                        proto: neko_domain::Proto::Tcp,
+                        ports: vec![neko_domain::PortSpec::new("443").expect("port")],
+                        l3: None,
+                        l7: Vec::new(),
+                        hostlist: Vec::new(),
+                        hostlist_exclude: Vec::new(),
+                        hostlist_domains: Vec::new(),
+                        hostlist_exclude_domains: Vec::new(),
+                        ipset: Vec::new(),
+                        ipset_exclude: Vec::new(),
+                    },
+                    steps: vec![neko_domain::Nfqws2Step::Desync {
+                        call: neko_domain::Nfqws2Call {
+                            func: "multisplit".into(),
+                            args: Vec::new(),
+                        },
+                    }],
+                }],
+            }),
+            ir_schema_version: neko_domain::IR_SCHEMA_VERSION,
+        };
+        let id = spec.id;
+        db.zapret_insert(group.id, spec.clone(), spec.provenance.clone())
+            .await
+            .expect("insert z2 strategy");
+
+        let summaries = db
+            .zapret_list_summaries(group.id)
+            .await
+            .expect("list summaries");
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].engine, neko_domain::EngineFamily::Nfqws2);
+        assert_eq!(summaries[0].platforms, neko_domain::PlatformMask::LINUX);
+        assert_eq!(
+            db.zapret_get_spec(id).await.expect("get spec"),
+            spec,
+            "the full IR round-trips byte-for-byte"
+        );
+
+        // Re-inserting the same strategy keeps the row and its engine family.
+        let replaced = db
+            .zapret_insert(group.id, spec.clone(), spec.provenance.clone())
+            .await
+            .expect("replace z2 strategy");
+        assert!(replaced.replaced);
+        assert_eq!(
+            db.zapret_list_summaries(group.id).await.expect("rows")[0].engine,
+            neko_domain::EngineFamily::Nfqws2
+        );
+        drop(db);
+        let _ = std::fs::remove_file(path);
     }
 
     /// The Z0 exit criterion, verbatim: create a `GroupKind::Zapret` group, insert a
@@ -4433,6 +4530,7 @@ mod tests {
                 .union(neko_domain::PlatformMask::MACOS_DIVERT)
         );
         assert!(!summary.active);
+        assert_eq!(summary.engine, neko_domain::EngineFamily::Nfqws1);
         // No probe has run yet, so there is no observation to report.
         assert_eq!(summary.last_test, None);
         assert_eq!(summary.update_rev, 1);
