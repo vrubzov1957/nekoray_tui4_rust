@@ -283,7 +283,7 @@ mod tests {
                             types: vec!["tls_client_hello".to_owned()],
                         },
                         Nfqws2Step::OutRange {
-                            range: "d1".to_owned(),
+                            range: "d1-d3".to_owned(),
                         },
                         Nfqws2Step::Desync {
                             call: call(
@@ -317,7 +317,7 @@ mod tests {
                 "--name=tcp443",
                 "--filter-tcp=443",
                 "--payload=tls_client_hello",
-                "--out-range=d1",
+                "--out-range=d1-d3",
                 "--lua-desync=multisplit:pos=1,midsld:seqovl=1:tcp_md5",
                 "--new",
                 "--name=udp443",

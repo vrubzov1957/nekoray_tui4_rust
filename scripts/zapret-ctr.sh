@@ -946,14 +946,29 @@ cmd_repair() {
 # replace the first — the symptom would be the host tier's Linux/ Darwin binaries being exchanged.
 # `NEKOTUI_TOOLS_DIR` moves the cache and its stamp together, which is why the two caches cannot be
 # mistaken for one another.
+#
+# Both engine families are fetched, not one. `nfqws2` and the `lua/` directory it loads are one unit
+# (ADR-0076): the engine resolves every `--lua-desync` name against those modules at start and does
+# not complain when a name is missing, so a binary from one release with Lua from another is an
+# engine that starts and desynchronises nothing. Fetching family 2 is therefore not optional for a
+# user who only runs z1 — it is what makes the image able to answer a z2 exit at all, and the image
+# is shared by every exit on the machine.
 fetch_engines() {
     target=$1
     say "fetching the Linux engines for $target"
     NEKOTUI_TOOLS_DIR="$tools" cargo run -p xtask --locked -q -- zapret-engine --target "$target"
+    NEKOTUI_TOOLS_DIR="$tools" cargo run -p xtask --locked -q -- zapret-engine --family 2 --target "$target"
     NEKOTUI_TOOLS_DIR="$tools" cargo run -p xtask --locked -q -- sing-box --target "$target"
-    for binary in nfqws sing-box; do
+    zapret2_lua_compat=$(cargo run -p xtask --locked -q -- zapret-lua-index --compat-only | tail -1)
+    for binary in nfqws nfqws2 sing-box; do
         [ -x "$tools/bin/$binary" ] || die "$tools/bin/$binary was not fetched"
     done
+    [ -d "$tools/zapret2/lua" ] || die "$tools/zapret2/lua was not fetched"
+    # Six modules, and the count is asserted rather than globbed: an empty directory would otherwise
+    # stage a context the Dockerfile accepts and the engine cannot use, because the compiler's
+    # `--lua-init` paths would name files that are not there.
+    lua_modules=$(find "$tools/zapret2/lua" -name '*.lua' | wc -l | tr -d ' ')
+    [ "$lua_modules" = 6 ] || die "$tools/zapret2/lua holds $lua_modules modules, expected 6"
 }
 
 digest_of() {
@@ -962,6 +977,58 @@ digest_of() {
     else
         shasum -a 256 "$1" | cut -d' ' -f1
     fi
+}
+
+# One digest standing for the whole `lua/` directory, over the files in sorted name order.
+#
+# It is part of the image cache key because the alternative is the failure ADR-0076 decision 3 names:
+# a cache keyed on the engine digest alone would happily reuse an image whose Lua no longer matches
+# the index this product's compiler was built against, and the engine would run the new Lua against
+# the old index without ever saying so. Sorted because an unsorted walk would make the key depend on
+# the filesystem's idea of directory order, which differs between a macOS host and a Windows one for
+# no reason a user could see.
+digest_of_lua_dir() {
+    dir=$1
+    if command -v sha256sum >/dev/null 2>&1; then
+        find "$dir" -name '*.lua' -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -d' ' -f1
+    else
+        find "$dir" -name '*.lua' -type f | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256 | cut -d' ' -f1
+    fi
+}
+
+# Run the image's zapret2 engine and require the banner to report the pinned `lua_compat`.
+#
+# This is the one check that can only happen **here**: `nfqws2` is a Linux binary, so `xtask` on a
+# macOS or Windows host verifies digests but cannot run it. Inside the image the platform is Linux by
+# construction, so the banner is readable, and the number it prints is what ties the Lua the image
+# carries to the Lua the product's compiler was built against (ADR-0076 decision 5).
+#
+# It is a build-time gate rather than a doctor's: an image whose engine disagrees with its own pin is
+# not worth having, and the failure is legible at build time rather than at 2 a.m. in an exit.
+verify_engine_banner() {
+    image=$1
+    banner=$("$runtime" run --rm --entrypoint /opt/zapret2/nfqws2 "$image" --version 2>&1 | head -3)
+    case "$banner" in
+        *lua_compat_ver\ *) ;;
+        *)
+            say "         the engine printed no banner: ${banner:-<nothing>}"
+            return 1
+            ;;
+    esac
+    case "$banner" in
+        *"lua_compat_ver $zapret2_lua_compat"*)
+            ok "zapret2 engine banner confirms lua_compat $zapret2_lua_compat"
+            ;;
+        *)
+            say "         the engine reports a different Lua level than upstream/zapret2.toml pins:"
+            say "         image: $(printf '%s' "$banner" | tr -d '\n')"
+            say "         pinned: lua_compat=$zapret2_lua_compat"
+            say "         every --lua-desync name this product compiled would resolve against a"
+            say "         different Lua, silently. Rebuild after 'just zapret-ctr-setup'."
+            return 1
+            ;;
+    esac
+    return 0
 }
 
 cmd_build() {
@@ -973,8 +1040,10 @@ cmd_build() {
     fetch_engines "$target"
 
     nfqws_digest=$(digest_of "$tools/bin/nfqws")
+    nfqws2_digest=$(digest_of "$tools/bin/nfqws2")
     sing_box_digest=$(digest_of "$tools/bin/sing-box")
-    stamp="$target $nfqws_digest $sing_box_digest"
+    zapret2_lua_digest=$(digest_of_lua_dir "$tools/zapret2/lua")
+    stamp="$target $nfqws_digest $nfqws2_digest $sing_box_digest $zapret2_lua_digest"
 
     if [ -f "$state/image.stamp" ] && [ "$(cat "$state/image.stamp")" = "$stamp" ] \
         && "$runtime" image inspect "$image" >/dev/null 2>&1; then
@@ -1018,18 +1087,30 @@ Run 'zapret-ctr-repair' for what was found and what could not be fixed, or 'zapr
 
     say "staging the build context in $context"
     rm -rf "$context"
-    mkdir -p "$context/bin"
+    mkdir -p "$context/bin" "$context/zapret2"
     cp packaging/zapret-ctr/Dockerfile packaging/zapret-ctr/entrypoint.sh "$context/"
     cp "$tools/bin/nfqws" "$tools/bin/sing-box" "$context/bin/"
+    # The zapret2 engine and its Lua travel together, and land at the paths
+    # `neko-runtime::zapret::lua_index::CONTAINER_LUA_DIR` names in every compiled argv.
+    cp "$tools/bin/nfqws2" "$context/zapret2/nfqws2"
+    cp -R "$tools/zapret2/lua" "$context/zapret2/lua"
 
     arch=${target%%-*}
     say "building $image for linux/$arch"
     # The platform is passed explicitly so the build cannot silently pick the daemon's default and
     # produce an image the carrier cannot run. The two labels are the §4.2 digest stamp: without them
     # "the container is running a different engine than the host compiled for" is undebuggable.
+    #
+    # The `zapret2` and `lua_compat` labels are what make a running z2 exit checkable from the host:
+    # `nekotui doctor` compares the image's `lua_compat` against `upstream/zapret2.toml`, and a
+    # mismatch is the difference between an engine that resolves every `--lua-desync` name and one
+    # that silently desynchronises nothing (ADR-0076).
     "$runtime" build \
         --platform "linux/$arch" \
         --label "nekotui.zapret.nfqws=$nfqws_digest" \
+        --label "nekotui.zapret.nfqws2=$nfqws2_digest" \
+        --label "nekotui.zapret.zapret2-lua=$zapret2_lua_digest" \
+        --label "nekotui.zapret.lua_compat=$zapret2_lua_compat" \
         --label "nekotui.zapret.sing-box=$sing_box_digest" \
         --label "nekotui.zapret.target=$target" \
         -t "$image" \
@@ -1037,7 +1118,8 @@ Run 'zapret-ctr-repair' for what was found and what could not be fixed, or 'zapr
 
     mkdir -p "$state"
     printf '%s\n' "$stamp" > "$state/image.stamp"
-    ok "built $image (nfqws ${nfqws_digest%????????????????????????????????????????????????}…, sing-box ${sing_box_digest%????????????????????????????????????????????????}…)"
+    verify_engine_banner "$image" || die "$image could not confirm the zapret2 engine banner"
+    ok "built $image (nfqws ${nfqws_digest%????????????????????????????????????????????????}…, nfqws2 ${nfqws2_digest%????????????????????????????????????????????????}…, sing-box ${sing_box_digest%????????????????????????????????????????????????}…)"
 }
 
 # ---------------------------------------------------------------------------------------------

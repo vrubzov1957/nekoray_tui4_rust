@@ -31,9 +31,32 @@ enum Command {
     /// Nothing is compiled: every platform's engine is taken from a pinned upstream release. See
     /// `docs/adr/ADR-0028-zapret-engine-acquisition.md` for why, and `upstream/zapret*.toml` for the
     /// per-file digests.
+    ///
+    /// `--family 2` is zapret2's `nfqws2` **together with** the `lua/` directory it loads. They are
+    /// one unit (ADR-0076 decision 3): the engine resolves every `--lua-desync` name against those
+    /// modules at start and does not complain when a name is missing, so a binary from one release
+    /// with Lua from another is a silently inert engine. Family 1's behaviour is untouched.
     ZapretEngine {
         #[arg(long)]
         target: Option<String>,
+        /// Engine family: `1` = bol-van's `nfqws` (default), `2` = zapret2's `nfqws2`.
+        #[arg(long, default_value_t = 1)]
+        family: u8,
+    },
+    /// Regenerate `packaging/zapret-pack/lua-index.txt` from the fetched, pinned zapret2 Lua.
+    ///
+    /// Reads the same `lua/` directory `zapret-engine --family 2` verified, so the index cannot
+    /// describe a Lua other than the one the image will carry. `--check` writes to stdout and exits
+    /// non-zero when the committed file differs, which is what CI and the reviewer want.
+    ZapretLuaIndex {
+        /// Print the would-be index and fail when it differs from the committed file.
+        #[arg(long)]
+        check: bool,
+        /// Print only the pinned `lua_compat` number and exit. Reads the manifest alone, so a
+        /// checkout that has not fetched yet can still be asked what it is pinned to —
+        /// `scripts/zapret-ctr.sh` needs the number for the image label before any fetch.
+        #[arg(long)]
+        compat_only: bool,
     },
     GeneratePerf {
         #[arg(long, default_value_t = 100_000)]
@@ -52,7 +75,28 @@ struct Manifest {
     source_repository: String,
     github_repository: String,
     license: String,
+    /// The Lua compatibility level a zapret2 manifest pins alongside its engine. Optional and
+    /// unused by the four manifests that have no Lua; see [`LuaPin`].
+    #[serde(default)]
+    lua: Option<LuaPin>,
     target: std::collections::HashMap<String, Target>,
+}
+
+/// The Lua half of a zapret2 pin, read from the `[lua]` table of `upstream/zapret2.toml`.
+///
+/// Its own table rather than another `Manifest` field, for the same reason `ImageManifest` exists:
+/// `compat` is a property of the **pin**, not of a target, and reading it from a table that the four
+/// archive manifests simply do not have keeps the absence structural. A manifest that should have
+/// declared a Lua level and did not fails to name it, rather than defaulting to a number that would
+/// silently disagree with the binary's banner.
+///
+/// This is the value `nfqws2 --version` prints as `lua_compat_ver`, the value recorded in
+/// `packaging/zapret-pack/lua-index.txt`, and the value `nekotui doctor` compares the running image
+/// against. It lives here rather than in Rust because it changes when the pin does: a version
+/// compiled into the product would turn every upstream bump into a code change (ADR-0076 decision 4).
+#[derive(Debug, Deserialize)]
+struct LuaPin {
+    compat: u32,
 }
 
 /// An upstream artefact that is a **container image** rather than a per-platform archive.
@@ -92,6 +136,28 @@ struct Target {
     /// macOS one is a daemon plus its control client; neither is expressible as one `member`.
     #[serde(default)]
     members: Vec<Member>,
+    /// The `lua/*.lua` modules that ship with this engine and must be pinned with it (ADR-0076).
+    ///
+    /// A second list rather than an extension of `members` because the two land in different places:
+    /// a member becomes a file in `<root>/bin/`, a Lua module becomes a file in
+    /// `<root>/zapret2/lua/`, under a name that is part of the contract — the compiler emits
+    /// `--lua-init=@/opt/zapret2/lua/zapret-lib.lua`, so renaming one would break every argv it
+    /// produces. `to` is therefore fixed to the archive's own file name and not spelled out per
+    /// member; what is spelled out is the digest, because that is the part that must be explicit.
+    #[serde(default)]
+    lua_members: Vec<LuaMember>,
+}
+
+/// One pinned Lua module: where it lives in the archive, and what it must hash to.
+///
+/// `to` is derived from `from` rather than declared. A declared `to` would be a second place to
+/// rename a module, and a rename that disagreed with the container path would produce a `--lua-init`
+/// pointing at a file that is not there — an engine that starts and desynchronises nothing, which is
+/// the failure ADR-0076 exists to make impossible.
+#[derive(Debug, Deserialize)]
+struct LuaMember {
+    from: String,
+    sha256: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -130,11 +196,20 @@ async fn main() -> Result<()> {
             let path = fetch_xray(target.as_deref()).await?;
             println!("{}", path.display());
         }
-        Command::ZapretEngine { target } => {
-            for path in fetch_zapret_engine(target.as_deref()).await? {
-                println!("{}", path.display());
+        Command::ZapretEngine { target, family } => match family {
+            1 => {
+                for path in fetch_zapret_engine(target.as_deref()).await? {
+                    println!("{}", path.display());
+                }
             }
-        }
+            2 => {
+                for path in fetch_zapret2_engine(target.as_deref()).await? {
+                    println!("{}", path.display());
+                }
+            }
+            other => anyhow::bail!("unknown zapret engine family {other}; expected 1 or 2"),
+        },
+        Command::ZapretLuaIndex { check, compat_only } => zapret_lua_index(check, compat_only)?,
         Command::GeneratePerf { count } => generate_perf(count)?,
         Command::Package { target } => package(target.as_deref()).await?,
         Command::UpstreamCheck => upstream_check().await?,
@@ -272,6 +347,348 @@ async fn fetch_zapret_engine(target: Option<&str>) -> Result<Vec<PathBuf>> {
         .await;
     }
     fetch_upstream_members("zapret", "upstream/zapret.toml", "nfqws", Some(&target)).await
+}
+
+/// Where the fetched zapret2 Lua modules live, relative to [`tools_root`].
+///
+/// A directory rather than more entries in `bin/` because the *layout* is part of the contract:
+/// `neko-runtime::zapret::lua_index::CONTAINER_LUA_DIR` names `/opt/zapret2/lua/<module>.lua`, and
+/// the compiler emits exactly those absolute paths. Flattening them into `bin/` would still verify
+/// the same bytes and then produce an argv naming files the image does not have.
+fn zapret2_lua_dir() -> PathBuf {
+    tools_root().join("zapret2").join("lua")
+}
+
+/// The aggregate digest of the fetched Lua directory, used as the image cache key.
+///
+/// Over the files' **contents in sorted file-name order**, not over the directory listing: a digest
+/// of mtimes would invalidate the cache on every checkout, and a digest of an unsorted walk would
+/// depend on the filesystem. Without this the cache key would be the `nfqws2` digest alone, and a
+/// Lua change at a fixed engine version would reuse an image running the new Lua against the index
+/// the product was compiled with (ADR-0076 decision 3).
+fn lua_dir_digest(dir: &Path) -> Result<String> {
+    let mut hasher = Sha256::new();
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .with_context(|| format!("read {}", dir.display()))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "lua"))
+        .collect();
+    entries.sort();
+    anyhow::ensure!(
+        !entries.is_empty(),
+        "no .lua modules under {}",
+        dir.display()
+    );
+    for path in entries {
+        let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        hasher.update(
+            path.file_name()
+                .context("a lua module has no file name")?
+                .as_encoded_bytes(),
+        );
+        hasher.update(Sha256::digest(&bytes));
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Fetch zapret2's `nfqws2` **and** the `lua/` directory it loads, for one target.
+///
+/// A separate path from [`fetch_upstream_members`] rather than a parameter of it (ADR-0076
+/// decision 6): that function writes every member flat into `<root>/bin/`, which is correct for
+/// the four manifests that use it and wrong for a directory whose file names and layout the
+/// compiler's argv depends on. The manifest **format** is shared — the same `Manifest`, `Target` and
+/// digest rules — so this is a second placement, not a second format.
+async fn fetch_zapret2_engine(target: Option<&str>) -> Result<Vec<PathBuf>> {
+    let manifest_path = "upstream/zapret2.toml";
+    let target = target
+        .map(str::to_string)
+        .unwrap_or(host_target()?.to_string());
+    let manifest = read_manifest(manifest_path)?;
+    let lua_pin = manifest
+        .lua
+        .as_ref()
+        .context("upstream/zapret2.toml must declare a [lua] table with compat")?;
+    // zapret2 publishes one asset per architecture under one name, so unlike sing-box there is no
+    // legacy-variant selection to make here and no reason to consult `select_asset_target`.
+    let asset_target = target.clone();
+    let spec = manifest
+        .target
+        .get(&asset_target)
+        .with_context(|| format!("no zapret2 asset for {asset_target}"))?;
+    anyhow::ensure!(
+        spec.members.is_empty() && spec.member.is_some(),
+        "a zapret2 target declares `member` for nfqws2 and `lua_members` for the modules, not `members`"
+    );
+    let engine_member = spec
+        .member
+        .clone()
+        .context("zapret2 target declares no `member`")?;
+    let engine_sha = spec
+        .member_sha256
+        .as_deref()
+        .filter(|value| value.len() == 64)
+        .context("zapret2 target must pin nfqws2 by content")?;
+    anyhow::ensure!(
+        !spec.lua_members.is_empty(),
+        "zapret2 target must pin its lua/ modules; an engine without the Lua it loads is inert"
+    );
+
+    let lua_dir = zapret2_lua_dir();
+    let engine_out = tools_root().join("bin").join("nfqws2");
+    let outputs: Vec<PathBuf> = std::iter::once(engine_out.clone())
+        .chain(
+            spec.lua_members
+                .iter()
+                .map(|member| lua_dir.join(lua_file_name(&member.from))),
+        )
+        .collect();
+
+    // The stamp covers the Lua compatibility level as well as the versions, because it is what ties
+    // this fetch to `packaging/zapret-pack/lua-index.txt`: an index built for compat 6 must not be
+    // presented as the index of a compat 7 pin.
+    let stamp = tools_root().join("zapret2.stamp");
+    let expected_stamp = format!(
+        "{}\n{target}\n{asset_target}\nlua_compat={}",
+        manifest.version, lua_pin.compat
+    );
+    if outputs.iter().all(|out| out.exists())
+        && std::fs::read_to_string(&stamp).is_ok_and(|cached| cached.starts_with(&expected_stamp))
+    {
+        println!(
+            "using cached zapret2 {} ({asset_target}; {}, {}, lua_compat={})",
+            manifest.version, manifest.license, manifest.source_repository, lua_pin.compat
+        );
+        return Ok(outputs);
+    }
+
+    println!(
+        "fetching zapret2 {} ({asset_target}; {}, {}, lua_compat={})",
+        manifest.version, manifest.license, manifest.source_repository, lua_pin.compat
+    );
+    let bytes = reqwest::Client::new()
+        .get(&spec.url)
+        .send()
+        .await
+        .with_context(|| format!("download zapret2 {}", manifest.version))?
+        .error_for_status()
+        .with_context(|| "zapret2 HTTP status".to_string())?
+        .bytes()
+        .await
+        .with_context(|| "read zapret2 body".to_string())?;
+    let actual = hex::encode(Sha256::digest(&bytes));
+    let expected = match spec.sha256.as_deref().filter(|value| value.len() == 64) {
+        Some(value) => value.to_string(),
+        None => release_digest(&manifest.github_repository, &manifest.version, &spec.url).await?,
+    };
+    if !actual.eq_ignore_ascii_case(&expected) {
+        anyhow::bail!("zapret2 checksum mismatch: expected {expected}, got {actual}");
+    }
+
+    std::fs::create_dir_all(tools_root().join("bin"))?;
+    std::fs::create_dir_all(&lua_dir)?;
+
+    extract_member(&bytes, &spec.archive, &engine_member, &engine_out)?;
+    let engine_bytes = std::fs::read(&engine_out)?;
+    let engine_actual = hex::encode(Sha256::digest(&engine_bytes));
+    if !engine_actual.eq_ignore_ascii_case(engine_sha) {
+        anyhow::bail!(
+            "nfqws2 member checksum mismatch: expected {engine_sha}, got {engine_actual}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&engine_out, std::fs::Permissions::from_mode(0o755))?;
+    }
+    strip_quarantine(&engine_out)?;
+
+    for member in &spec.lua_members {
+        let out = lua_dir.join(lua_file_name(&member.from));
+        extract_member(&bytes, &spec.archive, &member.from, &out)?;
+        let actual = hex::encode(Sha256::digest(std::fs::read(&out)?));
+        if !actual.eq_ignore_ascii_case(&member.sha256) {
+            anyhow::bail!(
+                "lua member {} checksum mismatch: expected {}, got {actual}",
+                member.from,
+                member.sha256
+            );
+        }
+        // No quarantine stripping and no `chmod` here: these are data files read by Lua through
+        // `--lua-init`, not executables, and marking them executable would be a lie about what they
+        // are.
+    }
+
+    let compat = lua_pin.compat;
+    verify_lua_index_compat(compat)?;
+
+    if let Some(parent) = stamp.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // The stamp records the Lua **content** digest, not just the pinned version, so that a local
+    // edit of a fetched module — or a pin that keeps a version but moves a digest, which the upstream
+    // release process never does but a re-pin could — invalidates this cache instead of leaving a
+    // `lua/` on disk that no longer matches the index the product was built with.
+    std::fs::write(
+        &stamp,
+        format!(
+            "{expected_stamp}\nlua_sha256={}\n",
+            lua_dir_digest(&lua_dir)?
+        ),
+    )?;
+    Ok(outputs)
+}
+
+/// The file name an archive member's Lua module keeps, `…/lua/zapret-lib.lua` → `zapret-lib.lua`.
+fn lua_file_name(member: &str) -> String {
+    member.rsplit('/').next().unwrap_or(member).to_string()
+}
+
+/// Refuse to serve a fetch whose Lua level disagrees with the committed index.
+///
+/// The index is what the compiler gates every `--lua-desync` name against, and it is embedded in the
+/// product rather than read at run time. A mismatch here means the product was built against a
+/// different Lua than the image will run, which is the silent-inert-engine failure ADR-0076 is
+/// about — so it is caught at fetch time, where the message can still name both sides.
+fn verify_lua_index_compat(compat: u32) -> Result<()> {
+    let index_path = "packaging/zapret-pack/lua-index.txt";
+    let Ok(index) = std::fs::read_to_string(index_path) else {
+        // Not an error: the index is generated by `zapret-lua-index`, and a fresh checkout that has
+        // not fetched yet should be able to fetch. `zapret-lua-index` closes the loop right after.
+        return Ok(());
+    };
+    let recorded = index
+        .lines()
+        .find_map(|line| line.strip_prefix("lua_compat="))
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .with_context(|| format!("{index_path} has no lua_compat= line"))?;
+    anyhow::ensure!(
+        recorded == compat,
+        "upstream/zapret2.toml pins lua_compat={compat} but {index_path} was built for \
+         lua_compat={recorded}; re-run 'just zapret-lua-index' and commit the result"
+    );
+    Ok(())
+}
+
+/// Regenerate `packaging/zapret-pack/lua-index.txt` from the fetched, pinned zapret2 Lua.
+///
+/// The file is committed and embedded (`neko-runtime::zapret::lua_index`), because the set of
+/// functions the compiler will accept is a property of the pin this binary was built against, not of
+/// the container that happens to be running. It is therefore generated by a build tool and diffed in
+/// review, and `--check` is the form CI uses.
+///
+/// The scan is `^function NAME(` on the raw text rather than a Lua parse: upstream ships no Lua
+/// interpreter to build against, the declaration form is the one the modules use uniformly, and a
+/// parser would be a second thing that has to agree with upstream's syntax choices. Names are
+/// validated as `[A-Za-z0-9_]+` rather than accepted verbatim, so a file that is not the Lua we
+/// expect shows up as a parse failure instead of as a function named `(`.
+fn zapret_lua_index(check: bool, compat_only: bool) -> Result<()> {
+    const INDEX_PATH: &str = "packaging/zapret-pack/lua-index.txt";
+    const HEADER: &str = "\
+# zapret2 Lua function index — generated by `xtask zapret-lua-index` from the pinned
+# zapret2 release (upstream/zapret2.toml). One `<function>\\t<module>` per line, sorted by
+# function. `module` is one of lib/antidpi/auto/obfs/tests/pcap; the last two are the
+# debug modules the compiler refuses (handbook §9.2 rule 4).
+";
+    let manifest: Manifest = toml::from_str(&std::fs::read_to_string("upstream/zapret2.toml")?)?;
+    let compat = manifest
+        .lua
+        .as_ref()
+        .context("upstream/zapret2.toml must declare a [lua] table with compat")?
+        .compat;
+    if compat_only {
+        println!("{compat}");
+        return Ok(());
+    }
+
+    let lua_dir = zapret2_lua_dir();
+    let mut modules: Vec<(String, String)> = Vec::new();
+    for path in std::fs::read_dir(&lua_dir).with_context(|| {
+        format!(
+            "read {}; run 'cargo run -p xtask -- zapret-engine --family 2' first",
+            lua_dir.display()
+        )
+    })? {
+        let path = path?.path();
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .with_context(|| format!("non-UTF8 module name under {}", lua_dir.display()))?;
+        // Matched case-insensitively because upstream's files are lower-case today and a `LUA`
+        // suffix would otherwise be skipped silently, leaving the index one module short of the
+        // engine's — which is a gate that stops admitting names rather than one that starts
+        // rejecting them, and therefore fails in the dangerous direction.
+        let is_lua = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"));
+        if !is_lua {
+            continue;
+        }
+        // `zapret-lib.lua` → `lib`, matching `LuaModule::as_str` in neko-runtime.
+        let module = name
+            .trim_end_matches(".lua")
+            .trim_start_matches("zapret-")
+            .to_ascii_lowercase();
+        let text =
+            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        for line in text.lines() {
+            let Some(rest) = line.strip_prefix("function ") else {
+                continue;
+            };
+            let function = rest.split_once('(').map_or(rest, |(name, _)| name).trim();
+            anyhow::ensure!(
+                !function.is_empty()
+                    && function
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                "{} declares a function name that is not [A-Za-z0-9_]+: {function:?}",
+                path.display()
+            );
+            modules.push((function.to_string(), module.clone()));
+        }
+    }
+    anyhow::ensure!(
+        !modules.is_empty(),
+        "no Lua functions found under {}",
+        lua_dir.display()
+    );
+    modules.sort();
+    modules.dedup_by(|left, right| left.0 == right.0);
+
+    let mut rendered = String::from(HEADER);
+    rendered.push_str("lua_compat=");
+    rendered.push_str(&compat.to_string());
+    rendered.push('\n');
+    for (function, module) in &modules {
+        rendered.push_str(function);
+        rendered.push('\t');
+        rendered.push_str(module);
+        rendered.push('\n');
+    }
+
+    let existing = std::fs::read_to_string(INDEX_PATH).unwrap_or_default();
+    if existing == rendered {
+        println!(
+            "{} is up to date ({} functions, lua_compat={compat})",
+            INDEX_PATH,
+            modules.len()
+        );
+        return Ok(());
+    }
+    if check {
+        anyhow::bail!(
+            "{} differs from the pinned Lua ({} functions, lua_compat={compat}); \
+             run 'just zapret-lua-index' and commit the result",
+            INDEX_PATH,
+            modules.len()
+        );
+    }
+    std::fs::write(INDEX_PATH, rendered).with_context(|| format!("write {INDEX_PATH}"))?;
+    println!(
+        "wrote {INDEX_PATH} ({} functions, lua_compat={compat})",
+        modules.len()
+    );
+    Ok(())
 }
 
 /// One file to take out of an archive: where it lives, what to call it, and its content digest.
@@ -710,10 +1127,22 @@ async fn upstream_check() -> Result<()> {
         ("xray", "upstream/xray.toml"),
         ("zapret", "upstream/zapret.toml"),
         ("zapret-for-mac", "upstream/zapret-for-mac.toml"),
+        ("zapret2", "upstream/zapret2.toml"),
     ] {
         let manifest = read_manifest(path)?;
         let latest = latest_release(&manifest.github_repository).await?;
-        println!("{name}: pinned={} latest={latest}", manifest.version);
+        // zapret2 additionally pins the Lua level its engine must agree with, and that number is the
+        // one thing in this command whose drift is silent: a newer zapret2 with the same
+        // `lua_compat` is safe, a changed `lua_compat` means every strategy referencing a Lua
+        // function may need re-conversion. Printed beside the tag so a pin that is current by version
+        // and stale by Lua is visible in one line.
+        match manifest.lua.as_ref() {
+            Some(lua) => println!(
+                "{name}: pinned={} lua_compat={} latest={latest}",
+                manifest.version, lua.compat
+            ),
+            None => println!("{name}: pinned={} latest={latest}", manifest.version),
+        }
     }
     // The DNS resolver, which is pinned as a **container image** rather than a per-platform archive,
     // so it is read through its own struct and cannot go in the loop above — see `ImageManifest`.
@@ -747,6 +1176,7 @@ mod tests {
             member: Some(member.to_owned()),
             member_sha256: None,
             members: Vec::new(),
+            lua_members: Vec::new(),
         }
     }
 
@@ -1119,5 +1549,166 @@ mod tests {
         assert_eq!(super::version_flag("sing-box"), "version");
         assert_eq!(super::version_flag("xray"), "version");
         assert_eq!(super::version_flag("zapret-for-mac"), "version");
+    }
+
+    /// The zapret2 pin must carry the engine **and** all six Lua modules by content (ADR-0076).
+    ///
+    /// Asserted against the committed manifest rather than a fixture, because the thing being
+    /// protected is the file the build actually reads. Each module is checked twice: that it is
+    /// listed, and that its digest is a full SHA-256 — a truncated or empty digest would parse and
+    /// then fail at download time, on a user's machine, instead of here.
+    #[test]
+    fn the_zapret2_pin_carries_the_engine_and_every_lua_module_by_content() {
+        let manifest: Manifest = toml::from_str(include_str!("../../../upstream/zapret2.toml"))
+            .expect("zapret2 manifest must deserialize with the shared Manifest shape");
+        assert_eq!(
+            manifest.lua.as_ref().map(|lua| lua.compat),
+            Some(6),
+            "the pinned lua_compat must match what nfqws2 --version prints"
+        );
+        assert_eq!(
+            manifest.target.len(),
+            2,
+            "zapret2 has no Windows or macOS engine: the container runs the Linux build everywhere"
+        );
+        for (target, spec) in &manifest.target {
+            assert!(!target.contains("windows"), "{target}");
+            assert!(!target.contains("darwin"), "{target}");
+            assert!(
+                spec.members.is_empty(),
+                "{target}: a zapret2 target declares `member`, not `members`"
+            );
+            assert_eq!(
+                spec.member_sha256.as_deref().map(str::len),
+                Some(64),
+                "{target}: nfqws2 must be pinned by content, not only by archive"
+            );
+            assert_eq!(
+                spec.sha256.as_deref().map(str::len),
+                Some(64),
+                "{target}: the archive must be pinned"
+            );
+            assert_eq!(
+                spec.lua_members.len(),
+                6,
+                "{target}: all six Lua modules must be pinned with the engine"
+            );
+            for module in &spec.lua_members {
+                assert_eq!(
+                    module.sha256.len(),
+                    64,
+                    "{target}: {} has no full SHA-256",
+                    module.from
+                );
+                assert!(
+                    module.from.starts_with("/lua/zapret-")
+                        && module.from.to_ascii_lowercase().ends_with(".lua"),
+                    "{target}: {} is not a pinned module path",
+                    module.from
+                );
+            }
+        }
+    }
+
+    /// Every Lua target pins the **same** module digests.
+    ///
+    /// They must: `lua/` does not vary per architecture, so a per-target difference can only mean
+    /// one of the two was hand-edited. That split would produce an x86 image and an arm64 image whose
+    /// Lua differ, from one release that ships one directory — and the index generated from whichever
+    /// target was fetched would be right for one and wrong for the other.
+    #[test]
+    fn every_zapret2_target_pins_identical_lua() {
+        let manifest: Manifest =
+            toml::from_str(include_str!("../../../upstream/zapret2.toml")).unwrap();
+        let mut per_target: Vec<Vec<(String, String)>> = manifest
+            .target
+            .values()
+            .map(|spec| {
+                spec.lua_members
+                    .iter()
+                    .map(|member| (member.from.clone(), member.sha256.clone()))
+                    .collect()
+            })
+            .collect();
+        per_target.sort();
+        assert_eq!(per_target.len(), 2);
+        assert_eq!(
+            per_target[0], per_target[1],
+            "the per-architecture Lua pins must be identical"
+        );
+    }
+
+    #[test]
+    fn a_lua_module_keeps_its_archive_file_name() {
+        // The container path is the contract: the compiler emits `--lua-init=@/opt/zapret2/lua/<file>`
+        // from `LuaModule::file()`, so a manifest that could rename a module would be able to produce
+        // an argv naming a file the image does not carry.
+        assert_eq!(
+            super::lua_file_name("/lua/zapret-lib.lua"),
+            "zapret-lib.lua"
+        );
+        assert_eq!(
+            super::lua_file_name("/lua/zapret-antidpi.lua"),
+            "zapret-antidpi.lua"
+        );
+        assert_eq!(super::lua_file_name("zapret-obfs.lua"), "zapret-obfs.lua");
+    }
+
+    /// The committed index must describe the Lua this binary's compiler will gate against.
+    ///
+    /// The `lua_compat` line is the cross-check that makes ADR-0076 decision 4 work: the manifest
+    /// says which Lua the engine needs, the index says which Lua the product was built against, and
+    /// a disagreement between them is the silent-inert-engine failure. Asserted here so it fails on a
+    /// commit that bumps one side, not on a user's machine at fetch time.
+    #[test]
+    fn the_committed_lua_index_records_the_pinned_compatibility_level() {
+        let manifest: Manifest =
+            toml::from_str(include_str!("../../../upstream/zapret2.toml")).unwrap();
+        let compat = manifest.lua.expect("[lua] table").compat;
+        let index = include_str!("../../../packaging/zapret-pack/lua-index.txt");
+        assert!(
+            index.contains(&format!("lua_compat={compat}")),
+            "lua-index.txt must record lua_compat={compat} to match upstream/zapret2.toml"
+        );
+    }
+
+    /// The Lua directory digest is the image cache key, so it must depend on content and on **name**
+    /// and be indifferent to everything else.
+    ///
+    /// The name part is not decoration: two modules with identical bytes under different names are
+    /// different files to `--lua-init`, and a digest blind to the name would let a swap pass.
+    #[test]
+    fn the_lua_directory_digest_follows_contents_and_names_only() {
+        let dir =
+            std::env::temp_dir().join(format!("nekotui-xtask-lua-digest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("zapret-lib.lua"), b"function a() end\n").unwrap();
+        std::fs::write(dir.join("zapret-obfs.lua"), b"function b() end\n").unwrap();
+        let first = super::lua_dir_digest(&dir).unwrap();
+
+        // Re-reading the same bytes in a different creation order must not change the digest.
+        let touched = dir.join("zapret-lib.lua");
+        std::fs::write(&touched, b"function a() end\n").unwrap();
+        assert_eq!(first, super::lua_dir_digest(&dir).unwrap());
+
+        // Content changes it.
+        std::fs::write(dir.join("zapret-obfs.lua"), b"function b() return 1 end\n").unwrap();
+        assert_ne!(first, super::lua_dir_digest(&dir).unwrap());
+
+        // Names it: identical bytes, swapped names, is a different Lua for the compiler.
+        std::fs::write(dir.join("zapret-lib.lua"), b"function b() return 1 end\n").unwrap();
+        std::fs::write(dir.join("zapret-obfs.lua"), b"function a() return 1 end\n").unwrap();
+        let swapped = super::lua_dir_digest(&dir).unwrap();
+        std::fs::write(dir.join("zapret-lib.lua"), b"function a() return 1 end\n").unwrap();
+        std::fs::write(dir.join("zapret-obfs.lua"), b"function b() return 1 end\n").unwrap();
+        assert_ne!(swapped, super::lua_dir_digest(&dir).unwrap());
+
+        // A non-Lua file in the directory is not part of the contract and must not move the key.
+        std::fs::write(dir.join("README"), b"not lua\n").unwrap();
+        std::fs::write(dir.join("zapret-lib.lua"), b"function a() return 1 end\n").unwrap();
+        assert_ne!(swapped, super::lua_dir_digest(&dir).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

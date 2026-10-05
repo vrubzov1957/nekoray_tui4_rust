@@ -20,9 +20,21 @@
 # read as **stopped**, which is why this script exits as soon as either child does and takes the other
 # with it. `--restart` is deliberately not used by the launcher for the same reason: a crashed exit
 # should be visible, not silently resurrected (handbook §5.4).
+#
+# It starts exactly one engine, and which one is **stated by the bundle** rather than guessed from the
+# argv — `nfqws` and `nfqws2` take the same shape of command line and differ in nearly every flag, so
+# nothing in `argv.txt` identifies the binary. See ADR-0076.
 set -eu
 
-mount_dir=/etc/zapret
+# The four locations this script touches. They are overridable only so that
+# `scripts/test-zapret-entrypoint.sh` can run the real script — not a paraphrase of it — in a
+# sandbox, with fake engines, on a machine with no `/etc/zapret` and no NFQUEUE. Each default is the
+# real container path, so an image that sets nothing (which is every image) is unaffected, and a
+# value can only ever point the script *within* a tree the caller already controls.
+mount_dir=${NEKOTUI_ZAPRET_MOUNT_DIR:-/etc/zapret}
+work_dir=${NEKOTUI_ZAPRET_WORK_DIR:-/zapret}
+bin_dir=${NEKOTUI_ZAPRET_BIN_DIR:-/usr/local/bin}
+zapret2_bin_dir=${NEKOTUI_ZAPRET_ZAPRET2_BIN_DIR:-/opt/zapret2}
 
 if [ ! -s "$mount_dir/argv.txt" ]; then
     echo "zapret-exit: $mount_dir/argv.txt is missing or empty" >&2
@@ -42,28 +54,61 @@ else
 fi
 
 # The engine's working directory, which is where it opens the names in its argv.
-cd /zapret
+cd "$work_dir"
 
-sing-box run -c "$mount_dir/singbox.json" &
+"$bin_dir/sing-box" run -c "$mount_dir/singbox.json" &
 sing_box_pid=$!
 
 # The command line is one token per line and is word-split here, which is why the host refuses to
 # write a token containing whitespace (`zapret::exit`'s module docs). Quoting the whole thing would
 # pass it to `nfqws` as a single argument.
+#
+# **Which engine reads it** is the one thing this script cannot infer. `nfqws` and `nfqws2` take the
+# same shape of argv and differ in almost every flag, so the name of the binary is chosen from the
+# bundle's `engine` file, not guessed from the argv. `nfqws` is the default when the file is absent,
+# which is what an image or a bundle predating zapret2 sees — so this change cannot alter the
+# behaviour of an existing z1 exit (ADR-0076).
+engine=nfqws
+if [ -s "$mount_dir/engine" ]; then
+    # Newline-free by contract (`exit::write` writes it without one), so `cat` is the whole read.
+    engine=$(cat "$mount_dir/engine")
+fi
+
+# A dispatch on an explicit list, with no catch-all that starts `nfqws`. Falling back would turn a
+# corrupt or unexpected value into a container that is up, bound to the queue, and running the
+# **wrong** engine for the chosen strategy — a state no other layer could detect, and the exact
+# silent-degradation shape this whole exit track exists to remove. Refusing is loud and immediate.
+case "$engine" in
+    nfqws) engine_bin="$bin_dir/nfqws" ;;
+    nfqws2)
+        engine_bin="$zapret2_bin_dir/nfqws2"
+        if [ ! -x "$engine_bin" ]; then
+            echo "zapret-exit: the strategy asks for the zapret2 engine but this image has no" >&2
+            echo "zapret-exit: $engine_bin — rebuild it with 'just zapret-ctr-build'" >&2
+            exit 2
+        fi
+        ;;
+    *)
+        echo "zapret-exit: $mount_dir/engine names an unknown engine: $engine" >&2
+        echo "zapret-exit: expected 'nfqws' or 'nfqws2'" >&2
+        exit 2
+        ;;
+esac
+
 # shellcheck disable=SC2046
-nfqws $(cat "$mount_dir/argv.txt") &
-nfqws_pid=$!
+"$engine_bin" $(cat "$mount_dir/argv.txt") &
+engine_pid=$!
 
 echo "zapret-exit: socks on :$(sed -n 's/.*"listen_port": *\([0-9]*\).*/\1/p' "$mount_dir/singbox.json")" \
-     "· nfqws pid $nfqws_pid"
+     "· $engine pid $engine_pid"
 
 # `wait -n` is not in POSIX `sh` and Debian's is `dash`, so the liveness of both children is polled
 # instead. One second is well below the time a user notices, and the alternative would be a shell
 # dependency the image does not have.
-while kill -0 "$sing_box_pid" 2>/dev/null && kill -0 "$nfqws_pid" 2>/dev/null; do
+while kill -0 "$sing_box_pid" 2>/dev/null && kill -0 "$engine_pid" 2>/dev/null; do
     sleep 1
 done
 
 echo "zapret-exit: a child exited; stopping the other" >&2
-kill "$sing_box_pid" "$nfqws_pid" 2>/dev/null || true
+kill "$sing_box_pid" "$engine_pid" 2>/dev/null || true
 exit 1

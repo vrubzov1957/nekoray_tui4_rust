@@ -26,8 +26,10 @@ you are bumping.
 | sing-box | `upstream/sing-box.toml` | GPL-3.0-or-later | yes — `bin/sing-box` |
 | Xray-core | `upstream/xray.toml` | MPL-2.0 | yes — `bin/xray` |
 | zapret (bol-van) | `upstream/zapret.toml` | MIT (asserted by upstream's notices; the repository has **no** LICENSE file) | **no** — fetched at install time |
+| zapret2 (bol-van) | `upstream/zapret2.toml` | MIT (`docs/LICENSE.txt` inside the pinned release) | **no** — fetched at **image build** time, together with its `lua/` directory |
 | zapret-for-mac | `upstream/zapret-for-mac.toml` | MIT | **no** — fetched at install time |
 | Flowseal strategy corpus | committed bytes + digest tables in `fixtures/zapret/README.md` | MIT (see `LICENSES/`) | **no** — test data only |
+| usque (Diniboy1123) | not yet pinned — W-1 | MIT | planned: **yes** — `bin/usque`, unlike every row above (handbook §2.2 W1) |
 
 > **DEPRECATED (ADR-0044): the host-engine pins.** The raw tier's main path is a Linux container
 > exit, so nothing acquires a **host** engine any more: `zapret-for-mac` (macOS `zapretd`) and the
@@ -60,7 +62,13 @@ sing-box: pinned=1.13.21 latest=v1.14.2      <- an update exists; out of scope f
 xray: pinned=26.3.27 latest=v26.3.27
 zapret: pinned=72.13 latest=v72.13
 zapret-for-mac: pinned=0.2.0 latest=v0.2.0
+zapret2: pinned=1.0.5.2 lua_compat=6 latest=v1.0.5.2
+adguardhome: pinned=v0.107.79 (adguard/adguardhome@sha256:aba9e3bf…) latest=v0.107.79
 ```
+
+`zapret2` reports `lua_compat` beside the tag because a newer zapret2 at the **same** `lua_compat` is
+safe to take, while a changed one means every strategy that names a Lua function may need
+re-conversion — and that is a drift `pinned=` vs `latest=` alone would not show.
 
 ## Where the digests come from
 
@@ -95,6 +103,29 @@ one table survive a version bump without being rewritten.
 every later fetch.
 
 ## Update procedures
+
+### zapret2 (Linux `nfqws2`, `lua/*.lua`)
+
+The engine and its Lua modules move as one unit, so this procedure is longer than zapret's on purpose.
+
+1. `just upstream-check` to see whether the tag moved **and whether `lua_compat` moved with it**.
+2. Get the archive digest from the release API. **Do not rely on `sha256sum.txt` for the Lua**: that
+   asset lists `binaries/` only, and the modules have to be pinned by archive digest **plus** their
+   own content digest, which is the only second pin available.
+3. Edit `upstream/zapret2.toml`: `version`, `[lua] compat`, every target's `url`/`sha256`/
+   `member_sha256`, and **all six** `lua_members[].sha256`. The modules are listed one by one rather
+   than globbed so that a file added upstream without a pin update is a fetch failure instead of an
+   un-pinned file entering the image.
+4. Confirm the pinned `compat` against the engine's own banner: `just zapret-ctr-build` runs
+   `/opt/zapret2/nfqws2 --version` inside the image and refuses to finish unless the printed
+   `lua_compat_ver` matches. On a host that cannot run a Linux binary the check simply cannot happen
+   there — it is not a silent pass.
+5. `just zapret-lua-index` to regenerate `packaging/zapret-pack/lua-index.txt` from the newly fetched
+   Lua, and commit it. `cargo test -p xtask` fails when the committed index and the manifest disagree.
+6. **A changed `lua_compat` is an ADR, not a routine bump.** The index is embedded in the binary and
+   the Lua lives in the image; a mismatch between them means every `--lua-desync` name this product
+   compiled resolves against a different Lua than the one present, and `nfqws2` treats a missing
+   function as "no such function" rather than as an error.
 
 ### zapret (Linux `nfqws`, Windows `winws`)
 

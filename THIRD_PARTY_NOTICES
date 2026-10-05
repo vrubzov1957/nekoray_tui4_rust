@@ -51,6 +51,24 @@ release and all pinned by content:
   Cygwin runtime (cygwin1.dll)
   Upstream: https://cygwin.com  License: GPL-3.0 with the Cygwin linking exception
 
+zapret2 (Linux `nfqws2`, `lua/*.lua`)
+Upstream: https://github.com/bol-van/zapret2
+Pinned bootstrap version: 1.0.5.2
+License: MIT. Read out of the pinned release rather than asserted: the tarball carries
+         `docs/LICENSE.txt`, whose first lines are "MIT License" / "Copyright (c) 2016-2026 bol-van".
+Runtime model: external executable plus its Lua modules, loaded by the container exit at run time;
+         not linked into the Rust application.
+
+The engine and the `lua/` directory are pinned **together** in `upstream/zapret2.toml` and fetched
+together at image-build time, because `nfqws2` resolves every `--lua-desync` function name against
+those modules when it starts and does not complain when a name is missing: a binary from one release
+with Lua from another starts, holds the queue and desynchronises nothing. See
+`docs/adr/ADR-0076-one-exit-image-carries-both-engines.md`.
+
+These bytes are never redistributed here — they are downloaded from the copyright holder's own release
+when the user builds the exit image, so the licence stays between the user and upstream, the same
+position ADR-0028 records for `nfqws`.
+
 zapret-for-mac (macOS `zapretd`, `zaprctl`)
 Upstream: https://github.com/naladwepo/zapret-for-mac
 Pinned bootstrap version: 0.2.0

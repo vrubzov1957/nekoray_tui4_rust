@@ -1291,6 +1291,61 @@ def check_dns_subsystem() -> None:
             and "lua_compat=" in read("packaging/zapret-pack/lua-index.txt")
             and (ROOT / "packaging/zapret-pack/lua-index.txt").exists(),
         ),
+        # ADR-0076: the engine and the Lua it loads are pinned together, and the image carries both.
+        # The three assertions are separate because they fail for different reasons: the manifest is
+        # the pin, the Dockerfile is the delivery, and the entrypoint is the choice. A commit that
+        # drops any one of them produces an image that either cannot run a z2 exit or runs the wrong
+        # engine, and none of the other two would notice.
+        (
+            "zapret2's engine and its Lua modules are pinned together by content (ADR-0076)",
+            (ROOT / "upstream/zapret2.toml").exists()
+            and "lua_compat" in read("upstream/zapret2.toml")
+            and read("upstream/zapret2.toml").count("sha256 = ") >= 2
+            # Six modules, each declared explicitly: an upstream module added without a pin update
+            # must be a fetch failure, not a silently un-pinned file entering the image.
+            and read("upstream/zapret2.toml").count("{ from = \"/lua/zapret-") == 12
+            and (ROOT / "docs/adr/ADR-0076-one-exit-image-carries-both-engines.md").exists(),
+        ),
+        (
+            "the exit image carries the zapret2 engine at the path the compiler names (ADR-0076)",
+            # The path is not a preference: `neko-runtime::zapret::lua_index::CONTAINER_LUA_DIR`
+            # spells `/opt/zapret2/lua`, and every compiled argv emits absolute `--lua-init` paths
+            # under it. An image that put the modules elsewhere would start and desynchronise
+            # nothing, silently.
+            "COPY zapret2/nfqws2 /opt/zapret2/nfqws2" in read("packaging/zapret-ctr/Dockerfile")
+            and "COPY zapret2/lua /opt/zapret2/lua" in read("packaging/zapret-ctr/Dockerfile")
+            and '"/opt/zapret2/lua"' in read("crates/neko-runtime/src/zapret/lua_index.rs"),
+        ),
+        (
+            "the entrypoint picks the engine from the bundle and refuses an unknown name (ADR-0076)",
+            "mount_dir/engine" in read("packaging/zapret-ctr/entrypoint.sh")
+            and "nfqws2)" in read("packaging/zapret-ctr/entrypoint.sh")
+            # A catch-all branch that falls back to `nfqws` would turn a corrupt bundle into a
+            # running exit executing the wrong engine, which no other layer can detect.
+            and "unknown engine" in read("packaging/zapret-ctr/entrypoint.sh")
+            # And the choice is tested, with a fake-engine harness that must be able to fail.
+            and (ROOT / "scripts/test-zapret-entrypoint.sh").exists(),
+        ),
+        (
+            "both build scripts fetch the second engine family and key the cache on its Lua",
+            "zapret-engine --family 2"
+            in read("scripts/zapret-ctr.sh")
+            and "zapret-engine --family 2" in read("scripts/zapret-ctr.ps1")
+            # The Lua digest in the image stamp is what stops a Lua change reusing a cached image
+            # whose Lua no longer matches the index the product was compiled against.
+            and "digest_of_lua_dir" in read("scripts/zapret-ctr.sh")
+            and "Get-DirectoryDigest" in read("scripts/zapret-ctr.ps1")
+            # …and the banner is checked where it can actually be run: inside the Linux image.
+            and "lua_compat_ver" in read("scripts/zapret-ctr.sh"),
+        ),
+        # The validator is only worth having if it matches the engine. These two tokens are the
+        # measured divergence: `nfqws2` exits 1 with `invalid packet range value` for both, so a
+        # validator accepting them would write a bundle that starts and then dies.
+        (
+            "the range validator refuses what the pinned engine refuses (ADR-0076)",
+            '"d1-d"' in read("crates/neko-domain/src/zapret.rs")
+            and "invalid packet range" in read("crates/neko-domain/src/zapret.rs"),
+        ),
         (
             "the resolver's vocabulary and its own snapshot exist where the decision says",
             "pub enum DnsState" in dns_domain

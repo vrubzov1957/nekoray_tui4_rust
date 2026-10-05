@@ -27,6 +27,22 @@ COPY bin/sing-box /usr/local/bin/sing-box
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod 0755 /usr/local/bin/nfqws /usr/local/bin/sing-box /usr/local/bin/entrypoint.sh
 
+# The second engine family, zapret2's `nfqws2` and the `lua/` directory it loads (ADR-0076).
+#
+# Under `/opt/zapret2` rather than beside `nfqws` in `/usr/local/bin`, and that path is not a
+# preference: `neko-runtime::zapret::lua_index::CONTAINER_LUA_DIR` names `/opt/zapret2/lua`, and the
+# compiler emits absolute `--lua-init=@/opt/zapret2/lua/<module>.lua` for every program. The image
+# therefore has to place the modules exactly there or every z2 argv would name files that do not
+# exist — and `nfqws2` treats a missing Lua module as "no such function" rather than as an error, so
+# the engine would start and desynchronise nothing.
+#
+# The binary and the Lua are copied from the same pinned release and verified together by
+# `scripts/zapret-ctr.sh`, which builds this context. They are never fetched here, for the same
+# reason as the two binaries above.
+COPY zapret2/nfqws2 /opt/zapret2/nfqws2
+COPY zapret2/lua /opt/zapret2/lua
+RUN chmod 0755 /opt/zapret2/nfqws2
+
 # The engine resolves the names in its argv against its working directory and never reads `EXEDIR`
 # (handbook §12.2), so where the assets are mounted is part of the interface rather than a
 # convenience. `scripts/zapret-ctr.sh` mounts the bundle's `assets/` here.

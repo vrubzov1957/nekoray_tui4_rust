@@ -63,6 +63,11 @@ $Tools = if ($env:NEKOTUI_CTR_TOOLS) { $env:NEKOTUI_CTR_TOOLS } else { 'target/n
 $ProbeImage = if ($env:NEKOTUI_CTR_PROBE_IMAGE) { $env:NEKOTUI_CTR_PROBE_IMAGE } else { 'alpine:3.20' }
 $ProbePeer = if ($env:NEKOTUI_CTR_PROBE_PEER) { $env:NEKOTUI_CTR_PROBE_PEER } else { '1.1.1.1:80' }
 
+# The Lua level the build last pinned, held at script scope so `Test-EngineBanner` can compare the
+# image's banner against it. It is a build-time value rather than a global constant because it comes
+# out of `upstream/zapret2.toml`, and that file changes when the pin does (ADR-0076 decision 4).
+$script:Zapret2LuaCompat = ''
+
 # Where the catalog goes: `NEKOTUI_CTR_HOME` names a **home**. The table is `scripts/zapret-ctr.sh`'s
 # ("Where the catalog goes") and the two must not drift: `package` is not a path but the platform's own
 # application directories, which only the product can resolve, so in that home `NEKOTUI_HOME` is left
@@ -1088,6 +1093,55 @@ function Get-Digest {
     return (Get-FileHash -Algorithm SHA256 -Path $Path).Hash.ToLower()
 }
 
+# One digest standing for a whole directory: the `*.lua` files, in sorted name order.
+#
+# Sorted because an unsorted enumeration would make the cache key depend on the filesystem's idea of
+# directory order, which differs between a Windows host and a macOS one for no reason a user could
+# see. The order of the concatenation is fixed on purpose so the `.sh` mirror computes the same value
+# and the two stamps stay comparable (ADR-0076 decision 3).
+function Get-DirectoryDigest {
+    param([string]$Path)
+    $files = @(Get-ChildItem $Path -Filter '*.lua' -File | Sort-Object Name)
+    $accumulator = [System.Text.StringBuilder]::new()
+    foreach ($file in $files) {
+        [void]$accumulator.Append($file.Name)
+        [void]$accumulator.Append((Get-Digest $file.FullName))
+    }
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($accumulator.ToString())
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        return ([System.BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-', '').ToLower()
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+# Run the image's zapret2 engine and require the banner to report the pinned `lua_compat`.
+#
+# Windows cannot do this any earlier than macOS: `nfqws2` is a Linux binary and the Docker Desktop or
+# WSL2 daemon runs it inside the image, so the banner is readable here for exactly the same reason and
+# nowhere else (ADR-0076 decision 5). A build whose engine disagrees with its own pin would let every
+# `--lua-desync` name the product compiled resolve against a different Lua, silently.
+function Test-EngineBanner {
+    param([string]$ImageName)
+    $banner = (& Invoke-Runtime -Arguments @('run', '--rm', '--entrypoint', '/opt/zapret2/nfqws2', $ImageName, '--version') 2>&1) -join ' '
+    if ($banner -notmatch 'lua_compat_ver\s') {
+        Warn 'the image's zapret2 engine printed no banner'
+        Say "         it said: $(if ($banner) { $banner } else { '<nothing>' })"
+        return $false
+    }
+    if ($banner -match "lua_compat_ver $script:Zapret2LuaCompat") {
+        Ok "zapret2 engine banner confirms lua_compat $($script:Zapret2LuaCompat)"
+        return $true
+    }
+    Warn 'the image reports a different Lua level than upstream/zapret2.toml pins'
+    Say "         image: $banner"
+    Say "         pinned: lua_compat=$($script:Zapret2LuaCompat)"
+    Say '         every --lua-desync name this product compiled would resolve against a different'
+    Say '         Lua, silently. Rebuild after ''just zapret-ctr-setup''.'
+    return $false
+}
+
 function Invoke-Build {
     Assert-StateDir
     $runtime = Resolve-Carrier
@@ -1100,19 +1154,34 @@ function Invoke-Build {
     try {
         & cargo run -p xtask --locked -q -- zapret-engine --target $target
         if ($LASTEXITCODE -ne 0) { Die 'the zapret engine could not be fetched' }
+        # Family 2 is fetched alongside family 1 rather than on demand: `nfqws2` and its `lua/` are one
+        # unit (ADR-0076), and the image is shared by every exit on the machine, so a user who only
+        # runs z1 today and a z2 strategy tomorrow must get the same image either way.
+        & cargo run -p xtask --locked -q -- zapret-engine --family 2 --target $target
+        if ($LASTEXITCODE -ne 0) { Die 'the zapret2 engine could not be fetched' }
         & cargo run -p xtask --locked -q -- sing-box --target $target
         if ($LASTEXITCODE -ne 0) { Die 'the sing-box engine could not be fetched' }
     } finally {
         if ($null -eq $previousTools) { Remove-Item Env:NEKOTUI_TOOLS_DIR -ErrorAction SilentlyContinue }
         else { $env:NEKOTUI_TOOLS_DIR = $previousTools }
     }
-    foreach ($binary in @('nfqws', 'sing-box')) {
+    foreach ($binary in @('nfqws', 'nfqws2', 'sing-box')) {
         if (-not (Test-Path "$Tools/bin/$binary")) { Die "$Tools/bin/$binary was not fetched" }
     }
+    if (-not (Test-Path "$Tools/zapret2/lua")) { Die "$Tools/zapret2/lua was not fetched" }
+    # Asserted rather than globbed: an empty or partial directory would stage a context the Dockerfile
+    # accepts and the engine cannot use, because the compiler's `--lua-init` paths would then name
+    # files that are not there.
+    $luaModules = @(Get-ChildItem "$Tools/zapret2/lua" -Filter '*.lua' -File)
+    if ($luaModules.Count -ne 6) { Die "$Tools/zapret2/lua holds $($luaModules.Count) modules, expected 6" }
 
     $nfqwsDigest = Get-Digest "$Tools/bin/nfqws"
+    $nfqws2Digest = Get-Digest "$Tools/bin/nfqws2"
     $singBoxDigest = Get-Digest "$Tools/bin/sing-box"
-    $stamp = "$target $nfqwsDigest $singBoxDigest"
+    $luaDigest = Get-DirectoryDigest "$Tools/zapret2/lua"
+    $luaCompat = (& cargo run -p xtask --locked -q -- zapret-lua-index --compat-only | Select-Object -Last 1).ToString().Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $luaCompat) { Die 'the pinned lua_compat could not be read' }
+    $stamp = "$target $nfqwsDigest $nfqws2Digest $singBoxDigest $luaDigest"
 
     $stampPath = Join-Path $State 'image.stamp'
     if ((Test-Path $stampPath) -and ((Get-Content $stampPath -Raw).Trim() -eq $stamp) -and
@@ -1147,9 +1216,14 @@ the daemon cannot reach the registry and the repair did not fix it, so the image
 
     Say "staging the build context in $Context"
     if (Test-Path $Context) { Remove-Item -Recurse -Force $Context }
-    New-Item -ItemType Directory -Force -Path "$Context/bin" *> $null
+    New-Item -ItemType Directory -Force -Path "$Context/bin", "$Context/zapret2" *> $null
     Copy-Item packaging/zapret-ctr/Dockerfile, packaging/zapret-ctr/entrypoint.sh -Destination $Context
     Copy-Item "$Tools/bin/nfqws", "$Tools/bin/sing-box" -Destination "$Context/bin"
+    # The zapret2 engine and its Lua travel together, and land at the paths
+    # `neko-runtime::zapret::lua_index::CONTAINER_LUA_DIR` names in every compiled argv.
+    Copy-Item "$Tools/bin/nfqws2" -Destination "$Context/zapret2/nfqws2"
+    New-Item -ItemType Directory -Force -Path "$Context/zapret2/lua" *> $null
+    Copy-Item "$Tools/zapret2/lua/*.lua" -Destination "$Context/zapret2/lua"
 
     $arch = ($target -split '-')[0]
     Say "building $Image for linux/$arch"
@@ -1159,6 +1233,9 @@ the daemon cannot reach the registry and the repair did not fix it, so the image
         'build',
         '--platform', "linux/$arch",
         '--label', "nekotui.zapret.nfqws=$nfqwsDigest",
+        '--label', "nekotui.zapret.nfqws2=$nfqws2Digest",
+        '--label', "nekotui.zapret.zapret2-lua=$luaDigest",
+        '--label', "nekotui.zapret.lua_compat=$luaCompat",
         '--label', "nekotui.zapret.sing-box=$singBoxDigest",
         '--label', "nekotui.zapret.target=$target",
         '-t', $Image,
@@ -1168,7 +1245,9 @@ the daemon cannot reach the registry and the repair did not fix it, so the image
 
     New-Item -ItemType Directory -Force -Path $State *> $null
     Set-Content -Path $stampPath -Value $stamp
-    Ok "built $Image (nfqws $($nfqwsDigest.Substring(0,16))…, sing-box $($singBoxDigest.Substring(0,16))…)"
+    $script:Zapret2LuaCompat = $luaCompat
+    if (-not (Test-EngineBanner -ImageName $Image)) { Die 'the image could not confirm the zapret2 engine banner' }
+    Ok "built $Image (nfqws $($nfqwsDigest.Substring(0,16))…, nfqws2 $($nfqws2Digest.Substring(0,16))…, sing-box $($singBoxDigest.Substring(0,16))…)"
 }
 
 # ---------------------------------------------------------------------------------------------

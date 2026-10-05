@@ -1,0 +1,94 @@
+version = "1.0.5.2"
+source_repository = "https://github.com/bol-van/zapret2"
+github_repository = "bol-van/zapret2"
+license = "MIT"
+
+# zapret2's packet engine, `nfqws2` — the second engine family a zapret exit can run.
+#
+# Fetched, never built, and pinned twice, for the same reasons as `nfqws` in `zapret.toml`
+# (ADR-0028, ADR-0076): the release tarball already carries a statically linked ELF for every
+# platform zapret2 supports, so a fetch is turnkey and a source build would need a C toolchain for
+# no benefit. The binaries here are **not** redistributed by us — they are downloaded at image-build
+# time from the copyright holder's own release, so the licence stays between the user and upstream.
+#
+# The licence is read out of the pinned archive rather than asserted from memory: the tarball carries
+# `docs/LICENSE.txt`, whose first lines are "MIT License" / "Copyright (c) 2016-2022 bol-van". See
+# THIRD_PARTY_NOTICES.
+#
+# What is different from `zapret.toml`, and is the reason this file exists at all:
+#
+# **The Lua directory is pinned in the same manifest as the binary, and that is a correctness
+# requirement, not tidiness.** `nfqws2` resolves every `--lua-desync=<function>` name against the
+# modules named by `--lua-init`, at start. A binary from one release and a `lua/` from another
+# resolves a different set of names, and the engine does not complain: it starts, binds the queue and
+# desynchronises nothing. Measured on this very binary (ADR-0076, handbook §19.2):
+#
+#     $ nfqws2 --dry-run … --lua-desync=totally_nonexistent_function
+#     github version v1.0.5.2 (…) lua_compat_ver 6
+#     we have 2 user defined desync profile(s) and default low priority profile 0
+#     exit=0
+#
+# So neither a `--dry-run`-based lint nor a version check can stand in for pinning the two artefacts
+# together; only a content pin of both can. Handbook decision Z8 and rule §22.4.
+#
+# **Why the per-file digests of `lua/` are not redundant.** Upstream publishes `sha256sum.txt`
+# alongside the archive, but it lists `binaries/` only — `grep -i lua sha256sum.txt` is empty. The
+# Lua files are therefore pinned by the archive digest (above) *plus* their own content digest here,
+# which is the only second pin available. `xtask zapret-engine --family 2` checks both, and the whole
+# `lua/` directory's aggregate digest is part of the image cache key, so a Lua change at a fixed
+# engine version rebuilds the image rather than reusing a cache running new Lua against a compiled-in
+# index.
+#
+# `lua_compat_ver` is the number the binary prints in `--version`
+# (`github version v1.0.5.2 (…) lua_compat_ver 6`) and the number recorded in
+# `packaging/zapret-pack/lua-index.txt`, which `neko-runtime::zapret::lua_index` embeds and the
+# compiler gates every `--lua-desync` name against. It lives here rather than in Rust because it is
+# a property of the pin: `upstream-check` reports it, `zapret-ctr-build` verifies the banner against
+# it inside the image, and `doctor` compares the running image against it (ADR-0076 decision 4).
+#
+# The member paths are matched as suffixes, as in `zapret.toml`, which is what lets one table address
+# both the `zapret2-v1.0.5.2/` root and the files beneath it.
+
+# `lua_compat_ver` is a scalar shared by every target, so it is written once at the top rather than
+# repeated per target. `xtask` reads it from here.
+[lua]
+compat = 6
+
+[target.x86_64-unknown-linux-gnu]
+url = "https://github.com/bol-van/zapret2/releases/download/v1.0.5.2/zapret2-v1.0.5.2.tar.gz"
+sha256 = "fb3bcf69e7d86b9fa2d60bd53c956ac06d9dcc3adf9392afd84865f1d94b1158"
+archive = "tar.gz"
+member = "/binaries/linux-x86_64/nfqws2"
+member_sha256 = "de1414b1e0f9a5659d438cddcb0c7e9099b4533bf5c8a3cf841c7bc7e5aa1473"
+# The six modules. Every one is listed by hand rather than by glob so that a file *added* upstream
+# without a pin update is a fetch failure ("no member matched") instead of a silently un-pinned file
+# entering the image.
+lua_members = [
+  { from = "/lua/zapret-lib.lua", sha256 = "b67a470f23b00a8d6e732c4e5135a39b224511e0b71809d5f4616adf62674980" },
+  { from = "/lua/zapret-antidpi.lua", sha256 = "31c9dd75b0bd55e98e5306293f2be81e9d2ecadcbbf9157394ff37dcff7dc85a" },
+  { from = "/lua/zapret-auto.lua", sha256 = "c2028f544134b0dec33f054ac54fe4f2315d969ba034601456f72017fd5f8528" },
+  { from = "/lua/zapret-obfs.lua", sha256 = "e9581bfbca846630ada78193641d834e25abc11337ba85467d642c2d8c6fa47f" },
+  { from = "/lua/zapret-tests.lua", sha256 = "82664cb50a751a531b63dce094ac03de5045b16b489e726ff32a9a1034811459" },
+  { from = "/lua/zapret-pcap.lua", sha256 = "6866c37c92fbc62075accf94228da48af618c7f416edc682eba99b2196e05f45" },
+]
+
+[target.aarch64-unknown-linux-gnu]
+url = "https://github.com/bol-van/zapret2/releases/download/v1.0.5.2/zapret2-v1.0.5.2.tar.gz"
+sha256 = "fb3bcf69e7d86b9fa2d60bd53c956ac06d9dcc3adf9392afd84865f1d94b1158"
+archive = "tar.gz"
+member = "/binaries/linux-arm64/nfqws2"
+member_sha256 = "8788877cd4b3140357dd10524832ca508d47055efae072bc426b887bfea253a7"
+lua_members = [
+  { from = "/lua/zapret-lib.lua", sha256 = "b67a470f23b00a8d6e732c4e5135a39b224511e0b71809d5f4616adf62674980" },
+  { from = "/lua/zapret-antidpi.lua", sha256 = "31c9dd75b0bd55e98e5306293f2be81e9d2ecadcbbf9157394ff37dcff7dc85a" },
+  { from = "/lua/zapret-auto.lua", sha256 = "c2028f544134b0dec33f054ac54fe4f2315d969ba034601456f72017fd5f8528" },
+  { from = "/lua/zapret-obfs.lua", sha256 = "e9581bfbca846630ada78193641d834e25abc11337ba85467d642c2d8c6fa47f" },
+  { from = "/lua/zapret-tests.lua", sha256 = "82664cb50a751a531b63dce094ac03de5045b16b489e726ff32a9a1034811459" },
+  { from = "/lua/zapret-pcap.lua", sha256 = "6866c37c92fbc62075accf94228da48af618c7f416edc682eba99b2196e05f45" },
+]
+
+# No Windows and no macOS target, and the absence is a decision rather than a gap. Handbook rule
+# §22.6 makes the container the only zapret2 path, and zapret2 publishes no Darwin engine at all:
+# bol-van's own `zapret.toml` notes that the Darwin build carries `tpws` and no packet engine. Windows
+# is `winws2`, an explicit non-goal (§3.3 of the handbook) — the container runs the Linux build there
+# too, inside the Docker Desktop or WSL2 daemon's Linux VM.

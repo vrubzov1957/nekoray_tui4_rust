@@ -1,5 +1,77 @@
 # Changelog
 
+## Unreleased — iteration 22
+
+- **the zapret2 engine actually runs: one exit image carries both engines, and the Lua the second one
+  loads is pinned with it** (ADR-0076; the zapret2 foundation handbook §5 Z2-0). Iteration 21 could
+  compile a zapret2 strategy and could not start one — no image had `nfqws2` or the `lua/` directory
+  it loads. Nothing about the existing `nfqws`/`winws` paths changes behaviour.
+  - **`upstream/zapret2.toml` pins zapret2 `v1.0.5.2` twice over.** The archive digest, plus a content
+    digest for `binaries/linux-{x86_64,arm64}/nfqws2` **and for all six `lua/*.lua`**. The second pin
+    is not redundant bookkeeping: upstream's published `sha256sum.txt` lists `binaries/` only, so
+    archive-plus-member is the only second pin the Lua has. The manifest also records `[lua] compat =
+    6` — the number `nfqws2 --version` prints and the number `packaging/zapret-pack/lua-index.txt`
+    records — because a value compiled into Rust would turn every pin bump into a code change.
+  - **the engine and its Lua are pinned *together* because the engine fails silently without them.**
+    `nfqws2` resolves every `--lua-desync` name against those modules at start and says nothing when a
+    name is missing. Measured on the pinned binary: `--dry-run` with
+    `--lua-desync=totally_nonexistent_function` prints its banner, reports the profile count and
+    **exits 0**. So a `--dry-run` lint cannot stand in for pinning the two artefacts together, and a
+    binary from one release with Lua from another is an engine that runs and desynchronises nothing.
+  - **`xtask zapret-engine --family 2`** fetches `nfqws2` and the six modules and verifies both;
+    family 1's behaviour is untouched. **`xtask zapret-lua-index`** regenerates the committed
+    function index from the fetched Lua — byte-identically, verified by diff — and `--check` is the
+    form CI asks whether it is current. `upstream-check` now reports `zapret2` with its `lua_compat`,
+    because a newer zapret2 at the same level is safe and a changed one is not, which a tag comparison
+    alone would not show.
+  - **the image carries both engines; the bundle says which one runs.** `nfqws2` and `lua/` land under
+    `/opt/zapret2`, the path `neko-runtime::zapret::lua_index::CONTAINER_LUA_DIR` already names and
+    every compiled `--lua-init` emits. `entrypoint.sh` picks the engine from the bundle's `engine`
+    file — `nfqws` is the default when the file is absent, so an exit written before this behaves
+    exactly as before — and **refuses an unknown name** instead of falling back. A catch-all would
+    turn a corrupt bundle into a running exit executing the wrong engine for the chosen strategy, a
+    state no other layer could detect.
+  - **`scripts/test-zapret-entrypoint.sh`** runs the real entrypoint against fake engines: the default,
+    each explicit engine, an unknown name, a z2 request against an image without `nfqws2`, and a
+    missing `argv.txt` — 14 checks. It was made to **fail** first, by introducing exactly the
+    catch-all branch it exists to catch.
+  - **the image cache is keyed on the Lua too, and the banner is checked in the image.** Both build
+    scripts key the cache on a digest of the whole `lua/` directory, so a Lua change at a fixed engine
+    version rebuilds instead of reusing an image running new Lua against a compiled-in index. The
+    build then runs the image's own `nfqws2 --version` and refuses to finish unless the printed
+    `lua_compat_ver` matches the pin — the one check that can only happen where the platform is Linux
+    by construction, and reported as such rather than assumed on a host that cannot run it.
+
+- **fix: the `--out-range`/`--in-range` validator accepted tokens the engine rejects, and refused one
+  it runs.** Found by running the compiler's own golden argv through the pinned `nfqws2`, which
+  answered `invalid packet range value : d1` — a token our own test asserted as valid. Reading
+  `nfq2/filter.c` (`packet_range_parse` / `packet_pos_parse`) and then measuring token by token
+  against the binary showed the rule was wrong in both directions: a single `dN` is **not** a range,
+  a bare letter is **not** a counter (`d`, `d-d`, `d1-d` all exit 1), and `b` is a valid direction
+  letter the manual omits. `is_range_token` now matches the engine and carries the measurement as its
+  documentation. Left alone this was a strategy that passes every gate, is written to a bundle, and
+  dies at container start — the failure mode this whole track exists to remove.
+
+- **W-0: the WARP spike, answered from the pinned `usque` v4.2.1 source rather than from the research
+  document** (`docs/architecture/warp-w0-findings.md`). Three of its four questions are closed, and
+  two of the handbook's own statements turn out to be wrong:
+  - **`config.json` has no `license` field**, and carries four `endpoint_*` fields the handbook's
+    `WarpAccount` does not have. `WarpAccount` must be rebuilt against the real layout — ten fields,
+    `private_key` and `access_token` the secrets. A persisted WARP+ key has no upstream counterpart.
+  - **`usque` knows one API host**, `api.cloudflareclient.com`, while the handbook specifies a
+    failover starting at `api.devices.cloudflare.com`. Both hosts were measured reachable from this
+    network and answer identically, so the ordering is a decision for W-1 to record, not an
+    observation.
+  - **the `socks` command line is confirmed**: `-c/--config` is a *persistent root* flag, so
+    `usque socks -b 127.0.0.1 -p <port> -c <path> [--http2]` is right, and both transports share one
+    SNI — the `VARIANTS` table W-2 must build is `{h3, h2} × {endpoint_v4, endpoint_h2_v4}`, not a
+    list of hostnames.
+  - **not verified, and said so**: `usque register` end to end and `warp=on` from a real tunnel. That
+    creates a Cloudflare device on a third party's service, which this iteration is not authorised to
+    do. The consequence is recorded rather than absorbed: the `VARIANTS` table has **no entries yet**,
+    and `fixtures/warp/usque-config.golden.json` does not exist, so W-2's `spec::render` golden test
+    has nothing to compare against until someone runs the spike.
+
 ## Unreleased — iteration 21
 
 - **the zapret2 vertical's foundation: IR v2, a store projection, and a compiler that refuses what the

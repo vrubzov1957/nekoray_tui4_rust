@@ -278,9 +278,39 @@ pub fn is_hex_bytes(value: &str) -> bool {
 
 /// `true` when `value` matches zapret2's `--out-range`/`--in-range` grammar (V6).
 ///
-/// The manual spells it `[(n|a|d|s|p)<int>](-|<)[(n|a|d|s|p)<int>]`, plus the standalone literals `a`
-/// and `x`. A side may be empty (`-d10`, `d1-`), the separator may be `-` or `<`, and the unsigned
-/// integer may be absent (`d`).
+/// **The separator is mandatory unless the whole token is the literal `a` or `x`.** That is the one
+/// point the manual's grammar is easy to read wrong, and it is the difference between a strategy
+/// that runs and one that dies at start:
+///
+/// ```
+/// use neko_domain::zapret::is_range_token;
+/// assert!(!is_range_token("d1-d"));  // refused: `d` carries no counter
+/// assert!(!is_range_token("d1"));    // refused: no separator, so no range
+/// assert!(is_range_token("d1-"));    // open upper bound
+/// assert!(is_range_token("-d10"));   // open lower bound
+/// assert!(is_range_token("a"));      // the one literal that needs no separator
+/// ```
+///
+/// The rule was read out of `nfq2/filter.c` (`packet_range_parse` / `packet_pos_parse`) and then
+/// confirmed token by token against the pinned binary, because the cost of getting it backwards is
+/// not a compile error: a token we accept and the engine rejects produces a strategy that passes
+/// every gate, is written to a bundle, and then exits at container start with
+/// `invalid packet range value` — a strategy that is enabled and does nothing.
+///
+/// What the engine accepts, measured on `v1.0.5.2`:
+///
+/// | token | engine | note |
+/// |---|---|---|
+/// | `a`, `x` | accepted | the two standalone literals; `x` means "from here on" |
+/// | `d1-d1`, `d5<d25`, `n5-s2` | accepted | both sides carry a letter and a counter |
+/// | `d1-`, `-d1` | accepted | an absent side means "unbounded" |
+/// | `d1`, `d`, `d-d`, `d1-d`, `n-d` | **rejected** | a single `dN` is not a range; a bare letter is not a counter |
+/// | `1` | rejected | a side must start with a direction letter |
+/// | `b1-d2` | accepted | `b` is a valid direction letter, though the manual omits it |
+///
+/// The letter set is therefore `n a d s p b x`, one wider than the manual's `n|a|d|s|p`, because
+/// `packet_pos_parse` accepts `b` and a strategy using it would otherwise be refused at compile time
+/// for a token the engine runs.
 #[must_use]
 pub fn is_range_token(value: &str) -> bool {
     let value = value.trim();
@@ -290,6 +320,9 @@ pub fn is_range_token(value: &str) -> bool {
     if value.is_empty() {
         return false;
     }
+    // `packet_range_parse` splits on `-` first and `<` second, and a token may carry only one
+    // separator; `d1-d2-d3` reaches the parser as `from=d1`, separator `-`, `to=d2-d3`, and the
+    // trailing text makes `packet_pos_parse` fail.
     let (left, right) = if let Some((left, right)) = value.split_once('<') {
         (left, Some(right))
     } else if let Some(index) = value.find('-') {
@@ -297,32 +330,33 @@ pub fn is_range_token(value: &str) -> bool {
     } else {
         (value, None)
     };
-    if left.is_empty() && right.is_none() {
+    // No separator at all: only the two literals above survive `packet_range_parse`, which returns
+    // `false` for every other single side.
+    let Some(right) = right else {
         return false;
+    };
+    if left.is_empty() {
+        // `-d10` / `<d10`: an open lower bound, where the whole token begins with the separator.
+        return right.is_empty() || is_range_side(right);
     }
-    if !left.is_empty() && !is_range_side(left) {
-        return false;
-    }
-    match right {
-        None => true,
-        Some(side) => side.is_empty() || is_range_side(side),
-    }
+    is_range_side(left) && (right.is_empty() || is_range_side(right))
 }
 
-/// One side of a range token: a direction letter (`n`/`a`/`d`/`s`/`p`) and optional digits.
+/// One side of a range token: a direction letter and the counter it applies to.
+///
+/// A bare letter is **not** a side. `packet_pos_parse` requires `sscanf(s+1, "%u") == 1`, so `d`
+/// parses as no counter and fails — which is why `d-d` and `d1-d` are refused by the engine and must
+/// be refused here too.
 fn is_range_side(side: &str) -> bool {
     let mut chars = side.chars();
     let Some(first) = chars.next() else {
         return false;
     };
-    if !matches!(first, 'n' | 'a' | 'd' | 's' | 'p') {
+    if !matches!(first, 'n' | 'a' | 'd' | 's' | 'p' | 'b' | 'x') {
         return false;
     }
     let digits = &side[first.len_utf8()..];
-    if digits.is_empty() {
-        return true;
-    }
-    digits.chars().all(|ch| ch.is_ascii_digit())
+    !digits.is_empty() && digits.chars().all(|ch| ch.is_ascii_digit())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2195,11 +2229,17 @@ mod tests {
             z2_spec(program_v6).validate().unwrap_err().rule,
             StrategyRule::RangeGrammar
         );
-        // …and the valid spellings are accepted.
-        for range in ["a", "x", "d1", "-d10", "d1-", "d5<d25", "n1-n3"] {
+        // …and the valid spellings are accepted. Every token here was run through the pinned
+        // `nfqws2` and accepted; every token in the refusal list was run through it and rejected.
+        for range in [
+            "a", "x", "d1-d1", "-d10", "d1-", "d5<d25", "n1-n3", "b1-d2", "n5-s2",
+        ] {
             assert!(is_range_token(range), "{range} should be accepted");
         }
-        for range in ["", "q1", "1-2", "d1-d2-d3"] {
+        // A single `dN` is **not** a range. The engine returns `invalid packet range value` for it,
+        // so accepting it here would produce a bundle that starts and then dies — measured, not
+        // inferred from the manual.
+        for range in ["", "q1", "1-2", "d1-d2-d3", "d1", "d", "d-d", "d1-d", "n-d"] {
             assert!(!is_range_token(range), "{range} should be refused");
         }
     }
