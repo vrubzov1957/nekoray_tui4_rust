@@ -150,6 +150,22 @@ impl PresetSource {
         )
     }
 
+    /// The name a user reads: the upstream name, then the source in brackets (`ADR-0085`).
+    ///
+    /// `general ALT11 [flowseal]` — not `flowseal-z2-general-alt11`. Two fields are deliberately
+    /// absent. The **engine** is absent because it is a property of the strategy that the list already
+    /// renders as its own column (`zapret_strategies.engine_family`, handbook §8.1 rule 2), so a name
+    /// carrying `z2` says the same thing twice and would have to be rewritten on an engine upgrade.
+    /// The **slug's** lowercasing and hyphenation are absent because the upstream name is what a user
+    /// searches for, and `general ALT11` is what the upstream file calls it.
+    ///
+    /// The source stays, because it answers the one question a name cannot answer by itself — «who
+    /// wrote this» — and two lineages ship strategies that differ only by source.
+    #[must_use]
+    pub fn display_name(&self) -> String {
+        format!("{} [{}]", self.upstream_name, slugify(&self.source))
+    }
+
     /// The provenance a packed strategy carries.
     #[must_use]
     pub fn provenance(&self, pack_id: &str) -> StrategyProvenance {
@@ -458,9 +474,12 @@ pub struct ParsedPreset {
 
 /// Convert `text` into an [`Nfqws2`](neko_domain::EngineFamily::Nfqws2) strategy.
 ///
-/// `source` decides the name and the slug (`ADR-0081`), `provenance` is stamped on the spec, and every
-/// referenced asset is resolved through `assets`. The spec's own `name` is the **slug**, so the list a
-/// user reads, the pack record and the provenance all spell the strategy one way.
+/// `source` decides the name and the slug (`ADR-0081` as amended by `ADR-0085`), `provenance` is
+/// stamped on the spec, and every referenced asset is resolved through `assets`. The spec's own `name`
+/// is the **display name** — `<upstream name> [<source>]`, e.g. `general ALT11 [flowseal]` — while the
+/// **slug** stays the pack identity `<source>-<engine>-<slugified upstream name>`. The two are
+/// deliberately different strings: the slug is what `pack install` reconciles against and must not
+/// move, and the name is what a user reads and must not carry the engine twice.
 ///
 /// # Errors
 ///
@@ -608,11 +627,17 @@ pub fn parse(
                     );
                 }
                 let profile = current_profile_mut(&mut current, file, line, flag)?;
+                // **Accumulate, never assign.** `nfqws2 --help` says «multiple hostlists allowed» and
+                // «multiple ipsets allowed» for these four, and a profile matches when ANY of them
+                // matches — so a second `--hostlist` adds a second way to match, it does not replace
+                // the first. Assigning kept only the last one, which is how the vendored ALT11 lost 10
+                // of the 11 hostlists of its p6 profile (Discord, Facebook, Instagram, Twitter, Roblox,
+                // itch, soundcloud, rutracker, rutor, other — all shipped, none reachable).
                 match flag {
-                    "hostlist" => profile.filter.hostlist = resolved,
-                    "hostlist-exclude" => profile.filter.hostlist_exclude = resolved,
-                    "ipset" => profile.filter.ipset = resolved,
-                    _ => profile.filter.ipset_exclude = resolved,
+                    "hostlist" => profile.filter.hostlist.extend(resolved),
+                    "hostlist-exclude" => profile.filter.hostlist_exclude.extend(resolved),
+                    "ipset" => profile.filter.ipset.extend(resolved),
+                    _ => profile.filter.ipset_exclude.extend(resolved),
                 }
             }
             "hostlist-domains" => {
@@ -671,7 +696,7 @@ pub fn parse(
 
     let mut spec = ZapretStrategySpec {
         id: ZapretStrategyId::new(),
-        name: source.slug(),
+        name: source.display_name(),
         description: Some(format!(
             "{} ({}), converted from the zapret2 preset {:?}",
             source.upstream_name, source.upstream_ref, file
@@ -1349,10 +1374,10 @@ mod tests {
         let named = source("general ALT (game filter)");
         assert_eq!(named.slug(), "flowseal-z2-general-alt-game-filter");
 
-        // The spec's own name is the slug, so the list a user reads, the pack record and the
-        // provenance spell the strategy one way.
+        // The spec's own name is the *display* name, and it is deliberately not the slug: the engine
+        // is already a column, so the name must not spell it again (`ADR-0085`).
         let parsed = parse_golden("general ALT");
-        assert_eq!(parsed.spec.name, "flowseal-z2-general-alt");
+        assert_eq!(parsed.spec.name, "general ALT [flowseal]");
         match &parsed.spec.provenance {
             StrategyProvenance::Pack { pack_id, slug, .. } => {
                 assert_eq!(pack_id, "2026.10.6");
@@ -1360,6 +1385,43 @@ mod tests {
             }
             other => panic!("a vendored preset carries Pack provenance, not {other:?}"),
         }
+    }
+
+    /// A second `--hostlist` **adds** a way to match; it does not replace the first.
+    ///
+    /// `nfqws2 --help` says «multiple hostlists allowed» and «multiple ipsets allowed», and a profile
+    /// matches when ANY of them matches. Assigning rather than extending kept only the last line, which
+    /// is how the vendored ALT11 silently lost 10 of the 11 hostlists of its p6 profile — every one of
+    /// them shipped in the pack, none of them reachable. The ASCII-only names below are the two the
+    /// helper already holds; the point is the count, not the file.
+    #[test]
+    fn repeated_hostlist_and_ipset_flags_accumulate_rather_than_replace() {
+        let text = concat!(
+            "--name=p\n",
+            "--filter-tcp=443\n",
+            "--hostlist=lists/git-zapret-moe.txt\n",
+            "--hostlist=lists/discord.txt\n",
+            "--ipset=lists/discord.txt\n",
+            "--ipset=lists/git-zapret-moe.txt\n",
+            "--lua-desync=send:repeats=2\n",
+        );
+        let source = source("repeated");
+        let provenance = source.provenance("2026.10.6");
+        let mut assets = assets();
+        let parsed = parse(text, "repeated.txt", &source, provenance, &mut assets)
+            .expect("two hostlists and two ipsets parse");
+        let program = parsed.spec.nfqws2.as_ref().expect("a zapret2 program");
+
+        assert_eq!(program.profiles.len(), 1);
+        let filter = &program.profiles[0].filter;
+        assert_eq!(
+            filter.hostlist.len(),
+            2,
+            "both --hostlist lines must survive"
+        );
+        assert_eq!(filter.ipset.len(), 2, "both --ipset lines must survive");
+        assert_eq!(filter.hostlist[0].name, "git-zapret-moe.txt");
+        assert_eq!(filter.hostlist[1].name, "discord.txt");
     }
 
     /// An asset the source references but the resolver does not hold is a located error, not a

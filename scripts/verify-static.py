@@ -281,13 +281,23 @@ def _pack_matches_allowlist() -> bool:
     found = {record["slug"] for record in rest if record.get("t") == "strategy"}
     if expected != found:
         return False
-    # Each strategy's own name is its slug (`ADR-0081`), so the record cannot claim one thing and be
-    # listed as another.
-    return all(
-        record["spec"]["name"] == record["slug"]
-        for record in rest
-        if record.get("t") == "strategy"
-    )
+    # `ADR-0085` split the two strings `ADR-0081` had merged: the record's `name` is the spec's
+    # **display** name `<upstream name> [<source>]`, and the slug is a different string that stays
+    # the pack identity `pack install` reconciles against. So there are two assertions here, not one.
+    # The first is the one that survived the split — the record cannot claim one thing and carry a
+    # spec saying another. The second is the new one: the display name is exactly what the slug's
+    # source token and the curated upstream name spell, so a rename that edited the spec but forgot
+    # the record, or invented a source the slug does not begin with, fails here.
+    upstream = {entry["slug"]: entry["name"] for entry in curated.get("strategy", [])}
+    for record in rest:
+        if record.get("t") != "strategy":
+            continue
+        spec = record.get("spec", {})
+        if record.get("name") != spec.get("name"):
+            return False
+        if spec.get("name") != f'{upstream.get(record["slug"], "")} [{record["slug"].split("-")[0]}]':
+            return False
+    return True
 
 
 def _golden_ir_matches_allowlist() -> bool:
@@ -1170,6 +1180,9 @@ def check_dns_subsystem() -> None:
     # property of *text* — a boundary, an ordering, a table that must not be able to hold a secret.
     warp_control = read("crates/neko-control/src/warp.rs")
     _adr_0083 = ROOT / "docs/adr/ADR-0083-the-warp-variant-table-lists-the-engines-transports.md"
+    _adr_0085 = (
+        ROOT / "docs/adr/ADR-0085-the-strategys-name-is-a-display-name-and-its-slug-is-its-identity.md"
+    )
     # The zapret2 export's asset walk. Iteration 27 found it returning only `spec.hostlists` for a
     # zapret2 spec, so every exported bundle named files it did not contain and zapret2 refused to
     # start (`nfqws.c`: `LoadAllHostLists()` -> `exit_clean(1)`). Asserted as text because the
@@ -1753,6 +1766,23 @@ def check_dns_subsystem() -> None:
                 "Status: Accepted" in _adr_0083.read_text(encoding="utf-8")
                 or "**Status:** Accepted" in _adr_0083.read_text(encoding="utf-8")
             ),
+        ),
+        (
+            "ADR-0085 exists and the display name is derived in exactly one place (§8.1 rule 2)",
+            # ADR-0081 decision 1 made the spec's `name` *be* the slug, and the strategy list then
+            # read `2 flowseal-z2-general-alt11` — the engine spelled twice, because §8.1 rule 2
+            # already gives it its own column. ADR-0085 splits the display name from the slug that
+            # `pack install` reconciles against, so the decision has to be citable and the split has
+            # to hold: one function builds the name, and the pack record reads it back out of the
+            # spec rather than repeating the upstream name it happens to also hold.
+            _adr_0085.exists()
+            and (
+                "Status: Accepted" in _adr_0085.read_text(encoding="utf-8")
+                or "**Status:** Accepted" in _adr_0085.read_text(encoding="utf-8")
+            )
+            and "pub fn display_name" in read("crates/neko-import/src/zapret/z2preset.rs")
+            and "name: source.display_name()" in read("crates/neko-import/src/zapret/z2preset.rs")
+            and "name: spec.name.clone()" in read("crates/neko-import/src/zapret/pack.rs"),
         ),
         (
             "WARP is reachable from the shell and the keys (handbook §5 W-4, §13.5)",

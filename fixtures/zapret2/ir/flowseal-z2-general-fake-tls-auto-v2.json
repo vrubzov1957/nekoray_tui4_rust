@@ -1,6 +1,6 @@
 {
   "id": "d10d1cf4-0320-8e37-abf2-381af6ff0e36",
-  "name": "flowseal-z2-general-fake-tls-auto-v2",
+  "name": "general FAKE TLS AUTO v2 [flowseal]",
   "description": "general FAKE TLS AUTO v2 (https://git.zapret.moe/zapretdiscordyoutube/zapret2-youtube-discord.git@7d5aec1bc7a8693dd20628f36ed40fb3d6897fc5), converted from the zapret2 preset \"general FAKE TLS AUTO v2\"",
   "window": {
     "tcp": [
@@ -23,6 +23,56 @@
       "sha256": "5d50a48a8d6289ba5c8a1b6418075c94cc6fa053732f7675e1e1ba1dbabd3bf2",
       "name": "youtube.txt",
       "size": 425
+    },
+    {
+      "sha256": "f5e85dca3c96cbe4488fecd240e70637ac9b32a553456a94c4560c4d136af421",
+      "name": "discord.txt",
+      "size": 713
+    },
+    {
+      "sha256": "f40834b2fb129ac3480224355a2c2b9fb5fb57ce0ca64ce16c95934ddb2218cd",
+      "name": "other.txt",
+      "size": 2578
+    },
+    {
+      "sha256": "3423487db01a26394ad2731fc98eb8f5180d9cc7f62bc2168eb4aa8dd94ccda1",
+      "name": "soundcloud.txt",
+      "size": 394
+    },
+    {
+      "sha256": "e24f1b4b14300ed8ba88e02983d002176e4928e65c1ea30bb8a9473898e8f7ed",
+      "name": "rutracker.txt",
+      "size": 217
+    },
+    {
+      "sha256": "1b32d38ef68596fb3995c03339ad13858b8e02544ec5cb8cec34a2592683a126",
+      "name": "rutor.txt",
+      "size": 20
+    },
+    {
+      "sha256": "59178ce4746749b7d32d0ae665f6a70f161e2b15f5ca7a6e300d0d8e8448ca4d",
+      "name": "roblox.txt",
+      "size": 1129
+    },
+    {
+      "sha256": "18a8c7f8a3ff0ba9c644d4d0170a5a6ac6e5fc3d02956c9931171022d98b42ab",
+      "name": "itch.txt",
+      "size": 80
+    },
+    {
+      "sha256": "6cf15ee01f5c337cc2989cacacee20556de7c5939d79b6213db9b8c14ce65ff2",
+      "name": "facebook.txt",
+      "size": 45
+    },
+    {
+      "sha256": "faf28dd94ce5ff5524856cc849e0b2bb756a356c2e2310317e8daf5df2eb2176",
+      "name": "instagram.txt",
+      "size": 31
+    },
+    {
+      "sha256": "5451b7fd5de5a7d8087eabc21d5f4a3995da963e596303f9f427990c2728f432",
+      "name": "twitter.txt",
+      "size": 35
     },
     {
       "sha256": "67008e166d59b9259d59d98ddf98205c7c1da97db55d1ce7cb1033a9e95f6a8c",
@@ -982,6 +1032,56 @@
             "8443"
           ],
           "hostlist": [
+            {
+              "sha256": "f5e85dca3c96cbe4488fecd240e70637ac9b32a553456a94c4560c4d136af421",
+              "name": "discord.txt",
+              "size": 713
+            },
+            {
+              "sha256": "f40834b2fb129ac3480224355a2c2b9fb5fb57ce0ca64ce16c95934ddb2218cd",
+              "name": "other.txt",
+              "size": 2578
+            },
+            {
+              "sha256": "3423487db01a26394ad2731fc98eb8f5180d9cc7f62bc2168eb4aa8dd94ccda1",
+              "name": "soundcloud.txt",
+              "size": 394
+            },
+            {
+              "sha256": "e24f1b4b14300ed8ba88e02983d002176e4928e65c1ea30bb8a9473898e8f7ed",
+              "name": "rutracker.txt",
+              "size": 217
+            },
+            {
+              "sha256": "1b32d38ef68596fb3995c03339ad13858b8e02544ec5cb8cec34a2592683a126",
+              "name": "rutor.txt",
+              "size": 20
+            },
+            {
+              "sha256": "59178ce4746749b7d32d0ae665f6a70f161e2b15f5ca7a6e300d0d8e8448ca4d",
+              "name": "roblox.txt",
+              "size": 1129
+            },
+            {
+              "sha256": "18a8c7f8a3ff0ba9c644d4d0170a5a6ac6e5fc3d02956c9931171022d98b42ab",
+              "name": "itch.txt",
+              "size": 80
+            },
+            {
+              "sha256": "6cf15ee01f5c337cc2989cacacee20556de7c5939d79b6213db9b8c14ce65ff2",
+              "name": "facebook.txt",
+              "size": 45
+            },
+            {
+              "sha256": "faf28dd94ce5ff5524856cc849e0b2bb756a356c2e2310317e8daf5df2eb2176",
+              "name": "instagram.txt",
+              "size": 31
+            },
+            {
+              "sha256": "5451b7fd5de5a7d8087eabc21d5f4a3995da963e596303f9f427990c2728f432",
+              "name": "twitter.txt",
+              "size": 35
+            },
             {
               "sha256": "67008e166d59b9259d59d98ddf98205c7c1da97db55d1ce7cb1033a9e95f6a8c",
               "name": "whatsapp.txt",

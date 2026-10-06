@@ -1,5 +1,47 @@
 # Changelog
 
+## Unreleased — iteration 29
+
+- **The strategy list reads `general ALT11 [flowseal]` instead of `flowseal-z2-general-alt11`, and the
+  two strings are now deliberately different** (`ADR-0085`, working doc
+  `docs/working/nekotui-rs-iteration-29-working.md`).
+
+  - `ADR-0081` had made one string serve two jobs: the spec's `name` *was* the slug. The list then
+    spelled the engine twice — once as the `1`/`2` badge §8.1 already renders, once inside the name —
+    and put the source first, which is the end a reader does not scan for. `PresetSource::display_name()`
+    now builds `<upstream name> [<source>]`, and the slug stays `<source>-<engine>-<upstream name>`.
+  - **The slug is untouched on purpose**: it is what `pack install` reconciles against, so moving it
+    would turn every installed row into a new strategy. `curated.toml` is unchanged; a re-install
+    classifies the rows as `replaced` (the comparison normalises the strategy `id` away), rewrites
+    `ir_json` and resets `test_outcome` / `last_test_at`.
+  - The pack record's `name` is read back out of the spec rather than from the curated entry, so the
+    record and the spec cannot drift; `scripts/verify-static.py` asserts both halves.
+  - **Consequence to know:** a slug is no longer a `--strategy` selector. `resolve` accepts an id, an
+    id prefix or an exact name, so `flowseal-z2-general-alt11` used to resolve only because the two
+    strings were equal. Say the word if slugs should stay resolvable — that needs the slug carried on
+    the summary row.
+
+- **Fixed: repeated `--hostlist` / `--ipset` flags were overwritten, not accumulated.** `nfqws2 --help`
+  says «multiple hostlists allowed» / «multiple ipsets allowed», and a profile matches when *any* of
+  them matches, so a second `--hostlist` adds a way to match. The parser assigned, keeping only the
+  last line — which is how the vendored `general ALT11` lost 10 of the 11 hostlists of its `p6`
+  profile (Discord, Facebook, Instagram, Twitter, Roblox, itch, soundcloud, rutracker, rutor, other:
+  all shipped in the pack, none reachable). Now extended, with a regression test; the pack grew from
+  49 to **59 assets** (hostlists 6 → 16) and the golden IR was regenerated.
+
+- **Measured: why no zapret2 strategy unblocked YouTube, and what does.** Isolated A/B on the exact
+  exported bundle, two runs each, 9 endpoints: exact export **0/9**; `+ --out-range` **0/9** (so the
+  range was never the fix); `p7` alone → `multidisorder` **5/9**; `p4+p5+p7` → `multidisorder`
+  **9/9, 4/4 groups clear**. The order matters because `nfqws2` takes the first matching profile, and
+  `p4` (`googlevideo.com`) and `p5` (`youtube.txt`) match before `p7`. What breaks everything is the
+  **direct `fake`** whose only fooling is `tcp_ts=-600000`: it kills even *unblocked* traffic (Google
+  and Cloudflare go to `000`). `netzapret` says the same thing from its own measurements —
+  «под туннелем подделки ломаются» — and its catalog carries the very recipe that measured 9/9,
+  `multidisorder:pos=1,host+2,sld+2,sld+5,sniext+1,sniext+2,endhost-2:seqovl=1`.
+  **The recipe change is not applied**: it edits 19 vendored presets and breaks the «No flag was
+  reordered, renamed or dropped» promise in `fixtures/zapret2/README.md`, so it is a decision, not a
+  bug fix. Three options are written up in §8 of the working doc.
+
 ## Unreleased — iteration 28
 
 - **The setup recipe now installs both engines: `zapret-ctr-setup` runs `import` (the 22-strategy

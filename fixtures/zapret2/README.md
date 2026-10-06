@@ -97,7 +97,8 @@ as an exclusion — which is the right failure, but a corpus that cannot build d
 **Eleven of the 52 are byte-identical aliases of another file.** That is upstream's own duplication:
 the same fake payload is published under a descriptive name and a numbered one, and two numbered names
 sometimes point at the same bytes. It is recorded because it is load-bearing: the pack carries one copy
-per *digest* (49 asset lines for 60 references), and it is safe only because the install writes
+per *digest* (41 payload lines for the 52 files; 59 asset lines in all, with the hostlists and ipsets),
+and it is safe only because the install writes
 `assets/<digest>` and the exit materialises every referenced *name* out of it. A change to that
 addressing would silently break the aliases.
 

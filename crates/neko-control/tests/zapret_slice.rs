@@ -299,7 +299,7 @@ async fn the_pack_installs_idempotently_and_leaves_the_imported_rows_alone() {
     assert_eq!(first.unchanged, 0);
     assert_eq!(first.superseded, 0);
     assert_eq!(
-        first.assets, 49,
+        first.assets, 59,
         "one line per distinct digest in the corpus"
     );
     assert!(
@@ -339,23 +339,36 @@ async fn the_pack_installs_idempotently_and_leaves_the_imported_rows_alone() {
             .unwrap_or_else(|error| panic!("resolve {:?}: {error:?}", row.name));
         assert_eq!(resolved.id, row.id, "the pack did not touch {}", row.name);
     }
-    // …and the packed strategies resolve by their slug, which is the name the pack gives them.
+    // …and the packed strategies resolve by the display name the pack gives them (`ADR-0085`). The
+    // **slug** is the pack's identity and is deliberately *not* the name any more: `resolve` accepts
+    // an id, an id prefix or an exact name, so the fact that a slug used to resolve was an accident
+    // of `name == slug`, not a contract — and the split is exactly what makes that visible.
     //
     // The persisted IR is read back through the store rather than trusted from the pack, because the
     // asset check below has to be about the rows that were written.
+    let pack = neko_import::zapret::pack::Pack::decode(&bytes).expect("decode the pack");
     let verify = DbHandle::open(temp.paths.db_file()).expect("reopen the catalog database");
     let mut checked = 0usize;
-    for (slug, sort, label) in &preview.entries {
-        assert_eq!(label, "flowseal");
+    for packed in &pack.strategies {
+        let slug = &packed.slug;
+        assert_eq!(packed.label, "flowseal");
         assert!(
-            (1000..2000).contains(sort),
-            "{slug} sits in the z2 band, not at {sort}"
+            (1000..2000).contains(&packed.sort),
+            "{slug} sits in the z2 band, not at {}",
+            packed.sort
         );
         let resolved = service
-            .resolve(slug)
+            .resolve(&packed.name)
             .await
-            .unwrap_or_else(|error| panic!("resolve {slug}: {error:?}"));
-        assert_eq!(resolved.name, *slug, "the name *is* the slug (ADR-0081)");
+            .unwrap_or_else(|error| panic!("resolve {}: {error:?}", packed.name));
+        // The two strings the ADR split: the name is what a user reads, the slug is what this row is
+        // reconciled by, and neither is the other.
+        assert_ne!(resolved.name, packed.slug, "the name is not the slug");
+        assert!(
+            resolved.name.ends_with("[flowseal]"),
+            "the name carries its source: {}",
+            resolved.name
+        );
 
         // The invariant that makes the pack's digest-keyed asset table safe: every asset a packed
         // strategy references must be readable out of the content-addressed catalog.

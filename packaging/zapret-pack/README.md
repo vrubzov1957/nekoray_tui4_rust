@@ -34,8 +34,8 @@ fresh clone.
 | | |
 |---|---|
 | strategies | 19, all `flowseal-z2-*` |
-| asset lines | 49 — 41 payloads, 6 hostlists, 2 ipsets |
-| deflated size | 102 707 bytes (the cap is 8 MiB; raising it is an ADR) |
+| asset lines | 59 — 41 payloads, 16 hostlists, 2 ipsets |
+| deflated size | 110 275 bytes (the cap is 8 MiB; raising it is an ADR) |
 | `sort_order` | 1010–1190, inside the `flowseal-z2` band |
 | `pack_id` | `2026.10.6` |
 | source | `zapret2-youtube-discord@7d5aec1bc7a8693dd20628f36ed40fb3d6897fc5`, MIT |
@@ -59,7 +59,8 @@ Three facts about it that are load-bearing:
    image does not have, and installing it would produce strategies that start and do nothing. The
    install refuses it before anything is written (`neko-control::ZapretService::pack_install`).
 2. **Assets are keyed by digest, not by name.** Eleven of the 52 fixture blobs are byte-identical
-   aliases of another, so 60 references collapse to 49 lines. That is safe only because the catalog is
+   aliases of another, so the 52 files the presets reference collapse to the 41 payload lines above;
+   the hostlists are the same arithmetic against a smaller corpus. That is safe only because the catalog is
    content-addressed: the install writes `assets/<digest>`, and the exit materialises every referenced
    *name* out of it (`neko-runtime::zapret::assets::materialise`). The vertical-slice test asserts that
    every asset name a packed strategy references is readable that way.

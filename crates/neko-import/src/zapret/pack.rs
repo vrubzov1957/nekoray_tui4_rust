@@ -552,7 +552,11 @@ pub fn build(
         strategies.push(PackStrategy {
             t: "strategy".to_owned(),
             slug: entry.slug.clone(),
-            name: entry.name.clone(),
+            // The record's `name` is the *display* name `z2preset::parse` already stamped on the spec
+            // (`ADR-0085`), read back rather than recomputed so the pack record and the spec cannot
+            // drift. `entry.name` is the upstream name the slug is derived from, so writing it here
+            // would leave a pack install and a fixture import spelling the same strategy two ways.
+            name: spec.name.clone(),
             sort: entry.sort,
             label: entry.label.clone(),
             spec,
