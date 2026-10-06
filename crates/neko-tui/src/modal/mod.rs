@@ -313,6 +313,17 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             frame.render_widget(Paragraph::new(body).block(block.title(" Active connections / live flows ")).wrap(Wrap { trim: false }), area);
         }
         ModalState::Info { body } => frame.render_widget(Paragraph::new(body.as_str()).block(block.title(" Runtime / backend info ")).wrap(Wrap { trim: false }), area),
+        // The `W` window (handbook §14.4). A read-only report in this iteration: the phase, the
+        // account, the transport table and the first reason the channel is unavailable. Esc closes it
+        // through the generic modal path; the `s`/`t`/`u`/`d`/`x` actions are the next slice.
+        ModalState::Warp { body } => frame.render_widget(
+            Paragraph::new(body.as_str())
+                .block(block.title(" WARP ")
+                    .title_bottom(" emergency channel · not for load ")
+                    .title_alignment(ratatui::layout::Alignment::Center))
+                .wrap(Wrap { trim: false }),
+            area,
+        ),
         ModalState::ZapretAuxOnly { strategy } => {
             // The two things a refusal owes the user: why, and what to press instead. Naming the
             // strategy makes it clear the key landed on a row rather than nowhere.

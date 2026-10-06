@@ -15,13 +15,15 @@
 //!   implementation is `AppService`, and it delegates to the two **public** methods — nothing else
 //!   (rule §22.14).
 //!
-//! Both exist for one measured reason, recorded in `ADR-0080`: `VARIANTS` is **empty** by the W-0
-//! rule, so the production `up` answers `WarpUnreachable` today and §5 W-3's own criterion — the
-//! sequence Primary A → `w` → Primary WARP → `w` → Primary A — cannot be exercised through it. The
-//! algorithm is therefore written against these two traits, and its tests drive it with an engine
-//! that succeeds. That is the same move iteration 24 made with the variant table, and it weakens
-//! nothing: the table is still empty, `up` still refuses, and **nothing is created** on the way to
-//! refusing.
+//! Both exist for one measured reason, recorded in `ADR-0080`: §5 W-3's own criterion — the sequence
+//! Primary A → `w` → Primary WARP → `w` → Primary A — needs an engine that **succeeds**, and no
+//! environmental engine can be made to succeed on demand. The algorithm is therefore written against
+//! these two traits, and its tests drive it with an engine that succeeds. That is the same move
+//! iteration 24 made, and it weakens nothing: the production path is still asserted separately.
+//!
+//! Since `ADR-0083` the variant table lists the engine's two transports, so `up` no longer refuses on
+//! an empty table; what it still refuses on — and what the production gate asserts — is a sidecar
+//! that starts and does not tunnel. Either way **nothing is created** on the way to refusing.
 //!
 //! # The rules this file exists to hold
 //!
@@ -51,6 +53,7 @@ use neko_runtime::warp::resolver::{UsqueInfo, UsqueResolver};
 use neko_runtime::warp::variants::variants_for;
 use neko_runtime::warp::{RegisterOptions, probe, register};
 use neko_store::{DbHandle, WarpPersistedState};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -97,6 +100,22 @@ pub trait TunnelEngine: Send + Sync {
     /// own question, and a second search for it in the control layer is a second answer that can
     /// disagree with the first.
     fn engine_available(&self) -> bool;
+
+    /// Recompose the snapshot **now** and publish it, so the next [`TunnelEngine::snapshot`] reads
+    /// the files as they are.
+    ///
+    /// The snapshot is the actor's published fact and the account file is one of its inputs, so a
+    /// service method that writes (`setup`) or deletes (`forget`) that file has invalidated the
+    /// value it is about to read. Without this, `forget` returned `registered: true` beside an
+    /// `account.json` it had just removed: the health tick that repairs the staleness is a
+    /// background interval, and "eventually" is not an answer a one-shot `nekotui warp forget` can
+    /// print. An implementation that composes on every read may answer immediately.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::Internal`] when the actor is gone, which is the same answer `up`/`down` give for
+    /// a closed channel: the engine is no longer publishing, so nothing can promise a fresh read.
+    fn refresh(&self) -> BoxFuture<'_, Result<(), PublicError>>;
 
     /// Bring the tunnel up and reach `Up`, or say why not.
     ///
@@ -202,6 +221,10 @@ enum Command {
     Test {
         reply: oneshot::Sender<Result<Vec<WarpProbeReport>, PublicError>>,
     },
+    /// Recompose and publish without changing anything. See [`TunnelEngine::refresh`].
+    Refresh {
+        reply: oneshot::Sender<Result<(), PublicError>>,
+    },
 }
 
 /// The handle the rest of the product holds: a command channel and a snapshot receiver.
@@ -261,6 +284,12 @@ impl WarpEngineHandle {
                             Command::Test { reply } => {
                                 let result = actor.test(&snapshot_tx).await;
                                 let _ = reply.send(result);
+                            }
+                            Command::Refresh { reply } => {
+                                // Publish directly, not through `needs_publish`: the caller's whole
+                                // point is to read the result of the publish it just asked for.
+                                actor.publish(&snapshot_tx).await;
+                                let _ = reply.send(Ok(()));
                             }
                         }
                     }
@@ -335,6 +364,14 @@ impl TunnelEngine for WarpEngineHandle {
         // The actor resolves the binary once at start-up and publishes the answer in every
         // snapshot, so this is a field read rather than a second process spawn.
         self.snapshot.borrow().engine_available
+    }
+
+    fn refresh(&self) -> BoxFuture<'_, Result<(), PublicError>> {
+        Box::pin(async move {
+            let (reply, answer) = oneshot::channel();
+            self.send(Command::Refresh { reply })?;
+            answer.await.map_err(|_| actor_gone())?
+        })
     }
 
     fn up<'a>(&'a self, wanted: Option<&'a str>) -> BoxFuture<'a, Result<(), PublicError>> {
@@ -905,7 +942,7 @@ impl Actor {
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 /// What `warp setup` did, for the interface to report.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WarpSetup {
     /// The non-secret device identifier, truncated for display. Never the token (rule §22.11).
     pub device_id: String,
@@ -923,7 +960,7 @@ pub struct WarpSetup {
 /// and would make several of them unreachable, which hides exactly the half-installed cases
 /// `doctor` exists to name.
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct WarpDoctor {
     /// The one line the interface shows: available, or unavailable and why (§15.3's last row).
     pub summary: String,
@@ -1094,6 +1131,10 @@ impl WarpService {
             device = %account.device_id,
             "registered a WARP device"
         );
+        // The snapshot composes from the account file and from this row, so a header that was drawing
+        // `Absent` would keep drawing it until the next health tick. Publishing here is what makes
+        // `warp setup` followed by a status read agree (`TunnelEngine::refresh`).
+        self.engine.refresh().await?;
         Ok(WarpSetup {
             device_id: account.device_id.clone(),
             account_file: self.accounts.path().display().to_string(),
@@ -1269,6 +1310,10 @@ impl WarpService {
         // `warp up` on this machine — or on the next one this backup is restored to — heals it.
         let generation = state.generation.saturating_add(1);
         self.db.clear_warp_state(generation).await?;
+        // The account file and the row are two of the snapshot's inputs, and both were just changed:
+        // publish before reading, or this returns `registered: true` next to a file that no longer
+        // exists (`TunnelEngine::refresh`).
+        self.engine.refresh().await?;
         Ok(self.reported().await)
     }
 

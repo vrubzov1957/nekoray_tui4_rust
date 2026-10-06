@@ -100,9 +100,19 @@ enum Command {
         #[command(subcommand)]
         action: dns::DnsAction,
     },
+    /// Manage the Cloudflare WARP emergency channel (handbook §5 W-4, §13.5).
+    ///
+    /// `status`, `setup`, `test`, `doctor` and `forget` work with or without a runtime owner;
+    /// `up`, `down` and `toggle` need a running `nekotuid`, because the sidecar lives in the process
+    /// that owns the runtime (§7.4) — the TUI's `w` key is the embedded way to move it.
+    Warp {
+        #[command(subcommand)]
+        action: warp::WarpAction,
+    },
 }
 
 mod dns;
+mod warp;
 mod zapret;
 
 #[derive(Debug, Subcommand)]
@@ -155,6 +165,9 @@ async fn main() -> Result<()> {
             return zapret::run(&paths, cfg, install_root(), action).await;
         }
         Some(Command::Dns { action }) => return dns::run(&paths, action).await,
+        Some(Command::Warp { action }) => {
+            return warp::run(&paths, cfg, install_root(), action).await;
+        }
         Some(Command::Update { check: _ }) => {
             println!(
                 "verified update transport is staged in the release tooling; no installation mutation was requested"
@@ -462,8 +475,11 @@ async fn doctor(paths: &AppPaths, bundle: Option<PathBuf>) -> Result<()> {
     }
     .resolve(&cfg);
     let service = neko_platform::service::status();
+    // The emergency channel's one line (§15.3): available, or unavailable and why. Read with no
+    // coordinator, so it answers even when this process is not the runtime owner.
+    let warp = warp::doctor_line(paths, &cfg, &install_root()).await;
     println!(
-        "nekotui doctor\nversion: {}\nplatform: {}\nconfig: OK ({})\ndb: OK ({} groups)\ncurrent_group: {:?}\nsummary_query_plan: {:?}\nowner_lock: {}\ndaemon_discovery: {}\nsing-box: {}\nservice: {:?}",
+        "nekotui doctor\nversion: {}\nplatform: {}\nconfig: OK ({})\ndb: OK ({} groups)\ncurrent_group: {:?}\nsummary_query_plan: {:?}\nowner_lock: {}\ndaemon_discovery: {}\nsing-box: {}\nservice: {:?}\nwarp: {}",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         paths.config_file().display(),
@@ -477,6 +493,7 @@ async fn doctor(paths: &AppPaths, bundle: Option<PathBuf>) -> Result<()> {
             |s| format!("OK {}", s.version)
         ),
         service,
+        warp,
     );
     if let Some(path) = bundle {
         // Bootstrap 1.1 keeps the bundle deliberately metadata-only: no DB/specs/token/config body.

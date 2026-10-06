@@ -153,7 +153,7 @@ pub fn zapret_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
                 Cell::from(if on_cursor { ">" } else { " " }),
                 Cell::from(marker),
                 Cell::from(format!("{:>4}", position + 1)),
-                Cell::from(strategy.name.clone()),
+                Cell::from(strategy_name_cell(strategy)),
                 // No `platforms` column: since ADR-0044 the strategy runs in a Linux container on
                 // **every** host, so the mask is no longer a fact about where this row can run — it
                 // would be a column of constants, and a reader would infer a choice that no longer
@@ -212,6 +212,16 @@ fn zapret_widths(width: u16) -> Vec<Constraint> {
             Constraint::Length(14),
         ]
     }
+}
+
+/// The strategy column's cell: the engine badge, a space, then the name (handbook §14.3, Z2-4).
+///
+/// `1` for `nfqws`, `2` for `nfqws2`, in the same cell as the name rather than in a new column — the
+/// table already has six (ADR-0044), and the engine is a property of the **strategy** (X2), so a
+/// mixed list is exactly what this cell has to keep legible. A named function rather than an inline
+/// `format!` so the badge is unit-tested without twenty `Row`s.
+fn strategy_name_cell(strategy: &neko_domain::ZapretStrategySummary) -> String {
+    format!("{} {}", strategy.engine.badge(), strategy.name)
 }
 
 /// What a capability tier means for the engine, in four characters.
@@ -616,8 +626,8 @@ mod tests {
 #[cfg(test)]
 mod zapret_table_tests {
     use super::{
-        clear_group_badge, test_outcome_display, tier_label, zapret_degree_color,
-        zapret_test_display, zapret_widths,
+        clear_group_badge, strategy_name_cell, test_outcome_display, tier_label,
+        zapret_degree_color, zapret_test_display, zapret_widths,
     };
     use crate::theme;
     use neko_domain::{CapabilityTier, PlatformMask, TestOutcome, ZapretTestDegree};
@@ -640,6 +650,17 @@ mod zapret_table_tests {
             last_test_degree: degree,
             update_rev: 1,
         }
+    }
+
+    /// The engine badge tells a `1` strategy from a `2` one in the same cell as the name.
+    #[test]
+    fn the_name_cell_carries_the_engine_badge() {
+        let mut nfqws1 = strategy(None, None);
+        nfqws1.engine = neko_domain::EngineFamily::Nfqws1;
+        assert_eq!(strategy_name_cell(&nfqws1), "1 general-alt9");
+        let mut nfqws2 = strategy(None, None);
+        nfqws2.engine = neko_domain::EngineFamily::Nfqws2;
+        assert_eq!(strategy_name_cell(&nfqws2), "2 general-alt9");
     }
 
     #[test]

@@ -445,6 +445,15 @@ test-zapret:
 warp-check:
     cargo test --workspace --locked warp
 
+# The **live** WARP measurement (handbook §18.3): registers a real device on Cloudflare with this
+# product's own `warp::register` and probes each transport through a real sidecar. Opt-in and never
+# in CI: it creates a device on a third party's service and needs the network, which are exactly the
+# two things an ordinary `cargo test` must not do. It reuses a device if one is already in the temp
+# directory, so re-running it does not pile up registrations; delete that directory to register
+# afresh. `NEKOTUI_USQUE` names the pinned engine; without it the release bundle's `bin/usque` is used.
+warp-live:
+    cargo test -p neko-runtime --locked --test warp_live -- --ignored --nocapture
+
 # The release-side smokes, network-free: five fabricated platform bundles through the real archivist
 # and metadata script (which is where `bin/usque` is required), then the generated installer
 # unpacking one of them and launching the stub. Runs in a temp directory, so a real `dist/` produced

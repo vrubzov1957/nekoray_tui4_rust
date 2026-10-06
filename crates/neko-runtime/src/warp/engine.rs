@@ -172,7 +172,12 @@ impl RunningWarp {
 
         let mut command = Command::new(binary);
         command
-            .args(&launch.argv[1..])
+            // The **whole** argv, not `argv[1..]`: `WarpLaunch::argv` is `["socks", …]`, where
+            // `argv[0]` is the engine's subcommand rather than the binary's own name (`render`
+            // never names the binary — the caller already chose it). Stripping the first token
+            // therefore runs `usque -b 127.0.0.1 …` at the root command, which has no `-b`, and
+            // every start dies with `unknown shorthand flag: 'b'` before the tunnel exists.
+            .args(&launch.argv)
             .current_dir(&paths.dir)
             // Null stdin: ADR-0057 — a child must never inherit the terminal, or a `w` press leaves
             // the engine reading from the TUI's own input.

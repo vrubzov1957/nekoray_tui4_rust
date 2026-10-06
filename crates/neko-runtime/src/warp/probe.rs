@@ -193,8 +193,8 @@ fn report(
 /// answered and none of it was us". A caller that built its own message would eventually build one
 /// without that distinction.
 ///
-/// `attempts` empty is a different message from `attempts` full of failures, and the empty case is the
-/// one this product currently lives in — see [`super::variants`] on why `VARIANTS` is empty.
+/// `attempts` empty is a different message from `attempts` full of failures. Since `ADR-0083` the
+/// table is never empty, so the empty case is a guard rather than the state this product lives in.
 ///
 /// # Errors
 ///
@@ -204,8 +204,8 @@ pub fn unreachable(attempts: Vec<WarpProbeReport>) -> PublicError {
     let code = ErrorCode::WarpUnreachable;
     if attempts.is_empty() {
         return PublicError::new(code, "no WARP variant was tried").detail(
-            "the variant table holds only variants that reported `warp=on` at least once, and \
-                 none has been measured yet",
+            "the variant walk produced no attempt — the table was empty or every entry was \
+                 skipped before it could be probed",
         );
     }
     let summary: Vec<String> = attempts
@@ -336,7 +336,11 @@ mod tests {
     fn an_empty_attempt_list_says_nothing_was_tried_rather_than_everything_failed() {
         let error = unreachable(Vec::new());
         let detail = error.detail.as_deref().unwrap_or_default().to_owned();
-        assert!(detail.contains("measured"), "{detail:?}");
+        assert!(
+            detail.contains("no attempt"),
+            "the detail says no attempt happened, rather than blaming the variants that never \
+             ran: {detail:?}"
+        );
         assert!(
             !detail.contains("h3") && !detail.contains("h2"),
             "and must not list variants that were never started"

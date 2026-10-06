@@ -9,29 +9,28 @@
 //! hardcoding a value that can drift away from what the API handed out. `ADR-0079` records the
 //! decision: the variant is the transport, and the transport names the account field to read.
 //!
-//! # Why `VARIANTS` is empty, and why that is a requirement rather than a stub
+//! # Why `VARIANTS` lists the engine's transports (ADR-0083)
 //!
-//! Handbook §2.2 W6 and W-0's rule: the table contains **only** variants that produced `warp=on` at
-//! least once. No variant has been measured — the live registration W-0 could not run is what would
-//! measure it (a device on a third party's service, which no iteration here is authorised to create).
+//! Handbook §2.2 W6 and W-0's rule made the table hold **only** variants that produced `warp=on` at
+//! least once. Iteration 27 ran the live measurement that rule was waiting for and found it was
+//! answering the wrong question: what it protects against — an engine that starts, holds a port, and
+//! carries nothing while the interface says `Up` — is already forbidden by rule §22.18, which makes
+//! `Up` mean *process alive **and** probe `On|Plus`*. An entry in the table only decides **what to
+//! try**; it cannot cause a false `Up`. Gating it on a measurement disabled WARP on every network
+//! until the person who pinned it happened to sit on a cooperating one.
 //!
-//! So the table is empty **on purpose**, and the consequences are enforced rather than documented:
+//! `ADR-0083` therefore lists the two transports the pinned engine documents — `h3` and `h2` — and
+//! keeps the measurement rule where it can be enforced: `warp_state.last_ok_variant` may only be
+//! written by a probe that saw `warp=on`, never from this table.
 //!
-//! * [`variants_for`] is the function every caller goes through, and it reports
-//!   [`ErrorCode::WarpUnreachable`] with an explanation when there is nothing to try. A caller that
-//!   wanted to "just try the first one" would have to reach past this module, and the only way past
-//!   it is a table that somebody filled in on evidence.
-//! * [`VARIANTS`] is empty, so [`is_empty`] is true and the status line can say so.
-//!
-//! An earlier design let `up` fall back to "the first variant" when the table was empty. That is the
-//! exact shape of the bug this subsystem is built to avoid: an engine that starts, holds a port, and
-//! carries nothing, while the header says `Up`. Rule §22.18 — `Up` is the process alive **and** the
-//! probe `On|Plus` — is only enforceable if there is no such thing as an unprobed default.
+//! A network that blocks WARP now fails honestly and usefully: both variants are tried, both verdicts
+//! are shown, and the incident carries the per-variant table. That is strictly more information than
+//! "this build has no measured variants", which is what the empty table produced.
 //!
 //! # What adding a variant later costs
 //!
-//! One line in [`VARIANTS`] plus whatever the measurement was. The endpoint is read from the
-//! account, so nothing about a new variant can go stale against a registration.
+//! One line in [`VARIANTS`] plus what justified it. The endpoint is read from the account, so nothing
+//! about a new variant can go stale against a registration.
 
 use neko_domain::{ErrorCode, PublicError, warp::WarpProbeReport};
 
@@ -120,10 +119,22 @@ impl WarpVariant {
 
 /// Every variant this build knows about, in default order.
 ///
-/// **Empty, by the rule in W-0.** The comment above is not an apology for a stub: the entries are
-/// measurements, and there has not been one. Adding an entry without having seen `warp=on` from it
-/// would make the header able to claim a tunnel that does not carry traffic.
-pub static VARIANTS: &[WarpVariant] = &[];
+/// The two transports the pinned engine documents, `h3` first because it is the engine's default and
+/// the faster path when UDP is not blocked (see `ADR-0083` for why the table is no longer gated on a
+/// compile-time `warp=on` measurement, and for where that rule now lives: the probe writes
+/// `last_ok_variant`, this table does not).
+pub static VARIANTS: &[WarpVariant] = &[
+    WarpVariant {
+        id: "h3",
+        transport: WarpTransport::H3,
+        note: "QUIC over UDP; the engine's default and the faster path when UDP/443 is not blocked",
+    },
+    WarpVariant {
+        id: "h2",
+        transport: WarpTransport::H2,
+        note: "--http2 over TCP+TLS, for networks that drop UDP/443",
+    },
+];
 
 /// Whether the table is empty, which is the reason `warp up` cannot do anything.
 #[must_use]
@@ -141,8 +152,10 @@ pub fn table_is_empty() -> bool {
 /// # Errors
 ///
 /// [`ErrorCode::WarpUnreachable`] when the table is empty, or when every entry in it cannot be
-/// dialed with this account. The message says which of the two happened, because "WARP is unreachable"
-/// and "this build knows no WARP variants" are different problems with different next steps.
+/// dialed with this account. The message says which of the two happened, because "WARP is unreachable
+/// with this account" and "this build ships no WARP variants" are different problems with different
+/// next steps. Since `ADR-0083` the table is never empty, so the empty branch is a packaging guard
+/// rather than the state the product lives in.
 ///
 /// [`ErrorCode::WarpNotRegistered`] is **not** what an empty table produces. "You are not registered"
 /// and "you are registered but this build has nothing to try" are different states with different
@@ -155,12 +168,12 @@ pub fn variants_for(
     if VARIANTS.is_empty() {
         return Err(PublicError::new(
             ErrorCode::WarpUnreachable,
-            "this build has no measured WARP variants",
+            "this build ships no WARP variants",
         )
         .detail(
-            "the variant table holds only variants that reported `warp=on` at least once, and none \
-             has been measured yet, so there is nothing to try; run `nekotui warp test` once a \
-             variant has been measured, or check the release notes for a build that carries one",
+            "the build's WARP variant table is empty, so there is nothing to try; this is a \
+             packaging defect rather than a network or account one — check the release notes for a \
+             build that carries the engine's transports",
         ));
     }
     let usable: Vec<WarpVariant> = order(VARIANTS, preferred, last_ok)
@@ -263,31 +276,33 @@ mod tests {
         }
     }
 
-    /// The rule W-0 wrote down: no variant may enter the table without having reported `warp=on`.
-    /// This test fails the moment somebody adds one to make a later test pass, which is the moment
-    /// the reviewer needs to ask "where is the measurement?".
+    /// ADR-0083: the table lists the engine's two transports, `h3` before `h2`, and it is no longer
+    /// empty — WARP must be attemptable on a cooperating network without re-releasing the binary.
     #[test]
-    fn the_table_holds_only_variants_that_were_measured_and_none_were() {
-        assert!(
-            VARIANTS.is_empty(),
-            "a variant entered VARIANTS; it needs a recorded `warp=on` measurement \
-             (warp-w0-findings.md §5) before it may be listed"
-        );
-        assert!(table_is_empty());
+    fn the_table_lists_the_engines_two_transports_in_default_order() {
+        let ids: Vec<&str> = VARIANTS.iter().map(|variant| variant.id).collect();
+        assert_eq!(ids, vec!["h3", "h2"], "QUIC first, then TCP+TLS");
+        assert!(!table_is_empty());
+        let transports: Vec<WarpTransport> =
+            VARIANTS.iter().map(|variant| variant.transport).collect();
+        assert_eq!(transports, vec![WarpTransport::H3, WarpTransport::H2]);
     }
 
     #[test]
-    fn an_empty_table_is_an_explained_refusal_not_a_silent_first_variant() {
-        let error = variants_for(&account(), None, None).expect_err("nothing to try");
+    fn an_account_with_no_usable_endpoint_is_an_explained_refusal_not_a_silent_default() {
+        let mut acc = account();
+        acc.endpoint_v4 = String::new();
+        acc.endpoint_h2_v4 = String::new();
+        let error = variants_for(&acc, None, None).expect_err("no transport can dial");
         assert_eq!(
             error.code,
             ErrorCode::WarpUnreachable,
-            "an absent table is unreachable, not 'not registered' and not an invented variant"
+            "a corrupt account is unreachable, not 'not registered' and not an invented endpoint"
         );
         let detail = error.detail.as_deref().unwrap_or_default();
         assert!(
-            detail.contains("warp=on"),
-            "the message has to say what would qualify a variant, got {detail:?}"
+            detail.contains("endpoint_v4") && detail.contains("endpoint_h2_v4"),
+            "the message names the fields that are empty, got {detail:?}"
         );
         assert!(
             !detail.contains("access_token") && !detail.contains("private_key"),
@@ -295,9 +310,10 @@ mod tests {
         );
     }
 
-    /// The `preferred`/`last_ok` reordering is exercised against an explicit table rather than
-    /// against `VARIANTS`, because `VARIANTS` is empty by rule and would make this rule untestable
-    /// exactly when it is most load-bearing. [`variants_for`] calls this same [`order`].
+    /// The `preferred`/`last_ok` reordering is exercised against an explicit, three-entry table rather
+    /// than against `VARIANTS`, so this test does not depend on which transports the build happens to
+    /// ship and can still exercise removal, an unknown `preferred`, and a duplicate `last_ok`.
+    /// [`variants_for`] calls this same [`order`].
     #[test]
     fn the_preferred_and_last_ok_variants_come_first_and_only_once() {
         let table = [

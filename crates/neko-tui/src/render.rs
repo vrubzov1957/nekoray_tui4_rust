@@ -479,6 +479,19 @@ fn header_line(width: u16, state: &UiState) -> (Line<'static>, Color) {
         " 🐱 NekoTUI — {subject}  {} {}{detail} | {visible_start}/{total} {unit}  [{:?}]",
         mode.marker, mode.label, state.mode,
     );
+    // The WARP indicator (handbook §14.2): the phase's marker, the transport while one is known, and
+    // `PRIMARY` when the emergency channel holds the Primary. It never claims `Up` unless the last
+    // probe was `On|Plus` — `warp_on`/`warp_marker` read the processed snapshot, not the process.
+    left.push_str(" | ");
+    left.push('w');
+    left.push(state.warp_marker());
+    if let Some(variant) = &state.warp.variant {
+        left.push(' ');
+        left.push_str(variant);
+    }
+    if state.warp.primary_held {
+        left.push_str(" PRIMARY");
+    }
     let runtime_buttons = runtime_buttons(
         state.system_proxy_active(),
         state.tun_active(),

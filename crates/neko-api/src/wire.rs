@@ -241,6 +241,38 @@ pub const DNS_ENABLE_PATH: &str = "/v1/dns/enable";
 pub const DNS_DISABLE_PATH: &str = "/v1/dns/disable";
 pub const DNS_DOCTOR_PATH: &str = "/v1/dns/doctor";
 
+/// The WARP routes (handbook §13.5), named once for the same reason the others are.
+///
+/// `WARP_STATUS_PATH` **is** registered, unlike the DNS status path: a WARP snapshot is a live
+/// process fact rather than a field of `StatusSnapshot`, and a client that needs the phase wants the
+/// moment it asked for it. Secrets never ride these responses — [`neko_domain::warp::WarpSnapshot`]
+/// cannot hold one (rule §22.11).
+pub const WARP_STATUS_PATH: &str = "/v1/warp";
+pub const WARP_SETUP_PATH: &str = "/v1/warp/setup";
+pub const WARP_UP_PATH: &str = "/v1/warp/up";
+pub const WARP_DOWN_PATH: &str = "/v1/warp/down";
+pub const WARP_TOGGLE_PATH: &str = "/v1/warp/toggle";
+pub const WARP_TEST_PATH: &str = "/v1/warp/test";
+pub const WARP_DOCTOR_PATH: &str = "/v1/warp/doctor";
+pub const WARP_FORGET_PATH: &str = "/v1/warp/forget";
+
+/// `POST /v1/warp/setup`. `accept_tos` is required and explicit: without it the service refuses
+/// **before any request leaves the machine** (handbook §11.4, `WarpTosRequired`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WarpSetupRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    pub accept_tos: bool,
+}
+
+/// `POST /v1/warp/up`. An absent `variant` is `auto` — the service orders `[preferred, last_ok,
+/// rest]` (handbook §7.2).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WarpUpRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,6 +308,29 @@ mod tests {
     /// router — the state rides in `StatusSnapshot`. Pinning it here anyway is the point: if someone
     /// later registers it, this test still passes, and if someone renames it the client that requests
     /// it breaks loudly rather than silently reading a `404` as "off".
+    /// The WARP routes are distinct and namespaced under `/v1/warp`.
+    #[test]
+    fn the_warp_routes_are_distinct_and_namespaced() {
+        let paths = [
+            WARP_STATUS_PATH,
+            WARP_SETUP_PATH,
+            WARP_UP_PATH,
+            WARP_DOWN_PATH,
+            WARP_TOGGLE_PATH,
+            WARP_TEST_PATH,
+            WARP_DOCTOR_PATH,
+            WARP_FORGET_PATH,
+        ];
+        for path in paths {
+            assert!(path.starts_with("/v1/warp"), "{path}");
+        }
+        let mut sorted = paths.to_vec();
+        sorted.sort_unstable();
+        let before = sorted.len();
+        sorted.dedup();
+        assert_eq!(sorted.len(), before, "a path is registered twice");
+    }
+
     #[test]
     fn the_dns_routes_are_distinct_and_namespaced() {
         let paths = [

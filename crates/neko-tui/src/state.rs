@@ -517,6 +517,15 @@ pub enum ModalState {
         duplicates: usize,
         warnings: Vec<String>,
     },
+    /// The `W` window (handbook §14.4).
+    ///
+    /// A read-only report in this iteration: the phase, the account, the transport table and the
+    /// first reason the channel is unavailable. The `s`/`t`/`u`/`d`/`x` actions inside it are the
+    /// next slice; the window exists now so the `w` key has a place to explain itself when it
+    /// refuses, which is the moment a user needs it most.
+    Warp {
+        body: String,
+    },
     ConfigImportConfirm {
         source: String,
         json: String,
@@ -637,6 +646,12 @@ pub struct UiState {
     /// [`neko_domain::Event::DnsStateChanged`], so the button cannot claim a state this process only
     /// *asked* for.
     pub dns: neko_domain::DnsSnapshot,
+    /// The WARP emergency channel's snapshot (handbook §14.2, §6.2).
+    ///
+    /// Like `dns`, every value here arrives in an event or a deliberate read, never from a press: a
+    /// `w` that only *asked* for a tunnel must not paint `Up`. The snapshot cannot hold a secret
+    /// (rule §22.11), so it is safe to keep in the interface state.
+    pub warp: neko_domain::warp::WarpSnapshot,
     /// The zapret catalog, loaded lazily. Needed to pick a strategy for the `z` toggle, because that
     /// button has no selection of its own until the virtual group exists (§4.2).
     pub zapret_catalog: neko_control::ZapretCatalog,
@@ -710,6 +725,7 @@ impl UiState {
             runtime: b.status.runtime,
             zapret: ZapretEngineSnapshot::default(),
             dns: neko_domain::DnsSnapshot::default(),
+            warp: neko_domain::warp::WarpSnapshot::default(),
             zapret_catalog: neko_control::ZapretCatalog::default(),
             zapret_exits: None,
             zapret_router_strikes: 0,
@@ -1496,6 +1512,38 @@ impl UiState {
     #[must_use]
     pub fn dns_on(&self) -> bool {
         self.dns.state == neko_domain::DnsState::On
+    }
+
+    /// Record the WARP subsystem's observed state.
+    ///
+    /// The one way `warp` changes, and it takes the backend's snapshot verbatim for the same reason
+    /// [`Self::set_dns`] does: a TUI that adjusted it would be inventing the state it paints.
+    pub fn set_warp(&mut self, snapshot: neko_domain::warp::WarpSnapshot) {
+        self.warp = snapshot;
+    }
+
+    /// Whether the emergency channel is carrying traffic.
+    ///
+    /// `Up` — not "a sidecar process exists". Rule §22.18 makes `Up` mean the process is alive **and**
+    /// the last probe was `On|Plus`, so this predicate cannot report a tunnel that carries nothing.
+    #[must_use]
+    pub fn warp_on(&self) -> bool {
+        self.warp.phase == neko_domain::warp::WarpPhase::Up
+    }
+
+    /// The header marker for the WARP indicator (handbook §14.2).
+    ///
+    /// The shape of the fact, not a colour: the marker is what tells a reader at a glance whether the
+    /// channel is absent, idle, coming up, up, or down, and the render decides the colour.
+    #[must_use]
+    pub fn warp_marker(&self) -> char {
+        match self.warp.phase {
+            neko_domain::warp::WarpPhase::Absent => '·',
+            neko_domain::warp::WarpPhase::Idle => '○',
+            neko_domain::warp::WarpPhase::Starting => '…',
+            neko_domain::warp::WarpPhase::Up => '●',
+            neko_domain::warp::WarpPhase::Failed => '✗',
+        }
     }
 
     /// Replace the runtime snapshot while keeping graph activation tied to observed-ready

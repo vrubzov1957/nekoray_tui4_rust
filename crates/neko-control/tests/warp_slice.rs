@@ -4,14 +4,13 @@
 //! # Why this file exists at all
 //!
 //! §5 W-3's pass criterion is a *sequence*: "Primary A → `w` → Primary WARP → `w` → Primary A". It
-//! cannot be exercised through the production engine, because `VARIANTS` is empty by the W-0 rule and
-//! therefore every production `up` answers `WarpUnreachable` before a row is created or a Primary is
-//! touched. So the algorithm is written against two seams — [`TunnelEngine`] and [`PrimarySwitch`] —
-//! and this file drives it with a scripted engine and a recording Primary.
+//! needs an engine that **succeeds**, which no environmental engine can be made to do on demand, so
+//! the algorithm is written against two seams — [`TunnelEngine`] and [`PrimarySwitch`] — and this
+//! file drives it with a scripted engine and a recording Primary.
 //!
-//! That is the same move iteration 24 made with the variant table, and it does not soften anything:
-//! [`an_empty_variant_table_refuses_and_creates_nothing`] asserts that the **production** path still
-//! refuses and still leaves the catalog untouched.
+//! That is the same move iteration 24 made, and it does not soften anything:
+//! [`a_sidecar_that_cannot_tunnel_refuses_and_creates_nothing`] asserts that the **production** path
+//! still refuses and still leaves the catalog untouched.
 //!
 //! # What this never does
 //!
@@ -45,6 +44,11 @@ struct ScriptedEngine {
     up_calls: AtomicUsize,
     /// The §7.3 п.1 case: nothing is installed, so `up` must refuse before it is asked to try.
     unavailable: bool,
+    /// How often the service asked the engine to republish before reading its snapshot.
+    refresh_calls: AtomicUsize,
+    /// The account file `refresh` recomposes from, so this fake answers like the real actor:
+    /// `registered` tracks the file rather than a field the test set once.
+    account_file: Option<std::path::PathBuf>,
 }
 
 impl ScriptedEngine {
@@ -54,6 +58,8 @@ impl ScriptedEngine {
             up_result: Mutex::new(Some(Ok(()))),
             down_calls: AtomicUsize::new(0),
             up_calls: AtomicUsize::new(0),
+            refresh_calls: AtomicUsize::new(0),
+            account_file: None,
             unavailable: false,
         })
     }
@@ -64,6 +70,8 @@ impl ScriptedEngine {
             up_result: Mutex::new(Some(Ok(()))),
             down_calls: AtomicUsize::new(0),
             up_calls: AtomicUsize::new(0),
+            refresh_calls: AtomicUsize::new(0),
+            account_file: None,
             unavailable: false,
         })
     }
@@ -75,6 +83,8 @@ impl ScriptedEngine {
             up_result: Mutex::new(Some(Ok(()))),
             down_calls: AtomicUsize::new(0),
             up_calls: AtomicUsize::new(0),
+            refresh_calls: AtomicUsize::new(0),
+            account_file: None,
             unavailable: true,
         })
     }
@@ -85,6 +95,21 @@ impl ScriptedEngine {
             up_result: Mutex::new(Some(Err(error))),
             down_calls: AtomicUsize::new(0),
             up_calls: AtomicUsize::new(0),
+            refresh_calls: AtomicUsize::new(0),
+            account_file: None,
+            unavailable: false,
+        })
+    }
+
+    /// An engine that answers `refresh` from a real account file, the way the actor does.
+    fn composing(account_file: std::path::PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            snapshot: Mutex::new(WarpSnapshot::default()),
+            up_result: Mutex::new(Some(Ok(()))),
+            down_calls: AtomicUsize::new(0),
+            up_calls: AtomicUsize::new(0),
+            refresh_calls: AtomicUsize::new(0),
+            account_file: Some(account_file),
             unavailable: false,
         })
     }
@@ -145,6 +170,26 @@ impl TunnelEngine for ScriptedEngine {
 
     fn test(&self) -> BoxFuture<'_, Result<Vec<WarpProbeReport>, neko_domain::PublicError>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Recompose the way `WarpActor::compose` does: `registered` is the **file**, and the phase
+    /// follows it. A fake that kept a fixed snapshot would have passed while the product printed
+    /// `registered: true` beside an `account.json` it had just deleted.
+    fn refresh(&self) -> BoxFuture<'_, Result<(), neko_domain::PublicError>> {
+        Box::pin(async move {
+            self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(path) = self.account_file.as_ref() {
+                let mut next = self.snapshot.lock().expect("the snapshot lock").clone();
+                next.registered = path.is_file();
+                if !next.registered {
+                    next.phase = WarpPhase::Absent;
+                    next.variant = None;
+                    next.last_probe = None;
+                }
+                *self.snapshot.lock().expect("the snapshot lock") = next;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -308,7 +353,7 @@ impl TempRoot {
     /// Install a stub `usque` beside the app, so the real actor resolves an engine.
     ///
     /// The stub prints the pinned banner shape and nothing else: the two tests that use the real
-    /// actor are about what happens **after** the engine is found (the empty table refuses, the
+    /// actor are about what happens **after** the engine is found (a silent engine refuses, the
     /// snapshot says `Absent`/`Idle`), and without a binary on disk the first failure would be
     /// `WarpEngineUnavailable`, which is a different question.
     fn install_stub_engine(&self) {
@@ -660,11 +705,16 @@ async fn w_off_does_not_restore_a_primary_the_user_has_moved_away_from() {
     assert_eq!(root.state().await.previous_primary, None);
 }
 
-/// The gate that must survive everything else: with an empty `VARIANTS`, `up` refuses **and creates
-/// nothing** — no group, no row, no remembered id (handbook §7.2, ADR-0079, gate G-8).
+/// The gate that must survive everything else: a sidecar that starts and does not tunnel makes `up`
+/// **refuse**, and `up` creates **nothing** — no group, no row, no remembered id (handbook §7.2,
+/// rule §22.18, gate G-8).
+///
+/// Since `ADR-0083` the variant table is no longer empty, so the refusal comes from the engine rather
+/// than from the table. The property `up` must keep is identical either way: a `w` that cannot tunnel
+/// must not leave a selectable server behind.
 #[tokio::test]
-async fn an_empty_variant_table_refuses_and_creates_nothing() {
-    let root = TempRoot::new("empty-table");
+async fn a_sidecar_that_cannot_tunnel_refuses_and_creates_nothing() {
+    let root = TempRoot::new("stub-engine");
     root.install_stub_engine();
     root.write_account();
     root.accept_tos().await;
@@ -673,14 +723,16 @@ async fn an_empty_variant_table_refuses_and_creates_nothing() {
     let error = service
         .up(None)
         .await
-        .expect_err("the production `up` cannot tunnel with an empty table");
-    assert_eq!(error.code, ErrorCode::WarpUnreachable);
-    let message = error.message.clone();
-    let detail = error.detail.clone().unwrap_or_default();
+        .expect_err("the stub engine prints its banner and exits, so it cannot tunnel");
+    assert_eq!(
+        error.code,
+        ErrorCode::ExternalProcessFailed,
+        "the stub exits during startup, which is `ExternalProcessFailed`, not a silent success"
+    );
     assert!(
-        message.contains("no measured WARP variants") && detail.contains("nothing to try"),
-        "the refusal has to say WHY: nothing was tried, which is not the same as 'off' \
-         (message = {message:?}, detail = {detail:?})"
+        error.message.contains("exited during startup"),
+        "the refusal has to say WHY the engine did not come up (message = {:?})",
+        error.message
     );
     assert!(
         root.group_named("WARP").await.is_none(),
@@ -782,6 +834,46 @@ async fn forget_clears_the_account_and_keeps_the_socks_row() {
     assert_eq!(engine.down_calls.load(Ordering::SeqCst), 1);
 }
 
+/// The snapshot `forget` hands back must describe the machine **after** the deletion.
+///
+/// The defect this pins: `forget` deleted `account.json`, then read the snapshot the engine actor
+/// had published earlier and returned it — so `nekotui warp forget --yes` printed `registered:
+/// true` and `phase: Idle` for a machine that had just lost its account, and a header drawing the
+/// same snapshot would have shown a WARP that no longer existed. The engine composes that snapshot
+/// from the file, so the fix is to ask it to republish before reading (`TunnelEngine::refresh`), not
+/// to wait for the health tick.
+#[tokio::test]
+async fn forget_publishes_the_deletion_before_reading_its_own_snapshot() {
+    let root = TempRoot::new("forget-fresh");
+    root.write_account();
+    root.accept_tos().await;
+    let engine = ScriptedEngine::composing(root.paths.warp_account_file());
+    let service = root.service(Arc::clone(&engine) as Arc<dyn TunnelEngine>);
+
+    // Published while the account is still there, exactly as the actor would have it.
+    engine.publish(WarpSnapshot {
+        registered: true,
+        phase: WarpPhase::Idle,
+        ..WarpSnapshot::default()
+    });
+
+    let snapshot = service
+        .forget(&*RecordingPrimary::empty())
+        .await
+        .expect("forget");
+
+    assert!(!root.paths.warp_account_file().exists(), "the file is gone");
+    assert!(
+        engine.refresh_calls.load(Ordering::SeqCst) >= 1,
+        "the service must ask the engine to republish before it reads the snapshot it invalidated"
+    );
+    assert!(
+        !snapshot.registered,
+        "and the snapshot it returns must agree with the disk, not with the stale published one"
+    );
+    assert_eq!(snapshot.phase, WarpPhase::Absent, "§8.3: the file decides");
+}
+
 /// A machine with no engine reports `WarpEngineUnavailable` **before** anything is created (§7.3 п.1).
 #[tokio::test]
 async fn a_missing_engine_is_named_before_anything_is_written() {
@@ -812,7 +904,11 @@ async fn doctor_names_the_first_missing_thing() {
         service.doctor().await.summary,
         "аварийный канал недоступен: нет аккаунта (warp setup)"
     );
-    assert_eq!(service.doctor().await.variants_known, 0);
+    assert_eq!(
+        service.doctor().await.variants_known,
+        2,
+        "ADR-0083: the two transports the engine documents are always known"
+    );
 
     root.write_account();
     root.accept_tos().await;

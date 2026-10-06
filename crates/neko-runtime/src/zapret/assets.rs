@@ -34,7 +34,8 @@
 //! degradation the handbook forbids in as many words.
 
 use neko_domain::{
-    AssetRef, ErrorCode, FakePayload, FakePayloads, PublicError, Technique, ZapretStrategySpec,
+    AssetRef, ErrorCode, FakePayload, FakePayloads, FilterSet, Nfqws2BlobSource, PublicError,
+    Technique, ZapretStrategySpec,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -96,6 +97,18 @@ impl MaterialisedAssets {
 /// `seqovl_pattern` on two techniques. Missing one means the engine starts and then fails to open a
 /// file, which is a failure mode that only shows up on a live host with a live strategy.
 ///
+/// # Why the zapret2 program is walked too
+///
+/// A zapret2 strategy keeps its blobs and its per-profile filters under `spec.nfqws2`, **not** under
+/// `spec.payloads`/`spec.profiles`, which are the zapret (nfqws1) shapes. Walking only the z1 fields
+/// therefore returned just `spec.hostlists` for a z2 spec: for the vendored pack that is 4 files
+/// out of 53, and every exported bundle named `ipset-dns.txt`, `netrogat.txt`, `ipset-exclude.txt`,
+/// `list-exclude.txt` and 49 blob payloads it did not contain. zapret2's own loader treats a missing
+/// hostlist as fatal (`nfqws.c`: `LoadAllHostLists()` → `exit_clean(1)`), so all 19 vendored
+/// strategies would have refused to start inside the container while the export reported success.
+/// The z2 arm is not a second source of truth — `Nfqws2Profile::filter` *is* the z1 `FilterSet`, so
+/// the same four fields are read through the same code.
+///
 /// References are deduplicated by `(name, digest)`: the same asset named from two profiles is one
 /// file. Two references that share a name but *not* a digest are both returned — [`materialise`] is
 /// what refuses them, because only it knows they cannot both be satisfied.
@@ -105,13 +118,22 @@ pub fn referenced_assets(spec: &ZapretStrategySpec) -> Vec<&AssetRef> {
     all.extend(spec.hostlists.iter());
     all.extend(spec.payloads.iter());
     for profile in &spec.profiles {
-        let filter = &profile.filter;
-        all.extend(filter.hostlist.iter());
-        all.extend(filter.hostlist_exclude.iter());
-        all.extend(filter.ipset.iter());
-        all.extend(filter.ipset_exclude.iter());
+        collect_filter_assets(&profile.filter, &mut all);
         for op in &profile.ops {
             collect_op_assets(op, &mut all);
+        }
+    }
+    // The zapret2 arm: blobs first, so a blob's name is seen before the filter that may exclude by
+    // the same file — order is presentation only, but stable order keeps a diff of two exports of the
+    // same strategy empty.
+    if let Some(program) = spec.nfqws2.as_ref() {
+        for blob in &program.blobs {
+            if let Nfqws2BlobSource::Asset { asset } = &blob.source {
+                all.push(asset);
+            }
+        }
+        for profile in &program.profiles {
+            collect_filter_assets(&profile.filter, &mut all);
         }
     }
 
@@ -126,6 +148,15 @@ pub fn referenced_assets(spec: &ZapretStrategySpec) -> Vec<&AssetRef> {
         unique.push(asset);
     }
     unique
+}
+
+/// Collect the four filter fields that name a file. Shared by the zapret and zapret2 walks because
+/// `Nfqws2Profile::filter` is this very type.
+fn collect_filter_assets<'a>(filter: &'a FilterSet, out: &mut Vec<&'a AssetRef>) {
+    out.extend(filter.hostlist.iter());
+    out.extend(filter.hostlist_exclude.iter());
+    out.extend(filter.ipset.iter());
+    out.extend(filter.ipset_exclude.iter());
 }
 
 /// Collect the assets one technique references. Only [`Technique::Fake`] and the two sequence-overlap
@@ -470,6 +501,70 @@ mod tests {
                 "set-exclude.txt",
                 "seqovl.bin"
             ]
+        );
+    }
+
+    /// A zapret2 strategy keeps its blobs and its per-profile filters under `spec.nfqws2`. The walk
+    /// that only read the zapret (nfqws1) fields returned `spec.hostlists` and nothing else, so every
+    /// exported bundle named files it did not contain — and zapret2's loader answers a missing
+    /// hostlist with `exit_clean(1)`, which is a container whose engine is dead on arrival.
+    #[test]
+    fn a_zapret2_strategy_contributes_its_blobs_and_its_per_profile_filters() {
+        use neko_domain::{Nfqws2Blob, Nfqws2Profile, Nfqws2Program};
+
+        let blob = asset("tls_clienthello_1.bin", b"blob");
+        let ipset_exclude = asset("ipset-dns.txt", b"dns");
+        let hostlist = asset("list-general.txt", b"general");
+        let top = asset("ipset-all.txt", b"all");
+
+        let mut filter = profile(vec![]).filter;
+        filter.ipset_exclude.push(ipset_exclude.clone());
+        filter.hostlist.push(hostlist.clone());
+
+        let mut spec = spec(Vec::new());
+        spec.engine = neko_domain::EngineFamily::Nfqws2;
+        spec.hostlists.push(top.clone());
+        spec.nfqws2 = Some(Nfqws2Program {
+            globals: Vec::new(),
+            blobs: vec![
+                Nfqws2Blob {
+                    name: "tls1".to_owned(),
+                    source: Nfqws2BlobSource::Asset {
+                        asset: blob.clone(),
+                    },
+                },
+                // A literal blob and an engine-provided one name no file, so neither may appear.
+                Nfqws2Blob {
+                    name: "hex_00".to_owned(),
+                    source: Nfqws2BlobSource::Hex {
+                        hex: "0x00".to_owned(),
+                    },
+                },
+                Nfqws2Blob {
+                    name: "fake_default_http".to_owned(),
+                    source: Nfqws2BlobSource::Engine,
+                },
+            ],
+            profiles: vec![Nfqws2Profile {
+                name: "p1".to_owned(),
+                filter,
+                steps: Vec::new(),
+            }],
+        });
+
+        let found: Vec<&str> = referenced_assets(&spec)
+            .iter()
+            .map(|asset| asset.name.as_str())
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                "ipset-all.txt",
+                "tls_clienthello_1.bin",
+                "list-general.txt",
+                "ipset-dns.txt"
+            ],
+            "the top-level hostlist, the file-backed blob, and both per-profile filter assets"
         );
     }
 

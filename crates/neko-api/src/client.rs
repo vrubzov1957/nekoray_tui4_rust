@@ -5,13 +5,14 @@ use crate::wire::{
     TestScopeWire, UpdateGroup, UpdateServerText,
 };
 use futures_util::StreamExt;
-use neko_control::AppService;
+use neko_control::{AppService, WarpDoctor, WarpSetup};
 use neko_domain::{
     CatalogSnapshot, ConfigImportResult, DiagnosticsSnapshot, DnsSnapshot, Event, EventEnvelope,
     GroupId, GroupKind, GroupSummary, ImportApplyResult, ImportPreview, InfoSnapshot, OperationId,
     OperationSnapshot, Profile, ProfileId, PublicError, RuntimeFlowSummary, RuntimeSnapshot,
     ServerDetails, ServerId, ServiceAction, ServiceSnapshot, SourceKind, StatusSnapshot,
     SystemProxySnapshot, TestOrder, ZapretEngineSnapshot, ZapretStrategyId,
+    warp::{WarpProbeReport, WarpSnapshot},
 };
 use reqwest::Method;
 use serde::{Serialize, de::DeserializeOwned};
@@ -814,6 +815,109 @@ impl Client {
             Self::Embedded(a) => Ok(a.dns_doctor().await),
             Self::Remote(r) => {
                 r.request(Method::GET, crate::wire::DNS_DOCTOR_PATH, None)
+                    .await
+            }
+        }
+    }
+
+    // ── WARP (handbook §13.5) ────────────────────────────────────────────────────────────────────
+    //
+    // The same shape the resolver's four use, and for the same reason: a deployment where the daemon
+    // owns the runtime must be able to ask the daemon. The embedded arm is `AppService` directly, so
+    // the CLI and a test take the same path as the TUI.
+
+    /// The WARP snapshot (handbook §6.2). A live process fact, so it has its own route.
+    pub async fn warp_status(&self) -> Result<WarpSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => Ok(a.warp_status()),
+            Self::Remote(r) => {
+                r.request(Method::GET, crate::wire::WARP_STATUS_PATH, None)
+                    .await
+            }
+        }
+    }
+
+    /// Register a device and write `account.json`. `accept_tos` is the caller's confirmation and is
+    /// always set on the wire; the CLI and the modal are where it is asked for (§11.4).
+    pub async fn warp_setup(&self, via: Option<&str>) -> Result<WarpSetup, PublicError> {
+        match self {
+            Self::Embedded(a) => a.warp_setup(via).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    crate::wire::WARP_SETUP_PATH,
+                    Some(serde_json::json!({ "via": via, "accept_tos": true })),
+                )
+                .await
+            }
+        }
+    }
+
+    /// Bring the tunnel up, optionally naming a transport.
+    pub async fn warp_up(&self, variant: Option<&str>) -> Result<WarpSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.warp_up(variant).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    crate::wire::WARP_UP_PATH,
+                    Some(serde_json::json!({ "variant": variant })),
+                )
+                .await
+            }
+        }
+    }
+
+    /// Take the tunnel down, restoring the Primary first (§7.3 OFF).
+    pub async fn warp_down(&self) -> Result<WarpSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.warp_down().await,
+            Self::Remote(r) => {
+                r.request(Method::POST, crate::wire::WARP_DOWN_PATH, None)
+                    .await
+            }
+        }
+    }
+
+    /// The `w` key (§7.3): the union of `warp_up` and `warp_down`.
+    pub async fn warp_toggle(&self) -> Result<WarpSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.warp_toggle().await,
+            Self::Remote(r) => {
+                r.request(Method::POST, crate::wire::WARP_TOGGLE_PATH, None)
+                    .await
+            }
+        }
+    }
+
+    /// Probe every variant (`warp test`).
+    pub async fn warp_test(&self) -> Result<Vec<WarpProbeReport>, PublicError> {
+        match self {
+            Self::Embedded(a) => a.warp_test().await,
+            Self::Remote(r) => {
+                r.request(Method::POST, crate::wire::WARP_TEST_PATH, None)
+                    .await
+            }
+        }
+    }
+
+    /// What `nekotui warp doctor` reports: availability, or the first reason it is unavailable.
+    pub async fn warp_doctor(&self) -> Result<WarpDoctor, PublicError> {
+        match self {
+            Self::Embedded(a) => Ok(a.warp_doctor().await),
+            Self::Remote(r) => {
+                r.request(Method::GET, crate::wire::WARP_DOCTOR_PATH, None)
+                    .await
+            }
+        }
+    }
+
+    /// Forget the account. Does nothing when the Primary could not be restored (§11.2).
+    pub async fn warp_forget(&self) -> Result<WarpSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.warp_forget().await,
+            Self::Remote(r) => {
+                r.request(Method::POST, crate::wire::WARP_FORGET_PATH, None)
                     .await
             }
         }

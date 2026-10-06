@@ -50,6 +50,11 @@ pub enum Action {
     /// resolver is a local service the system resolver is pointed at. Sharing a key would mean the
     /// header could not show both at once, which is exactly what it has to do.
     Dns,
+    /// The `w` key: the WARP emergency channel (handbook §14.1, §7.3). The phase decides the
+    /// direction, not the last press.
+    WarpToggle,
+    /// The `W` key: the WARP window (handbook §14.4), a modal rather than a screen.
+    WarpWindow,
     Service,
     Engine,
     Autostart,
@@ -317,6 +322,23 @@ pub const BINDINGS: &[Binding] = &[
         "Z",
         "dns resolver",
         Action::Dns,
+        HotkeyContext::Runtime,
+        true
+    ),
+    // `w`/`W` sit beside `z`/`Z` because they are the fourth and fifth subsystems the header shows:
+    // zapret (a second packet plane), the resolver (a local service), and WARP (an emergency tunnel).
+    // The Russian layout's `ц`/`Ц` map to them in `normalize_russian_layout`.
+    bind!(
+        "w",
+        "warp (emergency channel)",
+        Action::WarpToggle,
+        HotkeyContext::Runtime,
+        true
+    ),
+    bind!(
+        "W",
+        "warp window",
+        Action::WarpWindow,
         HotkeyContext::Runtime,
         true
     ),

@@ -26,13 +26,14 @@
 //! "alive and bound"; [`probe::probe`] answers "tunnelled"; the phase that means `Up` requires both
 //! (rule §22.18, and the same discipline as `ADR-0037`/`0052`).
 //!
-//! # A table that is empty on purpose
+//! # The variant table lists transports, and the probe decides
 //!
-//! [`variants::VARIANTS`] holds only variants that reported `warp=on` at least once, and none has been
-//! measured — the live registration that would measure it creates a device on a third party's service,
-//! which no iteration here is authorised to do. So it is empty, [`variants::variants_for`] explains that
-//! rather than inventing a default, and a test fails the moment an entry appears without a recorded
-//! measurement. See `ADR-0079` for why a variant is a transport and not a host.
+//! [`variants::VARIANTS`] holds the two transports the pinned engine documents, `h3` and `h2`
+//! (`ADR-0083`). Whether the **network** lets either of them through is a runtime fact, and it is the
+//! probe — not the table — that turns a bound-but-silent sidecar into `Up` (rule §22.18).
+//! `warp_state.last_ok_variant` is written only by a probe that saw `warp=on`. See `ADR-0079` for why
+//! a variant is a transport and not a host, and iteration 27's live measurement in
+//! `warp-w0-findings.md` for why the table is no longer gated on a compile-time probe.
 
 pub mod account;
 pub mod engine;

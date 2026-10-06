@@ -550,6 +550,8 @@ fn is_backend_action(action: Action) -> bool {
             | Action::Tun
             | Action::Zapret
             | Action::Dns
+            | Action::WarpToggle
+            | Action::WarpWindow
             | Action::Service
             | Action::Engine
             | Action::Autostart
@@ -576,6 +578,92 @@ fn zapret_no_selector_notice(state: &UiState) -> String {
          `shift+<n>` for a specific AUX slot"
             .to_owned()
     }
+}
+
+/// The notice a refused `w` shows, chosen by the error's code.
+///
+/// One sentence per code, because the codes are states with different fixes (handbook §14.5): not
+/// registered is `warp setup`; TOS is the confirmation; no engine is the release bundle or
+/// `NEKOTUI_USQUE`; unreachable is the network or `--via`. A single "WARP failed" would send every
+/// one of those users to the same place, which is the wrong place for three of them.
+fn warp_notice(error: &neko_domain::PublicError) -> String {
+    use neko_domain::ErrorCode;
+    match error.code {
+        ErrorCode::WarpNotRegistered => {
+            "WARP не настроен: выполните `nekotui warp setup --accept-tos`".to_owned()
+        }
+        ErrorCode::WarpTosRequired => {
+            "WARP требует согласия с условиями Cloudflare: откройте `W` и подтвердите".to_owned()
+        }
+        ErrorCode::WarpEngineUnavailable => {
+            "движок WARP (usque) не найден: установите релизный архив или задайте NEKOTUI_USQUE"
+                .to_owned()
+        }
+        ErrorCode::WarpUnreachable => {
+            "WARP недостижим: ни один вариант не дал `warp=on` (таблица проб — в окне `W`)"
+                .to_owned()
+        }
+        _ => format!("WARP: {}", error.message),
+    }
+}
+
+/// The `W` window's body: the doctor's one line, then the account, the transport table and the
+/// phase (§14.4 items 1–3).
+///
+/// Rendered to a string here rather than through a bespoke widget so the window's content is
+/// testable without a frame, which is the contract `ServerDetails` and `Info` also keep.
+fn warp_window_body(
+    doctor: Option<&neko_control::WarpDoctor>,
+    snapshot: &neko_domain::warp::WarpSnapshot,
+) -> String {
+    let mut body = String::new();
+    match doctor {
+        Some(doctor) => body.push_str(&format!("{}\n\n", doctor.summary)),
+        None => body.push_str("статус недоступен: сервис не ответил на doctor\n\n"),
+    }
+    body.push_str(&format!("Фаза: {:?}", snapshot.phase));
+    if snapshot.primary_held {
+        body.push_str(" · Primary = WARP");
+    }
+    body.push_str(&format!("\nПорт: {}", snapshot.port));
+    if let Some(variant) = &snapshot.variant {
+        body.push_str(&format!(" · вариант {variant}"));
+    }
+    body.push('\n');
+    if let Some(probe) = &snapshot.last_probe {
+        body.push_str(&format!(
+            "Последняя проба: {} {:?}{}\n",
+            probe.variant,
+            probe.verdict,
+            probe
+                .latency_ms
+                .map_or_else(String::new, |ms| format!(" ({ms} ms)"))
+        ));
+    }
+    if let Some(doctor) = doctor {
+        body.push_str(&format!(
+            "\nАккаунт: {}\n",
+            if doctor.registered {
+                "зарегистрирован"
+            } else {
+                "не зарегистрирован — `s` выполнит setup"
+            }
+        ));
+        body.push_str(&format!(
+            "Движок: {}\n",
+            doctor.engine_path.as_deref().unwrap_or("не найден")
+        ));
+        body.push_str(&format!("Файл секрета: {}\n", doctor.secret_file_mode));
+        body.push_str(&format!("Известных вариантов: {}\n", doctor.variants_known));
+        if !doctor.probes.is_empty() {
+            body.push_str("Пробы:\n");
+            for probe in &doctor.probes {
+                body.push_str(&format!("  {} {:?}\n", probe.variant, probe.verdict));
+            }
+        }
+    }
+    body.push_str("\nаварийный канал, не для нагрузки. Esc — закрыть.");
+    body
 }
 
 /// Load the zapret catalog and engine snapshot, best-effort.
@@ -1823,6 +1911,46 @@ fn perform_action(
             } else {
                 request_plane(client, rt, state, pending, PlaneIntent::DnsEnable);
             }
+        }
+        Action::WarpToggle => {
+            // `w` reads the phase, it does not count presses (§7.3): the service's `toggle` is the
+            // one place that decides ON from OFF, and this is a thin call into it. The refusal in
+            // flight is the same one the packet planes use, because a `w` landing before a `z`
+            // finished would be two transitions racing for the same runtime.
+            if refuse_while_switching(state, pending) {
+                return Ok(());
+            }
+            match rt.block_on(client.warp_toggle()) {
+                Ok(snapshot) => {
+                    let up = snapshot.phase == neko_domain::warp::WarpPhase::Up;
+                    state.set_warp(snapshot);
+                    state.set_flash(if up {
+                        "WARP on — аварийный канал, не для нагрузки".to_owned()
+                    } else {
+                        "WARP off — Primary возвращён".to_owned()
+                    });
+                }
+                Err(error) => {
+                    // A refusal is a notice, never a silent no-op: `WarpNotRegistered`, `WarpTosRequired`,
+                    // `WarpEngineUnavailable` and `WarpUnreachable` all have a different next step.
+                    state.set_notice(warp_notice(&error));
+                    if let Ok(snapshot) = rt.block_on(client.warp_status()) {
+                        state.set_warp(snapshot);
+                    }
+                }
+            }
+        }
+        Action::WarpWindow => {
+            // A read, then a modal: the window must be able to explain an unavailable channel, which
+            // is exactly the state a user opens it in. Both reads are best-effort — the window still
+            // opens and says what it could not read rather than failing the key press.
+            if let Ok(snapshot) = rt.block_on(client.warp_status()) {
+                state.set_warp(snapshot);
+            }
+            let doctor = rt.block_on(client.warp_doctor()).ok();
+            state.modal = Some(ModalState::Warp {
+                body: warp_window_body(doctor.as_ref(), &state.warp),
+            });
         }
         Action::Service => {
             let current = rt.block_on(client.service_status())?;
@@ -3345,13 +3473,13 @@ fn apply_backend_event(
             state.set_dns(snapshot);
             UiInvalidation::Full
         }
-        Event::WarpStateChanged { .. } => {
-            // The sidecar's own report. It is matched here so this match stays exhaustive while the
-            // WARP window does not exist yet: handbook §14.1–§14.6 (the `w` key, the `W` modal, the
-            // header indicator) are step W-4, and until then there is nothing on screen that would
-            // change. Not "ignored" — the event is delivered, and the interface for it is the next
-            // step; `AppService::warp_status` is what the W-4 header will read.
-            UiInvalidation::None
+        Event::WarpStateChanged { snapshot } => {
+            // The sidecar's own report, pushed rather than polled, exactly like the resolver's and the
+            // engine's above: a sidecar that died, or a probe that started succeeding, is a change the
+            // header and the `W` window must paint without the user pressing a key. Every value the
+            // indicator draws comes from here (handbook §14.2).
+            state.set_warp(snapshot);
+            UiInvalidation::Full
         }
         Event::OperationProgress { snapshot } => {
             upsert_operation(state, snapshot);

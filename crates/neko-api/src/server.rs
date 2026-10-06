@@ -5,7 +5,9 @@ use crate::{
         DNS_DOCTOR_PATH, DNS_ENABLE_PATH, DeleteGroup, GroupUris, PreviewImport, ProfileAction,
         ProfileDraft, RenameGroup, ReorderAction, ReorderGroups, ReplaceRules, ServerAction,
         SetGroup, StartTest, SystemProxyAction, TestModeWire, TestScopeWire, UpdateGroup,
-        UpdateServerText, ZAPRET_ARM_PATH, ZAPRET_CATALOG_PATH, ZAPRET_DISABLE_PATH,
+        UpdateServerText, WARP_DOCTOR_PATH, WARP_DOWN_PATH, WARP_FORGET_PATH, WARP_SETUP_PATH,
+        WARP_STATUS_PATH, WARP_TEST_PATH, WARP_TOGGLE_PATH, WARP_UP_PATH, WarpSetupRequest,
+        WarpUpRequest, ZAPRET_ARM_PATH, ZAPRET_CATALOG_PATH, ZAPRET_DISABLE_PATH,
         ZAPRET_ENABLE_PATH, ZAPRET_ENGINE_PATH, ZAPRET_EXIT_DOWN_PATH, ZAPRET_EXIT_LAN_PATH,
         ZAPRET_EXIT_PATH, ZAPRET_TEST_PATH, ZapretEnable, ZapretExitDown, ZapretExitLan,
         ZapretTestRequest,
@@ -132,6 +134,14 @@ impl ApiServer {
             .route(DNS_ENABLE_PATH, post(dns_enable))
             .route(DNS_DISABLE_PATH, post(dns_disable))
             .route(DNS_DOCTOR_PATH, get(dns_doctor))
+            .route(WARP_STATUS_PATH, get(warp_status))
+            .route(WARP_SETUP_PATH, post(warp_setup))
+            .route(WARP_UP_PATH, post(warp_up))
+            .route(WARP_DOWN_PATH, post(warp_down))
+            .route(WARP_TOGGLE_PATH, post(warp_toggle))
+            .route(WARP_TEST_PATH, post(warp_test))
+            .route(WARP_DOCTOR_PATH, get(warp_doctor))
+            .route(WARP_FORGET_PATH, post(warp_forget))
             .route("/v1/tests", post(start_test))
             .route("/v1/tests/latency-current", post(latency_current))
             .route("/v1/tests/latency-all", post(latency_all))
@@ -496,6 +506,61 @@ async fn dns_disable(State(s): State<ApiState>) -> Result<Json<neko_domain::DnsS
 }
 async fn dns_doctor(State(s): State<ApiState>) -> Json<neko_control::DnsDoctor> {
     Json(s.app.dns_doctor().await)
+}
+
+// ── WARP (handbook §13.5) ────────────────────────────────────────────────────────────────────────
+//
+// The setup handler is the one that reads a body, and it is where the TOS gate lives: the service
+// always registers with the terms accepted, so the **only** place an unaccepted `setup` can be
+// stopped is here, before the service is called. `warp status`, `up`, `down`, `toggle`, `test`,
+// `doctor` and `forget` answer snapshots that cannot carry a secret (rule §22.11).
+
+async fn warp_status(State(s): State<ApiState>) -> Json<neko_domain::warp::WarpSnapshot> {
+    Json(s.app.warp_status())
+}
+async fn warp_setup(
+    State(s): State<ApiState>,
+    Json(v): Json<WarpSetupRequest>,
+) -> Result<Json<neko_control::WarpSetup>, ApiErr> {
+    if !v.accept_tos {
+        return Err(ApiErr(
+            PublicError::new(
+                ErrorCode::WarpTosRequired,
+                "Cloudflare's terms have not been accepted",
+            )
+            .detail("the setup request must set `accept_tos`; the terms are accepted explicitly"),
+        ));
+    }
+    Ok(Json(s.app.warp_setup(v.via.as_deref()).await?))
+}
+async fn warp_up(
+    State(s): State<ApiState>,
+    Json(v): Json<WarpUpRequest>,
+) -> Result<Json<neko_domain::warp::WarpSnapshot>, ApiErr> {
+    Ok(Json(s.app.warp_up(v.variant.as_deref()).await?))
+}
+async fn warp_down(
+    State(s): State<ApiState>,
+) -> Result<Json<neko_domain::warp::WarpSnapshot>, ApiErr> {
+    Ok(Json(s.app.warp_down().await?))
+}
+async fn warp_toggle(
+    State(s): State<ApiState>,
+) -> Result<Json<neko_domain::warp::WarpSnapshot>, ApiErr> {
+    Ok(Json(s.app.warp_toggle().await?))
+}
+async fn warp_test(
+    State(s): State<ApiState>,
+) -> Result<Json<Vec<neko_domain::warp::WarpProbeReport>>, ApiErr> {
+    Ok(Json(s.app.warp_test().await?))
+}
+async fn warp_doctor(State(s): State<ApiState>) -> Json<neko_control::WarpDoctor> {
+    Json(s.app.warp_doctor().await)
+}
+async fn warp_forget(
+    State(s): State<ApiState>,
+) -> Result<Json<neko_domain::warp::WarpSnapshot>, ApiErr> {
+    Ok(Json(s.app.warp_forget().await?))
 }
 async fn runtime_flows(
     State(s): State<ApiState>,

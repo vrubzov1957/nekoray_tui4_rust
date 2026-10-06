@@ -1169,6 +1169,13 @@ def check_dns_subsystem() -> None:
     # coordinator is allowed to carry. Read for the same reason as the W-2 set: every claim below is a
     # property of *text* — a boundary, an ordering, a table that must not be able to hold a secret.
     warp_control = read("crates/neko-control/src/warp.rs")
+    _adr_0083 = ROOT / "docs/adr/ADR-0083-the-warp-variant-table-lists-the-engines-transports.md"
+    # The zapret2 export's asset walk. Iteration 27 found it returning only `spec.hostlists` for a
+    # zapret2 spec, so every exported bundle named files it did not contain and zapret2 refused to
+    # start (`nfqws.c`: `LoadAllHostLists()` -> `exit_clean(1)`). Asserted as text because the
+    # regression is a *missing branch*, which a deleted test hides and a present one pins.
+    zapret_assets = read("crates/neko-runtime/src/zapret/assets.rs")
+    _z2_export_findings = ROOT / "docs/architecture/zapret2-export-assets-findings.md"
     warp_store = read("crates/neko-store/src/warp.rs")
     warp_migration = read("crates/neko-store/migrations/0012_warp_state.sql")
     coordinator = read("crates/neko-runtime/src/coordinator.rs")
@@ -1658,18 +1665,23 @@ def check_dns_subsystem() -> None:
             ),
         ),
         (
-            "the sidecar sweeps its files, refuses a recycled pid and reports an empty table honestly",
+            "the sidecar sweeps its files, refuses a recycled pid and resists an invented variant",
             # The three claims handbook §5 W-2 makes that a compile cannot see: the secret is
             # removed on the error path (`an_engine_that_exits_during_startup_leaves_nothing_behind`),
-            # a pid whose identity does not match is left alone, and `warp up` with nothing measured
-            # refuses rather than picking a first entry. Each test name is asserted because a deleted
-            # test is otherwise indistinguishable from a passing one.
+            # a pid whose identity does not match is left alone, and a corrupt account refuses with an
+            # explanation rather than picking a first entry. Each test name is asserted because a
+            # deleted test is otherwise indistinguishable from a passing one.
             "an_engine_that_exits_during_startup_leaves_nothing_behind" in warp_engine
             and "a_pid_file_whose_identity_does_not_match_is_left_alone" in warp_engine
             and "an_orphan_with_our_own_identity_is_terminated" in warp_engine
             and "a_fake_engine_that_binds_the_port_reaches_ready" in warp_engine
-            and "the_table_holds_only_variants_that_were_measured_and_none_were" in warp_variants
-            and "an_empty_table_is_an_explained_refusal_not_a_silent_first_variant" in warp_variants
+            # ADR-0083: the table lists the engine's two transports, and it is no longer gated on a
+            # compile-time `warp=on` measurement; the probe (§22.18) is what keeps a bound-but-silent
+            # sidecar from being called `Up`. The refusal test moved from an empty table to an account
+            # that cannot supply an endpoint.
+            and "the_table_lists_the_engines_two_transports_in_default_order" in warp_variants
+            and "an_account_with_no_usable_endpoint_is_an_explained_refusal_not_a_silent_default"
+            in warp_variants
             and "rendering_is_pure" in warp_spec
             and "the_config_carries_exactly_the_ten_fields_usque_reads" in warp_spec
             # Readiness is not `Up` (rule §22.18): the engine answers "bound", the probe answers
@@ -1713,6 +1725,57 @@ def check_dns_subsystem() -> None:
                 or "**Status:** Accepted"
                 in (ROOT / "docs/adr/ADR-0080-warp-is-a-loopback-socks-row-and-a-sidecar-the-control-layer-owns.md").read_text(encoding="utf-8")
             ),
+        ),
+        (
+            "ADR-0083 exists and carries a status (handbook §5 W-4, ADR-0079's model)",
+            # The empty table was a bootstrap rule whose cost was disabling WARP everywhere; the
+            # decision to list the transports is a real architectural change and must be citable.
+            _adr_0083.exists()
+            and (
+                "Status: Accepted" in _adr_0083.read_text(encoding="utf-8")
+                or "**Status:** Accepted" in _adr_0083.read_text(encoding="utf-8")
+            ),
+        ),
+        (
+            "WARP is reachable from the shell and the keys (handbook §5 W-4, §13.5)",
+            # The surface the handbook names: a `nekotui warp` subcommand, the eight API routes, the
+            # `w`/`W` keys in one registry, and the `Event` that repaints them. Asserted as text
+            # because a route that exists only in the client is a `404` that reads like a missing
+            # feature rather than a bug.
+            (ROOT / "bins/nekotui/src/warp.rs").exists()
+            and "WARP_STATUS_PATH" in read("crates/neko-api/src/wire.rs")
+            and "WARP_TOGGLE_PATH" in read("crates/neko-api/src/server.rs")
+            and "pub async fn warp_toggle" in read("crates/neko-api/src/client.rs")
+            and "KeyCode::Char('w') => Some(Action::WarpToggle)" in read("crates/neko-tui/src/input.rs")
+            and "KeyCode::Char('W') => Some(Action::WarpWindow)" in read("crates/neko-tui/src/input.rs")
+            and "Event::WarpStateChanged { snapshot }" in read("crates/neko-tui/src/app.rs")
+            and "EMBEDDED_PACK" in read("crates/neko-control/src/zapret.rs"),
+        ),
+        (
+            "a zapret2 strategy's blobs and per-profile filters reach the exported bundle",
+            # The invariant that iteration 27's z2 export violated: every file name in the emitted
+            # argv must be materialised beside it, because zapret2 treats a missing hostlist as
+            # fatal. Three things must hold together — the zapret2 branch exists, the unit test that
+            # pins it exists, and the measurement is written down rather than living only in a
+            # chat. A z2 spec reaching this function through the z1 fields alone returns four files
+            # out of fifty-three and the export still reports success.
+            "spec.nfqws2.as_ref()" in zapret_assets
+            and "Nfqws2BlobSource::Asset { asset }" in zapret_assets
+            and "collect_filter_assets" in zapret_assets
+            and "a_zapret2_strategy_contributes_its_blobs_and_its_per_profile_filters"
+            in zapret_assets
+            and _z2_export_findings.exists()
+            and "19 of 19" in _z2_export_findings.read_text(encoding="utf-8"),
+        ),
+        (
+            "`forget` republishes before it reads the snapshot it invalidated",
+            # §8.3: the account *file* decides `registered`. A service that deletes the file and
+            # then reads the actor's previously published snapshot shows the user `registered: true`
+            # for a machine that has just lost its account. The seam is `refresh`, and the test's
+            # fake recomposes from the file the way the actor does.
+            "fn refresh(&self) -> BoxFuture" in warp_control
+            and "self.engine.refresh().await?" in warp_control
+            and "forget_publishes_the_deletion_before_reading_its_own_snapshot" in warp_slice,
         ),
         (
             "the WARP state row can hold no secret, and its migration is registered (rule §22.11)",
@@ -1778,12 +1841,14 @@ def check_dns_subsystem() -> None:
             and coordinator.count("UsqueInfo") <= 4,
         ),
         (
-            "the `w` sequence and the empty-table refusal are covered by named tests",
+            "the `w` sequence and the cannot-tunnel refusal are covered by named tests",
             # §5 W-3's pass criterion is a sequence, and a sequence nobody drives is a comment. Test
             # names are asserted because a deleted test is otherwise indistinguishable from a passing
-            # one.
+            # one. The production gate's name changed with ADR-0083: with a populated table the refusal
+            # comes from the engine, not the table, and the property is the same — an `up` that cannot
+            # tunnel leaves no row, no group and no remembered id.
             "the_w_key_walks_primary_a_to_warp_and_back" in warp_slice
-            and "an_empty_variant_table_refuses_and_creates_nothing" in warp_slice
+            and "a_sidecar_that_cannot_tunnel_refuses_and_creates_nothing" in warp_slice
             and "up_creates_the_row_once_and_heals_a_deleted_one" in warp_slice
             and "w_off_does_not_restore_a_primary_the_user_has_moved_away_from" in warp_slice
             and "a_failed_up_creates_nothing_and_moves_no_primary" in warp_slice

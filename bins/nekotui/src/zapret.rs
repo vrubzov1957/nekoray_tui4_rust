@@ -166,16 +166,13 @@ pub(crate) enum ZapretAction {
 /// What `nekotui zapret pack` can do.
 #[derive(Debug, Subcommand)]
 pub(crate) enum ZapretPackAction {
-    /// Install a pack file into the `Zapret` group.
+    /// Install a pack into the `Zapret` group.
     Install {
-        /// Path to the pack (`pack-v1.jsonl.deflate`).
-        ///
-        /// Required rather than defaulted while the pack is still an opt-in artifact: a default path
-        /// that does not exist would make `pack install` fail with `NotFound` about a file the user
-        /// never named. The automatic install of an embedded pack belongs to the step that has a pack
-        /// to embed (handbook §20.3).
+        /// Path to a pack (`pack-v1.jsonl.deflate`). Omitted, the **embedded** pack this binary was
+        /// built with is installed (handbook §20.2/§20.3) — which is what a released binary does and
+        /// what makes the command work with no network and no extra file.
         #[arg(long, value_name = "FILE")]
-        file: PathBuf,
+        file: Option<PathBuf>,
         /// Report what the pack holds without writing anything.
         #[arg(long)]
         dry_run: bool,
@@ -261,8 +258,13 @@ pub(crate) async fn run(
 async fn pack(paths: &AppPaths, base_port: u16, action: ZapretPackAction) -> Result<()> {
     match action {
         ZapretPackAction::Install { file, dry_run } => {
-            let bytes = std::fs::read(&file)
-                .map_err(|error| anyhow::anyhow!("cannot read {}: {error}", file.display()))?;
+            let bytes = match &file {
+                Some(file) => std::fs::read(file)
+                    .map_err(|error| anyhow::anyhow!("cannot read {}: {error}", file.display()))?,
+                // No `--file`: the pack this binary was built with, `include_bytes!`d at
+                // `neko_control::EMBEDDED_PACK`.
+                None => neko_control::EMBEDDED_PACK.to_vec(),
+            };
             if dry_run {
                 let pack = ZapretPackPreview::decode(&bytes).map_err(anyhow::Error::msg)?;
                 println!(

@@ -56,7 +56,9 @@ pub const DEFAULT_CONFIG_NAME: &str = "config.json";
 pub struct WarpLaunch {
     /// The bytes to write to the sidecar config path.
     pub config_json: String,
-    /// The full argv, **including** argv[0] the engine's own name.
+    /// The full argument vector **after** the binary name: `argv[0]` is the `usque` subcommand
+    /// (`socks`), not the engine's own path. The caller already chose the binary; stripping this
+    /// first token would run a subcommand's flags against the root command.
     pub argv: Vec<String>,
 }
 

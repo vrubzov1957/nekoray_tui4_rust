@@ -92,6 +92,11 @@ pub fn map_key(mut k: KeyEvent, modal_active: bool) -> Option<Action> {
         // two subsystems the header shows at once, so one key cannot mean both. The Russian layout's
         // `'Я'` maps to `'Z'` in `normalize_russian_layout`, so the key survives a layout switch.
         KeyCode::Char('Z') => Some(Action::Dns),
+        // `w` toggles the emergency channel and `W` opens its window, beside `z`/`Z` for the same
+        // reason: they are the four subsystem keys the header draws side by side. The Russian
+        // layout's `ц`/`Ц` reach them through `normalize_russian_layout`.
+        KeyCode::Char('w') => Some(Action::WarpToggle),
+        KeyCode::Char('W') => Some(Action::WarpWindow),
         KeyCode::Char('d') => Some(Action::Service),
         KeyCode::Char('b') => Some(Action::Engine),
         KeyCode::Char('A') => Some(Action::Autostart),
@@ -249,6 +254,34 @@ mod tests {
             assert!(
                 binding.footer,
                 "{label} is registered but hidden from the footer"
+            );
+        }
+    }
+
+    #[test]
+    fn the_warp_keys_are_in_both_layouts_and_in_the_registry() {
+        // The physical key is the same in the Russian layout (`ц`/`Ц`), which is the property the
+        // other subsystem keys also hold; a user with that layout must be able to reach the
+        // emergency channel without switching layout.
+        let lower = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE);
+        assert_eq!(map_key(lower, false), Some(Action::WarpToggle));
+        let upper = KeyEvent::new(KeyCode::Char('W'), KeyModifiers::SHIFT);
+        assert_eq!(map_key(upper, false), Some(Action::WarpWindow));
+        let russian_lower = KeyEvent::new(KeyCode::Char('ц'), KeyModifiers::NONE);
+        assert_eq!(map_key(russian_lower, false), Some(Action::WarpToggle));
+        let russian_upper = KeyEvent::new(KeyCode::Char('Ц'), KeyModifiers::SHIFT);
+        assert_eq!(map_key(russian_upper, false), Some(Action::WarpWindow));
+
+        // And both are in the one registry the footer and `?` read.
+        for (key, action) in [("w", Action::WarpToggle), ("W", Action::WarpWindow)] {
+            let binding = crate::action::BINDINGS
+                .iter()
+                .find(|binding| binding.key == key)
+                .unwrap_or_else(|| panic!("{key} is not in BINDINGS"));
+            assert_eq!(binding.action, action);
+            assert!(
+                binding.footer,
+                "{key} is registered but hidden from the footer"
             );
         }
     }

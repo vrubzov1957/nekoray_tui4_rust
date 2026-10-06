@@ -37,9 +37,10 @@ pub mod warp;
 pub mod zapret;
 
 pub use zapret::{
-    ZapretArmOutcome, ZapretBatchFailure, ZapretBatchOutcome, ZapretCaptureReport, ZapretCatalog,
-    ZapretEnableOutcome, ZapretEnablePlacement, ZapretExit, ZapretExitConfig, ZapretExitExport,
-    ZapretExitRow, ZapretExitStatus, ZapretExitTarget, ZapretGroup, ZapretImportDefaults,
-    ZapretImportOutcome, ZapretImportRequest, ZapretPackInstallReport, ZapretPackPreview,
-    ZapretService, container_router_guidance, container_tier_hint, exit_slot_port, exit_target,
+    EMBEDDED_PACK, ZapretArmOutcome, ZapretBatchFailure, ZapretBatchOutcome, ZapretCaptureReport,
+    ZapretCatalog, ZapretEnableOutcome, ZapretEnablePlacement, ZapretExit, ZapretExitConfig,
+    ZapretExitExport, ZapretExitRow, ZapretExitStatus, ZapretExitTarget, ZapretGroup,
+    ZapretImportDefaults, ZapretImportOutcome, ZapretImportRequest, ZapretPackInstallReport,
+    ZapretPackPreview, ZapretService, container_router_guidance, container_tier_hint,
+    exit_slot_port, exit_target,
 };

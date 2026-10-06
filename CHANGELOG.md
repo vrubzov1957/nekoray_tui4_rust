@@ -1,5 +1,87 @@
 # Changelog
 
+## Unreleased — iteration 27
+
+- **W-4 is built: WARP has a surface — a `nekotui warp` CLI, eight `/v1/warp*` routes, the `w`/`W`
+  keys, a header indicator and a `W` window — and the live W-0 measurement was finally run**
+  (ADR-0083; the zapret2 + WARP foundation handbook §5, W-4).
+
+  - **A real defect, found by the live run: the sidecar never started.** `spec::render` builds
+    `argv = ["socks", "-b", …]`, where `argv[0]` is the engine's *subcommand* and the caller already
+    chose the binary — but `RunningWarp::start` passed `&launch.argv[1..]`, dropping `"socks"`. Every
+    real start therefore ran `usque -b 127.0.0.1 …` at the root command and died with
+    `Error: unknown shorthand flag: 'b' in -b`. W-2's fake-engine test could not see it: the shell
+    stub printed a banner and listened regardless of its arguments. Fixed to `&launch.argv`, and
+    `WarpLaunch::argv`'s documentation now names `argv[0]` as the subcommand.
+  - **The live W-0 measurement, run against the pinned engine.** This product's own `warp::register`
+    succeeds through `api.devices.cloudflare.com` and writes `account.json` 0600; `usque`'s own
+    registration host `api.cloudflareclient.com` is **blocked** here (TLS handshake timeout), which is
+    the measured reason registration is ours. The sidecar binds its SOCKS port on both transports;
+    `h2` reaches `Connected to MASQUE server` and the network then drops the stream, `h3` never
+    connects, and a sweep of ports `2408/500/1701/4500/8443` gives `warp=on` nowhere. **Negative for
+    this network** — a block on the WARP endpoint, not a bad account — recorded in
+    `docs/architecture/warp-w0-findings.md` §9.
+  - **`ADR-0083`: the variant table lists the engine's transports.** W-0's rule («`VARIANTS` holds
+    only variants that reported `warp=on`») left the table empty, which disabled WARP on *every*
+    machine until the person who pinned it happened to sit on a cooperating network. The rule was
+    guarding against a false `Up`, which rule §22.18 already prevents at the probe; so `VARIANTS` now
+    lists `h3` and `h2`, and the measurement rule lives where it can be enforced —
+    `warp_state.last_ok_variant` is written only by a probe that saw `warp=on`.
+  - **`nekotui warp …`** — `status`/`doctor`/`test`/`setup`/`forget` build a service with **no**
+    coordinator (the actor with `runtime: None`), so they answer while a TUI runs; `up`/`down`/`toggle`
+    need a running `nekotuid`, because the sidecar belongs to the runtime owner (§7.4) and one started
+    by a CLI would stop when the CLI exited. `--json` is stable, and `warp status` waits for the
+    actor's first composed snapshot rather than reporting the constructor's file-only one.
+  - **The wire and the keys.** Eight routes (`/v1/warp`, `/setup`, `/up`, `/down`, `/toggle`, `/test`,
+    `/doctor`, `/forget`) with `WarpSetup`/`WarpDoctor` now `Serialize`; the setup handler is where the
+    explicit TOS gate lives. `w`/`W` map alongside `z`/`Z` (and `ц`/`Ц`), the header draws
+    `w`+marker+variant+`PRIMARY`, a read-only `W` window explains an unavailable channel, and
+    `Event::WarpStateChanged` now repaints instead of being an exhaustiveness placeholder.
+  - **Z2-4 part: the strategy cell carries the engine badge `1`/`2`** (`strategy_name_cell`), so a
+    mixed z1/z2 list is legible in one cell. The `engine:` search filter was **not** added: the list
+    has no query tokenizer, and §14.3 says the badge suffices until it does.
+  - **Z2-5 part: the pack is embedded and installable with no argument.** `neko_control::EMBEDDED_PACK`
+    is the committed `pack-v1.jsonl.deflate` via `include_bytes!`, and `nekotui zapret pack install`
+    without `--file` installs it. Verified end to end on a fresh home: 19 `nfqws2` rows in the
+    `zapret` group, second run `0/0/19`.
+  - **A blocking defect the maintainer's own question exposed: none of the 19 vendored zapret2
+    strategies could have started.** `referenced_assets` — the one function that answers «which files
+    does this strategy need» — walked only the **zapret (nfqws1)** IR shapes (`spec.hostlists`,
+    `spec.payloads`, `spec.profiles`). A zapret2 strategy keeps its blobs and its per-profile filters
+    under `spec.nfqws2`, so for a z2 spec it returned exactly the four top-level hostlists: **4 files
+    out of 53**. `exit::plan` takes its list from there, so `zapret export --all` wrote 19 complete-
+    looking bundles that each named files they did not contain — `ipset-exclude.txt` (12 strategies),
+    `ipset-dns.txt` (7), `netrogat.txt` (5), `list-exclude.txt` (2), plus the 45–50 blob payloads the
+    image does not ship. zapret2's own loader answers a missing hostlist with `exit_clean(1)`
+    (`nfqws.c:3253`), so the engine would have died on arrival in all 19, while every command reported
+    success. The IR was never wrong and the bytes were never missing from the pack
+    (`fixtures/zapret2/assets/lists/` has all four files); one branch of one walk was.
+    `referenced_assets` now walks the zapret2 program too — `Nfqws2BlobSource::Asset` blobs, then each
+    profile's filter through a shared `collect_filter_assets` helper, since `Nfqws2Profile::filter` *is*
+    the z1 `FilterSet`. **After the fix, 19 of 19 bundles are self-consistent** (54–59 assets each).
+    Recorded in `docs/architecture/zapret2-export-assets-findings.md`.
+  - **`forget` reported the account it had just deleted.** `WarpService::forget` removes
+    `account.json`, clears the state row, and then returns `reported()` — which composes from the
+    snapshot the **actor** last published, and the actor recomposes only on its health tick. So
+    `nekotui warp forget --yes` printed `registered: true` for a machine whose account file was gone,
+    and the TUI header carried the same stale fact for a tick. New `TunnelEngine::refresh` asks the
+    actor to recompose and publish now; `setup` and `forget` call it before reading, so the actor stays
+    the single publisher of every fact. Pinned by a test whose fake engine recomposes from the file the
+    way the actor does — reverting the fix fails it.
+  - **The live test was measuring the wrong thing, twice.** `crates/neko-runtime/tests/warp_live.rs`
+    resolved a relative `NEKOTUI_USQUE` against the *package* directory (cargo runs an integration test
+    with `crates/neko-runtime` as its cwd), so the recipe's own `dist/darwin-arm64/bin/usque` did not
+    exist; and it counted a sidecar as "started" by checking that the error text did *not* contain
+    `"exited during startup"`, which a missing binary does not produce — so **two spawn failures were
+    counted as two started sidecars** and the test passed while the engine had never run. The path now
+    resolves against the workspace root and the outcome is an enum (`Attempt::Started` /
+    `Attempt::DidNotStart`). Verified in both directions: the fixed test fails on a missing binary and
+    passes with the real one.
+  - **Not run, and said so:** every Docker path — `just zapret-ctr-setup`, `zapret-ctr-build` and
+    `zapret2-lint` — because Docker is unavailable on this machine and colima is down. That is also the
+    reason the zapret2 asset defect survived iteration 26: `zapret2-lint` is the only check that starts
+    the engine, and it never executed.
+
 ## Unreleased — iteration 26
 
 - **Z2-3 is built: 19 zapret2 strategies ship in a reproducible pack, and the two maintainer questions
