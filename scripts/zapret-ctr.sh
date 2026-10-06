@@ -245,10 +245,134 @@ find_runtime() {
     die "no container runtime found: install docker (on macOS with Colima, not Docker Desktop — see 'doctor')"
 }
 
+# Run one command with a budget, in tenths of a second, and report whether it finished.
+#
+# `timeout` is not on a default macOS install, so the budget is a background job with a bounded wait
+# rather than another tool to require. Output is discarded: every caller here is a probe or a repair
+# whose result is a status, and the caller prints its own message. On expiry the command is killed
+# and this returns 1, so a CLI that never answers is a *failure* the caller can act on instead of a
+# hang the user watches. The common case costs one spawn: the loop's first `kill -0` finds the
+# process gone and `wait` returns its status.
+run_bounded() {
+    run_bounded_budget=$1
+    shift
+    case $run_bounded_budget in
+        '' | *[!0-9]*) run_bounded_budget=100 ;;
+    esac
+    "$@" >/dev/null 2>&1 &
+    run_bounded_pid=$!
+    run_bounded_waited=0
+    while kill -0 "$run_bounded_pid" 2>/dev/null; do
+        if [ "$run_bounded_waited" -ge "$run_bounded_budget" ]; then
+            kill "$run_bounded_pid" 2>/dev/null || true
+            wait "$run_bounded_pid" 2>/dev/null || true
+            return 1
+        fi
+        sleep 0.1
+        run_bounded_waited=$((run_bounded_waited + 1))
+    done
+    wait "$run_bounded_pid"
+}
+
 # Whether the daemon answers. A CLI without a daemon is the state a fresh install is in, and saying
 # so is more useful than letting every later command fail with a socket error.
+#
+# **Bounded**, because the fault this script repairs has a shape in which the CLI does not fail fast.
+# When the carrier's VM dies while its host agent's port forwarder survives, that forwarder still
+# owns the Unix socket, still accepts the connection, and then holds it open with nothing behind it:
+# `docker info` does not return an error, it waits — measured at over seven minutes on this machine.
+# A check that can wait forever turns the one diagnosis that needs it into a hang. Ten seconds is the
+# budget, and `scripts/test-colima-recovery.sh` may lower it so the bound can be driven in half a
+# second instead of waiting out the real ten; nothing else sets it.
 daemon_answers() {
-    "$runtime" info >/dev/null 2>&1
+    run_bounded "${NEKOTUI_CTR_DAEMON_BUDGET:-100}" "$runtime" info
+}
+
+# Whether the daemon answers — or can be made to answer by the one recovery this script knows.
+#
+# `daemon_answers` first, because that is the ordinary case (a fresh install, a VM nobody started)
+# and it must cost exactly one `docker info`.
+#
+# The recovery exists for a fault this machine actually had, on macOS with Colima: the carrier's VM
+# dies while the host agent that owns it keeps running. Lima then still reports the instance as
+# `Running`, the forwarded SSH port still accepts a connection, and `colima status` fails with
+# `error retrieving current runtime: empty value` — the daemon socket is the only thing that is
+# silent. Every command downstream reports "the daemon is not answering" and advises
+# `colima start`, which cannot help: Colima believes the VM is up, so its own status call fails and
+# it will not start one until the instance has been killed first. The advice the doctor printed was
+# therefore advice this machine could not follow.
+#
+# All three conditions are required, in this order, because the cheap failure (no VM at all, or one
+# that is merely stopped) is what the printed advice already covers, while restarting a carrier that
+# is healthy would be this script doing what `cmd_carrier` says it does not do:
+#
+#   1. the daemon does not answer                — the symptom, and the only one that is cheap;
+#   2. Lima reports an instance                   — there is a carrier here to recover at all;
+#   3. that instance's guest answers nothing on SSH — it is dead, not slow and not busy.
+#
+# With all three, the instance is stopped with `-f` and started again. With 1 and 2 but a guest that
+# answers, nothing is touched: the daemon has some other cause and the printed advice stands.
+#
+# Every step that touches the guest or the daemon is **bounded** (`run_bounded`), for the reason
+# `daemon_answers` gives: against a forwarder whose VM is dead these calls do not fail, they wait.
+# And the two slow ones announce themselves first, because a doctor that falls silent for a minute is
+# indistinguishable from a doctor that has hung — which is exactly how this recovery was first
+# reported to us. A line that says what is happening turns a perceived hang into a wait.
+#
+# `colima start` needs no flags here on purpose: the recommended ones (`--vm-type vz`,
+# `--network-address`, `--network-preferred-route`) are one-time settings and this profile already
+# carries them in `colima.yaml`, so a plain start reproduces them rather than overriding them.
+#
+# There is no PowerShell twin. Colima does not exist on Windows, where the daemon is Docker Desktop
+# or the WSL distribution this script's `carrier` half already knows, and a recovery for a platform
+# nobody is on would be an untested branch in both files instead of one in the only file that needs it.
+ensure_daemon() {
+    daemon_answers && return 0
+
+    [ "$(uname -s)" = "Darwin" ] || return 1
+    command -v colima >/dev/null 2>&1 || return 1
+    command -v limactl >/dev/null 2>&1 || return 1
+
+    # Lima reads `LIMA_HOME`, and Colima keeps its instances under `.colima/_lima` rather than
+    # `~/.lima`: without this, `limactl` reports no instance at all and condition 2 never holds.
+    lima_home=${LIMA_HOME:-"$HOME/.colima/_lima"}
+    [ -d "$lima_home" ] || return 1
+
+    say "         the daemon is silent; checking the carrier's VM (every step is bounded)…"
+
+    # `<name> <status>`, first line. Instance names are file names, so the split on the first space
+    # is exact, and a `limactl` that fails leaves both halves empty rather than half an answer.
+    # `list` reads local state and is deliberately not bounded: it is the one call here that cannot
+    # reach a dead guest, and bounding it would only add a background job to a `printf`.
+    instance_status=$(LIMA_HOME="$lima_home" limactl list --format '{{.Name}} {{.Status}}' 2>/dev/null | sed -n '1p')
+    instance=${instance_status%% *}
+    status=${instance_status#* }
+    [ -n "$instance" ] || return 1
+
+    # Condition 3. Ten seconds: an SSH handshake against a live forwarder either completes or does
+    # not, and one that never does is the same fault as everything else here.
+    if run_bounded "${NEKOTUI_CTR_GUEST_BUDGET:-100}" env LIMA_HOME="$lima_home" limactl shell "$instance" -- true; then
+        return 1
+    fi
+
+    if [ "$status" = "Running" ]; then
+        how="'$instance' was reported running while its guest answered nothing"
+        did="stopped it with 'limactl stop -f' and started it again"
+    else
+        how="its VM was not running (status: ${status:-unknown})"
+        did="started it again"
+    fi
+    # The guest answers nothing, so the instance is unusable whatever its state file says, and a
+    # plain `colima start` refuses while the file says `Running`. On an instance that is already
+    # stopped the forced stop is a no-op whose error is ignored — which is what lets one path cover
+    # both the corpse and the merely-off carrier.
+    run_bounded 300 env LIMA_HOME="$lima_home" limactl stop -f "$instance" || true
+    say "         restarting '$instance' — 'colima start' may take a minute and prints nothing here"
+    run_bounded "${NEKOTUI_CTR_START_BUDGET:-1200}" colima start || return 1
+    daemon_answers || return 1
+
+    ok "recovered the carrier: $how"
+    say "         $did; the daemon answers now"
 }
 
 # The daemon's architecture, normalised to a Rust target triple.
@@ -716,7 +840,7 @@ cmd_doctor() {
     fi
     ok "runtime: $runtime ($("$runtime" --version 2>/dev/null | head -1))"
 
-    if ! daemon_answers; then
+    if ! ensure_daemon; then
         warn "the $runtime daemon is not answering"
         say ""
         say "advice   start it. With Colima the flags matter:"
@@ -892,7 +1016,7 @@ cmd_repair() {
     find_runtime
     say "repairing the container daemon's own network"
     say ""
-    if ! daemon_answers; then
+    if ! ensure_daemon; then
         warn "the $runtime daemon is not answering, so there is nothing to probe through"
         say ""
         say "advice   start the container runtime, then re-run this"
@@ -1034,7 +1158,7 @@ verify_engine_banner() {
 cmd_build() {
     require_state_dir
     find_runtime
-    daemon_answers || die "the $runtime daemon is not answering; run 'zapret-ctr-doctor'"
+    ensure_daemon || die "the $runtime daemon is not answering; run 'zapret-ctr-doctor'"
 
     target=$(carrier_target)
     fetch_engines "$target"
@@ -1196,7 +1320,7 @@ cmd_status_exits() {
 cmd_status() {
     require_state_dir
     find_runtime
-    daemon_answers || die "the $runtime daemon is not answering"
+    ensure_daemon || die "the $runtime daemon is not answering"
 
     say "carrier  $runtime $("$runtime" info --format '{{.ServerVersion}} · {{.Architecture}}' 2>/dev/null)"
     route=$(carrier_route || true)

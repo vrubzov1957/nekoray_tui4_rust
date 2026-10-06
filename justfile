@@ -462,6 +462,15 @@ smoke-packaging:
     sh scripts/test-release-packaging.sh
     sh scripts/test-install-sh.sh
 
+# The carrier's self-recovery, against fakes: the corpse case (an instance reported `Running` while
+# its guest answers nothing), the negative controls that stop the diagnosis firing on a healthy
+# carrier or on a machine with no carrier, and the bound that keeps a wedged `docker info` from
+# hanging the one check that needs it. The two functions are **extracted** from
+# `scripts/zapret-ctr.sh`, so what runs is the script's own code, and the VM, the daemon and `uname`
+# are fakes in a sandbox — network-free, and it never touches a real machine.
+smoke-carrier:
+    sh scripts/test-colima-recovery.sh
+
 # Only the golden comparison against the published `zapret-for-mac` documents.
 #
 # Deprecated with the `ZapretdToml` compile target it exercises (ADR-0044): the target stays in the

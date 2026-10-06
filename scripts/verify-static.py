@@ -1496,6 +1496,24 @@ def check_dns_subsystem() -> None:
             # …and the banner is checked where it can actually be run: inside the Linux image.
             and "lua_compat_ver" in read("scripts/zapret-ctr.sh"),
         ),
+        # The carrier's self-recovery (macOS, Colima). Two things are asserted rather than trusted:
+        # that every command which used to die on a silent daemon asks for the recovery first, and
+        # that the recovery only ever fires after its three-condition diagnosis — which is what
+        # `scripts/test-colima-recovery.sh` drives against fakes, negative controls included. A
+        # recovery that fired on a healthy carrier would be this script restarting a machine it was
+        # asked only to measure; one without a bound would hang on the very fault it exists to fix,
+        # because a port forwarder whose VM is dead accepts the connection and then waits.
+        (
+            "the macOS carrier recovers a dead VM, and only after its three-condition diagnosis",
+            "ensure_daemon" in zapret_ctr_sh
+            # doctor, repair, build and status — the four that would otherwise report a corpse as
+            # an unstarted daemon.
+            and zapret_ctr_sh.count("ensure_daemon") >= 5
+            and "limactl stop -f" in zapret_ctr_sh
+            and "limactl shell" in zapret_ctr_sh
+            and (ROOT / "scripts/test-colima-recovery.sh").exists()
+            and "smoke-carrier" in justfile,
+        ),
         # The validator is only worth having if it matches the engine. These two tokens are the
         # measured divergence: `nfqws2` exits 1 with `invalid packet range value` for both, so a
         # validator accepting them would write a bundle that starts and then dies.
