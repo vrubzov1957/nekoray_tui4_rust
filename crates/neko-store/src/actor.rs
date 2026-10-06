@@ -322,6 +322,12 @@ enum DbMsg {
         provenance: StrategyProvenance,
         reply: Reply<ZapretInsertOutcome>,
     },
+    ZapretPackInstall {
+        group_id: GroupId,
+        pack_id: String,
+        rows: Vec<ZapretPackRow>,
+        reply: Reply<ZapretPackInstallOutcome>,
+    },
     ZapretDelete {
         id: ZapretStrategyId,
         reply: Reply<()>,
@@ -1131,6 +1137,29 @@ impl DbHandle {
         recv(rx).await
     }
 
+    /// Reconcile a group against a pack, by `provenance.slug` (handbook §10.5).
+    ///
+    /// # Errors
+    ///
+    /// Returns `NotFound` for an unknown group, `InvalidArgument` when the group is not a zapret
+    /// group or a row violates V1–V6, `DatabaseError` on a failed write.
+    pub async fn zapret_pack_install(
+        &self,
+        group_id: GroupId,
+        pack_id: String,
+        rows: Vec<ZapretPackRow>,
+    ) -> Result<ZapretPackInstallOutcome, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ZapretPackInstall {
+            group_id,
+            pack_id,
+            rows,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
     /// Delete a strategy, deactivating it first when it is the active one.
     ///
     /// # Errors
@@ -1519,6 +1548,12 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
             provenance,
             reply,
         } => send_reply(reply, zapret_insert(conn, group_id, &spec, &provenance)),
+        DbMsg::ZapretPackInstall {
+            group_id,
+            pack_id,
+            rows,
+            reply,
+        } => send_reply(reply, zapret_pack_install(conn, group_id, &pack_id, rows)),
         DbMsg::ZapretDelete { id, reply } => send_reply(reply, zapret_delete(conn, id)),
         DbMsg::ZapretSetActive { id, reply } => send_reply(reply, zapret_set_active(conn, id)),
         DbMsg::ZapretRecordTest {
@@ -3803,6 +3838,211 @@ fn zapret_insert(
             }
         }
     };
+    tx.execute(
+        "UPDATE groups SET revision=revision+1,updated_at=?1 WHERE id=?2",
+        params![now, group_id.to_string()],
+    )
+    .map_err(db_error)?;
+    tx.commit().map_err(db_error)?;
+    Ok(outcome)
+}
+
+/// One strategy a `pack install` wants present in the group (handbook §10.5).
+///
+/// Carries the `sort_order` from the pack rather than letting the store assign the next free one,
+/// because the pack's order is the band order a curator chose (handbook §2.1 Z4).
+#[derive(Debug, Clone)]
+pub struct ZapretPackRow {
+    pub spec: ZapretStrategySpec,
+    pub sort_order: i64,
+}
+
+/// What one `pack install` did, exactly as §10.5 requires it to be reported.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ZapretPackInstallOutcome {
+    /// Slugs that had no row and got one.
+    pub added: usize,
+    /// Rows whose IR changed and were rewritten in place.
+    pub replaced: usize,
+    /// Rows whose IR was already this pack's, so nothing was written.
+    pub unchanged: usize,
+    /// Rows of this pack that the new pack no longer curates and that were marked `superseded`.
+    pub superseded: usize,
+}
+
+/// Reconcile a group against a pack, by `provenance.slug` (handbook §10.5).
+///
+/// Three rules shape it, and all three are §22.8:
+///
+/// * a row whose provenance is **not** `Pack` is never touched — a user's imported `.bat`, a
+///   hand-authored strategy and a `zapret://` link are theirs;
+/// * a slug the new pack does not ship is **marked**, not deleted: `provenance.superseded = true`, so
+///   a user's existing selection does not vanish because a curator dropped a strategy;
+/// * a row whose IR is unchanged keeps its probe result; a rewritten one is reset to `unknown`,
+///   because a probe measured the strategy that used to be there.
+fn zapret_pack_install(
+    conn: &mut Connection,
+    group_id: GroupId,
+    pack_id: &str,
+    rows: Vec<ZapretPackRow>,
+) -> Result<ZapretPackInstallOutcome, PublicError> {
+    if stored_group_kind(conn, group_id)? != GroupKind::Zapret {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "pack install can only target a zapret group",
+        ));
+    }
+    // The identity of an existing pack row is its slug, which lives inside `provenance_json`. Reading
+    // every Pack row of the group and matching in Rust rather than asking SQLite to parse JSON keeps
+    // this working on a build without the JSON1 extension, and the group holds tens of rows, not
+    // thousands.
+    let existing: Vec<(String, String, String, i64)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id,ir_json,provenance_json,sort_order FROM zapret_strategies WHERE group_id=?1",
+            )
+            .map_err(db_error)?;
+        let mapped = stmt
+            .query_map([group_id.to_string()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .map_err(db_error)?;
+        mapped
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db_error)?
+    };
+    let mut by_slug: std::collections::HashMap<String, (ZapretStrategyId, String)> =
+        std::collections::HashMap::new();
+    let mut pack_rows: Vec<(ZapretStrategyId, String, String)> = Vec::new();
+    for (id, ir_json, provenance_json, _sort) in &existing {
+        let Ok(provenance) = serde_json::from_str::<StrategyProvenance>(provenance_json) else {
+            continue;
+        };
+        let StrategyProvenance::Pack { slug, .. } = provenance else {
+            continue;
+        };
+        let id = parse_id(id.clone()).map_err(db_error)?;
+        by_slug.insert(slug.clone(), (id, ir_json.clone()));
+        pack_rows.push((id, slug, provenance_json.clone()));
+    }
+
+    let now = now_ms();
+    let tx = conn.transaction().map_err(db_error)?;
+    let mut outcome = ZapretPackInstallOutcome::default();
+    let mut incoming: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for row in rows {
+        row.spec.validate().map_err(|invalid| {
+            PublicError::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "pack strategy {:?} violates {}",
+                    row.spec.name,
+                    invalid.rule.id()
+                ),
+            )
+            .detail(invalid.to_string())
+        })?;
+        let StrategyProvenance::Pack { slug, .. } = &row.spec.provenance else {
+            return Err(PublicError::new(
+                ErrorCode::InvalidArgument,
+                "a pack row must carry `StrategyProvenance::Pack`",
+            ));
+        };
+        incoming.insert(slug.clone());
+        let provenance_json = serde_json::to_string(&row.spec.provenance).map_err(|err| {
+            PublicError::new(ErrorCode::Internal, "could not serialize pack provenance")
+                .detail(err.to_string())
+        })?;
+        if let Some((id, existing_ir)) = by_slug.get(slug) {
+            // Compare with the id normalised away: the pack mints a fresh id per row on every
+            // build, so a raw comparison would call every re-install a replacement.
+            let mut stored = row.spec.clone();
+            stored.id = *id;
+            let changed = !serde_json::from_str::<ZapretStrategySpec>(existing_ir)
+                .is_ok_and(|previous| previous == stored);
+            let stored_json = spec_json(&stored)?;
+            tx.execute(
+                    "UPDATE zapret_strategies SET ir_json=?1,provenance_json=?2,tier=?3,\n                     platform_mask=?4,ir_schema_version=?5,sort_order=?6,engine_family=?7,\n                     test_outcome=CASE WHEN ?8 THEN 'unknown' ELSE test_outcome END,\n                     last_test_at=CASE WHEN ?8 THEN NULL ELSE last_test_at END,\n                     update_rev=update_rev+1,updated_at=?9 WHERE id=?10",
+                    params![
+                        stored_json,
+                        provenance_json,
+                        tier_to_db(stored.capability_tier()),
+                        i64::from(stored.derived_platforms().bits()),
+                        i64::from(stored.ir_schema_version),
+                        row.sort_order,
+                        engine_family_to_db(stored.engine),
+                        changed,
+                        now,
+                        id.to_string()
+                    ],
+                )
+                .map_err(db_error)?;
+            if changed {
+                outcome.replaced += 1;
+            } else {
+                outcome.unchanged += 1;
+            }
+            continue;
+        }
+        {
+            // Not in the group yet: a first install of this slug, or one whose row the user
+            // deleted by hand.
+            let stored_json = spec_json(&row.spec)?;
+            tx.execute(
+                    "INSERT INTO zapret_strategies(id,group_id,name,tier,platform_mask,active,\n                     test_outcome,last_test_at,sort_order,search_key,update_rev,ir_schema_version,\n                     engine_family,ir_json,provenance_json,created_at,updated_at)\n                     VALUES(?1,?2,?3,?4,?5,0,'unknown',NULL,?6,?7,1,?8,?9,?10,?11,?12,?12)",
+                    params![
+                        row.spec.id.to_string(),
+                        group_id.to_string(),
+                        row.spec.name.trim(),
+                        tier_to_db(row.spec.capability_tier()),
+                        i64::from(row.spec.derived_platforms().bits()),
+                        row.sort_order,
+                        zapret_search_key(&row.spec.name),
+                        i64::from(row.spec.ir_schema_version),
+                        engine_family_to_db(row.spec.engine),
+                        stored_json,
+                        provenance_json,
+                        now
+                    ],
+                )
+                .map_err(db_error)?;
+            outcome.added += 1;
+        }
+    }
+
+    // Rule §10.5 п.5: a slug the new pack dropped is marked, never deleted.
+    for (id, slug, provenance_json) in pack_rows {
+        if incoming.contains(&slug) {
+            continue;
+        }
+        let Ok(mut provenance) = serde_json::from_str::<StrategyProvenance>(&provenance_json)
+        else {
+            continue;
+        };
+        let StrategyProvenance::Pack {
+            pack_id: old_pack,
+            superseded,
+            ..
+        } = &mut provenance
+        else {
+            continue;
+        };
+        if *superseded && old_pack == pack_id {
+            continue;
+        }
+        *superseded = true;
+        let updated = serde_json::to_string(&provenance).map_err(|err| {
+            PublicError::new(ErrorCode::Internal, "could not serialize pack provenance")
+                .detail(err.to_string())
+        })?;
+        tx.execute(
+            "UPDATE zapret_strategies SET provenance_json=?1,update_rev=update_rev+1,updated_at=?2 \
+             WHERE id=?3",
+            params![updated, now, id.to_string()],
+        )
+        .map_err(db_error)?;
+        outcome.superseded += 1;
+    }
     tx.execute(
         "UPDATE groups SET revision=revision+1,updated_at=?1 WHERE id=?2",
         params![now, group_id.to_string()],

@@ -61,6 +61,13 @@ use tokio_util::sync::CancellationToken;
 /// The group a strategy lands in when the caller names none.
 pub const DEFAULT_GROUP: &str = "zapret";
 
+/// The group a pack installs into (handbook §10.5 п.2).
+///
+/// It is the same `Zapret` group the `.bat` importer uses — a pack install and a folder import differ
+/// in where the strategies came from, not in where they live (handbook §2.1 Z3: one virtual group, the
+/// engine is a badge).
+pub const PACK_GROUP: &str = DEFAULT_GROUP;
+
 /// The upstream tag recorded for a `.bat` the user supplied from somewhere unknown.
 ///
 /// A user's own file makes no version claim, and inventing `1.10.3` would put a false statement in
@@ -80,6 +87,80 @@ fn now_ms() -> i64 {
 // =============================================================================================
 // Requests and results
 // =============================================================================================
+
+/// What one `pack install` did (handbook §10.5 п.7).
+///
+/// The four counts are the sentence the CLI prints and the notice the TUI will show, and all four are
+/// separate because they answer different questions: `added` is growth, `replaced` is an upgrade,
+/// `unchanged` is a second install of the same pack (the idempotence §10.5 requires), and `superseded`
+/// is a curation decision the user should see rather than discover.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZapretPackInstallReport {
+    /// The pack's own revision (`"2026.10.6"`), so an operator can tell which pack produced this.
+    pub pack_id: String,
+    pub group_id: GroupId,
+    pub group_name: String,
+    pub group_created: bool,
+    pub added: usize,
+    pub replaced: usize,
+    pub unchanged: usize,
+    pub superseded: usize,
+    /// How many distinct assets the pack carried. Not a count of writes: content addressing makes a
+    /// re-materialise a no-op, and reporting it as a write would be a claim about the disk.
+    pub assets: usize,
+}
+
+/// What a pack holds, for `nekotui zapret pack install --dry-run`.
+///
+/// Decoding is exposed here rather than in the CLI because the pack format belongs to
+/// `neko-import`, which the binary does not depend on; the control layer is the boundary that already
+/// re-exports everything a caller needs from the format.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZapretPackPreview {
+    pub pack_id: String,
+    pub format: u32,
+    pub lua_compat: u32,
+    pub lua_version: String,
+    pub strategies: usize,
+    pub assets: usize,
+    /// `(slug, sort, label)` per strategy, in pack order.
+    pub entries: Vec<(String, i64, String)>,
+}
+
+impl ZapretPackPreview {
+    /// Decode `bytes` far enough to describe the pack. Writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// The same decode errors [`ZapretService::pack_install`] reports.
+    pub fn decode(bytes: &[u8]) -> Result<Self, PublicError> {
+        let pack = neko_import::zapret::pack::Pack::decode(bytes)?;
+        Ok(Self {
+            pack_id: pack.header.id,
+            format: pack.header.format,
+            lua_compat: pack.header.lua.compat,
+            lua_version: pack.header.lua.version,
+            strategies: pack.strategies.len(),
+            assets: pack.assets.len(),
+            entries: pack
+                .strategies
+                .iter()
+                .map(|strategy| (strategy.slug.clone(), strategy.sort, strategy.label.clone()))
+                .collect(),
+        })
+    }
+}
+
+impl ZapretPackInstallReport {
+    /// The one-line summary §10.5 п.7 asks for.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        format!(
+            "pack {}: добавлено {}, заменено {}, без изменений {}, помечено устаревшими {} ({} assets)",
+            self.pack_id, self.added, self.replaced, self.unchanged, self.superseded, self.assets
+        )
+    }
+}
 
 /// What to import, and where it came from.
 #[derive(Debug, Clone)]
@@ -652,6 +733,77 @@ impl ZapretService {
             warnings,
         };
         Ok(outcome)
+    }
+
+    /// Install a strategy pack into the `Zapret` group (handbook §10.5, §11.1).
+    ///
+    /// The operation is **idempotent**: a second install of the same pack adds nothing and replaces
+    /// nothing, because reconciliation is by `provenance.slug` and a row whose IR already matches is
+    /// left alone. A row the pack no longer ships is **marked** `superseded`, never deleted, and a row
+    /// whose provenance is not `Pack` is never touched (rule §22.8).
+    ///
+    /// The pack's `lua.compat` is checked against the Lua the binary was built with before anything is
+    /// written: a pack compiled against a different Lua names functions this image does not have, and
+    /// installing it would produce strategies that start and do nothing.
+    ///
+    /// # Errors
+    ///
+    /// * [`ErrorCode::InvalidArgument`] when the pack cannot be decoded, when its `lua.compat` does
+    ///   not match this build, when an embedded asset fails its digest check, or when a strategy
+    ///   violates V1–V6.
+    /// * Whatever the store reports for the group lookup, creation or write.
+    pub async fn pack_install(&self, bytes: &[u8]) -> Result<ZapretPackInstallReport, PublicError> {
+        let pack = neko_import::zapret::pack::Pack::decode(bytes)?;
+        let build_compat = neko_runtime::zapret::lua_index::LuaIndex::embedded().compat_ver();
+        if pack.header.lua.compat != build_compat {
+            return Err(PublicError::new(
+                ErrorCode::ZapretEngineUnavailable,
+                "the strategy pack was built for a different zapret2 Lua",
+            )
+            .detail(format!(
+                "the pack is for lua_compat {} and this build embeds {}; rebuild the exit image \
+                 (`just zapret-ctr-build`) or install a pack for this build",
+                pack.header.lua.compat, build_compat
+            )));
+        }
+        let (group_id, group_created) = self.ensure_group(PACK_GROUP).await?;
+        let catalog_dir = self.paths.zapret_catalog_dir();
+        let mut assets_written = 0usize;
+        for asset in &pack.assets {
+            let bytes = neko_import::zapret::pack::Pack::asset_bytes(asset)?;
+            if neko_import::zapret::assets::materialize(&catalog_dir, &bytes, &asset.name)?.sha256
+                != neko_import::zapret::assets::digest(&bytes)
+            {
+                return Err(PublicError::new(
+                    ErrorCode::Internal,
+                    "an asset materialised to the wrong digest",
+                ));
+            }
+            assets_written += 1;
+        }
+        let rows: Vec<neko_store::ZapretPackRow> = pack
+            .strategies
+            .iter()
+            .map(|strategy| neko_store::ZapretPackRow {
+                spec: strategy.spec.clone(),
+                sort_order: strategy.sort,
+            })
+            .collect();
+        let outcome = self
+            .db
+            .zapret_pack_install(group_id, pack.header.id.clone(), rows)
+            .await?;
+        Ok(ZapretPackInstallReport {
+            pack_id: pack.header.id,
+            group_id,
+            group_name: PACK_GROUP.to_owned(),
+            group_created,
+            added: outcome.added,
+            replaced: outcome.replaced,
+            unchanged: outcome.unchanged,
+            superseded: outcome.superseded,
+            assets: assets_written,
+        })
     }
 
     /// Import every `.bat` in `dir` into one zapret group.

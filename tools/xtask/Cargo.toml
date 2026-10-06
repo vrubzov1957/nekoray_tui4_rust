@@ -14,6 +14,12 @@ anyhow.workspace = true
 clap.workspace = true
 flate2.workspace = true
 hex.workspace = true
+# The two workspace crates `zapret-pack` builds *with* rather than *for*: `neko-import` owns the pack
+# format and the eight gates (§10.3), and `neko-domain` owns the IR it writes into a pack record.
+# Neither is a third-party dependency — `deny.toml` sees the same crate graph as before, one edge
+# further in — and `tools/xtask` sits outside every product crate, so no dependency arrow is reversed.
+neko-domain = { path = "../../crates/neko-domain" }
+neko-import = { path = "../../crates/neko-import" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

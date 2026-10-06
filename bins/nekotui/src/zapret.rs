@@ -34,7 +34,7 @@ use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use neko_control::{
     ZapretEnablePlacement, ZapretExitTarget, ZapretImportDefaults, ZapretImportRequest,
-    ZapretService,
+    ZapretPackPreview, ZapretService,
 };
 use neko_domain::{
     ErrorCode, InstanceId, RawEngineKind, RuntimeOwner, ZapretEngineSnapshot, ZapretEngineStatus,
@@ -139,6 +139,16 @@ pub(crate) enum ZapretAction {
         #[arg(long, value_name = "DIR")]
         out: PathBuf,
     },
+    /// Install a strategy **pack** into the `Zapret` group (handbook §10.5).
+    ///
+    /// A pack is the artifact `xtask zapret-pack` builds from a pinned upstream corpus, and installing
+    /// it is idempotent: reconciling is by slug, so a second run of the same pack reports `0/0`. A
+    /// strategy the pack no longer ships is marked `superseded` rather than deleted, and a strategy the
+    /// user imported themselves is never touched — see §22.8.
+    Pack {
+        #[command(subcommand)]
+        action: ZapretPackAction,
+    },
     /// Run and stop **container exits**: which strategy runs, and on which port.
     ///
     /// The lifecycle is here rather than in a `just` recipe, and that is a decision rather than a
@@ -150,6 +160,25 @@ pub(crate) enum ZapretAction {
     Exit {
         #[command(subcommand)]
         action: ZapretExitAction,
+    },
+}
+
+/// What `nekotui zapret pack` can do.
+#[derive(Debug, Subcommand)]
+pub(crate) enum ZapretPackAction {
+    /// Install a pack file into the `Zapret` group.
+    Install {
+        /// Path to the pack (`pack-v1.jsonl.deflate`).
+        ///
+        /// Required rather than defaulted while the pack is still an opt-in artifact: a default path
+        /// that does not exist would make `pack install` fail with `NotFound` about a file the user
+        /// never named. The automatic install of an embedded pack belongs to the step that has a pack
+        /// to embed (handbook §20.3).
+        #[arg(long, value_name = "FILE")]
+        file: PathBuf,
+        /// Report what the pack holds without writing anything.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -223,7 +252,39 @@ pub(crate) async fn run(
         ZapretAction::Export { strategy, all, out } => {
             export(paths, cfg.socks_port, strategy, all, &out).await
         }
+        ZapretAction::Pack { action } => pack(paths, cfg.socks_port, action).await,
         ZapretAction::Exit { action } => exit(paths, cfg.socks_port, action).await,
+    }
+}
+
+/// Install a pack, or report what one holds without writing.
+async fn pack(paths: &AppPaths, base_port: u16, action: ZapretPackAction) -> Result<()> {
+    match action {
+        ZapretPackAction::Install { file, dry_run } => {
+            let bytes = std::fs::read(&file)
+                .map_err(|error| anyhow::anyhow!("cannot read {}: {error}", file.display()))?;
+            if dry_run {
+                let pack = ZapretPackPreview::decode(&bytes).map_err(anyhow::Error::msg)?;
+                println!(
+                    "pack {} (format {}): {} strategies, {} assets, lua_compat {}",
+                    pack.pack_id, pack.format, pack.strategies, pack.assets, pack.lua_compat
+                );
+                for (slug, sort, label) in &pack.entries {
+                    println!("  {slug:<40} sort {sort:<6} {label}");
+                }
+                return Ok(());
+            }
+            let service = read_only(paths, base_port)?;
+            let report = service
+                .pack_install(&bytes)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            println!("{}", report.summary());
+            if report.group_created {
+                println!("group {:?} was created", report.group_name);
+            }
+            Ok(())
+        }
     }
 }
 

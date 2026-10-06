@@ -60,6 +60,47 @@ zapret-lua-index:
 zapret-lua-index-check:
     cargo run -p xtask --locked -- zapret-lua-index --check
 
+# Build the vendored strategy pack, `packaging/zapret-pack/pack-v1.jsonl.deflate`, from the pinned
+# preset corpus.
+#
+# **This is a maintainer task and CI must not run it.** The inputs are committed test data under
+# `fixtures/zapret2/` — the same status `fixtures/zapret/bat` has for the z1 importer — so the build
+# downloads nothing, and the two arguments exist for the one case that *does* read a checkout: a
+# maintainer re-vendoring from a fresh `zapret2-youtube-discord` clone passes that clone's
+# `presets/` and its `bin/`+`lists/` and nothing else changes.
+#
+# The defaults are the fixtures rather than empty because a recipe that silently builds from
+# somewhere else is the failure this pair of recipes is here to prevent: `zapret-pack-check` rebuilds
+# from the same defaults, so "the committed pack matches the committed inputs" is one statement.
+#
+# # The output is the binary's input, and it is the ONLY strategy source of the z2 tier
+#
+# The deflated pack is what the binary installs (`nekotui zapret pack install`, §10.5) and the
+# handbook names it as a *build* artifact on purpose: editing it by hand is forbidden (§22.7), and a
+# pack that cannot be rebuilt byte-for-byte from this checkout is a bug rather than a variance.
+#
+# It is **additive** with respect to the container tier, and the two are not two answers to one
+# question:
+#
+#   `just zapret-ctr-setup` → `nekotui zapret import`  the z1 `.bat` corpus into the `zapret` group
+#   this recipe (once built) → `nekotui zapret pack install`  the z2 strategies into the `Zapret` group
+#
+# Neither writes the other's rows, neither deletes anything, and the imported z1 strategies are
+# untouched by a pack install and vice versa (§22.8): the pack reconciles by `provenance.slug` and
+# only ever touches rows whose provenance is `Pack`. What tells them apart where a user reads them is
+# `engine_family` and the badge Z2-4 adds — not the group, which is shared on purpose.
+zapret-pack-build presets="fixtures/zapret2/presets" assets="fixtures/zapret2/assets":
+    cargo run -p xtask --locked -- zapret-pack --presets-dir {{presets}} --assets-dir {{assets}}
+
+# Whether the committed pack is the one this checkout builds, and the CI form of §22.7.
+#
+# It reads the committed `.deflate` and compares it against a fresh in-memory build from the fixture
+# corpus: same inputs, same bytes, or a non-zero exit naming the first differing offset. No network,
+# no container, no engine — which is why this is the recipe `verify-fast` can call and
+# `zapret-pack-build` is the one it cannot.
+zapret-pack-check:
+    cargo run -p xtask --locked -- zapret-pack-check
+
 # The WARP engine, `usque`, from its pinned release and verified twice: the archive digest and the
 # extracted member's own.
 #

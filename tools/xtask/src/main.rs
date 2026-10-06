@@ -1,3 +1,5 @@
+mod zapret_pack;
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use flate2::read::GzDecoder;
@@ -70,6 +72,24 @@ enum Command {
         #[arg(long)]
         compat_only: bool,
     },
+    /// Build `packaging/zapret-pack/pack-v1.jsonl.deflate`, the vendored strategy pack.
+    ///
+    /// The counterpart of `zapret-lua-index` for the other half of the z2 pipeline: that command
+    /// pins the *functions* a preset may call, this one turns the presets themselves into the artifact
+    /// the binary embeds. Handbook §10.3 is the gate table and §10.4 the format; §22.7 makes the result
+    /// a reproducible artifact, which is why the default inputs are the committed fixture corpus and
+    /// why `zapret-pack-check` exists.
+    ///
+    /// A strategy whose assets do not resolve is **excluded and reported**, not an error (G6). Every
+    /// other gate failure is an error, including an allowlisted preset the corpus does not contain
+    /// (G8): an allowlist may not silently lose a record.
+    ZapretPack(ZapretPackArgs),
+    /// Rebuild the pack and fail when it differs from the committed file.
+    ///
+    /// The check §22.7 asks CI to run: not «the pack was built once» but «this checkout rebuilds it
+    /// byte-for-byte». Runs no gate of its own — it calls the same builder `zapret-pack` does, over
+    /// the same inputs, so the two can never disagree about what the pack should be.
+    ZapretPackCheck(ZapretPackArgs),
     GeneratePerf {
         #[arg(long, default_value_t = 100_000)]
         count: usize,
@@ -79,6 +99,49 @@ enum Command {
         target: Option<String>,
     },
     UpstreamCheck,
+}
+
+/// The flags `zapret-pack` and `zapret-pack-check` share.
+///
+/// One struct for both, because the two commands must read the same inputs or the check is not a
+/// check: an option that exists only on `zapret-pack` is an option the check would silently ignore.
+/// `out` is the one field that means different things to them — the file to write, and the file to
+/// compare against — which is why it is not part of [`zapret_pack::PackOptions`].
+#[derive(Debug, clap::Args)]
+struct ZapretPackArgs {
+    /// The curated allowlist.
+    #[arg(long, value_name = "FILE")]
+    curated: Option<PathBuf>,
+    /// Directory holding `<source>/<name>.txt` for every curated entry.
+    #[arg(long, value_name = "DIR")]
+    presets_dir: Option<PathBuf>,
+    /// Directory holding `bin/` and `lists/` (handbook §10.2).
+    #[arg(long, value_name = "DIR")]
+    assets_dir: Option<PathBuf>,
+    /// zapret2's `files/fake/`, searched after `<assets-dir>/bin/` for a blob (handbook §10.2).
+    ///
+    /// Only meaningful when the allowlist names a preset whose blobs are stock zapret2 payloads; the
+    /// committed corpus resolves from `fixtures/zapret2/assets/bin/` and needs no fallback.
+    #[arg(long, value_name = "DIR")]
+    zapret2_fakes: Option<PathBuf>,
+    /// The `.deflate` file to write (for `zapret-pack`) or to compare against (for the check).
+    #[arg(long, value_name = "FILE")]
+    out: Option<PathBuf>,
+    /// The strategy-source pin, read for the repository, revision and licence.
+    #[arg(long, value_name = "FILE")]
+    source: Option<PathBuf>,
+    /// The committed Lua index function names are checked against.
+    #[arg(long, value_name = "FILE")]
+    lua_index: Option<PathBuf>,
+    /// The engine manifest whose version the pack header records.
+    #[arg(long, value_name = "FILE")]
+    zapret2_manifest: Option<PathBuf>,
+    /// Where the golden IR files (`<slug>.json`) are written or checked.
+    #[arg(long, value_name = "DIR")]
+    ir_dir: Option<PathBuf>,
+    /// Print the built pack as decoded JSON Lines after writing it.
+    #[arg(long)]
+    dump: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -226,9 +289,104 @@ async fn main() -> Result<()> {
             other => anyhow::bail!("unknown zapret engine family {other}; expected 1 or 2"),
         },
         Command::ZapretLuaIndex { check, compat_only } => zapret_lua_index(check, compat_only)?,
+        Command::ZapretPack(args) => {
+            let options = zapret_pack::PackOptions {
+                curated: args
+                    .curated
+                    .unwrap_or_else(|| PathBuf::from(zapret_pack::CURATED_PATH)),
+                presets_dir: args
+                    .presets_dir
+                    .unwrap_or_else(|| PathBuf::from(zapret_pack::PRESETS_DIR)),
+                assets_dir: args
+                    .assets_dir
+                    .unwrap_or_else(|| PathBuf::from(zapret_pack::ASSETS_DIR)),
+                zapret2_fakes: args.zapret2_fakes,
+                source_manifest: args
+                    .source
+                    .unwrap_or_else(|| PathBuf::from("upstream/zapret2-youtube-discord.toml")),
+                lua_index: args
+                    .lua_index
+                    .unwrap_or_else(|| PathBuf::from(zapret_pack::LUA_INDEX_PATH)),
+                zapret2_manifest: args
+                    .zapret2_manifest
+                    .unwrap_or_else(|| PathBuf::from(zapret_pack::ZAPRET2_MANIFEST)),
+                ir_dir: args
+                    .ir_dir
+                    .unwrap_or_else(|| PathBuf::from(zapret_pack::IR_DIR)),
+            };
+            zapret_pack_command(&options, args.out, args.dump)?;
+        }
+        Command::ZapretPackCheck(args) => {
+            let options = zapret_pack::PackOptions {
+                curated: args
+                    .curated
+                    .unwrap_or_else(|| PathBuf::from(zapret_pack::CURATED_PATH)),
+                presets_dir: args
+                    .presets_dir
+                    .unwrap_or_else(|| PathBuf::from(zapret_pack::PRESETS_DIR)),
+                assets_dir: args
+                    .assets_dir
+                    .unwrap_or_else(|| PathBuf::from(zapret_pack::ASSETS_DIR)),
+                zapret2_fakes: args.zapret2_fakes,
+                source_manifest: args
+                    .source
+                    .unwrap_or_else(|| PathBuf::from("upstream/zapret2-youtube-discord.toml")),
+                lua_index: args
+                    .lua_index
+                    .unwrap_or_else(|| PathBuf::from(zapret_pack::LUA_INDEX_PATH)),
+                zapret2_manifest: args
+                    .zapret2_manifest
+                    .unwrap_or_else(|| PathBuf::from(zapret_pack::ZAPRET2_MANIFEST)),
+                ir_dir: args
+                    .ir_dir
+                    .unwrap_or_else(|| PathBuf::from(zapret_pack::IR_DIR)),
+            };
+            let committed = args
+                .out
+                .unwrap_or_else(|| std::path::PathBuf::from(zapret_pack::PACK_PATH));
+            zapret_pack::check(&options, &committed)?;
+        }
         Command::GeneratePerf { count } => generate_perf(count)?,
         Command::Package { target } => package(target.as_deref()).await?,
         Command::UpstreamCheck => upstream_check().await?,
+    }
+    Ok(())
+}
+
+/// Build the pack, write it, and print the report §10.3 asks for.
+fn zapret_pack_command(
+    options: &zapret_pack::PackOptions,
+    out: Option<PathBuf>,
+    dump: bool,
+) -> Result<()> {
+    let out = out.unwrap_or_else(|| PathBuf::from(zapret_pack::PACK_PATH));
+    let (repository, revision) = zapret_pack::source_pin(&options.source_manifest)?;
+    let built = zapret_pack::build(options)?;
+    zapret_pack::write(&built, &out)?;
+    zapret_pack::write_ir(&built, &options.ir_dir)?;
+
+    println!("built {} from {repository}@{revision}", out.display());
+    println!(
+        "  pack {} (format {}), lua {} compat {}",
+        built.header.id, built.header.format, built.header.lua.version, built.header.lua.compat
+    );
+    println!("  {}", built.summary());
+    println!("  {} bytes deflated", built.bytes.len());
+    println!(
+        "  golden IR written to {} ({} files)",
+        options.ir_dir.display(),
+        built.strategies.len()
+    );
+    // The exclusion table is printed rather than summarised: a strategy that did not make it is the
+    // one thing a reader needs to see, and «excluded» without the file names is not actionable.
+    let table = built.exclusion_table();
+    if table.is_empty() {
+        println!("no strategies were excluded by G6");
+    } else {
+        print!("{table}");
+    }
+    if dump {
+        zapret_pack::dump(&built.bytes)?;
     }
     Ok(())
 }

@@ -17,7 +17,7 @@
 //! It also reaches the network never, per handbook §19 — the corpus is committed and the only I/O is
 //! the filesystem under a temporary root.
 
-use neko_control::{ZapretImportDefaults, ZapretService};
+use neko_control::{ZapretImportDefaults, ZapretPackPreview, ZapretService};
 use neko_domain::GroupKind;
 use neko_platform::AppPaths;
 use neko_store::DbHandle;
@@ -27,6 +27,15 @@ use std::path::{Path, PathBuf};
 /// working directory `cargo test` happened to be invoked from.
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/zapret")
+}
+
+/// The committed strategy pack — the artifact `nekotui zapret pack install` is handed.
+///
+/// The binary carries it as `include_bytes!` once Z2-5 lands the first-run install; until then the
+/// file on disk is exactly what a user passes with `--file`, so this is the artifact under test rather
+/// than a copy of it.
+fn pack_file() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/zapret-pack/pack-v1.jsonl.deflate")
 }
 
 /// A private application root, so the test writes to a temporary directory and never to the
@@ -234,6 +243,177 @@ async fn a_second_import_replaces_the_rows_rather_than_duplicating_them() {
             "a replacement keeps the row's id, so the name still resolves to it"
         );
     }
+}
+
+/// The pack installs into the same group the corpus imports into, is idempotent, and leaves the
+/// imported rows alone.
+///
+/// This is §18.1's «Пак install» row and §22.8's rule, and the two halves are deliberately one test
+/// because the failure mode is a *relationship*: the pack reconciles by `provenance.slug` and must
+/// touch no row whose provenance is not `Pack`. A pack install that rewrote the z1 strategies would
+/// look like a successful install.
+#[tokio::test]
+async fn the_pack_installs_idempotently_and_leaves_the_imported_rows_alone() {
+    let temp = TempRoot::new("pack");
+    let mut service = temp.service();
+
+    // The z1 corpus first, so the pack has rows of another provenance to not touch — and so the group
+    // already exists when the pack arrives, which is the state a user is actually in.
+    let defaults = ZapretImportDefaults {
+        group: None,
+        upstream_tag: Some("1.10.3".to_owned()),
+        extra_asset_dirs: vec![fixtures().join("assets")],
+    };
+    let imported = service
+        .import_directory(&fixtures().join("bat"), &defaults)
+        .await
+        .expect("import the committed corpus");
+    assert_eq!(imported.imported.len(), 22);
+
+    let bytes = std::fs::read(pack_file()).expect("read the committed pack");
+
+    // What the pack says it is, before anything is written.
+    let preview = ZapretPackPreview::decode(&bytes).expect("decode the pack");
+    assert_eq!(preview.pack_id, "2026.10.6");
+    assert_eq!(preview.format, 1);
+    // The Lua compatibility level is the one thing that makes a pack installable at all: a pack built
+    // for another Lua names functions this image does not have.
+    assert_eq!(
+        preview.lua_compat,
+        neko_runtime::zapret::lua_index::LuaIndex::embedded().compat_ver()
+    );
+    assert_eq!(preview.strategies, 19, "the MVP allowlist");
+
+    let first = service
+        .pack_install(&bytes)
+        .await
+        .expect("install the pack");
+    assert_eq!(first.pack_id, "2026.10.6");
+    assert_eq!(first.group_name, "zapret");
+    assert!(
+        !first.group_created,
+        "the corpus import created the group, and the pack joins it rather than making a second one"
+    );
+    assert_eq!(first.added, 19, "every allowlisted strategy is new");
+    assert_eq!(first.replaced, 0);
+    assert_eq!(first.unchanged, 0);
+    assert_eq!(first.superseded, 0);
+    assert_eq!(
+        first.assets, 49,
+        "one line per distinct digest in the corpus"
+    );
+    assert!(
+        first.summary().contains("добавлено 19"),
+        "the CLI's sentence is the report: {}",
+        first.summary()
+    );
+
+    // H9 — the second install of the same pack changes nothing. `added == 19` here would mean the
+    // catalog doubled, which is exactly what resolving a strategy by name cannot survive.
+    let second = service
+        .pack_install(&bytes)
+        .await
+        .expect("a second install is harmless");
+    assert_eq!(second.added, 0);
+    assert_eq!(second.replaced, 0);
+    assert_eq!(second.unchanged, 19, "the rows already match their IR");
+    assert_eq!(second.superseded, 0);
+    assert_eq!(second.group_id, first.group_id);
+
+    // One group, and it holds the corpus and the pack together: the two are not two answers to one
+    // question, and what tells a z1 strategy from a z2 one is its engine, not its group.
+    let catalog = service.catalog().await.expect("read the catalog");
+    assert_eq!(catalog.groups.len(), 1, "still one group, not two");
+    assert_eq!(catalog.strategy_count(), 22 + 19);
+    assert!(
+        catalog.duplicated_names().is_empty(),
+        "no name is held twice: {:?}",
+        catalog.duplicated_names()
+    );
+
+    // H10 — the imported rows kept their ids and are still resolvable by name.
+    for row in &imported.imported {
+        let resolved = service
+            .resolve(&row.name)
+            .await
+            .unwrap_or_else(|error| panic!("resolve {:?}: {error:?}", row.name));
+        assert_eq!(resolved.id, row.id, "the pack did not touch {}", row.name);
+    }
+    // …and the packed strategies resolve by their slug, which is the name the pack gives them.
+    //
+    // The persisted IR is read back through the store rather than trusted from the pack, because the
+    // asset check below has to be about the rows that were written.
+    let verify = DbHandle::open(temp.paths.db_file()).expect("reopen the catalog database");
+    let mut checked = 0usize;
+    for (slug, sort, label) in &preview.entries {
+        assert_eq!(label, "flowseal");
+        assert!(
+            (1000..2000).contains(sort),
+            "{slug} sits in the z2 band, not at {sort}"
+        );
+        let resolved = service
+            .resolve(slug)
+            .await
+            .unwrap_or_else(|error| panic!("resolve {slug}: {error:?}"));
+        assert_eq!(resolved.name, *slug, "the name *is* the slug (ADR-0081)");
+
+        // The invariant that makes the pack's digest-keyed asset table safe: every asset a packed
+        // strategy references must be readable out of the content-addressed catalog.
+        //
+        // The corpus is full of byte-identical aliases — 52 blob files, 41 distinct digests — so the
+        // pack carries one copy per digest and **not** one per name. The engine opens assets by name,
+        // and `assets::materialise` answers a name by looking that name's digest up in this catalog;
+        // a pack that keyed its asset table by (name, digest) would leave an alias's bytes unlisted
+        // and the strategy would fail at exit-plan time over a file no user ever named.
+        let spec = verify
+            .zapret_get_spec(resolved.id)
+            .await
+            .unwrap_or_else(|error| panic!("read the persisted IR of {slug}: {error:?}"));
+        for asset in referenced_assets(&spec) {
+            let path =
+                neko_import::zapret::assets::asset_path(&temp.paths.zapret_catalog_dir(), asset);
+            assert!(
+                path.is_file(),
+                "{slug} references {:?} ({}), which the install did not materialise at {}",
+                asset.name,
+                hex::encode(asset.sha256),
+                path.display()
+            );
+            checked += 1;
+        }
+    }
+    assert!(
+        checked >= 19,
+        "every packed strategy references at least one asset"
+    );
+}
+
+/// Every asset a spec names, in the places the compiler reads them from.
+fn referenced_assets(spec: &neko_domain::ZapretStrategySpec) -> Vec<&neko_domain::AssetRef> {
+    let mut found: Vec<&neko_domain::AssetRef> = Vec::new();
+    for asset in spec.hostlists.iter().chain(spec.payloads.iter()) {
+        found.push(asset);
+    }
+    if let Some(program) = &spec.nfqws2 {
+        for blob in &program.blobs {
+            if let neko_domain::Nfqws2BlobSource::Asset { asset } = &blob.source {
+                found.push(asset);
+            }
+        }
+        for profile in &program.profiles {
+            for asset in profile
+                .filter
+                .hostlist
+                .iter()
+                .chain(profile.filter.hostlist_exclude.iter())
+                .chain(profile.filter.ipset.iter())
+                .chain(profile.filter.ipset_exclude.iter())
+            {
+                found.push(asset);
+            }
+        }
+    }
+    found
 }
 
 /// A named group is refused when the name already belongs to another kind, rather than silently

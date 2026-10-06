@@ -138,6 +138,11 @@ pub(super) fn compile(
         let target = match &blob.source {
             Nfqws2BlobSource::Asset { asset } => format!("@{}", asset.name),
             Nfqws2BlobSource::Hex { hex } => hex.clone(),
+            // Nothing to emit: `ApplyDefaultBlobs` already put this name in the engine's collection,
+            // and a `--blob=` for it is the `duplicate blob name` error upstream's own presets avoid
+            // by never declaring it. The declaration exists in the IR so that V5 can see the name a
+            // `--lua-desync` argument refers to; it is not a command-line instruction.
+            Nfqws2BlobSource::Engine => continue,
         };
         push(&mut argv, format!("--blob={}:{}", blob.name, target));
     }

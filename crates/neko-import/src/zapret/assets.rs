@@ -27,7 +27,7 @@ use std::{
 
 /// Largest asset the store will accept or hash, in bytes.
 ///
-/// The pinned Flowseal payload blobs are 100 B – 1.4 KiB and its list files are under 2 KiB, so this
+/// The pinned Flowseal payload blobs are 100 B – 1.4 `KiB` and its list files are under 2 `KiB`, so this
 /// bound is three orders of magnitude above anything the golden sources produce. It exists to stop
 /// a hostile `zapret://` link or a mis-pointed folder import from turning into an out-of-memory
 /// read (handbook §23).
@@ -196,6 +196,19 @@ pub trait AssetResolver {
     /// Returns [`ErrorCode::ZapretAssetMissing`] when the bytes are not available, or
     /// [`ErrorCode::InvalidArgument`] when `name` is not a safe file name.
     fn resolve_asset(&mut self, kind: AssetKind, name: &str) -> Result<AssetRef, PublicError>;
+
+    /// The bytes of `name`, or an error that says why they are not available.
+    ///
+    /// [`resolve_asset`](Self::resolve_asset) hands back the *address* of the bytes; the pack builder
+    /// needs the bytes themselves, because a pack carries them inline. The two calls are deliberately
+    /// separate rather than one returning a pair: the runtime path only ever needs the address, and
+    /// making it read the file would put an I/O in the middle of the compiler's pure contract.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::ZapretAssetMissing`] when the bytes are not available, or
+    /// [`ErrorCode::InvalidArgument`] when `name` is not a safe file name.
+    fn read_asset(&mut self, name: &str) -> Result<Vec<u8>, PublicError>;
 }
 
 /// Resolver over an in-memory name → bytes table.
@@ -277,6 +290,15 @@ impl AssetResolver for InMemoryAssets {
         };
         describe(bytes, name)
     }
+
+    fn read_asset(&mut self, name: &str) -> Result<Vec<u8>, PublicError> {
+        self.table.get(name).cloned().ok_or_else(|| {
+            PublicError::new(
+                ErrorCode::ZapretAssetMissing,
+                format!("asset {name:?} is not available"),
+            )
+        })
+    }
 }
 
 /// Resolver over a directory search path that materializes what it finds into the catalog.
@@ -320,6 +342,26 @@ impl AssetResolver for CatalogAssets {
                 let bytes = fs::read(&candidate)
                     .map_err(|error| io_error("read a source asset", &error))?;
                 return materialize(&self.catalog_dir, &bytes, name);
+            }
+        }
+        Err(PublicError::new(
+            ErrorCode::ZapretAssetMissing,
+            format!("asset {name:?} was not found in the configured search path"),
+        ))
+    }
+
+    fn read_asset(&mut self, name: &str) -> Result<Vec<u8>, PublicError> {
+        if !is_safe_name(name) {
+            return Err(PublicError::new(
+                ErrorCode::InvalidArgument,
+                format!("asset name {name:?} is not a plain file name"),
+            ));
+        }
+        for dir in &self.search_dirs {
+            let candidate = dir.join(name);
+            if fs::metadata(&candidate).is_ok_and(|metadata| metadata.is_file()) {
+                return fs::read(&candidate)
+                    .map_err(|error| io_error("read a source asset", &error));
             }
         }
         Err(PublicError::new(

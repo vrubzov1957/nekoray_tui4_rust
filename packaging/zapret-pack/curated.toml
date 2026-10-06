@@ -1,0 +1,239 @@
+pack_id = "2026.10.6"
+
+# The allowlist of the vendored `zapret-pack` (handbook §2.1 Z6, §10.3 G8).
+#
+# Every `[[strategy]]` here **must** exist in the pinned source and pass gates G1–G5, or the build
+# fails: an allowlist may not silently lose a record (§10.3). A strategy that fails G6 — an asset that
+# does not resolve — is not a build failure; it is reported in the exclusion table and left out of the
+# pack, which is why this file may name more strategies than the pack ships.
+#
+# # The bands
+#
+# `sort_order` is shared by the whole strategy list, not owned by the pack (§2.1 Z4). The fence posts
+# are data so that a curator can see them, and the builder checks every entry against its own band:
+#
+# | Band | `sort_order` | Filled by |
+# |---|---|---|
+# | `flowseal-z1` | 0–999 | the `.bat` corpus, converted by `nekotui zapret import` |
+# | `flowseal-z2` | 1000–1999 | **this pack** — the Flowseal ports on `nfqws2` |
+# | `curated-z2` | 2000–2999 | hand-picked non-Flowseal `nfqws2` presets — **empty, see below** |
+# | user/imported | 3000+ | `Manual`, `Imported`, `BatConvert` |
+#
+# The `curated-z2` band has no entries and that is a measurement rather than an omission. Every
+# preset outside the Flowseal lineage in every corpus the vendoring collection holds fails a gate:
+# 30 of ZapretGUI's 129 need a Lua function the pinned index does not have, 3 ask for a direction the
+# IR cannot express, and 75 widen the capture window past the 10 000-port cap (the «game filter»
+# family, deferred by §3.2/§22.10). Of the 21 ZapretGUI presets that survive G2–G4, **all 21 are
+# `general*`** — the Flowseal lineage this pack already carries. `packaging/zapret-pack/README.md`
+# records the counts.
+#
+# # Why `source = "flowseal"` and not the repository name
+#
+# `ADR-0081` decision 1: the first token names **who wrote the strategy**, and the Flowseal
+# `general*` family is what these are — the handbook's own band is called «Flowseal-порты на z2».
+# Where the bytes were *read from* is the `[source]` table below, and that is what the pack records
+# as provenance. The two are deliberately different fields: a strategy keeps its name when the
+# repository carrying it changes, and the provenance must move when it does.
+
+
+[bands]
+"flowseal-z1" = [0, 999]
+"flowseal-z2" = [1000, 1999]
+"curated-z2" = [2000, 2999]
+
+[source]
+# The pinned revision the presets, blobs and lists were copied from
+# (`upstream/zapret2-youtube-discord.toml`, `fixtures/zapret2/README.md`).
+repo = "https://git.zapret.moe/zapretdiscordyoutube/zapret2-youtube-discord.git"
+commit = "7d5aec1bc7a8693dd20628f36ed40fb3d6897fc5"
+license = "MIT"
+
+
+[[strategy]]
+# `general ALT.txt`, vendored verbatim (CRLF→LF only) as a fixture.
+source = "flowseal"
+engine = "z2"
+name = "general ALT"
+slug = "flowseal-z2-general-alt"
+sort = 1010
+label = "flowseal"
+
+
+[[strategy]]
+# `general ALT10.txt`, vendored verbatim (CRLF→LF only) as a fixture.
+source = "flowseal"
+engine = "z2"
+name = "general ALT10"
+slug = "flowseal-z2-general-alt10"
+sort = 1020
+label = "flowseal"
+
+
+[[strategy]]
+# `general ALT11.txt`, vendored verbatim (CRLF→LF only) as a fixture.
+source = "flowseal"
+engine = "z2"
+name = "general ALT11"
+slug = "flowseal-z2-general-alt11"
+sort = 1030
+label = "flowseal"
+
+
+[[strategy]]
+# `general ALT2.txt`, vendored verbatim (CRLF→LF only) as a fixture.
+source = "flowseal"
+engine = "z2"
+name = "general ALT2"
+slug = "flowseal-z2-general-alt2"
+sort = 1040
+label = "flowseal"
+
+
+[[strategy]]
+# `general ALT2 + syndata.txt`, vendored verbatim (CRLF→LF only) as a fixture.
+source = "flowseal"
+engine = "z2"
+name = "general ALT2 + syndata"
+slug = "flowseal-z2-general-alt2-syndata"
+sort = 1050
+label = "flowseal"
+
+
+[[strategy]]
+# `general ALT3.txt`, vendored verbatim (CRLF→LF only) as a fixture.
+source = "flowseal"
+engine = "z2"
+name = "general ALT3"
+slug = "flowseal-z2-general-alt3"
+sort = 1060
+label = "flowseal"
+
+
+[[strategy]]
+# `general ALT4.txt`, vendored verbatim (CRLF→LF only) as a fixture.
+source = "flowseal"
+engine = "z2"
+name = "general ALT4"
+slug = "flowseal-z2-general-alt4"
+sort = 1070
+label = "flowseal"
+
+
+[[strategy]]
+# `general ALT5.txt`, vendored verbatim (CRLF→LF only) as a fixture.
+source = "flowseal"
+engine = "z2"
+name = "general ALT5"
+slug = "flowseal-z2-general-alt5"
+sort = 1080
+label = "flowseal"
+
+
+[[strategy]]
+# `general ALT6.txt`, vendored verbatim (CRLF→LF only) as a fixture.
+source = "flowseal"
+engine = "z2"
+name = "general ALT6"
+slug = "flowseal-z2-general-alt6"
+sort = 1090
+label = "flowseal"
+
+
+[[strategy]]
+# `general ALT7.txt`, vendored verbatim (CRLF→LF only) as a fixture.
+source = "flowseal"
+engine = "z2"
+name = "general ALT7"
+slug = "flowseal-z2-general-alt7"
+sort = 1100
+label = "flowseal"
+
+
+[[strategy]]
+# `general ALT8.txt`, vendored verbatim (CRLF→LF only) as a fixture.
+source = "flowseal"
+engine = "z2"
+name = "general ALT8"
+slug = "flowseal-z2-general-alt8"
+sort = 1110
+label = "flowseal"
+
+
+[[strategy]]
+# `general FAKE TLS AUTO.txt`, vendored verbatim (CRLF→LF only) as a fixture.
+source = "flowseal"
+engine = "z2"
+name = "general FAKE TLS AUTO"
+slug = "flowseal-z2-general-fake-tls-auto"
+sort = 1120
+label = "flowseal"
+
+
+[[strategy]]
+# `general FAKE TLS AUTO ALT.txt`, vendored verbatim (CRLF→LF only) as a fixture.
+source = "flowseal"
+engine = "z2"
+name = "general FAKE TLS AUTO ALT"
+slug = "flowseal-z2-general-fake-tls-auto-alt"
+sort = 1130
+label = "flowseal"
+
+
+[[strategy]]
+# `general FAKE TLS AUTO ALT2.txt`, vendored verbatim (CRLF→LF only) as a fixture.
+source = "flowseal"
+engine = "z2"
+name = "general FAKE TLS AUTO ALT2"
+slug = "flowseal-z2-general-fake-tls-auto-alt2"
+sort = 1140
+label = "flowseal"
+
+
+[[strategy]]
+# `general FAKE TLS AUTO ALT3.txt`, vendored verbatim (CRLF→LF only) as a fixture.
+source = "flowseal"
+engine = "z2"
+name = "general FAKE TLS AUTO ALT3"
+slug = "flowseal-z2-general-fake-tls-auto-alt3"
+sort = 1150
+label = "flowseal"
+
+
+[[strategy]]
+# `general FAKE TLS AUTO v2.txt`, vendored verbatim (CRLF→LF only) as a fixture.
+source = "flowseal"
+engine = "z2"
+name = "general FAKE TLS AUTO v2"
+slug = "flowseal-z2-general-fake-tls-auto-v2"
+sort = 1160
+label = "flowseal"
+
+
+[[strategy]]
+# `general SIMPLE FAKE.txt`, vendored verbatim (CRLF→LF only) as a fixture.
+source = "flowseal"
+engine = "z2"
+name = "general SIMPLE FAKE"
+slug = "flowseal-z2-general-simple-fake"
+sort = 1170
+label = "flowseal"
+
+
+[[strategy]]
+# `general SIMPLE FAKE ALT.txt`, vendored verbatim (CRLF→LF only) as a fixture.
+source = "flowseal"
+engine = "z2"
+name = "general SIMPLE FAKE ALT"
+slug = "flowseal-z2-general-simple-fake-alt"
+sort = 1180
+label = "flowseal"
+
+
+[[strategy]]
+# `general SIMPLE FAKE ALT2.txt`, vendored verbatim (CRLF→LF only) as a fixture.
+source = "flowseal"
+engine = "z2"
+name = "general SIMPLE FAKE ALT2"
+slug = "flowseal-z2-general-simple-fake-alt2"
+sort = 1190
+label = "flowseal"

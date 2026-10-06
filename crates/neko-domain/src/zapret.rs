@@ -120,6 +120,30 @@ pub struct Nfqws2Global {
     pub value: String,
 }
 
+/// Blob names `nfqws2` loads itself at start-up, so no `--blob=` may declare them.
+///
+/// Read out of the engine rather than recalled: `nfq2/nfqws.c` `ApplyDefaultBlobs` calls
+/// `load_const_blob_to_collection` for exactly these three, named literally in the source
+/// (`fake_tls_clienthello_default`, `fake_http_request_default`, and a 620-byte QUIC buffer).
+///
+/// The list lives in the domain, and not only in the importer that reads the presets, because it is a
+/// fact about the **engine the IR targets** — the same kind of fact as [`EngineFamily`]. Two
+/// consequences follow, and both are the reason for the move: `Nfqws2BlobSource::Engine` can only be
+/// spelled for one of these names (checked by `validate`), and the compiler can emit nothing for them
+/// without having to know where the IR came from.
+///
+/// Declaring one is an error the engine reports as `duplicate blob name`, which is why no upstream
+/// preset declares them and why the importer has to synthesise the declaration ([`Nfqws2BlobSource::Engine`]
+/// exists for precisely that).
+pub const ENGINE_PROVIDED_BLOBS: [&str; 3] =
+    ["fake_default_tls", "fake_default_http", "fake_default_quic"];
+
+/// `true` when `name` is one of the blobs [`ENGINE_PROVIDED_BLOBS`] names.
+#[must_use]
+pub fn is_engine_provided_blob(name: &str) -> bool {
+    ENGINE_PROVIDED_BLOBS.contains(&name)
+}
+
 /// Where a named `nfqws2` blob comes from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -128,6 +152,19 @@ pub enum Nfqws2BlobSource {
     Asset { asset: AssetRef },
     /// Literal bytes spelled `0x…` (up to 64 bytes).
     Hex { hex: String },
+    /// Bytes the engine itself holds ([`ENGINE_PROVIDED_BLOBS`]); nothing is emitted for the name.
+    ///
+    /// A third variant rather than a missing declaration, because the IR's blob list is what
+    /// `StrategyRule::BlobReference` checks every `--lua-desync` argument against: a preset such as
+    /// `general SIMPLE FAKE` references `fake_default_http` and declares nothing, and an IR that
+    /// simply omitted the name would be rejected by V5 for a reference upstream considers valid.
+    ///
+    /// It is also the honest spelling. «The engine has this already» is a different claim from «here
+    /// are the bytes», and it is the claim the strategy actually makes: after the measurement that all
+    /// 21 vendorable presets pass every gate, the alternative readings were a silent drop (a reference
+    /// the compiler would then have to ignore anyway) or an exemption inside `validate` (a rule that
+    /// cannot be read off the spec). This one is a rule the spec states.
+    Engine,
 }
 
 /// A named blob declared once and referenced by name from `--lua-desync` arguments.
@@ -1214,6 +1251,19 @@ impl ZapretStrategySpec {
                         reason: format!(
                             "blob {:?} hex value {hex:?} is not a 0x… literal",
                             blob.name
+                        ),
+                    });
+                }
+                // V5: the engine provides three blobs and no others. A spec that claims a fourth is
+                // claiming bytes that will not be there, and the failure would surface at run time as
+                // an unknown blob name inside the exit rather than here.
+                Nfqws2BlobSource::Engine if !is_engine_provided_blob(&blob.name) => {
+                    return Err(SpecInvalid {
+                        rule: StrategyRule::BlobReference,
+                        reason: format!(
+                            "blob {:?} is declared as engine-provided, but the engine provides only {}",
+                            blob.name,
+                            ENGINE_PROVIDED_BLOBS.join(", ")
                         ),
                     });
                 }

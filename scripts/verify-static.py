@@ -221,6 +221,90 @@ def check_no_placeholders_or_shell() -> None:
     require("no obvious shell-string execution path", not any(p in source for p in shell_patterns), "found a shell command interpolation pattern")
 
 
+# ── The strategy pack's derived artifacts ──────────────────────────────────────────────────────
+#
+# Everything below reads the *committed* artifacts (`packaging/zapret-pack/curated.toml`,
+# `pack-v1.jsonl.deflate`, `fixtures/zapret2/ir/*.json`) and holds them against each other. It is not
+# a substitute for `cargo run -p xtask -- zapret-pack-check`, which rebuilds them from the fixture
+# corpus through the real gates and compares the bytes; it is the part that needs no toolchain, so a
+# checkout can be told that its pack, its allowlist and its golden IR disagree before anything is
+# compiled.
+
+def _curated_toml() -> dict:
+    return tomllib.loads(read("packaging/zapret-pack/curated.toml"))
+
+
+def _license_digest_matches(manifest: str, license_file: str) -> bool:
+    """Whether `license_file` hashes to the digest `manifest` pins for it."""
+    pinned = tomllib.loads(read(manifest)).get("license_sha256")
+    if not isinstance(pinned, str):
+        return False
+    digest = hashlib.sha256((ROOT / license_file).read_bytes()).hexdigest()
+    return digest == pinned
+
+
+def _pack_matches_allowlist() -> bool:
+    """Decode the committed pack and compare its header and slugs with `curated.toml`.
+
+    The pack is raw-deflate compressed JSON Lines (one record per line), so this is decodable without
+    the Rust format: which is the point, because a format that only its own writer can read is not a
+    format a reviewer can check in a diff.
+    """
+    import json
+    import zlib
+
+    curated = _curated_toml()
+    raw = (ROOT / "packaging/zapret-pack/pack-v1.jsonl.deflate").read_bytes()
+    try:
+        text = zlib.decompressobj(-15).decompress(raw).decode("utf-8")
+    except (zlib.error, UnicodeDecodeError):
+        return False
+    records = [json.loads(line) for line in text.splitlines() if line.strip()]
+    if not records:
+        return False
+    header, rest = records[0], records[1:]
+    if header.get("pack") != "zapret-pack" or header.get("format") != 1:
+        return False
+    if header.get("id") != curated.get("pack_id"):
+        return False
+    # The header's Lua pin is a build-time fact: a pack built against another Lua names functions the
+    # pinned image does not have (handbook §10.5 п.1).
+    compat = None
+    for line in read("packaging/zapret-pack/lua-index.txt").splitlines():
+        if line.startswith("lua_compat="):
+            compat = int(line.split("=", 1)[1].strip())
+    if compat is None or header.get("lua", {}).get("compat") != compat:
+        return False
+    if header.get("lua", {}).get("version") != tomllib.loads(read("upstream/zapret2.toml"))["version"]:
+        return False
+    expected = {entry["slug"] for entry in curated.get("strategy", [])}
+    found = {record["slug"] for record in rest if record.get("t") == "strategy"}
+    if expected != found:
+        return False
+    # Each strategy's own name is its slug (`ADR-0081`), so the record cannot claim one thing and be
+    # listed as another.
+    return all(
+        record["spec"]["name"] == record["slug"]
+        for record in rest
+        if record.get("t") == "strategy"
+    )
+
+
+def _golden_ir_matches_allowlist() -> bool:
+    """Whether `fixtures/zapret2/ir/` holds one file per packed slug and nothing else.
+
+    The golden IR is Z2-4's compiler input (`§5`: «10 фикстур-пресетов → IR JSON → argv»), so a
+    strategy with no file cannot be compiled and an orphan file compiles a strategy the pack no
+    longer ships.
+    """
+    expected = {f"{entry['slug']}.json" for entry in _curated_toml().get("strategy", [])}
+    directory = ROOT / "fixtures/zapret2/ir"
+    if not directory.is_dir():
+        return False
+    found = {path.name for path in directory.iterdir() if path.is_file()}
+    return found == expected and expected
+
+
 def check_architecture_constants() -> None:
     actor = read("crates/neko-store/src/actor.rs")
     control = read("crates/neko-control/src/app.rs")
@@ -1412,6 +1496,56 @@ def check_dns_subsystem() -> None:
             "the range validator refuses what the pinned engine refuses (ADR-0076)",
             '"d1-d"' in read("crates/neko-domain/src/zapret.rs")
             and "invalid packet range" in read("crates/neko-domain/src/zapret.rs"),
+        ),
+        # ADR-0081 / handbook §5 Z2-3. The pack is a build artifact, so these assertions are about the
+        # *chain* that produces it: the parser and the gates exist in the importer, the build tool is
+        # wired into the `just` surface, the source (including its licence text) is pinned, and the
+        # committed artifacts are the ones that pin describes. Each fails for its own reason.
+        (
+            "the strategy pack is a reproducible artifact with a build and a check (ADR-0081)",
+            (ROOT / "crates/neko-import/src/zapret/z2preset.rs").exists()
+            and (ROOT / "crates/neko-import/src/zapret/pack.rs").exists()
+            and (ROOT / "tools/xtask/src/zapret_pack.rs").exists()
+            and "Command::ZapretPack" in read("tools/xtask/src/main.rs")
+            # The two recipes §17.1 names, and the check must not be the build: one writes the
+            # artifact, the other is the statement CI can run that the artifact matches its inputs.
+            and "zapret-pack-build" in read("justfile")
+            and "zapret-pack-check" in read("justfile")
+            and (ROOT / "packaging/zapret-pack/curated.toml").exists()
+            and (ROOT / "packaging/zapret-pack/pack-v1.jsonl.deflate").exists(),
+        ),
+        (
+            "the pack's source is pinned and the licence text it claims is the one committed",
+            # §10.6 requires the builder to refuse when the pinned upstream has no licence file. This
+            # upstream has none, so the refusal is enforced against our own copy: the manifest names
+            # the file and its digest, and the digest is recomputed here rather than trusted.
+            (ROOT / "upstream/zapret2-youtube-discord.toml").exists()
+            and (ROOT / "LICENSES/flowseal-zapret-discord-youtube.txt").exists()
+            and _license_digest_matches(
+                "upstream/zapret2-youtube-discord.toml",
+                "LICENSES/flowseal-zapret-discord-youtube.txt",
+            ),
+        ),
+        (
+            "the committed pack decodes and matches the allowlist and the Lua pin",
+            _pack_matches_allowlist(),
+        ),
+        (
+            "the golden IR covers exactly the strategies the pack ships (Z2-4's input)",
+            _golden_ir_matches_allowlist(),
+        ),
+        (
+            "the pack records where its bytes came from, and the vendoring pivot is written down",
+            # The pack's `[source]` is the provenance every packed strategy carries, so it has to name
+            # the repository and the revision the fixtures were copied from — and the ADR that chose
+            # that source rather than ZapretGUI has to be there for the reader who asks why.
+            read("packaging/zapret-pack/curated.toml").count("[[strategy]]") >= 18
+            and "7d5aec1bc7a8693dd20628f36ed40fb3d6897fc5"
+            in read("packaging/zapret-pack/curated.toml")
+            and "7d5aec1bc7a8693dd20628f36ed40fb3d6897fc5"
+            in read("upstream/zapret2-youtube-discord.toml")
+            and (ROOT / "fixtures/zapret2/README.md").exists()
+            and (ROOT / "packaging/zapret-pack/README.md").exists(),
         ),
         (
             "the resolver's vocabulary and its own snapshot exist where the decision says",

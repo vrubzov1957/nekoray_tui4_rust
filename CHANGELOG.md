@@ -1,5 +1,89 @@
 # Changelog
 
+## Unreleased — iteration 26
+
+- **Z2-3 is built: 19 zapret2 strategies ship in a reproducible pack, and the two maintainer questions
+  from iteration 25 have measured answers** (ADR-0081, ADR-0082; the zapret2 + WARP foundation
+  handbook §5, Z2-3).
+
+  - **`neko-import::zapret::z2preset` parses a `winws2` preset into the IR, and `…::pack` gates it.**
+    The parser has two entry points because a gate must be able to *refuse* a strategy whose assets are
+    missing: `scan()` answers «what would this preset need?» without resolving anything (the Lua names
+    it calls, the files a desync argument actually references, the direction, the capture window), and
+    `parse()` is the strict one that resolves. Resolving first and gating afterwards would make the G6
+    gate — the one that exists to report missing assets — unreachable.
+  - **Eight gates, and only one of them excludes.** G1 syntax, G2 pinned-Lua functions, G3 direction,
+    G4 window width, G5 identity, G6 assets, G7 size, G8 allowlist. G6 excludes the strategy and prints
+    a table naming every missing file; the rest refuse the build, because a converter that cannot read
+    an allowlisted preset is a bug to fix rather than to skip.
+  - **Two measurement-driven rules that the handbook does not contain.** (1) A blob declared but never
+    *referenced* is not a requirement: the corpus declares ~55 `--blob=` lines and opens ~8, and the
+    earlier count of «42 missing blobs» was counting declarations. Only what a `--lua-desync` argument
+    names needs bytes on disk. (2) Blob names the engine provides (`fake_default_tls`,
+    `fake_default_http`, `fake_default_quic`) and names `lua/custom_funcs.lua` creates
+    (`fake_zero64`, `fake_unknown_256`) are not files. The first three are now a domain-level constant
+    and a new `Nfqws2BlobSource::Engine` variant the compiler emits nothing for; the second pair fails
+    G2, because that module is not in the image's pinned `lua/`.
+  - **A parser rule the corpus forced: `--new` separates profiles, `--name` does not begin one.** The
+    vendored corpus names **none** of its profiles, so a parser that required a name would have
+    rejected all 19; an unnamed profile gets a synthesised positional name (`p1`, `p2`) because the IR
+    needs one and the engine's `--name=` then carries it.
+  - **The pack is a reproducible artifact, and the thing that made it reproducible was a single field.**
+    `ZapretStrategyId::new()` is a UUIDv7, so the id differed on every build and two builds differed
+    first at byte 80 319. The id is now derived from the slug (SHA-256, first 16 bytes, stamped as a v8
+    UUID): same inputs, same 102 707 bytes, and `just zapret-pack-check` is the statement CI can run.
+  - **`xtask zapret-pack` and `xtask zapret-pack-check`, plus `just zapret-pack-build` /
+    `just zapret-pack-check`.** Both read the committed fixture corpus, so neither downloads anything;
+    the two arguments exist for re-vendoring from a fresh checkout. The build also writes the golden IR
+    (`fixtures/zapret2/ir/<slug>.json`, 19 files) and the check compares it against a fresh build in
+    both directions, because it is derived from the same build as the pack and a stale one is a lie
+    about what the pack holds.
+  - **The source pivot is a measurement, not a preference.** Handbook §1.4 assigned the presets to
+    ZapretGUI and its assets to the ZapretGUI *installer*. Both halves failed measurement: the
+    `21.1.7.5` installer (36 MB, sha256 matching the published `.sha256`) is Inno Setup 6.7.0 behind a
+    custom loader that neither `innoextract` 1.9 nor `7z` will open — the old release fails identically
+    — and even with it, the 21 ZapretGUI presets that pass every gate all need three list files
+    (`git-zapret-moe.txt`, `discord-media.txt`, `google-backend.txt`) that exist in no checkout on this
+    machine. `zapret2-youtube-discord@7d5aec1` carries the same Flowseal `general*` lineage **self-
+    contained**: 21 of its 70 presets pass every gate with no missing asset at all, and 19 are the
+    handbook's MVP allowlist. The cost is stated rather than hidden — `BuiltinVersion 2.11` and six
+    `--lua-init` modules against ZapretGUI's `2.42` and eight — and it is recorded in
+    `upstream/zapret2-youtube-discord.toml` and in ADR-0081.
+  - **Naming is now a rule, not a convention** (ADR-0081): `<source>-<engine>-<upstream name>`, slug =
+    the vendored file name = the strategy's displayed name, lowercase ASCII `[a-z0-9-]`. The engine
+    stays in the slug only to separate two upstream presets of one lineage, because the stored engine is
+    the `engine_family` column and a slug is identity for `pack install`. A curator cannot mistype it:
+    the builder refuses an entry whose slug does not match its own name.
+  - **`just zapret-ctr-setup` is untouched and still means what it meant.** It converts the z1 `.bat`
+    corpus into the `zapret` group; the pack installs into the same group from the other side. The two
+    are additive — the pack reconciles by `provenance.slug` and touches only rows whose provenance is
+    `Pack`, and the imported rows keep their ids — and one source of truth per tier:
+    `just zapret-ctr-setup` for z1, `just zapret-pack-build` for z2.
+  - **Thirty-three new tests**, including the invariant that is easy to get wrong and invisible when it
+    is: the pack carries one copy per **digest** (52 fixture blobs, 41 distinct digests — eleven are
+    byte-identical aliases), and it is safe only because the catalog is content-addressed and the exit
+    materialises every referenced *name* out of it. The vertical slice asserts that every asset name a
+    packed strategy references is readable after an install.
+
+- **The second maintainer question is answered by an ADR and no code:** WARP is one `usque` sidecar on
+  a computed loopback port with an ordinary SOCKS row in group `WARP` — the handbook's model, which
+  already gives the «dedicated aux socks port» the maintainer asked for, because `+` / `Shift+N` on
+  that row are the ordinary AUX listeners. Measured in `usque` v4.2.1's own `--help`: several proxy
+  modes exist but they are modes of *one* tunnel reading *one* `config.json`, so «parallel WARP» is not
+  a feature. No new port pool, no new `ServerSpec`, no coordinator change (ADR-0082).
+
+- **Not verified, and said so:**
+  - **ZapretGUI is not vendored, and that is the finding, not an omission.** Nothing outside the
+    Flowseal `general*` lineage in any corpus the vendoring collection holds passes the gates today;
+    the counts per corpus are in `packaging/zapret-pack/README.md`. Netzapret's `Universal V5–V11` fail
+    G2 (`hostfakesplit_multi`, `tls_multisplit_sni`, `tls_aggressive` are that project's own Lua), then
+    G4 (a `443-65535` window is 65 094 ports against a 10 000 cap), then G6 (24 of `Universal V10`'s 62
+    lists are not in its own checkout). Lifting G2 or G4 is an ADR, not an allowlist edit.
+  - **`zapret2-lint` — the real `--dry-run` of every packed strategy on a live image — has not run**;
+    it needs the container image, and building one needs the carrier. `just zapret-ctr-setup` remains
+    the command that prepares it.
+  - **A live registration and `warp=on`** — unchanged since iteration 22; `VARIANTS` stays empty.
+
 ## Unreleased — iteration 25
 
 - **`w` is now a feature rather than a plan: the WARP control layer, the `w`/Primary algorithm, and

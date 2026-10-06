@@ -108,3 +108,25 @@ License: MIT (see LICENSES/)
 These `.bat` files, payload blobs and list files are committed under `fixtures/zapret/` as golden
 test data; they are not part of any release bundle. `fixtures/zapret/README.md` records the digests
 and the refresh procedure.
+
+zapret2 strategy corpus (test data only, and **embedded in the binary**)
+Upstream: https://git.zapret.moe/zapretdiscordyoutube/zapret2-youtube-discord
+Pinned revision: 7d5aec1bc7a8693dd20628f36ed40fb3d6897fc5
+License: MIT (see LICENSES/flowseal-zapret-discord-youtube.txt)
+These `presets/*.txt` files, payload blobs and list files are committed under `fixtures/zapret2/`
+as golden test data, and the 19 curated strategies are **converted into
+`packaging/zapret-pack/pack-v1.jsonl.deflate`, which is embedded in the product**. So this corpus
+differs from every other third-party input above: its bytes ship inside the release.
+
+The upstream repository ships **no** licence file — measured, and `grep -ri 'лиценз\|MIT'` over its
+`*.md`, `*.bat`, `*.txt` and `*.lua` returns nothing. The MIT notice this product ships is therefore
+taken from the vendoring collection's `00-licenses/` policy for this source and is committed as
+`LICENSES/flowseal-zapret-discord-youtube.txt`; `upstream/zapret2-youtube-discord.toml` pins that file
+by SHA-256 and `xtask zapret-pack` refuses to build when the two disagree. Handbook §10.6 requires the
+builder to refuse an unlicensed source, and that refusal is enforced against our own copy instead — a
+recorded deviation, in `docs/adr/ADR-0081-a-vendored-strategy-is-named-source-engine-upstream-name.md`
+and in the pack's own `source.license` field, rather than papered over.
+
+`fixtures/zapret2/README.md` records the per-file digests, the source pivot and its cost, and the
+refresh procedure. `packaging/zapret-pack/README.md` records the pack's format and why its asset table
+is keyed by digest rather than by name.

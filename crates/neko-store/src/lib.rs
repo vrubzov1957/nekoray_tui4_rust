@@ -10,7 +10,9 @@ mod runtime_journal;
 mod warp;
 mod zapret;
 
-pub use actor::{DbHandle, StoreMetrics, ZapretInsertOutcome};
+pub use actor::{
+    DbHandle, StoreMetrics, ZapretInsertOutcome, ZapretPackInstallOutcome, ZapretPackRow,
+};
 pub use backup::{
     ConfigRestorePlan, ConfigRestoreResult, RestoreGroup, RestoreProfile, RestoreSubscription,
 };

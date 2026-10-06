@@ -3904,6 +3904,8 @@ dependencies = [
  "clap",
  "flate2",
  "hex",
+ "neko-domain",
+ "neko-import",
  "reqwest",
  "serde",
  "serde_json",

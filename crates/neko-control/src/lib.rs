@@ -40,6 +40,6 @@ pub use zapret::{
     ZapretArmOutcome, ZapretBatchFailure, ZapretBatchOutcome, ZapretCaptureReport, ZapretCatalog,
     ZapretEnableOutcome, ZapretEnablePlacement, ZapretExit, ZapretExitConfig, ZapretExitExport,
     ZapretExitRow, ZapretExitStatus, ZapretExitTarget, ZapretGroup, ZapretImportDefaults,
-    ZapretImportOutcome, ZapretImportRequest, ZapretService, container_router_guidance,
-    container_tier_hint, exit_slot_port, exit_target,
+    ZapretImportOutcome, ZapretImportRequest, ZapretPackInstallReport, ZapretPackPreview,
+    ZapretService, container_router_guidance, container_tier_hint, exit_slot_port, exit_target,
 };
