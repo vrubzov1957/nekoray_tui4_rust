@@ -8,6 +8,14 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# The WARP subsystem's domain types (`ADR-0084`). Off by default: the subsystem is complete and
+# tested, but it does not help bypass a DPI block on a network whose egress is itself blocked
+# (`docs/architecture/warp-w0-findings.md` §11), so it is not part of a default build's surface.
+# `neko-control/warp` forwards to this.
+warp = []
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true

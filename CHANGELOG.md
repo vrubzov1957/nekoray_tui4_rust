@@ -1,5 +1,82 @@
 # Changelog
 
+## Unreleased — iteration 28
+
+- **The setup recipe now installs both engines: `zapret-ctr-setup` runs `import` (the 22-strategy
+  Flowseal-1 corpus) *and* `pack-install` (the 19-strategy zapret2 pack), so one command leaves the
+  database holding 41 strategies across `nfqws` and `nfqws2` — the gap the maintainer hit, where the
+  virtual group showed only z1** (working doc `docs/working/nekotui-rs-iteration-28-working.md`).
+
+  - **Nothing in the data path was missing; only the composition was wrong.** A zapret2 strategy is an
+    ordinary row in the `zapret` group with `engine_family = 'nfqws2'`, and the strategy tester, the AUX
+    pool (`+` / `Shift+N`), Primary and `export` all choose their target from `spec.engine` — one code
+    path, not two. What was wrong is that `just zapret-ctr-setup` was `carrier + doctor + ctr build +
+    ctr import + ctr status`, and `ctr import` is the `.bat` corpus alone, while `zapret pack install`
+    was a separate manual command nobody's recipe called. `packaging/zapret-pack/README.md` said so out
+    loud — «`zapret-ctr-setup` **does not** install the pack» — which is how the sentence was found.
+  - **`pack-install` is a new script step, not a new code path.** `cmd_pack_install` in
+    `scripts/zapret-ctr.sh` (and `Invoke-PackInstall` in the `.ps1` mirror) runs `in_home zapret pack
+    install` — the *embedded* pack, so no network and no `--file`. `just zapret-ctr-setup` now calls
+    `import` then `pack-install`, and a standalone `just zapret-ctr-pack-install home="package"` covers
+    a repeat install.
+  - **Measured end to end on a fresh home.** `zapret import` → 22 strategies; `zapret pack install` →
+    `добавлено 19, заменено 0, без изменений 0` (49 assets); a second run adds nothing, replaces
+    nothing and leaves 19 unchanged; `zapret list` → `catalog 41 strategies in 1 group` and
+    `engines 22 nfqws (zapret 1) + 19 nfqws2 (zapret2)`; SQLite by family → `nfqws1|22`, `nfqws2|19`.
+    41 = 22 + 19, and both families now sit in the same virtual group.
+  - **The false README sentence is gone rather than left to rot**, and `scripts/verify-static.py` now
+    asserts the composition so it cannot silently regress: both halves present in both scripts, the
+    justfile recipe, `import` ordered before `pack-install`, and the absence of that sentence.
+  - **Not done, and recorded as a limitation rather than a stub:** handbook §20.3's «install the pack
+    once on the first run of a new version». The marker needs no migration (it is «a row whose
+    `provenance.pack_id` is `EMBEDDED_PACK.id`»), but a startup write whose failure has no surface was
+    judged worse than its absence. `zapret-ctr-setup` and `zapret-ctr-pack-install` are the two
+    supported ways in.
+
+- **WARP is finished and hidden behind a default-off `warp` Cargo feature, because the live
+  measurement says it cannot help on this network** (ADR-0084; `docs/architecture/warp-w0-findings.md`).
+
+  - **Why a flag rather than a deletion.** W-0 measured the tunnel's own egress to be blocked here: `h2`
+    reaches `Connected to MASQUE server` and the stream is then dropped, `h3` never connects, and a
+    sweep of ports `2408/500/1701/4500/8443` gives `warp=on` nowhere. So the feature cannot be
+    recommended and must not be reachable by default. It is not deleted because the subsystem is
+    complete and correct and the measurement is a property of one network, not of the code — which is
+    why the removal criteria are «a measured passing network» and «deletion», not a date.
+  - **What the feature gates** is the *subsystem*: `domain::warp` and the `Event`/`ErrorCode`/
+    `OperationKind` variants it owns; `store::warp` and its five actor commands; `runtime::warp` and
+    its single coordinator line; `control::warp` with the service fields, the actor spawn and the event
+    bridge; the eight `/v1/warp*` routes and their wire types; the `w`/`W` keys with the header
+    indicator and the `W` window; `nekotui warp`; and `nekotuid`'s resolver.
+  - **What it deliberately does not gate** is the inert plumbing that unconditional code depends on:
+    `neko_platform::paths`' warp paths, `ports::warp_port` with `MAX_BASE_PORT`, and migration `0012`.
+    Gating the port would make the **size of the AUX port block depend on a build feature**, and gating
+    the migration would fork the schema across three binaries that share one database.
+  - **`dep:p256`** keeps the one WARP-only dependency out of the default graph *and* stops cargo from
+    inventing an implicit `p256` feature. Measured: `neko-runtime`'s unique-crate count is **156**
+    default against **172** with `--features warp` — 16 crates removed from the default build.
+  - **One join point needed real care.** The help overlay, the input registry and the header all
+    iterate the key table, so the two WARP rows moved out of the `BINDINGS` array literal into a
+    `WARP_BINDINGS` constant that is `&[]` without the feature, joined by `bindings()`. An attribute on
+    an array-literal element is not accepted, and leaving the rows in place would advertise two keys a
+    default build cannot dispatch.
+  - **Verified behaviour-preserving, not merely compiling.** `cargo test --workspace --features warp`
+    reproduces HEAD's default test surface exactly — **987 passed / 6 failed / 2 ignored on both
+    sides** — while the default build reports **884 / 2 / 1**, losing exactly the 103 passing, 4
+    failing and 1 ignored WARP tests. The 6 remaining failures are environmental on both sides and were
+    reproduced at `eb8109c` with `git stash`: the sandbox refuses `/bin/ps`, which is how
+    `neko_platform::ProcessIdentity` answers on macOS (2 in `neko-platform::identity`, 4 in
+    `warp::engine`).
+  - **Both configurations are gates, not an afterthought.** `just verify-fast` gained a second
+    `cargo test --workspace --locked --features warp`, and `warp-check` / `warp-live` gained
+    `--features warp` — without it the filter matches nothing and the recipe reports success after
+    running zero tests. CI's existing `--all-features` already exercises the enabled configuration.
+  - **Not run, and said so:** every Docker path — `just zapret-ctr-setup`, `zapret-ctr-build`,
+    `zapret2-lint` — because Docker is unavailable on this machine and colima is down; `shellcheck`,
+    which is not installed (`sh -n scripts/zapret-ctr.sh` was run instead); and W-5's three-OS
+    acceptance, which is moot while W-0 stands negative. The release archive still carries `bin/usque`
+    regardless of the Rust feature, so a build without `--features warp` ships an engine nothing can
+    start — recorded in ADR-0084's consequences and tied to its removal criteria.
+
 ## Unreleased — iteration 27
 
 - **W-4 is built: WARP has a surface — a `nekotui warp` CLI, eight `/v1/warp*` routes, the `w`/`W`

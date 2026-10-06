@@ -11,6 +11,16 @@ workspace = true
 [features]
 default = []
 full-parallel-tests = ["neko-control/full-parallel-tests"]
+# The daemon's half of the WARP subsystem (`ADR-0084`). Off by default. The daemon does not name
+# `neko-tui`, so it forwards five crates rather than the six `nekotui` does — and that asymmetry is
+# the point of a per-crate flag: `nekotuid` has no `w` key to enable.
+warp = [
+    "neko-api/warp",
+    "neko-control/warp",
+    "neko-domain/warp",
+    "neko-runtime/warp",
+    "neko-store/warp",
+]
 
 [dependencies]
 anyhow.workspace = true

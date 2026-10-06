@@ -54,16 +54,20 @@ pub enum ErrorCode {
     /// There is no WARP account file, so there is nothing to bring the emergency channel up with
     /// (handbook §6.3 X3). The remedy is `nekotui warp setup`, which needs a working connection or an
     /// explicit `--via` proxy.
+    #[cfg(feature = "warp")]
     WarpNotRegistered,
     /// Cloudflare's terms have not been accepted, and accepting them is an explicit act. Checked
     /// *before* the registration request is made, so a refused setup never creates a device.
+    #[cfg(feature = "warp")]
     WarpTosRequired,
     /// The `usque` binary is not where the resolver looked, or it could not be started. Reported the
     /// way Xray's absence is: with the places that were searched, so the fix is a path rather than a
     /// guess.
+    #[cfg(feature = "warp")]
     WarpEngineUnavailable,
     /// No transport variant produced `warp=on|plus`. The detail carries the per-variant probe table,
     /// because "it did not work" and "it worked on the third variant" are different facts.
+    #[cfg(feature = "warp")]
     WarpUnreachable,
 }
 

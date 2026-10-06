@@ -7,6 +7,10 @@ use neko_platform::{
     AppConfig, AppPaths, LogComponent, OwnerLock, ProcessIdentity, init_logging,
     owner_lock::OwnerKind,
 };
+// The WARP engine's resolver, imported separately from the group below because an attribute on a
+// nested `use`-tree item is not accepted by rustc — the whole statement has to carry the `cfg`
+// (`ADR-0084`).
+#[cfg(feature = "warp")]
 use neko_runtime::warp::resolver::UsqueResolver;
 use neko_runtime::{
     RuntimeManager, SingBoxResolver, XrayResolver, ZapretEngineResolver, ZapretPlacement,
@@ -114,6 +118,11 @@ async fn run(addr: SocketAddr) -> Result<()> {
     };
     // Resolved once, beside Xray: the coordinator must not search for a binary per apply
     // (handbook §13.2). `None` is an ordinary state — nothing is installed.
+    //
+    // Gated with the subsystem (`ADR-0084`), with the `spawn` argument and the
+    // `AppServiceConfig` field below. The daemon is the process that owns the sidecar, so this is
+    // the one place a remote `warp up` would have got its engine from.
+    #[cfg(feature = "warp")]
     let usque = UsqueResolver {
         install_root: install_root(),
         release_mode: false,
@@ -127,6 +136,7 @@ async fn run(addr: SocketAddr) -> Result<()> {
         paths.clone(),
         sing.clone(),
         xray.clone(),
+        #[cfg(feature = "warp")]
         usque,
         // The raw-tier engine is resolved lazily by the coordinator, on the first `ZapretApply`, so
         // an installation without zapret pays nothing at startup and gains no new startup failure
@@ -154,6 +164,7 @@ async fn run(addr: SocketAddr) -> Result<()> {
             instance_id: instance,
             paths: paths.clone(),
             app_config: cfg,
+            #[cfg(feature = "warp")]
             warp_resolver: UsqueResolver {
                 install_root: install_root(),
                 release_mode: false,

@@ -8,6 +8,13 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# The eight `/v1/warp*` routes, their wire types and the client methods that call them
+# (`ADR-0084`). Off by default: a route this build does not register must not be a route this build's
+# client can compose, or the two halves disagree about what the API is.
+warp = ["neko-control/warp"]
+
 [dependencies]
 neko-domain = { path = "../neko-domain" }
 neko-control = { path = "../neko-control" }

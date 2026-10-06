@@ -56,6 +56,7 @@
 #   repair              fix the daemon's own proxy and resolver, and verify it can fetch the base image
 #   build               fetch the carrier's Linux engines and build the image (cached by digest)
 #   import [source]     convert the Flowseal corpus into the home `NEKOTUI_CTR_HOME` names
+#   pack-install        install the vendored zapret2 pack into the home `NEKOTUI_CTR_HOME` names
 #   dns-setup           prepare the DNS resolver's ecosystem — fetch the pinned image, start nothing
 #   status              the carrier, the image, and the exits the **product** is running
 #   shell [name]        a shell inside a running exit, for debugging
@@ -86,7 +87,8 @@
 #             to be the one those commands read.
 #   <path>    anything else is a directory.
 #
-# Only `import`, `dns-setup` and `nekotui` use it. The other commands are about the *ecosystem* — the
+# Only `import`, `pack-install`, `dns-setup` and `nekotui` use it. The other commands are about the
+# *ecosystem* — the
 # carrier and the image — which has no home: a docker image is global to the daemon, so `build` writes
 # its receipt into this script's own default and nothing about the image belongs to a run. `dns-setup`
 # is the mixed case and worth naming: the **image** it fetches is global like the zapret one, but the
@@ -1280,6 +1282,31 @@ cmd_import() {
     in_home zapret list
 }
 
+# Install the **zapret2 pack** into the home `NEKOTUI_CTR_HOME` names.
+#
+# This is the z2 half of "the strategies are in the group", and it is a separate command from
+# `import` because the two tiers have separate sources of truth (`packaging/zapret-pack/README.md`):
+# `import` converts the z1 `.bat` corpus, and this installs the pack `xtask zapret-pack` built and
+# this binary carries (`include_bytes!`, §20.2). Both write rows into the **same** `zapret` group,
+# and neither can affect the other's rows — the pack reconciles by `provenance.slug` and touches
+# only rows whose provenance is `Pack` (§22.8), the importer's rows keep their ids.
+#
+# It is a *step of the pipeline* rather than an extra manual command because without it a home holds
+# only the Flowseal-z1 strategies: `zapret-ctr-setup` and `zapret-ctr-import` both call it, which is
+# what makes "the strategies are missing" stop meaning "the z2 half was never installed".
+#
+# No network and no `--file`: the pack is inside the binary (§20.2), so this works on a machine that
+# has never seen the upstream corpus and needs no release artifact beside the executable. Idempotent
+# — a second run reports `0 added, 0 replaced` — so it is safe on every setup.
+cmd_pack_install() {
+    describe_home
+    # Where it lands, asked of the product, for the same reason `import` asks: the report this
+    # answers was "the strategies are missing" with nothing saying where they had been written.
+    say "database $(product_path db)"
+    say ""
+    in_home zapret pack install
+}
+
 # ---------------------------------------------------------------------------------------------
 # status / shell — read-only, and about the *ecosystem*
 # ---------------------------------------------------------------------------------------------
@@ -1459,6 +1486,10 @@ case "$command" in
     repair) cmd_repair "$@" ;;
     build) cmd_build "$@" ;;
     import) cmd_import "$@" ;;
+    # The z2 half of the catalog: the vendored pack the binary carries. Separate from `import`
+    # because the two have separate sources of truth, and composed by the recipes so that a
+    # prepared home holds both engines' strategies rather than only the z1 corpus.
+    pack-install) cmd_pack_install "$@" ;;
     # The second ecosystem, prepared and not activated — the same contract as the zapret half, and the
     # other half of `just net-ctr-setup`.
     dns-setup) cmd_dns_setup "$@" ;;

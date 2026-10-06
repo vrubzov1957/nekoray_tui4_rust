@@ -1770,6 +1770,83 @@ def check_dns_subsystem() -> None:
             and "EMBEDDED_PACK" in read("crates/neko-control/src/zapret.rs"),
         ),
         (
+            "the setup recipe installs both zapret engines, not only the flowseal-1 corpus",
+            # The gap this pins: `zapret-ctr-setup` imported the `.bat` corpus and nothing else, so a
+            # fresh install showed 22 `nfqws` strategies and zero `nfqws2` ones — the zapret2 pack had
+            # its own command that no recipe called. Both halves are asserted, in the script and in
+            # the recipe that composes them, because either one alone is a pipeline that still ships
+            # one engine: the script command with no caller, or a caller naming a command that does
+            # not exist.
+            "pack-install" in read("scripts/zapret-ctr.sh")
+            and "pack install" in read("scripts/zapret-ctr.sh")
+            and "pack-install" in read("scripts/zapret-ctr.ps1")
+            # The PowerShell mirror passes the subcommand as an argument vector rather than as one
+            # string, so the two halves are checked as the text each script actually contains.
+            and "@('zapret', 'pack', 'install')" in read("scripts/zapret-ctr.ps1")
+            and "zapret-ctr-pack-install" in read("justfile")
+            # The recipe itself: `import` and `pack-install` are two statements of one recipe, which
+            # is what makes one command produce both engines.
+            and read("justfile").index("{{ctr}} import") < read("justfile").index("{{ctr}} pack-install")
+            # …and the vendored pack README no longer claims the setup recipe skips the pack. The
+            # sentence was true before this iteration and would be the first thing a reader trusts.
+            and "does **not** install the pack" not in read("packaging/zapret-pack/README.md"),
+        ),
+        (
+            "the WARP subsystem is behind a `warp` feature that is off by default (ADR-0084)",
+            # The subsystem is finished and tested, but the live measurement in
+            # `docs/architecture/warp-w0-findings.md` §11 showed the tunnel cannot bypass a DPI block
+            # whose egress is itself blocked, so it is not part of a default build's surface.
+            #
+            # Asserted as three facts that have to hold together. Every crate that carries the
+            # subsystem declares the feature **and** leaves it off: `default = []` is what makes "off"
+            # a property of the build rather than of the invocation, so a release that forgot
+            # `--features warp` gets a build without the subsystem rather than one with half of it.
+            # The forwarding chain has to reach every crate, because a feature that enables nothing is
+            # indistinguishable from one that was never declared. And the module declarations are
+            # gated, because that is the difference between hiding the surface and hiding the name.
+            all(
+                "default = []" in read(manifest) and "warp = [" in read(manifest)
+                for manifest in (
+                    "crates/neko-domain/Cargo.toml",
+                    "crates/neko-store/Cargo.toml",
+                    "crates/neko-runtime/Cargo.toml",
+                    "crates/neko-control/Cargo.toml",
+                    "crates/neko-api/Cargo.toml",
+                    "crates/neko-tui/Cargo.toml",
+                    "bins/nekotui/Cargo.toml",
+                    "bins/nekotuid/Cargo.toml",
+                )
+            )
+            and "neko-domain/warp" in read("crates/neko-control/Cargo.toml")
+            and "neko-store/warp" in read("crates/neko-control/Cargo.toml")
+            and "neko-runtime/warp" in read("crates/neko-control/Cargo.toml")
+            and "neko-control/warp" in read("crates/neko-api/Cargo.toml")
+            and "neko-control/warp" in read("crates/neko-tui/Cargo.toml")
+            and "neko-api/warp" in read("bins/nekotui/Cargo.toml")
+            and "neko-tui/warp" in read("bins/nekotui/Cargo.toml")
+            # The daemon has no `w` key to enable, so it forwards five crates and not six — the
+            # asymmetry is the point of a per-crate flag, and asserting the absence keeps a later
+            # "make them match" edit from pulling the TUI into the daemon.
+            and "neko-api/warp" in read("bins/nekotuid/Cargo.toml")
+            and "neko-tui/warp" not in read("bins/nekotuid/Cargo.toml")
+            and all(
+                '#[cfg(feature = "warp")]\npub mod warp;' in read(lib)
+                for lib in (
+                    "crates/neko-domain/src/lib.rs",
+                    "crates/neko-runtime/src/lib.rs",
+                    "crates/neko-control/src/lib.rs",
+                )
+            )
+            and '#[cfg(feature = "warp")]\nmod warp;' in read("crates/neko-store/src/lib.rs")
+            # The plumbing the unconditional code is written against stays unconditional, and this
+            # is the half that is easy to get wrong: `ports::warp_port` reserves the slot above the
+            # AUX block, so gating it would make the *size of a port block* depend on a build feature
+            # — an AUX pool that shifts between two builds of the same product. The same argument
+            # keeps migration `0012` unconditional (asserted above, by its registration).
+            and '#[cfg(feature = "warp")]' not in read("crates/neko-domain/src/ports.rs")
+            and "pub const fn warp_port(" in read("crates/neko-domain/src/ports.rs"),
+        ),
+        (
             "a zapret2 strategy's blobs and per-profile filters reach the exported bundle",
             # The invariant that iteration 27's z2 export violated: every file name in the emitted
             # argv must be materialised beside it, because zapret2 treats a missing hostlist as

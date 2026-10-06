@@ -14,6 +14,10 @@ default = []
 # for controlled/performance environments, but a permanently saturated probe pattern is easier
 # for providers/DPI systems to classify and throttle. Enable this only when that trade-off is OK.
 full-parallel-tests = []
+# The WARP subsystem's control layer (`ADR-0084`). Off by default. This is the feature the two
+# interfaces and the two binaries forward, so it is the one that has to list all three crates below
+# it: the domain types, the `warp_state` row, and the sidecar's runtime half.
+warp = ["neko-domain/warp", "neko-store/warp", "neko-runtime/warp"]
 
 [dependencies]
 neko-domain = { path = "../neko-domain" }

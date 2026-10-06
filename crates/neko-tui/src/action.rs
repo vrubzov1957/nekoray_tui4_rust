@@ -52,8 +52,15 @@ pub enum Action {
     Dns,
     /// The `w` key: the WARP emergency channel (handbook §14.1, §7.3). The phase decides the
     /// direction, not the last press.
+    ///
+    /// Gated with the subsystem (`ADR-0084`). An `Action` that nothing can produce and nothing can
+    /// handle is worse than an absent one: the footer, the help screen and the modal hint line all
+    /// read the registry, so a variant left in would advertise `w` in a build where pressing it does
+    /// nothing.
+    #[cfg(feature = "warp")]
     WarpToggle,
     /// The `W` key: the WARP window (handbook §14.4), a modal rather than a screen.
+    #[cfg(feature = "warp")]
     WarpWindow,
     Service,
     Engine,
@@ -328,20 +335,11 @@ pub const BINDINGS: &[Binding] = &[
     // `w`/`W` sit beside `z`/`Z` because they are the fourth and fifth subsystems the header shows:
     // zapret (a second packet plane), the resolver (a local service), and WARP (an emergency tunnel).
     // The Russian layout's `ц`/`Ц` map to them in `normalize_russian_layout`.
-    bind!(
-        "w",
-        "warp (emergency channel)",
-        Action::WarpToggle,
-        HotkeyContext::Runtime,
-        true
-    ),
-    bind!(
-        "W",
-        "warp window",
-        Action::WarpWindow,
-        HotkeyContext::Runtime,
-        true
-    ),
+    //
+    // They are **not** in the array above: `ADR-0084` gates them, and an attribute on an array
+    // element is not something rustc accepts, so they live in [`WARP_BINDINGS`] and are joined by
+    // [`bindings`]. Every reader of the registry goes through that function, which is what keeps
+    // help, the footer and the modal hint line from disagreeing about whether `w` exists.
     bind!(
         "d",
         "install/remove service",
@@ -441,3 +439,43 @@ pub const BINDINGS: &[Binding] = &[
         false
     ),
 ];
+
+/// The two `w`/`W` registry entries, or nothing (`ADR-0084`).
+///
+/// A separate slice rather than two more elements of [`BINDINGS`] because an attribute on an array
+/// element is not something rustc accepts — the only way for two entries to disappear from a literal
+/// is for them to live in an item that can carry the `cfg`. The empty arm is not a stub: "this build
+/// has no `w`" is exactly what an empty registry means, and [`bindings`] makes it indistinguishable
+/// from the array simply never having had those two rows.
+#[cfg(feature = "warp")]
+const WARP_BINDINGS: &[Binding] = &[
+    bind!(
+        "w",
+        "warp (emergency channel)",
+        Action::WarpToggle,
+        HotkeyContext::Runtime,
+        true
+    ),
+    bind!(
+        "W",
+        "warp window",
+        Action::WarpWindow,
+        HotkeyContext::Runtime,
+        true
+    ),
+];
+#[cfg(not(feature = "warp"))]
+const WARP_BINDINGS: &[Binding] = &[];
+
+/// Every binding this build has, in registry order.
+///
+/// The single join point for [`BINDINGS`] and [`WARP_BINDINGS`], and therefore still the single
+/// source for input documentation, the help screen, the footer and the modal hint line — the property
+/// the registry had before the WARP half became conditional. A caller that reaches for [`BINDINGS`]
+/// directly is a caller that will not see the gated half.
+///
+/// No `#[must_use]` here on purpose: the return type is an `Iterator`, which already carries the
+/// attribute, and clippy's `double_must_use` is right that a second one says nothing new.
+pub fn bindings() -> impl Iterator<Item = &'static Binding> {
+    BINDINGS.iter().chain(WARP_BINDINGS.iter())
+}

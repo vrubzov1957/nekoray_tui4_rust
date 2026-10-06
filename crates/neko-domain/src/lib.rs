@@ -12,6 +12,7 @@ pub mod ports;
 pub mod profile;
 pub mod runtime;
 pub mod server;
+#[cfg(feature = "warp")]
 pub mod warp;
 pub mod zapret;
 
@@ -27,5 +28,6 @@ pub use ports::*;
 pub use profile::*;
 pub use runtime::*;
 pub use server::*;
+#[cfg(feature = "warp")]
 pub use warp::*;
 pub use zapret::*;

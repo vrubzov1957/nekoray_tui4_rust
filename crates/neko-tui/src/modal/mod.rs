@@ -1,5 +1,5 @@
 use crate::{
-    action::{BINDINGS, HotkeyContext},
+    action::{HotkeyContext, bindings},
     layout::centered,
     state::{ModalState, UiState},
     theme, traffic,
@@ -90,7 +90,7 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             let mut lines = Vec::new();
             for context in [HotkeyContext::Global, HotkeyContext::Servers, HotkeyContext::Runtime, HotkeyContext::Groups, HotkeyContext::Profiles, HotkeyContext::Modal] {
                 lines.push(Line::from(Span::styled(format!(" {context:?} "), Style::default().fg(theme::PURPLE).add_modifier(Modifier::BOLD))));
-                for b in BINDINGS.iter().filter(|b| b.context == context) {
+                for b in bindings().filter(|b| b.context == context) {
                     lines.push(Line::from(vec![
                         Span::styled(format!("{:>12}", b.key), Style::default().fg(theme::BLUE).add_modifier(Modifier::BOLD)),
                         Span::raw("  "), Span::raw(b.label),
@@ -316,6 +316,12 @@ pub fn render(frame: &mut Frame, state: &UiState) {
         // The `W` window (handbook §14.4). A read-only report in this iteration: the phase, the
         // account, the transport table and the first reason the channel is unavailable. Esc closes it
         // through the generic modal path; the `s`/`t`/`u`/`d`/`x` actions are the next slice.
+        //
+        // Gated with the variant and the key that opens it (`ADR-0084`). The `match` below is
+        // exhaustive over `ModalState`, so an arm left behind would be an unreachable pattern rather
+        // than a missing one — the compiler catches it either way, which is why the `cfg` belongs on
+        // both sides.
+        #[cfg(feature = "warp")]
         ModalState::Warp { body } => frame.render_widget(
             Paragraph::new(body.as_str())
                 .block(block.title(" WARP ")

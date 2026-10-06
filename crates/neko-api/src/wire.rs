@@ -247,17 +247,32 @@ pub const DNS_DOCTOR_PATH: &str = "/v1/dns/doctor";
 /// process fact rather than a field of `StatusSnapshot`, and a client that needs the phase wants the
 /// moment it asked for it. Secrets never ride these responses — [`neko_domain::warp::WarpSnapshot`]
 /// cannot hold one (rule §22.11).
+///
+/// Each of the eight carries its own `cfg` (`ADR-0084`) rather than the group living in a gated
+/// module: a route name is part of this crate's published wire surface, and a default build that
+/// still exported `/v1/warp/up` would be a build that still advertises the subsystem. The `cfg` on
+/// the router in `server.rs` and the `cfg` here are the same decision written twice, on purpose —
+/// the alternative is a constant nobody registers, which is how a route name survives a removal.
+#[cfg(feature = "warp")]
 pub const WARP_STATUS_PATH: &str = "/v1/warp";
+#[cfg(feature = "warp")]
 pub const WARP_SETUP_PATH: &str = "/v1/warp/setup";
+#[cfg(feature = "warp")]
 pub const WARP_UP_PATH: &str = "/v1/warp/up";
+#[cfg(feature = "warp")]
 pub const WARP_DOWN_PATH: &str = "/v1/warp/down";
+#[cfg(feature = "warp")]
 pub const WARP_TOGGLE_PATH: &str = "/v1/warp/toggle";
+#[cfg(feature = "warp")]
 pub const WARP_TEST_PATH: &str = "/v1/warp/test";
+#[cfg(feature = "warp")]
 pub const WARP_DOCTOR_PATH: &str = "/v1/warp/doctor";
+#[cfg(feature = "warp")]
 pub const WARP_FORGET_PATH: &str = "/v1/warp/forget";
 
 /// `POST /v1/warp/setup`. `accept_tos` is required and explicit: without it the service refuses
 /// **before any request leaves the machine** (handbook §11.4, `WarpTosRequired`).
+#[cfg(feature = "warp")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WarpSetupRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -267,6 +282,7 @@ pub struct WarpSetupRequest {
 
 /// `POST /v1/warp/up`. An absent `variant` is `auto` — the service orders `[preferred, last_ok,
 /// rest]` (handbook §7.2).
+#[cfg(feature = "warp")]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WarpUpRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -301,14 +317,11 @@ mod tests {
         assert_eq!(sorted.len(), before, "a path is registered twice");
     }
 
-    /// The resolver routes are distinct and namespaced, and the status path is **not** one of the
-    /// actions.
-    ///
-    /// `DNS_STATUS_PATH` is named for symmetry with the other three but is deliberately unused by the
-    /// router — the state rides in `StatusSnapshot`. Pinning it here anyway is the point: if someone
-    /// later registers it, this test still passes, and if someone renames it the client that requests
-    /// it breaks loudly rather than silently reading a `404` as "off".
     /// The WARP routes are distinct and namespaced under `/v1/warp`.
+    ///
+    /// Gated with the eight constants it pins (`ADR-0084`), so it is `cfg`-ed out with them rather
+    /// than failing to resolve.
+    #[cfg(feature = "warp")]
     #[test]
     fn the_warp_routes_are_distinct_and_namespaced() {
         let paths = [
@@ -331,6 +344,13 @@ mod tests {
         assert_eq!(sorted.len(), before, "a path is registered twice");
     }
 
+    /// The resolver routes are distinct and namespaced, and the status path is **not** one of the
+    /// actions.
+    ///
+    /// `DNS_STATUS_PATH` is named for symmetry with the other three but is deliberately unused by the
+    /// router — the state rides in `StatusSnapshot`. Pinning it here anyway is the point: if someone
+    /// later registers it, this test still passes, and if someone renames it the client that requests
+    /// it breaks loudly rather than silently reading a `404` as "off".
     #[test]
     fn the_dns_routes_are_distinct_and_namespaced() {
         let paths = [

@@ -1,7 +1,3 @@
-use crate::warp::{
-    BoxFuture as WarpBoxFuture, PrimarySwitch, WarpDoctor, WarpEngineContext, WarpEngineHandle,
-    WarpService, WarpSetup,
-};
 use crate::{
     backup::{
         BACKUP_APP, BACKUP_FORMAT, BACKUP_SCHEMA, BACKUP_VERSION, BackupGroup, BackupProfile,
@@ -19,7 +15,6 @@ use crate::{
     },
 };
 use futures_util::{StreamExt, stream};
-use neko_domain::warp::{WarpProbeReport, WarpSnapshot};
 use neko_domain::{
     BackendMode, BootstrapSnapshot, CatalogReason, CatalogSnapshot, ConfigImportResult,
     DesiredRuntime, DiagnosticsSnapshot, DnsSnapshot, ErrorCode, Event, GroupId, GroupKind,
@@ -33,10 +28,25 @@ use neko_domain::{
 };
 use neko_import::{preview_text, source::SourceLimits};
 use neko_platform::{AppConfig, AppPaths, NativeSystemProxy, ProxySnapshot, SystemProxyBackend};
-use neko_runtime::warp::account::AccountStore;
-use neko_runtime::warp::resolver::UsqueResolver;
 use neko_runtime::{RuntimeHandle, ServerTestMode, ports};
 use neko_store::{DbHandle, StoredServer, SystemProxyPersistedState};
+
+// The WARP subsystem's control-layer types. Imported separately from the groups above rather than
+// nested inside them because an attribute on a nested `use`-tree item is not accepted by rustc — the
+// whole statement has to carry the `cfg`. Behind the `warp` feature (`ADR-0084`): the whole subsystem
+// is `cfg`-gated, so this block, the `Inner` field that owns the actor, and the two `impl` blocks at
+// the bottom of this file come and go together.
+#[cfg(feature = "warp")]
+use crate::warp::{
+    BoxFuture as WarpBoxFuture, PrimarySwitch, WarpDoctor, WarpEngineContext, WarpEngineHandle,
+    WarpService, WarpSetup,
+};
+#[cfg(feature = "warp")]
+use neko_domain::warp::{WarpProbeReport, WarpSnapshot};
+#[cfg(feature = "warp")]
+use neko_runtime::warp::account::AccountStore;
+#[cfg(feature = "warp")]
+use neko_runtime::warp::resolver::UsqueResolver;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
@@ -145,6 +155,11 @@ pub struct AppServiceConfig {
     /// Passed in rather than built here for the same reason `RuntimeManager::spawn` takes
     /// `sing_box`/`xray`: the install root and `release_mode` are properties of the **binary**, and a
     /// control layer that re-derived them would be a second source of truth for "is this a release".
+    ///
+    /// Gated with the rest of the subsystem (`ADR-0084`). The three binaries build this struct, so
+    /// the same `cfg` appears on the field they fill in — a struct whose fields depend on a feature
+    /// is the cost of not shipping a resolver for a subsystem that is compiled out.
+    #[cfg(feature = "warp")]
     pub warp_resolver: UsqueResolver,
 }
 
@@ -161,6 +176,10 @@ struct Inner {
     /// The WARP sidecar's owner (handbook §12.1). One per process, spawned in [`AppService::new`]:
     /// an actor built per call would be two actors on one port. It is a handle, not the service —
     /// [`WarpService`] is built per call the way every other service here is.
+    ///
+    /// Gated with the subsystem it owns (`ADR-0084`). Note the asymmetry with [`Inner::cfg`]'s
+    /// `warp_resolver`: that one is a *fact the binary resolved*, this one is the *process*.
+    #[cfg(feature = "warp")]
     warp: WarpEngineHandle,
     events: EventHub,
     imports: ImportRegistry,
@@ -187,6 +206,12 @@ impl AppService {
         // The WARP engine's context needs the paths, the database and the configuration, all of which
         // the caller has already resolved — so it is built here, where the one owner of those facts
         // lives, rather than being re-derived by every service that needs it.
+        //
+        // Gated with the subsystem (`ADR-0084`): with the feature off there is no actor to spawn and
+        // no `warp` field to fill, so the `let` and the field initialiser carry the same `cfg`. The
+        // process is not started lazily anywhere — a WARP-free build has no code path that starts
+        // `usque` at all.
+        #[cfg(feature = "warp")]
         let warp = WarpEngineHandle::spawn(WarpEngineContext {
             accounts: AccountStore::new(cfg.paths.warp_account_file()),
             paths: cfg.paths.clone(),
@@ -202,6 +227,7 @@ impl AppService {
                 db,
                 catalog: CatalogHandle::spawn(),
                 runtime,
+                #[cfg(feature = "warp")]
                 warp,
                 events,
                 imports: ImportRegistry::spawn(),
@@ -214,6 +240,7 @@ impl AppService {
         // lost between process spawn and the TUI event subscription.
         this.spawn_runtime_log_bridge();
         this.spawn_runtime_journal_bridge();
+        #[cfg(feature = "warp")]
         this.spawn_warp_event_bridge();
         if let Some(group) = this.inner.db.current_group().await? {
             this.reload_catalog(group, CatalogReason::GroupSwitch)
@@ -3587,6 +3614,10 @@ impl AppService {
     /// Best-effort by design: a dropped event is compensated by `GET /v1/warp` (W-4), which reads the
     /// same `watch` channel. The alternative — a broadcast with a backlog — would let a stalled
     /// interface grow an unbounded queue of snapshots nobody asked for.
+    ///
+    /// Gated because both ends are: the `warp` handle it subscribes to, and the
+    /// [`Event::WarpStateChanged`] it emits (`ADR-0084`).
+    #[cfg(feature = "warp")]
     fn spawn_warp_event_bridge(&self) {
         let mut rx = self.inner.warp.subscribe();
         let this = self.clone();
@@ -4105,6 +4136,12 @@ impl AppService {
 /// the `W` window will call. None of them reaches past this boundary: the row is written by
 /// `neko_store::warp::ensure_row`, the account by the actor's store, and Primary by the two public
 /// methods behind [`PrimarySwitch`] (rule §22.14).
+///
+/// The whole block is behind the `warp` feature (`ADR-0084`), which is why the attribute sits on the
+/// `impl` rather than on each method: there is no build in which some of these eight exist and others
+/// do not, and a `warp_status` that answered "unavailable" would be a ninth state the interface has to
+/// render for a subsystem that is not in the binary.
+#[cfg(feature = "warp")]
 impl AppService {
     /// Build the WARP service over this instance's handles.
     #[must_use]
@@ -4204,6 +4241,11 @@ impl AppService {
 /// exists so [`WarpService::toggle`] can be tested without a runtime — and so that "Primary is
 /// touched only through the public surface" is a property of this file rather than a promise in a
 /// review comment.
+///
+/// Gated with the trait it implements (`ADR-0084`). The two public methods it delegates to —
+/// [`AppService::connect_primary`] and [`AppService::disconnect_primary`] — stay unconditional: they
+/// are the Primary role's, not WARP's, and the interface drives them directly.
+#[cfg(feature = "warp")]
 impl PrimarySwitch for AppService {
     fn current_primary(&self) -> Option<ServerId> {
         AppService::current_primary(self)

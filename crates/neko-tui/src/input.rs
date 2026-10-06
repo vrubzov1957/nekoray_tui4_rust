@@ -95,7 +95,13 @@ pub fn map_key(mut k: KeyEvent, modal_active: bool) -> Option<Action> {
         // `w` toggles the emergency channel and `W` opens its window, beside `z`/`Z` for the same
         // reason: they are the four subsystem keys the header draws side by side. The Russian
         // layout's `ц`/`Ц` reach them through `normalize_russian_layout`.
+        //
+        // Gated with the subsystem (`ADR-0084`): both arms name `Action` variants that do not exist
+        // in a default build, and a mapping to an action nothing handles would be a key the footer
+        // does not list but the reducer would still receive.
+        #[cfg(feature = "warp")]
         KeyCode::Char('w') => Some(Action::WarpToggle),
+        #[cfg(feature = "warp")]
         KeyCode::Char('W') => Some(Action::WarpWindow),
         KeyCode::Char('d') => Some(Action::Service),
         KeyCode::Char('b') => Some(Action::Engine),
@@ -242,10 +248,9 @@ mod tests {
         // `\`, because the terminal that needs it is exactly the one where `Shift+Enter` never
         // arrives, so the user has no other way to learn it exists.
         for label in ["shift+enter", "\\"] {
-            let binding = crate::action::BINDINGS
-                .iter()
+            let binding = crate::action::bindings()
                 .find(|binding| binding.key == label)
-                .unwrap_or_else(|| panic!("{label} is not in BINDINGS"));
+                .unwrap_or_else(|| panic!("{label} is not in the binding registry"));
             assert_eq!(
                 binding.action,
                 Action::ResetRuntime,
@@ -258,6 +263,8 @@ mod tests {
         }
     }
 
+    /// Gated with the mapping and the registry rows it pins (`ADR-0084`).
+    #[cfg(feature = "warp")]
     #[test]
     fn the_warp_keys_are_in_both_layouts_and_in_the_registry() {
         // The physical key is the same in the Russian layout (`ц`/`Ц`), which is the property the
@@ -274,10 +281,9 @@ mod tests {
 
         // And both are in the one registry the footer and `?` read.
         for (key, action) in [("w", Action::WarpToggle), ("W", Action::WarpWindow)] {
-            let binding = crate::action::BINDINGS
-                .iter()
+            let binding = crate::action::bindings()
                 .find(|binding| binding.key == key)
-                .unwrap_or_else(|| panic!("{key} is not in BINDINGS"));
+                .unwrap_or_else(|| panic!("{key} is not in the binding registry"));
             assert_eq!(binding.action, action);
             assert!(
                 binding.footer,
@@ -304,10 +310,9 @@ mod tests {
         assert_eq!(map_key(russian, false), Some(Action::Dns));
 
         // And the binding registry has it, so the footer and the help screen can name it.
-        let binding = crate::action::BINDINGS
-            .iter()
+        let binding = crate::action::bindings()
             .find(|binding| binding.action == Action::Dns)
-            .expect("Action::Dns is not in BINDINGS");
+            .expect("Action::Dns is not in the binding registry");
         assert_eq!(binding.key, "Z");
         assert!(binding.footer, "the DNS toggle is hidden from the footer");
     }

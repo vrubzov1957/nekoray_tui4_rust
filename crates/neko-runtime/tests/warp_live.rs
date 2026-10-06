@@ -20,6 +20,12 @@
 //!
 //! The pins it reads are the ones the product reads: `NEKOTUI_USQUE` names the binary, and the
 //! registration goes through `DEFAULT_API_HOSTS` in the order the findings measured.
+//!
+//! Compiled only with the subsystem it exercises: `ADR-0084` puts `neko_runtime::warp` behind the
+//! `warp` feature, which is off by default, so this file is `cfg`-ed out of an ordinary
+//! `cargo test` — and `just warp-live` runs it with the feature on.
+
+#![cfg(feature = "warp")]
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};

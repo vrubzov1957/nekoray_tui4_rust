@@ -11,6 +11,18 @@ workspace = true
 [features]
 default = []
 full-parallel-tests = ["neko-control/full-parallel-tests"]
+# The whole WARP subsystem, in every crate below (`ADR-0084`). Off by default. This is the switch a
+# release turns on: it is the only place all three interfaces (`neko-api`, `neko-control`,
+# `neko-tui`) plus the runtime are enabled together, which is what makes `--features warp` a
+# meaningful build rather than a partial one.
+warp = [
+    "neko-api/warp",
+    "neko-control/warp",
+    "neko-domain/warp",
+    "neko-runtime/warp",
+    "neko-store/warp",
+    "neko-tui/warp",
+]
 
 [dependencies]
 anyhow.workspace = true

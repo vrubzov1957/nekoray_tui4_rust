@@ -7,6 +7,10 @@ use neko_platform::{
     AppConfig, AppPaths, LogComponent, OwnerLock, ProcessIdentity, init_logging,
     owner_lock::OwnerKind,
 };
+// The WARP engine's resolver, imported separately from the group below because an attribute on a
+// nested `use`-tree item is not accepted by rustc — the whole statement has to carry the `cfg`
+// (`ADR-0084`).
+#[cfg(feature = "warp")]
 use neko_runtime::warp::resolver::UsqueResolver;
 use neko_runtime::{
     RuntimeManager, SingBoxResolver, XrayResolver, ZapretEngineResolver, ZapretPlacement,
@@ -105,6 +109,11 @@ enum Command {
     /// `status`, `setup`, `test`, `doctor` and `forget` work with or without a runtime owner;
     /// `up`, `down` and `toggle` need a running `nekotuid`, because the sidecar lives in the process
     /// that owns the runtime (§7.4) — the TUI's `w` key is the embedded way to move it.
+    ///
+    /// Gated with the subsystem (`ADR-0084`). A subcommand that exists but has nothing behind it
+    /// would be worse than an absent one: `nekotui warp status` would have to fail at runtime, and a
+    /// shell script that probes for the command would be told it exists.
+    #[cfg(feature = "warp")]
     Warp {
         #[command(subcommand)]
         action: warp::WarpAction,
@@ -112,6 +121,7 @@ enum Command {
 }
 
 mod dns;
+#[cfg(feature = "warp")]
 mod warp;
 mod zapret;
 
@@ -165,6 +175,7 @@ async fn main() -> Result<()> {
             return zapret::run(&paths, cfg, install_root(), action).await;
         }
         Some(Command::Dns { action }) => return dns::run(&paths, action).await,
+        #[cfg(feature = "warp")]
         Some(Command::Warp { action }) => {
             return warp::run(&paths, cfg, install_root(), action).await;
         }
@@ -340,6 +351,11 @@ async fn embedded(
     };
     // Resolved once, here, for the same reason Xray is: the coordinator must not search for a
     // binary per apply (handbook §13.2). `None` is an ordinary state — nothing is installed.
+    //
+    // Gated with the subsystem (`ADR-0084`), together with the `spawn` argument and the
+    // `AppServiceConfig` field it feeds. A build without the feature has nothing to resolve and
+    // nothing to pass.
+    #[cfg(feature = "warp")]
     let usque = UsqueResolver {
         install_root: install_root(),
         release_mode: false,
@@ -353,6 +369,7 @@ async fn embedded(
         paths.clone(),
         sing.clone(),
         xray.clone(),
+        #[cfg(feature = "warp")]
         usque.clone(),
         // See `nekotuid`: the raw-tier engine is searched for lazily, on the first `ZapretApply`.
         ZapretEngineResolver {
@@ -378,6 +395,7 @@ async fn embedded(
             instance_id: instance,
             paths: paths.clone(),
             app_config: cfg,
+            #[cfg(feature = "warp")]
             warp_resolver: UsqueResolver {
                 install_root: install_root(),
                 release_mode: false,
@@ -477,9 +495,20 @@ async fn doctor(paths: &AppPaths, bundle: Option<PathBuf>) -> Result<()> {
     let service = neko_platform::service::status();
     // The emergency channel's one line (§15.3): available, or unavailable and why. Read with no
     // coordinator, so it answers even when this process is not the runtime owner.
-    let warp = warp::doctor_line(paths, &cfg, &install_root()).await;
+    //
+    // Gated with the subsystem (`ADR-0084`). The report keeps its shape either way — the line is
+    // simply absent — because a `warp: unavailable` row in a build that has no WARP would describe
+    // the build rather than the machine, in the one command whose whole job is to describe the
+    // machine.
+    #[cfg(feature = "warp")]
+    let warp = format!(
+        "\nwarp: {}",
+        warp::doctor_line(paths, &cfg, &install_root()).await
+    );
+    #[cfg(not(feature = "warp"))]
+    let warp = String::new();
     println!(
-        "nekotui doctor\nversion: {}\nplatform: {}\nconfig: OK ({})\ndb: OK ({} groups)\ncurrent_group: {:?}\nsummary_query_plan: {:?}\nowner_lock: {}\ndaemon_discovery: {}\nsing-box: {}\nservice: {:?}\nwarp: {}",
+        "nekotui doctor\nversion: {}\nplatform: {}\nconfig: OK ({})\ndb: OK ({} groups)\ncurrent_group: {:?}\nsummary_query_plan: {:?}\nowner_lock: {}\ndaemon_discovery: {}\nsing-box: {}\nservice: {:?}{warp}",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         paths.config_file().display(),
@@ -493,7 +522,6 @@ async fn doctor(paths: &AppPaths, bundle: Option<PathBuf>) -> Result<()> {
             |s| format!("OK {}", s.version)
         ),
         service,
-        warp,
     );
     if let Some(path) = bundle {
         // Bootstrap 1.1 keeps the bundle deliberately metadata-only: no DB/specs/token/config body.

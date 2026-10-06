@@ -523,6 +523,10 @@ pub enum ModalState {
     /// first reason the channel is unavailable. The `s`/`t`/`u`/`d`/`x` actions inside it are the
     /// next slice; the window exists now so the `w` key has a place to explain itself when it
     /// refuses, which is the moment a user needs it most.
+    ///
+    /// Gated with the subsystem (`ADR-0084`): a modal variant no key can open and no arm can render
+    /// is dead state, and `ModalState` is matched exhaustively in `modal/mod.rs`.
+    #[cfg(feature = "warp")]
     Warp {
         body: String,
     },
@@ -651,6 +655,10 @@ pub struct UiState {
     /// Like `dns`, every value here arrives in an event or a deliberate read, never from a press: a
     /// `w` that only *asked* for a tunnel must not paint `Up`. The snapshot cannot hold a secret
     /// (rule §22.11), so it is safe to keep in the interface state.
+    ///
+    /// Gated with the subsystem (`ADR-0084`), field and default together: with the feature off there
+    /// is no `Event::WarpStateChanged` to fill it and no header indicator to read it.
+    #[cfg(feature = "warp")]
     pub warp: neko_domain::warp::WarpSnapshot,
     /// The zapret catalog, loaded lazily. Needed to pick a strategy for the `z` toggle, because that
     /// button has no selection of its own until the virtual group exists (§4.2).
@@ -725,6 +733,7 @@ impl UiState {
             runtime: b.status.runtime,
             zapret: ZapretEngineSnapshot::default(),
             dns: neko_domain::DnsSnapshot::default(),
+            #[cfg(feature = "warp")]
             warp: neko_domain::warp::WarpSnapshot::default(),
             zapret_catalog: neko_control::ZapretCatalog::default(),
             zapret_exits: None,
@@ -1518,6 +1527,11 @@ impl UiState {
     ///
     /// The one way `warp` changes, and it takes the backend's snapshot verbatim for the same reason
     /// [`Self::set_dns`] does: a TUI that adjusted it would be inventing the state it paints.
+    ///
+    /// Gated with the field it writes, and the three methods below with it (`ADR-0084`). They are one
+    /// unit: a setter with nothing to set, or a marker with no field to read, would be the three
+    /// compile errors the `cfg` prevents.
+    #[cfg(feature = "warp")]
     pub fn set_warp(&mut self, snapshot: neko_domain::warp::WarpSnapshot) {
         self.warp = snapshot;
     }
@@ -1526,6 +1540,7 @@ impl UiState {
     ///
     /// `Up` — not "a sidecar process exists". Rule §22.18 makes `Up` mean the process is alive **and**
     /// the last probe was `On|Plus`, so this predicate cannot report a tunnel that carries nothing.
+    #[cfg(feature = "warp")]
     #[must_use]
     pub fn warp_on(&self) -> bool {
         self.warp.phase == neko_domain::warp::WarpPhase::Up
@@ -1535,6 +1550,7 @@ impl UiState {
     ///
     /// The shape of the fact, not a colour: the marker is what tells a reader at a glance whether the
     /// channel is absent, idle, coming up, up, or down, and the render decides the colour.
+    #[cfg(feature = "warp")]
     #[must_use]
     pub fn warp_marker(&self) -> char {
         match self.warp.phase {

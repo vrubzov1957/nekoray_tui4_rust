@@ -526,6 +526,13 @@ fn run_blocking(
 }
 
 fn is_backend_action(action: Action) -> bool {
+    // The two WARP keys are the only members of this list that are `cfg`-gated, and an attribute
+    // cannot sit on one alternative of an or-pattern — so they are matched in their own statement
+    // ahead of the list, which keeps the list itself unconditional (`ADR-0084`).
+    #[cfg(feature = "warp")]
+    if matches!(action, Action::WarpToggle | Action::WarpWindow) {
+        return true;
+    }
     matches!(
         action,
         Action::SelectConnect
@@ -550,8 +557,6 @@ fn is_backend_action(action: Action) -> bool {
             | Action::Tun
             | Action::Zapret
             | Action::Dns
-            | Action::WarpToggle
-            | Action::WarpWindow
             | Action::Service
             | Action::Engine
             | Action::Autostart
@@ -586,6 +591,10 @@ fn zapret_no_selector_notice(state: &UiState) -> String {
 /// registered is `warp setup`; TOS is the confirmation; no engine is the release bundle or
 /// `NEKOTUI_USQUE`; unreachable is the network or `--via`. A single "WARP failed" would send every
 /// one of those users to the same place, which is the wrong place for three of them.
+///
+/// Gated with the four error codes it reads (`ADR-0084`): `ErrorCode::Warp*` does not exist without
+/// the feature, and a notice for a key that cannot be pressed is unreachable code by construction.
+#[cfg(feature = "warp")]
 fn warp_notice(error: &neko_domain::PublicError) -> String {
     use neko_domain::ErrorCode;
     match error.code {
@@ -612,6 +621,9 @@ fn warp_notice(error: &neko_domain::PublicError) -> String {
 ///
 /// Rendered to a string here rather than through a bespoke widget so the window's content is
 /// testable without a frame, which is the contract `ServerDetails` and `Info` also keep.
+///
+/// Gated with the window it renders and the modal variant that carries it (`ADR-0084`).
+#[cfg(feature = "warp")]
 fn warp_window_body(
     doctor: Option<&neko_control::WarpDoctor>,
     snapshot: &neko_domain::warp::WarpSnapshot,
@@ -1912,6 +1924,10 @@ fn perform_action(
                 request_plane(client, rt, state, pending, PlaneIntent::DnsEnable);
             }
         }
+        // Gated with the `Action` variants they handle and the client methods they call
+        // (`ADR-0084`). An arm for an `Action` that no key can produce would be unreachable, and the
+        // compiler says so — which is why the `cfg` belongs on the arm rather than on the body.
+        #[cfg(feature = "warp")]
         Action::WarpToggle => {
             // `w` reads the phase, it does not count presses (§7.3): the service's `toggle` is the
             // one place that decides ON from OFF, and this is a thin call into it. The refusal in
@@ -1940,6 +1956,7 @@ fn perform_action(
                 }
             }
         }
+        #[cfg(feature = "warp")]
         Action::WarpWindow => {
             // A read, then a modal: the window must be able to explain an unavailable channel, which
             // is exactly the state a user opens it in. Both reads are best-effort — the window still
@@ -3473,6 +3490,10 @@ fn apply_backend_event(
             state.set_dns(snapshot);
             UiInvalidation::Full
         }
+        // Gated with the `Event` variant it matches and the field it fills (`ADR-0084`). The
+        // `Event` enum's variant is `cfg`-gated in `neko-domain`, so this arm cannot be written
+        // without the feature — and this is the one place the header's indicator is fed.
+        #[cfg(feature = "warp")]
         Event::WarpStateChanged { snapshot } => {
             // The sidecar's own report, pushed rather than polled, exactly like the resolver's and the
             // engine's above: a sidecar that died, or a probe that started succeeding, is a change the

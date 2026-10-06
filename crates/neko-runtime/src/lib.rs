@@ -20,6 +20,14 @@ pub mod traffic;
 pub mod tun_helper;
 // The WARP subsystem's runtime half. Its own module because it is a separate subsystem with a
 // different job than every other one here: it holds secrets, and nothing else in this crate does.
+//
+// Behind the `warp` feature (`ADR-0084`). The subsystem is finished and tested; it is not surfaced,
+// because the live measurement in `docs/architecture/warp-w0-findings.md` §11 showed the tunnel
+// cannot bypass a DPI block whose egress is itself blocked. Everything the unconditional code needs
+// from it — the reserved port slot and the `AppPaths` helpers — lives outside this module on purpose
+// (see `ports::warp_port` and `neko_platform::paths`), so the feature gates the *subsystem* and not
+// the plumbing the rest of the crate is written against.
+#[cfg(feature = "warp")]
 pub mod warp;
 mod xray;
 pub mod zapret;

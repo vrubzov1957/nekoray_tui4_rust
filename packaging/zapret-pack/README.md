@@ -125,17 +125,25 @@ They are **additive** and there is **one source of truth per tier**:
 | | z1 | z2 |
 |---|---|---|
 | where the strategies come from | `fixtures/zapret/bat`, converted by the product | this pack, built by `xtask` |
-| how they are installed | `just zapret-ctr-setup` → `nekotui zapret import` | `nekotui zapret pack install` |
+| how they are installed | `zapret-ctr.sh import` → `nekotui zapret import` | `zapret-ctr.sh pack-install` → `nekotui zapret pack install` |
 | `source` column | `BatConvert` / the `.bat` file | `Pack { slug, pack_id, … }` |
 | group | `zapret` | `zapret` — the same one |
 
 The two paths write different rows and neither can affect the other: the pack reconciles by
 `provenance.slug` and touches only rows whose provenance is `Pack`; the importer's rows keep their ids.
 They share a group on purpose — the group is what a user browses, and what tells a z1 strategy from a z2
-one is its engine family and its badge, not which list it happens to live in. `zapret-ctr-setup` does
-**not** install the pack: it prepares the container exit and the z1 catalog, and the handbook puts the
-pack's install on first run of a new binary (§20.3), where the pack's own `lua.compat` can be checked
-against the Lua that binary was built with.
+one is its engine family and its badge, not which list it happens to live in.
+
+**The recipes compose both, and that is deliberate.** The two *script commands* are separate because the
+two tiers have separate sources of truth; the *recipes* a user runs are not, because "the strategies are
+missing" means both engines. So `just zapret-ctr-setup`, `just zapret-ctr-import` and
+`just zapret-ctr-import-app` each run `import` **and** `pack-install`, and `just zapret-ctr-pack-install`
+is the z2 half alone for when only it needs refreshing. A home prepared by `import` alone holds the
+Flowseal-z1 rows and none of the zapret2 ones — which is exactly the report this pairing fixes.
+
+The pack's own `lua.compat` is still checked against the Lua the binary was built with before anything
+is written (`neko-control::ZapretService::pack_install`), so the ordering the handbook's §20.3 first-run
+install describes is preserved whether the install is driven by a recipe or, later, by the binary.
 
 The z2-specific recipe is `zapret-ctr-build`, which fetches `nfqws2` and its `lua/` into the exit image;
 until that image exists there is nothing for a z2 strategy to run in, and `just zapret-ctr-doctor`

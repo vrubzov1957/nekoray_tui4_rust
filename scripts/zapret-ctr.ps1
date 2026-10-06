@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
     Bring up the zapret **container exit** ecosystem on Windows: doctor, repair, build, import,
-    dns-setup, status.
+    pack-install, dns-setup, status.
 
 .DESCRIPTION
     The Windows half of `scripts/zapret-ctr.sh`, and it exists because the container runtime is not the
@@ -10,12 +10,13 @@
     WSL2 distribution, and neither is reachable the way a Lima VM is. So this file does the same five
     things in the platform's own terms rather than pretending one script can drive both.
 
-    The commands are the POSIX script's, one for one: doctor, repair, build, import, dns-setup, status,
-    shell, nekotui (and help). The three that touch a **home** are `import`, `dns-setup` and `nekotui`:
-    `import` writes a home's catalog, `dns-setup` writes the resolver's seed config, and `nekotui` runs
-    the product in it. All three read `NEKOTUI_CTR_HOME` exactly as the POSIX script does — `package`,
-    `dev`, `ctr` or a directory — because a home named in one script and spelled in the other is how a
-    catalog ends up where nothing reads it.
+    The commands are the POSIX script's, one for one: doctor, repair, build, import, pack-install,
+    dns-setup, status, shell, nekotui (and help). The four that touch a **home** are `import`,
+    `pack-install`, `dns-setup` and `nekotui`: `import` writes a home's z1 catalog, `pack-install`
+    installs the vendored z2 pack into the same catalog, `dns-setup` writes the resolver's seed config,
+    and `nekotui` runs the product in it. All four read `NEKOTUI_CTR_HOME` exactly as the POSIX script
+    does — `package`, `dev`, `ctr` or a directory — because a home named in one script and spelled in
+    the other is how a catalog ends up where nothing reads it.
 
     `dns-setup` is the second ecosystem, and the one command here that needs **no carrier**: the DNS
     resolver terminates its own queries and answers from a published loopback port, so the L3
@@ -34,8 +35,9 @@
     `doctor` measures it rather than assuming it, exactly as the POSIX script does.
 
 .PARAMETER Command
-    One of: carrier, doctor, repair, build, import, dns-setup, status, shell, nekotui, help. Defaults to
-    `doctor`. `carrier` starts the native WSL2 `dockerd` every other command then talks to.
+    One of: carrier, doctor, repair, build, import, pack-install, dns-setup, status, shell, nekotui,
+    help. Defaults to `doctor`. `carrier` starts the native WSL2 `dockerd` every other command then
+    talks to.
 
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/zapret-ctr.ps1 doctor
@@ -1273,6 +1275,24 @@ function Invoke-Import {
     Invoke-Product -Arguments @('zapret', 'list')
 }
 
+# Install the **zapret2 pack** into the home `NEKOTUI_CTR_HOME` names — the same `cmd_pack_install` the
+# POSIX script runs, and the z2 half of "the strategies are in the group".
+#
+# `import` converts the z1 `.bat` corpus and this installs the vendored pack the binary carries
+# (`include_bytes!`, §20.2), because the two tiers have separate sources of truth. Both write rows into
+# the same `zapret` group and neither touches the other's rows: the pack reconciles by
+# `provenance.slug` and only ever writes rows whose provenance is `Pack` (§22.8).
+#
+# It is a step of the pipeline rather than a manual extra so that a prepared home holds both engines.
+# No network and no `--file`: the pack is inside the binary, so this works on a machine that has never
+# seen the upstream corpus. Idempotent — a second run reports `0 added, 0 replaced`.
+function Invoke-PackInstall {
+    Write-Home
+    Say "database $(Get-ProductPath db)"
+    Say ''
+    Invoke-Product -Arguments @('zapret', 'pack', 'install')
+}
+
 # A shell inside a running exit, for debugging. Not part of the normal flow: the exit has no agent and
 # no protocol, so there is nothing to talk to in there — only a rule, a resolver and a process.
 function Invoke-Shell {
@@ -1419,6 +1439,9 @@ switch ($Command.ToLowerInvariant()) {
     'repair' { $exit = Invoke-Repair }
     'build' { Invoke-Build }
     'import' { Invoke-Import; $exit = $LASTEXITCODE }
+    # The z2 half of the catalog: the vendored pack the binary carries, composed by the recipes with
+    # `import` so that a prepared home holds both engines' strategies rather than only the z1 corpus.
+    'pack-install' { Invoke-PackInstall; $exit = $LASTEXITCODE }
     # The second ecosystem, prepared and not activated — the same contract as the zapret half, and the
     # other half of `just net-ctr-setup`. `$LASTEXITCODE` rather than a return value because the
     # function lets the product's output through, exactly as `import` and `nekotui` do.
@@ -1430,6 +1453,6 @@ switch ($Command.ToLowerInvariant()) {
     { $_ -in @('export', 'up', 'down') } {
         Die "'$Command' is not this script's business any more: the product owns the exits. Run 'nekotui zapret exit up <strategy>' (or 'exit down --all')"
     }
-    default { Die "unknown command '$Command' (try: carrier, doctor, repair, build, import, dns-setup, status, shell, nekotui)" }
+    default { Die "unknown command '$Command' (try: carrier, doctor, repair, build, import, pack-install, dns-setup, status, shell, nekotui)" }
 }
 exit $exit

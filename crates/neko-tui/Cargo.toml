@@ -8,6 +8,14 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# The `w`/`W` keys, the `W` window, the header's indicator and the `warp` field of `UiState`
+# (`ADR-0084`). Off by default. This is the most visible half of the subsystem — the footer, the help
+# screen and the header all read the binding registry — so it is the half where "hidden" has to mean
+# "the key is not advertised and cannot be pressed", not merely "the call fails".
+warp = ["neko-api/warp", "neko-control/warp"]
+
 [dependencies]
 neko-domain = { path = "../neko-domain" }
 neko-api = { path = "../neko-api" }

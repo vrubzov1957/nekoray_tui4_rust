@@ -20,6 +20,12 @@
 //! it must not (see `zapret_slice`'s header for the same argument about the raw tier).
 //!
 //! No network: the scripted engine answers probes without one.
+//!
+//! Compiled only with the subsystem it exercises: `ADR-0084` puts `neko_control::warp` behind the
+//! `warp` feature, which is off by default, so this file is `cfg`-ed out of an ordinary
+//! `cargo test`.
+
+#![cfg(feature = "warp")]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

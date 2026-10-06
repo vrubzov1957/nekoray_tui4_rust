@@ -238,8 +238,25 @@ zapret-ctr-build:
 #
 # A real Flowseal checkout can be passed instead: `sh scripts/zapret-ctr.sh import <dir>`. Needs no
 # engine, no image and no carrier — importing writes a database and a catalog, never an engine.
+#
+# **Both engines.** The z1 `.bat` corpus and the vendored z2 pack have separate sources of truth, so
+# the two are two script commands, but a user asking for "the strategies" means both: this recipe runs
+# `import` and then `pack-install`. Running only the first is what left a home with the Flowseal-z1
+# rows and no zapret2 ones. The pack half is the `pack-install` recipe on its own when only it needs
+# refreshing.
 zapret-ctr-import home="package":
     NEKOTUI_CTR_HOME={{home}} {{ctr}} import
+    NEKOTUI_CTR_HOME={{home}} {{ctr}} pack-install
+
+# Install the vendored **zapret2 pack** into a home, and nothing else.
+#
+# The z2 half of the catalog: the pack `xtask zapret-pack` built and this binary carries
+# (`include_bytes!`, §20.2), reconciled into the same `zapret` group by `provenance.slug`. No network
+# and no `--file` — it works on a machine that has never seen the upstream corpus — and idempotent, so
+# it is safe to run on every setup and after every binary update. `zapret-ctr-import` composes it with
+# the z1 import; this is the recipe for when only the z2 half needs refreshing.
+zapret-ctr-pack-install home="package":
+    NEKOTUI_CTR_HOME={{home}} {{ctr}} pack-install
 
 # The old name for the default home: exactly `zapret-ctr-import package`.
 #
@@ -247,26 +264,34 @@ zapret-ctr-import home="package":
 # in older instructions, and because a rename would turn "the strategies are missing" into "the recipe
 # does not exist". Additive by construction — importing writes the strategy rows, the `zapret` group
 # and the asset catalog and touches no other table — so it is safe against an installation that
-# already holds servers. The **image** is a docker image and therefore global: `just zapret-ctr-build`
-# is what provides it, and nothing about it needs to live in the app's home.
+# already holds servers. It prepares **both** engines, like `zapret-ctr-import`, because this is the
+# recipe a packaged run is told to use and a packaged run needs the z2 rows too. The **image** is a
+# docker image and therefore global: `just zapret-ctr-build` is what provides it, and nothing about it
+# needs to live in the app's home.
 zapret-ctr-import-app:
     NEKOTUI_CTR_HOME=package {{ctr}} import
+    NEKOTUI_CTR_HOME=package {{ctr}} pack-install
 
 # One command from a fresh checkout to a usable container exit: check the carrier, build the image,
-# convert the corpus into a home's catalog, then report what the product makes of the result.
+# convert the corpus into a home's catalog, install the vendored pack into the same catalog, then
+# report what the product makes of the result.
 #
 # `home` is the same one `zapret-ctr-import` takes and defaults to the same `package`, so the two
 # recipes that prepare a machine agree about which run they are preparing: `just zapret-ctr-setup`
 # followed by `just run-package` is the packaged flow, and `just zapret-ctr-setup dev` followed by
 # `just dev` is the development one.
 #
-# Only the **import** step has a home. The carrier check, the build and the status report are about
-# the ecosystem, and a docker image is global to the daemon — so they run in the script's own default
-# home and are not repeated per home.
+# Only the **catalog** steps have a home — `import` (z1) and `pack-install` (z2). The carrier check,
+# the build and the status report are about the ecosystem, and a docker image is global to the daemon
+# — so they run in the script's own default home and are not repeated per home.
+#
+# Both catalog steps are here because "the strategies are in the group" means both engines: a home
+# prepared by `import` alone holds the Flowseal-z1 rows and none of the zapret2 ones.
 #
 # Idempotent at every step — the carrier check changes nothing, the build reuses a cached image when
-# the binaries are unchanged, and a re-import replaces the rows it already owns — so running it again
-# is how a machine is brought back after the carrier was restarted with different flags.
+# the binaries are unchanged, a re-import replaces the rows it already owns, and a re-installed pack
+# reports `0 added, 0 replaced` — so running it again is how a machine is brought back after the
+# carrier was restarted with different flags.
 #
 # It stops at "the ecosystem is ready". What runs on top of it is the product's decision, and the next
 # command is `just zapret-ctr-exit-up <strategy>`. On Windows it starts with `zapret-ctr-carrier`, so the
@@ -275,6 +300,7 @@ zapret-ctr-import-app:
 zapret-ctr-setup home="package": zapret-ctr-carrier zapret-ctr-doctor
     {{ctr}} build
     NEKOTUI_CTR_HOME={{home}} {{ctr}} import
+    NEKOTUI_CTR_HOME={{home}} {{ctr}} pack-install
     {{ctr}} status
 
 # Prepare the **DNS resolver's** ecosystem: the AdGuard Home image the resolver runs in, fetched by
@@ -442,8 +468,13 @@ test-zapret:
 # argv pinned token by token, a fake engine that reaches `Ready`, and the pid sweep. None of them
 # touches the network or creates a device on Cloudflare's service, so this is a unit recipe rather
 # than one of the opt-in family.
+#
+# `--features warp` is not optional here (ADR-0084): the subsystem is behind a default-off feature,
+# so without it the name filter below matches nothing and this recipe would report success after
+# running zero tests. The filter stays as well, because the feature enables a whole crate's worth of
+# tests and this recipe is about the subsystem's own.
 warp-check:
-    cargo test --workspace --locked warp
+    cargo test --workspace --locked --features warp warp
 
 # The **live** WARP measurement (handbook §18.3): registers a real device on Cloudflare with this
 # product's own `warp::register` and probes each transport through a real sidecar. Opt-in and never
@@ -451,8 +482,11 @@ warp-check:
 # two things an ordinary `cargo test` must not do. It reuses a device if one is already in the temp
 # directory, so re-running it does not pile up registrations; delete that directory to register
 # afresh. `NEKOTUI_USQUE` names the pinned engine; without it the release bundle's `bin/usque` is used.
+#
+# `--features warp` for the same reason as `warp-check`: the file itself is `#![cfg(feature = "warp")]`,
+# so a build without the feature compiles it to an empty binary and `--ignored` finds no tests.
 warp-live:
-    cargo test -p neko-runtime --locked --test warp_live -- --ignored --nocapture
+    cargo test -p neko-runtime --locked --features warp --test warp_live -- --ignored --nocapture
 
 # The release-side smokes, network-free: five fabricated platform bundles through the real archivist
 # and metadata script (which is where `bin/usque` is required), then the generated installer
@@ -507,6 +541,11 @@ verify-fast:
     cargo fmt --all -- --check
     cargo check --workspace --all-targets --locked
     cargo test --workspace --locked
+    # The WARP subsystem is behind a default-off feature (ADR-0084), so the run above does not
+    # compile it and CI's `--all-features` is the only other place it is exercised. A flag whose
+    # "on" configuration is never built locally is a flag that rots between releases, so the second
+    # run is part of the fast gate rather than a separate recipe nobody remembers.
+    cargo test --workspace --locked --features warp
     cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
 verify:

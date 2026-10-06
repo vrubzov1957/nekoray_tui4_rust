@@ -110,6 +110,7 @@ pub enum Event {
     ///
     /// A whole snapshot, and a type that cannot hold a secret (rule §22.11): the event crosses into
     /// the interface and, from W-4, into an API response, so what it carries is the property.
+    #[cfg(feature = "warp")]
     WarpStateChanged {
         snapshot: crate::warp::WarpSnapshot,
     },

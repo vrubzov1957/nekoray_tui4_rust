@@ -8,6 +8,13 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# The WARP subsystem's state row, its store operations and the `DbActor` messages that carry them
+# (`ADR-0084`). Off by default. The **migration** `0012_warp_state.sql` deliberately stays
+# unconditional: a database's schema must not depend on which features a binary was built with.
+warp = ["neko-domain/warp"]
+
 [dependencies]
 neko-domain = { path = "../neko-domain" }
 rusqlite.workspace = true

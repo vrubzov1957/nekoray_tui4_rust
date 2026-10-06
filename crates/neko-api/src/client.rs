@@ -5,15 +5,21 @@ use crate::wire::{
     TestScopeWire, UpdateGroup, UpdateServerText,
 };
 use futures_util::StreamExt;
-use neko_control::{AppService, WarpDoctor, WarpSetup};
+use neko_control::AppService;
 use neko_domain::{
     CatalogSnapshot, ConfigImportResult, DiagnosticsSnapshot, DnsSnapshot, Event, EventEnvelope,
     GroupId, GroupKind, GroupSummary, ImportApplyResult, ImportPreview, InfoSnapshot, OperationId,
     OperationSnapshot, Profile, ProfileId, PublicError, RuntimeFlowSummary, RuntimeSnapshot,
     ServerDetails, ServerId, ServiceAction, ServiceSnapshot, SourceKind, StatusSnapshot,
     SystemProxySnapshot, TestOrder, ZapretEngineSnapshot, ZapretStrategyId,
-    warp::{WarpProbeReport, WarpSnapshot},
 };
+// The WARP half of the client, imported separately from the two groups above because an attribute on
+// a nested `use`-tree item is not accepted by rustc — the whole statement has to carry the `cfg`
+// (`ADR-0084`).
+#[cfg(feature = "warp")]
+use neko_control::{WarpDoctor, WarpSetup};
+#[cfg(feature = "warp")]
+use neko_domain::warp::{WarpProbeReport, WarpSnapshot};
 use reqwest::Method;
 use serde::{Serialize, de::DeserializeOwned};
 use std::time::Duration;
@@ -825,8 +831,14 @@ impl Client {
     // The same shape the resolver's four use, and for the same reason: a deployment where the daemon
     // owns the runtime must be able to ask the daemon. The embedded arm is `AppService` directly, so
     // the CLI and a test take the same path as the TUI.
+    //
+    // Every method carries its own `cfg` (`ADR-0084`). The embedded arm is what forces it: with the
+    // feature off, `AppService` has no `warp_status` to call, so there is no arm to write and no
+    // remote arm worth keeping — a client that could still `POST /v1/warp/up` would be talking to a
+    // route the server no longer registers.
 
     /// The WARP snapshot (handbook §6.2). A live process fact, so it has its own route.
+    #[cfg(feature = "warp")]
     pub async fn warp_status(&self) -> Result<WarpSnapshot, PublicError> {
         match self {
             Self::Embedded(a) => Ok(a.warp_status()),
@@ -839,6 +851,7 @@ impl Client {
 
     /// Register a device and write `account.json`. `accept_tos` is the caller's confirmation and is
     /// always set on the wire; the CLI and the modal are where it is asked for (§11.4).
+    #[cfg(feature = "warp")]
     pub async fn warp_setup(&self, via: Option<&str>) -> Result<WarpSetup, PublicError> {
         match self {
             Self::Embedded(a) => a.warp_setup(via).await,
@@ -854,6 +867,7 @@ impl Client {
     }
 
     /// Bring the tunnel up, optionally naming a transport.
+    #[cfg(feature = "warp")]
     pub async fn warp_up(&self, variant: Option<&str>) -> Result<WarpSnapshot, PublicError> {
         match self {
             Self::Embedded(a) => a.warp_up(variant).await,
@@ -869,6 +883,7 @@ impl Client {
     }
 
     /// Take the tunnel down, restoring the Primary first (§7.3 OFF).
+    #[cfg(feature = "warp")]
     pub async fn warp_down(&self) -> Result<WarpSnapshot, PublicError> {
         match self {
             Self::Embedded(a) => a.warp_down().await,
@@ -880,6 +895,7 @@ impl Client {
     }
 
     /// The `w` key (§7.3): the union of `warp_up` and `warp_down`.
+    #[cfg(feature = "warp")]
     pub async fn warp_toggle(&self) -> Result<WarpSnapshot, PublicError> {
         match self {
             Self::Embedded(a) => a.warp_toggle().await,
@@ -891,6 +907,7 @@ impl Client {
     }
 
     /// Probe every variant (`warp test`).
+    #[cfg(feature = "warp")]
     pub async fn warp_test(&self) -> Result<Vec<WarpProbeReport>, PublicError> {
         match self {
             Self::Embedded(a) => a.warp_test().await,
@@ -902,6 +919,7 @@ impl Client {
     }
 
     /// What `nekotui warp doctor` reports: availability, or the first reason it is unavailable.
+    #[cfg(feature = "warp")]
     pub async fn warp_doctor(&self) -> Result<WarpDoctor, PublicError> {
         match self {
             Self::Embedded(a) => Ok(a.warp_doctor().await),
@@ -913,6 +931,7 @@ impl Client {
     }
 
     /// Forget the account. Does nothing when the Primary could not be restored (§11.2).
+    #[cfg(feature = "warp")]
     pub async fn warp_forget(&self) -> Result<WarpSnapshot, PublicError> {
         match self {
             Self::Embedded(a) => a.warp_forget().await,

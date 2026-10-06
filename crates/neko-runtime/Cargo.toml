@@ -8,6 +8,16 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# The WARP subsystem's runtime half (`ADR-0084`). Off by default: the subsystem is complete and
+# tested, but it does not help bypass a DPI block on a network whose egress is itself blocked
+# (`docs/architecture/warp-w0-findings.md` §11), so it is not part of a default build's surface.
+# `neko-control/warp` forwards to this. The `dep:` form is deliberate — it is what keeps `p256` out
+# of the default graph *and* what stops cargo from inventing an implicit `p256` feature that could
+# switch the dependency on without the subsystem.
+warp = ["neko-domain/warp", "dep:p256"]
+
 [dependencies]
 neko-domain = { path = "../neko-domain" }
 neko-platform = { path = "../neko-platform" }
@@ -29,12 +39,21 @@ bcrypt.workspace = true
 rand.workspace = true
 # The WARP account's MASQUE key pair. See the workspace manifest for why this feature set is what it
 # is and why `x25519-dalek` is not a dependency at all (`ADR-0078` decisions 2 and 3).
-p256.workspace = true
+#
+# Optional, and the only dependency here that is: `warp::register` is its sole user in the workspace,
+# so the `warp` feature is the one switch that can take this crate and the ~20 crates under it
+# (`elliptic-curve`, `primeorder`, `crypto-bigint`, `rfc6979`, …) out of a default build.
+p256 = { workspace = true, optional = true }
 # Base64 for the two DER encodings the account and the API exchange. Already in the workspace graph
 # (`bcrypt` pulls it), so naming it here adds no crate to `Cargo.lock`.
+#
+# Deliberately **not** optional even though only `warp` uses it in this crate: `neko-import` needs it
+# unconditionally and every binary here links `neko-import`, so an `optional = true` would change the
+# feature plumbing without taking a single crate out of the build.
 base64.workspace = true
 # For validating the `--via` proxy address before handing it to `reqwest`. Already in the workspace
 # graph (`neko-platform`, `neko-import`), so this names an existing crate rather than adding one.
+# Not optional for the same reason as `base64`: `neko-platform` requires it unconditionally.
 url.workspace = true
 
 [dev-dependencies]
@@ -46,4 +65,8 @@ neko-import = { path = "../neko-import" }
 # The WARP registration tests answer their own requests from a loopback server, which is what lets the
 # whole two-step protocol — failover, refusals, malformed bodies, redaction — be exercised without a
 # network and without creating a device on somebody else's service (`ADR-0078`).
+#
+# A dev-dependency cannot be optional, so this stays declared in every configuration; `tests/warp_live.rs`
+# carries `#![cfg(feature = "warp")]`, which is what keeps the file out of a default `cargo test`.
+# Nothing is lost: `neko-api` needs `axum` as an ordinary dependency, so the crate is built either way.
 axum.workspace = true

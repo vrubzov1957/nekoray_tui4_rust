@@ -24,6 +24,11 @@ pub use groups::user_groups;
 // because it is one of the four subsystems the interface drives; `TunnelEngine` and `PrimarySwitch`
 // are not re-exported, because they exist for `AppService`'s `impl` and for tests, and a caller that
 // needs them is a caller that has bypassed the service.
+//
+// Behind the `warp` feature (`ADR-0084`), and so is the `pub mod` below — a module that is compiled
+// out cannot be reached by path either, which is the point: an interface that still has a
+// `neko_control::warp` to import would be an interface that still offers WARP.
+#[cfg(feature = "warp")]
 pub use warp::{WarpDoctor, WarpEngineHandle, WarpService, WarpSetup};
 
 // The runtime facts the interface has to be able to state for itself. A TUN that captures the
@@ -33,6 +38,7 @@ pub use warp::{WarpDoctor, WarpEngineHandle, WarpService, WarpSetup};
 pub use neko_runtime::singbox::{BypassMechanism, is_in_force, mechanism};
 
 pub mod runtime_recovery;
+#[cfg(feature = "warp")]
 pub mod warp;
 pub mod zapret;
 

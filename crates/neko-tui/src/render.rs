@@ -1,5 +1,5 @@
 use crate::{
-    action::{Action, BINDINGS},
+    action::{Action, bindings},
     effects, layout, modal,
     state::{FlashSeverity, FocusPanel, GraphMode, UiState, ZapretControl},
     table, theme, traffic,
@@ -482,15 +482,22 @@ fn header_line(width: u16, state: &UiState) -> (Line<'static>, Color) {
     // The WARP indicator (handbook §14.2): the phase's marker, the transport while one is known, and
     // `PRIMARY` when the emergency channel holds the Primary. It never claims `Up` unless the last
     // probe was `On|Plus` — `warp_on`/`warp_marker` read the processed snapshot, not the process.
-    left.push_str(" | ");
-    left.push('w');
-    left.push(state.warp_marker());
-    if let Some(variant) = &state.warp.variant {
-        left.push(' ');
-        left.push_str(variant);
-    }
-    if state.warp.primary_held {
-        left.push_str(" PRIMARY");
+    //
+    // Gated with the subsystem (`ADR-0084`): `warp_marker` and the `warp` field do not exist without
+    // the feature, and an indicator drawn from an absent field would be a header segment claiming a
+    // state the build cannot observe.
+    #[cfg(feature = "warp")]
+    {
+        left.push_str(" | ");
+        left.push('w');
+        left.push(state.warp_marker());
+        if let Some(variant) = &state.warp.variant {
+            left.push(' ');
+            left.push_str(variant);
+        }
+        if state.warp.primary_held {
+            left.push_str(" PRIMARY");
+        }
     }
     let runtime_buttons = runtime_buttons(
         state.system_proxy_active(),
@@ -916,7 +923,7 @@ fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {
     );
     let version_width = unicode_width::UnicodeWidthStr::width(version.as_str());
     let left_budget = budget.saturating_sub(version_width.saturating_add(1));
-    for binding in BINDINGS.iter().filter(|b| b.footer) {
+    for binding in bindings().filter(|b| b.footer) {
         let key = format!("┤{}├", binding.key);
         let label = format!(" {}  ", binding.label);
         let width = unicode_width::UnicodeWidthStr::width(key.as_str())
@@ -958,7 +965,7 @@ fn button_line_from_registry(width: u16, state: &UiState, actions: &[Action]) ->
     let mut used = 0usize;
     let budget = usize::from(width);
     for action in actions {
-        let Some(binding) = BINDINGS.iter().find(|b| b.action == *action) else {
+        let Some(binding) = bindings().find(|b| b.action == *action) else {
             continue;
         };
         let key = format!("┤{}├", binding.key);

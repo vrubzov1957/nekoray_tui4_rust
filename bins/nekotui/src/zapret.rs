@@ -37,10 +37,14 @@ use neko_control::{
     ZapretPackPreview, ZapretService,
 };
 use neko_domain::{
-    ErrorCode, InstanceId, RawEngineKind, RuntimeOwner, ZapretEngineSnapshot, ZapretEngineStatus,
-    ZapretStrategySummary,
+    EngineFamily, ErrorCode, InstanceId, RawEngineKind, RuntimeOwner, ZapretEngineSnapshot,
+    ZapretEngineStatus, ZapretStrategySummary,
 };
 use neko_platform::{AppConfig, AppPaths, OwnerLock, owner_lock::OwnerKind};
+// The WARP engine's resolver, imported separately from the group below because an attribute on a
+// nested `use`-tree item is not accepted by rustc — the whole statement has to carry the `cfg`
+// (`ADR-0084`).
+#[cfg(feature = "warp")]
 use neko_runtime::warp::resolver::UsqueResolver;
 use neko_runtime::{
     RuntimeManager, SingBoxResolver, XrayResolver, ZapretEngineResolver, ZapretPlacement,
@@ -827,6 +831,25 @@ async fn print_catalog(service: &ZapretService) -> Result<()> {
         catalog.groups.len(),
         if catalog.groups.len() == 1 { "" } else { "s" }
     );
+    // The engine breakdown, and it is a line rather than a column because a catalog is usually
+    // single-engined: printing it always would put a `22 nfqws, 0 nfqws2` line under every list that
+    // has nothing to say. When both are present it is the answer to "where are the zapret2
+    // strategies" — the group holds them, and a list without this line cannot tell "missing" from
+    // "present and indistinguishable".
+    let zapret2 = catalog
+        .groups
+        .iter()
+        .flat_map(|group| &group.strategies)
+        .filter(|strategy| strategy.engine == EngineFamily::Nfqws2)
+        .count();
+    if zapret2 > 0 {
+        println!(
+            "         engines  {} nfqws (zapret 1) + {} nfqws2 (zapret2) — the pack half comes from \
+             `zapret-ctr-pack-install`",
+            catalog.strategy_count() - zapret2,
+            zapret2
+        );
+    }
     for group in &catalog.groups {
         println!("  group {:<24} {}", group.name, group.id);
         for strategy in &group.strategies {
@@ -864,9 +887,13 @@ fn print_strategy(strategy: &ZapretStrategySummary) {
     let outcome = strategy
         .last_test
         .map_or("untested", |outcome| outcome_name(outcome));
+    // The `1`/`2` badge is the same one the TUI draws in the strategy cell (§14.3), for the same
+    // reason: one group holds both engines, so a list that does not name the engine makes a zapret2
+    // strategy and a zapret one look alike.
     println!(
-        "  {marker} {:<32} {:<14} {:<10} {}",
-        truncate(&strategy.name, 32),
+        "  {marker} {} {:<31} {:<14} {:<10} {}",
+        strategy.engine.badge(),
+        truncate(&strategy.name, 31),
         tier_name(strategy.tier),
         outcome,
         strategy.id
@@ -962,6 +989,11 @@ fn session(
     .unwrap_or(None);
     // This subcommand still owns every runtime plane, so the WARP path is resolved here too — it
     // feeds the TUN rule's `process_path` and nothing else in this command.
+    //
+    // Gated with the subsystem (`ADR-0084`), with the `spawn` argument below. The `zapret` command
+    // never touches WARP itself; it resolves the path only because it happens to be the process that
+    // owns the runtime.
+    #[cfg(feature = "warp")]
     let usque = UsqueResolver {
         install_root: root.to_path_buf(),
         release_mode: false,
@@ -972,6 +1004,7 @@ fn session(
         paths.clone(),
         sing,
         xray,
+        #[cfg(feature = "warp")]
         usque,
         ZapretEngineResolver {
             install_root: root.to_path_buf(),

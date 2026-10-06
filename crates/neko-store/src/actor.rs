@@ -11,14 +11,16 @@ use crate::{
         DnsPersistedState, RuntimePersistedState, RuntimeSlotPersistedState,
         SystemProxyPersistedState,
     },
-    warp::WarpPersistedState,
-    warp::WarpRowEnsure,
     zapret::{
         ZAPRET_SUMMARY_COLUMNS, asset_kind_to_db, asset_source_to_db, clear_groups_to_db,
         engine_family_to_db, engine_status_to_db, engine_to_db, row_engine_state,
         row_zapret_summary, search_key as zapret_search_key, test_outcome_to_db, tier_to_db,
     },
 };
+// The WARP row's two types, imported separately from the group above because an attribute on a
+// nested `use`-tree item is not accepted by rustc — the whole statement has to carry the `cfg`.
+#[cfg(feature = "warp")]
+use crate::warp::{WarpPersistedState, WarpRowEnsure};
 use neko_domain::{
     AssetKind, AssetRef, AssetSource, DesiredRuntime, ErrorCode, GroupId, GroupKind, GroupSummary,
     Profile, ProfileId, ProfileMode, PublicError, RequiredBackend, RuleAction, RuleId,
@@ -277,18 +279,22 @@ enum DbMsg {
     /// `previous_primary` are a pair that must not be half-written: §7.3 п.4 is write-ahead, so a
     /// window between the two columns is a window in which Primary is the WARP row and there is
     /// nothing recorded to go back to.
+    #[cfg(feature = "warp")]
     LoadWarpState(Reply<WarpPersistedState>),
+    #[cfg(feature = "warp")]
     SaveWarpState {
         state: WarpPersistedState,
         reply: Reply<()>,
     },
     /// `forget`'s "clear the columns" step, as one statement that names every column.
+    #[cfg(feature = "warp")]
     WarpClearState {
         generation: u64,
         reply: Reply<()>,
     },
     /// Whether any of these ids is still a row — asked before restoring `previous_primary`, because
     /// the id in `warp_state` is deliberately not a foreign key (§8.2).
+    #[cfg(feature = "warp")]
     WarpRowSurvives {
         ids: Vec<ServerId>,
         reply: Reply<bool>,
@@ -298,6 +304,7 @@ enum DbMsg {
     /// A store operation rather than a service loop, so that the row's contract (loopback, the
     /// computed WARP port, SOCKS v5, no credentials) has exactly one owner. `ADR-0080` decision 4
     /// explains why the generic import path cannot do this job.
+    #[cfg(feature = "warp")]
     WarpEnsureRow {
         group_id: GroupId,
         expected_revision: u64,
@@ -999,6 +1006,7 @@ impl DbHandle {
     /// Never fails for a fresh installation: `0012` seeds the row, so the answer on a machine that
     /// has never run WARP is a struct of `None`s rather than a `NotFound` the caller has to treat as
     /// an ordinary state.
+    #[cfg(feature = "warp")]
     pub async fn load_warp_state(&self) -> Result<WarpPersistedState, PublicError> {
         let (tx, rx) = oneshot::channel();
         self.send(DbMsg::LoadWarpState(tx)).await?;
@@ -1006,6 +1014,7 @@ impl DbHandle {
     }
 
     /// Write the WARP state row, whole.
+    #[cfg(feature = "warp")]
     pub async fn save_warp_state(&self, state: WarpPersistedState) -> Result<(), PublicError> {
         let (tx, rx) = oneshot::channel();
         self.send(DbMsg::SaveWarpState { state, reply: tx }).await?;
@@ -1013,6 +1022,7 @@ impl DbHandle {
     }
 
     /// Clear every remembered WARP column, keeping the generation counter moving.
+    #[cfg(feature = "warp")]
     pub async fn clear_warp_state(&self, generation: u64) -> Result<(), PublicError> {
         let (tx, rx) = oneshot::channel();
         self.send(DbMsg::WarpClearState {
@@ -1029,6 +1039,7 @@ impl DbHandle {
     /// `warp_state` is not a foreign key on purpose (§8.2 — the user may delete the WARP row), so a
     /// stored id can name a server that no longer exists, and handing it to `connect_primary` would
     /// ask the runtime to apply a plan it cannot satisfy.
+    #[cfg(feature = "warp")]
     pub async fn warp_row_survives(&self, ids: Vec<ServerId>) -> Result<bool, PublicError> {
         let (tx, rx) = oneshot::channel();
         self.send(DbMsg::WarpRowSurvives { ids, reply: tx }).await?;
@@ -1040,6 +1051,7 @@ impl DbHandle {
     /// Idempotent by construction: the same call on a compliant row answers the same id with
     /// `created = false, repaired = false` and writes nothing, which is what makes "the next `up`
     /// heals a row the user deleted" (§11.3) the same operation as "the first `up` creates it".
+    #[cfg(feature = "warp")]
     pub async fn warp_ensure_row(
         &self,
         group_id: GroupId,
@@ -1516,16 +1528,21 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
         DbMsg::SaveDnsJournal { state, reply } => {
             send_reply(reply, save_dns_journal(conn, &state));
         }
+        #[cfg(feature = "warp")]
         DbMsg::LoadWarpState(reply) => send_reply(reply, crate::warp::load_warp_state(conn)),
+        #[cfg(feature = "warp")]
         DbMsg::SaveWarpState { state, reply } => {
             send_reply(reply, crate::warp::save_warp_state(conn, &state));
         }
+        #[cfg(feature = "warp")]
         DbMsg::WarpClearState { generation, reply } => {
             send_reply(reply, crate::warp::clear_warp_state(conn, generation));
         }
+        #[cfg(feature = "warp")]
         DbMsg::WarpRowSurvives { ids, reply } => {
             send_reply(reply, crate::warp::any_survives(conn, &ids));
         }
+        #[cfg(feature = "warp")]
         DbMsg::WarpEnsureRow {
             group_id,
             expected_revision,
