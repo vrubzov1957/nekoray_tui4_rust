@@ -27,4 +27,4 @@ pub use runtime_journal::{
 // are behind the `warp` feature (`ADR-0084`); the **migration** that creates the table is not, so a
 // database's schema never depends on which features a build was made with.
 #[cfg(feature = "warp")]
-pub use warp::{WarpPersistedState, WarpRowEnsure};
+pub use warp::{WarpPersistedState, WarpProfileDraft, WarpProfileRow, WarpRowEnsure};

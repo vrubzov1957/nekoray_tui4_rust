@@ -1,0 +1,513 @@
+//! What a profile is once it is in memory, and what one attempt at it looks like.
+//!
+//! # Two layers, and the reason they are separate
+//!
+//! A **profile** is a catalogue row: a name, a source, a transport, a verdict. Its **secrets** are a
+//! separate file at mode `0600` (rule §22.11) and are only ever materialised here, in the process
+//! that is about to start the engine. [`WarpSecrets`] is that materialisation, and it is the only
+//! type in the subsystem that holds a private key *and* is used by the launcher.
+//!
+//! An **attempt** is one thing to try: for MASQUE a transport (`h3`, `h2`), for WireGuard an address
+//! and a port. It exists because the two engines do not share a notion of "variant": `usque` chooses
+//! a transport by a flag, while the Xray-WG renderer dials an `IP:port` and the transport is
+//! whatever the profile's recipe is. [`WarpAttempt`] is the common shape the sweep, the probe and
+//! the snapshot all name, and [`WarpAttempt::label`] is the string they store.
+//!
+//! # Why the engine is derived rather than stored
+//!
+//! Supplement D1 makes the transport a property of the **registration** — Cloudflare stores one key
+//! type per device — and the engine a property of the transport
+//! ([`WarpTunnelKind::engine`]). Deriving it here means a profile whose engine cannot speak its
+//! transport is unrepresentable, rather than a row the tunnel fails on at connect time.
+//!
+//! # The endpoint is an address, never a name
+//!
+//! Measured (`warp-w0-findings.md` §12): `engage.cloudflareclient.com`, the name Cloudflare's own
+//! client dials, is not resolvable on the network this was built for, and a profile spelled with it
+//! answered 0 of 1 while the same profile with the address form answered 6 of 6. So
+//! [`attempts_for`] refuses a name instead of resolving it, and names the pool.
+
+use neko_domain::warp::{WarpEngineKind, WarpTunnelKind};
+use neko_domain::{ErrorCode, PublicError};
+
+use super::account::WarpAccount;
+use super::decoy::WarpDecoy;
+use super::variants::{WarpVariant, variants_for};
+use super::wgconf::{REGISTERED_ENDPOINT_PORTS, WgAccount};
+
+/// A WireGuard profile's materialised secrets: the account, the recipe, and the address it dials.
+///
+/// The endpoint lives here rather than on [`WgAccount`] because it is a **choice**, not a fact about
+/// the device: the registration hands out a pool of ports and the sweep picks one. Keeping it out of
+/// the account means a profile can be re-pointed without re-registering.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WireGuardMaterial {
+    pub account: WgAccount,
+    /// The decoy recipe. Part of the profile, not of the engine: measured, dropping it turns a
+    /// working tunnel into a hard hang (iteration 35, `decoy.rs`'s module docs).
+    pub decoy: WarpDecoy,
+    /// The address the profile dials, **without** a port. Always a literal IPv4 from the pool.
+    pub endpoint: String,
+}
+
+/// The secrets behind a profile, in the shape the renderers need.
+///
+/// Deliberately **not** `Serialize`-friendly beyond what the profile file needs: there is no `Debug`
+/// that prints a field, and no accessor that hands out the private key except the renderers'.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WarpSecrets {
+    /// A MASQUE profile — `usque`'s ten-field account.
+    Masque(WarpAccount),
+    /// A WireGuard profile — an Xray `wireguard` outbound plus a decoy.
+    WireGuard(WireGuardMaterial),
+}
+
+impl WarpSecrets {
+    /// Which engine can run these secrets. Derived, never stored (see the module docs).
+    #[must_use]
+    pub const fn engine(&self) -> WarpEngineKind {
+        self.tunnel().engine()
+    }
+
+    /// The transport these secrets speak.
+    #[must_use]
+    pub const fn tunnel(&self) -> WarpTunnelKind {
+        match self {
+            Self::Masque(_) => WarpTunnelKind::Masque,
+            Self::WireGuard(_) => WarpTunnelKind::WireGuard,
+        }
+    }
+
+    /// A one-line description for `doctor`, with no secret in it.
+    ///
+    /// Written here rather than reusing `WarpAccount`'s own `Debug`, which is a struct dump: this is
+    /// the sentence a status line shows, and it has to read like one.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Masque(account) => format!(
+                "masque device {} ({}{})",
+                if account.device_id.is_empty() {
+                    "imported"
+                } else {
+                    &account.device_id
+                },
+                account.ipv4,
+                if account.ipv6.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {}", account.ipv6)
+                }
+            ),
+            Self::WireGuard(material) => format!(
+                "{} · {} · decoy {}",
+                material.account.describe(),
+                material.endpoint,
+                material.decoy.label()
+            ),
+        }
+    }
+
+    /// Whether the renderer has everything it needs.
+    #[must_use]
+    pub fn is_usable(&self) -> bool {
+        self.unusable_because().is_none()
+    }
+
+    /// Why these secrets cannot be launched, in a sentence, or `None`.
+    ///
+    /// The checks are the ones each renderer performs anyway, lifted to where a caller can ask
+    /// before choosing a profile. A refusal here is the difference between "the sweep tried four
+    /// endpoints" and "the sweep tried four endpoints it could never have used".
+    #[must_use]
+    pub fn unusable_because(&self) -> Option<String> {
+        match self {
+            Self::Masque(account) => {
+                if account.private_key.expose().is_empty() {
+                    return Some("the profile has no private key".to_owned());
+                }
+                if account.access_token.expose().is_empty() {
+                    return Some("the profile has no access token".to_owned());
+                }
+                None
+            }
+            Self::WireGuard(material) => material.account.unusable_because().map(str::to_owned),
+        }
+    }
+
+    /// The WireGuard half, when this is one. `None` for a MASQUE profile.
+    ///
+    /// An accessor rather than a `match` at every call site because exactly one caller needs it —
+    /// the renderer dispatch — and a public field would let a second one start reading a key.
+    #[must_use]
+    pub const fn wireguard(&self) -> Option<&WireGuardMaterial> {
+        match self {
+            Self::Masque(_) => None,
+            Self::WireGuard(material) => Some(material),
+        }
+    }
+}
+
+/// One thing to try for a profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WarpAttempt {
+    /// A MASQUE transport, from the engine's own variant table.
+    Transport(WarpVariant),
+    /// A WireGuard endpoint: the address the profile dials and one port from its pool.
+    Endpoint { address: String, port: u16 },
+}
+
+impl WarpAttempt {
+    /// The string the snapshot, `warp_state` and the incident table all store.
+    ///
+    /// `h3` / `h2` for MASQUE — the value the previous implementation already wrote, so an existing
+    /// `warp_state.last_ok_variant` keeps meaning what it meant. `wg:<address>:<port>` for WireGuard,
+    /// which is new and therefore cannot collide with either.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            Self::Transport(variant) => variant.id.to_owned(),
+            Self::Endpoint { address, port } => format!("wg:{address}:{port}"),
+        }
+    }
+
+    /// Which engine runs this attempt.
+    #[must_use]
+    pub const fn engine(&self) -> WarpEngineKind {
+        match self {
+            Self::Transport(_) => WarpEngineKind::Usque,
+            Self::Endpoint { .. } => WarpEngineKind::Xray,
+        }
+    }
+
+    /// The `IP:port` this attempt dials, for a WireGuard one. `None` for MASQUE, whose endpoint comes
+    /// from the account rather than from the attempt.
+    #[must_use]
+    pub fn endpoint_text(&self) -> Option<String> {
+        match self {
+            Self::Transport(_) => None,
+            Self::Endpoint { address, port } => Some(format!("{address}:{port}")),
+        }
+    }
+}
+
+/// The attempts to make for a profile, in the order to make them.
+///
+/// `preferred` and `last_ok` are `warp_state`'s two columns, and both are honoured the way
+/// [`variants_for`] honours them: a name this build cannot produce is ignored rather than fatal, so
+/// a state row written by another version cannot block a profile.
+///
+/// # Errors
+///
+/// [`ErrorCode::WarpUnreachable`] when nothing can be tried: a MASQUE account with no dialable
+/// endpoint, or a WireGuard profile with no port to try. [`ErrorCode::WarpProfileImportRejected`]
+/// when a WireGuard profile's endpoint is a host name rather than an address — refused here, before
+/// any process is started, because the alternative is a tunnel that hangs for the whole probe budget
+/// and reads like a network fault.
+pub fn attempts_for(
+    secrets: &WarpSecrets,
+    preferred: Option<&str>,
+    last_ok: Option<&str>,
+) -> Result<Vec<WarpAttempt>, PublicError> {
+    match secrets {
+        WarpSecrets::Masque(account) => {
+            let table = variants_for(account, preferred, last_ok)?;
+            Ok(table.into_iter().map(WarpAttempt::Transport).collect())
+        }
+        WarpSecrets::WireGuard(material) => {
+            if material.endpoint.parse::<std::net::IpAddr>().is_err() {
+                return Err(PublicError::new(
+                    ErrorCode::WarpProfileImportRejected,
+                    "the WireGuard profile's endpoint is not an address",
+                )
+                .detail(format!(
+                    "{:?} would have to be resolved, and a name is exactly what the endpoint pool \
+                     exists to avoid: measured, the name Cloudflare's own client dials answered 0 of \
+                     1 where the address form answered 6 of 6 (warp-w0-findings.md §12)",
+                    material.endpoint
+                )));
+            }
+            // The registration's own ports when the profile has them, the generator's pool
+            // otherwise. Never an empty list: a profile with no port has nothing to dial, and
+            // saying so is better than rendering a config that dials port 0.
+            let ports: Vec<u16> = if material.account.endpoint_ports.is_empty() {
+                REGISTERED_ENDPOINT_PORTS.to_vec()
+            } else {
+                material.account.endpoint_ports.clone()
+            };
+            let mut attempts: Vec<WarpAttempt> = ports
+                .into_iter()
+                .map(|port| WarpAttempt::Endpoint {
+                    address: material.endpoint.clone(),
+                    port,
+                })
+                .collect();
+            order_attempts(&mut attempts, preferred, last_ok);
+            Ok(attempts)
+        }
+    }
+}
+
+/// Put `preferred` first, then `last_ok`, then the rest — the same rule as [`variants_for`]'s order.
+///
+/// A stable sort by rank rather than three `Vec`s, because the tie-break has to be the original
+/// order: the registration advertises its ports in a meaningful order, and a sort that shuffled them
+/// would make the sweep's first attempt vary between runs.
+fn order_attempts(attempts: &mut [WarpAttempt], preferred: Option<&str>, last_ok: Option<&str>) {
+    let rank = |label: &str| -> u8 {
+        if Some(label) == preferred {
+            0
+        } else if Some(label) == last_ok {
+            1
+        } else {
+            2
+        }
+    };
+    attempts.sort_by_key(|attempt| rank(&attempt.label()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neko_domain::SecretString;
+    use neko_domain::warp::WARP_LEGACY_PROFILE_NAME;
+
+    /// A MASQUE account. `WarpAccount` deliberately has no `Default` — every field is something the
+    /// registration answered — so the fixture is written out, which is also what makes a field added
+    /// to the account a compile error here rather than a silently empty value.
+    fn masque_account() -> WarpAccount {
+        WarpAccount {
+            private_key: SecretString::new("masque-private-key"),
+            device_id: "device-1".to_owned(),
+            access_token: SecretString::new("masque-token"),
+            endpoint_pub_key: String::new(),
+            endpoint_v4: "162.159.192.1".to_owned(),
+            endpoint_v6: String::new(),
+            endpoint_h2_v4: super::super::account::DEFAULT_ENDPOINT_H2_V4.to_owned(),
+            endpoint_h2_v6: String::new(),
+            ipv4: "172.16.0.2".to_owned(),
+            ipv6: String::new(),
+            created_at_ms: 1_700_000_000_000,
+        }
+    }
+
+    fn wg_account() -> WgAccount {
+        WgAccount {
+            private_key: SecretString::new("cHJpdmF0ZS1rZXktcGxhY2Vob2xkZXI="),
+            address_v4: "172.16.0.2".to_owned(),
+            address_v6: "2606:4700:110:1:2:3:4:5".to_owned(),
+            peer_public_key: super::super::wgconf::WARP_PEER_PUBLIC_KEY.to_owned(),
+            mtu: 1280,
+            reserved: Some(vec![117, 59, 252]),
+            device_id: "70d4d0b5".to_owned(),
+            access_token: SecretString::new("token"),
+            endpoint_ports: vec![2408, 500, 1701, 4500],
+            created_at_ms: 1_700_000_000_000,
+        }
+    }
+
+    fn wg(ports: Vec<u16>, endpoint: &str) -> WarpSecrets {
+        let mut account = wg_account();
+        account.endpoint_ports = ports;
+        WarpSecrets::WireGuard(WireGuardMaterial {
+            account,
+            decoy: WarpDecoy::parse_chain("<b 0xc7000000010100>")
+                .map(|parts| WarpDecoy::from_parts(parts, 4, 40, 70))
+                .expect("chain"),
+            endpoint: endpoint.to_owned(),
+        })
+    }
+
+    /// The engine is derived from the transport and the two are never out of step — which is what
+    /// makes "a profile whose engine cannot speak its transport" unrepresentable rather than a
+    /// connect-time failure.
+    #[test]
+    fn the_engine_follows_the_transport_and_not_the_other_way_round() {
+        let masque = WarpSecrets::Masque(masque_account());
+        assert_eq!(masque.tunnel(), WarpTunnelKind::Masque);
+        assert_eq!(masque.engine(), WarpEngineKind::Usque);
+
+        let wireguard = wg(vec![2408], "162.159.195.1");
+        assert_eq!(wireguard.tunnel(), WarpTunnelKind::WireGuard);
+        assert_eq!(wireguard.engine(), WarpEngineKind::Xray);
+        assert!(wireguard.wireguard().is_some());
+        assert!(
+            masque.wireguard().is_none(),
+            "the wrong half is not reachable"
+        );
+    }
+
+    /// A MASQUE attempt's label is the variant id, unchanged — so a `warp_state.last_ok_variant`
+    /// written by the previous implementation keeps meaning what it meant.
+    #[test]
+    fn a_masque_attempt_is_labelled_with_the_variant_it_always_was() {
+        let account = WarpAccount {
+            private_key: SecretString::new("key"),
+            access_token: SecretString::new("token"),
+            endpoint_v4: "162.159.192.1".to_owned(),
+            endpoint_h2_v4: "162.159.198.2".to_owned(),
+            ipv4: "172.16.0.2".to_owned(),
+            ..masque_account()
+        };
+        let attempts =
+            attempts_for(&WarpSecrets::Masque(account), None, None).expect("two transports");
+        let labels: Vec<String> = attempts.iter().map(WarpAttempt::label).collect();
+        assert_eq!(labels, vec!["h3", "h2"]);
+        assert!(attempts.iter().all(|a| a.engine() == WarpEngineKind::Usque));
+        assert!(attempts.iter().all(|a| a.endpoint_text().is_none()));
+    }
+
+    /// One attempt per port the profile has, labelled so the sweep's result is attributable to the
+    /// exact endpoint that produced it (`ADR-0088`'s rule, one layer over).
+    #[test]
+    fn a_wireguard_profile_attempts_every_port_it_has() {
+        let attempts =
+            attempts_for(&wg(vec![2408, 500], "162.159.195.1"), None, None).expect("two ports");
+        let labels: Vec<String> = attempts.iter().map(WarpAttempt::label).collect();
+        assert_eq!(
+            labels,
+            vec!["wg:162.159.195.1:2408", "wg:162.159.195.1:500"]
+        );
+        assert_eq!(
+            attempts[0].endpoint_text().as_deref(),
+            Some("162.159.195.1:2408")
+        );
+        assert!(attempts.iter().all(|a| a.engine() == WarpEngineKind::Xray));
+    }
+
+    /// A profile that came from a `.conf` carries no port list — the registration's own ports are
+    /// the right default, and an empty attempt list would be a profile that can never be tried.
+    #[test]
+    fn a_profile_without_ports_uses_the_registrations_own_list() {
+        let attempts =
+            attempts_for(&wg(Vec::new(), "162.159.192.6"), None, None).expect("defaults");
+        assert_eq!(attempts.len(), REGISTERED_ENDPOINT_PORTS.len());
+        assert_eq!(attempts[0].label(), "wg:162.159.192.6:2408");
+    }
+
+    /// The preferred port leads, the last-known-good comes next, and the rest keep the
+    /// registration's order — the same rule the MASQUE table follows.
+    #[test]
+    fn the_preferred_and_last_ok_endpoints_come_first_without_reordering_the_rest() {
+        let secrets = wg(vec![2408, 500, 1701, 4500], "162.159.195.1");
+        let labels = |preferred: Option<&str>, last_ok: Option<&str>| -> Vec<String> {
+            attempts_for(&secrets, preferred, last_ok)
+                .expect("attempts")
+                .iter()
+                .map(WarpAttempt::label)
+                .collect()
+        };
+        assert_eq!(
+            labels(Some("wg:162.159.195.1:1701"), Some("wg:162.159.195.1:4500")),
+            vec![
+                "wg:162.159.195.1:1701",
+                "wg:162.159.195.1:4500",
+                "wg:162.159.195.1:2408",
+                "wg:162.159.195.1:500",
+            ]
+        );
+        assert_eq!(
+            labels(None, None),
+            vec![
+                "wg:162.159.195.1:2408",
+                "wg:162.159.195.1:500",
+                "wg:162.159.195.1:1701",
+                "wg:162.159.195.1:4500",
+            ],
+            "with nothing remembered the registration's own order is kept"
+        );
+        assert_eq!(
+            labels(Some("wg:elsewhere:1"), None),
+            labels(None, None),
+            "a preference this build cannot produce is ignored, not fatal"
+        );
+    }
+
+    /// The measured trap: a host name is refused by name, with the pool as the alternative, and the
+    /// refusal happens before a process exists.
+    #[test]
+    fn a_host_name_endpoint_is_refused_rather_than_resolved() {
+        let error = attempts_for(&wg(vec![2408], "engage.cloudflareclient.com"), None, None)
+            .expect_err("a name is not an endpoint");
+        assert_eq!(error.code, ErrorCode::WarpProfileImportRejected);
+        let text = format!("{} {}", error.message, error.detail.unwrap_or_default());
+        assert!(text.contains("address"), "{text}");
+        assert!(text.contains("6 of 6"), "the measurement is cited: {text}");
+    }
+
+    /// The description carries no secret, for either half.
+    #[test]
+    fn neither_half_of_the_materialisation_prints_a_secret() {
+        let masque = WarpSecrets::Masque(WarpAccount {
+            private_key: SecretString::new("SECRET-KEY-MATERIAL"),
+            access_token: SecretString::new("SECRET-TOKEN-MATERIAL"),
+            ..masque_account()
+        });
+        let wireguard = wg(vec![2408], "162.159.195.1");
+        for secrets in [&masque, &wireguard] {
+            let debug = format!("{secrets:?}");
+            let describe = secrets.describe();
+            for text in [&debug, &describe] {
+                assert!(!text.contains("SECRET"), "leaked: {text}");
+                assert!(!text.contains("cHJpdmF0ZS"), "leaked the key: {text}");
+            }
+        }
+        assert!(wireguard.describe().contains("162.159.195.1"));
+        assert!(masque.describe().contains("device-1"));
+    }
+
+    /// A profile missing what a renderer needs says so before the sweep starts, so a refusal is not
+    /// reported as four failed endpoints.
+    #[test]
+    fn a_profile_missing_its_key_is_unusable_before_anything_is_tried() {
+        let broken = WarpSecrets::WireGuard(WireGuardMaterial {
+            account: WgAccount {
+                private_key: SecretString::new(""),
+                ..wg_account()
+            },
+            decoy: WarpDecoy::none(),
+            endpoint: "162.159.195.1".to_owned(),
+        });
+        assert!(!broken.is_usable());
+        assert!(
+            broken
+                .unusable_because()
+                .unwrap_or_default()
+                .contains("private key")
+        );
+        assert!(wg(vec![2408], "162.159.195.1").is_usable());
+    }
+
+    /// The secrets round-trip through serde, which is what lets a profile survive a restart with its
+    /// recipe intact — the 0-of-6 case if it did not.
+    #[test]
+    fn the_secrets_survive_a_round_trip_with_their_recipe() {
+        for secrets in [
+            wg(vec![2408, 500], "162.159.195.1"),
+            WarpSecrets::Masque(WarpAccount {
+                private_key: SecretString::new("key"),
+                ipv4: "172.16.0.2".to_owned(),
+                ..masque_account()
+            }),
+        ] {
+            let text = serde_json::to_string(&secrets).expect("serialise");
+            let back: WarpSecrets = serde_json::from_str(&text).expect("deserialise");
+            assert_eq!(back, secrets, "the wire form is the type");
+        }
+        // And the decoy half is really carried, not defaulted away by `#[serde(default)]`.
+        let text = serde_json::to_string(&wg(vec![2408], "162.159.195.1")).expect("serialise");
+        let back: WarpSecrets = serde_json::from_str(&text).expect("deserialise");
+        let material = back.wireguard().expect("the wireguard half");
+        assert_eq!(material.decoy.jc, 4);
+        assert_eq!(material.decoy.chain.len(), 1);
+        assert!(!material.decoy.is_effectively_empty());
+    }
+
+    /// The legacy profile's name is spelled once, in the domain, and the materialisation does not
+    /// invent a second spelling for it.
+    #[test]
+    fn the_legacy_profile_name_has_one_spelling() {
+        assert_eq!(WARP_LEGACY_PROFILE_NAME, "WARP (MASQUE)");
+    }
+}

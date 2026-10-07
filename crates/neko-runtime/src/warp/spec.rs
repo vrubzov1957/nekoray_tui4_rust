@@ -39,9 +39,11 @@
 //! §4 said it did not. It is not emitted here anyway — the default is the value the account was
 //! registered against, and passing it explicitly would put a second copy of the SNI in the code.
 
+use neko_domain::warp::WarpEngineKind;
 use neko_domain::{ErrorCode, PublicError};
 
 use super::account::WarpAccount;
+use super::profile::{WarpAttempt, WarpSecrets};
 use super::variants::{WarpTransport, WarpVariant};
 
 /// The file name `usque` defaults to, and therefore the one we pass explicitly.
@@ -52,14 +54,32 @@ use super::variants::{WarpTransport, WarpVariant};
 pub const DEFAULT_CONFIG_NAME: &str = "config.json";
 
 /// What a launch needs: the file's contents and the argument vector that points at it.
+///
+/// # Why the label and the engine are here
+///
+/// Supplement D7 splits the sidecar in two: a **renderer** turns a profile into a launch, and an
+/// **engine** runs one. The engine therefore may not know what a profile is — it takes this struct
+/// and spawns it. But the snapshot, the probe and the incident table all have to name the thing that
+/// was tried, and only the renderer knows whether that is `h3`, `h2` or `wg:162.159.195.1:2408`. So
+/// the name travels with the launch instead of being reconstructed by a caller that would have to
+/// know which renderer ran.
+///
+/// `engine` is here for the same reason and one more: the two engines are two different **binaries**
+/// (`xray` and `usque`), and the caller that resolves a path has to know which one this argv belongs
+/// to. Deriving it from `argv[0]` would be a stringly-typed guess about a binary's subcommand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WarpLaunch {
     /// The bytes to write to the sidecar config path.
     pub config_json: String,
-    /// The full argument vector **after** the binary name: `argv[0]` is the `usque` subcommand
-    /// (`socks`), not the engine's own path. The caller already chose the binary; stripping this
-    /// first token would run a subcommand's flags against the root command.
+    /// The full argument vector **after** the binary name: `argv[0]` is the engine's subcommand
+    /// (`socks` for `usque`, `run` for `xray`), not the engine's own path. The caller already chose
+    /// the binary; stripping this first token would run a subcommand's flags against the root
+    /// command.
     pub argv: Vec<String>,
+    /// What the snapshot calls this run — see the type docs.
+    pub label: String,
+    /// Which engine's binary this argv belongs to.
+    pub engine: WarpEngineKind,
 }
 
 /// Render the launch for `variant` on `port`.
@@ -157,7 +177,80 @@ pub fn render(
         // engine's default — see `usque socks --help` on the pinned binary.
         argv.push(String::from("--http2"));
     }
-    Ok(WarpLaunch { config_json, argv })
+    Ok(WarpLaunch {
+        config_json,
+        argv,
+        // The variant id, unchanged from what the previous implementation wrote, so an existing
+        // `warp_state.last_ok_variant` keeps meaning what it meant (`profile.rs`).
+        label: variant.id.to_owned(),
+        engine: WarpEngineKind::Usque,
+    })
+}
+
+/// Render `attempt` for `secrets` — the one place that decides which renderer runs.
+///
+/// # Errors
+///
+/// Whatever the chosen renderer returns, plus [`ErrorCode::InvalidArgument`] when the attempt and
+/// the secrets disagree about which engine runs them. That case is unreachable through
+/// [`super::profile::attempts_for`], which produces attempts *from* the secrets; it is checked rather
+/// than asserted because the alternative is handing a WireGuard endpoint to `usque` and reading the
+/// engine's own confused error three layers down.
+pub fn render_for(
+    secrets: &WarpSecrets,
+    attempt: &WarpAttempt,
+    port: u16,
+    config_path: &std::path::Path,
+) -> Result<WarpLaunch, PublicError> {
+    if attempt.engine() != secrets.engine() {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "the attempt and the profile are for different engines",
+        )
+        .detail(format!(
+            "the profile speaks {} and would run under {}, while this attempt is a {} one",
+            secrets.tunnel().as_str(),
+            secrets.engine().as_str(),
+            attempt.engine().as_str()
+        )));
+    }
+    match (secrets, attempt) {
+        (WarpSecrets::Masque(account), WarpAttempt::Transport(variant)) => {
+            render(account, variant, port, config_path)
+        }
+        (
+            WarpSecrets::WireGuard(material),
+            WarpAttempt::Endpoint {
+                address,
+                port: dial,
+            },
+        ) => {
+            // The renderer wants the whole `IP:port`; the attempt carries the two halves because its
+            // label has to name them. Joining happens here, which is the one place that has both.
+            let endpoint = format!("{address}:{dial}");
+            super::xray_wg::render(
+                &material.account,
+                &material.decoy,
+                &endpoint,
+                port,
+                config_path,
+            )
+            .map(|mut launch| {
+                // The renderer's own label is `wg:<address>:<port>`; the attempt's is the same
+                // string. Written from the attempt so the two cannot drift — a divergence would
+                // show up as a `last_ok_variant` no sweep can reproduce.
+                launch.label = attempt.label();
+                launch
+            })
+        }
+        // Unreachable: the engine check above already proved the pair agrees. A `match` rather than
+        // `unreachable!()` because a panic in a launcher is a crash the user cannot report.
+        _ => Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "the attempt does not match the profile's transport",
+        )
+        .detail("this is a defect in the renderer dispatch, not in the profile")),
+    }
 }
 
 /// Serialise the account into the ten-field document `usque` reads.
@@ -601,6 +694,8 @@ mod tests {
         let launch = WarpLaunch {
             config_json: "{}".to_owned(),
             argv: vec!["socks".to_owned()],
+            label: "h3".to_owned(),
+            engine: WarpEngineKind::Usque,
         };
         assert!(write_config(&dir.join("config.json"), &launch).is_err());
         assert!(!dir.join("config.json").exists());

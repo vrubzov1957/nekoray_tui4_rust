@@ -16,7 +16,7 @@ default = []
 # `neko-control/warp` forwards to this. The `dep:` form is deliberate — it is what keeps `p256` out
 # of the default graph *and* what stops cargo from inventing an implicit `p256` feature that could
 # switch the dependency on without the subsystem.
-warp = ["neko-domain/warp", "dep:p256"]
+warp = ["neko-domain/warp", "dep:p256", "dep:x25519-dalek"]
 
 [dependencies]
 neko-domain = { path = "../neko-domain" }
@@ -44,6 +44,9 @@ rand.workspace = true
 # so the `warp` feature is the one switch that can take this crate and the ~20 crates under it
 # (`elliptic-curve`, `primeorder`, `crypto-bigint`, `rfc6979`, …) out of a default build.
 p256 = { workspace = true, optional = true }
+# The WARP account's WireGuard key pair (`ADR-0101`). Optional and gated with the rest of the
+# subsystem for the same reason `p256` is: only `warp::register` uses it.
+x25519-dalek = { workspace = true, optional = true }
 # Base64 for the two DER encodings the account and the API exchange. Already in the workspace graph
 # (`bcrypt` pulls it), so naming it here adds no crate to `Cargo.lock`.
 #

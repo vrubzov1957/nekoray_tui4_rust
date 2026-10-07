@@ -169,6 +169,11 @@ async fn run(addr: SocketAddr) -> Result<()> {
                 install_root: install_root(),
                 release_mode: false,
             },
+            #[cfg(feature = "warp")]
+            warp_xray_resolver: XrayResolver {
+                install_root: install_root(),
+                release_mode: false,
+            },
             recover_runtime: true,
         },
         db,

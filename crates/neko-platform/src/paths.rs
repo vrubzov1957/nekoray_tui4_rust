@@ -340,6 +340,14 @@ impl AppPaths {
         self.data_dir.join("warp")
     }
 
+    /// The sidecar's log file name, shared with `neko-runtime::warp::engine::LOG_NAME`.
+    ///
+    /// Engine-neutral, and duplicated in the runtime crate rather than imported because
+    /// `neko-platform` does not depend on it. The two are pinned to each other by a test in
+    /// `neko-runtime::warp::engine`; see [`AppPaths::warp_sidecar_log_file`] for why the name is not
+    /// `usque.log`.
+    pub const WARP_SIDECAR_LOG_NAME: &str = "engine.log";
+
     /// The WARP account file itself, mode `0600`.
     ///
     /// The name `account.json` is usque's, because this file is not ours to read: `usque socks -c`
@@ -348,6 +356,27 @@ impl AppPaths {
     #[must_use]
     pub fn warp_account_file(&self) -> PathBuf {
         self.warp_data_dir().join("account.json")
+    }
+
+    /// The per-profile secrets directory: `<data_dir>/warp/profiles`.
+    ///
+    /// One file per catalogue row (`ADR-0100`), each mode `0600` like [`AppPaths::warp_account_file`]
+    /// and for the same reason: the directory is inside the owner-only `data_dir` tree, is never
+    /// copied by a database backup and never walked by an export. The legacy single `account.json`
+    /// stays where it is, because `usque` reads that exact path.
+    #[must_use]
+    pub fn warp_profiles_dir(&self) -> PathBuf {
+        self.warp_data_dir().join("profiles")
+    }
+
+    /// The secrets file for one profile: `<data_dir>/warp/profiles/<id>.json`, mode `0600`.
+    ///
+    /// `id` is the ULID the row carries, so the file name is also the row's key and the two cannot
+    /// drift. Nothing here validates the id — a store that wrote a row with an id this path could not
+    /// name is a defect the caller (the one that minted the id) prevents.
+    #[must_use]
+    pub fn warp_profile_file(&self, id: &str) -> PathBuf {
+        self.warp_profiles_dir().join(format!("{id}.json"))
     }
 
     /// Where the WARP sidecar's **transient** files live: the rendered `config.json`, the pid file and
@@ -389,9 +418,17 @@ impl AppPaths {
     /// Deliberately **not** the main journal: the engine can echo a token from a failed handshake,
     /// and the main journal is copied around by diagnostics and support bundles in a way this file is
     /// not. `neko-runtime::warp::engine` redacts every line on the way in (handbook §15.1).
+    ///
+    /// Named for the **sidecar**, not for an engine: which binary wrote it depends on the profile's
+    /// transport (`usque` for MASQUE, `xray` for WireGuard — `ADR-0099`). The name is a const here
+    /// and in `neko-runtime::warp::engine::LOG_NAME` rather than a string literal in both, because
+    /// the two paths must agree and a disagreement is a diagnostic that cannot find its log.
+    ///
+    /// Handbook §8.4 writes `<runtime_dir>/warp/usque.log`; the rename is a deliberate, recorded
+    /// deviation (iteration 35), for the reason above.
     #[must_use]
     pub fn warp_sidecar_log_file(&self) -> PathBuf {
-        self.warp_runtime_dir().join("usque.log")
+        self.warp_runtime_dir().join(Self::WARP_SIDECAR_LOG_NAME)
     }
 }
 

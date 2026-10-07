@@ -20,7 +20,7 @@ use crate::{
 // The WARP row's two types, imported separately from the group above because an attribute on a
 // nested `use`-tree item is not accepted by rustc — the whole statement has to carry the `cfg`.
 #[cfg(feature = "warp")]
-use crate::warp::{WarpPersistedState, WarpRowEnsure};
+use crate::warp::{WarpPersistedState, WarpProfileDraft, WarpProfileRow, WarpRowEnsure};
 use neko_domain::{
     AssetKind, AssetRef, AssetSource, DesiredRuntime, ErrorCode, GroupId, GroupKind, GroupSummary,
     Profile, ProfileId, ProfileMode, PublicError, RequiredBackend, RuleAction, RuleId,
@@ -311,6 +311,39 @@ enum DbMsg {
         expected_revision: u64,
         port: u16,
         reply: Reply<WarpRowEnsure>,
+    },
+    /// The whole profile catalogue, oldest first.
+    #[cfg(feature = "warp")]
+    WarpListProfiles(Reply<Vec<WarpProfileRow>>),
+    /// The profile `up` should use: the active one, or the only one.
+    #[cfg(feature = "warp")]
+    WarpActiveProfile(Reply<Option<WarpProfileRow>>),
+    /// Insert a profile, inactive.
+    #[cfg(feature = "warp")]
+    WarpAddProfile {
+        draft: WarpProfileDraft,
+        reply: Reply<()>,
+    },
+    /// Make one profile the active one, in a single transaction.
+    #[cfg(feature = "warp")]
+    WarpSetActiveProfile {
+        id: String,
+        reply: Reply<()>,
+    },
+    /// Record what a probe of a profile produced.
+    #[cfg(feature = "warp")]
+    WarpRecordProfileProbe {
+        id: String,
+        at_ms: i64,
+        verdict: String,
+        variant: Option<String>,
+        reply: Reply<()>,
+    },
+    /// Remove a profile's row. The secrets file is not this module's to delete.
+    #[cfg(feature = "warp")]
+    WarpRemoveProfile {
+        id: String,
+        reply: Reply<bool>,
     },
     ExplainSummaryQuery {
         group_id: GroupId,
@@ -1072,6 +1105,78 @@ impl DbHandle {
         recv(rx).await
     }
 
+    /// Every WARP profile, oldest first. An empty list is an ordinary state.
+    #[cfg(feature = "warp")]
+    pub async fn warp_list_profiles(&self) -> Result<Vec<WarpProfileRow>, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::WarpListProfiles(tx)).await?;
+        recv(rx).await
+    }
+
+    /// The profile `up` should use: the active one, or the only one.
+    #[cfg(feature = "warp")]
+    pub async fn warp_active_profile(&self) -> Result<Option<WarpProfileRow>, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::WarpActiveProfile(tx)).await?;
+        recv(rx).await
+    }
+
+    /// Add a profile, inactive. `Conflict` when the id is taken, which is how the legacy
+    /// materialisation stays idempotent.
+    #[cfg(feature = "warp")]
+    pub async fn warp_add_profile(&self, draft: WarpProfileDraft) -> Result<(), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::WarpAddProfile { draft, reply: tx })
+            .await?;
+        recv(rx).await
+    }
+
+    /// Make `id` the active profile. `WarpProfileNotFound` when it is not in the catalogue.
+    #[cfg(feature = "warp")]
+    pub async fn warp_set_active_profile(&self, id: &str) -> Result<(), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::WarpSetActiveProfile {
+            id: id.to_owned(),
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    /// Record what a probe of `id` produced. The remembered variant is written only when the verdict
+    /// is tunnelled (`ADR-0083`).
+    #[cfg(feature = "warp")]
+    pub async fn warp_record_profile_probe(
+        &self,
+        id: &str,
+        at_ms: i64,
+        verdict: &str,
+        variant: Option<&str>,
+    ) -> Result<(), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::WarpRecordProfileProbe {
+            id: id.to_owned(),
+            at_ms,
+            verdict: verdict.to_owned(),
+            variant: variant.map(ToOwned::to_owned),
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    /// Remove a profile's row, answering whether one was removed.
+    #[cfg(feature = "warp")]
+    pub async fn warp_remove_profile(&self, id: &str) -> Result<bool, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::WarpRemoveProfile {
+            id: id.to_owned(),
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
     pub async fn explain_summary_query(
         &self,
         group_id: GroupId,
@@ -1565,6 +1670,37 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
             reply,
             crate::warp::ensure_row(conn, group_id, expected_revision, port),
         ),
+        #[cfg(feature = "warp")]
+        DbMsg::WarpListProfiles(reply) => {
+            send_reply(reply, crate::warp::list_profiles(conn));
+        }
+        #[cfg(feature = "warp")]
+        DbMsg::WarpActiveProfile(reply) => {
+            send_reply(reply, crate::warp::active_profile(conn));
+        }
+        #[cfg(feature = "warp")]
+        DbMsg::WarpAddProfile { draft, reply } => {
+            send_reply(reply, crate::warp::add_profile(conn, &draft));
+        }
+        #[cfg(feature = "warp")]
+        DbMsg::WarpSetActiveProfile { id, reply } => {
+            send_reply(reply, crate::warp::set_active_profile(conn, &id));
+        }
+        #[cfg(feature = "warp")]
+        DbMsg::WarpRecordProfileProbe {
+            id,
+            at_ms,
+            verdict,
+            variant,
+            reply,
+        } => send_reply(
+            reply,
+            crate::warp::record_profile_probe(conn, &id, at_ms, &verdict, variant.as_deref()),
+        ),
+        #[cfg(feature = "warp")]
+        DbMsg::WarpRemoveProfile { id, reply } => {
+            send_reply(reply, crate::warp::remove_profile(conn, &id));
+        }
         DbMsg::ExplainSummaryQuery { group_id, reply } => {
             send_reply(reply, explain_summary_query(conn, group_id));
         }
@@ -4346,6 +4482,10 @@ fn zapret_save_engine_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The catalogue tests are gated with the subsystem (`ADR-0084`): without the feature there is no
+    // `warp` module to name, so the import carries the same `cfg` as the items that use it.
+    #[cfg(feature = "warp")]
+    use neko_domain::warp::{WarpProfileSource, WarpTunnelKind};
 
     fn test_stored_server(group_id: GroupId, port: u16) -> StoredServer {
         let draft = neko_domain::ServerDraft {
@@ -5924,6 +6064,263 @@ mod tests {
         );
 
         drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    // ───────────────────────────────────────────────────────────────────────
+    // The WARP profile catalogue (`0015_warp_profiles.sql`, supplement v2 D4)
+    // ───────────────────────────────────────────────────────────────────────
+
+    #[cfg(feature = "warp")]
+    fn warp_db(tag: &str) -> (DbHandle, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-warp-{tag}-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        (db, path)
+    }
+
+    #[cfg(feature = "warp")]
+    fn draft(id: &str, tunnel: WarpTunnelKind, name: &str) -> WarpProfileDraft {
+        WarpProfileDraft {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            source: WarpProfileSource::Generated,
+            tunnel,
+            endpoint: None,
+            decoy: None,
+            has_client_id: false,
+            third_party_key: false,
+            created_at_ms: 1_700_000_000_000,
+        }
+    }
+
+    /// The catalogue starts empty, which is an ordinary state and not an error: `warp_state` already
+    /// says "not registered", and a table with no rows has to read the same way.
+    #[cfg(feature = "warp")]
+    #[tokio::test]
+    async fn a_fresh_catalogue_has_no_profiles() {
+        let (db, path) = warp_db("empty");
+        assert!(db.warp_list_profiles().await.expect("list").is_empty());
+        assert!(
+            db.warp_active_profile().await.expect("active").is_none(),
+            "no profile means nothing to use"
+        );
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// A profile is added **inactive**: `add` is not `use`, and a profile that became active as a
+    /// side effect of an import would move the emergency channel without being asked.
+    #[cfg(feature = "warp")]
+    #[tokio::test]
+    async fn an_added_profile_is_inactive_and_the_catalogue_lists_it_oldest_first() {
+        let (db, path) = warp_db("add");
+        db.warp_add_profile(draft("wg-1", WarpTunnelKind::WireGuard, "WARP"))
+            .await
+            .expect("add");
+        let mut second = draft("wg-2", WarpTunnelKind::WireGuard, "WARP 2");
+        second.created_at_ms = 1_700_000_000_001;
+        db.warp_add_profile(second).await.expect("add");
+        db.warp_add_profile(draft("msq", WarpTunnelKind::Masque, "WARP (MASQUE)"))
+            .await
+            .expect("add");
+
+        let rows = db.warp_list_profiles().await.expect("list");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows[0].id, "wg-1",
+            "oldest first, ties broken by insertion order"
+        );
+        assert_eq!(rows[1].id, "msq");
+        assert_eq!(rows[2].id, "wg-2");
+        assert!(rows.iter().all(|row| !row.is_active));
+        // The engine is stored from the transport, never typed in by the caller.
+        assert_eq!(rows[0].engine, "xray");
+        assert_eq!(rows[0].transport, "wireguard");
+        let masque = rows.iter().find(|row| row.id == "msq").expect("the row");
+        assert_eq!(masque.engine, "usque");
+        assert_eq!(masque.transport, "masque");
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// The same id twice is a `Conflict`, and it is how the legacy materialisation is idempotent: it
+    /// tries the fixed id on every launch and ignores this answer.
+    #[cfg(feature = "warp")]
+    #[tokio::test]
+    async fn adding_the_same_id_twice_is_a_conflict_and_changes_nothing() {
+        let (db, path) = warp_db("conflict");
+        db.warp_add_profile(draft("legacy-masque", WarpTunnelKind::Masque, "WARP"))
+            .await
+            .expect("first add");
+        let error = db
+            .warp_add_profile(draft("legacy-masque", WarpTunnelKind::Masque, "WARP again"))
+            .await
+            .expect_err("the id is taken");
+        assert_eq!(error.code, ErrorCode::Conflict);
+        let rows = db.warp_list_profiles().await.expect("list");
+        assert_eq!(rows.len(), 1, "the second add wrote nothing");
+        assert_eq!(rows[0].name, "WARP", "and did not overwrite the name");
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Activating is exclusive, and the row that loses is still in the catalogue — a profile the user
+    /// has to be able to switch back to is not a profile to delete.
+    #[cfg(feature = "warp")]
+    #[tokio::test]
+    async fn activating_one_profile_deactivates_the_other() {
+        let (db, path) = warp_db("active");
+        db.warp_add_profile(draft("a", WarpTunnelKind::WireGuard, "A"))
+            .await
+            .expect("add a");
+        db.warp_add_profile(draft("b", WarpTunnelKind::WireGuard, "B"))
+            .await
+            .expect("add b");
+        db.warp_set_active_profile("b").await.expect("activate b");
+        assert_eq!(
+            db.warp_active_profile()
+                .await
+                .expect("active")
+                .map(|r| r.id),
+            Some("b".to_owned())
+        );
+        db.warp_set_active_profile("a").await.expect("activate a");
+        let rows = db.warp_list_profiles().await.expect("list");
+        assert_eq!(rows.len(), 2, "activating does not remove the loser");
+        let active: Vec<&str> = rows
+            .iter()
+            .filter(|row| row.is_active)
+            .map(|row| row.id.as_str())
+            .collect();
+        assert_eq!(active, vec!["a"], "exactly one is active");
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// A machine carried over from the previous version has one profile and nothing marked active.
+    /// `up` must still find it, or the upgrade looks like a regression.
+    #[cfg(feature = "warp")]
+    #[tokio::test]
+    async fn the_only_profile_is_the_active_one_even_with_nothing_marked() {
+        let (db, path) = warp_db("lone");
+        db.warp_add_profile(draft(
+            "legacy-masque",
+            WarpTunnelKind::Masque,
+            "WARP (MASQUE)",
+        ))
+        .await
+        .expect("add");
+        assert_eq!(
+            db.warp_active_profile()
+                .await
+                .expect("active")
+                .map(|r| r.id),
+            Some("legacy-masque".to_owned()),
+            "an unmarked single profile is unambiguous"
+        );
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Activating an id that is not there is `WarpProfileNotFound`, and it names the id — "the profile
+    /// you asked for does not exist" and "the catalogue is empty" are different answers.
+    #[cfg(feature = "warp")]
+    #[tokio::test]
+    async fn activating_an_unknown_profile_is_a_named_refusal() {
+        let (db, path) = warp_db("unknown");
+        let error = db
+            .warp_set_active_profile("nope")
+            .await
+            .expect_err("not in the catalogue");
+        assert_eq!(error.code, ErrorCode::WarpProfileNotFound);
+        assert!(
+            error.detail.as_deref().unwrap_or_default().contains("nope"),
+            "the id is named: {:?}",
+            error.detail
+        );
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// `ADR-0083`'s rule, one table over: the remembered variant is written **only** by a verdict that
+    /// tunnelled. A sweep that starts from a remembered-broken variant tries the known failure first.
+    #[cfg(feature = "warp")]
+    #[tokio::test]
+    async fn a_verdict_that_did_not_tunnel_does_not_become_a_remembered_variant() {
+        let (db, path) = warp_db("probe");
+        db.warp_add_profile(draft("wg", WarpTunnelKind::WireGuard, "WARP"))
+            .await
+            .expect("add");
+        db.warp_record_profile_probe("wg", 1000, "off", Some("wg:1.1.1.1:500"))
+            .await
+            .expect("record");
+        let row = db.warp_list_profiles().await.expect("list").remove(0);
+        assert_eq!(row.verdict.as_deref(), Some("off"));
+        assert_eq!(
+            row.last_ok_variant, None,
+            "`off` is not a remembered success"
+        );
+        assert_eq!(row.last_ok_at_ms, None);
+
+        db.warp_record_profile_probe("wg", 2000, "on", Some("wg:1.1.1.1:2408"))
+            .await
+            .expect("record");
+        let row = db.warp_list_profiles().await.expect("list").remove(0);
+        assert_eq!(row.verdict.as_deref(), Some("on"));
+        assert_eq!(row.last_ok_variant.as_deref(), Some("wg:1.1.1.1:2408"));
+        assert_eq!(row.last_ok_at_ms, Some(2000));
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Removing answers whether a row went, so a caller can tell "removed" from "was never here"
+    /// without a second read.
+    #[cfg(feature = "warp")]
+    #[tokio::test]
+    async fn removing_answers_whether_a_row_was_actually_deleted() {
+        let (db, path) = warp_db("remove");
+        db.warp_add_profile(draft("wg", WarpTunnelKind::WireGuard, "WARP"))
+            .await
+            .expect("add");
+        assert!(db.warp_remove_profile("wg").await.expect("remove"));
+        assert!(!db.warp_remove_profile("wg").await.expect("remove again"));
+        assert!(db.warp_list_profiles().await.expect("list").is_empty());
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// The pair (transport, engine) is checked by the database, so a row the launcher could never
+    /// start cannot be written at all. This is the test that keeps the `CHECK` in `0015` honest —
+    /// and it is written through the raw path because the typed `WarpProfileDraft` derives the
+    /// engine and therefore cannot express the wrong pair.
+    #[cfg(feature = "warp")]
+    #[test]
+    #[cfg(feature = "warp")]
+    fn a_row_whose_engine_cannot_speak_its_transport_is_refused_by_the_database() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-warp-check-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let conn = rusqlite::Connection::open(&path).expect("open");
+        crate::migrations::migrate(&conn).expect("migrate");
+        for (transport, engine) in [("masque", "xray"), ("wireguard", "usque")] {
+            let error = conn
+                .execute(
+                    "INSERT INTO warp_profiles(id,name,source,transport,engine,created_at_ms,\
+                     is_active,updated_at) VALUES('bad','bad','generated',?1,?2,1,0,1)",
+                    rusqlite::params![transport, engine],
+                )
+                .expect_err("the pair cannot be written");
+            let text = error.to_string();
+            assert!(
+                text.contains("CHECK"),
+                "{transport}+{engine} must be refused by the schema, got {text}"
+            );
+        }
+        drop(conn);
         let _ = std::fs::remove_file(path);
     }
 }

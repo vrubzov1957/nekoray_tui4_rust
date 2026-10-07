@@ -757,3 +757,53 @@ worth running, because it decides whether the emergency channel has a use at all
   imported profile is unusable. Worth a test before the migration in R1 lands. (Handbook **§11.4**'s TOS
   gate — not §11.4 of this document, which is the "what WARP is for" section above.)
 * **R1 is unaffected** and still correct: the config stays by reference, outside SQLite.
+
+---
+
+## 12. Iteration 35 — WG-0: the WireGuard path works, and §11's conclusion was too broad
+
+§9–§11 measured **MASQUE** (`usque`). §11 concluded «WARP cannot route around a block on the path to its
+own endpoint» and `ADR-0084` left the subsystem default-off. That conclusion was drawn from one protocol.
+Iteration 35 measured a second one, on the same machine, same day, same egress.
+
+**Method.** `dist/darwin-arm64/bin/xray` (Xray 26.3.27, the pin already shipped) with a `wireguard`
+outbound, a SOCKS inbound on loopback, and `streamSettings.finalmask.udp[noise]`; the probe is
+`https://www.cloudflare.com/cdn-cgi/trace` through `socks5h://127.0.0.1:<port>`. The registration used the
+API host the pinned client does *not* know (`api.devices.cloudflare.com`), with a real X25519 key and no
+PATCH.
+
+**Results (masked ⇒ tunnelled; mask removed ⇒ hard hang).**
+
+| config | mask | k/n | time |
+|---|---|---|---|
+| `XrayWARP_11.json` + `noKernelTun` | `dialerProxy`+`freedom.noises` | 8/8 `warp=on` | 0.30–0.42 s |
+| the same, mask removed | — | 0/8 | hang at 10.02 s (the budget) |
+| our `finalmask` render of `WARP4501618.conf` | `finalmask` | 8/8 | 0.21–0.36 s |
+| `finalmask` with an empty noise list | — | 0/8 | hang |
+| generated WG profile (real X25519), endpoint `162.159.192.3:2408` | decoy + Jc | 3/3 | — |
+| the same profile, mask removed | — | 0/3 | — |
+
+**Five measured facts that the code now depends on.**
+
+1. **`finalmask` is the carrier.** A bare WireGuard profile hangs for the entire probe budget; the decoy
+   recipe turns it into 0.2–0.4 s. This is a fingerprint of a drop, not slowness.
+2. **The recipe is both halves.** The `I` chain *and* `Jc × rand(Jmin–Jmax)`. Neither alone was reliable
+   (I1 alone: 0/6; `rand 40–70` alone: 0/6; together: 6/6).
+3. **`finalmask.packet` is base64**, not the hex the handbook draws. Hex is rejected with
+   `illegal base64 data at input byte 184`.
+4. **`noKernelTun: true` is mandatory.** Without it the WireGuard outbound tries to own routing table
+   `10230`, which the product's own Xray already holds (`ADR-0015`).
+5. **The endpoint is an address.** `engage.cloudflareclient.com` is blocked on this network; the same
+   profile spelled with the name answered 0 of 1 where the address form answered 6 of 6. A host name must
+   never be dialled or resolved.
+
+The registration answer was captured as a golden fixture: the WireGuard response is **unwrapped** (the
+device is at the root), `config.client_id` is 4 base64 chars = 3 bytes (`reserved`),
+`config.interface.addresses` is an object, `endpoint.v4` carries a placeholder port of `0`, and the real
+ports are in `endpoint.ports`. The full run and the commands are in
+`docs/working/nekotui-rs-iteration-35-working.md` §4/§9; the decisions are `ADR-0099`–`ADR-0102`.
+
+**§11 stands, narrowed.** WARP's *own* endpoint block is real for MASQUE on this network. It is **not** a
+block on the WireGuard path, which is a different protocol to a different endpoint shape. The subsystem is
+no longer default-off for that reason (the feature gate itself is unchanged in code and left as the next
+iteration's call; see the report).

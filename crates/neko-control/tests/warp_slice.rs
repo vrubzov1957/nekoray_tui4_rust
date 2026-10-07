@@ -37,6 +37,7 @@ use neko_control::warp::{
 use neko_domain::warp::{WarpPhase, WarpProbeReport, WarpSnapshot, WarpVerdict};
 use neko_domain::{ErrorCode, PublicError, ServerId};
 use neko_platform::{AppConfig, AppPaths};
+use neko_runtime::XrayResolver;
 use neko_runtime::warp::resolver::UsqueResolver;
 use neko_store::DbHandle;
 
@@ -313,11 +314,7 @@ impl TempRoot {
             self.db.clone(),
             engine,
             None,
-            UsqueResolver {
-                install_root: self.root.join("install"),
-                release_mode: false,
-            },
-            base_config(),
+            &base_config(),
         )
     }
 
@@ -332,11 +329,19 @@ impl TempRoot {
             accounts: neko_runtime::warp::account::AccountStore::new(
                 self.paths.warp_account_file(),
             ),
+            profiles: neko_runtime::warp::ProfileStore::new(self.paths.warp_profiles_dir()),
             paths: self.paths.clone(),
             port: neko_domain::ports::warp_port(cfg.socks_port),
             db: self.db.clone(),
             runtime: None,
             resolver: UsqueResolver {
+                install_root: self.root.join("install"),
+                release_mode: false,
+            },
+            // Pointed at the same empty install root as the MASQUE one: this test never starts a
+            // sidecar, and a resolver that *could* find a binary would make "the engine is not
+            // installed" untestable.
+            xray: XrayResolver {
                 install_root: self.root.join("install"),
                 release_mode: false,
             },
@@ -347,11 +352,7 @@ impl TempRoot {
             self.db.clone(),
             Arc::new(handle.clone()),
             Some(handle.clone()),
-            UsqueResolver {
-                install_root: self.root.join("install"),
-                release_mode: false,
-            },
-            base_config(),
+            &base_config(),
         );
         (service, handle)
     }
@@ -1140,4 +1141,117 @@ async fn the_doctor_does_not_call_a_failed_channel_available() {
          wrong variant"
     );
     assert_eq!(doctor.probes[0].verdict, WarpVerdict::Off);
+}
+
+// ── the catalogue (`ADR-0100`) ──────────────────────────────────────────────────────────────────
+
+/// A WARP `wg-quick` file: the WARP peer key, the WARP tunnel address, an endpoint, no obfuscation
+/// parameters (the defaults `S=0`, `H=1..4` are what a WARP server accepts). The private key is a
+/// placeholder — the parser checks its *presence*, not its curve — so no real secret is committed.
+const WARP_CONF: &str = "[Interface]\nPrivateKey = <placeholder>\nAddress = 172.16.0.2/32\nMTU = 1280\n\n[Peer]\nPublicKey = bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=\nAllowedIPs = 0.0.0.0/0\nEndpoint = 162.159.195.1:2408\n";
+
+/// A file whose peer is **not** WARP's: it must be refused by name, not imported as a profile that
+/// can never connect.
+const NOT_WARP_CONF: &str = "[Interface]\nPrivateKey = <placeholder>\nAddress = 172.16.0.2/32\n\n[Peer]\nPublicKey = aGVsbG8td29ybGQtcGxhY2Vob2xkZXItbm90LWtleQ=\nAllowedIPs = 0.0.0.0/0\nEndpoint = 1.2.3.4:51820\n";
+
+/// An imported profile is listed, selectable, and removable with its secrets file.
+#[tokio::test]
+async fn an_imported_profile_is_listed_selectable_and_removable() {
+    let root = TempRoot::new("profile-crud");
+    let engine = ScriptedEngine::up_ok();
+    let service = root.service(Arc::clone(&engine) as Arc<dyn TunnelEngine>);
+
+    let first_file = root.root.join("first.conf");
+    std::fs::write(&first_file, WARP_CONF).expect("write");
+    let second_file = root.root.join("second.conf");
+    std::fs::write(&second_file, WARP_CONF).expect("write");
+
+    let first = service
+        .profile_add_import(&first_file)
+        .await
+        .expect("import 1");
+    let second = service
+        .profile_add_import(&second_file)
+        .await
+        .expect("import 2");
+    let listed = service.profile_list().await.expect("list");
+    assert_eq!(listed.len(), 2, "both rows are in the catalogue");
+    assert!(listed.iter().any(|p| p.id == first.id));
+    assert!(listed.iter().any(|p| p.id == second.id));
+    let row = listed.iter().find(|p| p.id == first.id).expect("first");
+    assert_eq!(row.endpoint.as_deref(), Some("162.159.195.1"));
+    assert_eq!(row.label(), "wireguard · xray · 162.159.195.1 · quic");
+
+    // Selecting is a database fact, and removing the **active** profile is refused.
+    service.profile_use(&first.id).await.expect("use first");
+    // The active id lives in the database; the scripted engine does not compose it into a snapshot,
+    // so the assertion reads the row the service wrote.
+    let active = root
+        .db
+        .warp_active_profile()
+        .await
+        .expect("read active")
+        .expect("one is active");
+    assert_eq!(active.id, first.id);
+    let refused = service
+        .profile_remove(&first.id)
+        .await
+        .expect_err("active profile");
+    assert_eq!(refused.code, ErrorCode::Conflict);
+
+    // Switching away lets it go, secrets file included.
+    service.profile_use(&second.id).await.expect("use second");
+    let secrets = root.paths.warp_profile_file(&first.id);
+    assert!(secrets.is_file(), "the secrets file was written");
+    service
+        .profile_remove(&first.id)
+        .await
+        .expect("remove first");
+    assert!(
+        !secrets.exists(),
+        "the secrets file is removed with the row"
+    );
+    let listed = service.profile_list().await.expect("list");
+    assert!(listed.iter().all(|p| p.id != first.id));
+}
+
+/// A non-WARP file is refused with the classification error, and nothing is written.
+#[tokio::test]
+async fn an_import_that_is_not_warp_creates_nothing() {
+    let root = TempRoot::new("profile-reject");
+    let engine = ScriptedEngine::up_ok();
+    let service = root.service(Arc::clone(&engine) as Arc<dyn TunnelEngine>);
+    let file = root.root.join("other.conf");
+    std::fs::write(&file, NOT_WARP_CONF).expect("write");
+
+    let error = service
+        .profile_add_import(&file)
+        .await
+        .expect_err("refused");
+    assert_eq!(error.code, ErrorCode::WarpProfileImportRejected);
+    assert!(
+        service.profile_list().await.expect("list").is_empty(),
+        "a refused import leaves the catalogue untouched"
+    );
+}
+
+/// A machine carrying the legacy `account.json` sees it as a catalogue row, so `up` and `profile`
+/// agree about what can run (`ADR-0100`).
+#[tokio::test]
+async fn the_legacy_account_is_materialised_into_the_catalogue() {
+    let root = TempRoot::new("profile-legacy");
+    root.write_account();
+    let (service, _handle) = root.service_with_actor();
+    let listed = service.profile_list().await.expect("list");
+    assert!(
+        listed
+            .iter()
+            .any(|profile| profile.id == neko_domain::warp::WARP_LEGACY_PROFILE_ID),
+        "account.json becomes a profile: {listed:?}"
+    );
+    assert_eq!(
+        listed[0].tunnel,
+        neko_domain::warp::WarpTunnelKind::Masque,
+        "the legacy registration was MASQUE"
+    );
 }

@@ -34,7 +34,9 @@ use neko_domain::warp::WarpVerdict;
 use neko_runtime::warp::account::AccountStore;
 use neko_runtime::warp::engine::{RunningWarp, WarpRuntimePaths};
 use neko_runtime::warp::probe::probe;
+use neko_runtime::warp::profile::{WarpAttempt, WarpSecrets};
 use neko_runtime::warp::register::{RegisterOptions, register};
+use neko_runtime::warp::spec::render_for;
 use neko_runtime::warp::variants::{WarpTransport, WarpVariant};
 use tokio_util::sync::CancellationToken;
 
@@ -161,19 +163,15 @@ async fn register_a_device_and_measure_every_transport() {
         let port = 20_996 + u16::try_from(index).unwrap_or(0);
         let paths = WarpRuntimePaths::under(dir.join(id));
         let cancellation = CancellationToken::new();
-        let running = match RunningWarp::start(
-            &binary,
-            &account,
-            &variant,
+        let launch = match render_for(
+            &WarpSecrets::Masque(account.clone()),
+            &WarpAttempt::Transport(variant),
             port,
-            paths,
-            cancellation.clone(),
-        )
-        .await
-        {
-            Ok(running) => running,
+            &paths.config,
+        ) {
+            Ok(launch) => launch,
             Err(error) => {
-                println!("{id}: sidecar did not start: {}", error.message);
+                println!("{id}: the launch could not be rendered: {}", error.message);
                 measurements.push((
                     id,
                     Attempt::DidNotStart {
@@ -183,6 +181,20 @@ async fn register_a_device_and_measure_every_transport() {
                 continue;
             }
         };
+        let running =
+            match RunningWarp::start(&binary, &launch, port, paths, cancellation.clone()).await {
+                Ok(running) => running,
+                Err(error) => {
+                    println!("{id}: sidecar did not start: {}", error.message);
+                    measurements.push((
+                        id,
+                        Attempt::DidNotStart {
+                            message: error.message,
+                        },
+                    ));
+                    continue;
+                }
+            };
         let socks = format!("127.0.0.1:{port}")
             .parse()
             .expect("a socket address");

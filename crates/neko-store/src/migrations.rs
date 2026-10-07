@@ -18,10 +18,11 @@ const MIGRATION_11: &str = include_str!("../migrations/0011_zapret_engine_family
 const MIGRATION_12: &str = include_str!("../migrations/0012_warp_state.sql");
 const MIGRATION_13: &str = include_str!("../migrations/0013_zapret_partial_groups.sql");
 const MIGRATION_14: &str = include_str!("../migrations/0014_zapret_outcome_vocabulary.sql");
+const MIGRATION_15: &str = include_str!("../migrations/0015_warp_profiles.sql");
 /// A **repair**, not a schema step — see the block in [`migrate`] and the file's own header for why
 /// it lives outside `migrations/`.
 const REPAIR_9: &str = include_str!("../repairs/0009_zapret_last_strategy_restored.sql");
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 14;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 15;
 
 pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
@@ -306,6 +307,27 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         let restored = conn.execute_batch("PRAGMA foreign_keys = ON;");
         outcome?;
         restored?;
+    }
+    if current < 15 {
+        // `0015` is `CREATE TABLE IF NOT EXISTS` plus two indexes — the additive shape, like `0010`
+        // and `0012`, and for the same reason it needs none of `0004`'s care: nothing is dropped,
+        // nothing is rebuilt, and nothing references the new table. There is no seed row: an empty
+        // catalogue is a true and ordinary state, and a machine that has never added a profile has no
+        // profile — which is exactly what `warp_state` already says through `registered_at` being
+        // NULL. The legacy `account.json` is materialised into a row **in code**, lazily, because it
+        // is idempotent by name and because a row created here could not hold the secrets file that
+        // makes the row usable.
+        //
+        // The table is created whether or not this build has the `warp` feature (`ADR-0084`), the way
+        // `0012` is: three binaries share one database, and a schema that depended on a build flag
+        // would make "what version is this database" depend on which binary last opened it.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_15)?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(15, ?1)",
+            [now_ms()],
+        )?;
+        tx.commit()?;
     }
     ensure_seed_data(conn)?;
     Ok(())

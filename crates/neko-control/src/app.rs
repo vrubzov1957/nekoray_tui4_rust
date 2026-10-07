@@ -161,6 +161,14 @@ pub struct AppServiceConfig {
     /// is the cost of not shipping a resolver for a subsystem that is compiled out.
     #[cfg(feature = "warp")]
     pub warp_resolver: UsqueResolver,
+    /// How `xray` is found — the **WireGuard** engine (`ADR-0099`).
+    ///
+    /// The same shape as `warp_resolver` and for the same reason, but it is a separate field because
+    /// the two are different binaries: WARP's WireGuard path rides the Xray that already ships with
+    /// the product, and a resolver that answered "which engine do I start" from one search would
+    /// make the WireGuard profile depend on `usque` being installed.
+    #[cfg(feature = "warp")]
+    pub warp_xray_resolver: neko_runtime::XrayResolver,
 }
 
 #[derive(Clone)]
@@ -214,11 +222,13 @@ impl AppService {
         #[cfg(feature = "warp")]
         let warp = WarpEngineHandle::spawn(WarpEngineContext {
             accounts: AccountStore::new(cfg.paths.warp_account_file()),
+            profiles: neko_runtime::warp::ProfileStore::new(cfg.paths.warp_profiles_dir()),
             paths: cfg.paths.clone(),
             port: neko_domain::ports::warp_port(cfg.app_config.socks_port),
             db: db.clone(),
             runtime: Some(runtime.clone()),
             resolver: cfg.warp_resolver.clone(),
+            xray: cfg.warp_xray_resolver.clone(),
             cfg: cfg.app_config.clone(),
         });
         let this = Self {
@@ -4154,8 +4164,7 @@ impl AppService {
             self.inner.db.clone(),
             Arc::new(self.inner.warp.clone()),
             Some(self.inner.warp.clone()),
-            self.inner.cfg.warp_resolver.clone(),
-            self.inner.cfg.app_config.clone(),
+            &self.inner.cfg.app_config,
         )
     }
 

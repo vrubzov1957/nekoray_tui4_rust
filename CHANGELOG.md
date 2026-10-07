@@ -1,5 +1,50 @@
 # Changelog
 
+## Unreleased — iteration 35
+
+- **WARP is alive again, over WireGuard through the already-bundled Xray** (`ADR-0099`, `ADR-0101`,
+  `ADR-0102`). The maintainer reported that we had «блоуируется провайдером dpi туннель, не верно
+  устаналиваем» and that the WARP configs «вообще работают на нашей сети и просто мы не так используем».
+  WG-0 measured both halves of that: the MASQUE path (`usque`) does not tunnel on the target network,
+  while Xray 26.3.27 with a WireGuard outbound and `streamSettings.finalmask.udp[noise]` reaches
+  `warp=on` in 8 of 8 and 6 of 6 attempts — but **only** with the decoy recipe (0 of 8 without it, at a
+  hard 10 s hang), and only with `noKernelTun: true` (the product's own Xray owns routing table 10230).
+  `finalmask.packet` is base64, not the hex the handbook shows.
+
+  - **Two axes that were conflated are now separate.** A profile's **transport** (`WireGuard`/`Masque`) is
+    fixed by its Cloudflare registration; its **engine** is derived from the transport
+    (`WireGuard → xray`, `Masque → usque`), never stored independently, so a profile whose engine cannot
+    speak its transport is unrepresentable (`ADR-0099`). `WarpSecrets::{Masque, WireGuard}` is what a
+    renderer materialises, and `WarpEngineContext` resolves both binaries.
+
+  - **A WireGuard registration keeps its own X25519 key** (`ADR-0101`). Unlike the MASQUE device — where
+    `ADR-0078` could substitute random bytes because the key was never used as a scalar — a WireGuard
+    device's key **is** the scalar, so `register_wg` generates a real `StaticSecret` (new dependency
+    `x25519-dalek`, gated with the subsystem), sends its public half, and stores the private half. It also
+    parses the measured root-shaped answer: `config.interface.addresses` is an object, `endpoint.v4`
+    carries a placeholder port of `0`, the real ports are in `endpoint.ports`, and `endpoint.host`
+    (`engage.cloudflareclient.com`) is read only to be reported as replaced.
+
+  - **The catalogue is a real thing** (`ADR-0100`): `warp_profiles` (migration `0015`), one `0600` secrets
+    file per profile at `<data_dir>/warp/profiles/<id>.json`, a `GroupRef::Warp` virtual group (like
+    `Zapret`), a hidden `GroupKind::Warp` partition for the one loopback SOCKS row, and a lazy, idempotent
+    materialisation of the legacy `account.json` into a `WARP (MASQUE)` profile. `nekotui warp profile`
+    (`add`, `import`, `list`, `use`, `remove`, `test`) manages it locally; a `wg-quick`/`AmneziaWG` `.conf`
+    imports as a
+    WARP profile (peer-key classification, refusal otherwise), and an import with no decoy gets the
+    built-in QUIC recipe so it can actually tunnel. No profile secret reaches SQLite, a backup, an export,
+    an event or an API response.
+
+  - **`noKernelTun` is mandatory and the endpoint is a literal.** The renderer refuses a host name before a
+    process exists, and the pid file is per role, so the WARP Xray is distinguishable from the product's
+    own by pid rather than by process name (`ADR-0102`, `ADR-0088`).
+
+  - **Still outstanding — the TUI Warp virtual group and its top button** (a `warp` button next to
+    `zapret`, with `w`, that reveals a second virtual group at the start of the group list like `Zapret`),
+    the `AppService`/`Client` profile surface it needs, the HTTP `/v1/warp/profiles*` routes, and the
+    opt-in `sing-box-extended` engine (`ADR-0103`, deferred). This is a dedicated-iteration-sized change
+    and is deliberately left whole; see `docs/iteration_reports/nekotui-rs-iteration-35-report.md` §6/§8.
+
 ## Unreleased — iteration 34
 
 - **The sweep never stops on a strategy, a refusal is a verdict with the engine's own reason, and a

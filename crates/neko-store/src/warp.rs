@@ -28,7 +28,8 @@ use crate::catalog::StoredServer;
 use crate::migrations::now_ms;
 use neko_domain::{
     Endpoint, ErrorCode, GroupId, PublicError, RuntimeCompatibility, ServerDraft, ServerId,
-    ServerSpec, SocksSpec, SocksVersion, SourceKind, SourceMeta, warp::WARP_ROW_NAME,
+    ServerSpec, SocksSpec, SocksVersion, SourceKind, SourceMeta,
+    warp::{WARP_ROW_NAME, WarpProfileSource, WarpTunnelKind},
 };
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
@@ -375,6 +376,230 @@ pub(crate) fn clear_warp_state(conn: &Connection, generation: u64) -> Result<(),
     )
     .map_err(db_error)?;
     Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// The profile catalogue (`0015_warp_profiles.sql`; supplement v2 D4, `ADR-0100`)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// One `warp_profiles` row.
+///
+/// Deliberately **not** [`WarpProfileSummary`]: that type is what the interface shows and it carries
+/// the domain's own enums, while this one is what SQLite holds — the same discipline
+/// [`WarpPersistedState`] follows for `warp_state`. The conversion between them is one function, in
+/// one direction, so a column that cannot be represented in the domain fails at the read rather
+/// than becoming a silently defaulted field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarpProfileRow {
+    pub id: String,
+    pub name: String,
+    pub source: String,
+    pub transport: String,
+    pub engine: String,
+    pub endpoint: Option<String>,
+    pub decoy: Option<String>,
+    pub has_client_id: bool,
+    pub third_party_key: bool,
+    pub created_at_ms: i64,
+    pub last_ok_at_ms: Option<i64>,
+    pub last_ok_variant: Option<String>,
+    pub verdict: Option<String>,
+    pub is_active: bool,
+}
+
+const PROFILE_COLUMNS: &str = "id,name,source,transport,engine,endpoint,decoy,has_client_id,\
+     third_party_key,created_at_ms,last_ok_at_ms,last_ok_variant,verdict,is_active";
+
+/// What `add` writes. Every field the row needs and none the row derives.
+///
+/// `id` is supplied by the caller rather than generated here, because the legacy `account.json`
+/// materialises into a row with a **fixed** id (`WARP_LEGACY_PROFILE_ID`) and the migration is
+/// idempotent by it. A store that minted ids would make "is this the legacy profile" unanswerable.
+#[derive(Debug, Clone)]
+pub struct WarpProfileDraft {
+    pub id: String,
+    pub name: String,
+    pub source: WarpProfileSource,
+    pub tunnel: WarpTunnelKind,
+    pub endpoint: Option<String>,
+    pub decoy: Option<String>,
+    pub has_client_id: bool,
+    pub third_party_key: bool,
+    pub created_at_ms: i64,
+}
+
+/// Read every profile, oldest first — the order the catalogue lists them in.
+///
+/// Ties on `created_at_ms` are broken by insertion order (`rowid`), not by id. Ids are UUID v7 and
+/// normally sort chronologically, but a row adopted from an import or a fixture can carry any id at
+/// all, and a list that reordered two same-instant rows by an opaque string would make the catalogue
+/// visibly shuffle between reads.
+pub(crate) fn list_profiles(conn: &Connection) -> Result<Vec<WarpProfileRow>, PublicError> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {PROFILE_COLUMNS} FROM warp_profiles ORDER BY created_at_ms, rowid"
+        ))
+        .map_err(db_error)?;
+    let rows = stmt
+        .query_map([], read_profile)
+        .map_err(db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_error)?;
+    Ok(rows)
+}
+
+/// Read one profile by id. `Ok(None)` when there is no such row.
+pub(crate) fn profile_by_id(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<WarpProfileRow>, PublicError> {
+    conn.query_row(
+        &format!("SELECT {PROFILE_COLUMNS} FROM warp_profiles WHERE id=?1"),
+        params![id],
+        read_profile,
+    )
+    .optional()
+    .map_err(db_error)
+}
+
+/// The profile `up` should use: the active one, or the only one.
+///
+/// The fallback to "the only one" is what makes the legacy machine work before anything has ever been
+/// marked active: a machine that carried `account.json` into this version has one profile and no
+/// `is_active`, and refusing to start until the user picks one would look like a regression.
+pub(crate) fn active_profile(conn: &Connection) -> Result<Option<WarpProfileRow>, PublicError> {
+    let mut all = list_profiles(conn)?;
+    Ok(all
+        .iter()
+        .find(|row| row.is_active)
+        .cloned()
+        .or_else(|| (all.len() == 1).then(|| all.remove(0))))
+}
+
+fn read_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<WarpProfileRow> {
+    Ok(WarpProfileRow {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        source: row.get(2)?,
+        transport: row.get(3)?,
+        engine: row.get(4)?,
+        endpoint: row.get(5)?,
+        decoy: row.get(6)?,
+        has_client_id: row.get::<_, i64>(7)? != 0,
+        third_party_key: row.get::<_, i64>(8)? != 0,
+        created_at_ms: row.get(9)?,
+        last_ok_at_ms: row.get(10)?,
+        last_ok_variant: row.get(11)?,
+        verdict: row.get(12)?,
+        is_active: row.get::<_, i64>(13)? != 0,
+    })
+}
+
+/// Insert a profile, inactive.
+///
+/// Inactive on purpose: `add` is not `use`. A profile that became active as a side effect of being
+/// added would move the emergency channel the moment the user imported a file, which is the kind of
+/// thing `w` must never do without being asked.
+///
+/// # Errors
+///
+/// [`ErrorCode::Conflict`] when the id is taken — which is how the legacy materialisation is
+/// idempotent: it tries to add the same id on every launch and ignores this error.
+pub(crate) fn add_profile(conn: &Connection, draft: &WarpProfileDraft) -> Result<(), PublicError> {
+    if profile_by_id(conn, &draft.id)?.is_some() {
+        return Err(PublicError::new(
+            ErrorCode::Conflict,
+            "a WARP profile with this id already exists",
+        )
+        .detail(format!("id {:?}", draft.id)));
+    }
+    conn.execute(
+        "INSERT INTO warp_profiles(id,name,source,transport,engine,endpoint,decoy,has_client_id,\
+         third_party_key,created_at_ms,is_active,updated_at) \
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,?10)",
+        params![
+            draft.id,
+            draft.name,
+            draft.source.as_str(),
+            draft.tunnel.as_str(),
+            draft.tunnel.engine().as_str(),
+            draft.endpoint,
+            draft.decoy,
+            i64::from(draft.has_client_id),
+            i64::from(draft.third_party_key),
+            draft.created_at_ms,
+        ],
+    )
+    .map_err(db_error)?;
+    Ok(())
+}
+
+/// Make `id` the active profile and deactivate the rest, in one transaction.
+///
+/// One transaction because the intermediate states are all lies: two active profiles is a state the
+/// partial unique index forbids anyway, and zero active profiles between two statements would be a
+/// window in which `up` answers "no profile" for a machine that has one.
+///
+/// # Errors
+///
+/// [`ErrorCode::WarpProfileNotFound`] when there is no such profile — the one answer that names the
+/// id, because "the profile you asked for is not in the catalogue" and "the catalogue is empty" are
+/// different problems.
+pub(crate) fn set_active_profile(conn: &Connection, id: &str) -> Result<(), PublicError> {
+    let tx = conn.unchecked_transaction().map_err(db_error)?;
+    if profile_by_id(&tx, id)?.is_none() {
+        return Err(PublicError::new(
+            ErrorCode::WarpProfileNotFound,
+            "no WARP profile with this id",
+        )
+        .detail(format!("{id:?} is not in warp_profiles")));
+    }
+    tx.execute("UPDATE warp_profiles SET is_active=0 WHERE is_active=1", [])
+        .map_err(db_error)?;
+    tx.execute(
+        "UPDATE warp_profiles SET is_active=1, updated_at=?2 WHERE id=?1",
+        params![id, now_ms()],
+    )
+    .map_err(db_error)?;
+    tx.commit().map_err(db_error)
+}
+
+/// Record what a probe of `id` produced.
+///
+/// `last_ok_variant` and `last_ok_at_ms` are written **only** when the verdict is tunnelled, which is
+/// `ADR-0083`'s rule: the remembered variant is the one a probe saw working, and a sweep that starts
+/// from a remembered-broken variant is a sweep that tries the known failure first.
+pub(crate) fn record_profile_probe(
+    conn: &Connection,
+    id: &str,
+    at_ms: i64,
+    verdict: &str,
+    variant: Option<&str>,
+) -> Result<(), PublicError> {
+    let tunnelled = verdict == "on" || verdict == "plus";
+    conn.execute(
+        "UPDATE warp_profiles SET verdict=?2, last_ok_variant=CASE WHEN ?3 THEN ?4 \
+         ELSE last_ok_variant END, last_ok_at_ms=CASE WHEN ?3 THEN ?1 ELSE last_ok_at_ms END, \
+         updated_at=?1 WHERE id=?5",
+        params![at_ms, verdict, i64::from(tunnelled), variant, id],
+    )
+    .map_err(db_error)?;
+    Ok(())
+}
+
+/// Remove a profile.
+///
+/// Returns whether a row was actually deleted, so a caller can tell "removed" from "was never here"
+/// without a second read — the same shape `ensure_row` reports `created`/`repaired` for.
+///
+/// The **secrets file** is not removed here: this module cannot see it, and a profile whose row is
+/// gone while its `0600` file remains is a file the next launch sweeps rather than a secret the
+/// store deleted without being able to prove it.
+pub(crate) fn remove_profile(conn: &Connection, id: &str) -> Result<bool, PublicError> {
+    let deleted = conn
+        .execute("DELETE FROM warp_profiles WHERE id=?1", params![id])
+        .map_err(db_error)?;
+    Ok(deleted > 0)
 }
 
 /// Whether any of `candidates` is still a row in the catalog.

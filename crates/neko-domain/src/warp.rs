@@ -42,6 +42,22 @@ pub const WARP_GROUP_NAME: &str = "WARP";
 /// no way to tell it is the same row.
 pub const WARP_ROW_NAME: &str = "WARP (локальный sidecar)";
 
+/// The name the legacy single `account.json` is given when it is materialised into the catalogue.
+///
+/// Named rather than generated so that the first-run migration is idempotent **by name**: a machine
+/// that already has this profile must not grow a second copy of the same account on the next launch.
+/// It says `MASQUE` because that is the transport the legacy registration actually produced — the
+/// account file predates the WireGuard branch (`ADR-0078` decision 2, supplement C6).
+pub const WARP_LEGACY_PROFILE_NAME: &str = "WARP (MASQUE)";
+
+/// The id the legacy `account.json` is given when it is materialised into the catalogue.
+///
+/// A fixed string rather than a ULID for the same reason the name is fixed: the legacy profile is
+/// *the* row that migration creates, and a second id per launch would be a second copy of the same
+/// account. It is not ULID-shaped, which is deliberate — a reader can tell at a glance which profile
+/// came from the migration and which one this product registered.
+pub const WARP_LEGACY_PROFILE_ID: &str = "legacy-masque";
+
 /// Where the WARP subsystem is, as far as anything observed can say.
 ///
 /// The ordering is the state machine's shape, not a rank: [`WarpPhase::Absent`] and [`WarpPhase::Idle`]
@@ -131,6 +147,198 @@ impl WarpVerdict {
     }
 }
 
+/// Which program carries a profile's tunnel.
+///
+/// An engine is a **property of a profile**, not a global switch (supplement v2 decision C1/D2). The
+/// two in the MVP are both already shipped: `xray` (pinned 26.3.27) speaks WireGuard with the
+/// release's own `finalmask` noise, and `usque` speaks MASQUE. Neither is fetched at run time.
+///
+/// `SingboxExt` is the opt-in third engine the supplement defers (its own ADR, its own download, and
+/// deliberately **not** an emergency-path component). It is named here so the wire vocabulary does not
+/// have to change when it lands, and it is refused everywhere with a message rather than silently
+/// treated as one of the two that exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WarpEngineKind {
+    /// The `xray` sidecar: WireGuard outbound plus `streamSettings.finalmask.udp[noise]`.
+    Xray,
+    /// The `usque` sidecar: MASQUE over HTTP/3 or HTTP/2.
+    Usque,
+}
+
+impl WarpEngineKind {
+    /// The stable string this engine is stored, logged and rendered as.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Xray => "xray",
+            Self::Usque => "usque",
+        }
+    }
+
+    /// Every engine this build can actually run.
+    ///
+    /// The list the resolver, the profile modal and `doctor` iterate. It is a slice rather than a
+    /// `match` on the enum so a variant added to the type but not to the list shows up as a compile
+    /// error in the one place that pairs the two (the exhaustive `match` in
+    /// [`Self::requires_transport_flag`]).
+    pub const ALL: &'static [Self] = &[Self::Xray, Self::Usque];
+
+    /// Whether this engine's launch needs a per-transport flag (`usque --http2`).
+    ///
+    /// The exhaustive `match` is the point: adding an engine forces a decision here rather than
+    /// silently defaulting to "no flag".
+    #[must_use]
+    pub const fn requires_transport_flag(self) -> bool {
+        match self {
+            Self::Xray => false,
+            Self::Usque => true,
+        }
+    }
+}
+
+/// The protocol a profile's tunnel speaks.
+///
+/// Orthogonal to [`WarpEngineKind`] on purpose: the transport is a property of the **registration**
+/// (Cloudflare stores one key type per device — supplement C1/D1), while the engine is the program
+/// that implements it. A profile that was registered as WireGuard cannot be run by `usque` and a
+/// MASQUE profile cannot be run by the Xray-WG renderer; the pair is checked, not assumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WarpTunnelKind {
+    /// WireGuard, with the profile's decoy chain rendered as Xray `finalmask` noise.
+    ///
+    /// Spelled out rather than derived: `rename_all = "snake_case"` renders `WireGuard` as
+    /// `wire_guard`, and the wire name is a value stored in `warp_profiles.transport` and compared
+    /// against a `CHECK` — it is not a display string to be prettified.
+    #[serde(rename = "wireguard")]
+    WireGuard,
+    /// MASQUE (HTTP/3 or HTTP/2), `usque`'s protocol.
+    Masque,
+}
+
+impl WarpTunnelKind {
+    /// The stable string this transport is stored and rendered as.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WireGuard => "wireguard",
+            Self::Masque => "masque",
+        }
+    }
+
+    /// The engine that can run a profile of this transport, if any is shipped.
+    ///
+    /// One transport, one engine in the MVP: the mapping is a function rather than a per-profile
+    /// choice because a profile whose engine cannot speak its transport is a profile that can never
+    /// come up, and the type says so instead of the tunnel failing at connect time.
+    #[must_use]
+    pub const fn engine(self) -> WarpEngineKind {
+        match self {
+            Self::WireGuard => WarpEngineKind::Xray,
+            Self::Masque => WarpEngineKind::Usque,
+        }
+    }
+}
+
+/// Where a profile came from.
+///
+/// The two branches of the "add a profile" modal (supplement D5/R2). It matters beyond bookkeeping:
+/// only a `Generated` profile has a Cloudflare-side device this product can re-register or delete, and
+/// only an `Imported` one can carry a key that somebody else made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WarpProfileSource {
+    /// Registered by this product against Cloudflare.
+    Generated,
+    /// Read from a file the user supplied — a `wg-quick`/AmneziaWG `.conf`, or an Xray JSON.
+    Imported,
+}
+
+impl WarpProfileSource {
+    /// The stable string this source is stored and rendered as.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Generated => "generated",
+            Self::Imported => "imported",
+        }
+    }
+}
+
+/// One profile as the catalogue, the API and the UI see it.
+///
+/// **No secret can be in here, by construction.** The private key, the access token and the decoy's
+/// bytes live in `<data_dir>/warp/profiles/<id>.json` (mode 0600) and reach neither the database, nor
+/// a backup, nor an export, nor this type (rules §22.11/§22.12). What is here is the *shape* of a
+/// profile: which engine, which transport, which endpoint it was last pinned to, and what the last
+/// probe concluded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarpProfileSummary {
+    /// The ULID that names the profile and its secrets file. The identity.
+    pub id: String,
+    /// What the user sees. Not unique — a name is a label, not a key.
+    pub name: String,
+    pub source: WarpProfileSource,
+    pub tunnel: WarpTunnelKind,
+    pub engine: WarpEngineKind,
+    /// The `IP:port` the profile dials, when one has been chosen. `None` means "the account's own
+    /// first endpoint", which is what a freshly registered profile has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// A short label for the decoy chain ("quic", "sip", "custom"), never its bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoy: Option<String>,
+    /// Whether the profile carries a WireGuard `client_id` (`reserved` in Xray's vocabulary).
+    pub has_client_id: bool,
+    /// Whether the key was made somewhere other than this product — the "its creator knows it" flag.
+    pub third_party_key: bool,
+    /// When the profile was created, in Unix milliseconds.
+    pub created_at_ms: i64,
+    /// The last time a probe of this profile reported `on|plus`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ok_at: Option<i64>,
+    /// The variant that last reported `on|plus`. Written only by a probe that saw one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ok_variant: Option<String>,
+    /// The last verdict this profile's probe produced, whatever it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<WarpVerdict>,
+}
+
+impl WarpProfileSummary {
+    /// The one-line rendering the profile table uses: `name · transport · engine · endpoint · decoy`.
+    ///
+    /// A method rather than a `format!` at the call site so the CLI and the TUI cannot drift into two
+    /// descriptions of the same row.
+    #[must_use]
+    pub fn label(&self) -> String {
+        let mut parts = vec![
+            self.tunnel.as_str().to_owned(),
+            self.engine.as_str().to_owned(),
+        ];
+        if let Some(endpoint) = &self.endpoint {
+            parts.push(endpoint.clone());
+        }
+        if let Some(decoy) = &self.decoy {
+            parts.push(decoy.clone());
+        }
+        parts.join(" · ")
+    }
+
+    /// The verdict cell: `·` never probed, `✓ date`, `✗ …`, `? …` — the shape supplement D8 asks for.
+    #[must_use]
+    pub fn verdict_cell(&self) -> String {
+        match self.verdict {
+            None => "·".to_owned(),
+            Some(WarpVerdict::On | WarpVerdict::Plus) => "✓".to_owned(),
+            Some(WarpVerdict::Off) => "✗ (не через WARP)".to_owned(),
+            Some(WarpVerdict::Unreachable) => "✗ нет ответа".to_owned(),
+            Some(WarpVerdict::Error) => "? не определён".to_owned(),
+        }
+    }
+}
+
 /// One variant's probe, as the interface and the incident record see it.
 ///
 /// The `detail` is **already redacted** at the point it is constructed (handbook §15.2, `ADR-0078`
@@ -210,6 +418,17 @@ pub struct WarpSnapshot {
     pub server_id: Option<ServerId>,
     /// Whether the Primary role is currently held by the WARP row.
     pub primary_held: bool,
+    /// The catalogue, in display order. Empty on a machine that has never added a profile — which is
+    /// a legitimate state, not an error, and is why this is a `Vec` and not an `Option`.
+    ///
+    /// The legacy single `account.json` is materialised into this list as a profile named
+    /// [`WARP_LEGACY_PROFILE_NAME`] the first time the catalogue is read, so the older MASQUE path is
+    /// a profile like any other rather than a second model living beside this one (supplement C6).
+    #[serde(default)]
+    pub profiles: Vec<WarpProfileSummary>,
+    /// The profile `up` would start, when the user has chosen one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_probe: Option<WarpProbeReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -229,6 +448,8 @@ impl Default for WarpSnapshot {
             variant: None,
             server_id: None,
             primary_held: false,
+            profiles: Vec::new(),
+            active_profile_id: None,
             last_probe: None,
             incident: None,
         }
@@ -468,6 +689,8 @@ mod tests {
             variant: Some("h3".to_owned()),
             server_id: Some(ServerId::default()),
             primary_held: true,
+            profiles: Vec::new(),
+            active_profile_id: None,
             last_probe: Some(WarpProbeReport {
                 variant: "h3".to_owned(),
                 at_ms: 1,
@@ -494,6 +717,7 @@ mod tests {
                 "phase",
                 "port",
                 "primary_held",
+                "profiles",
                 "registered",
                 "server_id",
                 "tos_accepted",
@@ -515,5 +739,152 @@ mod tests {
                 "the snapshot must not carry `{forbidden}`"
             );
         }
+    }
+
+    /// The engine and the transport are two axes, and the pair decides what can run (supplement
+    /// C1/D1/D2). A profile whose transport cannot be spoken by any shipped engine is unrepresentable
+    /// rather than merely unlucky.
+    #[test]
+    fn the_transport_chooses_the_engine_and_every_engine_is_named_once() {
+        assert_eq!(WarpTunnelKind::WireGuard.engine(), WarpEngineKind::Xray);
+        assert_eq!(WarpTunnelKind::Masque.engine(), WarpEngineKind::Usque);
+        let listed: Vec<WarpEngineKind> = WarpEngineKind::ALL.to_vec();
+        assert_eq!(
+            listed,
+            vec![WarpEngineKind::Xray, WarpEngineKind::Usque],
+            "the list the resolver iterates and the enum must not drift"
+        );
+        // `requires_transport_flag` is an exhaustive match, so a third engine cannot be added
+        // without a decision here; the assertion pins the decision the two that exist made.
+        assert!(!WarpEngineKind::Xray.requires_transport_flag());
+        assert!(WarpEngineKind::Usque.requires_transport_flag());
+    }
+
+    #[test]
+    fn a_profile_summary_never_has_a_field_a_secret_could_live_in() {
+        let profile = WarpProfileSummary {
+            id: "01J0PROFILE".to_owned(),
+            name: "WARP (WireGuard)".to_owned(),
+            source: WarpProfileSource::Generated,
+            tunnel: WarpTunnelKind::WireGuard,
+            engine: WarpEngineKind::Xray,
+            endpoint: Some("162.159.192.8:2408".to_owned()),
+            decoy: Some("quic".to_owned()),
+            has_client_id: true,
+            third_party_key: false,
+            created_at_ms: 1_700_000_000_000,
+            last_ok_at: None,
+            last_ok_variant: None,
+            verdict: None,
+        };
+        let value = serde_json::to_value(&profile).expect("serialize");
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "created_at_ms",
+                "decoy",
+                "endpoint",
+                "engine",
+                "has_client_id",
+                "id",
+                "name",
+                "source",
+                "third_party_key",
+                "tunnel",
+            ],
+            "`last_ok_at`/`last_ok_variant`/`verdict` are skipped while empty, and nothing here \
+             can hold a key, a token or the decoy's bytes"
+        );
+        for forbidden in [
+            "private_key",
+            "access_token",
+            "token",
+            "license",
+            "packet",
+            "i1",
+        ] {
+            assert!(
+                value.get(forbidden).is_none(),
+                "a profile summary must not carry `{forbidden}`"
+            );
+        }
+        assert_eq!(
+            profile.label(),
+            "wireguard · xray · 162.159.192.8:2408 · quic"
+        );
+        assert_eq!(profile.verdict_cell(), "·");
+    }
+
+    #[test]
+    fn the_verdict_cell_says_which_failure_it_was() {
+        let mut profile = WarpProfileSummary {
+            id: "p".to_owned(),
+            name: "p".to_owned(),
+            source: WarpProfileSource::Imported,
+            tunnel: WarpTunnelKind::WireGuard,
+            engine: WarpEngineKind::Xray,
+            endpoint: None,
+            decoy: None,
+            has_client_id: false,
+            third_party_key: true,
+            created_at_ms: 0,
+            last_ok_at: None,
+            last_ok_variant: None,
+            verdict: Some(WarpVerdict::Unreachable),
+        };
+        assert_eq!(profile.verdict_cell(), "✗ нет ответа");
+        profile.verdict = Some(WarpVerdict::Off);
+        assert_eq!(
+            profile.verdict_cell(),
+            "✗ (не через WARP)",
+            "a reachable edge that is not ours is not the same failure as no answer"
+        );
+        profile.verdict = Some(WarpVerdict::Plus);
+        assert_eq!(profile.verdict_cell(), "✓");
+        // With no endpoint and no decoy the label is just the two axes.
+        assert_eq!(profile.label(), "wireguard · xray");
+    }
+
+    #[test]
+    fn engines_tunnels_and_sources_round_trip_through_serde() {
+        for engine in WarpEngineKind::ALL {
+            let json = serde_json::to_string(engine).expect("serialize");
+            assert_eq!(json, format!("\"{}\"", engine.as_str()));
+            assert_eq!(
+                serde_json::from_str::<WarpEngineKind>(&json).expect("round"),
+                *engine
+            );
+        }
+        for tunnel in [WarpTunnelKind::WireGuard, WarpTunnelKind::Masque] {
+            let json = serde_json::to_string(&tunnel).expect("serialize");
+            assert_eq!(json, format!("\"{}\"", tunnel.as_str()));
+            assert_eq!(
+                serde_json::from_str::<WarpTunnelKind>(&json).expect("round"),
+                tunnel
+            );
+        }
+        for source in [WarpProfileSource::Generated, WarpProfileSource::Imported] {
+            let json = serde_json::to_string(&source).expect("serialize");
+            assert_eq!(json, format!("\"{}\"", source.as_str()));
+            assert_eq!(
+                serde_json::from_str::<WarpProfileSource>(&json).expect("round"),
+                source
+            );
+        }
+    }
+
+    /// The legacy account is materialised under a fixed name, so the first-run migration is
+    /// idempotent by name rather than by row count.
+    #[test]
+    fn the_legacy_profile_has_one_spelled_out_name() {
+        assert_eq!(WARP_LEGACY_PROFILE_NAME, "WARP (MASQUE)");
+        assert_ne!(WARP_LEGACY_PROFILE_NAME, WARP_ROW_NAME);
     }
 }

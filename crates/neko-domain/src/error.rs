@@ -69,6 +69,20 @@ pub enum ErrorCode {
     /// because "it did not work" and "it worked on the third variant" are different facts.
     #[cfg(feature = "warp")]
     WarpUnreachable,
+    /// A WARP profile was named that the catalogue does not hold (supplement v2 `ADR-0100`). Its own
+    /// code rather than `NotFound`, because the remedy is a list — the user has to see which profiles
+    /// exist — and because a stale id from a TUI that has not refreshed must read as "that one is
+    /// gone" rather than "this machine has no WARP".
+    #[cfg(feature = "warp")]
+    WarpProfileNotFound,
+    /// A file the user offered as a WARP profile is a valid WireGuard configuration for something
+    /// else, or is malformed in a way the import cannot repair (supplement v2 `ADR-0100`).
+    ///
+    /// Distinct from [`ErrorCode::ParseFailed`], which means "this is not a configuration file at
+    /// all". The two have different next steps: one is "you picked the wrong file", the other is
+    /// "this file is for a server this product cannot run" — and the message says which.
+    #[cfg(feature = "warp")]
+    WarpProfileImportRejected,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

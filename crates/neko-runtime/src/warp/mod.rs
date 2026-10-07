@@ -36,22 +36,31 @@
 //! `warp-w0-findings.md` for why the table is no longer gated on a compile-time probe.
 
 pub mod account;
+pub mod decoy;
 pub mod engine;
 pub mod probe;
+pub mod profile;
+pub mod profile_store;
 pub mod redact;
 pub mod register;
 pub mod resolver;
 pub mod spec;
 pub mod variants;
+pub mod wgconf;
+pub mod xray_wg;
 
 pub use account::{AccountStore, WarpAccount};
-pub use engine::{RunningWarp, WarpRuntimePaths, sweep_orphans};
+pub use decoy::{DecoyPart, NoiseEntry, WarpDecoy};
+pub use engine::{LOG_NAME, RunningWarp, WarpRuntimePaths, sweep_orphans};
 pub use probe::{parse_trace, probe};
+pub use profile::{WarpAttempt, WarpSecrets, WireGuardMaterial, attempts_for};
+pub use profile_store::ProfileStore;
 pub use redact::redact;
-pub use register::{RegisterOptions, register};
+pub use register::{RegisterOptions, register, register_wg};
 pub use resolver::{UsqueInfo, UsqueResolver};
-pub use spec::{WarpLaunch, render};
+pub use spec::{WarpLaunch, render, render_for};
 pub use variants::{VARIANTS, WarpTransport, WarpVariant, variants_for};
+pub use wgconf::{WgAccount, WgImport, WgRegistration};
 
 /// Test-only: build a `SecretString` for a fixture account.
 ///

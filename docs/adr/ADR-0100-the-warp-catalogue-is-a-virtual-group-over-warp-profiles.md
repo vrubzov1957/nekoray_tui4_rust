@@ -1,0 +1,58 @@
+# ADR-0100 — the WARP catalogue is a virtual group over `warp_profiles`
+
+**Status:** Accepted
+**Date:** 2026-10-08
+**Introduced by:** iteration 35. The user asked for a dedicated virtual group for WARP configs, «по аналогии
+с zapret группой», with a modal that adds a profile (choose the protocol) and separates the verdict of the
+*config* from the verdict of the *tunnel*.
+**Rules invoked:** `ADR-0036` (the zapret virtual group), `ADR-0062` (a storage partition is not a group the
+user manages), `ADR-0080` (the WARP sidecar and its one row), §22.11–§22.13 (no WARP secret in SQLite, a
+backup, an export, an event or an API response), §22.13 (no `ServerSpec::Warp`, no coordinator slot).
+
+---
+
+## Context
+
+The legacy model had one file (`account.json`) and one SOCKS row in an ordinary group named `WARP`. The
+catalogue wants many profiles, each with a verdict, an endpoint and a decoy — none of which fits a `servers`
+row, and all of which the user must be able to choose between.
+
+Two proposals were rejected before this decision:
+
+* **Store the profile in `spec_json` as `ServerSpec::Warp`.** That would put the private key in a SQLite
+  column and therefore in backups and exports (§22.11).
+* **Put the engine in an AUX slot of the coordinator.** The AUX plane is one official sing-box with a fixed
+  set of listeners; WARP is a per-profile sidecar (`ADR-0080`).
+
+## Decision
+
+1. **`GroupRef::Warp`** is a virtual group, like `GroupRef::Zapret` (`ADR-0036`): present unconditionally,
+   derived in the navigation order (`[Zapret, Warp] + groups`), not stored.
+2. **`warp_profiles`** holds the non-secret mirror of each profile. `0015_warp_profiles.sql` carries
+   `id`, `name`, `source`, `transport`, `engine` (with a `CHECK` binding it to the transport), `endpoint`,
+   `decoy` (a *label*), `has_client_id`, `third_party_key`, `created_at_ms`, `last_ok_at_ms`,
+   `last_ok_variant`, `verdict`, `is_active`, `updated_at`. Listing is oldest-first with ties broken by
+   insertion order.
+3. **Secrets are one `0600` file per profile**: `<data_dir>/warp/profiles/<id>.json`. They are never in the
+   database, a backup, an export, the journal, an event or an API response. The row's `id` names the file.
+4. **One hidden `servers` row per installation** in `GroupKind::Warp` (a partition, `is_user_group() == false`,
+   `ADR-0062`) is the loopback SOCKS channel Primary/AUX/TUN use. `GroupKind::Warp` is **not** the catalogue;
+   the catalogue is the table.
+5. **The legacy `account.json` materialises into a profile** (id `legacy-masque`, name `WARP (MASQUE)`)
+   lazily, by the actor, idempotently by id. Its secrets are not copied: the row dereferences to
+   `account.json`, which `usque` reads.
+6. **Error codes:** add `WarpProfileNotFound` for an id that is not in the catalogue and
+   `WarpProfileImportRejected` for a file that is a config but not a WARP profile.
+7. **CLI:** `nekotui warp profile {add, import, list, use, remove, test}`. It runs **locally** even when a
+   daemon is present: the catalogue is shared state, and no coordinator is needed to add or choose a profile.
+
+## Consequences
+
+* The interface can render a profile table with per-profile verdicts without any new snapshot vocabulary —
+  `WarpSnapshot.profiles` is a `Vec<WarpProfileSummary>` and `active_profile_id` names the one `up` starts.
+* `warp forget` still owns `account.json`; removing the legacy profile is refused in favour of `forget`.
+* The HTTP surface (`/v1/warp/profiles*`) is **not** implemented in this iteration; the CLI is local. The
+  TUI's dedicated profile view is likewise outstanding. Both are additive and are recorded in the iteration
+  report.
+* `singbox_ext` remains a value the schema can hold (`CHECK(engine IN ('xray','usque'))` deliberately does
+  **not** include it until `ADR-0103` lands, so a row cannot name an engine the build cannot run).

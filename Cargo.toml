@@ -100,6 +100,16 @@ tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }
 unicode-width = "0.2.1"
 url = "2.5.7"
 uuid = { version = "1.18.1", features = ["v7", "serde"] }
+# X25519, for exactly one thing: the WireGuard key pair a WARP device is registered with
+# (`neko-runtime::warp::register`, `ADR-0101`).
+#
+# Unlike the MASQUE key — whose private half is never used as a curve scalar, so `ADR-0078` decision 3
+# could substitute random bytes — the WireGuard private key **is** the scalar whose public half is
+# sent to Cloudflare. A registered device whose secret we do not hold is a device that can never
+# connect, so this path needs real curve arithmetic. `default-features = false` with `static_secrets`
+# keeps the default `getrandom` and `precomputed-tables` out: the seed comes from the workspace's
+# existing `rand`, which is what keeps X5's promise that this subsystem adds no second `rand_core`.
+x25519-dalek = { version = "2.0.1", default-features = false, features = ["static_secrets", "zeroize"] }
 yaml_serde = "0.10.7"
 zip = { version = "4.6.1", default-features = false, features = ["deflate"] }
 

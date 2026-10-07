@@ -28,8 +28,10 @@ use clap::Subcommand;
 use neko_api::Client;
 use neko_control::warp::{PrimarySwitch, WarpEngineContext};
 use neko_control::{WarpDoctor, WarpEngineHandle, WarpService};
+use neko_domain::warp::{WarpProfileSummary, WarpTunnelKind};
 use neko_domain::{PublicError, ServerId, ports};
 use neko_platform::{AppConfig, AppPaths};
+use neko_runtime::XrayResolver;
 use neko_runtime::warp::account::AccountStore;
 use neko_runtime::warp::resolver::UsqueResolver;
 use neko_store::DbHandle;
@@ -85,6 +87,79 @@ pub(crate) enum WarpAction {
         #[arg(long)]
         yes: bool,
     },
+    /// Manage the profile catalogue (`ADR-0100`). Always local: it reads and writes the shared
+    /// catalogue, and no coordinator is needed to add or list a profile.
+    Profile {
+        #[command(subcommand)]
+        action: WarpProfileAction,
+    },
+}
+
+/// The transport a generated profile is registered as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum TransportArg {
+    /// WireGuard through the bundled Xray engine, with the decoy recipe (`ADR-0101`, `ADR-0102`).
+    Wireguard,
+    /// MASQUE through `usque`.
+    Masque,
+}
+
+impl From<TransportArg> for WarpTunnelKind {
+    fn from(value: TransportArg) -> Self {
+        match value {
+            TransportArg::Wireguard => Self::WireGuard,
+            TransportArg::Masque => Self::Masque,
+        }
+    }
+}
+
+/// `nekotui warp profile …` (`ADR-0100`).
+#[derive(Debug, Subcommand)]
+pub(crate) enum WarpProfileAction {
+    /// Register a new device and add it to the catalogue.
+    Add {
+        /// The transport to register. `wireguard` is the measured, decoy-carrying path.
+        #[arg(long, value_enum, default_value = "wireguard")]
+        transport: TransportArg,
+        /// Accept Cloudflare's terms. Required, exactly as for `warp setup`.
+        #[arg(long)]
+        accept_tos: bool,
+        /// Register through this proxy (`socks5://…`, `socks5h://…`, `http://…`).
+        #[arg(long, value_name = "URL")]
+        via: Option<String>,
+    },
+    /// Import a `wg-quick`/AmneziaWG `.conf`.
+    Import {
+        /// The file to import. Private keys are never printed.
+        path: PathBuf,
+    },
+    /// List the catalogue, oldest first.
+    List {
+        /// Print the profiles as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Choose the profile `up` will start.
+    Use {
+        /// The profile id from `profile list`.
+        id: String,
+    },
+    /// Remove a profile and its secrets file.
+    Remove {
+        /// The profile id from `profile list`.
+        id: String,
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Probe the active profile's variants.
+    Test {
+        /// The profile id; must be the active one. Omit to test whatever is active.
+        id: Option<String>,
+        /// Print the reports as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Dispatch one `nekotui warp …`.
@@ -94,7 +169,14 @@ pub(crate) async fn run(
     root: PathBuf,
     action: WarpAction,
 ) -> Result<()> {
-    // A daemon is preferred for **every** command: it is the process whose snapshot describes the
+    // The catalogue is a local operation: it reads and writes the database and the secrets files that
+    // every process shares, and it needs no coordinator to add, list or choose a profile. Running it
+    // through the daemon would also need an HTTP surface that does not exist yet (`ADR-0100`), so it
+    // is routed locally before the daemon is even consulted.
+    if matches!(action, WarpAction::Profile { .. }) {
+        return run_local(paths, cfg, &root, action).await;
+    }
+    // A daemon is preferred for **every** other command: it is the process whose snapshot describes the
     // machine. It is only required for the three that move the Primary.
     let remote = super::try_remote(paths).await?;
     if let Some(remote) = remote {
@@ -131,6 +213,11 @@ async fn run_remote(client: Client, action: WarpAction) -> Result<()> {
             confirm_forget(yes)?;
             print_forget(&client.warp_forget().await?, false)
         }
+        // Routed local in `run`; this arm exists so the match stays exhaustive and a future caller
+        // that reached here would be told rather than silently doing nothing.
+        WarpAction::Profile { .. } => anyhow::bail!(
+            "`warp profile` runs locally; run it from a process that opens the catalogue directly"
+        ),
     }
 }
 
@@ -190,10 +277,118 @@ async fn run_local(
                 .map_err(anyhow::Error::msg)?;
             print_forget(&snapshot, false)
         }
+        WarpAction::Profile { action } => run_profile_local(&service, action).await,
         WarpAction::Up { .. } | WarpAction::Down | WarpAction::Toggle => {
             unreachable!("refused above")
         }
     }
+}
+
+/// `nekotui warp profile …`: the catalogue's own commands.
+///
+/// Every one of them is local — the catalogue is the database and the `0600` files beside it, and a
+/// daemon running elsewhere reads the same rows on its next compose.
+async fn run_profile_local(service: &WarpService, action: WarpProfileAction) -> Result<()> {
+    match action {
+        WarpProfileAction::Add {
+            transport,
+            accept_tos,
+            via,
+        } => {
+            require_tos(accept_tos)?;
+            let added = service
+                .profile_add_generated(transport.into(), via.as_deref())
+                .await
+                .map_err(anyhow::Error::msg)?;
+            println!("warp profile — added");
+            println!("  id:     {}", added.id);
+            println!("  name:   {}", added.name);
+            println!();
+            println!(
+                "select it with `nekotui warp profile use <id>`, then start it with the TUI's `w` key"
+            );
+            Ok(())
+        }
+        WarpProfileAction::Import { path } => {
+            let added = service
+                .profile_add_import(&path)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            println!("warp profile — imported");
+            println!("  id:     {}", added.id);
+            println!("  name:   {}", added.name);
+            Ok(())
+        }
+        WarpProfileAction::List { json } => {
+            let profiles = service.profile_list().await.map_err(anyhow::Error::msg)?;
+            print_profiles(
+                &profiles,
+                service.status().active_profile_id.as_deref(),
+                json,
+            )
+        }
+        WarpProfileAction::Use { id } => {
+            let snapshot = service.profile_use(&id).await.map_err(anyhow::Error::msg)?;
+            println!("warp — active profile set to {id}");
+            print_snapshot(&snapshot, false)
+        }
+        WarpProfileAction::Remove { id, yes } => {
+            confirm_profile_remove(&id, yes)?;
+            let snapshot = service
+                .profile_remove(&id)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            println!("warp — profile {id} removed");
+            print_snapshot(&snapshot, false)
+        }
+        WarpProfileAction::Test { id, json } => {
+            let reports = service
+                .profile_test(id.as_deref())
+                .await
+                .map_err(anyhow::Error::msg)?;
+            print_reports(&reports, json)
+        }
+    }
+}
+
+fn confirm_profile_remove(id: &str, yes: bool) -> Result<()> {
+    if !yes {
+        anyhow::bail!(
+            "`warp profile remove` deletes {id} and its secrets file; pass --yes to confirm"
+        );
+    }
+    Ok(())
+}
+
+/// The catalogue table: `id · name · transport · engine · endpoint · decoy · verdict`.
+///
+/// The active profile is marked, because "which one will `w` start" is the question a reader of this
+/// table is actually asking. No secret is printed; `WarpProfileSummary` cannot hold one (`ADR-0100`).
+fn print_profiles(profiles: &[WarpProfileSummary], active: Option<&str>, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(profiles)?);
+        return Ok(());
+    }
+    println!("warp profiles");
+    if profiles.is_empty() {
+        println!("  none — add one with `nekotui warp profile add --accept-tos`");
+        return Ok(());
+    }
+    for profile in profiles {
+        let marker = if active == Some(profile.id.as_str()) {
+            "*"
+        } else {
+            " "
+        };
+        println!(
+            " {marker} {}  {}  [{}]  {}",
+            profile.id,
+            profile.name,
+            profile.label(),
+            profile.verdict_cell()
+        );
+    }
+    Ok(())
 }
 
 /// A `WarpService` over the database and the account file, with no coordinator.
@@ -217,7 +412,12 @@ fn local_service(
         db: db.clone(),
         runtime: None,
         accounts: AccountStore::new(paths.warp_account_file()),
+        profiles: neko_runtime::warp::ProfileStore::new(paths.warp_profiles_dir()),
         resolver: resolver.clone(),
+        xray: XrayResolver {
+            install_root: root.to_path_buf(),
+            release_mode: false,
+        },
         cfg: cfg.clone(),
         port,
     });
@@ -226,8 +426,7 @@ fn local_service(
         db,
         Arc::new(handle.clone()),
         Some(handle.clone()),
-        resolver,
-        cfg.clone(),
+        cfg,
     );
     Ok((service, handle))
 }

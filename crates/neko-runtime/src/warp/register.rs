@@ -31,6 +31,7 @@
 
 use crate::warp::account::{WarpAccount, base64_decode, base64_encode};
 use crate::warp::redact;
+use crate::warp::wgconf::{WARP_PEER_PUBLIC_KEY, WgAccount, WgRegistration};
 use neko_domain::{ErrorCode, PublicError, SecretString};
 use p256::elliptic_curve::sec1::ToEncodedPoint as _;
 use p256::{SecretKey, pkcs8::EncodePublicKey as _};
@@ -40,6 +41,7 @@ use std::{
     net::IpAddr,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use x25519_dalek::{PublicKey, StaticSecret};
 
 /// The API version every Cloudflare WARP client of this generation speaks.
 pub const API_VERSION: &str = "v0a4471";
@@ -163,18 +165,7 @@ pub async fn register(options: &RegisterOptions) -> Result<WarpAccount, PublicEr
             "no WARP API host to try",
         ));
     }
-    let proxy = build_proxy(options.via.as_deref())?;
-    let mut builder = reqwest::Client::builder().timeout(options.host_timeout);
-    if let Some(proxy) = proxy {
-        builder = builder.proxy(proxy);
-    }
-    let client = builder.build().map_err(|error| {
-        PublicError::new(
-            ErrorCode::Internal,
-            "cannot build the WARP registration client",
-        )
-        .detail(error.to_string())
-    })?;
+    let client = build_client(options)?;
 
     let keys = RegistrationKeys::generate();
     let mut attempts: Vec<String> = Vec::new();
@@ -206,6 +197,127 @@ pub async fn register(options: &RegisterOptions) -> Result<WarpAccount, PublicEr
         "Cloudflare refused the WARP registration on every host",
     )
     .detail(attempts.join("; ")))
+}
+
+/// Register a **WireGuard** device and return the account to persist (`ADR-0101`).
+///
+/// Where [`register`] performs Cloudflare's two-step enrolment — step 1 with a `curve25519` key, then
+/// a `PATCH` that replaces it with a P-256 key and a `masque` tunnel — this path stops after step 1.
+/// The device keeps the X25519 key this product generated, and its `tunnel_type` stays `wireguard`.
+/// That is the whole difference between the two transports: a profile is one registration, and the
+/// transport is decided by which shape of key the registration ends up with (supplement D1).
+///
+/// # Why the key is real
+///
+/// `ADR-0078` decision 3 could use 32 random bytes as the MASQUE key because nothing ever signs with
+/// it. A WireGuard device is different: the private key **is** the scalar, Cloudflare hands back the
+/// peer for the public half it was sent, and a secret that does not match that public half is a
+/// tunnel that handshakes to nothing. So this generates a real X25519 key pair with `x25519-dalek`
+/// and stores the private half.
+///
+/// # Errors
+///
+/// The same shape as [`register`]: [`ErrorCode::WarpTosRequired`] before any request, and
+/// [`ErrorCode::ExternalProcessFailed`] with a per-host detail when every host failed.
+pub async fn register_wg(options: &RegisterOptions) -> Result<WgRegistration, PublicError> {
+    if !options.accept_tos {
+        return Err(PublicError::new(
+            ErrorCode::WarpTosRequired,
+            "Cloudflare's terms have not been accepted",
+        )
+        .detail(
+            "warp setup requires an explicit acceptance (--accept-tos / the confirmation dialog)",
+        ));
+    }
+    if options.hosts.is_empty() {
+        return Err(PublicError::new(
+            ErrorCode::InvalidArgument,
+            "no WARP API host to try",
+        ));
+    }
+    let client = build_client(options)?;
+
+    // One key pair for every host tried, so a failover does not register a device against a public
+    // key whose secret was thrown away with the first attempt.
+    let secret = StaticSecret::from(random_bytes::<32>());
+    let public = PublicKey::from(&secret);
+    let private_key = base64_encode(&secret.to_bytes());
+    let public_key = base64_encode(public.as_bytes());
+
+    let mut attempts: Vec<String> = Vec::new();
+    for host in &options.hosts {
+        let base = host.trim_end_matches('/');
+        match attempt_wg(&client, base, options, &private_key, &public_key).await {
+            Ok(registration) => {
+                tracing::info!(
+                    target: "nekoray_diag::warp",
+                    host = base,
+                    device = %registration.account.device_id,
+                    "WARP WireGuard device registered"
+                );
+                return Ok(registration);
+            }
+            Err(reason) => {
+                tracing::warn!(
+                    target: "nekoray_diag::warp",
+                    host = base,
+                    reason = %reason,
+                    "WARP WireGuard registration host did not answer"
+                );
+                attempts.push(format!("{base}: {reason}"));
+            }
+        }
+    }
+    Err(PublicError::new(
+        ErrorCode::ExternalProcessFailed,
+        "Cloudflare refused the WARP registration on every host",
+    )
+    .detail(attempts.join("; ")))
+}
+
+/// The `reqwest` client both registrations share, with the `--via` proxy applied.
+///
+/// Factored out because the two paths must agree on the transport down to the proxy handling: a
+/// WireGuard registration that silently ignored `--via` would fail on exactly the blocked network the
+/// flag exists for.
+fn build_client(options: &RegisterOptions) -> Result<reqwest::Client, PublicError> {
+    let proxy = build_proxy(options.via.as_deref())?;
+    let mut builder = reqwest::Client::builder().timeout(options.host_timeout);
+    if let Some(proxy) = proxy {
+        builder = builder.proxy(proxy);
+    }
+    builder.build().map_err(|error| {
+        PublicError::new(
+            ErrorCode::Internal,
+            "cannot build the WARP registration client",
+        )
+        .detail(error.to_string())
+    })
+}
+
+/// One host's single-step WireGuard attempt, with the failure reduced to a sentence.
+async fn attempt_wg(
+    client: &reqwest::Client,
+    base: &str,
+    options: &RegisterOptions,
+    private_key: &str,
+    public_key: &str,
+) -> Result<WgRegistration, String> {
+    let url = format!("{base}/{API_VERSION}/reg");
+    let body = RegistrationRequest {
+        key: public_key.to_owned(),
+        install_id: String::new(),
+        fcm_token: String::new(),
+        tos: cf_timestamp(now_ms()),
+        model: options.model.clone(),
+        serial_number: hex::encode(random_bytes::<8>()),
+        os_version: String::new(),
+        key_type: KEY_TYPE_WG.to_owned(),
+        tunnel_type: TUNNEL_TYPE_WG.to_owned(),
+        locale: options.locale.clone(),
+    };
+    let device: WgRegisteredDevice = send(client.post(&url), &body, &url).await?;
+    build_wg_registration(&device, private_key)
 }
 
 /// One host's whole two-step attempt, with the failure reduced to a sentence.
@@ -461,6 +573,61 @@ struct ApiAddresses {
     v6: String,
 }
 
+/// The parts of a **single-step** WireGuard answer (`ADR-0101`, supplement D5).
+///
+/// The shape is measured, not read: on the blocked network this was built for, `POST
+/// /v0a4471/reg` with a real X25519 public key answers `200` with the device **at the root** — no
+/// `{"success":…,"result":…}` wrapper, unlike `api.cloudflareclient.com` (iteration 35,
+/// `warp-w0-findings.md` §12). The heuristic that reads either form is deliberately absent: a wrapper
+/// here would fail to deserialize and be reported as a non-device answer, which is the honest
+/// outcome, and inventing an unwrapping step for a shape nobody measured is how a parser starts
+/// accepting things that are not devices.
+#[derive(Debug, Deserialize)]
+struct WgRegisteredDevice {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    token: String,
+    #[serde(default)]
+    config: WgConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WgConfig {
+    /// The WireGuard `client_id` — Xray's `reserved`. Four base64 characters = three bytes.
+    #[serde(default)]
+    client_id: String,
+    #[serde(default)]
+    peers: Vec<WgPeer>,
+    #[serde(default)]
+    interface: ApiInterface,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WgPeer {
+    #[serde(default)]
+    public_key: String,
+    #[serde(default)]
+    endpoint: WgEndpoint,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WgEndpoint {
+    /// `"162.159.192.8:0"` — an address with a placeholder port of `0`. The real ports are
+    /// [`WgEndpoint::ports`], and the address has to be split off `:0`.
+    #[serde(default)]
+    v4: String,
+    #[serde(default)]
+    v6: String,
+    /// `"engage.cloudflareclient.com:2408"` — Cloudflare's own client dials this. **Never used**: it
+    /// is measured blocked on the target network (`warp-w0-findings.md` §12). Read only so a profile
+    /// can report that the name was replaced.
+    #[serde(default)]
+    host: String,
+    #[serde(default)]
+    ports: Vec<u16>,
+}
+
 async fn post_registration(
     client: &reqwest::Client,
     base: &str,
@@ -569,6 +736,101 @@ fn build_account(
         ipv6: enrolled.config.interface.addresses.v6.clone(),
         created_at_ms: now_ms(),
     })
+}
+
+/// Build the WireGuard account and the endpoint to dial from a single-step answer.
+///
+/// The endpoint is returned beside the account rather than stored on it, because it is a *choice*:
+/// the registration advertises a pool of ports and one address, and the sweep picks a port later
+/// (`profile.rs`). What the registration fixes is the address, and it is taken from `endpoint.v4` —
+/// **not** from `endpoint.host`, whose name is the one measured blocked on the target network.
+fn build_wg_registration(
+    device: &WgRegisteredDevice,
+    private_key: &str,
+) -> Result<WgRegistration, String> {
+    if device.id.trim().is_empty() || device.token.trim().is_empty() {
+        return Err("the answer carried no device id or token".to_owned());
+    }
+    let peer = device
+        .config
+        .peers
+        .first()
+        .ok_or_else(|| "Cloudflare returned no peer for this device".to_owned())?;
+    let endpoint = host_of(&peer.endpoint.v4)
+        .map(|host| host.to_string())
+        .or_else(|| {
+            // A v6-only answer is unusual but not malformed; the v6 address is used verbatim, since
+            // there is no name to prefer over it.
+            let v6 = peer.endpoint.v6.trim();
+            (!v6.is_empty()).then(|| {
+                v6.trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .split(':')
+                    .next()
+                    .map_or_else(String::new, str::to_owned)
+            })
+        })
+        .filter(|endpoint| !endpoint.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "Cloudflare returned no dialable endpoint: {:?}",
+                peer.endpoint.v4
+            )
+        })?;
+    // A missing peer key would be a registration without a tunnel; refusing here is better than a
+    // profile that starts a sidecar which handshakes to nobody. The WARP peer key is the fallback
+    // only because it is a measured invariant of every WARP profile; an answer that carried none at
+    // all and a device whose peer key was somehow different are not the same case, and the returned
+    // key records which one this was.
+    let peer_public_key = if peer.public_key.trim().is_empty() {
+        WARP_PEER_PUBLIC_KEY.to_owned()
+    } else {
+        peer.public_key.clone()
+    };
+    let reserved = reserved_from_client_id(&device.config.client_id);
+    let ports = if peer.endpoint.ports.is_empty() {
+        crate::warp::wgconf::REGISTERED_ENDPOINT_PORTS.to_vec()
+    } else {
+        peer.endpoint.ports.clone()
+    };
+    // The answer's `host` is Cloudflare's own name, measured blocked. It is read only to be reported:
+    // a profile whose endpoint came from the address form and whose answer also carried the name is
+    // worth one sentence, because it is the exact field a reader would otherwise reach for.
+    let mut notes: Vec<String> = Vec::new();
+    let named = peer.endpoint.host.trim();
+    if !named.is_empty() {
+        notes.push(format!(
+            "Cloudflare's answer named {named}; the profile dials the address {endpoint} instead, \
+             because the name is measured unreachable on a blocked network"
+        ));
+    }
+    Ok(WgRegistration {
+        endpoint,
+        notes,
+        account: WgAccount {
+            private_key: SecretString::new(private_key.to_owned()),
+            address_v4: device.config.interface.addresses.v4.clone(),
+            address_v6: device.config.interface.addresses.v6.clone(),
+            peer_public_key,
+            mtu: 1280,
+            reserved,
+            device_id: device.id.clone(),
+            access_token: SecretString::new(device.token.clone()),
+            endpoint_ports: ports,
+            created_at_ms: now_ms(),
+        },
+    })
+}
+
+/// The three `reserved` bytes from a WireGuard `client_id`, or nothing.
+///
+/// `client_id` is standard base64 of **three** bytes (`"dTv8"` → `[117,59,252]`; measured, iteration
+/// 35). Xray wants exactly three; a value of another length is not usable as `reserved` and is
+/// dropped rather than truncated, because a truncated `reserved` is a guess about which three bytes
+/// Cloudflare meant.
+fn reserved_from_client_id(client_id: &str) -> Option<Vec<u8>> {
+    let decoded = base64_decode(client_id).ok()?;
+    (decoded.len() == 3).then_some(decoded)
 }
 
 /// A transport failure as a short sentence, with `reqwest`'s own wording kept.

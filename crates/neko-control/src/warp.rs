@@ -42,17 +42,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use neko_domain::warp::{
-    WARP_GROUP_NAME, WarpIncident, WarpPhase, WarpProbeReport, WarpSnapshot, WarpVerdict,
+    WARP_GROUP_NAME, WARP_LEGACY_PROFILE_ID, WARP_LEGACY_PROFILE_NAME, WarpEngineKind,
+    WarpIncident, WarpPhase, WarpProbeReport, WarpProfileSource, WarpProfileSummary, WarpSnapshot,
+    WarpTunnelKind, WarpVerdict,
 };
 use neko_domain::{ErrorCode, GroupId, GroupKind, PublicError, ServerId};
 use neko_platform::{AppConfig, AppPaths};
 use neko_runtime::coordinator::RuntimeHandle;
-use neko_runtime::warp::account::{AccountStore, WarpAccount};
+use neko_runtime::warp::account::AccountStore;
+use neko_runtime::warp::decoy::WarpDecoy;
 use neko_runtime::warp::engine::{RunningWarp, WarpRuntimePaths, sweep_orphans};
+use neko_runtime::warp::profile::WireGuardMaterial;
+use neko_runtime::warp::profile::{WarpSecrets, attempts_for};
+use neko_runtime::warp::profile_store::ProfileStore;
 use neko_runtime::warp::resolver::{UsqueInfo, UsqueResolver};
-use neko_runtime::warp::variants::variants_for;
-use neko_runtime::warp::{RegisterOptions, probe, register};
-use neko_store::{DbHandle, WarpPersistedState};
+use neko_runtime::warp::spec::render_for;
+use neko_runtime::warp::{RegisterOptions, WgRegistration, probe, register, register_wg};
+use neko_runtime::{XrayInfo, XrayResolver};
+use neko_store::{DbHandle, WarpPersistedState, WarpProfileDraft, WarpProfileRow};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -191,7 +198,18 @@ pub struct WarpEngineContext {
     pub db: DbHandle,
     pub runtime: Option<RuntimeHandle>,
     pub accounts: AccountStore,
+    /// How `usque` is found: the MASQUE engine.
     pub resolver: UsqueResolver,
+    /// How `xray` is found: the WireGuard engine (`ADR-0099`).
+    ///
+    /// Both are here because a profile's transport decides which one runs, and the actor is what
+    /// starts it — so the actor, not a caller, must be able to resolve either.
+    pub xray: XrayResolver,
+    /// Where the catalogue's per-profile secrets live (`ADR-0100`).
+    ///
+    /// The legacy single `account.json` is not here: it stays at `warp_account_file`, because `usque`
+    /// reads that exact path. A profile that materialised from it dereferences to that file.
+    pub profiles: ProfileStore,
     pub cfg: AppConfig,
     /// `ports::warp_port(base)` (rule §22.19) — computed by the caller, which is the one place that
     /// knows the base port this process was started with.
@@ -411,6 +429,32 @@ fn actor_gone() -> PublicError {
     .detail("another runtime owns the sidecar, or this one is shutting down")
 }
 
+/// One of the two engine binaries, resolved and ready to be spawned.
+///
+/// A small enum rather than a `PathBuf` because the version is worth keeping: `doctor` reports it,
+/// and "the WireGuard engine is 26.3.27" is a sentence that only means something with both halves.
+#[derive(Debug, Clone)]
+enum BinaryInfo {
+    Usque(UsqueInfo),
+    Xray(XrayInfo),
+}
+
+impl BinaryInfo {
+    fn path(&self) -> &std::path::Path {
+        match self {
+            Self::Usque(info) => &info.path,
+            Self::Xray(info) => &info.path,
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::Usque(info) => format!("usque {}", info.version),
+            Self::Xray(info) => format!("xray {}", info.version),
+        }
+    }
+}
+
 /// The actor's own state.
 struct Actor {
     ctx: Arc<WarpEngineContext>,
@@ -480,6 +524,10 @@ impl Actor {
             variant: self.variant.clone(),
             server_id: None,
             primary_held: false,
+            // Both are corrected by the first `compose`, the same way `server_id` and `tos_accepted`
+            // are: the constructor is synchronous and the catalogue is a database read.
+            profiles: Vec::new(),
+            active_profile_id: None,
             last_probe: self.last_probe.clone(),
             incident: self.incident.clone(),
         }
@@ -519,7 +567,11 @@ impl Actor {
     /// The snapshot the interface sees, read from the files and the row.
     async fn compose(&mut self) -> WarpSnapshot {
         let state = self.ctx.db.load_warp_state().await.unwrap_or_default();
-        let registered = self.ctx.accounts.exists();
+        let profiles = self.profile_summaries().await;
+        // A machine is registered if it has **any** profile, legacy `account.json` included: a
+        // WireGuard-only machine has no `account.json` and is nonetheless ready to connect, and the
+        // old filesystem-only test would have called it absent.
+        let registered = self.ctx.accounts.exists() || !profiles.is_empty();
         let primary = self.current_primary();
         let primary_held = state.warp_server_id.is_some() && primary == state.warp_server_id;
         let row_live = match state.warp_server_id {
@@ -548,6 +600,8 @@ impl Actor {
             variant: self.variant.clone(),
             server_id: row_live.then_some(state.warp_server_id).flatten(),
             primary_held,
+            profiles,
+            active_profile_id: self.active_row().await.ok().flatten().map(|row| row.id),
             last_probe: self.last_probe.clone(),
             incident: self.incident.clone(),
         }
@@ -584,31 +638,155 @@ impl Actor {
         })
     }
 
-    /// The account, or the refusal that says there is none.
-    fn account(&self) -> Result<WarpAccount, PublicError> {
-        self.ctx.accounts.load()
+    /// Whether this machine has anything `up` could run.
+    async fn registered(&self) -> bool {
+        self.ctx.accounts.exists()
+            || !self
+                .ctx
+                .db
+                .warp_list_profiles()
+                .await
+                .unwrap_or_default()
+                .is_empty()
     }
 
-    /// The engine binary, re-resolving once so a binary installed after start-up is found.
-    fn binary(&mut self) -> Result<UsqueInfo, PublicError> {
-        if self.binary.is_none() {
-            self.binary = self
+    /// Materialise a legacy `account.json` into the catalogue, once (`ADR-0100`).
+    ///
+    /// A machine that carried the single-account model into this version has one profile that exists
+    /// only as a file. Giving it a row keeps the catalogue the single source of what `up` can run, so
+    /// `warp_state.active_profile_id` and `warp_profiles` mean the same thing on every machine. It is
+    /// idempotent by id, and it is a **row**, not a copy of the secrets: the row dereferences to
+    /// `account.json`, which is where `usque` reads them.
+    async fn ensure_legacy_profile(&self) {
+        if !self.ctx.accounts.exists() {
+            return;
+        }
+        let Ok(rows) = self.ctx.db.warp_list_profiles().await else {
+            return;
+        };
+        if rows.iter().any(|row| row.id == WARP_LEGACY_PROFILE_ID) {
+            return;
+        }
+        let Ok(account) = self.ctx.accounts.load() else {
+            return;
+        };
+        let endpoint = [&account.endpoint_v4, &account.endpoint_h2_v4]
+            .into_iter()
+            .find(|value| !value.trim().is_empty())
+            .cloned();
+        let draft = WarpProfileDraft {
+            id: WARP_LEGACY_PROFILE_ID.to_owned(),
+            name: WARP_LEGACY_PROFILE_NAME.to_owned(),
+            source: WarpProfileSource::Generated,
+            tunnel: WarpTunnelKind::Masque,
+            endpoint,
+            decoy: None,
+            has_client_id: false,
+            third_party_key: false,
+            created_at_ms: account.created_at_ms,
+        };
+        match self.ctx.db.warp_add_profile(draft).await {
+            Ok(()) => {}
+            // `Conflict` is the ordinary answer when another actor got here first: the row we tried
+            // to create is the row that already exists.
+            Err(error) if error.code == ErrorCode::Conflict => {}
+            Err(error) => {
+                tracing::warn!(
+                    target: "warp",
+                    message = %error.message,
+                    "could not materialise the legacy WARP profile"
+                );
+            }
+        }
+    }
+
+    /// The catalogue, as the interface sees it, in display order.
+    async fn profile_summaries(&self) -> Vec<WarpProfileSummary> {
+        self.ensure_legacy_profile().await;
+        self.ctx
+            .db
+            .warp_list_profiles()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(summary_from_row)
+            .collect()
+    }
+
+    /// The profile `up` and the health tick should run: the active one, or the only one.
+    async fn active_row(&self) -> Result<Option<WarpProfileRow>, PublicError> {
+        self.ensure_legacy_profile().await;
+        self.ctx.db.warp_active_profile().await
+    }
+
+    /// The active profile's secrets, materialised for a renderer.
+    ///
+    /// The legacy row dereferences to `account.json`, because that is the file `usque` reads and the
+    /// secrets were never copied out of it. Every other row dereferences to its own file in the
+    /// catalogue directory.
+    async fn active_secrets(&self) -> Result<WarpSecrets, PublicError> {
+        match self.active_row().await? {
+            Some(row) if row.id == WARP_LEGACY_PROFILE_ID => {
+                Ok(WarpSecrets::Masque(self.ctx.accounts.load()?))
+            }
+            Some(row) => self.ctx.profiles.load(&row.id),
+            None if self.ctx.accounts.exists() => {
+                Ok(WarpSecrets::Masque(self.ctx.accounts.load()?))
+            }
+            None => Err(PublicError::new(
+                ErrorCode::WarpNotRegistered,
+                "this machine has no WARP profile",
+            )
+            .detail("add one with `nekotui warp profile add --generate`")),
+        }
+    }
+
+    /// The engine binary for `engine`, re-resolving once so a binary installed after start-up is
+    /// found.
+    ///
+    /// Which binary that is depends on the profile's transport (`ADR-0099`): `usque` for MASQUE,
+    /// `xray` for WireGuard. Resolving them from one cache would answer the second question with the
+    /// first one's binary, and the failure would surface as a port that never binds.
+    fn binary(&mut self, engine: WarpEngineKind) -> Result<BinaryInfo, PublicError> {
+        match engine {
+            WarpEngineKind::Usque => {
+                if self.binary.is_none() {
+                    self.binary = self
+                        .ctx
+                        .resolver
+                        .resolve_optional(&self.ctx.cfg)
+                        .ok()
+                        .flatten();
+                }
+                self.binary.clone().map(BinaryInfo::Usque).ok_or_else(|| {
+                    PublicError::new(
+                        ErrorCode::WarpEngineUnavailable,
+                        "the WARP engine (usque) is not installed",
+                    )
+                    .detail(
+                        "the release ships it as bin/usque; for a development build run `just \
+                             usque`, or point `usque_path` at it in the configuration",
+                    )
+                })
+            }
+            WarpEngineKind::Xray => self
                 .ctx
-                .resolver
+                .xray
                 .resolve_optional(&self.ctx.cfg)
                 .ok()
-                .flatten();
+                .flatten()
+                .map(BinaryInfo::Xray)
+                .ok_or_else(|| {
+                    PublicError::new(
+                        ErrorCode::WarpEngineUnavailable,
+                        "the WireGuard engine (xray) is not installed",
+                    )
+                    .detail(
+                        "a WARP profile registered as WireGuard runs through bin/xray; install the \
+                         release bundle, or point `xray_path` at the binary in the configuration",
+                    )
+                }),
         }
-        self.binary.clone().ok_or_else(|| {
-            PublicError::new(
-                ErrorCode::WarpEngineUnavailable,
-                "the WARP engine (usque) is not installed",
-            )
-            .detail(
-                "the release ships it as bin/usque; for a development build run `just usque`, or \
-                 point `usque_path` at it in the configuration",
-            )
-        })
     }
 
     /// One health tick. Returns whether the snapshot changed.
@@ -714,11 +892,22 @@ impl Actor {
         self.incident = None;
         self.publish(tx).await;
 
-        let account = self.account()?;
-        let binary = self.binary()?;
+        // The secrets are materialised once, and the attempt table comes out of them — so the engine
+        // is decided before a binary is looked for, and a WireGuard profile is never handed to
+        // `usque` (`ADR-0099`).
+        let secrets = self.active_secrets().await?;
+        let binary = self.binary(secrets.engine())?;
+        // Which binary this is decides what the sidecar's own errors mean, so it is recorded next to
+        // them: a log that says "could not parse config" without saying which engine produced it is
+        // half a diagnostic (the same class as `ADR-0094`'s dropped stderr, one layer up).
+        tracing::debug!(
+            target: "warp",
+            engine = %binary.describe(),
+            "starting the WARP sidecar"
+        );
         let state = self.ctx.db.load_warp_state().await.unwrap_or_default();
-        let table = variants_for(
-            &account,
+        let table = attempts_for(
+            &secrets,
             wanted.or(state.preferred_variant.as_deref()),
             state.last_ok_variant.as_deref(),
         )
@@ -732,15 +921,33 @@ impl Actor {
         let mut attempts: Vec<WarpProbeReport> = Vec::new();
         let mut first_start_error: Option<PublicError> = None;
 
-        for variant in table {
+        for attempt in table {
             if tokio::time::Instant::now() >= deadline {
                 break;
             }
+            let label = attempt.label();
+            let launch = match render_for(&secrets, &attempt, self.ctx.port, &self.paths().config) {
+                Ok(launch) => launch,
+                Err(error) => {
+                    // The same shape as a start that failed: a launch that cannot be rendered is an
+                    // attempt that never happened, and it has to appear in the incident table or the
+                    // report would claim fewer things were tried.
+                    first_start_error.get_or_insert_with(|| error.clone());
+                    attempts.push(WarpProbeReport {
+                        variant: label.clone(),
+                        at_ms: now_ms(),
+                        verdict: WarpVerdict::Unreachable,
+                        latency_ms: None,
+                        detail: Some(neko_runtime::warp::redact(&error.message)),
+                    });
+                    self.publish(tx).await;
+                    continue;
+                }
+            };
             let cancellation = CancellationToken::new();
             match RunningWarp::start(
-                &binary.path,
-                &account,
-                &variant,
+                binary.path(),
+                &launch,
                 self.ctx.port,
                 self.paths(),
                 cancellation,
@@ -748,10 +955,10 @@ impl Actor {
             .await
             {
                 Ok(running) => {
-                    let report = probe(variant.id, self.runtime_paths(), now_ms()).await;
+                    let report = probe(&label, self.runtime_paths(), now_ms()).await;
                     self.last_probe = Some(report.clone());
                     if report.is_success() {
-                        self.variant = Some(variant.id.to_owned());
+                        self.variant = Some(label.clone());
                         self.running = Some(running);
                         self.phase = WarpPhase::Up;
                         self.probe_failures = 0;
@@ -769,7 +976,7 @@ impl Actor {
                 Err(error) => {
                     first_start_error.get_or_insert_with(|| error.clone());
                     attempts.push(WarpProbeReport {
-                        variant: variant.id.to_owned(),
+                        variant: label.clone(),
                         at_ms: now_ms(),
                         verdict: WarpVerdict::Unreachable,
                         latency_ms: None,
@@ -828,21 +1035,32 @@ impl Actor {
         &mut self,
         tx: &watch::Sender<WarpSnapshot>,
     ) -> Result<Vec<WarpProbeReport>, PublicError> {
-        let account = self.account()?;
-        let binary = self.binary()?;
+        let secrets = self.active_secrets().await?;
+        let binary = self.binary(secrets.engine())?;
         let state = self.ctx.db.load_warp_state().await.unwrap_or_default();
-        let table = variants_for(&account, None, state.last_ok_variant.as_deref())?;
+        let table = attempts_for(&secrets, None, state.last_ok_variant.as_deref())?;
         let previous = self.running.take();
         self.phase = WarpPhase::Starting;
         self.publish(tx).await;
 
         let mut reports = Vec::with_capacity(table.len());
-        for variant in table {
+        for attempt in table {
+            let label = attempt.label();
             let cancellation = CancellationToken::new();
+            let Ok(launch) = render_for(&secrets, &attempt, self.ctx.port, &self.paths().config)
+            else {
+                reports.push(WarpProbeReport {
+                    variant: label,
+                    at_ms: now_ms(),
+                    verdict: WarpVerdict::Unreachable,
+                    latency_ms: None,
+                    detail: Some("the launch could not be rendered".to_owned()),
+                });
+                continue;
+            };
             let running = match RunningWarp::start(
-                &binary.path,
-                &account,
-                &variant,
+                binary.path(),
+                &launch,
                 self.ctx.port,
                 self.paths(),
                 cancellation,
@@ -852,7 +1070,7 @@ impl Actor {
                 Ok(running) => running,
                 Err(error) => {
                     reports.push(WarpProbeReport {
-                        variant: variant.id.to_owned(),
+                        variant: label,
                         at_ms: now_ms(),
                         verdict: WarpVerdict::Unreachable,
                         latency_ms: None,
@@ -861,7 +1079,7 @@ impl Actor {
                     continue;
                 }
             };
-            let report = probe(variant.id, self.runtime_paths(), now_ms()).await;
+            let report = probe(&label, self.runtime_paths(), now_ms()).await;
             reports.push(report);
             let _ = running.stop().await;
         }
@@ -886,11 +1104,14 @@ impl Actor {
             tracing::warn!(target: "warp", message = %error.message, "could not record the preferred variant");
         }
 
+        // A profile's own verdict is the one a `profile test` shows, so a sweep records it where the
+        // catalogue can read it back. The active profile only: `test` runs one profile.
+        self.record_active_probe(&reports).await;
         self.last_probe = reports.last().cloned();
         self.running = previous;
         self.phase = if was_running {
             WarpPhase::Up
-        } else if self.ctx.accounts.exists() {
+        } else if self.registered().await {
             WarpPhase::Idle
         } else {
             WarpPhase::Absent
@@ -919,6 +1140,44 @@ impl Actor {
         if let Err(error) = self.ctx.db.save_warp_state(updated).await {
             tracing::warn!(target: "warp", message = %error.message, "could not record the WARP state");
         }
+        // The per-profile verdict is a second, independent record: `warp_state.last_ok_variant`
+        // remembers the sweep's preference, while the catalogue remembers what each profile's last
+        // probe said. Both are updated because they answer different questions.
+        self.record_profile_probe(report).await;
+    }
+
+    /// Record a probe's verdict on the active profile's own row.
+    ///
+    /// The legacy row is skipped: its verdict lives in `warp_state` and it has no catalogue entry an
+    /// `up` would have to reproduce. A failure to write is logged, never fatal — a probe is an
+    /// observation, and losing the record of one must not fail the tunnel it observed.
+    async fn record_profile_probe(&self, report: &WarpProbeReport) {
+        let Ok(Some(row)) = self.active_row().await else {
+            return;
+        };
+        if row.id == WARP_LEGACY_PROFILE_ID {
+            return;
+        }
+        if let Err(error) = self
+            .ctx
+            .db
+            .warp_record_profile_probe(
+                &row.id,
+                report.at_ms,
+                report.verdict.as_str(),
+                Some(report.variant.as_str()),
+            )
+            .await
+        {
+            tracing::warn!(target: "warp", message = %error.message, "could not record the WARP profile probe");
+        }
+    }
+
+    /// Record a whole sweep's last verdict on the active profile.
+    async fn record_active_probe(&self, reports: &[WarpProbeReport]) {
+        if let Some(last) = reports.last() {
+            self.record_profile_probe(last).await;
+        }
     }
 
     /// Record the attempts of a failed `up`. `last_ok_variant` is deliberately left alone: the variant
@@ -934,6 +1193,53 @@ impl Actor {
         if let Err(error) = self.ctx.db.save_warp_state(updated).await {
             tracing::warn!(target: "warp", message = %error.message, "could not record the WARP attempts");
         }
+    }
+}
+
+/// A catalogue row as the interface's summary (`ADR-0100`).
+///
+/// A free function rather than an `Actor` method because the conversion reads nothing but the row;
+/// keeping it here also makes it the one place a stored string is decoded, so the store's vocabulary
+/// and the domain's cannot drift in two directions at once.
+fn summary_from_row(row: &WarpProfileRow) -> WarpProfileSummary {
+    let tunnel = if row.transport == WarpTunnelKind::WireGuard.as_str() {
+        WarpTunnelKind::WireGuard
+    } else {
+        WarpTunnelKind::Masque
+    };
+    let source = if row.source == WarpProfileSource::Imported.as_str() {
+        WarpProfileSource::Imported
+    } else {
+        WarpProfileSource::Generated
+    };
+    WarpProfileSummary {
+        id: row.id.clone(),
+        name: row.name.clone(),
+        source,
+        tunnel,
+        // The engine is derived from the transport, never read from the column: a stored engine that
+        // disagreed with the transport would be a profile no renderer accepts, and the type forbids it.
+        engine: tunnel.engine(),
+        endpoint: row.endpoint.clone(),
+        decoy: row.decoy.clone(),
+        has_client_id: row.has_client_id,
+        third_party_key: row.third_party_key,
+        created_at_ms: row.created_at_ms,
+        last_ok_at: row.last_ok_at_ms,
+        last_ok_variant: row.last_ok_variant.clone(),
+        verdict: verdict_from_str(row.verdict.as_deref()),
+    }
+}
+
+/// The stored verdict string back to the domain's enum, or `None` for an unprobed row.
+fn verdict_from_str(value: Option<&str>) -> Option<WarpVerdict> {
+    match value? {
+        "on" => Some(WarpVerdict::On),
+        "plus" => Some(WarpVerdict::Plus),
+        "off" => Some(WarpVerdict::Off),
+        "unreachable" => Some(WarpVerdict::Unreachable),
+        "error" => Some(WarpVerdict::Error),
+        _ => None,
     }
 }
 
@@ -981,6 +1287,34 @@ pub struct WarpDoctor {
     pub primary_held: bool,
 }
 
+/// What adding a profile produced, for the interface to report (`ADR-0100`).
+///
+/// No secret, and no path to one: the id is the handle and the name is the label, and a caller that
+/// needs either reads it from `profile_list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarpProfileAdded {
+    pub id: String,
+    pub name: String,
+}
+
+/// A free function that reads a literal address out of an endpoint that may carry a port.
+///
+/// `"162.159.195.1:3581"` and `"162.159.195.1"` and `"[2606:4700::1]:2408"` are all addresses;
+/// a host name is not, and returns `None` so a caller can replace it with a pool address. Never a
+/// DNS resolution: the whole point of the pool is that a literal is what gets dialled.
+fn endpoint_address(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(address) = raw.parse::<std::net::IpAddr>() {
+        return Some(address.to_string());
+    }
+    raw.parse::<std::net::SocketAddr>()
+        .ok()
+        .map(|socket| socket.ip().to_string())
+}
+
 /// The WARP subsystem as the product uses it.
 ///
 /// Built per call from handles, exactly like `DnsService` and `ZapretService`: the service holds no
@@ -998,8 +1332,9 @@ pub struct WarpService {
     engine: Arc<dyn TunnelEngine>,
     engine_handle: Option<WarpEngineHandle>,
     accounts: AccountStore,
-    resolver: UsqueResolver,
-    cfg: AppConfig,
+    /// The catalogue's per-profile secrets (`ADR-0100`). Derived from `paths`, so the constructor's
+    /// signature does not grow a field every caller would have to thread.
+    profiles: ProfileStore,
     port: u16,
 }
 
@@ -1021,19 +1356,21 @@ impl WarpService {
         db: DbHandle,
         engine: Arc<dyn TunnelEngine>,
         engine_handle: Option<WarpEngineHandle>,
-        resolver: UsqueResolver,
-        cfg: AppConfig,
+        cfg: &AppConfig,
     ) -> Self {
+        // The base port is the only thing the service needs from the config, and it is read once
+        // here rather than stored: the service never re-derives it (rule §22.19 — it is computed,
+        // never configured).
         let port = neko_domain::ports::warp_port(cfg.socks_port);
         let accounts = AccountStore::new(paths.warp_account_file());
+        let profiles = ProfileStore::new(paths.warp_profiles_dir());
         Self {
             paths,
             db,
             engine,
             engine_handle,
             accounts,
-            resolver,
-            cfg,
+            profiles,
             port,
         }
     }
@@ -1140,6 +1477,288 @@ impl WarpService {
             account_file: self.accounts.path().display().to_string(),
             via: via.map(ToOwned::to_owned),
         })
+    }
+
+    // ── the catalogue (`ADR-0100`) ──────────────────────────────────────────────────────────────
+
+    /// Generate a profile by registering a fresh Cloudflare device (`ADR-0101`).
+    ///
+    /// One modal, two transports: `WireGuard` stops after step 1 and keeps the X25519 key it made,
+    /// MASQUE runs the whole two-step enrolment. Both write a `0600` secrets file and a catalogue row,
+    /// and neither touches the legacy `account.json` (`setup` owns that path).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::WarpTosRequired`] before any request, and whatever [`register`]/[`register_wg`]
+    /// report otherwise.
+    pub async fn profile_add_generated(
+        &self,
+        transport: WarpTunnelKind,
+        via: Option<&str>,
+    ) -> Result<WarpProfileAdded, PublicError> {
+        let mut options = RegisterOptions::accepting_tos();
+        options.via = via.map(ToOwned::to_owned);
+        let id = uuid::Uuid::now_v7().to_string();
+        let now = now_ms();
+        let (secrets, name, endpoint, decoy) = match transport {
+            WarpTunnelKind::WireGuard => {
+                let WgRegistration {
+                    account,
+                    endpoint: address,
+                    notes,
+                } = register_wg(&options).await?;
+                for note in notes {
+                    tracing::info!(target: "warp", note = %note, "WARP registration note");
+                }
+                let endpoint = account
+                    .endpoint_ports
+                    .first()
+                    .map(|port| format!("{address}:{port}"));
+                let decoy = WarpDecoy::default_quic();
+                let label = decoy.label().to_owned();
+                let material = WireGuardMaterial {
+                    account,
+                    decoy,
+                    endpoint: address,
+                };
+                (
+                    WarpSecrets::WireGuard(material),
+                    "WARP (WireGuard)".to_owned(),
+                    endpoint,
+                    Some(label),
+                )
+            }
+            WarpTunnelKind::Masque => {
+                let account = register(&options).await?;
+                let endpoint = [&account.endpoint_v4, &account.endpoint_h2_v4]
+                    .into_iter()
+                    .find(|value| !value.trim().is_empty())
+                    .cloned();
+                (
+                    WarpSecrets::Masque(account),
+                    WARP_LEGACY_PROFILE_NAME.to_owned(),
+                    endpoint,
+                    None,
+                )
+            }
+        };
+        let draft = WarpProfileDraft {
+            id: id.clone(),
+            name: name.clone(),
+            source: WarpProfileSource::Generated,
+            tunnel: transport,
+            endpoint,
+            decoy,
+            has_client_id: secrets
+                .wireguard()
+                .is_some_and(|material| material.account.reserved.is_some()),
+            third_party_key: false,
+            created_at_ms: now,
+        };
+        self.persist_profile(draft, &secrets).await?;
+        self.mark_tos(now).await?;
+        self.engine.refresh().await?;
+        Ok(WarpProfileAdded { id, name })
+    }
+
+    /// Import a profile from a `wg-quick`/`AmneziaWG` `.conf` (supplement D5).
+    ///
+    /// The endpoint is turned into an **address** here: a file that named
+    /// `engage.cloudflareclient.com` gets a pool address instead and a note, because the address form
+    /// is the one measured to dial (iteration 35, `warp-w0-findings.md` §12).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::ParseFailed`] when the file is not a config at all and
+    /// [`ErrorCode::WarpProfileImportRejected`] when it is one but not a WARP profile (a different
+    /// peer key, or `AmneziaWG` parameters only a server would use).
+    pub async fn profile_add_import(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<WarpProfileAdded, PublicError> {
+        let text = std::fs::read_to_string(path).map_err(|error| {
+            PublicError::new(ErrorCode::IoError, "cannot read the WARP profile file")
+                .detail(format!("{}: {error}", path.display()))
+        })?;
+        let import = neko_runtime::warp::wgconf::parse(&text)?;
+        for note in &import.notes {
+            tracing::info!(target: "warp", note = %note, "WARP import note");
+        }
+        let endpoint = import
+            .endpoint
+            .as_deref()
+            .and_then(endpoint_address)
+            .unwrap_or_else(neko_runtime::warp::wgconf::pool_endpoint);
+        // A plain `wg-quick` WARP file carries no obfuscation, and a profile without one does not
+        // tunnel on a blocked network (measured: the same profile with the recipe answered 6 of 6
+        // where the bare one answered 0). So an import with no recipe gets the built-in QUIC one,
+        // with a note — refusing it would hand the user a profile that cannot work.
+        let mut decoy = import.decoy;
+        if decoy.is_effectively_empty() {
+            decoy = WarpDecoy::default_quic();
+            tracing::info!(
+                target: "warp",
+                "the imported profile carried no decoy; the built-in QUIC recipe is used"
+            );
+        }
+        let decoy_label = (!decoy.is_effectively_empty()).then(|| decoy.label().to_owned());
+        let name = path.file_stem().map_or_else(
+            || "WARP (imported)".to_owned(),
+            |stem| stem.to_string_lossy().into_owned(),
+        );
+        let id = uuid::Uuid::now_v7().to_string();
+        let now = now_ms();
+        let material = WireGuardMaterial {
+            account: import.account,
+            decoy,
+            endpoint: endpoint.clone(),
+        };
+        let draft = WarpProfileDraft {
+            id: id.clone(),
+            name: name.clone(),
+            source: WarpProfileSource::Imported,
+            tunnel: WarpTunnelKind::WireGuard,
+            endpoint: Some(endpoint),
+            decoy: decoy_label,
+            has_client_id: material.account.reserved.is_some(),
+            third_party_key: true,
+            created_at_ms: now,
+        };
+        self.persist_profile(draft, &WarpSecrets::WireGuard(material))
+            .await?;
+        self.engine.refresh().await?;
+        Ok(WarpProfileAdded { id, name })
+    }
+
+    /// Every profile, oldest first, with the legacy `account.json` materialised into a row.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the database reports.
+    pub async fn profile_list(&self) -> Result<Vec<WarpProfileSummary>, PublicError> {
+        // The actor owns the legacy materialisation (`a machine that carried account.json into this
+        // version`), and a refresh is what runs it before this read. Its failure is not fatal: an
+        // empty catalogue is an ordinary state.
+        let _ = self.engine.refresh().await;
+        Ok(self
+            .db
+            .warp_list_profiles()
+            .await?
+            .iter()
+            .map(summary_from_row)
+            .collect())
+    }
+
+    /// Choose the profile `up` will start.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::WarpProfileNotFound`] when the id is not in the catalogue.
+    pub async fn profile_use(&self, id: &str) -> Result<WarpSnapshot, PublicError> {
+        self.db.warp_set_active_profile(id).await?;
+        self.engine.refresh().await?;
+        Ok(self.reported().await)
+    }
+
+    /// Remove a profile and its secrets file.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::Conflict`] for the legacy profile (it is `account.json`, and `forget` owns it) and
+    /// for the active profile (switch away first); [`ErrorCode::WarpProfileNotFound`] for an id that is
+    /// not there.
+    pub async fn profile_remove(&self, id: &str) -> Result<WarpSnapshot, PublicError> {
+        if id == WARP_LEGACY_PROFILE_ID {
+            return Err(PublicError::new(
+                ErrorCode::Conflict,
+                "this profile came from account.json",
+            )
+            .detail("run `nekotui warp forget` to remove it"));
+        }
+        if let Some(active) = self.db.warp_active_profile().await?
+            && active.id == id
+        {
+            return Err(PublicError::new(
+                ErrorCode::Conflict,
+                "the active WARP profile cannot be removed",
+            )
+            .detail("switch to another profile first"));
+        }
+        if !self.db.warp_remove_profile(id).await? {
+            return Err(PublicError::new(
+                ErrorCode::WarpProfileNotFound,
+                "no WARP profile with this id",
+            )
+            .detail(format!("{id:?} is not in warp_profiles")));
+        }
+        // The secret file goes second, and a failure to remove it is logged rather than fatal: a row
+        // without a body reads as unusable, while an orphan file is swept later.
+        if let Err(error) = self.profiles.remove(id) {
+            tracing::warn!(target: "warp", message = %error.message, "the WARP profile's secrets file was not removed");
+        }
+        self.engine.refresh().await?;
+        Ok(self.reported().await)
+    }
+
+    /// Probe a profile's variants.
+    ///
+    /// The sweep runs the **active** profile (the engine's one model of "what `up` would start"), so
+    /// testing any other profile is refused by name rather than silently testing the wrong one.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::InvalidArgument`] when `id` names a profile that is not active, plus the
+    /// prerequisite and engine errors [`Self::test`] reports.
+    pub async fn profile_test(
+        &self,
+        id: Option<&str>,
+    ) -> Result<Vec<WarpProbeReport>, PublicError> {
+        if let Some(id) = id {
+            let active = self.db.warp_active_profile().await?;
+            if active.as_ref().map(|row| row.id.as_str()) != Some(id) {
+                return Err(PublicError::new(
+                    ErrorCode::InvalidArgument,
+                    "the profile is not the active one",
+                )
+                .detail(format!("run `nekotui warp profile use {id}` first")));
+            }
+        }
+        self.test().await
+    }
+
+    /// Write a catalogue row and then its secrets file.
+    ///
+    /// Row first, then file: a crash between them leaves a row without a body, which reads as an
+    /// unusable profile rather than as a secret with no name. A file that cannot be written rolls the
+    /// row back, so the catalogue never shows a profile that cannot start.
+    async fn persist_profile(
+        &self,
+        draft: WarpProfileDraft,
+        secrets: &WarpSecrets,
+    ) -> Result<(), PublicError> {
+        let id = draft.id.clone();
+        self.db.warp_add_profile(draft).await?;
+        if let Err(error) = self.profiles.store(&id, secrets) {
+            let _ = self.db.warp_remove_profile(&id).await;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Record that the terms were accepted by the act of adding a profile.
+    ///
+    /// The acceptance gate is on **our registration** (supplement C8); a profile exists only because
+    /// the user asked for one, so the act is the acceptance. The two timestamps are written once.
+    async fn mark_tos(&self, now: i64) -> Result<(), PublicError> {
+        let mut state = self.load_state().await?;
+        state.generation = state.generation.saturating_add(1);
+        if state.tos_accepted_at.is_none() {
+            state.tos_accepted_at = Some(now);
+        }
+        if state.registered_at.is_none() {
+            state.registered_at = Some(now);
+        }
+        self.db.save_warp_state(state).await
     }
 
     /// Bring the tunnel up and make sure the row exists (§11.2 `up`, §7.2, §7.3 п.1–3).
@@ -1326,12 +1945,22 @@ impl WarpService {
     /// reads the stored row rather than the process-global environment, because acceptance is a fact
     /// about this installation.
     async fn prerequisites(&self) -> Result<(), PublicError> {
-        if !self.accounts.exists() {
+        // "Something to run" is now a profile, not only an `account.json`: a WireGuard-only machine
+        // has no account file and is nonetheless ready. The engine check is left to the actor, which
+        // resolves the profile's own transport (xray or usque) and reports the missing binary by name.
+        let has_profile = self.accounts.exists()
+            || !self
+                .db
+                .warp_list_profiles()
+                .await
+                .unwrap_or_default()
+                .is_empty();
+        if !has_profile {
             return Err(PublicError::new(
                 ErrorCode::WarpNotRegistered,
-                "this machine has no WARP account",
+                "this machine has no WARP profile",
             )
-            .detail("run `nekotui warp setup` (and accept Cloudflare's terms) first"));
+            .detail("add one with `nekotui warp profile add --generate`"));
         }
         if self.load_state().await?.tos_accepted_at.is_none() {
             return Err(PublicError::new(
@@ -1339,20 +1968,28 @@ impl WarpService {
                 "Cloudflare's terms have not been accepted",
             ));
         }
-        // `resolve_optional` answering `Err` is a *configured* path that does not exist, which is a
-        // user mistake worth naming; the engine's own answer is the ordinary "not installed" case.
-        self.resolver.resolve_optional(&self.cfg)?;
-        if self.engine.engine_available() {
-            return Ok(());
+        // The binary a profile needs depends on its transport (`ADR-0099`). The engine handle reports
+        // the **MASQUE** binary (`usque`); the WireGuard binary (`xray`) is resolved by the actor per
+        // transport, and a missing one is named there. So the pre-check covers exactly the MASQUE
+        // case, which is also the legacy `account.json` one — a machine with no profile row at all.
+        let needs_usque = self
+            .db
+            .warp_active_profile()
+            .await
+            .ok()
+            .flatten()
+            .is_none_or(|row| row.transport != WarpTunnelKind::WireGuard.as_str());
+        if needs_usque && !self.engine.engine_available() {
+            return Err(PublicError::new(
+                ErrorCode::WarpEngineUnavailable,
+                "the WARP engine (usque) is not installed",
+            )
+            .detail(
+                "the release ships it as bin/usque; for a development build run `just usque`, or \
+                 point `usque_path` at it in the configuration",
+            ));
         }
-        Err(PublicError::new(
-            ErrorCode::WarpEngineUnavailable,
-            "the WARP engine (usque) is not installed",
-        )
-        .detail(
-            "the release ships it as bin/usque; for a development build run `just usque`, or \
-             point `usque_path` at it in the configuration",
-        ))
+        Ok(())
     }
 
     /// §7.3 п.3 and §11.3: the `WARP` group and its one row, brought to the contract.

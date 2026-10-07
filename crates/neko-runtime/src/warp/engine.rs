@@ -47,6 +47,9 @@ pub const READY_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a polite stop waits before the process is killed. Handbook §12.3.
 pub const STOP_GRACE: Duration = Duration::from_secs(2);
 
+/// The sidecar's log file name. Engine-neutral — see [`WarpRuntimePaths::under`].
+pub const LOG_NAME: &str = "engine.log";
+
 /// Everything on disk the sidecar owns while it runs.
 ///
 /// A struct rather than three loose paths because the three files have one lifecycle: they are all
@@ -65,13 +68,17 @@ pub struct WarpRuntimePaths {
 
 impl WarpRuntimePaths {
     /// The three paths under `dir`, which is [`neko_platform::AppPaths::warp_runtime_dir`].
+    ///
+    /// The log is named for the **sidecar**, not for the engine: it holds whichever binary ran
+    /// (`usque` for MASQUE, `xray` for WireGuard — `ADR-0099`). A file called `usque.log` while
+    /// `xray` is what wrote it is a diagnostic that lies about what the user is looking at.
     #[must_use]
     pub fn under(dir: impl Into<PathBuf>) -> Self {
         let dir = dir.into();
         Self {
             config: dir.join("config.json"),
             run_pid: dir.join("run.pid"),
-            log: dir.join("usque.log"),
+            log: dir.join(LOG_NAME),
             dir,
         }
     }
@@ -107,6 +114,11 @@ pub struct RunningWarp {
 impl RunningWarp {
     /// Start the sidecar and wait until it is listening.
     ///
+    /// The engine does **not** render: `launch` arrives ready (supplement D7). That is the whole
+    /// reason this type can run two different binaries — it never learns whether the config it wrote
+    /// is a MASQUE account or an Xray `wireguard` outbound, and `WarpLaunch::engine` is the only
+    /// thing it knows about the choice, for the log line.
+    ///
     /// Order of operations is load-bearing: the config is written and the pid recorded **before** the
     /// spawn, so a process that outlives this call is always attributable, and the reservation of the
     /// port is released immediately before the spawn so the engine can take it.
@@ -119,14 +131,12 @@ impl RunningWarp {
     /// Every one of those leaves the runtime directory clean.
     pub async fn start(
         binary: &Path,
-        account: &super::account::WarpAccount,
-        variant: &super::variants::WarpVariant,
+        launch: &super::spec::WarpLaunch,
         port: u16,
         paths: WarpRuntimePaths,
         cancellation: CancellationToken,
     ) -> Result<Self, PublicError> {
-        let launch = super::spec::render(account, variant, port, &paths.config)?;
-        super::spec::write_config(&paths.config, &launch)?;
+        super::spec::write_config(&paths.config, launch)?;
 
         // Reserve, then release. Binding tells us the port is free *now*; keeping the socket would
         // steal it from the engine, which is the classic double-bind race in every sidecar launcher.
@@ -153,7 +163,7 @@ impl RunningWarp {
                 })?;
         drop(reservation);
 
-        // `File::create` would leave `usque.log` at the process umask — measured as `0644` on this
+        // `File::create` would leave the log at the process umask — measured as `0644` on this
         // machine's default — and the engine's output is the one stream that can echo a token from a
         // failed handshake. The mode is set on the open, not by a `chmod` afterwards, because a window
         // in which the file exists with the umask is a window in which it exists.
@@ -166,8 +176,11 @@ impl RunningWarp {
         }
         let log = stdout_options.open(&paths.log).map_err(|error| {
             paths.sweep();
-            PublicError::new(ErrorCode::IoError, "cannot create the usque log file")
-                .detail(format!("{}: {error}", paths.log.display()))
+            PublicError::new(
+                ErrorCode::IoError,
+                "cannot create the WARP sidecar log file",
+            )
+            .detail(format!("{}: {error}", paths.log.display()))
         })?;
 
         let mut command = Command::new(binary);
@@ -232,7 +245,7 @@ impl RunningWarp {
             child,
             paths,
             port,
-            variant: variant.id.to_owned(),
+            variant: launch.label.clone(),
             log_task,
         };
         match running.wait_ready(cancellation).await {
@@ -369,10 +382,11 @@ impl RunningWarp {
                     ErrorCode::Timeout,
                     format!("the WARP sidecar did not bind 127.0.0.1:{}", self.port),
                 )
-                .detail(
-                    "the process is running but nothing is listening; `nekotui doctor` shows the \
-                     last lines of usque.log",
-                ));
+                .detail(format!(
+                    "the process is running but nothing is listening; `nekotui warp doctor` shows \
+                     the last lines of {}",
+                    LOG_NAME
+                )));
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
@@ -547,7 +561,7 @@ fn write_private(path: &Path, text: &str) -> Result<(), PublicError> {
 /// The last `limit` bytes of `path`, for a failure message.
 fn tail(path: &Path, limit: usize) -> String {
     let Ok(text) = std::fs::read_to_string(path) else {
-        return String::from("(usque.log is empty or unreadable)");
+        return String::from("(the WARP sidecar log is empty or unreadable)");
     };
     let start = text.len().saturating_sub(limit);
     // Walk back to a character boundary so a multi-byte tail cannot panic.
@@ -562,8 +576,13 @@ fn tail(path: &Path, limit: usize) -> String {
 mod tests {
     use super::*;
     use crate::warp::account::WarpAccount;
+    use crate::warp::decoy::WarpDecoy;
+    use crate::warp::profile::{WarpAttempt, WarpSecrets, WireGuardMaterial};
+    use crate::warp::spec::{WarpLaunch, render_for};
     use crate::warp::variants::{WarpTransport, WarpVariant};
+    use crate::warp::wgconf::{WARP_PEER_PUBLIC_KEY, WgAccount};
     use crate::warp::{fake_usque, secret};
+    use neko_domain::warp::WarpEngineKind;
     use std::time::Instant as StdInstant;
 
     fn scratch(tag: &str) -> PathBuf {
@@ -600,6 +619,17 @@ mod tests {
             transport: WarpTransport::H3,
             note: "QUIC",
         }
+    }
+
+    /// A launch for `variant`, rendered the way the caller renders it.
+    ///
+    /// `RunningWarp` no longer renders (supplement D7), so a test that wants a sidecar has to build
+    /// its launch first — through `render_for`, with the secrets and the attempt, exactly as
+    /// `WarpService` does. A test that constructed a `WarpLaunch` by hand would be testing a launch
+    /// no renderer ever produces.
+    fn launch(config: &Path, port: u16, variant: &WarpVariant) -> WarpLaunch {
+        let secrets = WarpSecrets::Masque(account());
+        render_for(&secrets, &WarpAttempt::Transport(*variant), port, config).expect("render")
     }
 
     /// A free loopback port, released before use. The engine binds it in between, which is the same
@@ -646,10 +676,10 @@ mod tests {
         let port = free_port();
         let binary = fake_usque(&dir, listener_script());
         let paths = WarpRuntimePaths::under(dir.join("run"));
+        let launch = launch(&paths.config, port, &h3());
         let running = RunningWarp::start(
             &binary,
-            &account(),
-            &h3(),
+            &launch,
             port,
             paths.clone(),
             CancellationToken::new(),
@@ -691,10 +721,10 @@ mod tests {
         let port = free_port();
         let binary = fake_usque(&dir, "echo 'boom: no such key' >&2\nexit 1");
         let paths = WarpRuntimePaths::under(dir.join("run"));
+        let launch = launch(&paths.config, port, &h3());
         let error = RunningWarp::start(
             &binary,
-            &account(),
-            &h3(),
+            &launch,
             port,
             paths.clone(),
             CancellationToken::new(),
@@ -718,10 +748,10 @@ mod tests {
         let port = free_port();
         let binary = fake_usque(&dir, listener_script());
         let paths = WarpRuntimePaths::under(dir.join("run"));
+        let launch = launch(&paths.config, port, &h3());
         let mut running = RunningWarp::start(
             &binary,
-            &account(),
-            &h3(),
+            &launch,
             port,
             paths.clone(),
             CancellationToken::new(),
@@ -869,10 +899,10 @@ mod tests {
         let port = holder.local_addr().expect("addr").port();
         let binary = fake_usque(&dir, listener_script());
         let paths = WarpRuntimePaths::under(dir.join("run"));
+        let launch = launch(&paths.config, port, &h3());
         let error = RunningWarp::start(
             &binary,
-            &account(),
-            &h3(),
+            &launch,
             port,
             paths.clone(),
             CancellationToken::new(),
@@ -910,16 +940,10 @@ mod tests {
         let paths = WarpRuntimePaths::under(dir.join("run"));
         let cancellation = CancellationToken::new();
         cancellation.cancel();
-        let error = RunningWarp::start(
-            &binary,
-            &account(),
-            &h3(),
-            port,
-            paths.clone(),
-            cancellation,
-        )
-        .await
-        .expect_err("cancelled");
+        let launch = launch(&paths.config, port, &h3());
+        let error = RunningWarp::start(&binary, &launch, port, paths.clone(), cancellation)
+            .await
+            .expect_err("cancelled");
         assert_eq!(error.code, ErrorCode::Cancelled);
         assert!(
             !paths.config.exists(),
@@ -933,7 +957,7 @@ mod tests {
     #[test]
     fn the_log_tail_is_cut_on_a_character_boundary() {
         let dir = scratch("tail");
-        let path = dir.join("usque.log");
+        let path = dir.join(LOG_NAME);
         let text = "ё".repeat(400);
         std::fs::write(&path, &text).expect("write");
         let last = tail(&path, 101);
@@ -945,8 +969,105 @@ mod tests {
         assert!(last.len() <= 104);
         assert_eq!(
             tail(&dir.join("absent.log"), 10),
-            "(usque.log is empty or unreadable)"
+            "(the WARP sidecar log is empty or unreadable)"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The log's name is engine-neutral and is spelled in two crates. They are pinned to each other
+    /// because a disagreement is a diagnostic that cannot find the file it is asking the user for:
+    /// `doctor` reads one path, the engine writes the other.
+    #[test]
+    fn the_log_name_is_the_same_in_the_paths_and_the_engine() {
+        assert_eq!(
+            LOG_NAME,
+            neko_platform::AppPaths::WARP_SIDECAR_LOG_NAME,
+            "two crates name one file"
+        );
+        assert_eq!(LOG_NAME, "engine.log");
+        assert!(
+            !LOG_NAME.contains("usque") && !LOG_NAME.contains("xray"),
+            "the sidecar's log must not name one of the two engines: {LOG_NAME}"
+        );
+        let dir = scratch("log-name");
+        let paths = WarpRuntimePaths::under(dir.join("run"));
+        assert_eq!(
+            paths.log.file_name().and_then(|v| v.to_str()),
+            Some(LOG_NAME)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A launch carries its own name and engine, so the process owner can run either engine without
+    /// knowing what a profile is (supplement D7).
+    #[test]
+    fn the_engine_records_the_label_it_was_given_and_not_a_variant_it_guessed() {
+        let secrets = WarpSecrets::Masque(account());
+        let wireguard = WarpSecrets::WireGuard(WireGuardMaterial {
+            account: WgAccount {
+                private_key: secret("cHJpdmF0ZS1rZXktYnl0ZXM"),
+                address_v4: "172.16.0.2".to_owned(),
+                address_v6: String::new(),
+                peer_public_key: WARP_PEER_PUBLIC_KEY.to_owned(),
+                mtu: 1280,
+                reserved: None,
+                device_id: String::new(),
+                access_token: secret(""),
+                endpoint_ports: vec![2408],
+                created_at_ms: 1_700_000_000_000,
+            },
+            decoy: WarpDecoy::none(),
+            endpoint: "162.159.195.1".to_owned(),
+        });
+        let masque = render_for(
+            &secrets,
+            &WarpAttempt::Transport(h3()),
+            2096,
+            Path::new("/run/warp/config.json"),
+        )
+        .expect("render");
+        assert_eq!(masque.label, "h3");
+        assert_eq!(masque.engine, WarpEngineKind::Usque);
+
+        let wg = render_for(
+            &wireguard,
+            &WarpAttempt::Endpoint {
+                address: "162.159.195.1".to_owned(),
+                port: 2408,
+            },
+            2096,
+            Path::new("/run/warp/config.json"),
+        )
+        .expect("render");
+        assert_eq!(wg.label, "wg:162.159.195.1:2408");
+        assert_eq!(wg.engine, WarpEngineKind::Xray);
+        // And the two engines really are two different argv shapes.
+        assert_eq!(wg.argv[0], "run");
+        assert_eq!(masque.argv[0], "socks");
+    }
+
+    /// The dispatch refuses a pair that cannot work rather than handing a WireGuard endpoint to
+    /// `usque`: the alternative is the engine's own confused error, three layers from the reason.
+    #[test]
+    fn an_attempt_and_a_profile_that_disagree_are_refused() {
+        let secrets = WarpSecrets::Masque(account());
+        let error = render_for(
+            &secrets,
+            &WarpAttempt::Endpoint {
+                address: "162.159.195.1".to_owned(),
+                port: 2408,
+            },
+            2096,
+            Path::new("/run/warp/config.json"),
+        )
+        .expect_err("a MASQUE account has no WireGuard endpoint");
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        let text = format!("{} {}", error.message, error.detail.unwrap_or_default());
+        assert!(text.contains("masque"), "the transport is named: {text}");
+        assert!(text.contains("usque"), "and the engine it needs: {text}");
+        assert!(
+            text.contains("xray"),
+            "and the one that was asked for: {text}"
+        );
     }
 }

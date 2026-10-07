@@ -322,7 +322,7 @@ impl AccountStore {
 /// window between "created" and "chmod" is a window in which the file exists at the process umask —
 /// which is `0644` on most systems, and readable by every account on the machine for as long as it
 /// takes.
-fn write_private(path: &Path, body: &[u8]) -> Result<(), PublicError> {
+pub(super) fn write_private(path: &Path, body: &[u8]) -> Result<(), PublicError> {
     use std::io::Write as _;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
