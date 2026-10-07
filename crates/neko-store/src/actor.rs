@@ -5560,6 +5560,80 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    /// An `error` observation keeps its verdict and stores no degree, and an all-cut one keeps both.
+    ///
+    /// `ADR-0092`: a run that reached no endpoint measured nothing about the strategy, so
+    /// `ZapretTestReport::degree()` returns an empty degree for it. The empty degree is not a second
+    /// state to persist — `row_zapret_summary` already reads `test_total == 0` as "no observation" —
+    /// so the row keeps its verdict and loses its numbers. That is the whole chain behind the TUI
+    /// printing `error` where it used to print `0/9`, and it is asserted here because the link is a
+    /// column convention rather than a type: nothing in the compiler would notice if `total` stopped
+    /// being the discriminator.
+    #[tokio::test]
+    async fn an_error_observation_keeps_its_verdict_and_drops_its_degree() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-zapret-error-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let group = db
+            .create_group("Probe".into(), GroupKind::Zapret, None)
+            .await
+            .expect("create zapret group");
+        let spec = test_zapret_spec("no-verdict");
+        let id = spec.id;
+        db.zapret_insert(group.id, spec.clone(), spec.provenance.clone(), vec![])
+            .await
+            .expect("insert");
+
+        db.zapret_record_test(id, TestOutcome::Error, test_degree(0, 0, &[]))
+            .await
+            .expect("record test");
+
+        let row = db
+            .zapret_list_summaries(group.id)
+            .await
+            .expect("summaries")
+            .into_iter()
+            .find(|row| row.id == id)
+            .expect("summary");
+        assert_eq!(
+            row.last_test,
+            Some(TestOutcome::Error),
+            "the verdict is an observation and must be kept"
+        );
+        assert_eq!(
+            row.last_test_degree, None,
+            "an error has no numbers, and `test_total == 0` is how the row says so"
+        );
+        assert!(
+            row.last_test_at_ms.is_some(),
+            "and it still counts as having been observed"
+        );
+
+        // The same zero answered with nine cut is a *measurement* — nine endpoints exercised, none
+        // answering — so it keeps its count. The rule is about the empty degree, not about the
+        // verdict being an unhappy one.
+        db.zapret_record_test(id, TestOutcome::Unreachable, test_degree(0, 9, &[]))
+            .await
+            .expect("record test");
+        let row = db
+            .zapret_list_summaries(group.id)
+            .await
+            .expect("summaries")
+            .into_iter()
+            .find(|row| row.id == id)
+            .expect("summary");
+        assert_eq!(
+            row.last_test_degree.as_ref().map(ZapretTestDegree::ratio),
+            Some("0/9".to_owned()),
+            "an all-cut run is a measurement and keeps its count"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[tokio::test]
     async fn zapret_insert_refuses_groups_that_are_not_zapret() {
         let path = std::env::temp_dir().join(format!(

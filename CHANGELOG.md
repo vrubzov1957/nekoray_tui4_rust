@@ -1,5 +1,50 @@
 # Changelog
 
+## Unreleased — iteration 32
+
+- **An `error` is no longer shown as `0/9`, and the zapret2 "regression" it caused is not one**
+  (`ADR-0092`). The maintainer read `tests4.png` as "the zapret2 engine has been broken by iterations
+  30 and 31 — no flowseal profile opens YouTube any more", and the row that carried the argument was
+  `2:general ALT` at `0/9`. That row's stored verdict is `TestOutcome::Error` — "no endpoint answered
+  **and none was cut**", which is every probe failing on the way out (DNS or connect). Nothing about
+  the strategy was measured.
+
+  - **`ZapretTestReport::degree()` returns an empty degree for `TestOutcome::Error`.** It computed
+    `0/9` from the probes without consulting the verdict, and `zapret_test_display` prefers a non-empty
+    degree over the verdict — so the cell said `0/9`, in the grey `zapret_degree_color` reserves for
+    "does not work", which is exactly what a genuinely all-cut strategy gets. Nothing else had to
+    change: `neko-store`'s `row_zapret_summary` already reads `test_total == 0` as "no observation", so
+    the row keeps its verdict and loses its numbers, and the cell renders `error` — in red, a louder
+    signal than the grey `0/9` it replaces. `nekotui zapret test` says
+    `no verdict: none of the 9 probes reached an endpoint` instead of `0/9 endpoints answered`, and
+    still prints the per-probe lines. `0/9` keeps its old meaning: nine endpoints probed, none
+    answered, at least one cut. Nine of the nineteen z2 flowseal rows legitimately have it.
+  - **The regression does not exist, and that is now measured rather than argued.** A new
+    `scripts/zapret-z2-fingerprint.py` hashes the catalog's `ir_json` (with `id` stripped) plus
+    `argv.txt`, `rule.nft`, `singbox.json`, `engine` and a name-keyed digest of the staged assets, per
+    z2 preset. The pre-reinstall catalog and the live home are **identical on all nineteen**; the exit
+    image predates `tests3`; and a fresh 22-row sweep reproduces `tests3` and not `tests4`. `tests3`
+    and `tests4` are one configuration measured twice and differ **only** in the `Y` badge, which four
+    rows lose because one YouTube endpoint (`youtube-video-redirect`) sits on the five-second budget —
+    the endpoint `ADR-0089` had already identified as the only thing that wobbles. Today
+    `general ALT4` and `general FAKE TLS AUTO ALT2` clear all four YouTube endpoints and all three
+    zapret1 controls score 9/9.
+  - **A second, independent confirmation of `ADR-0089`.** Sweeping the pre-revert catalog (backup
+    01:21, ADR-0087 still applied) against the shipped verbatim pack reproduces ADR-0089's published
+    figures exactly: ceiling 6/9, YouTube clear in **none** against 3 of 19, Cloudflare clear in three
+    against six. It also shows why the raw endpoint count is the wrong metric — the patched arm scores
+    *higher* (78 against 60) purely by desyncing Google traffic that was never blocked, while costing
+    YouTube and Cloudflare.
+  - **Guarded, not just fixed.** `neko-runtime`'s
+    `an_error_has_no_degree_where_an_all_cut_run_has_a_zero_one` takes the verdict from
+    `overall_outcome` rather than passing it in, so the pair cannot drift; `neko-store`'s
+    `an_error_observation_keeps_its_verdict_and_drops_its_degree` pins the column convention
+    (`test_total == 0` means "no observation") that carries the fix into the UI, which nothing in the
+    compiler would notice if it changed.
+  - **Handbook §3.2's wide-window trigger is corrected** from CPU cost to the ephemeral exposure, with
+    `zapret-open-work.md` §5.2 linked; §22 rule 10 said the same wrong thing and was corrected with it
+    (report 30 §7 item 3).
+
 ## Unreleased — iteration 31
 
 - **The z1 corpus installs, in one process, and every rule that refused it is gone** (`ADR-0091`).

@@ -1422,12 +1422,25 @@ fn print_report(report: &ZapretTestReport, config: &ZapretTestConfig) {
         );
         return;
     }
-    println!(
-        "test     {outcome} — {}/{} endpoints answered, {} cut",
-        report.answered(),
-        report.probes.len(),
-        report.cut()
-    );
+    // `Error` is "no endpoint answered **and** none was cut" — see `overall_outcome` — which is every
+    // probe failing on the way out (DNS or connect). That is a statement about the machine, not about
+    // the strategy, and `0/9 endpoints answered` would present it as the latter: the `9` claims nine
+    // endpoints were exercised against the strategy, when in fact none of them was reached. The
+    // counts are still printed, because they are what tells the reader which of the two happened.
+    if report.outcome == neko_domain::TestOutcome::Error {
+        println!(
+            "test     {outcome} — no verdict: none of the {} probes reached an endpoint \
+             (0 answered, 0 cut) — nothing here is a measurement of the strategy",
+            report.probes.len()
+        );
+    } else {
+        println!(
+            "test     {outcome} — {}/{} endpoints answered, {} cut",
+            report.answered(),
+            report.probes.len(),
+            report.cut()
+        );
+    }
     println!(
         "probes   {} endpoints, {} KiB ranged GET, {}s budget, up to {} at once, up to {} \
          attempt(s) each, {}",

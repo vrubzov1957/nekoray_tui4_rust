@@ -551,8 +551,24 @@ impl ZapretTestReport {
     /// label means what a user takes it to mean. The check is deliberately order-independent: the
     /// probe order is a configuration detail, and a verdict that changed when `targets` was
     /// reordered would be a verdict about the configuration rather than about the network.
+    ///
+    /// A report whose verdict is [`TestOutcome::Error`] has an **empty** degree, whatever the probes
+    /// counted. `Error` means every probe failed without any of them being cut — see
+    /// [`overall_outcome`] — which is a run that never reached the engine and therefore measured
+    /// nothing about the strategy. Returning `0/9` for it would put a number where the honest answer
+    /// is "no measurement happened": `9` claims nine endpoints were exercised, and the row then
+    /// reads as a strategy that blocks everything, which is a verdict nobody reached. The empty
+    /// degree is also what makes the store drop the column (it reads `test_total == 0` as "no
+    /// observation") and the TUI fall back to the verdict, so `error` is what a reader sees.
     #[must_use]
     pub fn degree(&self) -> ZapretTestDegree {
+        if self.outcome == TestOutcome::Error {
+            return ZapretTestDegree {
+                answered: 0,
+                total: 0,
+                clear_groups: Vec::new(),
+            };
+        }
         let mut groups: Vec<&str> = Vec::new();
         for probe in &self.probes {
             if !groups.contains(&probe.target.group) {
@@ -1887,6 +1903,76 @@ mod tests {
             degree.clear_groups
         );
         assert_eq!(degree.ratio(), "8/9");
+    }
+
+    /// A run that never reached the engine has no degree, where a run that reached every endpoint and
+    /// was cut everywhere has a `0/9` that is a true count.
+    ///
+    /// The two shapes are one probe marker apart and read completely differently, which is why this is
+    /// a guard rather than a comment. Every endpoint cut is a strategy that did not do its job:
+    /// `unreachable`, and `0/9` is an honest measurement of nine endpoints that answered nothing.
+    /// Every endpoint failing to resolve or to connect is a machine with no usable network: `error`,
+    /// and there is no measurement to report. `tests4.png` was read as a regression precisely because
+    /// the second shape was written down as the first — the TUI prints the degree when there is one
+    /// and the verdict when there is not, so a stored `0/9` reached the reader as a verdict on the
+    /// strategy. The outcome is taken from [`overall_outcome`] rather than passed in, so the test
+    /// fails if either half of the pair moves.
+    #[test]
+    fn an_error_has_no_degree_where_an_all_cut_run_has_a_zero_one() {
+        let report = |kind: ProbeFailureKind| {
+            let probes: Vec<TargetProbe> = MVP_TARGETS
+                .iter()
+                .map(|target| TargetProbe {
+                    target: *target,
+                    outcome: classify(&ProbeResponse::failed(
+                        kind,
+                        kind.as_str(),
+                        Duration::from_secs(5),
+                    )),
+                    status: None,
+                    bytes: 0,
+                    elapsed_ms: 5000,
+                    attempts: 1,
+                    detail: None,
+                })
+                .collect();
+            ZapretTestReport {
+                strategy_id: ZapretStrategyId::new(),
+                outcome: overall_outcome(&probes),
+                from_cache: false,
+                route: Some(ProbeRoute::Host),
+                probes,
+            }
+        };
+
+        // Nothing resolved: the probe never left the machine, so there is no verdict on the strategy
+        // and no numbers to put beside one.
+        let no_dns = report(ProbeFailureKind::Dns);
+        assert_eq!(no_dns.outcome, TestOutcome::Error);
+        assert_eq!(
+            no_dns.probes.len(),
+            9,
+            "the probes did run, they just failed"
+        );
+        assert!(
+            no_dns.degree().is_empty(),
+            "an error is not a measurement: {:?}",
+            no_dns.degree()
+        );
+
+        // Nothing connected, for the same reason and with the same result.
+        let no_connect = report(ProbeFailureKind::Connect);
+        assert_eq!(no_connect.outcome, TestOutcome::Error);
+        assert!(no_connect.degree().is_empty());
+
+        // Everything connected and everything was cut: this *is* a verdict, and `0/9` is the count it
+        // was reached from. Suppressing the degree here would erase a real observation.
+        let all_cut = report(ProbeFailureKind::Cut);
+        assert_eq!(all_cut.outcome, TestOutcome::Unreachable);
+        let degree = all_cut.degree();
+        assert_eq!(degree.ratio(), "0/9");
+        assert!(!degree.is_empty());
+        assert!(degree.clear_groups.is_empty());
     }
 
     /// The badge the TUI draws abbreviates a clear group by its first letter, so two groups that
