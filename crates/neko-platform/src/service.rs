@@ -36,14 +36,7 @@ pub fn status() -> Result<ServiceStatus, PublicError> {
         if !plist.exists() {
             return Ok(ServiceStatus::NotInstalled);
         }
-        let uid = current_uid()?;
-        let target = format!("gui/{uid}/app.nekotui.nekotuid");
-        // Captured, not inherited: `launchctl print` answers a job that is not loaded on **stderr**
-        // (`Could not find service … in domain for user gui: 501`), and this poll runs on every status
-        // refresh. Letting it through wrote that sentence into the TUI's alternate screen and scrolled
-        // the frame apart — the reported "the interface breaks after `d`".
-        let s = run_quiet_at("/bin/launchctl", &["print", &target]);
-        return Ok(if s.is_ok_and(|v| v.status.success()) {
+        return Ok(if mac_job_loaded() {
             ServiceStatus::Running
         } else {
             ServiceStatus::InstalledStopped
@@ -98,10 +91,7 @@ pub fn install(exe: &Path) -> Result<(), PublicError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(io)?;
         }
-        let escaped = xml_escape(&exe.to_string_lossy());
-        let body = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>app.nekotui.nekotuid</string><key>ProgramArguments</key><array><string>{escaped}</string><string>run</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict></dict></plist>\n"
-        );
+        let body = mac_plist_body(exe);
         atomic_write(&path, body.as_bytes())?;
         return Ok(());
     }
@@ -184,10 +174,7 @@ pub fn start() -> Result<(), PublicError> {
         let path = plist.to_string_lossy().into_owned();
         let _ = command("/bin/launchctl", &["bootout", &domain, &path]);
         command("/bin/launchctl", &["bootstrap", &domain, &path])?;
-        return command(
-            "/bin/launchctl",
-            &["kickstart", "-k", &format!("{domain}/app.nekotui.nekotuid")],
-        );
+        return command("/bin/launchctl", &["kickstart", "-k", &mac_job_target(uid)]);
     }
     #[cfg(windows)]
     {
@@ -213,14 +200,29 @@ pub fn stop() -> Result<(), PublicError> {
     }
     #[cfg(target_os = "macos")]
     {
+        let plist = mac_plist_path()?;
+        // Nothing registered is nothing to stop. `DisableAutostart` removes the registration, so this
+        // is the ordinary state of a service that was stopped and disarmed rather than an error, and
+        // `uninstall` reaches here after having removed the file itself.
+        if !plist.exists() {
+            return Ok(());
+        }
         let uid = current_uid()?;
         let domain = format!("gui/{uid}");
-        let plist = mac_plist_path()?;
         let path = plist.to_string_lossy().into_owned();
         // `kill` only terminates the current process and KeepAlive may immediately relaunch it.
         // `bootout` removes the job from the current GUI domain while leaving the plist installed,
         // which is the temporary-engine contract: stopped now, still eligible at the next login.
-        return command("/bin/launchctl", &["bootout", &domain, &path]);
+        // "Eligible at the next login" is exactly what `DisableAutostart` exists to withdraw.
+        let outcome = command("/bin/launchctl", &["bootout", &domain, &path]);
+        // The postcondition is *the job is not loaded*, and `bootout` reports failure both when it
+        // could not remove a live job and when there was no job to remove. Asking is what tells the
+        // two apart — and stopping an already-stopped service is not a failure, which is what makes
+        // this idempotent the way `systemctl --user stop` is.
+        if mac_job_loaded() {
+            return outcome;
+        }
+        return Ok(());
     }
     #[cfg(windows)]
     {
@@ -250,8 +252,41 @@ pub fn set_autostart(enabled: bool) -> Result<(), PublicError> {
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = enabled;
-        return Ok(()); /* LaunchAgent RunAtLoad is the user-login autostart contract. */
+        let path = mac_plist_path()?;
+        if enabled {
+            // The plist **is** the registration on this platform, so enabling is installing it. That
+            // is not a shortcut: disabling removes the file (below), so there is nothing to rewrite
+            // and a rewrite would have to invent the executable path anyway. Reaching for the
+            // resolved daemon is the same answer `ServiceAction::Install` gives, and a machine
+            // without one gets a refusal with a reason rather than a plist pointing at nothing.
+            return if path.exists() {
+                Ok(())
+            } else {
+                install(&default_daemon_exe()?)
+            };
+        }
+        // Disabling **removes the registration**, and that is the whole of the fix for a daemon that
+        // came back after a reboot.
+        //
+        // A `LaunchAgent` is bootstrapped by launchd at every login because the file is in
+        // `~/Library/LaunchAgents` — not because anything asked for it then. So `bootout`, which is
+        // all `stop` does and all this used to do, stops the process *now* and leaves the next login
+        // free to start it again: a user who switched the engine to Temporary found the background
+        // daemon back after a reboot, and the TUI then preferred the daemon it found. There is no
+        // "installed but not autostarting" key to write instead — `RunAtLoad` false still leaves the
+        // job *loaded*, and a loaded job is what the status probe reports as running — so removing
+        // the file is the only spelling of "it will not be back" that the platform honours.
+        //
+        // `bootout` first, so the running process goes with the registration rather than being
+        // orphaned by it. Its failure is ignored here because `stop` is what reports that.
+        let uid = current_uid()?;
+        let domain = format!("gui/{uid}");
+        let file = path.to_string_lossy().into_owned();
+        let _ = command("/bin/launchctl", &["bootout", &domain, &file]);
+        if path.exists() {
+            std::fs::remove_file(&path).map_err(io)?;
+        }
+        return Ok(());
     }
     #[cfg(windows)]
     {
@@ -434,6 +469,52 @@ fn linux_unit_path() -> Result<PathBuf, PublicError> {
 fn mac_plist_path() -> Result<PathBuf, PublicError> {
     Ok(home()?.join("Library/LaunchAgents/app.nekotui.nekotuid.plist"))
 }
+/// The launchd job's label — the name `status`, `start`, `stop` and the plist itself all address.
+///
+/// A constant rather than four literals, because it is the one string that has to agree between the
+/// file written to disk and every `launchctl` subcommand aimed at it: a drift would leave a job that
+/// is written, listed as not running, and impossible to stop.
+#[cfg(target_os = "macos")]
+const MAC_LABEL: &str = "app.nekotui.nekotuid";
+/// Whether the daemon's launchd job is loaded in this user's GUI domain.
+///
+/// Captured, not inherited: `launchctl print` answers a job that is not loaded on **stderr**
+/// (`Could not find service … in domain for user gui: 501`), and the status poll runs on every status
+/// refresh. Letting it through wrote that sentence into the TUI's alternate screen and scrolled the
+/// frame apart — the reported "the interface breaks after `d`".
+///
+/// A helper rather than four lines in `status`, because `stop` asks the same question to tell "the
+/// job is gone" from "the job would not go", and two spellings of the target string is how a rename
+/// reaches one of them.
+#[cfg(target_os = "macos")]
+fn mac_job_loaded() -> bool {
+    let Ok(uid) = current_uid() else {
+        return false;
+    };
+    run_quiet_at("/bin/launchctl", &["print", &mac_job_target(uid)])
+        .is_ok_and(|out| out.status.success())
+}
+/// The `gui/<uid>/<label>` target every `launchctl` subcommand here is aimed at.
+#[cfg(target_os = "macos")]
+fn mac_job_target(uid: u32) -> String {
+    format!("gui/{uid}/{MAC_LABEL}")
+}
+/// The `LaunchAgent` definition written for `exe`.
+///
+/// A function rather than an inline `format!` because this string **is** the registration: its label
+/// is what `status`, `stop` and `set_autostart` address, and its `ProgramArguments` are the daemon
+/// the user gets at login. Extracted so both are assertable without a running `launchd`.
+///
+/// `RunAtLoad` is true and stays true, which is what makes the file's *existence* the definition of
+/// autostart: the only writer that leaves a plist on disk is the one that means "start at login", and
+/// the only way to say the opposite is to remove it.
+#[cfg(target_os = "macos")]
+fn mac_plist_body(exe: &Path) -> String {
+    let escaped = xml_escape(&exe.to_string_lossy());
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>{MAC_LABEL}</string><key>ProgramArguments</key><array><string>{escaped}</string><string>run</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict></dict></plist>\n"
+    )
+}
 // Both unit and plist paths are resolved from the home directory, and neither is written on
 // Windows — there the daemon is a scheduled task and its path comes from the caller.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -566,5 +647,48 @@ mod service_path_tests {
         let resolved = resolve_daemon_exe(&current, None).unwrap();
         assert_eq!(resolved, sibling);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The plist is the registration, so the two things a reader depends on are that its label is the
+    /// one every `launchctl` subcommand addresses and that it says "start at login".
+    ///
+    /// That second half is why the engine switch can disarm autostart by **removing the file**: there
+    /// is no `RunAtLoad` value that means "registered but never started", because a `LaunchAgent` is
+    /// loaded at every login either way and a loaded job is what the status probe reports as running.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_plist_names_the_job_every_other_function_addresses() {
+        let body = mac_plist_body(Path::new("/Applications/NekoTUI/nekotuid"));
+        assert!(
+            body.contains(&format!("<key>Label</key><string>{MAC_LABEL}</string>")),
+            "{body}"
+        );
+        assert!(
+            body.contains("<string>/Applications/NekoTUI/nekotuid</string>"),
+            "the daemon the user gets at login is the one that was installed: {body}"
+        );
+        assert!(body.contains("<string>run</string>"), "{body}");
+        assert!(body.contains("<key>RunAtLoad</key><true/>"), "{body}");
+        // The target `status`, `start` and `stop` aim at carries the same label, so a job written by
+        // one and addressed by another cannot drift apart.
+        assert!(
+            mac_job_target(501).ends_with(MAC_LABEL),
+            "{}",
+            mac_job_target(501)
+        );
+        assert_eq!(mac_job_target(501), "gui/501/app.nekotui.nekotuid");
+    }
+
+    /// The label is escaped like any other XML text: a path with `&` in it must not produce a plist
+    /// that `launchd` refuses to parse, which would read as "the service would not install".
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_daemon_path_is_escaped_into_the_plist() {
+        let body = mac_plist_body(Path::new("/a & b/nekotuid"));
+        assert!(
+            body.contains("<string>/a &amp; b/nekotuid</string>"),
+            "{body}"
+        );
+        assert!(!body.contains("/a & b/nekotuid"), "{body}");
     }
 }

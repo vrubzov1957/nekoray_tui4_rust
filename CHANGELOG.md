@@ -108,16 +108,55 @@
     the same on `zapret-ctr-build` and `zapret-ctr-setup`. The base image stays
     `debian:bookworm-slim` from Docker Hub.
 
+  - **A background daemon could not see the container runtime, and the engine switch to Temporary left the
+    service registered to autostart** (`ADR-0097`, `ADR-0098`). Both were found by running the *packaged*
+    build in the two engine modes, after the maintainer reported that pressing `z` in Background mode wrote
+    `no container runtime - run 'just zapret-ctr-doctor' to see what to install` while the same installation
+    in Temporary mode reported the exit ready — «когда в режиме engine background то zapret пишет
+    недоступен! а когда temporary embed режим то zapret контейнер нормально доступен».
+
+    - **The daemon could not spell `docker`.** `Carrier::detect` ran `Command::new("docker")` — a bare name
+      resolved against `PATH` — and the plist `install` writes carries **no `EnvironmentVariables`**, so
+      launchd starts the daemon with `PATH=/usr/bin:/bin:/usr/sbin:/sbin` while `docker` lives at
+      `/usr/local/bin/docker`. Measured with one staged binary: under that minimal `PATH`, `nekotui zapret
+      exit status` printed `runtime none — this machine cannot start an exit yet` **with the modal's own
+      guidance block**, and under the shell's `PATH`, `runtime docker · daemon answering · image
+      nekotui-zapret-exit:latest (built)`. Because `arm` verifies availability before the tier is armed and
+      the virtual group is drawn only while the tier is enabled, this also took the 192 imported strategies
+      off the screen — «мы даже виртуальную группу с zapret стратегиями не можем показать … ещё до
+      включения какой либо стратегии». `detect` now tries the bare name **first** — so `PATH` still decides
+      and an interactive run is unchanged — and then absolute candidates from `RUNTIME_DIRS` plus the
+      per-user prefixes under `$HOME`. `Carrier` gained `program` for what is spawned; `cli` stays the
+      display name, so a refusal still says `docker` rather than `/usr/local/bin/docker`.
+
+    - **The engine switch wrote one fact where two were needed.** The switch to Temporary was
+      `service::stop()` — a `launchctl bootout`, which deliberately leaves the plist installed — and a
+      `LaunchAgent` is bootstrapped by launchd at **every login because the file is there**, so "stopped now"
+      said nothing about the next login. The operation that should have withdrawn it was a no-op in both
+      directions (`let _ = enabled; return Ok(())`), so `ServiceAction::DisableAutostart` reported success
+      while changing nothing, and `snapshot().autostart` — defined as "the plist exists" — kept reading
+      `true`. The daemon therefore returned after a reboot, and because `--auto` prefers a daemon that
+      answers, the engine the user had set to Temporary switched itself back to Background. Disabling now
+      removes the registration (`bootout`, then delete the plist) and enabling re-installs it from
+      `default_daemon_exe()`; the switch writes both facts; `stop()` became idempotent with *the job is not
+      loaded* as its postcondition; and `Action::Engine` installs a missing registration on demand instead of
+      refusing, because the Embedded switch now leaves the service legitimately uninstalled. Measured against
+      a throwaway `HOME` with a probe-only label, so the machine's own job could not be reached: `autostart
+      off` leaves `[]`, `autostart on` restores `app.nekotui.nekotuid.plist`.
+
   - **Checks.** `cargo fmt --all -- --check` clean; `cargo check --workspace --all-targets
     --all-features --locked` warning-free; `cargo test --workspace --locked --no-fail-fast` with only the
-    known `neko-platform::identity` sandbox pair failing (`neko-runtime` 281 passed / 0 failed,
-    `neko-store` 35 passed / 0 failed); `scripts/verify-static.py` 173 passed / 1 failed (the known
-    "no generated build caches"); `scripts/verify-z2-apply.py` 21/21 exported, 203 profiles identical,
-    38 canonical labels, 0 substantive differences; `scripts/test-zapret-entrypoint.sh` 18 checks, all
-    passed; `just zapret-pack-check` up to date. **`cargo clippy … -- -D warnings` is not green and was
-    not before this iteration either** — the baseline stops at `neko-domain`, and once that is fixed ~60
-    further findings appear in `neko-store/src/actor.rs`, `neko-platform` and `neko-import`, none of them
-    in a file this iteration touched.
+    known `neko-platform::identity` sandbox pair failing (`neko-runtime` 286 passed / 0 failed including 5
+    new resolution tests, `neko-platform` `service_path_tests` 4 passed including 2 new, `neko-store` 35
+    passed / 0 failed); `scripts/verify-static.py` 173 passed / 1 failed (the known "no generated build
+    caches"); `scripts/verify-z2-apply.py` 21/21 exported, 203 profiles identical, 38 canonical labels, 0
+    substantive differences; `scripts/test-zapret-entrypoint.sh` 18 checks, all passed; `just
+    zapret-pack-check` up to date. **`cargo clippy … -- -D warnings` is not green and was not before this
+    iteration either** — the baseline stops at `neko-domain`, and once that is fixed ~60 further findings
+    appear in `neko-store/src/actor.rs`, `neko-platform` and `neko-import`, none of them in a file this
+    iteration touched. Re-measured after the follow-up work, with the toolchain having moved to
+    `rustc 1.99.0`: **102 findings at `HEAD` and 102 with the change**, so the follow-up adds none of them
+    (`git stash push -- <the four files>`, measure, `stash pop`).
 
 ## Unreleased — iteration 33
 

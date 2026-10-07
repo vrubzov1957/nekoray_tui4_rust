@@ -229,7 +229,17 @@ async fn main() -> Result<()> {
                 if uninstall_service {
                     neko_platform::service::uninstall().map_err(anyhow::Error::msg)?;
                 } else {
+                    // Stopping is not the same as staying stopped. The registration — a `LaunchAgent`
+                    // in `~/Library/LaunchAgents`, a `WantedBy` symlink, a `ONLOGON` task — is what
+                    // the platform consults at the next login, and it outlives a stop by design. So a
+                    // user who switched the engine to Temporary got the background daemon back after
+                    // a reboot, and since `--auto` prefers a daemon that answers, the engine they
+                    // chose had switched itself to Background again.
+                    //
+                    // The engine choice is therefore two facts and this writes both: stopped now, and
+                    // not registered to start later.
                     neko_platform::service::stop().map_err(anyhow::Error::msg)?;
+                    neko_platform::service::set_autostart(false).map_err(anyhow::Error::msg)?;
                 }
                 let (owner, client) =
                     embedded_after_daemon(&paths, cfg.clone(), Duration::from_secs(5)).await?;

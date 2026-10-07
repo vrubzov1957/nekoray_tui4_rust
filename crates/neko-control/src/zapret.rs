@@ -1832,7 +1832,9 @@ impl ZapretService {
     /// host compiles" (handbook §5.2, Р8). Nothing is started and no runtime is needed: the output is
     /// four things on disk — a command line, an nftables batch, the exit's own `sing-box` document
     /// and the strategy's assets — which `docker run` mounts. See [`neko_runtime::zapret::exit`] for
-    /// the layout and for why the entrypoint reads the command line by word-splitting.
+    /// the layout and for why the entrypoint reads the command line **one token per line** rather than
+    /// splitting it (ADR-0094): a profile label may hold a space, and a reader that word-split the file
+    /// would hand the engine three arguments where the strategy wrote one.
     ///
     /// # Why the target is `NfqwsArgv` and not [`CompileTarget::host`]
     ///

@@ -107,6 +107,99 @@ const CLI_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long `run` may take, including pulling nothing (the image is local by construction).
 const RUN_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// The prefixes a container runtime's CLI is installed in on a machine where a login shell would
+/// have found it and a service manager will not.
+///
+/// [`Carrier::detect`] tries the bare name first, which is what a shell does and what a `PATH`-aware
+/// launcher needs. That is enough for the TUI, which inherits the shell that started it, and it is
+/// **not** enough for the daemon: launchd starts a `LaunchAgent` with
+/// `PATH=/usr/bin:/bin:/usr/sbin:/sbin` and nothing else, and `docker` is installed in a prefix —
+/// `/usr/local/bin` for Homebrew on Intel and for Docker Desktop's own symlink, `/opt/homebrew/bin`
+/// on Apple Silicon. So a daemon that could serve an exit perfectly well reported
+/// "no container runtime" while the TUI in the same session reported the exit ready, and switching
+/// the engine to background — which is the documented way to keep the tier alive — silently took the
+/// zapret tier away.
+///
+/// Absolute and ordered by likelihood rather than read out of the environment, because the daemon
+/// has no login shell to read a `PATH` from: a plist that froze the user's `PATH` at install time
+/// would go stale the first time they changed their shell, and would carry the whole of it into a
+/// world-readable file. This is the fallback, not the primary — a machine with two runtimes still
+/// gets the one its `PATH` names.
+const RUNTIME_DIRS: &[&str] = &[
+    "/usr/local/bin",
+    "/opt/homebrew/bin",
+    "/opt/local/bin",
+    "/usr/bin",
+    "/bin",
+    "/snap/bin",
+    "/Applications/Docker.app/Contents/Resources/bin",
+    "/Applications/OrbStack.app/Contents/MacOS/xbin",
+];
+
+/// The directories [`RUNTIME_DIRS`] names, plus the per-user ones that only exist under `$HOME`.
+///
+/// `$HOME` rather than a `directories` lookup: this crate has no business depending on a
+/// home-directory crate for three string joins, and a daemon started by launchd has `HOME` set for
+/// exactly the user whose agent it is.
+fn runtime_search_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = RUNTIME_DIRS.iter().map(PathBuf::from).collect();
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        dirs.extend(
+            [".docker/bin", ".local/bin", ".rd/bin", ".colima/bin"]
+                .iter()
+                .map(|rel| home.join(rel)),
+        );
+    }
+    dirs
+}
+
+/// Every spelling of `cli` this process should try, most-likely first.
+///
+/// The bare name is first and is **not** redundant with the absolute ones: it is the only spelling
+/// that honours `PATH`, and a user with two runtimes installed gets the one their shell would run.
+/// The absolute candidates are what makes the daemon work at all, and they are only ever reached
+/// when the bare name did not answer — so this cannot change which runtime an interactive run picks.
+///
+/// A name that already holds a path separator is taken as given and returned alone: a caller who
+/// spelled a path meant that path, and searching for it by name would run a different program than
+/// the one they named.
+fn runtime_candidates(cli: &str) -> Vec<String> {
+    let mut candidates = vec![cli.to_owned()];
+    if cli.contains(std::path::MAIN_SEPARATOR) {
+        return candidates;
+    }
+    candidates.extend(
+        runtime_search_dirs()
+            .into_iter()
+            .map(|dir| dir.join(cli))
+            .filter(|path| is_executable(path))
+            .map(|path| path.to_string_lossy().into_owned()),
+    );
+    candidates
+}
+
+/// Whether `path` is a file this process could exec.
+///
+/// The mode bits are checked rather than only the file type, because a runtime installed from a
+/// tarball can land as a plain file and a spawn of it would fail with `EACCES` — a second, more
+/// confusing spelling of "not found" that would send a user looking for the wrong problem.
+fn is_executable(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        return meta.permissions().mode() & 0o111 != 0;
+    }
+    #[allow(unreachable_code)]
+    true
+}
+
 /// How long [`Carrier::pull`] may take.
 ///
 /// Far longer than every other budget here, and it has to be: this is the one command that talks to a
@@ -279,6 +372,15 @@ then nekotui owns the exits:  nekotui zapret exit up <strategy>";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Carrier {
     cli: String,
+    /// What is actually spawned, which is `cli` unless the bare name did not answer.
+    ///
+    /// A field of its own rather than a local in [`Self::invocation`] because it is decided once, at
+    /// [`Self::detect`], from what the machine has — and because resolving it per call would make
+    /// every argv assertion in this module depend on whether the test machine happens to have a
+    /// runtime installed. It differs from `cli` in exactly one case: a launcher with no usable
+    /// `PATH`, where it holds the absolute path [`RUNTIME_DIRS`] found. `cli` stays the **display**
+    /// name, so a refusal still says `docker` rather than `/usr/local/bin/docker`.
+    program: String,
     image: String,
     wsl: Option<WslCarrier>,
 }
@@ -624,7 +726,9 @@ impl Carrier {
     /// `NEKOTUI_CTR_RUNTIME` wins when it is set, because that is the name the ecosystem tier already
     /// uses and a machine with two runtimes has to be able to say which one an exit belongs to. It is
     /// taken as given rather than probed first: a user who named a runtime meant that runtime, and
-    /// silently falling back to another would put an exit somewhere they are not looking.
+    /// silently falling back to another would put an exit somewhere they are not looking. Resolving
+    /// that name through [`RUNTIME_DIRS`] is not a fallback to another runtime — it is the same one,
+    /// found without a `PATH` — so the named runtime is searched exactly like the default pair.
     ///
     /// # Errors
     ///
@@ -636,16 +740,18 @@ impl Carrier {
             .map(|value| value.to_string_lossy().into_owned())
             .filter(|value| !value.trim().is_empty())
         {
-            let carrier = Self {
-                cli: explicit,
-                image,
-                wsl: None,
-            };
-            return if carrier.answers().await {
-                Ok(carrier)
-            } else {
-                Err(unavailable(&carrier.cli))
-            };
+            for program in runtime_candidates(&explicit) {
+                let carrier = Self {
+                    cli: explicit.clone(),
+                    program,
+                    image: image.clone(),
+                    wsl: None,
+                };
+                if carrier.answers().await {
+                    return Ok(carrier);
+                }
+            }
+            return Err(unavailable(&explicit));
         }
         // On Windows the carrier that can desynchronise is a `dockerd` inside WSL2, and `docker` on
         // `PATH` is Docker Desktop — which cannot. Try the native one first, then fall back to
@@ -654,6 +760,7 @@ impl Carrier {
         if let Some(wsl) = detect_wsl().await {
             let carrier = Self {
                 cli: "docker".to_owned(),
+                program: "wsl".to_owned(),
                 image: image.clone(),
                 wsl: Some(wsl),
             };
@@ -661,14 +768,21 @@ impl Carrier {
                 return Ok(carrier);
             }
         }
+        // Every candidate is tried rather than only the first that exists, because "installed" and
+        // "answers" are different questions: a stale `docker` shim on `PATH` that fails to run must
+        // not hide the real one a prefix over, which is the shape a half-finished Docker Desktop
+        // upgrade leaves behind.
         for cli in ["docker", "podman"] {
-            let carrier = Self {
-                cli: cli.to_owned(),
-                image: image.clone(),
-                wsl: None,
-            };
-            if carrier.answers().await {
-                return Ok(carrier);
+            for program in runtime_candidates(cli) {
+                let carrier = Self {
+                    cli: cli.to_owned(),
+                    program,
+                    image: image.clone(),
+                    wsl: None,
+                };
+                if carrier.answers().await {
+                    return Ok(carrier);
+                }
             }
         }
         Err(unavailable("docker"))
@@ -1017,10 +1131,11 @@ impl Carrier {
     /// written: `-u root` because the daemon's socket is owned by root inside the distribution and the
     /// product runs as the Windows user, and `-H` only when the daemon is at the socket the ecosystem
     /// tier started rather than the distribution's own. For every other carrier it is the CLI and the
-    /// arguments unchanged.
+    /// arguments unchanged — the CLI being [`Self::program`], which is the bare name on a machine
+    /// whose `PATH` answers it and an absolute path on one whose launcher has no usable `PATH`.
     fn invocation(&self, args: &[String]) -> (String, Vec<String>) {
         match &self.wsl {
-            None => (self.cli.clone(), args.to_vec()),
+            None => (self.program.clone(), args.to_vec()),
             Some(wsl) => {
                 let mut argv = vec![
                     "-d".to_owned(),
@@ -1384,6 +1499,9 @@ impl Carrier {
     pub(crate) fn described_for_tests(image: &str) -> Self {
         Self {
             cli: "docker".to_owned(),
+            // The bare name, so an argv assertion reads the way the docs spell it and does not
+            // depend on which runtime the test machine happens to have installed.
+            program: "docker".to_owned(),
             image: image.to_owned(),
             wsl: None,
         }
@@ -1506,6 +1624,7 @@ zapret-exit: a child exited; stopping the other
     fn an_exits_bundle_is_read_only_and_its_working_directory_is_not() {
         let carrier = Carrier {
             cli: "docker".to_owned(),
+            program: "docker".to_owned(),
             image: "nekotui-zapret-exit:latest".to_owned(),
             wsl: None,
         };
@@ -1698,6 +1817,7 @@ zapret-exit: a child exited; stopping the other
         // daemon whose bind mounts need the `/mnt/…` spelling.
         let direct = Carrier {
             cli: "docker".to_owned(),
+            program: "docker".to_owned(),
             image: "nekotui-zapret-exit:latest".to_owned(),
             wsl: None,
         };
@@ -1712,6 +1832,7 @@ zapret-exit: a child exited; stopping the other
 
         let over_wsl = Carrier {
             cli: "docker".to_owned(),
+            program: "docker".to_owned(),
             image: "nekotui-zapret-exit:latest".to_owned(),
             wsl: Some(WslCarrier {
                 distro: "Ubuntu".to_owned(),
@@ -1787,6 +1908,7 @@ zapret-exit: a child exited; stopping the other
         // here gets exactly what its spec names, which for a resolver is nothing.
         let carrier = Carrier {
             cli: "docker".to_owned(),
+            program: "docker".to_owned(),
             image: "adguard/adguardhome:v0.107.79".to_owned(),
             wsl: None,
         };
@@ -1841,6 +1963,7 @@ zapret-exit: a child exited; stopping the other
     fn a_read_only_mount_is_marked_and_an_explicit_resolver_is_written_verbatim() {
         let carrier = Carrier {
             cli: "docker".to_owned(),
+            program: "docker".to_owned(),
             image: "img".to_owned(),
             wsl: None,
         };
@@ -1878,5 +2001,104 @@ zapret-exit: a child exited; stopping the other
         // Two spellings, because the runtime's vocabulary is what reaches the command line.
         assert_eq!(RestartPolicy::No.as_str(), "no");
         assert_eq!(RestartPolicy::UnlessStopped.as_str(), "unless-stopped");
+    }
+}
+
+/// Resolution of the runtime CLI — the whole of "a daemon can serve an exit on a machine whose
+/// launcher has no `PATH`".
+///
+/// These assert the **shape** of the answer rather than a particular directory, because which
+/// prefixes exist is the machine's business: a test that demanded `/usr/local/bin/docker` would fail
+/// on a Linux runner that has it in `/usr/bin`, which is the opposite of what it is checking. The
+/// one thing asserted exactly is the order, because the order is the contract: `PATH` first, so a
+/// machine with two runtimes still gets the one its shell would run.
+#[cfg(test)]
+mod runtime_resolution_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir() -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("nekotui-carrier-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    /// The bare name is first and is never dropped, because it is the only spelling that honours
+    /// `PATH` — and `PATH` is what decides which runtime a user with two of them gets.
+    #[test]
+    fn the_bare_name_is_the_first_candidate_whatever_the_machine_has() {
+        let candidates = runtime_candidates("docker");
+        assert_eq!(candidates.first().map(String::as_str), Some("docker"));
+    }
+
+    /// A name that is already a path is returned alone: a caller who spelled a path meant that path,
+    /// and searching for it by name would run a different program than the one they named.
+    #[test]
+    fn a_name_that_is_already_a_path_is_taken_as_given() {
+        let spelled = format!("/opt/elsewhere{}docker", std::path::MAIN_SEPARATOR);
+        assert_eq!(runtime_candidates(&spelled), vec![spelled]);
+    }
+
+    /// Every fallback is absolute, is spelled for the same CLI, and could actually be executed —
+    /// the three properties that make it a fallback rather than a guess.
+    #[test]
+    fn every_fallback_is_an_absolute_executable_for_the_same_cli() {
+        for candidate in runtime_candidates("docker").into_iter().skip(1) {
+            let path = PathBuf::from(&candidate);
+            assert!(path.is_absolute(), "{candidate} is not absolute");
+            assert_eq!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("docker")
+            );
+            assert!(is_executable(&path), "{candidate} is not executable");
+        }
+    }
+
+    /// The mode bits are checked, not only the file type: a runtime unpacked from a tarball can land
+    /// without `+x`, and spawning it fails with `EACCES` — a second, more confusing spelling of "not
+    /// found" that would send a user looking for the wrong problem.
+    #[test]
+    fn a_path_that_could_not_be_executed_is_not_a_candidate() {
+        let dir = temp_dir();
+        let plain = dir.join("docker");
+        std::fs::write(&plain, b"not a runtime").expect("write");
+        assert!(
+            !is_executable(&plain),
+            "a non-executable file must not be offered"
+        );
+        assert!(!is_executable(&dir), "a directory must not be offered");
+        assert!(
+            !is_executable(&dir.join("nothing-here")),
+            "a missing path must not be offered"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The per-user prefixes are searched as well as the system ones, because a rootless or
+    /// per-user install (`~/.local/bin`, Rancher Desktop's `~/.rd/bin`, Colima's own bin) puts the
+    /// CLI nowhere a system prefix would find it.
+    #[test]
+    fn the_search_covers_the_per_user_prefixes() {
+        let dirs = runtime_search_dirs();
+        for system in RUNTIME_DIRS {
+            assert!(
+                dirs.iter().any(|dir| dir == Path::new(system)),
+                "{system} is searched"
+            );
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            for relative in [".docker/bin", ".local/bin", ".rd/bin"] {
+                assert!(
+                    dirs.contains(&home.join(relative)),
+                    "~/{relative} is searched"
+                );
+            }
+        }
     }
 }

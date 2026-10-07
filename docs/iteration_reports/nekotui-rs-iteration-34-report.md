@@ -2,6 +2,10 @@
 
 **Status: SUCCESS — all three reported classes are explained and fixed, with the reasons measured rather than inferred. Two further causes were found by the new reporting, one of them ours and fixed; the other two are isolated, measured and carried into iteration 35.**
 
+> **§9 is an addendum, written after §1–§8.** Two further defects were found by running the *packaged* build in
+> the two engine modes: the background daemon could not see the container runtime (`ADR-0097`), and the engine
+> switch to Temporary left the service registered to autostart (`ADR-0098`). Both are fixed and measured there.
+
 The maintainer's request:
 
 > «теперь почини что на некоторые конфиги тестер падает и останаливается цикл теста (на некоторые error
@@ -461,3 +465,146 @@ docker ps -aq --filter "name=nekotui-zapret-exit-" | xargs -r docker rm -f
 5. **The pre-existing `clippy` findings** in `neko-store`, `neko-platform` and `neko-import` are now visible
    rather than masked by `neko-domain`'s two. They are ~60 lines of small fixes and would restore
    `cargo clippy -- -D warnings` as a usable gate.
+
+---
+
+## 9. Addendum — the daemon could not see the container runtime, and the engine switch left autostart armed
+
+**Status: SUCCESS — both defects are reproduced, explained, fixed and measured. Two ADRs (`ADR-0097`,
+`ADR-0098`).** Recorded after §1–§8 were written, because both were found by running the *packaged* build in
+the two engine modes rather than by the sweep.
+
+The maintainer's report, in two parts:
+
+> «мы запускаем just run-package / при попытке z включить группу запрета (жмем z) пишет внизу
+> `no container runtime - run 'just zapret-ctr-doctor' to see what to install` … в чем дело, мы не можем
+> понять»
+
+and then the observation that identified it:
+
+> «потом внимательнее посмотрели и у нас стоит background режим (движок сервиса фонового…) и когда в режиме
+> engine background то zapret пишет недоступен! а когда temporary embed режим то zapret контейнер нормально
+> доступен пишет.»
+
+and, separately:
+
+> «мы раньше движок сервиса включали, но потом отключали, и до перезагрузки был отключен. после перезагрузки
+> видимо сервис сам запустился ошибочно, и когда мы зашли в nekotui он увидел сервис-демон и переключился на
+> него.»
+
+### 9.1 The daemon could not spell `docker`
+
+`ZapretService::arm` reads `exit_status()`, which begins with `Carrier::detect`; `detect` ran
+`Command::new("docker")`, a bare name resolved by the OS against `PATH`. The TUI inherits the shell that
+started it. The daemon does not: `install` writes the launchd plist with **no `EnvironmentVariables` key**, so
+launchd starts it with `PATH=/usr/bin:/bin:/usr/sbin:/sbin` — and `docker` is at `/usr/local/bin/docker`.
+
+One staged binary, two environments, the same machine:
+
+```
+$ env -i HOME=$HOME USER=$USER PATH=/usr/bin:/bin  dist/darwin-arm64/nekotui zapret exit status
+runtime  none — this machine cannot start an exit yet
+         this machine has no container runtime for a zapret exit; the ecosystem tier installs one:
+           just zapret-ctr-carrier    on Windows, start a native dockerd inside WSL2 (Docker Desktop cannot desync)
+           just zapret-ctr-doctor     what this machine can do, and what to install if it cannot
+           just zapret-ctr-setup      check the carrier, build the exit image, convert the strategy corpus
+         then nekotui owns the exits:  nekotui zapret exit up <strategy>
+
+$ dist/darwin-arm64/nekotui zapret exit status
+runtime  docker · daemon answering · image nekotui-zapret-exit:latest (built)
+```
+
+The first block is the modal the user saw, verbatim — and it is `advice()` for `runtime: None`, which is why the
+message named a missing runtime rather than a stopped daemon. Nothing was broken: the image was built, the
+daemon answered, and the process could not name the program it needed.
+
+**The group was invisible for the same reason.** The virtual Zapret row in the `G` modal is drawn only while
+`UiState::zapret_enabled()`, which requires `ZapretEngineStatus::Armed`, which `arm` only reaches after a
+successful `exit_status()`. So a daemon that could not see `docker` did not merely refuse to *start* a strategy
+— it took the 192 imported strategies off the screen. That is the user's «мы даже виртуальную группу с zapret
+стратегиями не можем показать … ещё до включения какой либо стратегии».
+
+**Fix.** `Carrier::detect` tries the bare name first — so a machine with two runtimes still gets the one its
+`PATH` names, and an interactive run is unchanged — and then absolute candidates from `RUNTIME_DIRS` plus the
+per-user prefixes under `$HOME`. `Carrier` gained `program` for what is spawned; `cli` stays the display name.
+Measured under the same minimal `PATH` after the fix: `runtime docker · daemon answering · image
+nekotui-zapret-exit:latest (built)`. (`ADR-0097`.)
+
+### 9.2 The engine switch wrote one fact where two were needed
+
+The switch to Background is `service::start()`; the switch to Temporary was `service::stop()`, which is
+`launchctl bootout` — and `bootout` "removes the job from the current GUI domain while leaving the plist
+installed". A `LaunchAgent` is bootstrapped by launchd at **every login because the file is there**, so the
+plist that `bootout` left behind was an autostart nothing had withdrawn.
+
+The operation that should have withdrawn it was a no-op in both directions:
+
+```rust
+#[cfg(target_os = "macos")]
+{
+    let _ = enabled;
+    return Ok(()); /* LaunchAgent RunAtLoad is the user-login autostart contract. */
+}
+```
+
+So `ServiceAction::DisableAutostart` reported success while changing nothing, and `snapshot().autostart` kept
+reading `true` because it is defined as "the plist exists".
+
+**Fix.** Disabling removes the registration (`bootout`, then delete the plist); enabling re-installs it from
+`default_daemon_exe()`. The engine switch writes both facts — stopped now, and not registered to start later —
+and `stop()` became idempotent with *the job is not loaded* as its postcondition. `Action::Engine` installs a
+missing registration on demand instead of refusing, because after this change the Embedded switch deliberately
+leaves the service uninstalled and the old refusal would have blocked the way back. (`ADR-0098`.)
+
+Measured against a throwaway `HOME`, with a probe-only label so the machine's own job could not be reached:
+
+```
+before: app.nekotui.nekotuid.plist
+$ HOME=$FAKE nekotuid service autostart off
+autostart disabled
+after:  []                              ← the registration is gone
+
+$ HOME=$FAKE nekotuid service autostart on
+autostart enabled
+after:  [app.nekotui.nekotuid.plist]    ← and comes back, correctly spelled
+```
+
+### 9.3 Files
+
+| path | what changed |
+|---|---|
+| `crates/neko-runtime/src/zapret/carrier.rs` | `RUNTIME_DIRS`, `runtime_search_dirs`, `runtime_candidates`, `is_executable`; `Carrier.program`; `detect` tries every candidate; `invocation` spawns `program` |
+| `crates/neko-platform/src/service.rs` | `set_autostart` is real on macOS in both directions; `stop` is idempotent; `MAC_LABEL`, `mac_job_target`, `mac_job_loaded`, `mac_plist_body` |
+| `bins/nekotui/src/main.rs` | the switch to Embedded stops **and** disarms autostart |
+| `crates/neko-tui/src/app.rs` | `Action::Engine` installs a missing registration on demand instead of refusing; capability check added |
+| `docs/adr/ADR-0097…`, `ADR-0098…` | new |
+| `CHANGELOG.md` | a bullet under `## Unreleased — iteration 34` |
+
+### 9.4 Checks
+
+| command | result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo check --workspace --all-targets --all-features --locked` | warning-free |
+| `cargo test --workspace --locked --no-fail-fast` | the same two known failures — `neko-platform --lib` `identity::tests::*`, the sandbox `/bin/ps` pair. `neko-runtime` **286 passed / 0 failed** (5 new), `neko-platform` `service_path_tests` **4 passed** (2 new), `neko-store` 35 passed |
+| `python3 scripts/verify-static.py` | **173 passed, 1 failed** — the known "repository has no generated build caches" |
+| `cargo clippy … -- -D warnings` | **not green, and not green at `HEAD` either**: **102** findings at `HEAD` and **102** with this change, so this work adds none. The count differs from §5's because the toolchain moved to `rustc 1.99.0` between the two measurements and `1.99` added lints (`assert_is_empty`, further `needless_pass_by_value` sites) that fire on untouched files. Re-measured with `git stash push -- <the four files>` / `stash pop`. |
+| the launchd state of the machine | unchanged by the probe: `app.nekotui.nekotuid.plist` present, the daemon still running |
+
+### 9.5 What remains
+
+1. **An existing registration is not swept.** The fix changes what the product *writes*. A machine that already
+   has `app.nekotui.nekotuid.plist` keeps starting the daemon at login until the engine is switched to
+   Temporary once, or the autostart key is pressed. Deliberate: rewriting a user's service registration on
+   startup is a bigger act than the defect.
+2. **`~/Library/LaunchAgents/com.nekotui.daemon.plist` is not ours.** A stale agent from an unrelated checkout
+   (`~/Dev/nekoray_tui2`) sits in the same directory, `RunAtLoad` false and pointing at a daemon that no longer
+   exists. It starts nothing, and no code change here can account for it — it is named so the next reader does
+   not chase it.
+3. **`RUNTIME_DIRS` is a maintenance surface.** A runtime installed in a prefix the list does not cover is
+   still found when `PATH` names it, which is the interactive case; a daemon-only install in an unusual prefix
+   needs the list extended.
+4. **The `clippy` gate is now red at `HEAD` for a second reason.** §8 п.5 recorded ~60 findings under
+   `rustc 1.98.1`; the toolchain move to `1.99.0` added more, on files this iteration never touched. Restoring
+   the gate is now a toolchain-sized job rather than a small one, and it should be sized before it is started.
+

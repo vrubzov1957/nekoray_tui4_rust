@@ -2015,18 +2015,29 @@ fn perform_action(
         }
         Action::Engine => {
             let current = rt.block_on(client.service_status())?;
+            let supported = current.supported;
             let installed = current.installed;
             state.service = current;
-            if !installed {
+            if !supported {
                 return Err(neko_domain::PublicError::new(
-                    ErrorCode::InvalidArgument,
-                    "install the background service before switching engine",
+                    ErrorCode::UnsupportedEnvironment,
+                    "background service is not supported on this platform",
                 ));
             }
             let target = match state.mode {
                 BackendMode::Embedded => BackendMode::Daemon,
                 BackendMode::Daemon => BackendMode::Embedded,
             };
+            // Switching **to** Background needs a registration, and a missing one is installed here
+            // rather than refused. The Embedded switch withdraws the registration on purpose — that
+            // is what stops the daemon returning at the next login — so a user who switched away and
+            // back would otherwise have to find the install key in between to undo a keystroke the
+            // product made. The other direction needs nothing: switching away from a service that is
+            // not registered is a stop that finds nothing to stop.
+            if target == BackendMode::Daemon && !installed {
+                let updated = rt.block_on(client.service_action(ServiceAction::Install))?;
+                state.service = updated;
+            }
             state.modal = Some(ModalState::BackendTransition {
                 target,
                 uninstall_service: false,
