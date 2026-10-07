@@ -217,22 +217,25 @@ just zapret-dev-list
 ```
 
 One line per strategy: a `*` when it is the active one, its name, its capability tier, its last probe
-outcome, and its id. The names are slugs of the file names, so the corpus gives you `general`,
-`general-alt`, `general-alt2` … `general-alt13`, `general-exp`, `general-fake-tls-auto`,
-`general-fake-tls-auto-alt`, `general-fake-tls-auto-alt2`, `general-fake-tls-auto-alt3`,
-`general-simple-fake`, `general-simple-fake-alt`, `general-simple-fake-alt2`.
+outcome, and its id. The names are the upstream ones with the source in brackets (ADR-0086), so the
+corpus gives you `general [flowseal]`, `general ALT [flowseal]`, `general ALT2 [flowseal]` …
+`general ALT13 [flowseal]`, `general EXP [flowseal]`, `general FAKE TLS AUTO [flowseal]` and its
+`ALT` variants, `general SIMPLE FAKE [flowseal]` and its `ALT` variants. The engine is not in the
+name — it is the badge in the list, and a packed zapret2 strategy of the same lineage carries the
+same name beside it.
 
 Any of those is a valid argument to `--strategy` in the next steps: an exact id, a unique id prefix,
-or an exact name all resolve. A name that matches more than one strategy is **refused** with the
-candidates listed rather than resolved to whichever came first — picking one for you is how the wrong
-strategy ends up enabled.
+a name, or a name qualified with its engine (`1:general ALT9 [flowseal]`, `nfqws2:…`) all resolve. A
+name that matches more than one strategy is **refused** with the candidates and their engines listed
+rather than resolved to whichever came first — picking one for you is how the wrong strategy (or the
+wrong engine's strategy) ends up enabled.
 
 Nothing is active yet, and nothing is capturing. That is the state the next step changes.
 
 ## Step 4 — bring one up, and see that it is up
 
 ```sh
-just zapret-dev-enable 'general-alt'
+just zapret-dev-enable 'general ALT [flowseal]'
 ```
 
 **This is the step that asks for privilege.** On macOS the first enable installs a system launchd job,
@@ -331,6 +334,37 @@ Two properties are worth knowing before you read the output:
   time is a column — so `just zapret-dev-test` twice in a row is one probe and one cache hit, and the
   output says `(cached; …)`.
 
+### Before you trust a sweep, scrub the probe exits
+
+A `zapret test` measures through an exit that is **already running** when one matches, instead of starting
+its own — that is the whole point of `plan_test_route`, and it is why a test is honest on a machine where a
+channel is armed. The match is `(strategy, engine)`, and **neither half is unique across `NEKOTUI_HOME`s**:
+an exit started from one home is a container like any other, so a test run from a *different* home can find
+it, match it, and report **that** strategy's result against the other catalog's row. The number looks like a
+number; nothing says it came from elsewhere.
+
+That is not hypothetical — it happened during iteration 30 and produced a wrong measurement
+(`nekotui-zapret-exit-2081`, started from a `dev`-style home, served a sweep from another home whose own
+`general ALT4 [flowseal]` row carried a different IR). Until the home is part of the exit's identity,
+**start every sweep from a clean container state**:
+
+```sh
+# every zapret exit this product started, running or stopped
+docker ps -aq --filter "name=nekotui-zapret-exit-" | xargs -r docker rm -f
+
+# and prove it, before the first probe
+docker ps --filter "name=nekotui-zapret-exit-" --format '{{.Names}}\t{{.Status}}'   # expect no rows
+```
+
+Two more things this costs you, both worth knowing:
+
+* **A probe whose process is killed is never collected.** `zapret test` tears down the probe it started
+  when the measurement ends, so `Ctrl-C`ing a long sweep leaves one container behind per interrupted step.
+  `nekotui zapret exit status` shows them; the command above removes them.
+* **`docker rm -f` on a probe mid-measurement is not free.** The run you killed reports fewer endpoints
+  than the tester has (a `6/9 endpoints answered, 0 cut` line means three endpoints never reported at all),
+  which is a *different* signature from a strategy that cut them. Re-run it rather than reading it.
+
 ### A `cut` on a Google host — the divergence was real, and it is fixed
 
 Measured on this host with the datapath **up**, at the same moment, all direct (no proxy):
@@ -397,7 +431,7 @@ which fetches the engine, imports the corpus, lists it, and reports capture. It 
 dialog on someone who ran it for the listing. The privileged half is then, in order:
 
 ```sh
-just zapret-dev-enable 'general-alt'
+just zapret-dev-enable 'general ALT [flowseal]'
 just zapret-dev-test
 just zapret-dev-capture
 just zapret-dev-stop

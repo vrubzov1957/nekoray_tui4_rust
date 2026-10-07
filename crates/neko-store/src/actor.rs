@@ -52,11 +52,12 @@ pub struct StoreMetrics {
 
 /// What [`DbHandle::zapret_insert`] did.
 ///
-/// A strategy's *name* is how a user selects it — `nekotui zapret enable general-alt9` — so a group
-/// holds at most one row per name, and storing a strategy whose name is already taken rewrites that
-/// row rather than adding a second one. The distinction is reported rather than swallowed because
-/// the two outcomes read very differently to the person who ran the import: "imported 22 of 22" on a
-/// second run of the same command means the catalog was **replaced**, not that it doubled.
+/// A strategy's *name* is how a user selects it — `nekotui zapret enable 'general ALT9
+/// [flowseal]'` — so a group holds at most one row per name **per engine** (ADR-0086), and storing
+/// a strategy whose name is already taken by the same engine rewrites that row rather than adding a
+/// second one. The distinction is reported rather than swallowed because the two outcomes read very
+/// differently to the person who ran the import: "imported 22 of 22" on a second run of the same
+/// command means the catalog was **replaced**, not that it doubled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ZapretInsertOutcome {
     /// The row's id: the spec's own on a fresh insert, the **existing** row's when one was replaced.
@@ -327,6 +328,8 @@ enum DbMsg {
         group_id: GroupId,
         spec: Box<ZapretStrategySpec>,
         provenance: StrategyProvenance,
+        /// Former names of the same strategy, matched when `spec.name` matches nothing (ADR-0086).
+        aliases: Vec<String>,
         reply: Reply<ZapretInsertOutcome>,
     },
     ZapretPackInstall {
@@ -1122,11 +1125,19 @@ impl DbHandle {
     /// `provenance` is persisted in its own column; callers normally pass `spec.provenance` so the
     /// two copies agree.
     ///
-    /// **A name is the identity within a group.** When the group already holds a strategy called
-    /// `spec.name`, that row is rewritten in place and [`ZapretInsertOutcome::replaced`] is `true`;
-    /// nothing is added. Re-importing a release therefore updates the catalog instead of doubling
-    /// it, and the row keeps its id — which matters because the engine snapshot and the active
-    /// marker both refer to a strategy by id.
+    /// **A name is the identity within a group, scoped to one engine.** When the group already
+    /// holds a strategy of the same `spec.engine` called `spec.name`, that row is rewritten in
+    /// place and [`ZapretInsertOutcome::replaced`] is `true`; nothing is added. Scoping to the
+    /// engine is what lets `general ALT11 [flowseal]` exist twice — once on `nfqws1`, once on
+    /// `nfqws2` — without the two import paths rewriting each other's rows (ADR-0086): the pack
+    /// reconciles by slug and never matches a name, and this path now only ever matches its own
+    /// engine's row.
+    ///
+    /// `aliases` is the migration half of the same decision: names written before ADR-0086 were
+    /// slugs (`general-alt11`), so a row found under one of them is renamed in place instead of
+    /// being left behind as a duplicate. Re-importing a release therefore updates the catalog
+    /// instead of doubling it, and the row keeps its id — which matters because the engine snapshot
+    /// and the active marker both refer to a strategy by id.
     ///
     /// # Errors
     ///
@@ -1137,12 +1148,14 @@ impl DbHandle {
         group_id: GroupId,
         spec: ZapretStrategySpec,
         provenance: StrategyProvenance,
+        aliases: Vec<String>,
     ) -> Result<ZapretInsertOutcome, PublicError> {
         let (tx, rx) = oneshot::channel();
         self.send(DbMsg::ZapretInsert {
             group_id,
             spec: Box::new(spec),
             provenance,
+            aliases,
             reply: tx,
         })
         .await?;
@@ -1563,8 +1576,12 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
             group_id,
             spec,
             provenance,
+            aliases,
             reply,
-        } => send_reply(reply, zapret_insert(conn, group_id, &spec, &provenance)),
+        } => send_reply(
+            reply,
+            zapret_insert(conn, group_id, &spec, &provenance, &aliases),
+        ),
         DbMsg::ZapretPackInstall {
             group_id,
             pack_id,
@@ -3752,6 +3769,7 @@ fn zapret_insert(
     group_id: GroupId,
     spec: &ZapretStrategySpec,
     provenance: &StrategyProvenance,
+    aliases: &[String],
 ) -> Result<ZapretInsertOutcome, PublicError> {
     if stored_group_kind(conn, group_id)? != GroupKind::Zapret {
         return Err(PublicError::new(
@@ -3773,15 +3791,30 @@ fn zapret_insert(
     })?;
 
     let tx = conn.transaction().map_err(db_error)?;
-    let existing: Option<(String, String)> = tx
-        .query_row(
+    // Name matches are scoped to the incoming engine (ADR-0086): `general ALT11 [flowseal]` may
+    // exist once per engine in a group, and an `nfqws1` import must never rewrite the `nfqws2`
+    // row that happens to carry the same display name (the pack's row).
+    let engine = engine_family_to_db(spec.engine);
+    let find = |candidate: &str| -> Result<Option<(String, String)>, rusqlite::Error> {
+        tx.query_row(
             "SELECT id,ir_json FROM zapret_strategies WHERE group_id=?1 AND name=?2 \
-             ORDER BY sort_order,id LIMIT 1",
-            params![group_id.to_string(), name],
+             AND engine_family=?3 ORDER BY sort_order,id LIMIT 1",
+            params![group_id.to_string(), candidate, engine],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
-        .map_err(db_error)?;
+    };
+    let mut existing = find(name).map_err(db_error)?;
+    if existing.is_none() {
+        // The pre-ADR-0086 name (a slug of the source file). Matching it renames the legacy row
+        // in place instead of leaving it behind next to its own replacement.
+        for alias in aliases.iter().filter(|alias| !alias.is_empty()) {
+            if let Some(found) = find(alias).map_err(db_error)? {
+                existing = Some(found);
+                break;
+            }
+        }
+    }
     let now = now_ms();
     let outcome = match existing {
         Some((existing_id, existing_ir)) => {
@@ -3802,7 +3835,7 @@ fn zapret_insert(
                 .is_ok_and(|previous| previous == stored);
             let stored_json = spec_json(&stored)?;
             tx.execute(
-                "UPDATE zapret_strategies SET ir_json=?1,provenance_json=?2,tier=?3,platform_mask=?4,\
+                "UPDATE zapret_strategies SET name=?11,ir_json=?1,provenance_json=?2,tier=?3,platform_mask=?4,\
                  ir_schema_version=?5,search_key=?6,engine_family=?10,\
                  test_outcome=CASE WHEN ?7 THEN 'unknown' ELSE test_outcome END,\
                  last_test_at=CASE WHEN ?7 THEN NULL ELSE last_test_at END,\
@@ -3817,7 +3850,8 @@ fn zapret_insert(
                     strategy_changed,
                     now,
                     id.to_string(),
-                    engine_family_to_db(stored.engine)
+                    engine_family_to_db(stored.engine),
+                    name
                 ],
             )
             .map_err(db_error)?;
@@ -3979,7 +4013,7 @@ fn zapret_pack_install(
                 .is_ok_and(|previous| previous == stored);
             let stored_json = spec_json(&stored)?;
             tx.execute(
-                    "UPDATE zapret_strategies SET ir_json=?1,provenance_json=?2,tier=?3,\n                     platform_mask=?4,ir_schema_version=?5,sort_order=?6,engine_family=?7,\n                     test_outcome=CASE WHEN ?8 THEN 'unknown' ELSE test_outcome END,\n                     last_test_at=CASE WHEN ?8 THEN NULL ELSE last_test_at END,\n                     update_rev=update_rev+1,updated_at=?9 WHERE id=?10",
+                    "UPDATE zapret_strategies SET name=?11,search_key=?12,ir_json=?1,provenance_json=?2,tier=?3,\n                     platform_mask=?4,ir_schema_version=?5,sort_order=?6,engine_family=?7,\n                     test_outcome=CASE WHEN ?8 THEN 'unknown' ELSE test_outcome END,\n                     last_test_at=CASE WHEN ?8 THEN NULL ELSE last_test_at END,\n                     update_rev=update_rev+1,updated_at=?9 WHERE id=?10",
                     params![
                         stored_json,
                         provenance_json,
@@ -3990,7 +4024,12 @@ fn zapret_pack_install(
                         engine_family_to_db(stored.engine),
                         changed,
                         now,
-                        id.to_string()
+                        id.to_string(),
+                        // The name travels with the IR: ADR-0085 promises a re-install renames an
+                        // existing row, and the summary list and `resolve` read this column, not
+                        // `ir_json` — leaving it stale would make the new name unresolvable.
+                        stored.name.trim(),
+                        zapret_search_key(&stored.name)
                     ],
                 )
                 .map_err(db_error)?;
@@ -4834,7 +4873,7 @@ mod tests {
             ir_schema_version: neko_domain::IR_SCHEMA_VERSION,
         };
         let id = spec.id;
-        db.zapret_insert(group.id, spec.clone(), spec.provenance.clone())
+        db.zapret_insert(group.id, spec.clone(), spec.provenance.clone(), vec![])
             .await
             .expect("insert z2 strategy");
 
@@ -4853,7 +4892,7 @@ mod tests {
 
         // Re-inserting the same strategy keeps the row and its engine family.
         let replaced = db
-            .zapret_insert(group.id, spec.clone(), spec.provenance.clone())
+            .zapret_insert(group.id, spec.clone(), spec.provenance.clone(), vec![])
             .await
             .expect("replace z2 strategy");
         assert!(replaced.replaced);
@@ -4861,6 +4900,131 @@ mod tests {
             db.zapret_list_summaries(group.id).await.expect("rows")[0].engine,
             neko_domain::EngineFamily::Nfqws2
         );
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// ADR-0086: a display name is identity **within one engine**, and a row stored under the name
+    /// it had before ADR-0086 is renamed in place when the import comes back with the new one.
+    ///
+    /// Both halves exist because `zapret-ctr-setup` runs the z1 import and the pack install into
+    /// the same group on every setup: without engine scoping the z1 import would rewrite the pack's
+    /// row (same display name, and the pack's row sorts first), and without the legacy alias every
+    /// setup would double the catalog.
+    #[tokio::test]
+    async fn a_name_is_identity_within_an_engine_and_a_legacy_slug_renames_in_place() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-name-engine-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let group = db
+            .create_group("zapret".into(), GroupKind::Zapret, None)
+            .await
+            .expect("create zapret group");
+
+        // The pack's row sorts first, so a name match that ignores the engine would find it first.
+        let pack_twin = neko_domain::ZapretStrategySpec {
+            name: "general ALT11 [flowseal]".into(),
+            engine: neko_domain::EngineFamily::Nfqws2,
+            provenance: StrategyProvenance::Pack {
+                pack_id: "2026.10.6".into(),
+                slug: "flowseal-z2-general-alt11".into(),
+                source: "zapret2-youtube-discord@7d5aec1".into(),
+                license: "MIT".into(),
+                superseded: false,
+            },
+            nfqws2: Some(neko_domain::Nfqws2Program {
+                globals: Vec::new(),
+                blobs: Vec::new(),
+                profiles: vec![neko_domain::Nfqws2Profile {
+                    name: "tcp443".into(),
+                    filter: neko_domain::FilterSet {
+                        proto: neko_domain::Proto::Tcp,
+                        ports: vec![neko_domain::PortSpec::new("443").expect("port")],
+                        l3: None,
+                        l7: Vec::new(),
+                        hostlist: Vec::new(),
+                        hostlist_exclude: Vec::new(),
+                        hostlist_domains: Vec::new(),
+                        hostlist_exclude_domains: Vec::new(),
+                        ipset: Vec::new(),
+                        ipset_exclude: Vec::new(),
+                    },
+                    steps: vec![neko_domain::Nfqws2Step::Desync {
+                        call: neko_domain::Nfqws2Call {
+                            func: "multidisorder".into(),
+                            args: Vec::new(),
+                        },
+                    }],
+                }],
+            }),
+            ..test_zapret_spec("general ALT11 [flowseal]")
+        };
+        let pack_id = pack_twin.id;
+        let pack_row = db
+            .zapret_insert(
+                group.id,
+                pack_twin.clone(),
+                pack_twin.provenance.clone(),
+                vec![],
+            )
+            .await
+            .expect("insert the pack row");
+        assert_eq!(pack_row.id, pack_id);
+
+        // The z1 row as a pre-ADR-0086 catalog holds it: named by the slug of its source file.
+        let legacy = test_zapret_spec("general-alt11");
+        let legacy_id = legacy.id;
+        let first = db
+            .zapret_insert(group.id, legacy.clone(), legacy.provenance.clone(), vec![])
+            .await
+            .expect("insert the legacy row");
+        assert_eq!(first.id, legacy_id);
+        assert!(!first.replaced);
+
+        // The renamed re-import finds the legacy row by its former name and keeps its id.
+        let renamed = neko_domain::ZapretStrategySpec {
+            name: "general ALT11 [flowseal]".into(),
+            ..legacy.clone()
+        };
+        let second = db
+            .zapret_insert(
+                group.id,
+                renamed.clone(),
+                renamed.provenance.clone(),
+                vec!["general-alt11".to_owned()],
+            )
+            .await
+            .expect("rename the legacy row");
+        assert!(second.replaced);
+        assert_eq!(second.id, legacy_id, "renamed in place, not doubled");
+
+        // And from now on the new name alone finds the z1 row, never the pack's twin: without the
+        // engine scope this call would rewrite `pack_id`, which sorts first.
+        let third = db
+            .zapret_insert(
+                group.id,
+                renamed.clone(),
+                renamed.provenance.clone(),
+                vec![],
+            )
+            .await
+            .expect("re-import under the new name");
+        assert!(third.replaced);
+        assert_eq!(third.id, legacy_id, "the engine scope picks the z1 row");
+        assert_eq!(
+            db.zapret_get_spec(pack_id).await.expect("pack row"),
+            pack_twin,
+            "the pack's row is untouched"
+        );
+
+        let summaries = db
+            .zapret_list_summaries(group.id)
+            .await
+            .expect("list summaries");
+        assert_eq!(summaries.len(), 2, "two engines, one group, no duplicates");
+        assert!(summaries.iter().all(|row| row.name == renamed.name));
         drop(db);
         let _ = std::fs::remove_file(path);
     }
@@ -4887,7 +5051,7 @@ mod tests {
         let spec = test_zapret_spec("general (ALT11)");
         let spec_id = spec.id;
         let inserted = db
-            .zapret_insert(group.id, spec.clone(), spec.provenance.clone())
+            .zapret_insert(group.id, spec.clone(), spec.provenance.clone(), vec![])
             .await
             .expect("insert strategy");
         assert_eq!(inserted.id, spec_id);
@@ -4973,7 +5137,7 @@ mod tests {
         for name in ["first", "second", "third"] {
             let spec = test_zapret_spec(name);
             ids.push(spec.id);
-            db.zapret_insert(group.id, spec.clone(), spec.provenance.clone())
+            db.zapret_insert(group.id, spec.clone(), spec.provenance.clone(), vec![])
                 .await
                 .expect("insert");
         }
@@ -5007,7 +5171,7 @@ mod tests {
 
         let first = test_zapret_spec("general");
         let inserted = db
-            .zapret_insert(group.id, first.clone(), first.provenance.clone())
+            .zapret_insert(group.id, first.clone(), first.provenance.clone(), vec![])
             .await
             .expect("insert");
         assert!(!inserted.replaced);
@@ -5017,7 +5181,7 @@ mod tests {
         let again = test_zapret_spec("general");
         assert_ne!(again.id, first.id, "each conversion mints a fresh id");
         let replaced = db
-            .zapret_insert(group.id, again.clone(), again.provenance.clone())
+            .zapret_insert(group.id, again.clone(), again.provenance.clone(), vec![])
             .await
             .expect("replace");
         assert!(replaced.replaced);
@@ -5044,7 +5208,7 @@ mod tests {
         // A *different* name is still an insert — the rule is per name, not per group.
         let other = test_zapret_spec("general-alt");
         assert!(
-            !db.zapret_insert(group.id, other.clone(), other.provenance.clone())
+            !db.zapret_insert(group.id, other.clone(), other.provenance.clone(), vec![])
                 .await
                 .expect("insert sibling")
                 .replaced
@@ -5077,7 +5241,7 @@ mod tests {
             .expect("create zapret group");
 
         let spec = test_zapret_spec("general");
-        db.zapret_insert(group.id, spec.clone(), spec.provenance.clone())
+        db.zapret_insert(group.id, spec.clone(), spec.provenance.clone(), vec![])
             .await
             .expect("insert");
         db.zapret_record_test(
@@ -5093,9 +5257,14 @@ mod tests {
 
         // Identical bytes under the same name: the observation still describes the strategy.
         let identical = test_zapret_spec("general");
-        db.zapret_insert(group.id, identical.clone(), identical.provenance.clone())
-            .await
-            .expect("re-import");
+        db.zapret_insert(
+            group.id,
+            identical.clone(),
+            identical.provenance.clone(),
+            vec![],
+        )
+        .await
+        .expect("re-import");
         assert_eq!(
             summary(db.zapret_list_summaries(group.id).await.expect("rows")).last_test,
             Some(TestOutcome::Reachable),
@@ -5105,9 +5274,14 @@ mod tests {
         // A different strategy under the same name: the observation is about the old one.
         let mut changed = test_zapret_spec("general");
         changed.description = Some("a different strategy entirely".to_owned());
-        db.zapret_insert(group.id, changed.clone(), changed.provenance.clone())
-            .await
-            .expect("replace with different bytes");
+        db.zapret_insert(
+            group.id,
+            changed.clone(),
+            changed.provenance.clone(),
+            vec![],
+        )
+        .await
+        .expect("replace with different bytes");
         assert_eq!(
             summary(db.zapret_list_summaries(group.id).await.expect("rows")).last_test,
             None,
@@ -5132,10 +5306,10 @@ mod tests {
 
         let first = test_zapret_spec("first");
         let second = test_zapret_spec("second");
-        db.zapret_insert(group.id, first.clone(), first.provenance.clone())
+        db.zapret_insert(group.id, first.clone(), first.provenance.clone(), vec![])
             .await
             .expect("insert first");
-        db.zapret_insert(group.id, second.clone(), second.provenance.clone())
+        db.zapret_insert(group.id, second.clone(), second.provenance.clone(), vec![])
             .await
             .expect("insert second");
 
@@ -5199,7 +5373,7 @@ mod tests {
             .expect("create zapret group");
         let spec = test_zapret_spec("only");
         let id = spec.id;
-        db.zapret_insert(group.id, spec.clone(), spec.provenance.clone())
+        db.zapret_insert(group.id, spec.clone(), spec.provenance.clone(), vec![])
             .await
             .expect("insert");
         db.zapret_set_active(Some(id)).await.expect("activate");
@@ -5248,7 +5422,7 @@ mod tests {
             .expect("create zapret group");
         let spec = test_zapret_spec("kept");
         let id = spec.id;
-        db.zapret_insert(group.id, spec.clone(), spec.provenance.clone())
+        db.zapret_insert(group.id, spec.clone(), spec.provenance.clone(), vec![])
             .await
             .expect("insert");
         // Inserting a strategy bumps the group's revision, so the summary `create_group` returned is
@@ -5319,7 +5493,7 @@ mod tests {
             .expect("create zapret group");
         let spec = test_zapret_spec("probe");
         let id = spec.id;
-        db.zapret_insert(group.id, spec.clone(), spec.provenance.clone())
+        db.zapret_insert(group.id, spec.clone(), spec.provenance.clone(), vec![])
             .await
             .expect("insert");
         let revision_before = db
@@ -5382,7 +5556,7 @@ mod tests {
 
         let spec = test_zapret_spec("misfiled");
         assert_eq!(
-            db.zapret_insert(manual.id, spec.clone(), spec.provenance.clone())
+            db.zapret_insert(manual.id, spec.clone(), spec.provenance.clone(), vec![])
                 .await
                 .expect_err("manual group must reject strategies")
                 .code,
@@ -5465,7 +5639,7 @@ mod tests {
             .expect("create zapret group");
         let spec = test_zapret_spec("engine-target");
         let strategy_id = spec.id;
-        db.zapret_insert(group.id, spec.clone(), spec.provenance.clone())
+        db.zapret_insert(group.id, spec.clone(), spec.provenance.clone(), vec![])
             .await
             .expect("insert strategy");
 
@@ -5514,7 +5688,7 @@ mod tests {
         let first = test_zapret_spec("first");
         let second = test_zapret_spec("second");
         for spec in [&first, &second] {
-            db.zapret_insert(group.id, spec.clone(), spec.provenance.clone())
+            db.zapret_insert(group.id, spec.clone(), spec.provenance.clone(), vec![])
                 .await
                 .expect("insert");
         }

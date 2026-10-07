@@ -84,6 +84,23 @@ impl EngineFamily {
         }
     }
 
+    /// [`Self::display_name`] read back — the one place the two spellings are tied together.
+    ///
+    /// It exists because an exit carries its engine in a **container label**, which is a string, and
+    /// the way back in has to be the exact inverse of the way out (`ADR-0086`): a container is
+    /// matched on `(strategy, engine)`, so an engine that parsed to the wrong variant would answer a
+    /// question about one engine with the other engine's container — which is the defect this pair
+    /// exists to make unrepresentable. Anything else is `None` rather than a default: a label this
+    /// build does not know is "unknown engine", not "the engine you had in mind".
+    #[must_use]
+    pub fn from_display_name(value: &str) -> Option<Self> {
+        match value {
+            "nfqws" => Some(Self::Nfqws1),
+            "nfqws2" => Some(Self::Nfqws2),
+            _ => None,
+        }
+    }
+
     /// The value stored in the `zapret_strategies.engine_family` column.
     #[must_use]
     pub const fn column_value(self) -> &'static str {
@@ -2164,6 +2181,23 @@ mod tests {
             serde_json::from_value(value).expect("deserialize without the new fields");
         assert_eq!(decoded.engine, EngineFamily::Nfqws1);
         assert!(decoded.nfqws2.is_none());
+    }
+
+    /// `display_name` and `from_display_name` are one spelling, and a container label is matched
+    /// through them (`ADR-0086`): a value that went out under one engine and came back as the other
+    /// would make a `z1` probe run through a `z2` exit.
+    #[test]
+    fn the_engine_display_name_reads_back_to_the_family_it_came_from() {
+        for engine in [EngineFamily::Nfqws1, EngineFamily::Nfqws2] {
+            assert_eq!(
+                EngineFamily::from_display_name(engine.display_name()),
+                Some(engine)
+            );
+        }
+        // Anything else is unknown rather than a default: the two engines are not interchangeable.
+        assert_eq!(EngineFamily::from_display_name("nfqws3"), None);
+        assert_eq!(EngineFamily::from_display_name("NFQWS"), None);
+        assert_eq!(EngineFamily::from_display_name(""), None);
     }
 
     #[test]

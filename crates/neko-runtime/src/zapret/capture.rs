@@ -573,9 +573,19 @@ mod tests {
         //
         // This is not theoretical. The corpus's UDP window names `50000-50100`, which is inside the
         // ephemeral range on both targets, so a reply this host sends to a local client whose source
-        // port lands there is handed to `nfqws` and desynced. A SOCKS5 `UDP ASSOCIATE` relay is
-        // squarely in that set, and enabling the game filter widens the window to `1024-65535` —
-        // the whole range, i.e. every TCP packet this host sends.
+        // port lands there is handed to `nfqws`. A SOCKS5 `UDP ASSOCIATE` relay is squarely in that
+        // set, and enabling the game filter widens the window to `1024-65535` — the whole range,
+        // i.e. every TCP packet this host sends.
+        //
+        // **Handed to the engine, and desynchronised only if a profile's own port filter also
+        // matches.** `--filter-tcp`/`--filter-udp` is a destination-port filter, so a reply to a
+        // client's ephemeral source port reaches the engine and is returned unchanged unless some
+        // profile names that port. Measured (iteration 30, §7 of the working doc): widening the
+        // window of `z1 general ALT9` — whose profiles are all narrow — to `80,443-65535` changed
+        // nothing on seven endpoints, while the netzapret «Universal» presets carry sections with
+        // `--filter-tcp=80,443-65535`, where the match is real. So the exposure is a property of the
+        // **pair** (window, profile filters), which is why G4 is stated on the window alone: the
+        // window is the half a gate can read.
         //
         // The test pins the exposure rather than the fix, because no fix has been chosen:
         // docs/architecture/zapret-open-work.md §5.2 has the options and why the obvious one

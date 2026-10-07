@@ -130,3 +130,22 @@ and in the pack's own `source.license` field, rather than papered over.
 `fixtures/zapret2/README.md` records the per-file digests, the source pivot and its cost, and the
 refresh procedure. `packaging/zapret-pack/README.md` records the pack's format and why its asset table
 is keyed by digest rather than by name.
+
+Tachyon knowledge base (documentation reference only)
+Upstream: https://github.com/Dushnilin/tachyon
+Pinned revision: 6f9de48b074009d093d8842d54833d64e6a01bb6 (tag 1.4.11)
+License: GPL-2.0 (see LICENSES/tachyon.txt)
+Eight files copied verbatim from upstream's `docs/knowledge-base/` into `docs/reference/tachyon/`:
+the DPI/desync material (`04`, `10`, `11`, `14`, `15`, `16`, `17`) plus upstream's `INDEX.md`.
+`upstream/tachyon.toml` pins the revision, the licence file and each copied file's SHA-256.
+
+This is **not a dependency**. Nothing in the workspace reads these files: they are not fetched, not
+built, not tested and not shipped, and no release bundle contains them. Tachyon is a different project
+(an OpenWrt ucode daemon); what the two share is the problem — DPI evasion via `nfqws`/`nfqws2` — not
+code or design. The material is therefore only **indirectly related** to this project: background on
+the machinery our strategy corpus is written in, never a statement about our behaviour. Where it and
+our own documents disagree, ours win.
+
+`docs/reference/tachyon/README.md` lists each copied file, says why it is there, and states the
+licence position: upstream is GPL-2.0 and this workspace is MIT, so the GPL-2.0 text is carried
+alongside the other third-party notices and the copy is kept to inert documentation.

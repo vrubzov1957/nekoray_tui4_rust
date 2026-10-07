@@ -56,7 +56,7 @@
 //! `exec` and replaces a class of bug report that has no other symptom.
 
 use crate::zapret::exit;
-use neko_domain::{ErrorCode, PublicError};
+use neko_domain::{EngineFamily, ErrorCode, PublicError};
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -82,6 +82,11 @@ pub const LIST_FORMAT: &str = concat!(
     // field it takes as a trailing remainder: anything appended after it would be swallowed into the
     // status string rather than parsed.
     r#"\t{{.Label "nekotui.zapret.role"}}"#,
+    // Beside the role and for the same reason: it is a label, so it has to sit before `.Status`.
+    // Asked for even though a container started by an older build answers `<no value>`: the empty
+    // column is what keeps that container from being *matched* as one of ours by strategy name
+    // alone (`ADR-0086`).
+    r#"\t{{.Label "nekotui.zapret.engine"}}"#,
     r#"\t{{.Status}}"#,
 );
 
@@ -186,7 +191,17 @@ pub struct ExitRun<'a> {
     /// The port the container listens on inside its netns, from [`exit::CONTAINER_SOCKS_PORT`].
     pub container_port: u16,
     /// The strategy the exit runs, from the catalog.
+    ///
+    /// Paired with [`Self::engine`] wherever a running exit is matched (`ADR-0086`): the two engines
+    /// share strategy names by design, so the name alone names two containers.
     pub strategy: &'a str,
+    /// The engine family the exit executes.
+    ///
+    /// An [`EngineFamily`] rather than a string, so the label's value is the one
+    /// `EngineFamily::display_name` produces and the two cannot disagree — the label is matched
+    /// against on the way back in, and a spelling that drifted here would read as "not our
+    /// container".
+    pub engine: EngineFamily,
     /// The queue the rule feeds and the engine binds.
     pub queue: u16,
     /// The bundle directory, mounted read-only at [`exit::MOUNT_DIR`].
@@ -231,6 +246,9 @@ impl ExitRun<'_> {
         vec![
             format!("{}=1", exit::LABEL_MARK),
             format!("{}={}", exit::LABEL_STRATEGY, self.strategy),
+            // The other half of the exit's identity. Written on every exit, including a probe's, so
+            // that a lookup on `(strategy, engine)` finds exactly one container (`ADR-0086`).
+            format!("{}={}", exit::LABEL_ENGINE, self.engine.display_name()),
             format!("{}={}", exit::LABEL_PORT, self.host_port),
             format!("{}={}", exit::LABEL_QUEUE, self.queue),
             // Written as `1`/`0` rather than only when on, so the fact is explicit on every exit and
@@ -1125,6 +1143,7 @@ mod tests {
         for label in [
             exit::LABEL_PORT,
             exit::LABEL_STRATEGY,
+            exit::LABEL_ENGINE,
             exit::LABEL_QUEUE,
             exit::LABEL_LAN,
             exit::LABEL_ROLE,
@@ -1136,9 +1155,9 @@ mod tests {
         }
         assert!(LIST_FORMAT.contains("{{.Names}}"));
         assert!(LIST_FORMAT.contains("{{.Status}}"));
-        // Six tabs, so seven fields: the parser reads positionally and a missing separator would
+        // Seven tabs, so eight fields: the parser reads positionally and a missing separator would
         // silently shift every column.
-        assert_eq!(LIST_FORMAT.matches(r"\t").count(), 6);
+        assert_eq!(LIST_FORMAT.matches(r"\t").count(), 7);
     }
 
     #[test]
@@ -1157,6 +1176,7 @@ mod tests {
             host_port: 2081,
             container_port: exit::CONTAINER_SOCKS_PORT,
             strategy: "general-alt9",
+            engine: EngineFamily::Nfqws1,
             queue: exit::QUEUE,
             bundle_dir: Path::new("/tmp/bundle"),
             assets_dir: Path::new("/tmp/bundle/assets"),
@@ -1167,6 +1187,7 @@ mod tests {
         let labels = spec.labels();
         assert!(labels.contains(&format!("{}=1", exit::LABEL_MARK)));
         assert!(labels.contains(&format!("{}={}", exit::LABEL_STRATEGY, "general-alt9")));
+        assert!(labels.contains(&format!("{}={}", exit::LABEL_ENGINE, "nfqws")));
         assert!(labels.contains(&format!("{}={}", exit::LABEL_PORT, 2081)));
         assert!(labels.contains(&format!("{}={}", exit::LABEL_QUEUE, exit::QUEUE)));
         assert!(labels.contains(&format!("{}=0", exit::LABEL_LAN)));
@@ -1183,6 +1204,7 @@ mod tests {
             host_port: 2081,
             container_port: exit::CONTAINER_SOCKS_PORT,
             strategy: "general-alt9",
+            engine: EngineFamily::Nfqws1,
             queue: exit::QUEUE,
             bundle_dir: Path::new("/tmp/bundle"),
             assets_dir: Path::new("/tmp/bundle/assets"),

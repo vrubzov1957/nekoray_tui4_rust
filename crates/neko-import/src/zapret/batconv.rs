@@ -184,7 +184,7 @@ pub struct ConvertOptions<'a> {
     pub source_file: &'a str,
     /// Pinned upstream tag, recorded so a future pin bump is visible in the stored spec.
     pub upstream_tag: &'a str,
-    /// Strategy name; a slug of `source_file` when `None`.
+    /// Strategy name; the display name [`display_name`] derives from the source when `None`.
     pub name: Option<String>,
     /// Free-text description; a generated one when `None`.
     pub description: Option<String>,
@@ -351,7 +351,111 @@ pub fn convert(
     let tokens = tokenize_statement(src, options)?;
     let parsed = parse_flags(&tokens, options)?;
     let refs = resolve_assets(&parsed, options, assets)?;
-    project(&parsed, &refs, options)
+    let derived_name = options
+        .name
+        .clone()
+        .unwrap_or_else(|| display_name(src, options.source_file));
+    project(&parsed, &refs, options, derived_name)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Display name (ADR-0086)
+// ---------------------------------------------------------------------------------------------
+
+/// The source token a converted strategy's display name is suffixed with.
+///
+/// The same bracket the z2 pack stamps: both lineages are Flowseal's, and the bracket answers
+/// «who wrote this» the same way in both engines, while the engine itself stays out of the name
+/// (it has a column — ADR-0085 decision 1).
+pub const FLOWSEAL_SOURCE: &str = "flowseal";
+
+/// The upstream file name this strategy is published under, as `<name>.bat`.
+///
+/// Two spellings of the same fact exist on disk and this reads whichever is there:
+///
+/// * the **golden fixtures** rename the corpus so test paths stay stable (`general-alt11.bat`) and
+///   carry the published name in a `:: File:` provenance header, which the batch parser ignores;
+/// * a **real Flowseal checkout** carries it in the file name itself (`general (ALT11).bat`) and
+///   has no such header.
+///
+/// The header wins when both are present, because the fixture's own file name is the renormalised
+/// one. A `:: File:` value that does not end in `.bat` is not this header — it is a comment that
+/// happens to start with the same four characters — and falls through to the file name.
+fn upstream_file_name<'a>(src: &'a str, source_file: &'a str) -> &'a str {
+    fn ends_with_bat(value: &str) -> bool {
+        // `get`, not slicing: a byte offset that lands mid-character must decline the header
+        // rather than panic on it.
+        value
+            .get(value.len().saturating_sub(4)..)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(".bat"))
+    }
+
+    src.lines()
+        .filter_map(|line| {
+            let rest = line.trim().strip_prefix("::")?.trim_start();
+            let value = rest.strip_prefix("File:")?.trim();
+            (!value.is_empty()).then_some(value)
+        })
+        .find(|value| ends_with_bat(value))
+        .unwrap_or(source_file)
+}
+
+/// The display name of a converted strategy: `<upstream name> [<source>]`, e.g.
+/// `general ALT11 [flowseal]`.
+///
+/// This is what the strategy list shows (ADR-0085, extended to z1 by ADR-0086). The **identity** of
+/// the row is not this string alone — `zapret_insert` matches name *and* engine, and falls back to
+/// [`legacy_name`] for rows written before this format existed.
+///
+/// Normalisation is deliberately minimal: the `.bat` extension goes, upstream's grouping
+/// parentheses (`general (ALT11)`) go because the z2 twin of this strategy reads `general ALT11`,
+/// and whitespace collapses. Case is upstream's own — it is what the user recognises.
+///
+/// # Errors
+///
+/// Never: an empty upstream name degrades to `"strategy"`, the same floor [`slug`] has.
+pub fn display_name(src: &str, source_file: &str) -> String {
+    let raw = upstream_file_name(src, source_file);
+    // Case-insensitive `.bat` strip. The ends-with check also proves the tail is ASCII, so the
+    // byte slice below lands on a char boundary.
+    let stem = if raw.len() >= 4 && raw.to_ascii_lowercase().ends_with(".bat") {
+        &raw[..raw.len() - 4]
+    } else {
+        raw
+    };
+    let mut out = String::with_capacity(stem.len() + 16);
+    let mut pending_space = false;
+    for character in stem.chars() {
+        if character.is_whitespace() || character == '(' || character == ')' {
+            pending_space = !out.is_empty();
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(character);
+        }
+    }
+    if out.is_empty() {
+        out.push_str("strategy");
+    }
+    out.push(' ');
+    out.push('[');
+    out.push_str(FLOWSEAL_SOURCE);
+    out.push(']');
+    out
+}
+
+/// The name this strategy was catalogued under **before** ADR-0086: the slug of `source_file`
+/// (`general-alt11`).
+///
+/// It exists so a re-import can still find the row it is replacing. Import idempotency used to be
+/// keyed on the name alone («a group holds at most one strategy of a given name»), so renaming the
+/// display would otherwise leave the old row behind and add a second one — a catalog of 44 rows
+/// holding 22 strategies. `zapret_insert` matches this key as a fallback, scoped to the same engine,
+/// and renames the row in place.
+pub fn legacy_name(source_file: &str) -> String {
+    slug(source_file)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1347,6 +1451,7 @@ fn project(
     parsed: &Parsed,
     refs: &HashMap<AssetKey, AssetRef>,
     options: &ConvertOptions<'_>,
+    derived_name: String,
 ) -> Result<ConvertedStrategy, ConvertError> {
     let mut profiles = Vec::with_capacity(parsed.profiles.len());
     let mut warnings = Vec::new();
@@ -1376,10 +1481,7 @@ fn project(
 
     let spec = ZapretStrategySpec {
         id: options.id.unwrap_or_default(),
-        name: options
-            .name
-            .clone()
-            .unwrap_or_else(|| slug(options.source_file)),
+        name: derived_name,
         description: Some(options.description.clone().unwrap_or_else(|| {
             format!(
                 "Converted from the Flowseal winws strategy {:?} (tag {}).",
@@ -1766,6 +1868,43 @@ mod tests {
         all_bat_fixtures, convert_fixture, fixture_assets, golden_assets, upstream_name,
     };
 
+    #[test]
+    fn display_name_prefers_the_provenance_header_over_the_renamed_fixture_file() {
+        // The fixtures are committed as `general-alt11.bat` so test paths stay stable; the header
+        // is what upstream published the file as, and it is what a reader of the list knows.
+        let src = ":: Golden fixture\n:: File:      general (ALT11).bat\n@echo off\n";
+        assert_eq!(
+            display_name(src, "general-alt11.bat"),
+            "general ALT11 [flowseal]"
+        );
+    }
+
+    #[test]
+    fn display_name_falls_back_to_the_file_name_and_drops_upstreams_parentheses() {
+        // A real Flowseal checkout has no header: the file name *is* the upstream name.
+        let checkout = "@echo off\ncall service.bat status_zapret\n";
+        assert_eq!(
+            display_name(checkout, "general (FAKE TLS AUTO).bat"),
+            "general FAKE TLS AUTO [flowseal]"
+        );
+        // A `:: File:` that is not a `.bat` name is a comment, not this header.
+        assert_eq!(
+            display_name(":: File:      C:\\logs\\run.log\n", "general (EXP).bat"),
+            "general EXP [flowseal]"
+        );
+        // A nameless floor: never an empty string, the same floor `slug` has.
+        assert_eq!(display_name("", ".bat"), "strategy [flowseal]");
+    }
+
+    #[test]
+    fn legacy_name_is_the_pre_adr_0086_slug_of_the_source_file() {
+        // Both spellings of one strategy — the fixture's renormalised file name and upstream's
+        // own — must produce the key rows written before ADR-0086 are stored under, or a
+        // re-import leaves the old row behind and adds a second one.
+        assert_eq!(legacy_name("general (ALT11).bat"), "general-alt11");
+        assert_eq!(legacy_name("general-alt11.bat"), "general-alt11");
+    }
+
     /// Convert a one-line `winws` command line built from `flags`.
     fn inline(flags: &str) -> Result<ConvertedStrategy, ConvertError> {
         let source = format!("@echo off\nstart \"zapret\" /min \"winws.exe\" {flags}\n");
@@ -1833,7 +1972,8 @@ mod tests {
         let converted = convert_fixture("general-alt11.bat").expect("convert ALT11");
         let spec = &converted.spec;
 
-        assert_eq!(spec.name, "general-alt11");
+        // ADR-0086: `<upstream name> [flowseal]`, read from the `:: File:` provenance header.
+        assert_eq!(spec.name, "general ALT11 [flowseal]");
         assert_eq!(
             spec.description.as_deref(),
             Some(
@@ -2363,7 +2503,7 @@ mod tests {
             }]
         );
         // `%~n0` appears only in the discarded `start` prefix, so it is not an unknown variable.
-        assert_eq!(converted.spec.name, "general-x");
+        assert_eq!(converted.spec.name, "general X [flowseal]");
     }
 
     /// An unknown `%…%` in the flag region must not end up inside a hostlist path: it is refused at

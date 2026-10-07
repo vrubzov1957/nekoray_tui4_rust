@@ -1232,29 +1232,36 @@ impl UiState {
     /// there would answer a question nobody asked — what an application needs to know is which local
     /// port reaches which strategy.
     ///
-    /// # Matching is by name, and that is a real limit
+    /// # Matching is by `(name, engine)`
     ///
     /// An exit carries its strategy's **name** in a container label, because a name is what a human
-    /// reads in `docker ps`, so two strategies sharing a name are indistinguishable here. The catalog
-    /// reports duplicates through `ZapretCatalog::duplicated_names` for exactly this reason, and
-    /// `resolve` refuses an ambiguous selector — but a lookup that has already been handed one row
-    /// cannot recover the distinction, so this returns the first match and the ambiguity stays
-    /// visible in the catalog rather than being hidden here.
+    /// reads in `docker ps`. Since `ADR-0086` that name is deliberately *not* unique: `general ALT11
+    /// [flowseal]` names one row on `nfqws1` and another on `nfqws2`. The engine is carried in a
+    /// label beside the name and is matched with it, so a lookup answers for the row the user is
+    /// looking at rather than for whichever engine's container happened to be listed first.
     #[must_use]
-    pub fn zapret_exit_port(&self, strategy: &str) -> Option<u16> {
+    pub fn zapret_exit_port(
+        &self,
+        strategy: &str,
+        engine: neko_control::EngineFamily,
+    ) -> Option<u16> {
         self.zapret_exits
             .as_ref()?
             .exits
             .iter()
-            .find(|row| row.strategy.as_deref() == Some(strategy) && row.is_connected_channel())
+            .find(|row| {
+                row.strategy.as_deref() == Some(strategy)
+                    && row.engine == Some(engine)
+                    && row.is_connected_channel()
+            })
             .and_then(|row| row.host_port)
     }
 
-    /// The exit row a strategy's name matches, when the list has been read.
+    /// The exit row a strategy's `(name, engine)` matches, when the list has been read.
     ///
-    /// The same name-matching limit [`Self::zapret_exit_port`] documents, and the same reason: an
-    /// exit carries its strategy's **name** in a container label. Split out so the `C` column and the
-    /// LAN state read one lookup rather than two copies of the same `find`.
+    /// The same `(name, engine)` matching [`Self::zapret_exit_port`] documents, and the same reason:
+    /// an exit carries its strategy's **name** and **engine** in container labels. Split out so the
+    /// `C` column and the LAN state read one lookup rather than two copies of the same `find`.
     ///
     /// # Only a channel, never a measurement's instrument
     ///
@@ -1265,12 +1272,16 @@ impl UiState {
     /// row green. A test must not be able to claim a state the user did not establish (ADR-0037), and
     /// the one place that distinction can be enforced for every reader at once is here.
     #[must_use]
-    pub fn zapret_exit_row(&self, strategy: &str) -> Option<&neko_control::ZapretExitRow> {
-        self.zapret_exits
-            .as_ref()?
-            .exits
-            .iter()
-            .find(|row| row.strategy.as_deref() == Some(strategy) && row.is_transport())
+    pub fn zapret_exit_row(
+        &self,
+        strategy: &str,
+        engine: neko_control::EngineFamily,
+    ) -> Option<&neko_control::ZapretExitRow> {
+        self.zapret_exits.as_ref()?.exits.iter().find(|row| {
+            row.strategy.as_deref() == Some(strategy)
+                && row.engine == Some(engine)
+                && row.is_transport()
+        })
     }
 
     /// Whether `strategy` is connected as an AUX channel right now.
@@ -1284,8 +1295,12 @@ impl UiState {
     /// The transport half of the test lives in [`Self::zapret_exit_row`], so it is applied to every
     /// reader of the row rather than being restated here.
     #[must_use]
-    pub fn zapret_exit_connected(&self, strategy: &str) -> bool {
-        self.zapret_exit_row(strategy)
+    pub fn zapret_exit_connected(
+        &self,
+        strategy: &str,
+        engine: neko_control::EngineFamily,
+    ) -> bool {
+        self.zapret_exit_row(strategy, engine)
             .is_some_and(neko_control::ZapretExitRow::is_connected_channel)
     }
 
@@ -1295,8 +1310,12 @@ impl UiState {
     /// machine can reach, `=` is the same channel opened to the network. A strategy has no `*` state
     /// because it can never be the Primary (ADR-0042 decision 1).
     #[must_use]
-    pub fn zapret_exit_marker(&self, strategy: &str) -> &'static str {
-        match self.zapret_exit_row(strategy) {
+    pub fn zapret_exit_marker(
+        &self,
+        strategy: &str,
+        engine: neko_control::EngineFamily,
+    ) -> &'static str {
+        match self.zapret_exit_row(strategy, engine) {
             Some(row) if row.is_connected_channel() && row.share_lan => "=",
             Some(row) if row.is_connected_channel() => "-",
             _ => " ",
@@ -1305,8 +1324,8 @@ impl UiState {
 
     /// Whether `strategy` is connected *and* shared to the LAN — `shift+-`'s current state.
     #[must_use]
-    pub fn zapret_exit_shared(&self, strategy: &str) -> bool {
-        self.zapret_exit_row(strategy)
+    pub fn zapret_exit_shared(&self, strategy: &str, engine: neko_control::EngineFamily) -> bool {
+        self.zapret_exit_row(strategy, engine)
             .is_some_and(|row| row.is_connected_channel() && row.share_lan)
     }
 
@@ -2084,6 +2103,7 @@ mod armed_tier_tests {
                 name: format!("nekotui-zapret-exit-{number}"),
                 host_port: port,
                 strategy: strategy.map(str::to_owned),
+                engine: Some(neko_control::EngineFamily::Nfqws1),
                 share_lan: false,
                 running: port.is_some(),
                 probe: false,
@@ -2092,7 +2112,7 @@ mod armed_tier_tests {
         };
         let mut state = test_state();
         assert_eq!(
-            state.zapret_exit_port("general"),
+            state.zapret_exit_port("general", neko_control::EngineFamily::Nfqws1),
             None,
             "nothing has been read yet, which is not the same as an empty list"
         );
@@ -2110,13 +2130,19 @@ mod armed_tier_tests {
             guidance: None,
         });
 
-        assert_eq!(state.zapret_exit_port("general"), Some(2081));
         assert_eq!(
-            state.zapret_exit_port("alt9"),
+            state.zapret_exit_port("general", neko_control::EngineFamily::Nfqws1),
+            Some(2081)
+        );
+        assert_eq!(
+            state.zapret_exit_port("alt9", neko_control::EngineFamily::Nfqws1),
             None,
             "an exit with no port label names no reachable port"
         );
-        assert_eq!(state.zapret_exit_port("nothing"), None);
+        assert_eq!(
+            state.zapret_exit_port("nothing", neko_control::EngineFamily::Nfqws1),
+            None
+        );
     }
 
     /// An exit list that reports `exits`, with the router either able to serve or not.
@@ -2136,6 +2162,7 @@ mod armed_tier_tests {
             name: format!("nekotui-zapret-exit-{}", port.unwrap_or(0)),
             host_port: port,
             strategy: strategy.map(str::to_owned),
+            engine: Some(neko_control::EngineFamily::Nfqws1),
             share_lan: false,
             running,
             probe: false,
@@ -2170,10 +2197,16 @@ mod armed_tier_tests {
     fn a_probe_exit_claims_nothing_the_user_did_not_establish() {
         let mut state = armed(test_state());
         state.zapret_exits = Some(exits(true, vec![probe_row("general", 2081)]));
-        assert_eq!(state.zapret_exit_marker("general"), " ");
-        assert!(!state.zapret_exit_connected("general"));
-        assert!(!state.zapret_exit_shared("general"));
-        assert_eq!(state.zapret_exit_port("general"), None);
+        assert_eq!(
+            state.zapret_exit_marker("general", neko_control::EngineFamily::Nfqws1),
+            " "
+        );
+        assert!(!state.zapret_exit_connected("general", neko_control::EngineFamily::Nfqws1));
+        assert!(!state.zapret_exit_shared("general", neko_control::EngineFamily::Nfqws1));
+        assert_eq!(
+            state.zapret_exit_port("general", neko_control::EngineFamily::Nfqws1),
+            None
+        );
         assert!(
             !state.zapret_strategy_steering(),
             "a measurement must not be reported as traffic"
@@ -2186,11 +2219,77 @@ mod armed_tier_tests {
             true,
             vec![exit_row(Some("general"), Some(2081), true)],
         ));
-        assert_eq!(state.zapret_exit_marker("general"), "-");
-        assert!(state.zapret_exit_connected("general"));
-        assert_eq!(state.zapret_exit_port("general"), Some(2081));
+        assert_eq!(
+            state.zapret_exit_marker("general", neko_control::EngineFamily::Nfqws1),
+            "-"
+        );
+        assert!(state.zapret_exit_connected("general", neko_control::EngineFamily::Nfqws1));
+        assert_eq!(
+            state.zapret_exit_port("general", neko_control::EngineFamily::Nfqws1),
+            Some(2081)
+        );
         assert!(state.zapret_strategy_steering());
         assert_eq!(state.zapret_control(), ZapretControl::Active);
+    }
+
+    /// `ADR-0086`/`ADR-0088`: one strategy name, two engines, two containers — and the `C` column
+    /// answers for the row the user is on.
+    ///
+    /// `general ALT11 [flowseal]` is a real pair: the imported `z1` corpus and the vendored `z2` pack
+    /// both publish it, deliberately. A lookup by name alone would report the `z2` channel on the
+    /// `z1` row — a green row and a port for a strategy that has no exit at all.
+    #[test]
+    fn a_same_named_exit_on_the_other_engine_is_not_this_rows_channel() {
+        let mut state = armed(test_state());
+        let mut z2 = exit_row(Some("general ALT11 [flowseal]"), Some(2082), true);
+        z2.engine = Some(neko_control::EngineFamily::Nfqws2);
+        let mut z1 = exit_row(Some("general ALT11 [flowseal]"), Some(2081), true);
+        z1.engine = Some(neko_control::EngineFamily::Nfqws1);
+        state.zapret_exits = Some(exits(true, vec![z2, z1]));
+
+        assert_eq!(
+            state.zapret_exit_marker(
+                "general ALT11 [flowseal]",
+                neko_control::EngineFamily::Nfqws1
+            ),
+            "-"
+        );
+        assert_eq!(
+            state.zapret_exit_port(
+                "general ALT11 [flowseal]",
+                neko_control::EngineFamily::Nfqws1
+            ),
+            Some(2081),
+            "the z1 row reads the z1 container, not whichever was listed first"
+        );
+        assert_eq!(
+            state.zapret_exit_port(
+                "general ALT11 [flowseal]",
+                neko_control::EngineFamily::Nfqws2
+            ),
+            Some(2082)
+        );
+    }
+
+    /// A container with no engine label is not matched to either engine's row.
+    ///
+    /// It was started by a build before the label existed, so its engine is unknown — and a reader
+    /// that treated unknown as "the one I meant" is the defect this pair of tests exists to keep out.
+    #[test]
+    fn an_exit_with_no_engine_label_matches_no_row() {
+        let mut state = armed(test_state());
+        let mut unlabelled = exit_row(Some("general"), Some(2081), true);
+        unlabelled.engine = None;
+        state.zapret_exits = Some(exits(true, vec![unlabelled]));
+
+        for engine in [
+            neko_control::EngineFamily::Nfqws1,
+            neko_control::EngineFamily::Nfqws2,
+        ] {
+            assert_eq!(state.zapret_exit_port("general", engine), None);
+            assert_eq!(state.zapret_exit_marker("general", engine), " ");
+            assert!(!state.zapret_exit_connected("general", engine));
+        }
     }
 
     /// The header's four states, which is the whole of what the `z` control's colour means.
@@ -2346,13 +2445,16 @@ mod armed_tier_tests {
             true,
             vec![exit_row(Some("general"), Some(2081), true)],
         )));
-        assert_eq!(state.zapret_exit_port("general"), Some(2081));
+        assert_eq!(
+            state.zapret_exit_port("general", neko_control::EngineFamily::Nfqws1),
+            Some(2081)
+        );
 
         for strike in 1..ROUTER_UNAVAILABLE_STRIKES {
             let verdict = state.record_router_probe(RouterProbe::Silent);
             assert_eq!(verdict, RouterVerdict::InDoubt { strikes: strike });
             assert_eq!(
-                state.zapret_exit_port("general"),
+                state.zapret_exit_port("general", neko_control::EngineFamily::Nfqws1),
                 Some(2081),
                 "a read that did not happen cannot delete a row"
             );
@@ -2362,7 +2464,7 @@ mod armed_tier_tests {
         let verdict = state.record_router_probe(RouterProbe::Silent);
         assert!(verdict.turned_unavailable());
         assert_eq!(
-            state.zapret_exit_port("general"),
+            state.zapret_exit_port("general", neko_control::EngineFamily::Nfqws1),
             Some(2081),
             "even the verdict keeps the last report — the window labels it rather than erasing it"
         );
@@ -2978,7 +3080,7 @@ mod group_view_tests {
     fn a_strategy_is_located_by_the_exit_that_names_it() {
         let mut state = test_state();
         assert_eq!(
-            state.zapret_exit_port("alt9"),
+            state.zapret_exit_port("alt9", neko_control::EngineFamily::Nfqws1),
             None,
             "nothing has been read, so nothing is claimed"
         );
@@ -2993,6 +3095,7 @@ mod group_view_tests {
                     name: "nekotui-zapret-exit-2081".into(),
                     host_port: Some(2081),
                     strategy: Some("alt9".into()),
+                    engine: Some(neko_control::EngineFamily::Nfqws1),
                     share_lan: false,
                     running: true,
                     probe: false,
@@ -3004,6 +3107,7 @@ mod group_view_tests {
                     name: "nekotui-zapret-exit-2082".into(),
                     host_port: None,
                     strategy: Some("alt11".into()),
+                    engine: Some(neko_control::EngineFamily::Nfqws1),
                     share_lan: false,
                     running: false,
                     probe: false,
@@ -3016,6 +3120,7 @@ mod group_view_tests {
                     name: "nekotui-zapret-exit-2083".into(),
                     host_port: Some(2083),
                     strategy: Some("alt12".into()),
+                    engine: Some(neko_control::EngineFamily::Nfqws1),
                     share_lan: false,
                     running: true,
                     probe: true,
@@ -3025,18 +3130,24 @@ mod group_view_tests {
             guidance: None,
         });
 
-        assert_eq!(state.zapret_exit_port("alt9"), Some(2081));
         assert_eq!(
-            state.zapret_exit_port("alt11"),
+            state.zapret_exit_port("alt9", neko_control::EngineFamily::Nfqws1),
+            Some(2081)
+        );
+        assert_eq!(
+            state.zapret_exit_port("alt11", neko_control::EngineFamily::Nfqws1),
             None,
             "a row with no published port cannot be reached by an application"
         );
         assert_eq!(
-            state.zapret_exit_port("alt12"),
+            state.zapret_exit_port("alt12", neko_control::EngineFamily::Nfqws1),
             None,
             "a probe's port is not a port the user can be pointed at"
         );
-        assert_eq!(state.zapret_exit_port("never-imported"), None);
+        assert_eq!(
+            state.zapret_exit_port("never-imported", neko_control::EngineFamily::Nfqws1),
+            None
+        );
     }
 
     /// A sweep observation writes the verdict and the numbers in one go, and an observation that

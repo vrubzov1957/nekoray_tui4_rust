@@ -183,14 +183,18 @@ fn convert_fixture(corpus: &str, stem: &str) -> ConvertedStrategy {
     .unwrap_or_else(|error| panic!("convert {corpus}/{stem}.bat: {error}"))
 }
 
-/// The parsed document with `description` removed, which is the only key the two producers are
-/// allowed to disagree about.
+/// The parsed document with the keys the two producers are allowed to disagree about removed:
+///
+/// * `description` — ours is generated from the provenance, upstream's is its own sentence;
+/// * `name` — ours is the display name (`general ALT9 [flowseal]`, ADR-0086) while the reference
+///   converter stamps the slug it derives from the file name. The identity a reader sees diverged
+///   from the reference *on purpose*; everything else in the document must still match, and the
+///   name is pinned on its own by `the_strategy_upstream_never_published_still_compiles`.
 fn comparable(text: &str) -> Value {
     let mut value: Value = toml::from_str(text).expect("the document parses as TOML");
-    value
-        .as_table_mut()
-        .expect("a strategy file is a table")
-        .remove("description");
+    let table = value.as_table_mut().expect("a strategy file is a table");
+    table.remove("description");
+    table.remove("name");
     value
 }
 
@@ -357,12 +361,15 @@ fn the_strategy_upstream_never_published_still_compiles() {
     let converted = convert_fixture("bat", BAT_ONLY);
     let compiled = to_toml(&converted.spec).expect("compile the pinned-only strategy");
 
-    let value = comparable(&compiled.toml);
+    // Read out of the raw document rather than `comparable`, which drops `name` for parity: this
+    // is where the display name itself is pinned.
+    let document: Value = toml::from_str(&compiled.toml).expect("the document parses as TOML");
     assert_eq!(
-        value.get("name").and_then(Value::as_str),
-        Some(BAT_ONLY),
-        "the compiled name is the slug"
+        document.get("name").and_then(Value::as_str),
+        Some("general ALT13 [flowseal]"),
+        "the compiled name is the display name ADR-0086 derives from the upstream file"
     );
+    let value = comparable(&compiled.toml);
     assert_eq!(
         value.get("source").and_then(Value::as_str),
         Some("general (ALT13).bat"),

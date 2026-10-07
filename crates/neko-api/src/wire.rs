@@ -389,6 +389,45 @@ mod tests {
         assert_eq!(back.strategy, Some(id));
     }
 
+    /// Every `ZapretExitTarget` a client can send survives the round trip — including the strategy
+    /// one, which is the reason this test exists.
+    ///
+    /// `ZapretExitTarget` is internally tagged (`#[serde(tag = "kind")]`), and serde can only flatten
+    /// a variant whose payload serialises as a **map**. A two-field *tuple* variant would therefore
+    /// have compiled and then failed at serialization time — on the daemon path only, where the TUI
+    /// would have read it as "exit down failed" with nothing to say about why. Pinning the JSON here
+    /// is what keeps that from being reintroduced by a later edit.
+    #[test]
+    fn an_exit_down_target_round_trips_in_every_shape() {
+        let targets = [
+            neko_control::ZapretExitTarget::All,
+            neko_control::ZapretExitTarget::Port { port: 2081 },
+            neko_control::ZapretExitTarget::Strategy {
+                name: "general ALT11 [flowseal]".to_owned(),
+                engine: neko_domain::EngineFamily::Nfqws2,
+            },
+        ];
+        for target in targets {
+            let json = serde_json::to_string(&ZapretExitDown {
+                target: target.clone(),
+            })
+            .expect("serialize an exit-down target");
+            let back: ZapretExitDown = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(back.target, target, "round trip through {json}");
+        }
+        // The engine travels as its own field rather than being folded into the name: two engines
+        // share a strategy name on purpose, and a reader has to be able to tell them apart.
+        let json = serde_json::to_string(&ZapretExitDown {
+            target: neko_control::ZapretExitTarget::Strategy {
+                name: "general".to_owned(),
+                engine: neko_domain::EngineFamily::Nfqws1,
+            },
+        })
+        .expect("serialize");
+        assert!(json.contains(r#""name":"general""#), "{json}");
+        assert!(json.contains(r#""engine":"nfqws1""#), "{json}");
+    }
+
     /// An enable request with no port is expressible on the wire and means "nekotui chooses".
     ///
     /// The same hazard as the sweep request below: the field is optional and skipped when absent, so

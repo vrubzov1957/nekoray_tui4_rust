@@ -84,7 +84,7 @@
 use crate::zapret::{
     CompileTarget, CompiledZapretConfig, IncompatibleField, assets, capture, engines::DEFAULT_QUEUE,
 };
-use neko_domain::{AssetRef, ErrorCode, PublicError};
+use neko_domain::{AssetRef, EngineFamily, ErrorCode, PublicError};
 use std::{
     ffi::OsString,
     fs,
@@ -246,7 +246,19 @@ pub const LABEL_QUEUE: &str = "nekotui.zapret.queue";
 /// A label rather than a host-side field for the same reason [`LABEL_LAN`] is: the container is the
 /// state, so the engine a running exit uses survives a restart and cannot drift from the bundle it
 /// was started from.
-pub const LABEL_ENGINE: &str = "dev.nekotui.zapret.engine";
+///
+/// **It is half of how a running exit is addressed, not decoration.** Since `ADR-0086` a strategy
+/// name is identity only *within an engine* — `general ALT11 [flowseal]` names one row on `nfqws1`
+/// and another on `nfqws2`, deliberately — so a lookup that matched [`LABEL_STRATEGY`] alone would
+/// answer a question about one engine with the other engine's container: a `z1` probe run through a
+/// `z2` exit, and a `z2` teardown that removed the `z1` channel. Every match on a running exit is
+/// therefore on `(strategy, engine)`.
+///
+/// Spelled in the same `nekotui.zapret.` family as the other labels. The value it had when it was
+/// declared and never written (`dev.nekotui.zapret.engine`) is not a spelling any container carries,
+/// so normalising it costs no compatibility — and a second prefix inside one family is how a reader
+/// concludes the two labels mean different things.
+pub const LABEL_ENGINE: &str = "nekotui.zapret.engine";
 
 /// The label that marks a container as ours.
 ///
@@ -350,7 +362,18 @@ pub struct ExitRecord {
     /// than a default.
     pub host_port: Option<u16>,
     /// The strategy the exit runs, or `None` when the label is absent.
+    ///
+    /// Not an identity on its own: `ADR-0086` gives the two engines the same names on purpose, so
+    /// this pairs with [`Self::engine`] to name one container.
     pub strategy: Option<String>,
+    /// The engine family the exit executes, or `None` for a container started before the label was
+    /// written.
+    ///
+    /// Read from [`LABEL_ENGINE`] through [`EngineFamily::from_display_name`] — the same pair that
+    /// wrote it — so a value this build does not recognise stays `None` rather than defaulting to the
+    /// engine the caller has in mind. That distinction is the whole point: assuming the engine is what
+    /// made a `z1` measurement run through a `z2` exit.
+    pub engine: Option<EngineFamily>,
     /// The queue the exit's rule feeds.
     pub queue: Option<u16>,
     /// Whether the exit is published to the LAN (`0.0.0.0`) rather than to loopback.
@@ -423,11 +446,17 @@ pub fn parse_records(output: &str) -> Vec<ExitRecord> {
             // Read from the label rather than defaulted at the call site, and read *before* the
             // status so a field this build does not know cannot shift the one after it.
             let role = ZapretExitRole::from_label(fields.next().map(str::trim));
+            // The engine half of the exit's identity (`ADR-0086`). Read positionally beside the
+            // role, and for the same reason: everything before `.Status` is a label, and `.Status`
+            // is the trailing remainder.
+            let engine =
+                label(fields.next()).and_then(|value| EngineFamily::from_display_name(&value));
             let state = fields.next().unwrap_or_default().trim().to_owned();
             Some(ExitRecord {
                 name: name.to_owned(),
                 host_port,
                 strategy,
+                engine,
                 queue,
                 share_lan,
                 state,
@@ -1168,14 +1197,18 @@ mod tests {
     #[test]
     fn records_are_parsed_from_the_listing_and_unknown_rows_are_skipped() {
         let listing = "\
-nekotui-zapret-exit-2081\t2081\tgeneral-alt9\t200\t1\ttransport\tUp 2 minutes
-nekotui-zapret-exit-2082\t2082\tgeneral-alt11\t200\t0\tprobe\tExited (1) 3 seconds ago
+nekotui-zapret-exit-2081\t2081\tgeneral-alt9\t200\t1\ttransport\tnfqws\tUp 2 minutes
+nekotui-zapret-exit-2082\t2082\tgeneral-alt11\t200\t0\tprobe\tnfqws2\tExited (1) 3 seconds ago
 ";
         let records = parse_records(listing);
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].name, "nekotui-zapret-exit-2081");
         assert_eq!(records[0].host_port, Some(2081));
         assert_eq!(records[0].strategy.as_deref(), Some("general-alt9"));
+        // The engine is read beside the strategy, and it is what makes the pair an identity: two
+        // containers may carry one strategy name (`ADR-0086`).
+        assert_eq!(records[0].engine, Some(EngineFamily::Nfqws1));
+        assert_eq!(records[1].engine, Some(EngineFamily::Nfqws2));
         assert_eq!(records[0].queue, Some(200));
         assert!(
             records[0].share_lan,
@@ -1203,10 +1236,13 @@ nekotui-zapret-exit-2082\t2082\tgeneral-alt11\t200\t0\tprobe\tExited (1) 3 secon
         // A container this product did not start must not acquire a port or a strategy by being
         // parsed: `None` is the honest answer, and it is what keeps `exit down --all` from claiming
         // it.
-        let records = parse_records("nekotui-zapret-exit-2081\t\t\t\t\t\tUp 1 second\n");
+        let records = parse_records("nekotui-zapret-exit-2081\t\t\t\t\t\t\tUp 1 second\n");
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].host_port, None);
         assert_eq!(records[0].strategy, None);
+        // Left `None` rather than assumed, which is the whole point: a container with no engine
+        // label must not be *matched* as the one a caller had in mind.
+        assert_eq!(records[0].engine, None);
         assert_eq!(records[0].queue, None);
         assert!(!records[0].share_lan, "no label is loopback-only");
         // A missing role reads as the channel, which is the conservative direction: an older

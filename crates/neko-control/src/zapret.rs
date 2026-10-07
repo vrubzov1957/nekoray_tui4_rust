@@ -31,10 +31,10 @@
 //! is left out and named in `project.json` instead.
 
 use neko_domain::{
-    CapabilityTier, ErrorCode, GroupId, GroupKind, PlatformMask, PublicError, RawEngineKind,
-    RuntimeSnapshot, ServerId, StrategyProvenance, TestOutcome, ZapretEngineSnapshot,
-    ZapretEngineStatus, ZapretStrategyId, ZapretStrategySpec, ZapretStrategySummary,
-    ZapretTestDegree,
+    CapabilityTier, EngineFamily, ErrorCode, GroupId, GroupKind, PlatformMask, PublicError,
+    RawEngineKind, RuntimeSnapshot, ServerId, StrategyProvenance, TestOutcome,
+    ZapretEngineSnapshot, ZapretEngineStatus, ZapretStrategyId, ZapretStrategySpec,
+    ZapretStrategySummary, ZapretTestDegree,
 };
 use neko_import::zapret::{
     ZapretSource,
@@ -380,7 +380,7 @@ impl ZapretCatalog {
             .collect()
     }
 
-    /// Names held by more than one strategy, in first-appearance order.
+    /// Names held by more than one strategy **of the same engine**, in first-appearance order.
     ///
     /// This is the explanation behind a refusal a user otherwise cannot account for:
     /// [`ZapretService::resolve`] refuses a name that matches two strategies, and "general-alt9 names
@@ -389,21 +389,26 @@ impl ZapretCatalog {
     /// [`ZapretService::resolve`] searches: two groups each holding `general` make the name
     /// ambiguous exactly as much as one group holding it twice.
     ///
+    /// The engine is part of the key (ADR-0086): `general ALT11 [flowseal]` on `nfqws1` beside the
+    /// same name on `nfqws2` is the design, not a defect — the badge in the list tells them apart,
+    /// and `resolve` tells them apart with the engine prefix. Only two rows of **one** engine
+    /// sharing a name are unselectable and worth reporting here.
+    ///
     /// A catalog written before importing became idempotent can hold such a pair, and this is how
     /// that is reported rather than repaired — deleting a row the user may have chosen would be a
     /// worse answer than naming it.
     #[must_use]
     pub fn duplicated_names(&self) -> Vec<&str> {
-        let mut seen: Vec<&str> = Vec::new();
+        let mut seen: Vec<(&str, EngineFamily)> = Vec::new();
         let mut duplicated: Vec<&str> = Vec::new();
         for strategy in self.strategies() {
-            let name = strategy.name.as_str();
-            if seen.contains(&name) {
-                if !duplicated.contains(&name) {
-                    duplicated.push(name);
+            let key = (strategy.name.as_str(), strategy.engine);
+            if seen.contains(&key) {
+                if !duplicated.contains(&key.0) {
+                    duplicated.push(key.0);
                 }
             } else {
-                seen.push(name);
+                seen.push(key);
             }
         }
         duplicated
@@ -697,12 +702,14 @@ impl ZapretService {
 
     /// Import one strategy into a zapret group, creating the group when it does not exist.
     ///
-    /// **Importing is idempotent per name.** A group holds at most one strategy of a given name,
-    /// because the name is how the user selects one (`nekotui zapret enable general-alt9`); when the
-    /// group already holds that name the row is rewritten and
-    /// [`ZapretImportOutcome::replaced`] is `true`. Re-importing a release therefore updates the
-    /// catalog instead of doubling it — the failure this rule exists to prevent is a group of 44
-    /// rows holding 22 names, in which no strategy can be named at all.
+    /// **Importing is idempotent per name and engine.** A group holds at most one strategy of a
+    /// given name per engine, because the name is how the user selects one (`nekotui zapret enable
+    /// 'general ALT9 [flowseal]'`) and the badge in the list is what tells two engines' rows apart;
+    /// when the group already holds that name for this engine the row is rewritten and
+    /// [`ZapretImportOutcome::replaced`] is `true`. Rows named before ADR-0086 are found by their
+    /// former slug and renamed in place rather than duplicated. Re-importing a release therefore
+    /// updates the catalog instead of doubling it — the failure these rules exist to prevent is a
+    /// group of 44 rows holding 22 strategies, in which no strategy can be named at all.
     ///
     /// # Errors
     ///
@@ -722,9 +729,19 @@ impl ZapretService {
             .unwrap_or_else(|| DEFAULT_GROUP.to_owned());
         let (group_id, group_created) = self.ensure_group(&group_name).await?;
         let (spec, warnings) = self.convert(request)?;
+        let provenance = provenance_of(request);
+        // ADR-0086: the display name is now `<upstream name> [flowseal]`, while rows written
+        // before it are called by the slug of their source file. The slug travels as a fallback
+        // key so a re-import renames the row it replaces instead of adding a second one.
+        let aliases = match &provenance {
+            StrategyProvenance::BatConvert { source_file, .. } if !source_file.is_empty() => {
+                vec![batconv::legacy_name(source_file)]
+            }
+            _ => Vec::new(),
+        };
         let stored = self
             .db
-            .zapret_insert(group_id, spec.clone(), provenance_of(request))
+            .zapret_insert(group_id, spec.clone(), provenance, aliases)
             .await?;
         let outcome = ZapretImportOutcome {
             // The row's id, not the converter's: on a replacement they differ, and the row is what
@@ -1021,10 +1038,12 @@ impl ZapretService {
 
     /// Resolve a user's `--strategy` argument to one strategy.
     ///
-    /// Accepts an exact id, a unique id prefix, or an exact name. A name that matches more than one
-    /// strategy in the catalog is refused with the ids listed rather than resolved to whichever came
-    /// first: the pinned corpus holds both `general (ALT)` and `general (ALT2)`, and picking one for
-    /// the user is how the wrong strategy ends up enabled.
+    /// Accepts an exact id, a unique id prefix, an engine-qualified name
+    /// (`nfqws2:general ALT11 [flowseal]`, also `2:`, `z2:`, `nfqws1:`, `1:`, `z1:`) or an exact
+    /// name. A name that matches more than one strategy is refused with the candidates listed
+    /// rather than resolved to whichever came first: since ADR-0086 the same name may legitimately
+    /// exist once per engine, and picking one for the user is how the wrong engine's strategy gets
+    /// enabled.
     ///
     /// # Errors
     ///
@@ -1034,6 +1053,25 @@ impl ZapretService {
         let catalog = self.catalog().await?;
         let all = catalog.strategies();
         let selector = selector.trim();
+        if let Some((engine, name)) = engine_selector(selector) {
+            let scoped: Vec<&&ZapretStrategySummary> = all
+                .iter()
+                .filter(|strategy| strategy.engine == engine && strategy.name == name)
+                .collect();
+            return match scoped.as_slice() {
+                [only] => Ok((**only).clone()),
+                [] => Err(PublicError::new(
+                    ErrorCode::NotFound,
+                    format!("no {} strategy named {name:?}", engine.display_name()),
+                )
+                .detail(format!(
+                    "the catalog holds {} strateg{}; run `nekotui zapret list`",
+                    all.len(),
+                    if all.len() == 1 { "y" } else { "ies" }
+                ))),
+                many => Err(ambiguous_name(name, many)),
+            };
+        }
         if let Ok(id) = selector.parse::<ZapretStrategyId>()
             && let Some(found) = all.iter().find(|strategy| strategy.id == id)
         {
@@ -1046,9 +1084,29 @@ impl ZapretService {
         match by_name.as_slice() {
             [only] => Ok((**only).clone()),
             [] => resolve_by_prefix(&all, selector),
-            many => Err(ambiguous_name(selector, many.len())),
+            many => Err(ambiguous_name(selector, many)),
         }
     }
+}
+
+/// The engine half of a qualified selector: `nfqws2:general ALT11 [flowseal]`.
+///
+/// Since ADR-0086 a display name is identity only within one engine, so a selector needs a way to
+/// say which engine's row it means — this is it. `None` for anything whose prefix is not an
+/// engine: a name may contain a colon, and only a prefix that *is* an engine turns the rest into a
+/// name lookup rather than a literal match.
+fn engine_selector(selector: &str) -> Option<(EngineFamily, &str)> {
+    let (prefix, name) = selector.split_once(':')?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let engine = match prefix {
+        "1" | "z1" | "nfqws1" => EngineFamily::Nfqws1,
+        "2" | "z2" | "nfqws2" => EngineFamily::Nfqws2,
+        _ => return None,
+    };
+    Some((engine, name))
 }
 
 /// The id-prefix half of [`ZapretService::resolve`], split out to keep both under clippy's line
@@ -1433,8 +1491,8 @@ impl ZapretService {
         // report is already true and already recorded, and failing the test because a container
         // would not stop would throw away a real observation. A leftover exit is not silent either —
         // it is exactly what `nekotui zapret exit status` and the TUI's `m` window list.
-        if let Some(name) = planned.started {
-            let _ = self.exit_down(&ZapretExitTarget::Strategy(name)).await;
+        if let Some(port) = planned.started {
+            let _ = self.exit_down(&ZapretExitTarget::Port { port }).await;
         }
         Ok(report)
     }
@@ -1529,10 +1587,19 @@ impl ZapretService {
         strategy: &ZapretStrategySummary,
     ) -> Result<PlannedTestRoute, PublicError> {
         let status = self.exit_status().await?;
+        // `(strategy, engine)`, not the strategy alone (`ADR-0086`). A running exit whose *name*
+        // matches but whose engine does not is a different container running a different engine's
+        // compilation of a same-named strategy; probing through it would file the `z2` channel's
+        // behaviour under the `z1` row. Matching both is what makes "reuse the exit that is already
+        // up" mean what it says.
         let running = status
             .exits
             .iter()
-            .find(|row| row.running && row.strategy.as_deref() == Some(strategy.name.as_str()))
+            .find(|row| {
+                row.running
+                    && row.strategy.as_deref() == Some(strategy.name.as_str())
+                    && row.engine == Some(strategy.engine)
+            })
             .and_then(|row| row.host_port);
         if let Some(port) = running {
             return Ok(PlannedTestRoute {
@@ -1565,7 +1632,7 @@ impl ZapretService {
             .await?;
         Ok(PlannedTestRoute {
             route: ProbeRoute::socks(exit.host_port),
-            started: Some(exit.strategy.name),
+            started: Some(exit.host_port),
         })
     }
 
@@ -1875,16 +1942,50 @@ impl ZapretExit {
 ///
 /// Serializable because the TUI's `+` toggle sends one: an exit is stopped by naming what it *is*
 /// rather than by naming a container, and the three names here are the three ways a user can point at
-/// one — "all of them", "the one on this port", "the one running this strategy".
+/// one — "all of them", "the one on this port", "the one running this strategy on this engine".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ZapretExitTarget {
     /// Every exit this product started.
     All,
     /// The exit published on this port.
-    Port(u16),
-    /// The exit running this strategy.
-    Strategy(String),
+    ///
+    /// A struct variant for the same reason [`Self::Strategy`] is one: `#[serde(tag = "kind")]` can
+    /// only flatten a payload that serialises as a map, so `Port(u16)` compiled and then failed at
+    /// **serialization** — `cannot serialize tagged newtype variant … containing an integer` — which
+    /// made every `exit down --port` fail on the daemon path and work only in-process, where nothing
+    /// is serialized at all. `All`, being a unit variant, was the one target that ever worked.
+    Port { port: u16 },
+    /// The exit running this strategy **on this engine**.
+    ///
+    /// Both halves, because `ADR-0086` gives the two engines the same strategy names on purpose: a
+    /// target that named the strategy alone would select two containers, and did — it is how a probe
+    /// of the `z1` row stopped the `z2` channel beside it.
+    ///
+    /// A struct variant rather than a two-field tuple, and that is not style: `#[serde(tag = "kind")]`
+    /// can only flatten a variant whose payload serialises as a map, so a tuple of two primitives
+    /// would fail at *serialization* time — which is to say, only on the daemon path, where the TUI
+    /// would have seen "exit down failed" with no way to tell why.
+    Strategy { name: String, engine: EngineFamily },
+}
+
+/// Whether a listed container is the one `target` names.
+///
+/// A free function rather than a `match` inside [`ZapretService::exit_down`] so the rule is
+/// testable without a container runtime — and so the rule is *one* thing. It was three lines inside
+/// an `async fn`, which is why the strategy arm could match on the name alone for a whole iteration
+/// after `ADR-0086` made a name ambiguous between the two engines (`ADR-0088`).
+///
+/// A record with **no** engine label never matches a strategy target: it was started by a build
+/// before the label existed, and "unknown engine" is not a licence to guess.
+fn exit_matches(record: &exit::ExitRecord, target: &ZapretExitTarget) -> bool {
+    match target {
+        ZapretExitTarget::All => true,
+        ZapretExitTarget::Port { port } => record.host_port == Some(*port),
+        ZapretExitTarget::Strategy { name, engine } => {
+            record.strategy.as_deref() == Some(name.as_str()) && record.engine == Some(*engine)
+        }
+    }
 }
 
 /// Where a test will send its probes, and what it had to start in order to do it.
@@ -1896,12 +1997,13 @@ pub enum ZapretExitTarget {
 struct PlannedTestRoute {
     /// The path the probes are issued through.
     route: ProbeRoute,
-    /// The strategy whose exit this plan started, when it started one.
+    /// The **port** of the exit this plan started, when it started one.
     ///
-    /// The **strategy**, not the container name: every other caller names an exit by what it runs
-    /// ([`ZapretExitTarget::Strategy`]), and a container name captured at start time could have been
-    /// replaced by the time the teardown runs.
-    started: Option<String>,
+    /// The port, and not the strategy: the port is the exit's identity everywhere else in this
+    /// subsystem (`exit up` chooses it, the AUX slot points at it, `shift+<n>` names it), and it
+    /// names exactly one container. A strategy name does not — `ADR-0086` gives the two engines the
+    /// same names, so tearing a probe down by name is how a measurement removed the user's channel.
+    started: Option<u16>,
 }
 
 /// One row of [`ZapretExitStatus`].
@@ -1917,7 +2019,19 @@ pub struct ZapretExitRow {
     /// The published port, or `None` for a container carrying no port label.
     pub host_port: Option<u16>,
     /// The strategy it runs, or `None`.
+    ///
+    /// Half of the identity: since `ADR-0086` one strategy name exists once per engine, so a caller
+    /// matching a running exit uses this together with [`Self::engine`].
     pub strategy: Option<String>,
+    /// The engine family the exit executes, or `None` for a container started before the label
+    /// existed.
+    ///
+    /// `#[serde(default)]` for the same reason [`Self::probe`] has it: a payload from a build
+    /// without the field deserializes to `None`, which reads as "unknown engine" rather than
+    /// silently claiming the engine the reader had in mind — the assumption that made a `z1` probe
+    /// run through a `z2` exit.
+    #[serde(default)]
+    pub engine: Option<EngineFamily>,
     /// Whether it is published to the LAN (`0.0.0.0`) rather than to loopback.
     pub share_lan: bool,
     /// Whether the runtime calls it running.
@@ -1945,6 +2059,7 @@ impl ZapretExitRow {
             name: record.name.clone(),
             host_port: record.host_port,
             strategy: record.strategy.clone(),
+            engine: record.engine.clone(),
             share_lan: record.share_lan,
             running: record.is_running(),
             probe: record.role.is_probe(),
@@ -2394,6 +2509,7 @@ impl ZapretService {
                 host_port,
                 container_port: config.network.socks_port,
                 strategy: &strategy.name,
+                engine: strategy.engine,
                 queue: exported.queue,
                 bundle_dir: &exported.bundle.dir,
                 assets_dir: &exported.bundle.assets_dir,
@@ -2442,11 +2558,7 @@ impl ZapretService {
         let config = ZapretExitConfig::from_env();
         let carrier = Carrier::detect(&config.image).await?;
         let records = carrier.list().await?;
-        let selected = records.iter().filter(|record| match target {
-            ZapretExitTarget::All => true,
-            ZapretExitTarget::Port(port) => record.host_port == Some(*port),
-            ZapretExitTarget::Strategy(name) => record.strategy.as_deref() == Some(name.as_str()),
-        });
+        let selected = records.iter().filter(|record| exit_matches(record, target));
         let mut removed = Vec::new();
         for record in selected {
             carrier.remove(&record.name).await?;
@@ -2628,12 +2740,22 @@ fn explain_deprecated_fallback(host_error: PublicError, exit_error: &PublicError
 }
 
 /// Why `selector` is ambiguous.
-fn ambiguous_name(selector: &str, count: usize) -> PublicError {
+fn ambiguous_name(selector: &str, candidates: &[&&ZapretStrategySummary]) -> PublicError {
+    // Two engines may now hold rows of the same display name (ADR-0086), so the refusal names
+    // each candidate with its engine: the badge the list shows is what tells them apart.
+    let listed = candidates
+        .iter()
+        .map(|strategy| format!("`{}` ({})", strategy.id, strategy.engine.display_name()))
+        .collect::<Vec<_>>()
+        .join(", ");
     PublicError::new(
         ErrorCode::InvalidArgument,
-        format!("{selector:?} names {count} strategies"),
+        format!("{selector:?} names {} strategies", candidates.len()),
     )
-    .detail("pass one of their ids instead; run `nekotui zapret list`")
+    .detail(format!(
+        "pass one of their ids instead: {listed} — or qualify the name with its engine \
+         (`nfqws1:…`/`nfqws2:…`, `1:…`/`2:…`)"
+    ))
 }
 
 /// The provenance recorded alongside the spec.
@@ -2977,6 +3099,7 @@ mod tests {
             name: "nekotui-zapret-exit".to_owned(),
             host_port: port,
             strategy: Some("general-alt9".to_owned()),
+            engine: Some(EngineFamily::Nfqws1),
             share_lan: false,
             running: true,
             probe: false,
@@ -3226,13 +3349,14 @@ mod tests {
     #[test]
     fn a_row_carries_the_runtime_state_and_its_own_running_flag() {
         let records = exit::parse_records(
-            "nekotui-zapret-exit-2081\t2081\tgeneral-alt9\t200\t0\ttransport\tExited (1) 3 seconds \
-             ago\n",
+            "nekotui-zapret-exit-2081\t2081\tgeneral-alt9\t200\t0\ttransport\tnfqws\tExited (1) 3 \
+             seconds ago\n",
         );
         let row = ZapretExitRow::from_record(&records[0]);
         assert_eq!(row.name, "nekotui-zapret-exit-2081");
         assert_eq!(row.host_port, Some(2081));
         assert_eq!(row.strategy.as_deref(), Some("general-alt9"));
+        assert_eq!(row.engine, Some(EngineFamily::Nfqws1));
         assert!(!row.share_lan);
         assert!(!row.running);
         assert_eq!(row.state, "Exited (1) 3 seconds ago");
@@ -3247,9 +3371,9 @@ mod tests {
     #[test]
     fn a_probe_exit_is_not_a_connected_channel_and_a_transport_exit_is() {
         let records = exit::parse_records(
-            "nekotui-zapret-exit-2081\t2081\tgeneral-alt9\t200\t0\tprobe\tUp 3 seconds\n\
-             nekotui-zapret-exit-2082\t2082\tgeneral-alt11\t200\t0\ttransport\tUp 4 minutes\n\
-             nekotui-zapret-exit-2083\t2083\tgeneral-alt12\t200\t0\ttransport\tExited (0)\n",
+            "nekotui-zapret-exit-2081\t2081\tgeneral-alt9\t200\t0\tprobe\tnfqws\tUp 3 seconds\n\
+             nekotui-zapret-exit-2082\t2082\tgeneral-alt11\t200\t0\ttransport\tnfqws\tUp 4 minutes\n\
+             nekotui-zapret-exit-2083\t2083\tgeneral-alt12\t200\t0\ttransport\tnfqws\tExited (0)\n",
         );
         let probe = ZapretExitRow::from_record(&records[0]);
         assert!(probe.probe);
@@ -3405,6 +3529,91 @@ mod tests {
             ],
         };
         assert_eq!(catalog.duplicated_names(), ["general", "general-alt9"]);
+    }
+
+    /// ADR-0086: the same name on two engines is the design — the badge and the engine-qualified
+    /// selector tell them apart — while the same engine holding one name twice is still the
+    /// unselectable state `duplicated_names` exists to report.
+    #[test]
+    fn the_same_name_on_two_engines_is_not_a_duplicate_but_twice_in_one_engine_is() {
+        let mut twin = summary("general ALT11 [flowseal]");
+        twin.engine = neko_domain::EngineFamily::Nfqws2;
+        let catalog = ZapretCatalog {
+            groups: vec![ZapretGroup {
+                id: GroupId::new(),
+                name: "zapret".to_owned(),
+                strategies: vec![summary("general ALT11 [flowseal]"), twin],
+            }],
+        };
+        assert!(
+            catalog.duplicated_names().is_empty(),
+            "one row per engine is not a duplicate: {:?}",
+            catalog.duplicated_names()
+        );
+
+        let mut grouped = catalog;
+        grouped.groups[0]
+            .strategies
+            .push(summary("general ALT11 [flowseal]"));
+        assert_eq!(grouped.duplicated_names(), ["general ALT11 [flowseal]"]);
+    }
+
+    /// `ADR-0088`: a target that names a strategy also names its engine, because the two engines
+    /// share strategy names by design (`ADR-0086`). A name-only match selected *both* engines'
+    /// containers, which is how a probe of the `z1` row stopped the `z2` channel beside it.
+    #[test]
+    fn a_strategy_target_selects_one_engine_and_an_unlabelled_container_never_matches() {
+        let record = |engine: Option<EngineFamily>, port: u16| exit::ExitRecord {
+            name: format!("nekotui-zapret-exit-{port}"),
+            host_port: Some(port),
+            strategy: Some("general ALT11 [flowseal]".to_owned()),
+            engine,
+            queue: Some(200),
+            share_lan: false,
+            state: "Up 1 minute".to_owned(),
+            role: exit::ZapretExitRole::Transport,
+        };
+        let z1 = record(Some(EngineFamily::Nfqws1), 2081);
+        let z2 = record(Some(EngineFamily::Nfqws2), 2082);
+        let target = ZapretExitTarget::Strategy {
+            name: "general ALT11 [flowseal]".to_owned(),
+            engine: EngineFamily::Nfqws1,
+        };
+        assert!(exit_matches(&z1, &target));
+        assert!(
+            !exit_matches(&z2, &target),
+            "the other engine's container is not the one this target names"
+        );
+        // A container started before the label existed has an unknown engine, and unknown is not a
+        // licence to guess: the `z2` exit would otherwise be selected by a `z1` target.
+        let legacy = record(None, 2083);
+        assert!(!exit_matches(&legacy, &target));
+        // The port arm still names exactly one container, and `All` still names every one.
+        assert!(exit_matches(&z2, &ZapretExitTarget::Port { port: 2082 }));
+        assert!(!exit_matches(&z2, &ZapretExitTarget::Port { port: 2081 }));
+        assert!(exit_matches(&z1, &ZapretExitTarget::All));
+        assert!(exit_matches(&legacy, &ZapretExitTarget::All));
+    }
+
+    /// The engine half of a selector: only a prefix that *is* an engine qualifies the rest, so a
+    /// name containing a colon stays a literal match.
+    #[test]
+    fn an_engine_qualified_selector_splits_only_on_an_engine_prefix() {
+        use neko_domain::EngineFamily::{Nfqws1, Nfqws2};
+        assert_eq!(
+            engine_selector("2:general ALT11 [flowseal]"),
+            Some((Nfqws2, "general ALT11 [flowseal]"))
+        );
+        assert_eq!(engine_selector("1:general"), Some((Nfqws1, "general")));
+        assert_eq!(engine_selector("nfqws2:general"), Some((Nfqws2, "general")));
+        assert_eq!(engine_selector("z1:general"), Some((Nfqws1, "general")));
+        assert_eq!(
+            engine_selector("general (ALT): x"),
+            None,
+            "a colon inside a name does not make it an engine prefix"
+        );
+        assert_eq!(engine_selector("2:"), None);
+        assert_eq!(engine_selector("2:  "), None);
     }
 
     /// A batch reports added and replaced separately, because the two read completely differently:

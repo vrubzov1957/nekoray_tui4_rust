@@ -1,5 +1,411 @@
 # Changelog
 
+## Unreleased — iteration 30
+
+- **A zapret1 strategy is named like its zapret2 twin: `general ALT11 [flowseal]`, not
+  `general-alt11`** (`ADR-0086`, working doc `docs/working/nekotui-rs-iteration-30-working.md`).
+
+  - `ADR-0085` did this for the zapret2 pack only; the `.bat` corpus still produced `general-alt11`
+    from its slug. `batconv` now reads the upstream name out of the fixture's `:: File:` header (the
+    real Flowseal checkout's file name is the upstream name; the fixtures rename it to
+    `general-alt11.bat`, which is why the header and not the file name is the source), falls back to
+    the file name, and builds `<upstream name> [flowseal]`. The engine stays out of the name — the
+    `1`/`2` badge already says it.
+  - **The two engines' names are deliberately the same string.** Upstream's grouping parentheses
+    (`general (ALT11).bat`) are normalised away, so both engines produce `general ALT11 [flowseal]` —
+    what keeps them apart is not the name but `(group, engine)` (next bullet) plus the engine-qualified
+    selector. An earlier draft of this entry claimed the parentheses were kept so the names would
+    differ; that was never true of `batconv::display_name`.
+  - **A name is identity within `(group, engine)`, not within the group.** The maintainer's rule:
+    unique inside a subsystem, free to repeat outside it. `zapret_insert` now scopes its lookup by
+    `engine_family`, so `import` and `pack install` cannot overwrite each other's rows. A legacy
+    slug (`general-alt11`) still resolves and is renamed in place, keeping the row's id and its
+    bindings; `test_outcome` is reset, as in `ADR-0085`. An engine-qualified selector
+    (`nfqws2:general ALT11 [flowseal]`, also `2:` / `z2:`) picks one of the two rows, and an
+    ambiguous bare name is refused with both candidates named.
+
+- **Fixed: an exit was identified by its strategy *name alone*, which `ADR-0086` had just made
+  ambiguous — and one of the two consequences was destructive** (`ADR-0088`).
+
+  - `plan_test_route` looked a running exit up by name, so with a zapret2 exit on the AUX port a
+    `1:general ALT11 [flowseal]` probe did **not** start a z1 probe at all: it measured the running
+    z2 exit's argv and reported the z1 row. Every z1 measurement taken in that configuration was a
+    measurement of zapret2. `exit_down` had the same rule and is the destructive half — tearing a
+    probe down by name selected the user's own transport exit and removed it.
+  - An exit's identity is now the pair `(strategy, engine)`: `nekotui.zapret.engine` is written to
+    the container (**the label constant existed and was never written**), `ExitRecord::engine`
+    reads it back, `ZapretExitTarget::Strategy { name, engine }` names it, and the selection rule
+    is the free function `exit_matches()` instead of three lines inside an `async fn`. A container
+    with no engine label never matches a strategy target: unknown is not a licence to guess.
+  - **A probe is torn down by the port it was started on**, not by name — `PlannedTestRoute`
+    carries `started: Option<u16>`, because a port names exactly one container and a name does not.
+  - **Fixed on the way: `ZapretExitTarget::Port(u16)` could never be serialized.**
+    `#[serde(tag = "kind")]` can only flatten a variant whose payload serializes as a map, so the
+    newtype failed with «cannot serialize tagged newtype variant … containing an integer» — meaning
+    **every `exit down --port` had always failed on the daemon path** and worked only in-process,
+    where nothing is serialized. `All` was the only target that ever worked. Both payload variants
+    are struct variants now, and `neko-api` has a round-trip test over every shape.
+
+- ~~**The vendored zapret2 pack ships a measured recipe patch instead of upstream byte-for-byte**
+  (`ADR-0087`).~~ **SUPERSEDED — reverted later in this same iteration, see the entry below.** Kept as
+  the record of what was tried. In every **exposed TCP profile** — wide (no positive hostlist, and no
+  ipset or only
+  `ipset-all`) or target (positively matching `youtube`/`googlevideo`) — every `--lua-desync=` step is
+  replaced by the single line
+  `multidisorder:pos=1,host+2,sld+2,sld+5,sniext+1,sniext+2,endhost-2:seqovl=1`, placed where the
+  profile's last step was. Filters, hostlists, ipsets, `--payload`, `--out-range`, `--blob` and the
+  header stay upstream's. **67 profiles across the 19 presets**; the patch lives in the committed
+  fixtures, not in the builder, so `zapret-pack-check` still means «same inputs, same bytes».
+  `fixtures/zapret2/README.md` records the rule, the digests, and the sentence the promise replaces.
+
+- **Measured: zapret2 is decisively worse than zapret1 in this container, and the patch did not close
+  the gap.** Same session, same container, same tester, one exit at a time; an alternating A/B
+  (`z2 → z1 → z2 → z1`) reproduces it exactly.
+
+  - **zapret1: `general ALT9` 9/9, `general SIMPLE FAKE` 9/9, `general ALT11` 8/9.**
+  - **zapret2: best 6/9; eleven of the nineteen presets 3/9.** Not one reaches 7.
+  - **YouTube never exceeds 2/4 under any of the nineteen presets** — and always the same two
+    endpoints answer (`i.ytimg.com`, `redirector.googlevideo.com`) while the two interface hosts
+    (`www.youtube.com`, `youtu.be`) stay cut. zapret1 opens all four.
+  - **Cloudflare is cut in 16 of 19 zapret2 runs although it is not blocked** — zapret1 holds it and
+    so does the no-engine baseline. The wide ipset profiles break a working site.
+  - **What the patch did fix:** the `0/9` catastrophe is gone. The maintainer's screenshot
+    (`tests.png`) shows ten `[flowseal]` rows at `0/9`; the sweep has none, worst is `3/9`.
+  - Full table, per-endpoint breakdown and the caveats are in §5 of the working doc.
+
+- **REVERTED: the pack ships verbatim upstream again — the ADR-0087 patch was a regression, not a fix**
+  (`ADR-0089`, supersedes `ADR-0087`).
+
+  - **The maintainer's report:** «стало стабильно хуже — почти все или 3 или 6 открывают, большинство
+    ломает cloudflare, ни один zapret2 не разблокировал ютуб».
+  - **A natural control in the catalogs.** The pre-patch and post-patch packaged catalogs were both
+    probed with the **same tester** (untouched this iteration). The `nfqws1` rows are the control —
+    their configuration did not change, and all ten re-tested rows scored identically (within ±1 in
+    the 2–3/9 band). So the network did not move; only `nfqws2` did. It went from a spread of 6–9/9 to
+    a ceiling of 6/9, YouTube from clear-in-2-rows to clear-in-0, Cloudflare from 6 rows to 3.
+  - **A one-variable A/B, three arms, two rounds, alternating, `nfqws1 general ALT9` as the reference
+    at four points (9/9 every time).** The arms differ only in the same preset's `ir_json`:
+
+    | preset | VERBATIM (ships) | TARGET-ONLY (p4+p5) | PATCHED (ADR-0087) |
+    |---|---:|---:|---:|
+    | `general ALT4` | **8–9/9** | 7/9 | 6/9 |
+    | `general FAKE TLS AUTO ALT2` | **7–9/9** | 7/9 | 6/9 |
+    | `general ALT` | **8–9/9** | 7/9 | 6/9 |
+    | `general ALT11` | 0/9 | 2/9 | **3/9** |
+
+    Every cell reproduced in both rounds; the run was repeated a second time with
+    `docker rm -f` on every `nekotui-zapret-exit-*` before **each** individual probe, so no probe could be
+    a reused container, and the pattern held. **The `VERBATIM` column is the only one that wobbles, and all
+    of its wobble is the single flaky endpoint `youtube-video-redirect`** (the 404 one, which also flaps
+    under `nfqws1`); the two arms that lose endpoints lose `youtube-web`, `youtube-short` **and**
+    `cloudflare-web`, in every run, without exception. Read the table that way and the three arms are not
+    noisy at all — they are three distinct signatures.
+  - **Upstream wins 3 of 4, and decisively.** The patch wins only on `general ALT11` — the single
+    preset it was derived from — and delivers **3/9, not the `9/9` ADR-0087 claims**; the ADR's
+    headline number does not reproduce from the shipped pack. **Narrowing the rule does not rescue
+    it** (the `TARGET-ONLY` arm recovers one point and loses one): the loss is in the *replacement*,
+    not in its scope. YouTube is clear in none of the arms.
+  - **Mechanism.** `nfqws2` takes the first matching profile, and a profile with only a *negative*
+    filter matches everything nothing earlier claimed — including Google and Cloudflare, which are not
+    blocked. `ADR-0087` patched that profile too. The reference does not: `netzapret`'s Universal V11
+    has 70 sections and **no wide TCP catch-all with a desync at all**, and gives services that need
+    nothing `--lua-desync=pass` — Cloudflare among them.
+  - **What changed:** `fixtures/zapret2/presets`, `fixtures/zapret2/ir`, `fixtures/zapret2/README.md`,
+    `packaging/zapret-pack/curated.toml` and the pack are restored to their pre-patch bytes;
+    `zapret-pack-check` passes at 19 strategies, 59 assets, **110275 bytes** (the pre-iteration-30
+    size). No Rust changed for the revert.
+  - **Honest state after the revert — what it restores, and what it does not fix.** It restores the
+    maintainer's own pre-iteration-30 behaviour, which is the state in which «хотя бы одна» zapret2
+    unlocked YouTube: measured, `general ALT4` and `general ALT` now clear **all four** YouTube endpoints
+    (`9/9`, and `8/9` in the runs where the flaky `youtube-video-redirect` flaps), and
+    `general FAKE TLS AUTO ALT2` clears three of four. What it does **not** fix is that `general ALT11`
+    scores `0/9` — and that is `general ALT11`'s **upstream** preset doing it, before and after this
+    iteration, not a defect of the withdrawal. Neither the patch nor its withdrawal made zapret2
+    competitive with zapret1 (`general ALT9` 9/9). The remedy for the `0/9` rows is a **per-service
+    corpus**, chosen per preset and measured per preset, not a rewrite of every exposed profile — see
+    `ADR-0089` decisions 2–3 and the vendoring finding in the iteration report.
+
+- **Found, measured, NOT fixed: `zapret test` can measure another `NEKOTUI_HOME`'s exit and report the
+  answer as this catalog's.**
+
+  - `plan_test_route` reuses a running exit instead of starting its own, and it matches on
+    `(strategy, engine)` — the pair `ADR-0088` defined. **Neither half is unique across homes**, and an
+    exit started from one home is an ordinary container, so a test run from a *different* home finds it,
+    matches it, and measures **its** argv. The row that gets written is the local one.
+  - **Reproduced, not theorised.** A sweep from `NEKOTUI_HOME=target/ab-home` left behind
+    `nekotui-zapret-exit-2081` (labels `role=probe`, `strategy="general ALT4 [flowseal]"`,
+    `engine="nfqws2"`, mounted from `ab-home`) whose row carried the **patched** IR. A sweep from
+    `NEKOTUI_HOME=target/verify-home` then probed `2:general ALT4 [flowseal]`, whose own row carried the
+    **verbatim** IR — verified equal to `fixtures/zapret2/ir/flowseal-z2-general-alt4.json` — and reported
+    `6/9`, the patched number, endpoint for endpoint. Forcing a fresh container removes it.
+  - **Why it is not fixed here:** it puts the home into the exit's identity, which changes the model
+    `ADR-0088` has just defined. That is a decision with its own ADR, not a side effect of a regression
+    fix. The shape of the fix is written down in the iteration report (§6) and the working doc (§8.5).
+  - **Until then, scrub before a sweep** — `docker ps -aq --filter "name=nekotui-zapret-exit-" | xargs -r
+    docker rm -f`. The runbook's Step 5 now says so, along with the two costs: a probe whose process is
+    killed is never collected, and killing one mid-measurement makes the run report fewer endpoints than
+    the tester has (which is a *different* signature from a strategy that cut them).
+
+- **Refused: the netzapret «Universal» presets are not added to the pack** — recorded rather than
+  implemented, because the maintainer's condition was «only if they can really be useful», and three
+  independent reasons say they cannot. See §7 of the working doc for the gate-by-gate evidence.
+
+- **Vendoring review of both zapret2 references — one vendorable artifact found, none taken.**
+  `netzapret` (`RixyPow/netzapret` @ `5ce5d49`) is **not self-contained**: it ships presets and build code
+  only, with **all 119 referenced assets absent** (no `.lua`, no `lists/`, no `bin/`; `build.cmd` pulls
+  them from a ZapretGUI install plus bol-van's `winws2.exe`). Its value to us was the *knowledge* that a
+  recipe belongs inside a positively-scoped section — which is now `ADR-0089` decision 3.
+  `tachyon` (`Dushnilin/tachyon` @ `6f9de48`) ships only the three stock Lua modules, but carries
+  **`files/usr/share/tachyon/dpi-presets.json`** (16 522 bytes): a self-contained catalogue whose **19
+  `zapret2` entries use only functions already in our `lua-index.txt`** and need none of the seven we
+  lack — the one genuinely vendorable artifact either project has. **Not taken**, and the reason is
+  measured rather than aesthetic: it is another product's catalogue in another product's schema, it has
+  never been probed in our container, and this iteration is the worked example of what happens when a
+  corpus is edited on a reference's authority without a per-preset measurement. Return condition is
+  recorded: probe its 19 entries with our tester, and vendor the ones that beat our best flowseal preset
+  on YouTube.
+
+- **Correction to the netzapret half of that review: its presets are unusable, but its *lists* are a real
+  candidate.** The first pass looked only at `presets/` and concluded «nothing to vendor». That was
+  incomplete: the repository also carries **`config/lists/` — 109 domain and subnet files**, and
+  `config/lists/README.md` says these are «весь состав целиком», i.e. **self-contained** — exactly what
+  the presets were missing. netzapret is **MIT, © 2026 RixyPow**, and the lists are its own curation (the
+  README names what it deliberately excluded and why: third-party directories like `disboard.org`, whole
+  CDN ranges like `akamai.net`). Coverage is far wider than our 18 files and includes the services the
+  maintainer asked about: `notion.txt`, `whatsapp.txt`, `telegram.txt`, `signal.txt`, `viber.txt`,
+  `slack.txt`, `miro.txt`, `obsidian.txt`, `figma.txt`, and subnet lists `ipset-*` (cloudflare, discord,
+  telegram, twitter, youtube). Its `notion.txt` leads with `notion.com` and states the measured reason
+  (26.09: `notion.so` → 301, `notion.com` → 302 to `www.notion.com`) — we carry only `notion.so`.
+  **Still not taken**, under the same rule as `dpi-presets.json`: measure first, then vendor. Recorded in
+  working doc §9.1.1.
+
+- **And there is nowhere to hook them even if we wanted to — checked, not assumed.** The chain:
+  (1) the **z2 pack never consults `user-lists/`** — z2 assets come from the embedded pack, and
+  `CatalogAssets::new` with a user search path is called in exactly one place,
+  `crates/neko-control/src/zapret.rs:937`, which is the **z1 `.bat` import** branch;
+  (2) the only extension point a foreign list can reach is the three names the z1 corpus references —
+  `list-general-user.txt` (43 refs), `list-exclude-user.txt` (86), `ipset-exclude-user.txt` (131) — i.e.
+  `USER_LIST_NAMES`, seeded **empty**, never overwritten, searched **last**;
+  (3) but **not one of netzapret's 109 names matches a name any of our strategies references**: the
+  intersection is empty for both engines (z2 references 18 names, z1 references 8, netzapret carries
+  `amazon.txt`/`notion.txt`/`ipset-telegram.txt`/… — none of ours).
+  So installing them would add **109 files nothing reads**. **Nothing is added to the install recipe** —
+  a step that lays down unread files is noise dressed as capability. Working doc §9.1.2.
+
+- **What *was* taken from netzapret is knowledge, not files**, and two of the facts are domain facts we
+  did not have: the recipe-scoping rule (§8.2(c) → `ADR-0089` decision 3), `notion.com` being Notion's
+  current primary domain while our `other.txt` carries only `notion.so`, and WhatsApp's app using port
+  **5222**. The one small action this suggests is not vendoring but **editing a list we already ship** —
+  adding `notion.com` to `fixtures/zapret2/assets/lists/other.txt`. That changes corpus bytes and needs a
+  pack rebuild plus a measurement, so it is a separate decision rather than a side effect of this one.
+
+- **WhatsApp's app does not go through our capture, and netzapret says why.** Its `whatsapp.txt` states
+  that the app uses **port 5222** and its own addresses, so «a check over 443 cannot be trusted» and
+  «closed» in a report while the messenger works is normal. Our capture is
+  `tcp dport {80,443,2053,2083,2087,2096,8443}` — **5222 is not captured** — and the profile wiring
+  `whatsapp.txt` filters on `--filter-tcp=80,443`. So WhatsApp **over the web on 443** is desynced and
+  the **app on 5222 is not**. That is a property of the preset *and* of a capture rule that faithfully
+  reproduces upstream's `--wf-tcp-out` (which also lacks 5222), not a defect in our compiler.
+
+- **The strategy is applied correctly — measured, not asserted: 165 of 165 profiles are token-identical
+  to upstream.** The maintainer drew the line this iteration — «мы не меняем стратегии (может багованные),
+  а проверяем что верно применяется» — and this is the answer to that question, which is a different
+  question from the one the withdrawn `ADR-0087` patch was answering.
+
+  - **Method.** `nekotui zapret export "2:<name> [flowseal]"` writes the exact command line the container
+    executes. Both that `argv.txt` and the upstream preset are split into profiles on `--new` and
+    compared as **multisets of tokens**, normalising only the asset path prefix (`@lua/x` ↔
+    `@/opt/zapret2/lua/x`, `lists/x` ↔ `x`) — a container detail, not a strategy detail.
+  - **Result: 0 substantive differences.** Exactly one difference remains, uniform across all 19 presets,
+    and both halves of it are checked against upstream source rather than waved through:
+    - **`--lua-init` 6 modules → 2.** The 249 `--lua-desync=` calls in the corpus use seven functions
+      (`fake` 157, `multisplit` 47, `fakedsplit` 13, `hostfakesplit` 10, `syndata` 9, `multidisorder` 7,
+      `multidisorder_legacy` 6) and **every one is defined in `zapret-antidpi.lua`**, which we load.
+      `zapret-auto.lua` serves `--hostlist-auto`, which appears in **none** of the 19 presets. And
+      `custom_funcs.lua`, `custom_diag.lua`, `zapret-multishake.lua` **do not exist in bol-van/zapret2 at
+      all** — they are Flowseal-fork modules from the Windows build, so their absence is a difference
+      between two distributions of one engine, not a loss.
+    - **`--wf-tcp-out` / `--wf-udp-out` / `--wf-raw-part` absent.** Every `--wf-*` option in upstream's
+      `nfqws.c` is inside `#ifdef __CYGWIN__`; passing one to a Linux `nfqws2` is a fatal parse error. Our
+      `rule.nft` *is* the Linux equivalent and reproduces the port sets exactly —
+      `tcp { 80, 443, 2053, 2083, 2087, 2096, 8443 }`, `udp { 443, 19294-19344, 50000-50100 }`.
+  - **The `--hostlist-exclude` ordering question is closed as not significant.** The previous window found
+    `general ALT6` profile 8 emitting `--hostlist-exclude` before `--ipset` where upstream writes `--ipset`
+    first. `--ipset`/`--ipset-exclude` fill `dp->ips_collection`/`ips_collection_exclude` and
+    `--hostlist`/`--hostlist-exclude` fill `dp->hl_collection`/`hl_collection_exclude` — four independent
+    collections — and the traversal order is fixed in code: `dp_match()` calls `IpsetCheck()` then
+    `HostlistCheck()`, each walking its exclude collection before its include collection. Reordering the
+    flags cannot change behaviour.
+  - **A residual coverage gap is upstream's, and reproduced rather than fixed.** Profile filters also name
+    TCP `1080` (35 profiles) and `444-65535` (1 profile); neither is in upstream's own `--wf-tcp-out`
+    either. The `--wf-raw-part` extras have no Linux counterpart and could not change which profiles fire
+    anyway — **no profile in the corpus is unfiltered** (0 of 165 lack a `--filter-*`).
+  - **No strategy was modified.** `git diff HEAD -- fixtures/zapret2 packaging/zapret-pack` is empty and
+    the pack is 110 275 bytes.
+  - **Committed as a check, not a one-off**: `scripts/verify-z2-apply.py` runs the whole thing in one
+    command (19/19 exported, 165 profiles, exit 0) so the question can be re-answered after any change to
+    the z2 parser, the compiler or the pack.
+
+- **Per-service unblocking (WhatsApp, Notion, …) is applied correctly.** The 19 presets reference 18 list
+  files; all 18 are present in the fixtures *and* in the exported bundle, compared byte-for-byte.
+
+  - **WhatsApp** — `whatsapp.txt` (72 bytes: `whatsapp.com`, `whatsapp.net`, `whatsapp.co`, `wl.co`,
+    `wa.me`, `whatsappbrand.com`), referenced by **18 of 19** presets.
+  - **Notion** — no `notion.txt`, but `notion.so` is line 100 of `other.txt` (2 578 bytes), also wired
+    into **18 of 19** presets.
+  - Other covered services in this revision: discord, youtube, facebook, instagram, twitter, soundcloud,
+    roblox, itch.io, rutor, rutracker, plus `list-general.txt` (Cloudflare domains, `dis.gd`, …).
+  - The mechanism closes: the profile wiring these lists filters on `--filter-tcp=80,443` and
+    `--filter-udp=443`, both of which are in the capture rule — so WhatsApp and Notion over 443 do reach
+    the desync. Nothing in the strategies changed.
+
+- **Tachyon DPI/zapret reference docs copied into `docs/reference/tachyon/`, with provenance.** Eight of
+  upstream's 23 knowledge-base files (`04`, `10`, `11`, `14`, `15`, `16`, `17` and `INDEX.md`) copied
+  verbatim; `upstream/tachyon.toml` pins `Dushnilin/tachyon` at `6f9de48b…`, the licence and a SHA-256 per
+  copied file; `LICENSES/tachyon.txt` carries upstream's GPL-2.0 text. The README says plainly that the
+  material is **indirectly related** to this project — the two share the problem (DPI evasion via
+  `nfqws`/`nfqws2`), not code or design — that nothing in the workspace reads it, and that our own
+  documents win any disagreement. Upstream is GPL-2.0 against this workspace's MIT, so the copy is held to
+  inert documentation and the licence travels with it; `THIRD_PARTY_NOTICES` records the same. The
+  fifteen files describing Tachyon's own machinery (UCI, ucode, LuCI, job/transaction/event engines,
+  Telegram bot, REST API, build pipeline) were deliberately **not** copied.
+
+- **Corrected: netzapret's presets are not unusable — they are nfqws2 profiles in our own format, and
+  the import path already exists.** An earlier entry concluded that netzapret had nothing to wire up
+  because its `config/lists/` had "no consumer". That answered the wrong question: it described the
+  *current wiring* (no z2 strategy references those names) rather than whether the presets can be
+  brought in. Re-measured against the sources:
+
+  - `netzapret/presets/*.txt` (17 files) are **nfqws2 profile files** — preamble (`--lua-init`,
+    `--blob`), then `--new`-separated profiles with `--name` / `--filter-tcp` / `--hostlist=` /
+    `--lua-desync=`. That is byte-for-byte the shape of `fixtures/zapret2/presets/flowseal/`, so
+    `z2preset.rs` is already the right parser, and `just zapret-pack-build presets=<dir> assets=<dir>`
+    takes the supplier from the subdirectory name — a netzapret preset would land as
+    `… [netzapret]` under `ADR-0086` with no code change.
+  - Coverage, counted per preset against `fixtures/zapret2/assets` (52 `.bin`, 18 lists) unioned with
+    netzapret's own `config/lists/` (109 files): **blobs 52/53, list names 42/95, desync functions
+    9/14 — so 16 of 17 presets are blocked and one is ready** (`ALL TCP & UDP multisplit_stun`).
+  - Three gaps, all enumerated: **53 list names** come from the ZapretGUI install and are absent from
+    netzapret (`ipset-amazon.txt`, `ipset-cloudflare.txt`, `ipset-cloudflare1.txt`,
+    `cloudflare-ipset.txt`, `cloudflare-ipset_v6.txt`, `git-zapret-moe.txt`, `githubusercontent.txt`,
+    `ipset-russia-youtube-rtmps.txt`, `russia-blacklist.txt`, `ntcparty.txt`, `ipset-anydesk.txt`,
+    `ipset-lol-*.txt`, …); **four desync functions** exist in neither bol-van nor netzapret —
+    `hostfakesplit_multi` (90 call sites), `tls_multisplit_sni`, `diag_once`, `tls_aggressive` (the
+    same list independently surfaced in the tachyon pass; `pass` is handled natively in C and is not
+    part of the gap); and **one blob**, `tls_clienthello_sberbank_ru_v2.bin`.
+  - **One defect is ours, not upstream's, and is fully in our hands:** `--skip` is a real nfqws2 option
+    (`nfq2/nfqws.c:1879`, "do not use this profile"), but `z2preset.rs` rejects it as an unknown flag —
+    its own test at lines 1348–1354 cites `--skip` as an example drawn from netzapret's corpus. The
+    parser has to grow (`--skip`, and `--hostlist-domains` / `--filter-l7` / `--ctrack-*` /
+    `--ipcache-*` still need checking) before any of this can be imported.
+  - The install recipe is still unchanged, but for a different and now-correct reason: not "there is
+    nowhere to connect it" but **"assets and parser are missing"**. These presets were also written
+    against WinDivert (`--wf-tcp-out=80,443-65535`) while our exit is a tunnel (`ADR-0041`), where
+    fakes break — so importing them would still require per-preset measurement before anyone relies
+    on them.
+
+- **Evaluated `avatarDD/zapret-gui` (`2624f0f`, MIT) as a source of zapret2 material — and it closes
+  the gap that netzapret could not.** Nothing was vendored; this is a measured assessment.
+
+  - The two numbers the maintainer quoted check out differently. **"700+ strategies" is real and
+    understated**: `catalogs/` holds 28 files with `[id]` blocks (`name =` / `author =` / `label =` /
+    `description =` plus bare `--lua-desync=` lines) — 1855 blocks, **751 distinct ids**. The figure
+    702 that comes out of counting `--new` is misleading: 680 of them sit in a single file,
+    `catalogs/builtin/winws2_presets.txt`. **"11 invariants" does not exist**: both `ANALYSIS.md` §6.2
+    and the project's own skill carry the same list, *Обязательные инварианты (нарушение = тихий 0%)*,
+    and it has **6** items — `zapret-lib.lua` first among `--lua-init`; `zapret-antidpi.lua` loaded when
+    `fake`/`multisplit`/… are used; extension scripts only when their functions are named; `circular`
+    pulls its companion bundle; `--qnum N` equals the firewall's `queue num N`; every `--blob=` declared
+    before the first `--new`. Items 3 and 4 do not apply to us (we load two Lua modules, not 26) and
+    item 6 we already satisfy — all 165 profiles, see the apply-correctness entry above.
+  - **The useful part is `import/`: 26 Lua modules, 89 lists, 90 blobs, MIT.** It contains exactly what
+    netzapret's presets needed and netzapret did not ship — `zapret-multishake.lua` defines
+    `hostfakesplit_multi` (90 call sites), `custom_funcs.lua` defines `tls_multisplit_sni` and
+    `tls_aggressive`, `custom_diag.lua` defines `diag_once`, and `import/lists/` carries
+    `ipset-amazon.txt`, `ipset-cloudflare.txt`, `cloudflare-ipset.txt`, `russia-blacklist.txt`,
+    `ntcparty.txt`, `ipset-anydesk.txt` and others. Re-running the per-preset coverage with these added:
+    **the Lua deficit disappears entirely** (every preset resolves all of its desync functions), and
+    what remains is 1–18 specific list names per preset (`git-zapret-moe.txt`, `githubusercontent.txt`,
+    `ipset-russia-youtube-rtmps.txt`, `static-whatsapp-net.txt`, the `nz-*` family) plus one blob.
+  - **The catch: these are not importable profiles.** The catalog's own header says the entries are
+    *приёмы* — bare `--lua-desync=` lines that the project's builder wraps with
+    `--filter-tcp`/`--filter-l7`/`--payload`/`--hostlist`. The format is `[id]` + `name =`, not a
+    `--new`-separated profile. So taking them needs a **converter**, not an import. There is a
+    Linux-oriented subset — `*_nfqws2_keenetic*` (from `nfqws2-keenetic` 1.3.1) and `z2k-*`, 42 distinct
+    ids, whose functions are almost all bol-van (`fake`, `multisplit`, `multidisorder`, `hostfakesplit`,
+    `send`, `udplen`, `fakedsplit`, `fakeddisorder`, `tcpseg`, `syndata`, `oob`, `pktmod`, `http_*`)
+    plus four of the project's own (`circular`, `z2k_quic_morph_v2`, `z2k_game_udp`, `z2k_timing_morph`);
+    the explicitly Windows catalogue is `winws2_presets.txt` (85 ids), and the two sets do not overlap.
+  - **On the installer the maintainer asked about** —
+    `git.zapret.moe/…/releases/download/21.1.1.7/Zapret2Setup_21_1_1_7.exe`: it is a real Windows
+    installer. Verified by HEAD request only (**the file was not downloaded**): HTTP 200,
+    `content-length: 35 005 179`, `content-disposition: … filename="Zapret2Setup_21_1_1_7.exe"`. The
+    antivirus complaint is expected and explainable — such packages bundle **WinDivert**, a
+    kernel-mode driver, and install a service that intercepts traffic, which is exactly the behavioural
+    shape heuristics report as HackTool/Generic, and NSIS/Inno packing trips unpacker heuristics on its
+    own. **Explainable is not the same as proven safe**: no checksum is published, so the binary is not
+    verifiable. It is also not needed and could not run here regardless — it is Windows-only and our
+    exit is a Linux container on macOS — and the artifacts that made it interesting (the Lua modules
+    and the lists) are already readable in the MIT-licensed `zapret-gui` repository. It was not fetched
+    and must not be run on this machine; if it is ever required, that belongs in a disposable VM with
+    the hash checked against an independently published one.
+  - Net effect: this does not replace netzapret, it unblocks it — netzapret has import-ready profiles,
+    `zapret-gui` has the assets those profiles lacked. The order of work is now (a) extend our parser
+    (`--skip` and friends), (b) take the Lua modules and lists and stub the few remaining list names,
+    (c) only then measure, since neither netzapret's presets nor `zapret-gui`'s приёмы have ever been
+    measured in our container.
+
+- **Inventoried the unpacked ZapretGUI installer and answered whether to add its strategies.** The
+  maintainer downloaded and installed `Zapret2Setup_21_1_1_7.exe`; its tree is at
+  `/Users/user/Dev/zapretgui/exe_Zapret/Stable/`. The containing checkout is the ZapretGUI **source**
+  repository (`git.zapret.moe/zapretdiscordyoutube/zapretgui`, `4ee81652`), **MIT © 2025-2026
+  censorliber** — so vendoring is permitted. Nothing from the tree was executed; only read.
+
+  - **Inventory** (631 files, 137 MB): `lists/base/` 417 domain/subnet lists (2.7 MB); `bin/` 92 blobs;
+    `lua/` 21 modules; `presets/winws2_builtin/` **107 zapret2 presets** (3 556 `--new` profiles);
+    `presets/winws1_builtin/` **149 zapret1 presets**; `windivert.filter/`; and `exe/Monkey64.sys`,
+    the WinDivert driver.
+  - **Every gap listed earlier is now closed.** `lists/base/` carries `git-zapret-moe.txt`,
+    `githubusercontent.txt`, `ipset-russia-youtube-rtmps.txt`, `static-whatsapp-net.txt`,
+    `ipset-amazon.txt`, `ipset-cloudflare.txt`, `russia-blacklist.txt`, `ntcparty.txt`; `bin/` carries
+    `tls_clienthello_sberbank_ru_v2.bin`; `lua/` carries the four missing desync functions
+    (`hostfakesplit_multi`, `tls_multisplit_sni`, `diag_once`, `tls_aggressive`). **Netzapret's presets
+    go from 1/17 resolvable to 13/17.** The remaining four (Universal V8/V9/V10, V11 Lite) are blocked
+    only by `nz-*` lists — netzapret's own generated names, absent from its repository and from this
+    installer alike.
+  - **The 107 zapret2 presets already pass our parser.** Every flag they use is in `KNOWN_FLAGS`
+    (`z2preset.rs:86`) — including `--in-range`, `--hostlist-domains` and the `--wf-*` set; `--skip` is
+    not needed here, it is netzapret-only. They ship with their own assets, so nothing is missing.
+    **But 12 of their desync functions are not in bol-van**: `hostfakesplit_multi` (116 call sites),
+    `tls_multisplit_sni` (57), `circular`, `multisplit_tls`, `tls_aggressive`, `tls_fake_flood`,
+    `tls_fake_simple`, `tls_split_gentle`, `tls_fake_split`, `tls_disorder_gentle`,
+    `tls_fake_disorder_gentle`, `discord_urgent_sni`. Split: **74 presets run on bol-van functions
+    alone; 33 need five ZapretGUI Lua modules**, which our compiler cannot yet load — it emits exactly
+    two `--lua-init` entries, so those would silently do nothing until a function→module map exists
+    (zapret-gui calls its equivalent `_EXTENSION_LUA_FILES`).
+  - **Novelty measured by content, not by file count.** Comparing sets of `--lua-desync` sequences:
+    our 19 presets yield 28 distinct recipes, the 107 yield **203, of which 175 are new to us**. But
+    **all 19 of our preset names also appear among the 107** — our Flowseal corpus is a strict subset of
+    this family, not something parallel to it. **55 presets both run on bol-van functions and carry
+    recipes we do not have**; that is the safe first batch.
+  - **Why adding all 107 would be wrong.** 91 of them contain three or more `fake` calls and fakes break
+    under a tunnel (`ADR-0041`; netzapret's `RecipeCatalog.cs` says the same), so most of the batch is
+    expected to fail in our configuration and we cannot tell which in advance. `ADR-0087` already priced
+    "more is better" without measurement: upstream won three of four arms and the 9/9 headline did not
+    reproduce. And the size is a decision, not a side effect — the pack is 110 275 B today and is
+    embedded with `include_bytes!`, while these 107 alone need ~2.1 MB of new lists, ~1.13 MB of presets
+    and ~190 KB of Lua, roughly +3.4 MB on the binary.
+  - **Recommendation: yes, but in measured batches — first the 55 bol-van presets, sweep them, keep what
+    actually raises the score, and only vendor the Lua modules if the survivors need them.** The 149
+    `winws1_builtin` presets are a separate job for the zapret1 importer (`batconv`); they use
+    `--dpi-desync=`, not `--lua-desync=`.
+  - **On the installer's reputation**, upstream settles it in its own `docs/virus.md`: the antivirus
+    complaints are about **WinDivert** (present here as `exe/Monkey64.sys`), and the project publicly
+    offers money to anyone who proves an actual virus. That matches the assessment recorded above — a
+    false positive, explained. The caveat still stands that the release publishes no checksum, so the
+    binary remains unverifiable; it is also unnecessary now, since everything we wanted from it is
+    readable on disk under MIT.
+
 ## Unreleased — iteration 29
 
 - **The strategy list reads `general ALT11 [flowseal]` instead of `flowseal-z2-general-alt11`, and the

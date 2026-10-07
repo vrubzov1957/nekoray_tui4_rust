@@ -1,0 +1,49 @@
+version = "1.4.11 / 6f9de48"
+repository = "https://github.com/Dushnilin/tachyon.git"
+revision = "6f9de48b074009d093d8842d54833d64e6a01bb6"
+license = "GPL-2.0"
+license_file = "LICENSES/tachyon.txt"
+license_sha256 = "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643"
+
+# Documentation reference material, copied into `docs/reference/tachyon/`.
+#
+# # This is not a dependency
+#
+# Unlike every other manifest in this directory, this one is **not fetched, not built, and not
+# checked by anything**. Nothing in the workspace reads it. It exists so that a reader who finds
+# `docs/reference/tachyon/` can see where the text came from, which revision, and under what licence —
+# the same question `upstream/zapret2-youtube-discord.toml` answers for the strategy corpus.
+#
+# Tachyon is a different project: an OpenWrt ucode daemon with a LuCI frontend. We share neither code
+# nor design with it. What we do share is the problem — DPI evasion via `nfqws`/`nfqws2` — and its
+# knowledge base happens to contain the most compact description of the `zapret2` Lua desync functions
+# we have found. The material is therefore **indirectly related**: background on the machinery our
+# corpus is written in, never a statement about our behaviour.
+#
+# # Why only eight files
+#
+# Upstream's `docs/knowledge-base/` has twenty-three files. Fifteen describe Tachyon's own machinery
+# (UCI schema, ucode modules, LuCI, job/transaction/event engines, Telegram bot, REST API, build
+# pipeline) and apply to an OpenWrt daemon, not to a Rust TUI. The eight taken are the DPI/desync ones
+# plus upstream's `INDEX.md`; the README in the copied directory lists each and says why.
+#
+# `INDEX.md` links to all twenty-three, so fifteen of its links dangle in our copy. Kept as upstream
+# wrote it, on purpose.
+#
+# # The licence
+#
+# Upstream is **GPL-2.0**; this workspace is **MIT**. The full text is copied to
+# `LICENSES/tachyon.txt` (SHA-256 above) beside the other third-party notices, matching how the
+# Flowseal strategy corpus is handled. What was copied is documentation only — no code, no assets,
+# nothing compiled, packaged or shipped. If that ever changed, the licence question would have to be
+# settled rather than assumed.
+
+[documents]
+"04_DPI_BYPASS_ENGINES.md" = "e7f9d338cf403c6414c0ff375c7eaaeb2c05e6f69cf67de752508460c38f96a3"
+"10_HOSTS_ENGINE_AND_BLOCKLISTS.md" = "abda156c487f529359acc7e06d414a7406b711a9d6d3185050cf1c4759d36b3e"
+"11_TROUBLESHOOTING_AND_FIELD_MANUAL.md" = "9298d58de27630763a9057c182d7c5490efb7d23aaebe3381b79d1840aecb822"
+"14_ZAPRET2_DEEP_DIVE_MANUAL.md" = "78dbbd0ab43e47554e3c7cd5e1ee51e6c919a089f62db59735611d091448c40a"
+"15_ZAPRET1_NFQWS_FIELD_GUIDE.md" = "e4347e0c4a48a9ebb07146a246f4f877d88e8f367448a586773beca85ea6f2e2"
+"16_BYEDPI_CIADPI_REFERENCE.md" = "d5fba4a37ee17aff568a49aeef08700f52071f5e28f7cb7f9b5a192ad2633ff7"
+"17_TSPU_DPI_SIGNATURES_AND_COUNTERS.md" = "0b169d5209be54dc0e61776230bd84cc29bf595d69e803295aaddaa1b9a5b80c"
+"INDEX.md" = "0bbc0f0e2099bd35d898782bb259d63e8f3f109c09143dc5f23af3bdf6159321"

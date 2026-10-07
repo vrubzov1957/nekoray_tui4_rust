@@ -1313,10 +1313,16 @@ fn zapret_aux_toggle(
     if refuse_while_switching(state, pending) {
         return;
     }
-    let Some((selector, name)) = state
+    let Some((selector, name, engine)) = state
         .zapret_cursor_pos()
         .and_then(|position| state.zapret_row_at(position))
-        .map(|strategy| (strategy.id.to_string(), strategy.name.clone()))
+        .map(|strategy| {
+            (
+                strategy.id.to_string(),
+                strategy.name.clone(),
+                strategy.engine,
+            )
+        })
     else {
         state.set_notice(zapret_no_selector_notice(state));
         return;
@@ -1339,7 +1345,7 @@ fn zapret_aux_toggle(
     if let Ok(exits) = rt.block_on(client.zapret_exits()) {
         state.record_router_probe(crate::state::RouterProbe::Answered(exits));
     }
-    let existing = state.zapret_exit_port(&name);
+    let existing = state.zapret_exit_port(&name, engine);
 
     // Pressing the key that put it up takes it down. `+` with an exit anywhere on the row is that
     // key; `shift+<n>` only is when the exit is already on that very slot.
@@ -1350,7 +1356,10 @@ fn zapret_aux_toggle(
     };
     if stop {
         match rt.block_on(
-            client.zapret_exit_down(&neko_control::ZapretExitTarget::Strategy(name.clone())),
+            client.zapret_exit_down(&neko_control::ZapretExitTarget::Strategy {
+                name: name.clone(),
+                engine,
+            }),
         ) {
             Ok(removed) => {
                 state.set_flash(format!("{name} stopped · {} container(s)", removed.len()));
@@ -1366,9 +1375,12 @@ fn zapret_aux_toggle(
     // A *different* slot is a move, not a second exit: the old container has to go before the new one
     // is published, or the strategy would answer on two ports and the `m` window would show it twice.
     if existing.is_some()
-        && let Err(error) = rt.block_on(
-            client.zapret_exit_down(&neko_control::ZapretExitTarget::Strategy(name.clone())),
-        )
+        && let Err(error) = rt.block_on(client.zapret_exit_down(
+            &neko_control::ZapretExitTarget::Strategy {
+                name: name.clone(),
+                engine,
+            },
+        ))
     {
         show_error(state, error);
         return;
@@ -1421,10 +1433,16 @@ fn zapret_lan_toggle(
     if refuse_while_switching(state, pending) {
         return;
     }
-    let Some((selector, name)) = state
+    let Some((selector, name, engine)) = state
         .zapret_cursor_pos()
         .and_then(|position| state.zapret_row_at(position))
-        .map(|strategy| (strategy.id.to_string(), strategy.name.clone()))
+        .map(|strategy| {
+            (
+                strategy.id.to_string(),
+                strategy.name.clone(),
+                strategy.engine,
+            )
+        })
     else {
         state.set_notice(zapret_no_selector_notice(state));
         return;
@@ -1434,13 +1452,13 @@ fn zapret_lan_toggle(
     if let Ok(exits) = rt.block_on(client.zapret_exits()) {
         state.record_router_probe(crate::state::RouterProbe::Answered(exits));
     }
-    if !state.zapret_exit_connected(&name) {
+    if !state.zapret_exit_connected(&name, engine) {
         state.set_notice(format!(
             "{name} is not connected · press `+` (or shift+<n>) to start its exit first"
         ));
         return;
     }
-    let share = !state.zapret_exit_shared(&name);
+    let share = !state.zapret_exit_shared(&name, engine);
     match rt.block_on(client.zapret_exit_lan(&selector, share)) {
         Ok(exit) => {
             if let Ok(exits) = rt.block_on(client.zapret_exits()) {

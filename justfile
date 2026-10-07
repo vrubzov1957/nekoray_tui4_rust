@@ -382,8 +382,9 @@ zapret-ctr-shell name="":
 # convenience and no capability.
 #
 # `home` is the same one `zapret-ctr-import` and `zapret-ctr-setup` take, defaults to the same
-# `package`, and is passed **last** so that the existing calls keep their meaning: `… general-alt9
-# 2081` is still a strategy and a port, not a strategy and a home. It goes to the script rather than
+# `package`, and is passed **last** so that the existing calls keep their meaning: `… 'general ALT9
+# [flowseal]' 2081` is still a strategy and a port, not a strategy and a home (the name is quoted
+# because ADR-0086 gave it spaces). It goes to the script rather than
 # being turned into an environment prefix here, because the script is the one place that holds the
 # table of homes — a second copy in this file would be the copy that drifts.
 

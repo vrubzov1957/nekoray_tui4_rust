@@ -331,12 +331,15 @@ async fn the_pack_installs_idempotently_and_leaves_the_imported_rows_alone() {
         catalog.duplicated_names()
     );
 
-    // H10 — the imported rows kept their ids and are still resolvable by name.
+    // H10 — the imported rows kept their ids and are still resolvable. Their names now collide
+    // with the pack's on purpose (ADR-0086: one row per name per engine), so the selector says
+    // which engine it means — which is exactly the qualified form the refusal points at.
     for row in &imported.imported {
+        let selector = format!("1:{}", row.name);
         let resolved = service
-            .resolve(&row.name)
+            .resolve(&selector)
             .await
-            .unwrap_or_else(|error| panic!("resolve {:?}: {error:?}", row.name));
+            .unwrap_or_else(|error| panic!("resolve {selector:?}: {error:?}"));
         assert_eq!(resolved.id, row.id, "the pack did not touch {}", row.name);
     }
     // …and the packed strategies resolve by the display name the pack gives them (`ADR-0085`). The
@@ -358,9 +361,9 @@ async fn the_pack_installs_idempotently_and_leaves_the_imported_rows_alone() {
             packed.sort
         );
         let resolved = service
-            .resolve(&packed.name)
+            .resolve(&format!("2:{}", packed.name))
             .await
-            .unwrap_or_else(|error| panic!("resolve {}: {error:?}", packed.name));
+            .unwrap_or_else(|error| panic!("resolve 2:{}: {error:?}", packed.name));
         // The two strings the ADR split: the name is what a user reads, the slug is what this row is
         // reconciled by, and neither is the other.
         assert_ne!(resolved.name, packed.slug, "the name is not the slug");

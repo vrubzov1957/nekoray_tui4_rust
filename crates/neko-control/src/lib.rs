@@ -50,3 +50,9 @@ pub use zapret::{
     ZapretPackPreview, ZapretService, container_router_guidance, container_tier_hint,
     exit_slot_port, exit_target,
 };
+
+// A strategy's engine is half of its identity (`ADR-0086`), and it is reachable from here because a
+// caller reads it off [`ZapretExitRow::engine`] and hands it back in [`ZapretExitTarget::Strategy`].
+// Re-exported rather than left to `neko-domain` so that a UI keeps the layering rule the workspace
+// states — `neko-tui` reaches the domain through `neko-control`/`neko-api` and not directly.
+pub use neko_domain::EngineFamily;

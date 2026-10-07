@@ -636,7 +636,7 @@ async fn exit(paths: &AppPaths, base_port: u16, action: ZapretExitAction) -> Res
 /// user asked is the one kind of mistake this subcommand must not make.
 fn exit_down_target(port: Option<u16>, all: bool) -> Result<ZapretExitTarget> {
     match (port, all) {
-        (Some(port), false) => Ok(ZapretExitTarget::Port(port)),
+        (Some(port), false) => Ok(ZapretExitTarget::Port { port }),
         (None, true) => Ok(ZapretExitTarget::All),
         (Some(_), true) => bail!("pass either a port or --all, not both"),
         (None, false) => bail!("name the exit's port, or pass --all"),
@@ -1600,7 +1600,7 @@ mod tests {
     fn exit_down_needs_exactly_one_way_to_name_what_it_removes() {
         assert_eq!(
             exit_down_target(Some(2081), false).expect("a port"),
-            ZapretExitTarget::Port(2081)
+            ZapretExitTarget::Port { port: 2081 }
         );
         assert_eq!(
             exit_down_target(None, true).expect("--all"),

@@ -1710,8 +1710,11 @@ impl AppService {
                  already running",
             ));
         }
+        // By **port**, which is what this function was given and what names exactly one container.
+        // By name it would not: `ADR-0086` lets two engines hold one strategy name, so the name
+        // selects both engines' exits and freeing this slot could take down the other one's channel.
         self.zapret_service()?
-            .exit_down(&ZapretExitTarget::Strategy(strategy))
+            .exit_down(&ZapretExitTarget::Port { port })
             .await?;
         Ok(())
     }

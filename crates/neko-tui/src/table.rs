@@ -138,8 +138,8 @@ pub fn zapret_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
         // can run at once (ADR-0042 decision 2), so per-strategy connectivity is a question only the
         // container list can answer, and the `*` this column replaced was a single value trying to
         // describe a plural world. A strategy has no `*` state at all — it can never be Primary.
-        let marker = state.zapret_exit_marker(&strategy.name);
-        let connected = state.zapret_exit_connected(&strategy.name);
+        let marker = state.zapret_exit_marker(&strategy.name, strategy.engine);
+        let connected = state.zapret_exit_connected(&strategy.name, strategy.engine);
         let (test, test_style) = zapret_test_display(strategy);
         let style = if on_cursor {
             Style::default().bg(theme::SELECTION).fg(theme::TEXT)
