@@ -1475,6 +1475,36 @@ fn print_report(report: &ZapretTestReport, config: &ZapretTestConfig) {
             note,
         );
     }
+    // The same two-state reading the TUI's badge shows, spelled out: a service is *whole* when every
+    // one of its endpoints answered and *partly* when only some did, and a service in neither list
+    // answered nothing at all. Printed as names rather than as the TUI's initials because this output
+    // has a line to itself, and because a second copy of the initials rule here would be a second
+    // source of truth for a question the degree already answers.
+    //
+    // It is worth the line because `x/y` alone cannot say *which* service is short: `8/9` with
+    // YouTube half-answered and `8/9` with YouTube entirely cut are the same two numbers, and only
+    // this distinguishes them.
+    let degree = report.degree();
+    if !degree.clear_groups.is_empty() || !degree.partial_groups.is_empty() {
+        println!(
+            "groups   whole: {} · partly: {}",
+            group_names(&degree.clear_groups),
+            group_names(&degree.partial_groups)
+        );
+    }
+}
+
+/// A group list as a comma-separated run, or `none` when it is empty.
+///
+/// `none` rather than an empty string because the two lists are printed on one line: a blank field
+/// reads as a formatting bug, and "partly: " with nothing after it is exactly the ambiguity the word
+/// removes.
+fn group_names(groups: &[String]) -> String {
+    if groups.is_empty() {
+        "none".to_owned()
+    } else {
+        groups.join(", ")
+    }
 }
 
 // =============================================================================================

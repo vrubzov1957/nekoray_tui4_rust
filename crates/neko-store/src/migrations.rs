@@ -16,10 +16,11 @@ const MIGRATION_8: &str = include_str!("../migrations/0008_zapret_armed_status.s
 const MIGRATION_10: &str = include_str!("../migrations/0010_dns_journal.sql");
 const MIGRATION_11: &str = include_str!("../migrations/0011_zapret_engine_family.sql");
 const MIGRATION_12: &str = include_str!("../migrations/0012_warp_state.sql");
+const MIGRATION_13: &str = include_str!("../migrations/0013_zapret_partial_groups.sql");
 /// A **repair**, not a schema step — see the block in [`migrate`] and the file's own header for why
 /// it lives outside `migrations/`.
 const REPAIR_9: &str = include_str!("../repairs/0009_zapret_last_strategy_restored.sql");
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 12;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 13;
 
 pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
@@ -272,6 +273,21 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         tx.execute_batch(MIGRATION_12)?;
         tx.execute(
             "INSERT INTO schema_migrations(version, applied_at) VALUES(12, ?1)",
+            [now_ms()],
+        )?;
+        tx.commit()?;
+    }
+    if current < 13 {
+        // `0013` is a single `ALTER TABLE … ADD COLUMN` — the additive shape, like `0006`/`0007` and
+        // `0011`, and for the same reason it needs none of `0004`'s care: nothing is dropped, nothing
+        // is rebuilt, and there is no cascade to avoid. The added column is `NOT NULL DEFAULT ''`,
+        // which is what every existing row already means — a degree recorded before this column
+        // existed has no partial group by construction — so there is nothing to backfill. A failure
+        // leaves the schema at version 12 rather than half-migrated.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_13)?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(13, ?1)",
             [now_ms()],
         )?;
         tx.commit()?;
@@ -1204,6 +1220,19 @@ mod tests {
         conn
     }
 
+    /// Build a database that is exactly at schema version 12 — the shape iteration 24 left behind —
+    /// so the v12 -> v13 step is exercised against a database that has a degree but no partial list.
+    fn open_v12(path: &Path) -> Connection {
+        let conn = open_v11(path);
+        conn.execute_batch(MIGRATION_12).expect("migration 12");
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(12, ?1)",
+            [now_ms()],
+        )
+        .expect("record applied version 12");
+        conn
+    }
+
     /// The WARP state row appears on a database that predates it, and it carries no secret.
     ///
     /// Three assertions, one per thing this step can get wrong:
@@ -1336,6 +1365,78 @@ mod tests {
         // Idempotence: the seed is `OR IGNORE`, so a second `migrate` must not add a second row.
         migrate(&conn).expect("a second migrate is idempotent");
         assert_eq!(count(&conn, "SELECT COUNT(1) FROM warp_state"), 1);
+
+        drop(fresh);
+        drop(conn);
+        let _ = std::fs::remove_file(fresh_path);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// `0013` adds the partial-group list to a database that predates it, additively.
+    ///
+    /// Three assertions, one per thing an `ALTER TABLE … ADD COLUMN` can get wrong:
+    ///
+    /// * **a degree recorded before the column existed reads as "no partial group".** That is the
+    ///   only honest reading — the code that wrote it could not produce one — and it is what makes the
+    ///   `DEFAULT ''` a statement about meaning rather than a filler value. A `NULL` default would
+    ///   make every pre-existing row unreadable on the list path instead.
+    /// * **the clear list is not disturbed.** The two lists are separate columns, so the migration
+    ///   cannot have rewritten the one that was already there.
+    /// * **upgraded and freshly built schemas are indistinguishable**, so a later migration cannot
+    ///   behave differently depending on the route a database took.
+    #[test]
+    fn upgrading_a_v12_database_adds_the_partial_group_list() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-migrate-v12-partial-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let conn = open_v12(&path);
+        let group = seed_v3_catalog(&conn);
+        let strategy = seed_zapret_strategy(&conn, group);
+        // A degree as a pre-`0013` build recorded one: counts and a clear list, no partial list.
+        conn.execute(
+            "UPDATE zapret_strategies SET test_outcome='unreachable',last_test_at=?2,test_answered=7,test_total=9,test_clear_groups='Discord,Google' WHERE id=?1",
+            params![strategy.to_string(), now_ms()],
+        )
+        .expect("seed a recorded degree");
+        assert!(
+            !column_exists(&conn, "zapret_strategies", "test_partial_groups").expect("probe"),
+            "the fixture must predate the column, or this test proves nothing"
+        );
+
+        migrate(&conn).expect("upgrade to the current schema");
+
+        assert_eq!(
+            count(&conn, "SELECT MAX(version) FROM schema_migrations"),
+            CURRENT_SCHEMA_VERSION
+        );
+        let (answered, total, clear, partial): (i64, i64, String, String) = conn
+            .query_row(
+                "SELECT test_answered,test_total,test_clear_groups,test_partial_groups FROM zapret_strategies WHERE id=?1",
+                [strategy.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("read the migrated row");
+        assert_eq!(
+            (answered, total, clear.as_str(), partial.as_str()),
+            (7, 9, "Discord,Google", ""),
+            "an existing degree keeps its counts and its clear list, and has no partial group — \
+             which is what a build without this column could have observed"
+        );
+        assert_eq!(count(&conn, "SELECT COUNT(1) FROM servers"), 2);
+
+        let fresh_path = std::env::temp_dir().join(format!(
+            "nekotui-migrate-v13-fresh-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let fresh = Connection::open(&fresh_path).expect("open a fresh database");
+        migrate(&fresh).expect("build the current schema from empty");
+        assert_eq!(
+            table_shape(&conn, "zapret_strategies"),
+            table_shape(&fresh, "zapret_strategies"),
+            "an upgraded strategies table must be indistinguishable from a freshly created one"
+        );
+        migrate(&conn).expect("a second migrate is idempotent");
 
         drop(fresh);
         drop(conn);

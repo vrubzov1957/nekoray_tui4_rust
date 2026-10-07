@@ -1513,6 +1513,24 @@ pub struct ZapretStrategySummary {
 /// `neko_runtime::zapret::tester::overall_outcome` applies to the strategy as a whole, and it is the
 /// only reading under which the label means what a user takes it to mean: a `YouTube` entry in this
 /// list claims videos play, not that the front page loads.
+///
+/// `partial_groups` names the groups that answered **at least one** endpoint but not all of them, in
+/// the same order. The two lists are disjoint by construction: a group is in exactly one of them, or
+/// in neither when nothing of it came back.
+///
+/// # Why "some" is a separate list rather than a weaker "clear"
+///
+/// A degree with only `clear_groups` cannot distinguish "one service missed entirely" from "one
+/// endpoint of each of four services missed", and the badge built from it therefore has two states
+/// where the measurement has three. Measured on 2026-10-07, that mattered: `YouTube` came back
+/// partially far more often than it came back not at all, because one of its four endpoints resolves
+/// to a single rotating address that is sometimes dead (see `MVP_TARGETS`). Under a two-state badge
+/// that group's contribution disappeared exactly when it had the most to say, and the row read the
+/// same whether YouTube was half-working or entirely cut.
+///
+/// Keeping the distinction in the *data* rather than in the renderer is what lets the badge show it
+/// as `y` beside `D`/`G`/`C`: the TUI, the CLI report and any future consumer all read the same two
+/// lists, and none of them has to re-derive "some" from counts that do not carry it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZapretTestDegree {
     /// Endpoints that returned a complete HTTP response.
@@ -1522,6 +1540,9 @@ pub struct ZapretTestDegree {
     /// The groups every one of whose endpoints answered, in target order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clear_groups: Vec<String>,
+    /// The groups at least one of whose endpoints answered, but not all of them, in target order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partial_groups: Vec<String>,
 }
 
 impl ZapretTestDegree {

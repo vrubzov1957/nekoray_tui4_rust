@@ -1,0 +1,23 @@
+-- The second half of a probe degree's group lists: which services answered **some** of their
+-- endpoints, as opposed to every one of them.
+--
+-- `0006` added `test_clear_groups` for the services that came back whole, and that was the whole
+-- vocabulary the badge had. Measured on 2026-10-07, it was not enough: `YouTube` came back
+-- *partially* far more often than it came back not at all, because one of its four endpoints
+-- (`redirector.googlevideo.com`) resolves to a single rotating address that is sometimes dead. Under
+-- a two-state badge that group's contribution vanished exactly when it had the most to say, and a
+-- row read the same whether YouTube was half-working or entirely cut.
+--
+-- A separate column rather than a re-reading of `test_clear_groups`: the existing column is
+-- read by a `WHERE`-free projection that cannot validate every row, and widening its meaning would
+-- make every value already stored ambiguous — "clear" and "partial" would decode from the same
+-- text. Two columns, two meanings, no migration of existing values and no ambiguity in any row a
+-- released build wrote.
+--
+-- Both lists are written together by the one call that records an observation
+-- (`zapret_record_test`), so a row cannot carry one without the other. The default is the empty
+-- string, which is also what a degree with no partial group means — every row that predates this
+-- column is a degree whose partial list is genuinely empty, because the code that wrote it could
+-- not have produced one.
+
+ALTER TABLE zapret_strategies ADD COLUMN test_partial_groups TEXT NOT NULL DEFAULT '';

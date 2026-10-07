@@ -233,18 +233,33 @@ fn tier_label(tier: neko_domain::CapabilityTier) -> &'static str {
     }
 }
 
-/// The `test` cell of one strategy row: the degree (`x/y` endpoints answered) and a badge naming the
-/// services that answered **in full**.
+/// The `test` cell of one strategy row: the degree (`x/y` endpoints answered) and a badge naming what
+/// each service did — whole, or only partly.
 ///
 /// `x/y` alone cannot tell "7/9, all of YouTube missed" from "7/9, one endpoint of each of four
 /// services missed": the first says YouTube is blocked, the second says the machine is flaky. The
-/// badge is that distinction, and it is built from the runtime's own `clear_groups` rather than from a
-/// second copy of the target list kept here — a group is named only when every one of its endpoints
-/// answered, which is a fact the runtime computed while it still held the probe results.
+/// badge is that distinction, and it is built from the runtime's own group lists rather than from a
+/// second copy of the target list kept here — the runtime computed both while it still held the probe
+/// results, and a renderer that re-derived them would be a second source of truth for a question the
+/// report can already answer.
 ///
-/// The badge is initials (`D+Y+G+C`) because the column is fourteen cells wide and the service names
-/// are not, and it keeps the order `clear_groups` arrived in — the target-set order — instead of
-/// sorting, so the same observation renders identically on every repaint.
+/// # Two cases, because the measurement has two
+///
+/// An **uppercase** initial (`D`) is a service every one of whose endpoints answered; a **lowercase**
+/// one (`y`) is a service that answered some of them. A service that answered nothing appears in
+/// neither, and its absence is the signal.
+///
+/// The lowercase case exists because a two-state badge lied by omission. Measured on 2026-10-07,
+/// `YouTube` came back *partially* far more often than it came back not at all — one of its four
+/// endpoints resolves to a single rotating address that is sometimes dead — and under a badge that
+/// only knew "whole", that group simply disappeared, so a row read the same whether YouTube was
+/// half-working or entirely cut.
+///
+/// The whole services are printed first and the partial ones after, rather than interleaved in
+/// target-set order: the badge is a claim followed by its qualifier (`8/9 D+G+C y` reads "Discord,
+/// Google and Cloudflare are whole; YouTube is not"), and separating the two is what makes the
+/// qualifier visible. Each list keeps the order the runtime emitted it in, so the same observation
+/// renders identically on every repaint either way.
 fn zapret_test_display(strategy: &neko_domain::ZapretStrategySummary) -> (String, Style) {
     let Some(outcome) = strategy.last_test else {
         return (String::new(), Style::default());
@@ -262,9 +277,10 @@ fn zapret_test_display(strategy: &neko_domain::ZapretStrategySummary) -> (String
         return test_outcome_display(Some(outcome));
     };
     let mut label = degree.ratio();
-    if !degree.clear_groups.is_empty() {
+    let badge = group_badge(&degree.clear_groups, &degree.partial_groups);
+    if !badge.is_empty() {
         label.push(' ');
-        label.push_str(&clear_group_badge(&degree.clear_groups));
+        label.push_str(&badge);
     }
     // The colour is a **gradient over the numbers**, not a verdict. A binary green/red on `9/9`
     // reported `8/9` and `0/9` identically, which is the wrong end of the scale: a strategy that
@@ -293,19 +309,32 @@ fn zapret_degree_color(answered: u32, total: u32) -> Color {
     }
 }
 
-/// The initials of the services that answered in full, in the order the runtime listed them.
-fn clear_group_badge(groups: &[String]) -> String {
+/// The initials of a strategy's services: uppercase for the ones that answered in full, lowercase for
+/// the ones that answered only partly, in the order the runtime listed each.
+///
+/// The two runs are joined by `+` as if they were one list, so `D+G+C+y` reads as a single badge
+/// rather than two, and the case is the whole distinction — see [`zapret_test_display`] for why the
+/// split is drawn that way.
+///
+/// A group with no name has no initial, and skipping it is better than emitting a separator with
+/// nothing on either side of it. That check is per-group rather than per-list because the empty name
+/// would otherwise be the only thing that could produce an empty run.
+fn group_badge(clear: &[String], partial: &[String]) -> String {
     let mut badge = String::new();
-    for group in groups {
-        // A group with no name has no initial; skipping it is better than emitting a separator with
-        // nothing on either side of it.
-        let Some(initial) = group.chars().next() else {
-            continue;
-        };
-        if !badge.is_empty() {
-            badge.push('+');
+    for (groups, uppercase) in [(clear, true), (partial, false)] {
+        for group in groups {
+            let Some(initial) = group.chars().next() else {
+                continue;
+            };
+            if !badge.is_empty() {
+                badge.push('+');
+            }
+            badge.push(if uppercase {
+                initial.to_ascii_uppercase()
+            } else {
+                initial.to_ascii_lowercase()
+            });
         }
-        badge.push(initial.to_ascii_uppercase());
     }
     badge
 }
@@ -626,8 +655,8 @@ mod tests {
 #[cfg(test)]
 mod zapret_table_tests {
     use super::{
-        clear_group_badge, strategy_name_cell, test_outcome_display, tier_label,
-        zapret_degree_color, zapret_test_display, zapret_widths,
+        group_badge, strategy_name_cell, test_outcome_display, tier_label, zapret_degree_color,
+        zapret_test_display, zapret_widths,
     };
     use crate::theme;
     use neko_domain::{CapabilityTier, PlatformMask, TestOutcome, ZapretTestDegree};
@@ -701,14 +730,15 @@ mod zapret_table_tests {
         assert_eq!(wide[3], ratatui::layout::Constraint::Min(16));
     }
 
-    /// The cell says how much of the endpoint set answered, and names only the services that came
-    /// back whole.
+    /// The cell says how much of the endpoint set answered, and names each service's state: whole in
+    /// uppercase, partly in lowercase, absent when nothing of it came back.
     #[test]
     fn the_test_cell_shows_the_degree_and_the_services_that_answered_in_full() {
         let degree = ZapretTestDegree {
             answered: 7,
             total: 9,
             clear_groups: vec!["Discord".to_owned(), "Google".to_owned()],
+            partial_groups: Vec::new(),
         };
         let (label, style) =
             zapret_test_display(&strategy(Some(TestOutcome::Unreachable), Some(degree)));
@@ -719,16 +749,17 @@ mod zapret_table_tests {
             "7 of 9 is the partial band, whatever the verdict says"
         );
 
-        // A service that lost one endpoint is not named at all: `D` alone means Discord answered in
-        // full while the endpoint that missed belongs to something else.
+        // A service that lost one endpoint is named in lowercase, after the whole ones: the badge is
+        // the claim (`D`) followed by its qualifier (`y`).
         let youtube_cut = ZapretTestDegree {
             answered: 8,
             total: 9,
             clear_groups: vec!["Discord".to_owned()],
+            partial_groups: vec!["YouTube".to_owned()],
         };
         assert_eq!(
             zapret_test_display(&strategy(Some(TestOutcome::Unreachable), Some(youtube_cut))).0,
-            "8/9 D"
+            "8/9 D+y"
         );
 
         // Everything answered: green, and every service is named.
@@ -741,11 +772,39 @@ mod zapret_table_tests {
                 "Google".to_owned(),
                 "Cloudflare".to_owned(),
             ],
+            partial_groups: Vec::new(),
         };
         let (label, style) =
             zapret_test_display(&strategy(Some(TestOutcome::Reachable), Some(clean)));
         assert_eq!(label, "9/9 D+Y+G+C");
         assert_eq!(style.fg, Some(theme::GREEN));
+    }
+
+    /// A service that answered *nothing* is in neither list, and its absence is the whole signal.
+    ///
+    /// This is the case the lowercase case must not swallow: `8/9` with YouTube half-answered and
+    /// `8/9` with YouTube entirely cut have the same numbers, and the badge is the only thing that
+    /// tells them apart. If a cut group ever rendered as a lowercase initial, the badge would claim
+    /// YouTube was partly working when it was not.
+    #[test]
+    fn a_service_that_answered_nothing_is_named_in_neither_case() {
+        let degree = ZapretTestDegree {
+            answered: 8,
+            total: 9,
+            clear_groups: vec!["Discord".to_owned(), "Google".to_owned()],
+            partial_groups: vec!["Cloudflare".to_owned()],
+        };
+        let (label, _) =
+            zapret_test_display(&strategy(Some(TestOutcome::Unreachable), Some(degree)));
+        assert_eq!(
+            label, "8/9 D+G+c",
+            "YouTube answered nothing, so it is named in neither case — and a badge that showed it \
+             as `y` would be claiming half of it worked"
+        );
+        assert!(
+            !label.contains('Y') && !label.contains('y'),
+            "a group with nothing in either list must not reach the badge: {label}"
+        );
     }
 
     /// The colour is a gradient over the numbers: `≤2` grey, a full house green, in between blue.
@@ -773,6 +832,7 @@ mod zapret_table_tests {
             answered: 2,
             total: 9,
             clear_groups: Vec::new(),
+            partial_groups: Vec::new(),
         };
         let (label, style) =
             zapret_test_display(&strategy(Some(TestOutcome::Unreachable), Some(degree)));
@@ -801,6 +861,7 @@ mod zapret_table_tests {
                     answered: 0,
                     total: 0,
                     clear_groups: Vec::new(),
+                    partial_groups: Vec::new(),
                 })
             ))
             .0,
@@ -814,6 +875,7 @@ mod zapret_table_tests {
                     answered: 0,
                     total: 9,
                     clear_groups: Vec::new(),
+                    partial_groups: Vec::new(),
                 })
             ))
             .0,
@@ -821,15 +883,34 @@ mod zapret_table_tests {
         );
     }
 
-    /// The badge is initials, lower-cased names are folded up, and a nameless group contributes
-    /// nothing rather than a stray separator.
+    /// The badge is initials, case carries the whole/partial distinction, and a nameless group
+    /// contributes nothing rather than a stray separator.
+    ///
+    /// The case is *set* from the list a name came in, not inherited from how the name was spelled:
+    /// a `discord` in the clear list still renders `D`, because the runtime's spelling is not the
+    /// badge's business and a name that happened to be lower-cased would otherwise silently read as
+    /// "partial".
     #[test]
-    fn the_clear_badge_uses_initials_and_skips_a_nameless_group() {
-        assert_eq!(clear_group_badge(&[]), "");
-        assert_eq!(clear_group_badge(&["YouTube".to_owned()]), "Y");
+    fn the_badge_uses_initials_and_skips_a_nameless_group() {
+        assert_eq!(group_badge(&[], &[]), "");
+        assert_eq!(group_badge(&["YouTube".to_owned()], &[]), "Y");
+        assert_eq!(group_badge(&[], &["YouTube".to_owned()]), "y");
         assert_eq!(
-            clear_group_badge(&[String::new(), "discord".to_owned()]),
+            group_badge(&[String::new(), "discord".to_owned()], &[]),
             "D"
+        );
+        // The whole services come first and the partial ones follow, joined as one run.
+        assert_eq!(
+            group_badge(
+                &["Discord".to_owned(), "Google".to_owned()],
+                &["YouTube".to_owned(), "Cloudflare".to_owned()]
+            ),
+            "D+G+y+c"
+        );
+        // A nameless entry in either list is skipped, and does not leave a separator behind it.
+        assert_eq!(
+            group_badge(&[String::new()], &[String::new(), "YouTube".to_owned()]),
+            "y"
         );
     }
 }

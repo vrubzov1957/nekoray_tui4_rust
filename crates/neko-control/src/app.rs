@@ -5772,6 +5772,7 @@ mod tests {
                 answered: 9,
                 total: 9,
                 clear_groups: Vec::new(),
+                partial_groups: Vec::new(),
             }),
             update_rev: 7,
         };

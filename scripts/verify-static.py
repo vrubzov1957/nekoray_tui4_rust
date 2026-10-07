@@ -55,6 +55,32 @@ def read(path: str) -> str:
     return (ROOT / path).read_text(encoding="utf-8")
 
 
+def schema_step_is_current(migrations_text: str) -> bool:
+    """Whether `CURRENT_SCHEMA_VERSION` names the highest step `neko-store` registers.
+
+    The version is a *moving* number, so it is parsed rather than restated. The checks that use this
+    used to hard-code it (`"CURRENT_SCHEMA_VERSION: i64 = 12" in migrations`), with a comment
+    claiming the opposite — and the cost is exactly what the comment predicted: adding migration
+    `0013` turned two unrelated invariants red while telling the reader nothing about them. Parsing
+    also makes the check *stronger* than the literal it replaces: a hard-coded number keeps passing
+    when the constant and the registered steps disagree, which is the one state this exists to catch.
+
+    Three things are asserted together, because "current" is only meaningful as a conjunction: the
+    constant is declared, it equals the highest registered `MIGRATION_n`, and a file for that step
+    exists. A constant bumped without its `.sql`, or a step registered without bumping the constant,
+    both fail here — and both are silent at runtime, because SQLite applies whatever it is handed.
+    """
+    declared = re.search(r"CURRENT_SCHEMA_VERSION:\s*i64\s*=\s*(\d+)", migrations_text)
+    registered = [int(n) for n in re.findall(r"const MIGRATION_(\d+):", migrations_text)]
+    if declared is None or not registered:
+        return False
+    version = int(declared.group(1))
+    if version != max(registered):
+        return False
+    migrations_dir = ROOT / "crates/neko-store/migrations"
+    return any(migrations_dir.glob(f"{version:04d}_*.sql"))
+
+
 def golden_config(spec_rs: str) -> str:
     """The generated resolver config as committed — read out of `spec.rs`'s golden expectation.
 
@@ -1443,9 +1469,11 @@ def check_dns_subsystem() -> None:
             "the zapret engine-family step is numbered, registered and current",
             "MIGRATION_11" in migrations
             and "MIGRATION_12" in migrations
-            # The step is registered; the *current* version is a moving number, so it is read from the
-            # source rather than restated here — a hard-coded 11 would fail on every later step.
-            and "pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 12" in migrations
+            # The step is registered; whether the *current* version agrees with the registered steps
+            # is a moving question, and `schema_step_is_current` answers it by parsing rather than by
+            # restating a number here — see that function for why the literal this replaced was both
+            # brittle and weaker.
+            and schema_step_is_current(migrations)
             and (ROOT / "crates/neko-store/migrations/0011_zapret_engine_family.sql").exists()
             and "engine_family" in migrations,
         ),
@@ -1909,7 +1937,7 @@ def check_dns_subsystem() -> None:
             "CREATE TABLE IF NOT EXISTS warp_state" in warp_migration
             and "CHECK(id = 1)" in warp_migration
             and "MIGRATION_12" in migrations
-            and "CURRENT_SCHEMA_VERSION: i64 = 12" in migrations
+            and schema_step_is_current(migrations)
             and all(
                 secret not in warp_migration.lower()
                 for secret in ("access_token", "private_key", "license", "password")

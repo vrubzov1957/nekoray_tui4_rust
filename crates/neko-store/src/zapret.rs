@@ -15,7 +15,7 @@ use rusqlite::Row;
 ///
 /// `ir_json` and `provenance_json` are absent on purpose: the list path must never materialise the
 /// full strategy, exactly as `SUMMARY_COLUMNS` for servers never selects `spec_json`.
-pub(crate) const ZAPRET_SUMMARY_COLUMNS: &str = "id,group_id,name,tier,platform_mask,active,test_outcome,last_test_at,update_rev,test_answered,test_total,test_clear_groups,engine_family";
+pub(crate) const ZAPRET_SUMMARY_COLUMNS: &str = "id,group_id,name,tier,platform_mask,active,test_outcome,last_test_at,update_rev,test_answered,test_total,test_clear_groups,engine_family,test_partial_groups";
 
 /// Lowercased strategy name, the only user-searchable field of a summary row.
 pub(crate) fn search_key(name: &str) -> String {
@@ -41,6 +41,7 @@ pub(crate) fn row_zapret_summary(row: &Row<'_>) -> rusqlite::Result<ZapretStrate
     let total = u32::try_from(row.get::<_, i64>(10)?).unwrap_or(0);
     let clear_groups_text: String = row.get(11)?;
     let engine_text: String = row.get(12)?;
+    let partial_groups_text: String = row.get(13)?;
     let engine = engine_family_from_db(&engine_text)
         .ok_or_else(|| invalid_db("invalid zapret engine family"))?;
     Ok(ZapretStrategySummary {
@@ -58,7 +59,8 @@ pub(crate) fn row_zapret_summary(row: &Row<'_>) -> rusqlite::Result<ZapretStrate
         last_test_degree: (total > 0).then(|| ZapretTestDegree {
             answered,
             total,
-            clear_groups: clear_groups_from_db(&clear_groups_text),
+            clear_groups: group_list_from_db(&clear_groups_text),
+            partial_groups: group_list_from_db(&partial_groups_text),
         }),
         update_rev: u64::try_from(row.get::<_, i64>(8)?).unwrap_or_default(),
     })
@@ -87,17 +89,22 @@ pub(crate) fn row_engine_state(row: &Row<'_>) -> rusqlite::Result<ZapretEngineSn
     })
 }
 
-/// The group list as it is stored: a comma-separated run of names, empty when nothing came back.
+/// A group list as it is stored: a comma-separated run of names, empty when the list is empty.
+///
+/// One encoding for both of a degree's group lists — `test_clear_groups` and
+/// `test_partial_groups` — because the two are the same kind of value and differ only in what
+/// membership means. A single pair of functions is also what keeps their round trips from drifting
+/// apart: there is no second decoder that could accept a shape the first would reject.
 ///
 /// A name containing a comma would not survive the round trip. None can — the names come from
 /// `MVP_TARGETS`, and `neko-runtime`'s own test pins them — and a name that did would decode as two
 /// groups, which is why the runtime test that pins the target set is the guard for this encoding
 /// rather than a note here.
-pub(crate) fn clear_groups_to_db(groups: &[String]) -> String {
+pub(crate) fn group_list_to_db(groups: &[String]) -> String {
     groups.join(",")
 }
 
-pub(crate) fn clear_groups_from_db(value: &str) -> Vec<String> {
+pub(crate) fn group_list_from_db(value: &str) -> Vec<String> {
     value
         .split(',')
         .filter(|group| !group.is_empty())
@@ -301,13 +308,13 @@ mod tests {
     /// one-element list holding nothing — which is what `split` would produce if the filter were
     /// dropped, and would render as a badge for a group named "".
     #[test]
-    fn clear_groups_round_trip_and_an_empty_list_stays_empty() {
+    fn group_list_round_trip_and_an_empty_list_stays_empty() {
         let groups = vec!["Discord".to_owned(), "YouTube".to_owned()];
-        assert_eq!(clear_groups_to_db(&groups), "Discord,YouTube");
-        assert_eq!(clear_groups_from_db("Discord,YouTube"), groups);
-        assert_eq!(clear_groups_from_db(""), Vec::<String>::new());
-        assert_eq!(clear_groups_to_db(&[]), "");
+        assert_eq!(group_list_to_db(&groups), "Discord,YouTube");
+        assert_eq!(group_list_from_db("Discord,YouTube"), groups);
+        assert_eq!(group_list_from_db(""), Vec::<String>::new());
+        assert_eq!(group_list_to_db(&[]), "");
         // A trailing separator is what a naive join on a partially-cleared list would leave.
-        assert_eq!(clear_groups_from_db("Discord,"), vec!["Discord".to_owned()]);
+        assert_eq!(group_list_from_db("Discord,"), vec!["Discord".to_owned()]);
     }
 }

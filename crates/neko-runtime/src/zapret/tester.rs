@@ -192,6 +192,12 @@ pub const PROBE_RANGE_BYTES: u32 = 64 * 1024;
 /// wrong: at a measured per-attempt failure rate near 0.1 the residual is about 1%, and a third
 /// attempt costs another full [`PROBE_TIMEOUT`] on every endpoint a blocked strategy has — which is
 /// the common case for the strategies a sweep exists to rank.
+///
+/// The two attempts are issued in **separate waves**, not back to back inside one target's future;
+/// see [`ZapretTester::probe_all`]. That matters because the failures are correlated: the measured
+/// per-run failure rate is far above what independent samples would give, and a retry fired into the
+/// same burst repeats the first attempt's conditions. What makes a second attempt worth a second
+/// budget is that it is a second *sample*, and a wave is what makes it one.
 pub const ATTEMPTS_PER_TARGET: u32 = 2;
 
 /// How many probes may be in flight at once, when the caller does not say.
@@ -552,6 +558,16 @@ impl ZapretTestReport {
     /// probe order is a configuration detail, and a verdict that changed when `targets` was
     /// reordered would be a verdict about the configuration rather than about the network.
     ///
+    /// A group that answered **some** of its targets lands in `partial_groups` instead. Three states
+    /// rather than two, because the measurement has three: a group that came back half-way is a
+    /// different observation from one that did not come back at all, and the badge built from these
+    /// two lists is the only place that difference reaches a user. A group whose targets all failed
+    /// appears in neither list.
+    ///
+    /// Both lists are built in one pass over the probes so that the disjointness is structural: each
+    /// group is classified once, by a `match` whose arms are the three cases, rather than by two
+    /// independent filters that a later edit could make overlap.
+    ///
     /// A report whose verdict is [`TestOutcome::Error`] has an **empty** degree, whatever the probes
     /// counted. `Error` means every probe failed without any of them being cut — see
     /// [`overall_outcome`] — which is a run that never reached the engine and therefore measured
@@ -567,6 +583,7 @@ impl ZapretTestReport {
                 answered: 0,
                 total: 0,
                 clear_groups: Vec::new(),
+                partial_groups: Vec::new(),
             };
         }
         let mut groups: Vec<&str> = Vec::new();
@@ -575,20 +592,34 @@ impl ZapretTestReport {
                 groups.push(probe.target.group);
             }
         }
-        let clear_groups = groups
-            .into_iter()
-            .filter(|group| {
-                self.probes
-                    .iter()
-                    .filter(|probe| probe.target.group == *group)
-                    .all(|probe| probe.outcome == ProbeOutcome::Answered)
-            })
-            .map(str::to_owned)
-            .collect();
+        let mut clear_groups: Vec<String> = Vec::new();
+        let mut partial_groups: Vec<String> = Vec::new();
+        for group in groups {
+            let answered = self
+                .probes
+                .iter()
+                .filter(|probe| probe.target.group == group)
+                .filter(|probe| probe.outcome == ProbeOutcome::Answered)
+                .count();
+            let total = self
+                .probes
+                .iter()
+                .filter(|probe| probe.target.group == group)
+                .count();
+            match (answered, total) {
+                // A group with no probe at all cannot happen — `groups` was built from the probes —
+                // so the arm is unreachable rather than defensive, and classifying it as neither
+                // clear nor partial is the only reading that invents nothing.
+                (0, _) => {}
+                (answered, total) if answered == total => clear_groups.push(group.to_owned()),
+                _ => partial_groups.push(group.to_owned()),
+            }
+        }
         ZapretTestDegree {
             answered: u32::try_from(self.answered()).unwrap_or(u32::MAX),
             total: u32::try_from(self.probes.len()).unwrap_or(u32::MAX),
             clear_groups,
+            partial_groups,
         }
     }
 }
@@ -785,14 +816,73 @@ impl<P: ZapretProbe> ZapretTester<P> {
         }
     }
 
-    /// Run every target's probe through `route`, at most `max_parallel` at a time, in target order.
+    /// Run every target's probe through `route`, in **waves**, and retry the ones that did not
+    /// answer in a wave of their own — see [`ATTEMPTS_PER_TARGET`].
     ///
-    /// Each target is retried while it has not answered, up to `attempts_per_target` — see
-    /// [`ATTEMPTS_PER_TARGET`] for why a single handshake is not a measurement. The retry lives
-    /// inside one target's future rather than around the whole set, so a retry costs one endpoint's
-    /// budget and never delays the endpoints that answered.
+    /// The first wave is every target, at most `max_parallel` at a time, in target order. A second
+    /// wave is then made of exactly the endpoints whose first attempt did not answer, and it starts
+    /// only after the first wave has drained.
+    ///
+    /// ## Why the retry is a wave and not a loop inside one endpoint's future
+    ///
+    /// It used to be a loop, which meant attempt 2 ran **while the other eight first attempts were
+    /// still in flight** — and that is the wrong moment to re-try anything, because the thing it is
+    /// re-trying is a handshake through a container exit whose engine is injecting fake packets on
+    /// every connection. The failures are correlated, not independent: `2:general ALT` measured on
+    /// 2026-10-07 lost `discord-gateway`, `youtube-video-redirect` **and** `cloudflare-web` on the
+    /// same attempt and recovered all three on the next one, which is a burst, not three coins. A
+    /// retry issued into the same burst is the same coin.
+    ///
+    /// A wave buys two things a loop does not. The retry runs against a quiet exit, so it is a
+    /// second sample rather than a repeat of the first one's conditions; and the wave boundary makes
+    /// "the retry happened after the rest finished" a property the run has, instead of a hope about
+    /// scheduling. It costs nothing that the loop did not: a healthy endpoint is still probed once,
+    /// and the extra budget is still paid only by endpoints that did not answer.
     async fn probe_all(
         &self,
+        route: ProbeRoute,
+        cancellation: &CancellationToken,
+    ) -> Vec<TargetProbe> {
+        let attempts = self.config.attempts_per_target.max(1);
+        let mut settled = self
+            .probe_wave(&self.config.targets, route, cancellation)
+            .await;
+
+        for attempt in 2..=attempts {
+            let pending: Vec<TestTarget> = settled
+                .iter()
+                .filter(|line| line.outcome != ProbeOutcome::Answered)
+                .map(|line| line.target)
+                .collect();
+            if pending.is_empty() {
+                break;
+            }
+            for line in self.probe_wave(&pending, route, cancellation).await {
+                // Replaced in place so the report keeps target order, and the attempt count is the
+                // one that produced this line. A cancelled retry contributes no line at all, so the
+                // previous attempt's verdict stands rather than being overwritten by nothing.
+                if let Some(slot) = settled
+                    .iter_mut()
+                    .find(|slot| slot.target.key == line.target.key)
+                {
+                    *slot = TargetProbe {
+                        attempts: attempt,
+                        ..line
+                    };
+                }
+            }
+        }
+        settled
+    }
+
+    /// Probe every target in `targets` once, at most `max_parallel` at a time, in target order.
+    ///
+    /// A target whose probe never ran — the run was cancelled first — contributes no line, and the
+    /// caller keeps whatever it already had for that target. A probe that never ran is not a probe
+    /// that failed, and inventing a verdict for it is what [`fn cancelled`] exists to prevent.
+    async fn probe_wave(
+        &self,
+        targets: &[TestTarget],
         route: ProbeRoute,
         cancellation: &CancellationToken,
     ) -> Vec<TargetProbe> {
@@ -802,63 +892,46 @@ impl<P: ZapretProbe> ZapretTester<P> {
         // finish". A zero would make `buffered` panic, which is not a failure a config field should
         // be able to cause.
         let parallel = self.config.max_parallel.max(1);
-        let targets = self.config.targets.clone();
-        let mut stream = futures_util::stream::iter(
-            targets
-                .into_iter()
-                .map(|target| async move { self.probe_target(target, route, cancellation).await }),
-        )
+        let mut stream = futures_util::stream::iter(targets.iter().copied().map(|target| {
+            let cancellation = cancellation;
+            async move { self.probe_once(target, route, cancellation).await }
+        }))
         .buffered(parallel);
-        let mut probes = Vec::with_capacity(self.config.targets.len());
-        while let Some(probe) = stream.next().await {
-            if let Some(probe) = probe {
-                probes.push(probe);
+        let mut lines = Vec::with_capacity(targets.len());
+        while let Some(line) = stream.next().await {
+            if let Some(line) = line {
+                lines.push(line);
             }
         }
-        probes
+        lines
     }
 
-    /// Probe one target, retrying while it has not answered.
+    /// Probe one target exactly once. `None` means the run was cancelled before the request went out.
     ///
-    /// `None` means the run was cancelled before an attempt was issued, which is the same answer
-    /// [`Self::probe_all`] gave before retries existed: a probe that never ran is not a probe that
-    /// failed, and the caller drops it from the report rather than inventing a verdict for it.
-    ///
-    /// The loop stops at the **first** attempt that answered, so a healthy endpoint costs exactly one
-    /// request and the extra budget is spent only where a verdict was at risk. A machine-level
-    /// failure (`Dns`, `Connect`) is retried too, and that is deliberate: the rule is "an endpoint
-    /// that did not answer is tried again", and carving out exceptions would make the retry a
-    /// judgement about *why* it did not answer — a judgement the classification deliberately refuses
-    /// to make where it cannot (see [`classify_transport_error`]). Retrying costs one budget; it
-    /// cannot turn a failure into a success, because only an answered response is an answer.
-    async fn probe_target(
+    /// Every failure kind is retried, and that is deliberate: the rule is "an endpoint that did not
+    /// answer is tried again", and carving out exceptions would make the retry a judgement about
+    /// *why* it did not answer — a judgement the classification deliberately refuses to make where it
+    /// cannot (see [`classify_transport_error`]). Retrying costs one budget; it cannot turn a failure
+    /// into a success, because only an answered response is an answer.
+    async fn probe_once(
         &self,
         target: TestTarget,
         route: ProbeRoute,
         cancellation: &CancellationToken,
     ) -> Option<TargetProbe> {
-        let attempts = self.config.attempts_per_target.max(1);
-        let mut line = None;
-        for attempt in 1..=attempts {
-            if cancellation.is_cancelled() {
-                return None;
-            }
-            let response = self
-                .probe
-                .probe(
-                    route,
-                    target.url,
-                    self.config.range_bytes,
-                    self.config.timeout,
-                )
-                .await;
-            let answered = classify(&response) == ProbeOutcome::Answered;
-            line = Some(into_target_probe(target, &response, attempt));
-            if answered {
-                break;
-            }
+        if cancellation.is_cancelled() {
+            return None;
         }
-        line
+        let response = self
+            .probe
+            .probe(
+                route,
+                target.url,
+                self.config.range_bytes,
+                self.config.timeout,
+            )
+            .await;
+        Some(into_target_probe(target, &response, 1))
     }
 
     /// Sleep for the jitter delay. `false` means the run was cancelled while waiting.
@@ -1272,6 +1345,18 @@ mod tests {
             self.calls.lock().map_or(0, |calls| calls.len())
         }
 
+        /// The URLs in the order they were requested.
+        ///
+        /// A count cannot say what the retry tests need to say: whether the second attempt of one
+        /// target came before or after the first attempt of the next. That is a property of the
+        /// *order*, and it is the whole difference between a wave and a loop.
+        fn urls(&self) -> Vec<String> {
+            self.calls
+                .lock()
+                .map(|calls| calls.clone())
+                .unwrap_or_default()
+        }
+
         fn routes(&self) -> Vec<ProbeRoute> {
             self.routes
                 .lock()
@@ -1652,6 +1737,55 @@ mod tests {
         assert_eq!(tester.probe.calls(), 0);
     }
 
+    /// A retry is a wave of its own: every first attempt is issued before any retry.
+    ///
+    /// This is the whole reason [`ZapretTester::probe_all`] is shaped the way it is. The failures a
+    /// desync engine produces are a burst, not independent coins — `2:general ALT`, measured on
+    /// 2026-10-07, lost `discord-gateway`, `youtube-video-redirect` **and** `cloudflare-web` on the
+    /// same attempt and recovered all three on the next — so a retry issued while the rest of the
+    /// wave is still in flight is one measurement taken twice under the same conditions, and it
+    /// fails the same way. Issuing it after the wave has drained is what makes it a second sample.
+    ///
+    /// Asserted as a call order rather than as a timing, because that is the property. With
+    /// `max_parallel: 1`, a loop inside one target's future produces `a, a, b, b`; a wave produces
+    /// `a, b, a, b`. The two are indistinguishable in the scores — both arms answer both targets —
+    /// which is exactly why the test has to look at the order and not at the verdict.
+    #[tokio::test]
+    async fn a_retry_is_a_second_wave_not_a_second_attempt_in_the_first_one() {
+        let first = MVP_TARGETS[0];
+        let second = MVP_TARGETS[1];
+        let cut = || {
+            ProbeResponse::failed(
+                ProbeFailureKind::Cut,
+                "the middlebox won this handshake",
+                Duration::from_millis(1),
+            )
+        };
+        // `ScriptedProbe` pops from the back, so the literal below reads as the call order reversed:
+        // the first wave is cut for both targets, the second wave answers both.
+        let probe = ScriptedProbe::new(vec![answered(), answered(), cut(), cut()]);
+        let mut tester = ZapretTester::new(probe, config_with_attempts(2, 2));
+        let report = tester
+            .test(
+                ZapretStrategyId::new(),
+                ProbeRoute::Host,
+                &CancellationToken::new(),
+            )
+            .await;
+
+        assert_eq!(report.outcome, TestOutcome::Reachable);
+        assert_eq!(report.probes.len(), 2);
+        for line in &report.probes {
+            assert_eq!(line.outcome, ProbeOutcome::Answered);
+            assert_eq!(line.attempts, 2, "the verdict came from the second wave");
+        }
+        assert_eq!(
+            tester.probe.urls(),
+            vec![first.url, second.url, first.url, second.url],
+            "both first attempts must be issued before either retry"
+        );
+    }
+
     /// A route names where its bytes go, and the SOCKS one names the proxy scheme whose `h` is
     /// load-bearing.
     #[test]
@@ -1812,12 +1946,16 @@ mod tests {
         assert_eq!(overall_outcome(&probes), TestOutcome::Unreachable);
     }
 
-    /// The degree counts endpoints and names the services that came back **whole**.
+    /// The degree counts endpoints and sorts each service into one of **three** states: whole,
+    /// partly, or nothing.
     ///
-    /// Both halves matter and they fail differently. A count that drifted would rank strategies
-    /// wrongly; a group list that admitted a partly-answered service would claim videos play on a
-    /// strategy that only unblocked a front page, which is the reading `overall_outcome` already
-    /// refuses at the strategy level.
+    /// All three matter and they fail differently. A count that drifted would rank strategies
+    /// wrongly; a group list that admitted a partly-answered service to `clear_groups` would claim
+    /// videos play on a strategy that only unblocked a front page, which is the reading
+    /// `overall_outcome` already refuses at the strategy level; and a degree that *dropped* a partly
+    /// answered service would say the same thing about YouTube half-working and YouTube entirely cut.
+    /// The three states are asserted against one another here because the difference between them is
+    /// the whole reason `partial_groups` exists.
     #[test]
     fn the_degree_counts_endpoints_and_only_calls_a_group_clear_when_all_of_it_answered() {
         use ProbeOutcome::{Answered, Cut};
@@ -1859,6 +1997,35 @@ mod tests {
             degree.clear_groups,
             vec!["Discord", "YouTube", "Google", "Cloudflare"]
         );
+        assert!(
+            degree.partial_groups.is_empty(),
+            "a service that answered in full is whole, not partial"
+        );
+
+        // Every YouTube endpoint cut, everything else answered: YouTube is in **neither** list. This
+        // is the state a two-state badge could not show and a three-state one must not blur — the
+        // numbers are `5/9` here and would be `8/9` for a half-answered YouTube, but only this
+        // distinction says whether videos play.
+        let youtube_gone: Vec<(usize, ProbeOutcome)> = (0..MVP_TARGETS.len())
+            .map(|index| {
+                let outcome = if MVP_TARGETS[index].group == "YouTube" {
+                    Cut
+                } else {
+                    Answered
+                };
+                (index, outcome)
+            })
+            .collect();
+        let degree = report(&youtube_gone).degree();
+        assert_eq!(degree.ratio(), "5/9");
+        assert!(
+            !degree.clear_groups.iter().any(|group| group == "YouTube"),
+            "a service that answered nothing is not whole"
+        );
+        assert!(
+            !degree.partial_groups.iter().any(|group| group == "YouTube"),
+            "and it is not partial either — naming it in lowercase would claim half of it worked"
+        );
 
         // One YouTube endpoint cut: the count drops by one *and* YouTube is retracted, because a
         // partial service is not a working service. The groups are compared as sets so the assertion
@@ -1882,6 +2049,19 @@ mod tests {
             !clear.contains("YouTube"),
             "a service with one endpoint cut is not clear, however many of its others answered"
         );
+        // Not clear is not the same as absent: three of YouTube's four endpoints answered, so the
+        // group is *partial*, and a degree that dropped it would say the same thing about YouTube
+        // half-working and YouTube entirely cut.
+        assert_eq!(
+            degree.partial_groups,
+            vec!["YouTube".to_owned()],
+            "the group that lost one endpoint must be reported as partial, not dropped"
+        );
+        assert!(
+            !clear.contains("YouTube")
+                && !degree.partial_groups.iter().any(|group| group == "Discord"),
+            "a group is in exactly one of the two lists, or in neither"
+        );
 
         // And the rule is about the whole group, not about the first target seen: a group whose
         // *leading* target fails must be retracted too. Probe order is a configuration detail
@@ -1901,6 +2081,11 @@ mod tests {
             !degree.clear_groups.iter().any(|group| group == "Discord"),
             "the first target of a group failing must retract the group: {:?}",
             degree.clear_groups
+        );
+        assert_eq!(
+            degree.partial_groups,
+            vec!["Discord".to_owned()],
+            "and retracting it from `clear` must move it to `partial`, not lose it"
         );
         assert_eq!(degree.ratio(), "8/9");
     }

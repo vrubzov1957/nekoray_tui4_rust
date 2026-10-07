@@ -3161,6 +3161,7 @@ mod group_view_tests {
             answered: 7,
             total: 9,
             clear_groups: vec!["Discord".to_owned()],
+            partial_groups: vec!["YouTube".to_owned()],
         };
 
         assert!(state.apply_zapret_strategy_patch(
@@ -3176,6 +3177,12 @@ mod group_view_tests {
             Some("7/9".to_owned()),
             "the numbers land with the verdict, not on a later refresh"
         );
+        // Both group lists are part of the degree, so both have to arrive with it. A patch that
+        // carried only the clear list would leave the row showing `D` where the observation said
+        // `D+y`, which is the same disagreement between numbers and badge this test exists for.
+        let degree = row.last_test_degree.clone().expect("the degree landed");
+        assert_eq!(degree.clear_groups, vec!["Discord".to_owned()]);
+        assert_eq!(degree.partial_groups, vec!["YouTube".to_owned()]);
         assert_eq!(row.update_rev, 4);
 
         // An older observation, still in flight while a newer one landed, must not undo it.
@@ -3214,6 +3221,7 @@ mod group_view_tests {
                 answered: 7,
                 total: 9,
                 clear_groups: Vec::new(),
+                partial_groups: Vec::new(),
             })
         ));
 

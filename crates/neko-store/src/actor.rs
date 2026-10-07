@@ -12,9 +12,9 @@ use crate::{
         SystemProxyPersistedState,
     },
     zapret::{
-        ZAPRET_SUMMARY_COLUMNS, asset_kind_to_db, asset_source_to_db, clear_groups_to_db,
-        engine_family_to_db, engine_status_to_db, engine_to_db, row_engine_state,
-        row_zapret_summary, search_key as zapret_search_key, test_outcome_to_db, tier_to_db,
+        ZAPRET_SUMMARY_COLUMNS, asset_kind_to_db, asset_source_to_db, engine_family_to_db,
+        engine_status_to_db, engine_to_db, group_list_to_db, row_engine_state, row_zapret_summary,
+        search_key as zapret_search_key, test_outcome_to_db, tier_to_db,
     },
 };
 // The WARP row's two types, imported separately from the group above because an attribute on a
@@ -4254,7 +4254,7 @@ fn zapret_record_test(
     let next = u64::try_from(current).unwrap_or_default().saturating_add(1);
     let now = now_ms();
     tx.execute(
-        "UPDATE zapret_strategies SET test_outcome=?1,last_test_at=?2,update_rev=?3,updated_at=?2,test_answered=?5,test_total=?6,test_clear_groups=?7 WHERE id=?4",
+        "UPDATE zapret_strategies SET test_outcome=?1,last_test_at=?2,update_rev=?3,updated_at=?2,test_answered=?5,test_total=?6,test_clear_groups=?7,test_partial_groups=?8 WHERE id=?4",
         params![
             test_outcome_to_db(outcome),
             now,
@@ -4262,7 +4262,8 @@ fn zapret_record_test(
             id.to_string(),
             i64::from(degree.answered),
             i64::from(degree.total),
-            clear_groups_to_db(&degree.clear_groups)
+            group_list_to_db(&degree.clear_groups),
+            group_list_to_db(&degree.partial_groups)
         ],
     )
     .map_err(db_error)?;
@@ -4762,12 +4763,24 @@ mod tests {
     /// A probe degree for a test that does not care which endpoints answered.
     ///
     /// Every recording call has to pass one, so a helper keeps the tests about the *thing under
-    /// test* rather than about §9.4's target set.
+    /// test* rather than about §9.4's target set. It has no partial group, which is what the tests
+    /// that call it are asserting about; `test_degree_partial` is the other half.
     fn test_degree(answered: u32, total: u32, clear: &[&str]) -> ZapretTestDegree {
+        test_degree_partial(answered, total, clear, &[])
+    }
+
+    /// A probe degree that also names the groups which came back only half-way.
+    fn test_degree_partial(
+        answered: u32,
+        total: u32,
+        clear: &[&str],
+        partial: &[&str],
+    ) -> ZapretTestDegree {
         ZapretTestDegree {
             answered,
             total,
             clear_groups: clear.iter().map(|group| (*group).to_owned()).collect(),
+            partial_groups: partial.iter().map(|group| (*group).to_owned()).collect(),
         }
     }
 
@@ -5628,6 +5641,62 @@ mod tests {
             row.last_test_degree.as_ref().map(ZapretTestDegree::ratio),
             Some("0/9".to_owned()),
             "an all-cut run is a measurement and keeps its count"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Both of a degree's group lists survive the round trip, and they stay separate.
+    ///
+    /// This is the end-to-end proof for the second column, and it is a separate test from the one
+    /// above because it is a different failure: that one pins what a *verdict* does to the degree,
+    /// this one pins that the two lists are two columns. A build that wrote the partial list into
+    /// `test_clear_groups` — the shape a single-list implementation would take — would pass every
+    /// in-memory test and turn every partly-answered service into a claim that it works.
+    #[tokio::test]
+    async fn a_partly_answered_service_survives_the_round_trip_in_its_own_column() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-zapret-partial-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let group = db
+            .create_group("Probe".into(), GroupKind::Zapret, None)
+            .await
+            .expect("create zapret group");
+        let spec = test_zapret_spec("partial-groups");
+        let id = spec.id;
+        db.zapret_insert(group.id, spec.clone(), spec.provenance.clone(), vec![])
+            .await
+            .expect("insert");
+
+        db.zapret_record_test(
+            id,
+            TestOutcome::Unreachable,
+            test_degree_partial(8, 9, &["Discord", "Google"], &["YouTube"]),
+        )
+        .await
+        .expect("record test");
+
+        let row = db
+            .zapret_list_summaries(group.id)
+            .await
+            .expect("summaries")
+            .into_iter()
+            .find(|row| row.id == id)
+            .expect("summary");
+        let degree = row.last_test_degree.expect("the degree was recorded");
+        assert_eq!(degree.ratio(), "8/9");
+        assert_eq!(
+            degree.clear_groups,
+            vec!["Discord".to_owned(), "Google".to_owned()],
+            "the whole services keep their own column, in the order they were recorded"
+        );
+        assert_eq!(
+            degree.partial_groups,
+            vec!["YouTube".to_owned()],
+            "and the partly-answered service is in neither the other column nor lost"
         );
 
         drop(db);

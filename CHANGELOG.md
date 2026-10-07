@@ -1,5 +1,73 @@
 # Changelog
 
+## Unreleased — iteration 33
+
+- **A service is reported as whole, partly or absent — and the zapret2 flakiness is the address, not
+  the engine** (`ADR-0093`). The maintainer reported that the zapret2 strategy tests «то открывает
+  ютуб то нет, хотя zapret1 стабильнее», and that YouTube works in the browser on runs where the test
+  says it does not. Both halves are now explained and one of them is fixed.
+
+  - **The measurement.** With TUN off the direct path is a clean control: all seven Discord/YouTube
+    endpoints fail and `www.google.com`/`www.cloudflare.com` answer, so the target set is two controls
+    plus seven discriminating endpoints. Two exits were then held open side by side (`2:general ALT`
+    on `2081`, `1:general ALT12` on `2082`). `redirector.googlevideo.com` is the **only** target that
+    resolves to a **single** address — six distinct answers over eight resolutions — while every other
+    target returns several and a client walks them. One of those six, `64.233.163.198`, is unreachable
+    **with no strategy at all**: `301` in 0.14 s from the host for `74.125.205.198` and
+    `108.177.14.198`, timeout for `64.233.163.198`, and the same three results through *both* exits at
+    the same instant. **There is no zapret1/zapret2 difference on this endpoint.** The interleaved run
+    that looked like one (`z1 = 20/20`, `z2 = 15/20` on `redirector.googlevideo.com`, `12/12` on both
+    for `yt3.ggpht.com`) is explained by the two containers having **separate resolver caches**: each
+    rolls its own dice, so alternating probes does not alternate addresses.
+  - **A longer budget and a retry both fail to rescue it, and that is measured rather than argued.** At
+    a 20 s budget the endpoint still hung the full 20 s while everything else answered in
+    0.10–1.03 s; when it answers it answers in 0.12–0.22 s, so the failures are hard hangs. And because
+    the route is `socks5h` — resolution happens *inside* the exit — `ATTEMPTS_PER_TARGET = 2`
+    re-resolves through the same cache and gets the same dead address. `PROBE_TIMEOUT` is therefore
+    unchanged at 5 s: a larger budget buys nothing and costs four times the sweep.
+  - **`ZapretTestDegree` gains `partial_groups`**, and the badge renders whole services in uppercase
+    and partial ones in lowercase: `8/9 D+G+C y`. A service that answered nothing appears in neither
+    case, and that absence is the signal. Before this, `clear_groups` required **all four** YouTube
+    endpoints, so one endpoint's address lottery decided whether the group was named at all — and a row
+    where YouTube was three-quarters served rendered identically to one where YouTube was entirely cut.
+    Live, through the running exit, four consecutive `2:general ALT` runs now read
+    `groups whole: Discord, Google, Cloudflare · partly: YouTube` with
+    `cut YouTube youtube-video-redirect - 5002ms 0B attempt 2: operation timed out` — the flaky row is
+    legible instead of blank.
+  - **`redirector.googlevideo.com` stays in `MVP_TARGETS`.** A swap to a stable host was measured and
+    works (`yt3.ggpht.com` 12/12 through both exits, `i.ytimg.com` 12/12, `m.youtube.com` 12/12/11/12,
+    `music.youtube.com` 12/12/10/12, `s.ytimg.com` 1/8) and was still rejected: it fixes the symptom
+    for one name, and the next rotating-anycast target added to the set would reintroduce exactly this.
+    The target is upstream's own, is covered by the strategy's YouTube hostlist
+    (`wide-youtube.l.google.com` is in `youtube.txt`), and is blocked on the direct path — so it is a
+    real measurement, and removing it would delete the only probe of the video plane.
+  - **Nothing in the zapret2 pack changes.** ADR-0089 stands: there is no engine defect to patch, and
+    `verify-z2-apply.py` is unchanged at 19/19 exported, 165/165 profiles token-identical, 0
+    substantive differences; `zapret-pack-check` is up to date at 19 strategies, 59 assets, 110275
+    bytes.
+  - **The retry is a wave, and the code says what it is not for.** `probe_all` issues every first
+    attempt before any retry, so a retry is a second sample of a *burst* rather than a repeat of the
+    first sample's conditions — measured, a retry fired into the same burst is the same coin. It is
+    explicitly **not** claimed to rescue the dead-address case, and the doc comment says so.
+  - **Two latent defects in `scripts/verify-static.py` are fixed on the way.** Two invariants
+    hard-coded `CURRENT_SCHEMA_VERSION: i64 = 12` while the comment beside one of them claimed the
+    number was "read from the source rather than restated here". Adding migration `0013` turned both
+    red while telling the reader nothing about them. They now call a new `schema_step_is_current`,
+    which *parses* the constant and asserts it equals the highest registered `MIGRATION_n` **and** that
+    a `.sql` file exists for it — stronger than the literal it replaces, which kept passing when the
+    constant and the registered steps disagreed.
+  - **Schema step `0013`.** `ALTER TABLE zapret_strategies ADD COLUMN test_partial_groups TEXT NOT
+    NULL DEFAULT ''`; `CURRENT_SCHEMA_VERSION` 12 → 13. Rows written before it read as "no partial
+    group", which is the only honest reading — the code that wrote them could not produce one.
+    `clear_groups_to_db`/`clear_groups_from_db` are renamed `group_list_to_db`/`group_list_from_db`,
+    because one encoding now serves two columns and the old name named one of them.
+  - **Checks.** `cargo fmt --all -- --check` clean; `cargo check --workspace --all-targets
+    --all-features --locked` clean and warning-free; `cargo test --workspace --locked --no-fail-fast`
+    **926 passed / 2 failed / 1 ignored** (the two are `neko-platform::identity`'s known sandbox pair —
+    `ps` is refused here); `python3 scripts/verify-static.py` **173 passed / 1 failed** (the known
+    "no generated build caches" check); `verify-z2-apply.py` and `just zapret-pack-check` unchanged and
+    green.
+
 ## Unreleased — iteration 32
 
 - **An `error` is no longer shown as `0/9`, and the zapret2 "regression" it caused is not one**
