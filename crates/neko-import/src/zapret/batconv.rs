@@ -263,6 +263,11 @@ impl<'a> ConvertOptions<'a> {
 pub enum ConvertWarningCode {
     /// A profile's only port is the game-filter placeholder, so it matches no real traffic.
     GameFilterDisabled,
+    /// A knob the profile sets that no op in it reads. The engine accepts it and ignores it, so it
+    /// is passed through unchanged rather than refused — but the user is told, because it usually
+    /// means the profile was assembled by hand and one of the two halves is not doing what it looks
+    /// like it does.
+    UnconsumedKnob,
 }
 
 impl ConvertWarningCode {
@@ -271,6 +276,7 @@ impl ConvertWarningCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::GameFilterDisabled => "game_filter_disabled",
+            Self::UnconsumedKnob => "unconsumed_knob",
         }
     }
 }
@@ -333,13 +339,6 @@ pub enum ConvertError {
         line: usize,
         flag: String,
         detail: String,
-    },
-    #[error("{file}:{line}: {flag} has no consuming op in --dpi-desync={modes}")]
-    UnconsumedKnob {
-        file: String,
-        line: usize,
-        flag: String,
-        modes: String,
     },
     #[error("{file}: profile {profile} has neither --dpi-desync nor --ip-id/--wssize")]
     EmptyProfile { file: String, profile: usize },
@@ -458,43 +457,72 @@ impl InputFormat {
     }
 }
 
-/// Tokenise a `winws` profile file: one argument per line.
+/// Tokenise a `winws` profile file: one argument per line, with the engine's own continuation rule.
 ///
 /// The whole trimmed line is **one token**, and that is the point of this format rather than an
 /// accident of it: a value may contain spaces (`--comment=Russia blacklist TCP wide`) and there is
 /// no quoting to recover them, so splitting on whitespace — which is what the `.bat` lexer has to do
 /// — would corrupt it.
 ///
-/// There is deliberately **no continuation rule**, and that is a measurement rather than an
-/// omission. The vendored corpus contains six lines that look like wrapped values
-/// (`--ipset-exclude-ip=1.1.1.1,` followed by `1.0.0.1,`), and `ZapretGUI`'s own reader
-/// (`src/profile/parser.py`) has no code to rejoin them: an unrecognised line falls through to its
-/// `match` bucket and is handed to the engine as its own argument. They are defects in the corpus,
-/// not a feature of it — and the five presets carrying them are refused here for an independent
-/// reason anyway (`--ipset-exclude-ip` has no IR field). A line that is neither blank, nor a
-/// comment, nor a flag is therefore reported rather than guessed at, which is also what catches
-/// `original_bolvan_v2_badsum_lite.txt`'s `-dpi-desync-fake-tls=` (one leading dash).
+/// # The continuation rule, and why it is here rather than absent
+///
+/// A line that starts with neither `--` nor `-` **continues the previous token's value**:
+///
+/// * `--ipset-exclude-ip=1.1.1.1,` followed by `1.0.0.1,` (and four more) appends, so the value
+///   becomes the comma list the author wrapped — `1.1.1.1,1.0.0.1,212.109.195.93,...`, which is
+///   exactly what `nfqws`' `parse_ip_list` splits. Five `YTDisBystro_31_*` presets ship this shape.
+/// * `--wssize` followed by `1:6` supplies the value the flag was missing, i.e. `--wssize=1:6` —
+///   `parse_ws_scale_factor`'s own spelling. Two `*wssize.txt` presets ship this shape.
+///
+/// This is not a guess about upstream's intent: `winws` reads a profile by joining every line with
+/// a space and word-expanding the result (`config_from_file`, `nfq/nfqws.c`), so an option and its
+/// value already may live on two lines, and the wrapped comma list is one token that was written
+/// across several. Appending without a separator is what makes both read the same way.
+///
+/// A line that starts with a single `-` is a **long option**, canonicalised to `--`: `nfqws` parses
+/// with `getopt_long_only`, which accepts one dash for a long option, and
+/// `original_bolvan_v2_badsum_lite.txt` writes `-dpi-desync-fake-tls=` that way. The engine runs it,
+/// so refusing it here would refuse a profile the engine accepts.
+///
+/// A continuation with no token to continue, or any other shape, is still reported rather than
+/// guessed at.
 fn tokenize_profile(src: &str, options: &ConvertOptions<'_>) -> Result<Vec<Token>, ConvertError> {
     let file = options.source_file;
     let normalised = src.replace("\r\n", "\n").replace('\r', "\n");
-    let mut tokens = Vec::new();
+    let mut tokens: Vec<Token> = Vec::new();
     for (offset, raw) in normalised.split('\n').enumerate() {
         let line = offset + 1;
         let text = raw.trim();
         if text.is_empty() || text.starts_with('#') {
             continue;
         }
-        if !text.starts_with("--") {
+        if let Some(rest) = text.strip_prefix("--") {
+            tokens.push(Token {
+                text: format!("--{rest}"),
+                line,
+            });
+            continue;
+        }
+        if let Some(rest) = text.strip_prefix('-') {
+            // `getopt_long_only`: one dash names the same long option. `rest` cannot be empty or
+            // start with another dash — the two arms above have already taken those shapes.
+            tokens.push(Token {
+                text: format!("--{rest}"),
+                line,
+            });
+            continue;
+        }
+        let Some(previous) = tokens.last_mut() else {
             return Err(ConvertError::NotAFlag {
                 file: file.to_owned(),
                 line,
                 token: text.to_owned(),
             });
+        };
+        if !previous.text.contains('=') {
+            previous.text.push('=');
         }
-        tokens.push(Token {
-            text: text.to_owned(),
-            line,
-        });
+        previous.text.push_str(text);
     }
     if tokens.is_empty() {
         return Err(ConvertError::NoCommandLine {
@@ -1024,8 +1052,11 @@ impl Consumed {
         }
     }
 
-    fn claimed(&self, knob: &'static str) -> bool {
-        self.claimed.contains(&knob)
+    /// Whether `knob` was claimed. Takes the name by `&str` rather than `&'static str` because the
+    /// passthrough path asks about the fake-payload flags, whose names come from the flag table and
+    /// not from a constant here.
+    fn claimed(&self, knob: &str) -> bool {
+        self.claimed.iter().any(|name| *name == knob)
     }
 }
 
@@ -1160,17 +1191,25 @@ fn apply_known_flag(
         }
         "--filter-l3" => profile.l3 = Some(value.to_owned()),
         "--filter-l7" => profile.l7.extend(csv(value)),
-        "--hostlist" => profile
-            .hostlist
-            .push(asset_name(value, flag, token, options)?),
+        "--hostlist" => {
+            let (file_name, domains) = split_hostlist_value(value);
+            profile
+                .hostlist
+                .push(asset_name(&file_name, flag, token, options)?);
+            profile.hostlist_domains.extend(domains);
+        }
         "--hostlist-auto" => {
             let name = asset_name(value, flag, token, options)?;
             profile.raw_assets.push((AssetKind::Hostlist, name.clone()));
             profile.raw_flags.push((flag.to_owned(), name));
         }
-        "--hostlist-exclude" => profile
-            .hostlist_exclude
-            .push(asset_name(value, flag, token, options)?),
+        "--hostlist-exclude" => {
+            let (file_name, domains) = split_hostlist_value(value);
+            profile
+                .hostlist_exclude
+                .push(asset_name(&file_name, flag, token, options)?);
+            profile.hostlist_exclude_domains.extend(domains);
+        }
         "--hostlist-domains" => profile.hostlist_domains.extend(csv(value)),
         "--hostlist-exclude-domains" => profile.hostlist_exclude_domains.extend(csv(value)),
         "--ipset" => profile.ipset.push(asset_name(value, flag, token, options)?),
@@ -1533,6 +1572,7 @@ fn fooling_list(
             "badsum" => Fooling::BadSum,
             "datanoack" => Fooling::DataNoAck,
             "hopbyhop" => Fooling::HopByHop,
+            "hopbyhop2" => Fooling::HopByHop2,
             _ => {
                 return Err(ConvertError::BadValue {
                     file: options.source_file.to_owned(),
@@ -1778,6 +1818,55 @@ fn csv(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// `--hostlist=<file>,<domain>,<domain>` — a merged spelling the corpus ships, split back apart.
+///
+/// `nfqws` reads a `--hostlist` value as **one file name** (`RegisterHostlist`, `tpws/hostlist.c`)
+/// and `--hostlist-domains` as a comma-separated domain list. A value carrying both would make the
+/// engine open a file named after the whole string and — because a hostlist that cannot be loaded is
+/// fatal to `nfqws` — exit instead of running the strategy. Four `YTDisBystro_34_*` presets ship
+/// `--hostlist=lists/discord-updates.txt,stable.dl2.discordapp.net,...`, and the intent is not
+/// ambiguous: the path-shaped token is the file, every other token is a domain.
+///
+/// The value is returned unchanged when the shape does not apply — no comma, no path-shaped token, or
+/// more than one — so an ordinary `--hostlist=list-general.txt` is untouched and a value this rule
+/// cannot read stays exactly what the source said instead of being silently reorganised: the asset
+/// resolver then reports it by name.
+fn split_hostlist_value(value: &str) -> (String, Vec<String>) {
+    if !value.contains(',') {
+        return (value.to_owned(), Vec::new());
+    }
+    let parts = csv(value);
+    let file_index = parts.iter().position(|part| looks_like_list_file(part));
+    let Some(file_index) = file_index else {
+        return (value.to_owned(), Vec::new());
+    };
+    if parts
+        .iter()
+        .filter(|part| looks_like_list_file(part))
+        .count()
+        != 1
+    {
+        return (value.to_owned(), Vec::new());
+    }
+    let file = parts[file_index].clone();
+    let domains = parts
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != file_index)
+        .map(|(_, part)| part.clone())
+        .collect();
+    (file, domains)
+}
+
+/// Whether a comma-separated `--hostlist` token names a list file rather than a domain.
+fn looks_like_list_file(token: &str) -> bool {
+    token.contains('/')
+        || token.contains('\\')
+        || token.ends_with(".txt")
+        || token.ends_with(".gz")
+        || token.ends_with(".list")
+}
+
 // ---------------------------------------------------------------------------------------------
 // Asset resolution
 // ---------------------------------------------------------------------------------------------
@@ -1940,9 +2029,23 @@ fn build_profile(
             profile: index,
         });
     }
-    check_consumed(file, flags, &consumed)?;
 
     let mut warnings = Vec::new();
+    let modes = flags.modes_text();
+    for (flag, value) in unconsumed_knobs(flags, &consumed) {
+        warnings.push(ConvertWarning {
+            code: ConvertWarningCode::UnconsumedKnob,
+            message: format!(
+                "{flag} is not read by any op in --dpi-desync={modes}; the engine accepts and \
+                 ignores it, so it is passed through unchanged"
+            ),
+            line: flags.line,
+        });
+        ops.push(Technique::Unknown {
+            key: flag.trim_start_matches('-').to_owned(),
+            value,
+        });
+    }
     if let Some(warning) = game_filter_warning(flags, &filter) {
         warnings.push(warning);
     }
@@ -2159,46 +2262,104 @@ fn project_seqovl_pattern(
     }
 }
 
-/// Refuse to drop a knob that no op in this profile reads.
-fn check_consumed(
-    file: &str,
-    flags: &ProfileFlags,
-    consumed: &Consumed,
-) -> Result<(), ConvertError> {
-    let modes = flags.modes_text();
-    let mut set: Vec<(&'static str, bool)> = vec![
-        (Consumed::REPEATS, flags.repeats.is_some()),
-        (Consumed::FOOLING, !flags.fooling.is_empty()),
-        (Consumed::ANY_PROTOCOL, flags.any_protocol),
-        (Consumed::BADSEQ, flags.badseq_increment.is_some()),
-        (Consumed::TLS_MOD, flags.tls_mod.is_some()),
-        (Consumed::FAKED_PATTERN, flags.faked_pattern.is_some()),
-        (Consumed::SPLIT_POS, !flags.split_pos.is_empty()),
-        (Consumed::SEQOVL, flags.seqovl.is_some()),
-        (Consumed::SEQOVL_PATTERN, flags.seqovl_pattern.is_some()),
-        (Consumed::HOST_MOD, flags.host_mod.is_some()),
-        (Consumed::DUP_REPEATS, flags.dup_repeats.is_some()),
-        (Consumed::DUP_CUTOFF, flags.dup_cutoff.is_some()),
-        (Consumed::DUP_FOOLING, !flags.dup_fooling.is_empty()),
+/// Every knob this profile sets that no op in it reads, as `(flag, value)`.
+///
+/// # Why this is passed through instead of refused
+///
+/// The engine accepts all of them. `nfqws` parses the whole profile before anything looks at which
+/// op reads which knob, so `--dpi-desync=multisplit --dpi-desync-fooling=badseq` runs — with the
+/// fooling set and never used. Refusing such a profile made this converter stricter than the engine
+/// it targets and dropped eight vendored presets the container can run; dropping the knob silently,
+/// which is the failure the old strictness existed to prevent, is still wrong. Passing it through
+/// solves both: nothing is lost, the warning says the knob does nothing here, and the emitted argv
+/// is identical to upstream's own.
+///
+/// The value is rendered back from the typed field, in the spelling the engines read: `!` for a
+/// built-in blob (`nfqws.c` `IDX_DPI_DESYNC_FAKE_TLS`), the comma list for fooling and split
+/// positions, the asset name for a file blob — which is what the argv backend emits for those ops
+/// too, so the passthrough cannot drift from the typed path.
+fn unconsumed_knobs(flags: &ProfileFlags, consumed: &Consumed) -> Vec<(String, String)> {
+    let mut candidates: Vec<(String, Option<String>)> = vec![
+        (
+            Consumed::REPEATS.to_owned(),
+            flags.repeats.map(|value| value.to_string()),
+        ),
+        (Consumed::FOOLING.to_owned(), render_fooling(&flags.fooling)),
+        (
+            Consumed::ANY_PROTOCOL.to_owned(),
+            flags.any_protocol.then(|| "1".to_owned()),
+        ),
+        (
+            Consumed::BADSEQ.to_owned(),
+            flags.badseq_increment.map(|value| value.to_string()),
+        ),
+        (Consumed::TLS_MOD.to_owned(), flags.tls_mod.clone()),
+        (
+            Consumed::FAKED_PATTERN.to_owned(),
+            flags.faked_pattern.clone(),
+        ),
+        (
+            Consumed::SPLIT_POS.to_owned(),
+            (!flags.split_pos.is_empty()).then(|| flags.split_pos.join(",")),
+        ),
+        (
+            Consumed::SEQOVL.to_owned(),
+            flags.seqovl.map(|value| value.to_string()),
+        ),
+        (
+            Consumed::SEQOVL_PATTERN.to_owned(),
+            flags.seqovl_pattern.clone(),
+        ),
+        (Consumed::HOST_MOD.to_owned(), flags.host_mod.clone()),
+        (
+            Consumed::DUP_REPEATS.to_owned(),
+            flags.dup_repeats.map(|value| value.to_string()),
+        ),
+        (Consumed::DUP_CUTOFF.to_owned(), flags.dup_cutoff.clone()),
+        (
+            Consumed::DUP_FOOLING.to_owned(),
+            render_fooling(&flags.dup_fooling),
+        ),
     ];
-    set.extend(
+    candidates.extend(
         flags
             .fakes
             .kinds()
-            .map(|(flag, values)| (flag, !values.is_empty())),
+            .map(|(flag, values)| (flag.to_owned(), render_blobs(values))),
     );
-    if let Some((flag, _)) = set
+    candidates
         .into_iter()
-        .find(|(flag, present)| *present && !consumed.claimed(flag))
-    {
-        return Err(ConvertError::UnconsumedKnob {
-            file: file.to_owned(),
-            line: flags.line,
-            flag: flag.to_owned(),
-            modes,
-        });
-    }
-    Ok(())
+        .filter_map(|(flag, value)| {
+            let value = value?;
+            (!consumed.claimed(&flag)).then_some((flag, value))
+        })
+        .collect()
+}
+
+/// A non-empty fooling list as the engine's comma-separated spelling.
+fn render_fooling(fooling: &[Fooling]) -> Option<String> {
+    (!fooling.is_empty()).then(|| {
+        fooling
+            .iter()
+            .map(|value| value.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    })
+}
+
+/// Non-empty fake-payload values as the engine's spelling: `!`, literal bytes or an asset name.
+fn render_blobs(values: &[BlobRef]) -> Option<String> {
+    (!values.is_empty()).then(|| {
+        values
+            .iter()
+            .map(|value| match value {
+                BlobRef::BuiltIn => "!".to_owned(),
+                BlobRef::Literal(bytes) => bytes.clone(),
+                BlobRef::File(name) => name.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    })
 }
 
 /// A note when a profile exists only to serve a switched-off game filter.
@@ -2279,8 +2440,9 @@ fn slug(source_file: &str) -> String {
 mod tests {
     use super::*;
     use crate::zapret::test_support::{
-        all_bat_fixtures, all_profile_fixtures, convert_fixture, convert_profile_fixture,
-        fixture_assets, golden_assets, profile_supplier, upstream_name,
+        all_bat_fixtures, all_corpus_profiles, all_profile_fixtures, convert_corpus_profile,
+        convert_fixture, convert_profile_fixture, fixture_assets, golden_assets, profile_supplier,
+        upstream_name,
     };
 
     #[test]
@@ -2424,15 +2586,130 @@ mod tests {
     }
 
     #[test]
-    fn a_line_that_is_not_a_flag_is_reported_rather_than_guessed_at() {
-        // The corpus has both shapes of this defect: a wrapped `--ipset-exclude-ip` value whose
-        // continuation lines start with a digit, and a one-dash typo. Neither is a continuation
-        // rule — `ZapretGUI`'s own reader has none — so both are errors here.
-        let error = inline_profile("--wf-tcp=443\n1.0.0.1,\n").expect_err("not a flag");
+    fn a_continuation_with_no_token_to_continue_is_reported_rather_than_guessed_at() {
+        // The rule is "a line that is neither a comment, nor a flag, nor the continuation of one".
+        // A file that *opens* with a bare value has nothing to continue, so it is still an error
+        // rather than a value invented for a flag that is not there.
+        let error = inline_profile("1.0.0.1,\n--wf-tcp=443\n").expect_err("not a flag");
         assert!(matches!(error, ConvertError::NotAFlag { .. }), "{error:?}");
-        let error =
-            inline_profile("--wf-tcp=443\n-dpi-desync-fake-tls=x.bin\n").expect_err("not a flag");
-        assert!(matches!(error, ConvertError::NotAFlag { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn a_wrapped_value_is_rejoined_and_a_one_dash_flag_is_canonicalised() {
+        // Both shapes are in the vendored ZapretGUI corpus, and both are things the engine runs:
+        // `winws` reads a profile by joining its lines and word-expanding the result
+        // (`config_from_file`), and it parses with `getopt_long_only`, where one dash names the same
+        // long option. Reading them as errors made this converter stricter than the engine.
+        let wrapped = inline_profile(
+            "--wf-tcp=443\n--filter-tcp=443\n--dpi-desync=fake\n\
+             --ipset-exclude-ip=1.1.1.1,\n1.0.0.1,\n212.109.195.93\n",
+        )
+        .expect("the wrapped list is one value");
+        assert!(
+            wrapped.spec.profiles[0].ops.iter().any(|op| matches!(
+                op,
+                Technique::Unknown { key, value }
+                    if key == "ipset-exclude-ip"
+                        && value == "1.1.1.1,1.0.0.1,212.109.195.93"
+            )),
+            "{:?}",
+            wrapped.spec.profiles[0].ops
+        );
+
+        // `--wssize` with its value on the next line: the flag had none, so the line supplies it.
+        let wssize =
+            inline_profile("--wf-tcp=443\n--filter-tcp=443\n--dpi-desync=fake\n--wssize\n1:6\n")
+                .expect("the value is on the next line");
+        assert!(
+            wssize.spec.profiles[0].ops.iter().any(|op| matches!(
+                op,
+                Technique::WsSize {
+                    size: 1,
+                    shift: Some(6)
+                }
+            )),
+            "{:?}",
+            wssize.spec.profiles[0].ops
+        );
+
+        let one_dash = inline_profile(
+            "--wf-tcp=443\n--filter-tcp=443\n--dpi-desync=fake\n-dpi-desync-repeats=6\n",
+        )
+        .expect("getopt_long_only accepts one dash");
+        assert!(
+            one_dash.spec.profiles[0].ops.iter().any(|op| matches!(
+                op,
+                Technique::Fake {
+                    repeats: Some(6),
+                    ..
+                }
+            )),
+            "{:?}",
+            one_dash.spec.profiles[0].ops
+        );
+    }
+
+    #[test]
+    fn a_hostlist_value_carrying_inline_domains_is_split_back_apart() {
+        // `--hostlist=lists/discord-updates.txt,a.com,b.org` cannot work as one value: `nfqws` opens
+        // a `--hostlist` value as a single file and a failed load is fatal, so the strategy would
+        // not start at all. The path-shaped token stays the hostlist asset and the rest become the
+        // `--hostlist-domains` list the engine already speaks — which is what the four
+        // `YTDisBystro_34_*` presets that ship this shape mean.
+        let converted = inline_profile(
+            "--wf-tcp=443\n--filter-tcp=443\n--hostlist=lists/discord-updates.txt,a.com,b.org\n\
+             --dpi-desync=fake\n",
+        )
+        .expect("converts");
+        let filter = &converted.spec.profiles[0].filter;
+        assert_eq!(filter.hostlist.len(), 1);
+        assert_eq!(filter.hostlist[0].name, "discord-updates.txt");
+        assert_eq!(
+            filter.hostlist_domains,
+            vec!["a.com".to_owned(), "b.org".to_owned()]
+        );
+
+        // An ordinary single-file value is untouched, and a value with no path-shaped token is left
+        // exactly as written for the asset resolver to report by name.
+        let single = inline_profile(
+            "--wf-tcp=443\n--filter-tcp=443\n--hostlist=lists/discord-updates.txt\n\
+             --dpi-desync=fake\n",
+        )
+        .expect("converts");
+        assert_eq!(
+            single.spec.profiles[0].filter.hostlist[0].name,
+            "discord-updates.txt"
+        );
+        assert!(single.spec.profiles[0].filter.hostlist_domains.is_empty());
+    }
+
+    /// The property the install pipeline depends on: every file the pipeline walks converts.
+    ///
+    /// `import-suppliers` installs what converts and reports the rest, so a file that stops
+    /// converting is a strategy that quietly disappears from a user's catalog. Fourteen files were
+    /// rejected when this rule was written and each had a reason the engine does not share; this test
+    /// is what keeps the number at zero without anyone reading the log.
+    #[test]
+    fn the_whole_installer_corpus_converts() {
+        let names = all_corpus_profiles();
+        assert_eq!(
+            names.len(),
+            149,
+            "the vendored winws1 corpus changed size; update this and the report"
+        );
+        let mut failures: Vec<String> = Vec::new();
+        for name in &names {
+            if let Err(error) = convert_corpus_profile(name) {
+                failures.push(format!("{name}: {error}"));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} of {} corpus files did not convert:\n{}",
+            failures.len(),
+            names.len(),
+            failures.join("\n")
+        );
     }
 
     #[test]
@@ -2502,16 +2779,30 @@ mod tests {
     }
 
     #[test]
-    fn a_duplicate_knob_without_the_count_that_enables_it_is_reported() {
+    fn a_duplicate_knob_without_the_count_that_enables_it_is_passed_through_with_a_warning() {
         // `--dup-fooling` with no `--dup` fools nothing: the engine has no copies to apply it to.
-        // This is the same "unconsumed knob" class as `--dpi-desync-fake-tls` beside a `multisplit`.
-        let error = inline_profile(
+        // It is the same "unconsumed knob" class as `--dpi-desync-fake-tls` beside a `multisplit`,
+        // and it is passed through for the same reason — the engine accepts it, so refusing the
+        // profile would refuse something the container can run.
+        let converted = inline_profile(
             "--wf-tcp=443\n--filter-tcp=443\n--dpi-desync=multisplit\n--dup-fooling=md5sig\n",
         )
-        .expect_err("fooling with no duplicates");
+        .expect("the engine accepts dup-fooling with no dup");
         assert!(
-            matches!(error, ConvertError::UnconsumedKnob { .. }),
-            "{error:?}"
+            converted.warnings.iter().any(|warning| {
+                warning.code == ConvertWarningCode::UnconsumedKnob
+                    && warning.message.contains("--dup-fooling")
+            }),
+            "{:?}",
+            converted.warnings
+        );
+        assert!(
+            converted.spec.profiles[0].ops.iter().any(|op| matches!(
+                op,
+                Technique::Unknown { key, value } if key == "dup-fooling" && value == "md5sig"
+            )),
+            "{:?}",
+            converted.spec.profiles[0].ops
         );
     }
 
@@ -3029,23 +3320,50 @@ mod tests {
         assert!(matches!(error, ConvertError::Unrepresentable { flag, .. } if flag == "--skip"));
     }
 
-    /// The upstream rule, and the one that catches a mismatched profile: a representable knob whose
-    /// profile has no op that reads it is refused rather than dropped.
+    /// The upstream rule, kept as a warning: a representable knob whose profile has no op that reads
+    /// it is passed through unchanged and reported, rather than dropped silently or refused.
+    ///
+    /// Refusing was this converter being stricter than the engine it targets — `nfqws` parses the
+    /// whole profile before anything asks which op reads which knob — and it cost eight vendored
+    /// presets the container can run.
     #[test]
-    fn a_knob_with_no_consuming_op_is_refused() {
-        let error = inline(
+    fn a_knob_with_no_consuming_op_is_passed_through_with_a_warning() {
+        let converted = inline(
             "--wf-tcp=443 --filter-tcp=443 --dpi-desync=multisplit --dpi-desync-fake-tls=stun2.bin",
         )
-        .expect_err("multisplit cannot consume a fake blob");
-        let ConvertError::UnconsumedKnob { flag, modes, .. } = &error else {
-            panic!("expected UnconsumedKnob, got {error:?}");
-        };
-        assert_eq!(flag, "--dpi-desync-fake-tls");
-        assert_eq!(modes, "multisplit");
+        .expect("the engine accepts a blob the mode does not read");
+        assert!(
+            converted.warnings.iter().any(|warning| {
+                warning.code == ConvertWarningCode::UnconsumedKnob
+                    && warning.message.contains("--dpi-desync-fake-tls")
+                    && warning.message.contains("multisplit")
+            }),
+            "{:?}",
+            converted.warnings
+        );
+        assert!(
+            converted.spec.profiles[0].ops.iter().any(|op| matches!(
+                op,
+                Technique::Unknown { key, value }
+                    if key == "dpi-desync-fake-tls" && value == "stun2.bin"
+            )),
+            "{:?}",
+            converted.spec.profiles[0].ops
+        );
 
-        // The same knob on a profile that *does* read it is fine.
-        inline("--wf-tcp=443 --filter-tcp=443 --dpi-desync=fake --dpi-desync-fake-tls=stun2.bin")
-            .expect("fake consumes the blob");
+        // The same knob on a profile that *does* read it stays a typed op and warns about nothing.
+        let typed = inline(
+            "--wf-tcp=443 --filter-tcp=443 --dpi-desync=fake --dpi-desync-fake-tls=stun2.bin",
+        )
+        .expect("fake consumes the blob");
+        assert!(
+            typed
+                .warnings
+                .iter()
+                .all(|warning| warning.code != ConvertWarningCode::UnconsumedKnob),
+            "{:?}",
+            typed.warnings
+        );
     }
 
     #[test]

@@ -111,11 +111,34 @@ diagnostic can name the actual field the IR lacks. All 15 entries:
 | `--hostlist-auto` | the IR has no auto-hostlist field |
 | `--skip` | see §3.5 |
 
-A further strictness rule catches a *mismatched* profile rather than an unrepresentable flag: a knob whose
-value is representable but which no op in that profile reads is refused as `UnconsumedKnob` instead of
-being dropped. `a_knob_with_no_consuming_op_is_refused` pins the case that matters —
-`--dpi-desync=multisplit` cannot read `--dpi-desync-fake-tls`, so the profile is rejected rather than
-silently losing the blob.
+A further rule catches a *mismatched* profile rather than an unrepresentable flag: a knob whose value
+is representable but which no op in that profile reads is **passed through to the engine** as the raw
+option it is, and the conversion carries an `unconsumed_knob` warning naming the knob and the modes
+that do not read it. `a_knob_with_no_consuming_op_is_passed_through_with_a_warning` pins the case that
+matters — `--dpi-desync=multisplit` does not read `--dpi-desync-fake-tls`, so the blob is emitted as
+`--dpi-desync-fake-tls=<name>` exactly as upstream writes it and the user is told it does nothing here.
+
+> **Changed by `ADR-0091` (iteration 31, finishing pass).** This was a refusal, on the reading that
+> the profile was defective. It is not: `nfqws` parses the whole profile before anything asks which
+> op reads which knob, so all eight vendored presets in this class **run**, and refusing them made the
+> converter stricter than the only component that decides what executes. The rule's purpose — a knob
+> must not be *dropped* — is satisfied by passing it through, which is also the one alternative that
+> keeps the emitted argv identical to upstream's.
+
+## 3.3.1 Reading a profile the way `nfqws` reads it (`ADR-0091`)
+
+`tokenize_profile` follows the engine's own reading rather than a line-based intuition:
+
+- a line that starts with `--` is a flag; one that starts with a single `-` is the same long option
+  canonicalised (`getopt_long_only`), which is what `original_bolvan_v2_badsum_lite.txt` writes;
+- a line that starts with neither **continues the previous token's value** — appended after `=` when
+  the token already had one (`--ipset-exclude-ip=1.1.1.1,` + `1.0.0.1,` is the comma list
+  `parse_ip_list` splits), or supplying it when it did not (`--wssize` + `1:6` → `--wssize=1:6`). This
+  is `config_from_file`, which joins every line with a space before word-expanding it;
+- `--hostlist=<file>,<domains>` — a value `nfqws` would open as one file name and fail on, fatally —
+  is split into the hostlist asset plus `--hostlist-domains`;
+- a continuation with no token to continue is still reported, so the rule cannot turn a stray line
+  into an invented value.
 
 ### 3.4 `FakePayload`: the IR gap Z1 had to close
 

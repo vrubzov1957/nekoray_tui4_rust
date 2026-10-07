@@ -86,6 +86,15 @@ pub(crate) enum ZapretAction {
         /// `ZapretGUI` ships presets it wrote beside ones it republished from bol-van.
         #[arg(long)]
         supplier: Option<String>,
+        /// Supplier for the files whose name starts with `PREFIX`, as `PREFIX=SUPPLIER`. Repeatable,
+        /// first match winning, and only meaningful for a directory.
+        ///
+        /// A corpus can hold two authors in one flat folder: `ZapretGUI` ships its complete
+        /// `winws1_builtin` corpus beside its republication of bol-van's presets, so importing it in
+        /// one pass needs `--supplier-prefix original_bolvan=bolvan`. Without it the alternative is
+        /// one `import` per file, which is 149 processes for one corpus.
+        #[arg(long = "supplier-prefix", value_name = "PREFIX=SUPPLIER")]
+        supplier_prefix: Vec<String>,
         /// Extra directory to search for the assets a `.bat` references. Repeatable, and searched
         /// after the `.bat`'s own directory and its `lists/`/`bin/` subdirectories.
         ///
@@ -239,6 +248,7 @@ pub(crate) async fn run(
             group,
             tag,
             supplier,
+            supplier_prefix,
             assets,
         } => {
             import(
@@ -250,6 +260,7 @@ pub(crate) async fn run(
                     group,
                     tag,
                     supplier,
+                    supplier_prefix,
                     assets,
                 },
             )
@@ -1041,7 +1052,43 @@ struct ImportOptions {
     group: Option<String>,
     tag: Option<String>,
     supplier: Option<String>,
+    supplier_prefix: Vec<String>,
     assets: Vec<PathBuf>,
+}
+
+/// Refuse a supplier rule where there is only one strategy for it to select between.
+///
+/// `--supplier` already names that strategy's supplier, so a rule here could only be ignored; and an
+/// ignored rule is a mislabelling nobody sees. `--name` is refused for a directory for the same
+/// reason.
+fn refuse_supplier_prefix_on_one_strategy(prefixes: &[String], what: &str) -> Result<()> {
+    if prefixes.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "--supplier-prefix picks between the files of a directory, but {what} is one strategy; \
+         pass --supplier instead"
+    )
+}
+
+/// `PREFIX=SUPPLIER` as passed on the command line, split once at the first `=`.
+///
+/// Refused with the offending value named rather than skipped: a typo in a supplier rule would
+/// otherwise silently leave the corpus labelled with the fallback supplier, which is exactly the
+/// mislabelling `--supplier-prefix` exists to prevent.
+fn parse_supplier_prefixes(values: &[String]) -> Result<Vec<(String, String)>> {
+    values
+        .iter()
+        .map(|value| {
+            value
+                .split_once('=')
+                .filter(|(prefix, supplier)| !prefix.is_empty() && !supplier.is_empty())
+                .map(|(prefix, supplier)| (prefix.to_owned(), supplier.to_owned()))
+                .with_context(|| {
+                    format!("--supplier-prefix expects PREFIX=SUPPLIER, got {value:?}")
+                })
+        })
+        .collect()
 }
 
 async fn import(
@@ -1055,6 +1102,7 @@ async fn import(
         group,
         tag,
         supplier,
+        supplier_prefix,
         assets,
     } = options;
     // No owner lock and no runtime, on purpose. Importing writes the database and the asset catalog
@@ -1065,6 +1113,7 @@ async fn import(
     // writes without the lock for the same reason.
     let mut service = read_only(paths, base_port)?;
     if source == "-" {
+        refuse_supplier_prefix_on_one_strategy(&supplier_prefix, "standard input")?;
         let mut buffer = String::new();
         std::io::stdin()
             .read_to_string(&mut buffer)
@@ -1100,6 +1149,7 @@ async fn import(
             upstream_tag: tag,
             extra_asset_dirs: assets,
             source: supplier,
+            source_prefixes: parse_supplier_prefixes(&supplier_prefix)?,
         };
         let batch = service
             .import_directory(&path, &defaults)
@@ -1115,6 +1165,7 @@ async fn import(
         return Ok(());
     }
 
+    refuse_supplier_prefix_on_one_strategy(&supplier_prefix, &path.display().to_string())?;
     let text =
         std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     let mut request = ZapretImportRequest::from_path(&path, text);

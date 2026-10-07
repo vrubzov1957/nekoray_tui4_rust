@@ -302,6 +302,30 @@ pub struct ZapretImportDefaults {
     pub extra_asset_dirs: Vec<PathBuf>,
     /// Supplier recorded in every display name, as in [`ZapretImportRequest::source`].
     pub source: Option<String>,
+    /// Per-file supplier overrides, as `(file-name prefix, supplier)`, first match winning.
+    ///
+    /// This exists because a corpus can hold two authors in one directory. `ZapretGUI` publishes
+    /// the complete `winws1_builtin` corpus in one flat folder, and nine of its 149 files are its
+    /// **republication** of bol-van's own presets (`original_bolvan*`, ADR-0081). A batch that could
+    /// only name one supplier would either label bol-van's recipes as `ZapretGUI`'s or force the
+    /// caller back to one import per file — and one process per file is what made a 149-file import
+    /// look like a hang rather than a job.
+    ///
+    /// The prefix is matched against the file name, not the path, so the rule survives the corpus
+    /// being walked from a different directory.
+    pub source_prefixes: Vec<(String, String)>,
+}
+
+impl ZapretImportDefaults {
+    /// The supplier for one file: the first matching prefix rule, else [`Self::source`].
+    #[must_use]
+    pub fn supplier_for(&self, file_name: &str) -> Option<String> {
+        self.source_prefixes
+            .iter()
+            .find(|(prefix, _)| file_name.starts_with(prefix.as_str()))
+            .map(|(_, supplier)| supplier.clone())
+            .or_else(|| self.source.clone())
+    }
 }
 
 /// One file a batch import refused, and why.
@@ -866,6 +890,10 @@ impl ZapretService {
     /// Both z1 formats are accepted in one pass: `.bat` files and `.txt` profiles are classified per
     /// file by [`provenance_of`], so pointing at a directory holding both imports both.
     ///
+    /// The supplier is per file (`--supplier` plus any `--supplier-prefix` rules), because one
+    /// directory can hold two authors and a batch that could name only one would either mislabel a
+    /// republished preset or force the caller back to one process per file.
+    ///
     /// Files are read in a stable order (by name) so a report can be compared between runs. A file
     /// that fails is recorded and the batch continues.
     ///
@@ -910,7 +938,8 @@ impl ZapretService {
             request
                 .extra_asset_dirs
                 .clone_from(&defaults.extra_asset_dirs);
-            request.source.clone_from(&defaults.source);
+            let source_file = request.source_file.clone();
+            request.source = defaults.supplier_for(&source_file);
             match self.import(&request).await {
                 Ok(outcome) => imported.push(outcome),
                 Err(error) => failed.push(ZapretBatchFailure {

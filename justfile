@@ -261,10 +261,12 @@ zapret-ctr-import home="package":
     NEKOTUI_CTR_HOME={{home}} {{ctr}} import-suppliers
     NEKOTUI_CTR_HOME={{home}} {{ctr}} pack-install-zapretgui
 
-# Convert the **other suppliers'** z1 corpora into a home, and nothing else.
+# Convert the **other suppliers'** z1 corpus into a home, and nothing else.
 #
-# The third step of `zapret-ctr-import`, on its own: it walks `fixtures/zapret/profile/<supplier>/`
-# and imports each directory under its own name. Separate because it has to run *after*
+# The third step of `zapret-ctr-import`, on its own: it imports the complete raw `winws1` corpus
+# (`fixtures/zapret/corpus/winws1/`, 149 profiles) in **one batch**, with `--supplier-prefix` giving
+# the nine `original_bolvan*` files their own supplier. Given an explicit directory instead, it falls
+# back to importing that directory under its own name. Separate because it has to run *after*
 # `pack-install` for the catalog's order to be Flowseal-first (ADR-0090). Needs no engine and no
 # image — importing writes a database and a catalog and never starts a runtime.
 zapret-ctr-import-suppliers home="package":

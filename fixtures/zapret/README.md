@@ -225,8 +225,8 @@ the reference. `neko-import::zapret::test_support` supplies them as empty blobs,
 ## `profile/` — focused nfqws1 fixtures from the ZapretGUI installer
 
 Two focused presets, in the **second** z1 input format, grouped into one directory per supplier. The
-complete 149-file installer corpus is in `corpus/winws1/` below and is also attempted by the production
-`import-suppliers` command.
+complete 149-file installer corpus is in `corpus/winws1/` below and is imported by the production
+`import-suppliers` command in one batch.
 
 `batconv`'s original lexer reads Flowseal `.bat` files — a Windows command line with quotes, `^`
 continuations and `%VAR%` expansion. ZapretGUI ships its nfqws1 strategies as plain `.txt` profiles
@@ -246,8 +246,11 @@ A profile carries no supplier field, and a naming convention would not survive a
 directory name is the statement and `import` is told what it is (`--supplier`). This is the same
 convention the z2 pack uses (`FixturePresets::read_preset`), and `test_support::profile_supplier`
 panics on an unknown directory rather than defaulting, so a new supplier cannot arrive silently.
-`scripts/zapret-ctr.sh import-suppliers` walks these directories and imports each under its own name —
-after `pack-install`, so that Flowseal's z1 and z2 both come first in the catalog (ADR-0090).
+`scripts/zapret-ctr.sh import-suppliers` imports the **raw corpus** by default and falls back to these
+directories when given one explicitly; either way it runs after `pack-install`, so that Flowseal's z1
+and z2 both come first in the catalog (ADR-0090). A mixed directory is handled in a single batch:
+`--supplier` is the fallback and `--supplier-prefix PREFIX=SUPPLIER` decides per file, which is how the
+nine `original_bolvan*` files of the flat installer corpus keep the `[bolvan]` bracket (ADR-0091).
 
 ### What the gate funnel actually yielded
 
@@ -269,12 +272,14 @@ Note what the presets' own `# Description:` header says: `Imported from bat/disc
 These are not hand-authored profiles — ZapretGUI produced them by converting a `.bat` of the same name,
 which is why the two formats share a vocabulary at all.
 
-There is **no continuation rule** in this format, and that is a finding rather than an omission:
-ZapretGUI's own `src/profile/parser.py` (`_parse_profile`) keeps every unrecognised line as its own
-segment. The six apparent continuation lines in the corpus — the `--ipset-exclude-ip=1.1.1.1,` block in
-the five `YTDisBystro_31_*` presets, and `--wssize` / `1:6` in two `md5sigpadencapwssize` presets — are
-therefore **corpus defects**, not a feature. A line that is not a flag is reported by name instead of
-being guessed at, which also catches the genuine one-dash typo in `original_bolvan_v2_badsum_lite.txt`.
+The format has a **continuation rule**, and it is the engine's rather than ours: `nfqws` reads a
+profile by joining every line with a space and word-expanding the result (`config_from_file`,
+`nfq/nfqws.c`), so a value written across lines is one argument list and an option may take its value
+from the next line. Nine corpus files use that shape — the `--ipset-exclude-ip=1.1.1.1,` block in the
+five `YTDisBystro_31_*` presets, and `--wssize` / `1:6` in the two `*wssize` presets — and the reader
+rejoins them. A line that starts with one dash is the same long option (`getopt_long_only`), which is
+what `original_bolvan_v2_badsum_lite.txt`'s `-dpi-desync-fake-tls=` is; and a line that continues
+nothing is still reported by name rather than guessed at. See `ADR-0091`.
 
 | File | Preset name | sha256 | Bytes |
 |---|---|---|---|
@@ -292,15 +297,17 @@ IR gates. `scripts/zapret-vendor-copy.py` copies the complete non-Windows corpus
 | payloads | `bin/` — 94 files / 380 KB | `fixtures/zapret/assets/` and `fixtures/zapret2/assets/bin/` | copied; `.exe`, `.dll`, `.sys`, `.py` skipped as Windows/tooling files |
 | lists | `lists/base/` — 127 files / 2.7 MB | `fixtures/zapret/assets/` and `fixtures/zapret2/assets/lists/` | copied; `lists/user/` is empty and remains user-owned |
 | Lua | `lua/` — 27 files / 728 KB | `fixtures/zapret2/lua/` | copied wholesale for future G2/Lua-index work |
-| z1 source corpus | `presets/winws1_builtin/` — 149 profiles | `fixtures/zapret/corpus/winws1/` | all 149 are attempted by `import-suppliers`; 127 convert now, 22 are explicitly rejected |
+| z1 source corpus | `presets/winws1_builtin/` — 149 profiles | `fixtures/zapret/corpus/winws1/` | all 149 are attempted by `import-suppliers` **in one batch**, and all 149 convert (`ADR-0091`) |
 | z2 source corpus | `presets/winws2_builtin/` — 107 profiles | `fixtures/zapret/corpus/winws2/` | all 107 are gate-scanned; 21 build, with 19 Flowseal pack rows + 2 ZapretGUI pack rows installed |
 
 This distinction is deliberate: copying a preset file is not the same as claiming its flags are
 representable in our IR, its assets resolve, its capture window is safe, or its recipe works through
-our tunnel. `scripts/zapret-vendor-candidates.py` is the gate funnel; `import-suppliers` attempts all
-149 z1 files and reports the 22 that still cannot be represented; `pack-install` installs Flowseal's
-z2 pack and `pack-install-zapretgui` installs the separate two-entry ZapretGUI z2 pack. The raw corpus
-is retained so a future IR/Lua change can be re-evaluated without re-extracting an installer.
+our tunnel. `scripts/zapret-vendor-candidates.py` is the gate funnel that answers *what is worth
+recommending*; `import-suppliers` converts all 149 z1 files in one batch and installs every one of
+them, because a file that converts is a strategy the container can run — a different question from
+whether it should be a default. `pack-install` installs Flowseal's z2 pack and
+`pack-install-zapretgui` installs the separate two-entry ZapretGUI z2 pack. The raw corpus is retained
+so a future IR/Lua change can be re-evaluated without re-extracting an installer.
 
 The copy script is conflict-safe: an existing same-name file is skipped only when byte-identical; a
 different digest is reported and the repository copy is kept. Eleven collisions were measured between

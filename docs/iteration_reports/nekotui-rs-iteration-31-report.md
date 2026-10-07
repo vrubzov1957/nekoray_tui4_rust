@@ -1,7 +1,15 @@
 # nekotui-rs — iteration 31 report (complete ZapretGUI vendoring, supplier pipeline, production reinstall)
 
-**Status: implementation and installation pipeline complete; tunnel measurement remains the explicit
-ADR-0089 gate before any new recipe is promoted as a shipped/default strategy.**
+**Status: implementation and installation pipeline complete; the complete z1 corpus now installs,
+and tunnel measurement remains the explicit ADR-0089 gate before any new recipe is promoted as a
+shipped/default strategy.**
+
+> **Finishing pass (added after the maintainer ran the pipeline).** The installation below was
+> correct about *what was in the repository* and wrong about *what reaches the catalog*: 22 of the
+> 149 z1 corpus files were refused, and `import-suppliers` imported the corpus one file per process,
+> which measures minutes and reads as a hang. Both are fixed — the corpus now imports **149 of 149 in
+> one process**, in seconds — and the rules that caused the refusals are recorded in **ADR-0091**.
+> See §9 for the pass itself and §7 for the re-run checks.
 
 This report answers the maintainer's three concrete questions:
 
@@ -306,4 +314,124 @@ NEKOTUI_CTR_HOME=package sh scripts/zapret-ctr.sh nekotui zapret test '1:discord
 ```
 
 The result of those sweeps determines whether these two rows remain merely available choices or become
-recommended service recipes. Iteration 31 is not committed yet.
+recommended service recipes.
+
+---
+
+## 9. Finishing pass — the corpus installs, in one process
+
+§3 and §5 above were written from the repository and the converter's test suite, and they were right
+about both. What they missed is what the maintainer saw when they ran `just zapret-ctr-setup`:
+
+```
+imported 22 of 22 files into group "zapret"        ← the Flowseal .bat corpus
+… 149 separate `zapret import <file>` invocations … ← import-suppliers, ~2 s each
+rejected YTDisBystro_31_1.txt  "1.0.0.1," is not a flag
+rejected YTDisBystro_34_1.txt  asset "discord-updates.txt,stable.dl2.…" was not found
+… 22 rejected in total …
+```
+
+Two separate faults: **strategies did not install** (22 of 149 refused) and **the walk was one import
+process per file**, which is minutes of silence rather than a job. Both are fixed here.
+
+### 9.1 The 22 refusals were our rules, not the corpus'
+
+Every one of the 22 was refused by a rule this converter has and `nfqws` does not — see ADR-0091 for
+the decision and the evidence. In one line each:
+
+| Files | Shape | What was wrong |
+|---:|---|---|
+| 5 | `--ipset-exclude-ip=1.1.1.1,` then `1.0.0.1,` … | the reader had no continuation rule; `nfqws` joins the lines and word-expands them, so this is one comma list |
+| 2 | `--wssize` then `1:6` | the same missing rule, with the value on its own line → `--wssize=1:6` |
+| 1 | `-dpi-desync-fake-tls=…` | one dash: refused as "not a flag", but `nfqws` parses with `getopt_long_only`, where one dash names the same long option |
+| 4 | `--hostlist=lists/discord-updates.txt,<domains>` | one value that cannot work as one — `nfqws` opens it as a single file and a failed hostlist load is **fatal**. Split into the asset plus `--hostlist-domains` |
+| 8 | `--dpi-desync-fooling` beside `syndata`, `--dpi-desync-repeats` beside `disorder2`, … | refused as `UnconsumedKnob` ("no silent loss"); the engine parses the whole profile before asking which op reads which knob, so all eight **run** |
+| 2 | `--dpi-desync-fooling=badseq,hopbyhop2` | `Fooling::HopByHop2` was missing from the IR (the engine has `FOOL_HOPBYHOP2`) |
+
+`UnconsumedKnob` stopped being an error and became a **warning plus a pass-through**: the knob is
+emitted as the raw engine option it is, so the compiled argv is identical to upstream's and nothing is
+dropped. That is the rule's own purpose — not to be refused, not to disappear — and refusing the
+profile was a stronger action than it asked for.
+
+### 9.2 One batch instead of 149 processes
+
+`import-suppliers` imported one file per process because the supplier is decided **per file**
+(`original_bolvan*` is bol-van's, everything else is ZapretGUI's) and a batch could name only one.
+`ZapretImportDefaults` now carries `source_prefixes` (`--supplier-prefix PREFIX=SUPPLIER`), so the
+whole corpus is one call to the batch importer, which already reports each file it cannot convert and
+carries on — the property the shell loop was there to provide.
+
+Measured on the maintainer's machine:
+
+```
+$ NEKOTUI_HOME=<scratch> nekotui zapret import fixtures/zapret/corpus/winws1 \
+      --assets fixtures/zapret/assets --tag 21.1.1.7 \
+      --supplier zapretgui --supplier-prefix original_bolvan=bolvan
+imported 149 of 149 files into group "zapret"
+real  0m13.4s          ← against ~2 s per file, 149 times, before
+$ echo $?
+0
+```
+
+Suppliers are still per file: the nine `original_bolvan*` rows read `[bolvan]`, the other 140
+`[zapretgui]`.
+
+### 9.3 Correctness of the adapted strategies, in the container's own argv
+
+An imported row is a promise about what the container will run, so each adapted class was checked by
+exporting the strategy and reading the argv the exit is given — `nekotui zapret export … --out DIR`,
+engine `nfqws`:
+
+```
+YTDisBystro_31_1 [zapretgui]
+  --ipset-exclude-ip=1.1.1.1,1.0.0.1,212.109.195.93,83.220.169.155,141.105.71.21   ← rejoined
+md5sigpadencapwssize [zapretgui]
+  --wssize=1:6                                                                    ← value supplied
+YTDisBystro_34_1 [zapretgui]
+  --hostlist=discord-updates.txt
+  --hostlist-domains=stable.dl2.discordapp.net,animego.online,animejoy.ru,…        ← split
+  (asset discord-updates.txt present in the exported bundle)
+alt6_181 [zapretgui]
+  --dpi-desync-fooling=badseq,hopbyhop2                                            ← new fooling mode
+bystro292_1 [zapretgui]
+  --dpi-desync-fooling=badseq                                                      ← passed through
+```
+
+The wrapped `--ipset-exclude-ip` deserves its own line, because the fix is better than upstream's
+behaviour rather than a copy of it: `nfqws` receives those continuation lines as separate arguments
+and ignores them, so upstream applies only `1.1.1.1`; the rejoined value applies the whole list, which
+is plainly what the profile was written to say.
+
+### 9.4 Checks added and re-run
+
+| Check | Result |
+|---|---|
+| `cargo test -p neko-import --lib` (incl. new `the_whole_installer_corpus_converts`, 149 files) | 180 passed |
+| `cargo test -p neko-control --test zapret_slice` (incl. new `a_corpus_of_two_authors_imports_in_one_batch`) | 6 passed |
+| `cargo test -p neko-domain --lib` (fooling wire spellings, now including `hopbyhop2`) | 55 passed |
+| `cargo test --workspace --no-fail-fast` | 922 passed, 0 failed, 1 ignored |
+| `cargo check --workspace --all-targets` | warning-free |
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --workspace --all-targets --all-features` | no new findings; changed files add 0 |
+| full z1 corpus into a scratch home | 149 of 149, exit 0 |
+| compiled argv of the five adapted classes | as §9.3 |
+
+`the_whole_installer_corpus_converts` is the load-bearing one: the install pipeline installs what
+converts and reports the rest, so a file that stops converting is a strategy that quietly leaves a
+user's catalog. It now fails a test instead.
+
+### 9.5 Files changed by this pass
+
+`crates/neko-import/src/zapret/batconv.rs` (reader, hostlist split, passthrough, `Fooling::HopByHop2`
+arm), `crates/neko-import/src/zapret/test_support.rs` (corpus helpers),
+`crates/neko-domain/src/zapret.rs` (`Fooling::HopByHop2`), `crates/neko-control/src/zapret.rs`
+(`source_prefixes`, `supplier_for`), `bins/nekotui/src/zapret.rs` (`--supplier-prefix`),
+`scripts/zapret-ctr.sh` (one batch call), `crates/neko-control/tests/zapret_slice.rs`, plus
+`docs/adr/ADR-0091-…`, this report, the working doc, `CHANGELOG.md`, `fixtures/zapret/README.md` and
+`docs/architecture/zapret-bootstrap-z1.md`.
+
+**What this pass does not do.** It does not measure anything under the tunnel, so §8's gate is exactly
+where it was: all 149 z1 rows are imported, testable catalog entries, and none is promoted to a
+shipped or default strategy. It does not make the supplier provenance data either — `--supplier-prefix`
+is a naming convention, and ADR-0090's finding that a supplier band needs the supplier persisted still
+stands.

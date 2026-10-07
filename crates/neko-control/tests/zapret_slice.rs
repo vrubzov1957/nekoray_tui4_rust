@@ -102,6 +102,7 @@ async fn the_corpus_imports_into_a_zapret_group_and_reads_back() {
         upstream_tag: Some("1.10.3".to_owned()),
         extra_asset_dirs: vec![fixtures().join("assets")],
         source: None,
+        source_prefixes: Vec::new(),
     };
     let batch = service
         .import_directory(&fixtures().join("bat"), &defaults)
@@ -200,6 +201,7 @@ async fn a_second_import_replaces_the_rows_rather_than_duplicating_them() {
         upstream_tag: None,
         extra_asset_dirs: vec![fixtures().join("assets")],
         source: None,
+        source_prefixes: Vec::new(),
     };
     let first = service
         .import_directory(&fixtures().join("bat"), &defaults)
@@ -266,6 +268,7 @@ async fn the_pack_installs_idempotently_and_leaves_the_imported_rows_alone() {
         upstream_tag: Some("1.10.3".to_owned()),
         extra_asset_dirs: vec![fixtures().join("assets")],
         source: None,
+        source_prefixes: Vec::new(),
     };
     let imported = service
         .import_directory(&fixtures().join("bat"), &defaults)
@@ -456,6 +459,7 @@ async fn a_group_of_another_kind_is_refused() {
         upstream_tag: None,
         extra_asset_dirs: vec![fixtures().join("assets")],
         source: None,
+        source_prefixes: Vec::new(),
     };
     let error = service
         .import_directory(&fixtures().join("bat"), &defaults)
@@ -466,6 +470,52 @@ async fn a_group_of_another_kind_is_refused() {
         "the refusal names the group: {}",
         error.message
     );
+}
+
+/// A corpus that holds two authors in one directory imports in **one** batch, each file labelled
+/// with its own supplier.
+///
+/// This is the rule that replaced one `import` process per file. The installer's `winws1_builtin`
+/// tree is flat and 149 files wide, and nine of its files are `ZapretGUI`'s republication of
+/// bol-van's presets — so a batch that could name only one supplier would either mislabel them or
+/// force the caller back to 149 spawns, which is what made the install read as a hang. The test also
+/// pins the corpus-wide conversion count, because this is the command a user's catalog is built by.
+#[tokio::test]
+async fn a_corpus_of_two_authors_imports_in_one_batch() {
+    let temp = TempRoot::new("mixed-suppliers");
+    let mut service = temp.service();
+    let defaults = ZapretImportDefaults {
+        group: None,
+        upstream_tag: Some("21.1.1.7".to_owned()),
+        extra_asset_dirs: vec![fixtures().join("assets")],
+        source: Some("zapretgui".to_owned()),
+        source_prefixes: vec![("original_bolvan".to_owned(), "bolvan".to_owned())],
+    };
+
+    let batch = service
+        .import_directory(&fixtures().join("corpus").join("winws1"), &defaults)
+        .await
+        .expect("import the complete z1 corpus in one batch");
+
+    assert_eq!(batch.total(), 149, "the corpus is 149 files");
+    assert!(
+        batch.failed.is_empty(),
+        "every corpus file must convert; failures: {:?}",
+        batch.failed
+    );
+    for imported in &batch.imported {
+        let expected = if imported.source_file.starts_with("original_bolvan") {
+            "bolvan"
+        } else {
+            "zapretgui"
+        };
+        assert!(
+            imported.name.ends_with(&format!("[{expected}]")),
+            "{} imported as {:?}, expected the {expected} supplier",
+            imported.source_file,
+            imported.name
+        );
+    }
 }
 
 /// The second z1 input format imports through the same path as the first, for two suppliers at once.
@@ -489,6 +539,7 @@ async fn the_profile_corpus_imports_as_its_own_format() {
             extra_asset_dirs: vec![fixtures().join("assets")],
             // Told, not inferred: the directory states the supplier, and the caller passes it on.
             source: Some(supplier.to_owned()),
+            source_prefixes: Vec::new(),
         };
         let batch = service
             .import_directory(&fixtures().join("profile").join(supplier), &defaults)

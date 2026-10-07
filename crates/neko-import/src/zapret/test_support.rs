@@ -121,6 +121,45 @@ pub(crate) fn profile_supplier(relative: &str) -> &'static str {
     }
 }
 
+/// Every `<name>.txt` in the raw `winws1` corpus copied from the `ZapretGUI` installer, sorted.
+///
+/// This is the **unfiltered** installer tree (`21.1.1.7`), not the curated fixture set: it is what
+/// the install pipeline actually walks, so a test over it is a test of what a user's machine gets.
+pub(crate) fn all_corpus_profiles() -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(fixture_root().join("corpus").join("winws1"))
+        .expect("the vendored winws1 corpus")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            Path::new(name)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("txt"))
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// Convert one corpus profile with the committed asset set.
+///
+/// The supplier is not part of what this checks — it is decided per file by the pipeline
+/// (`--supplier-prefix original_bolvan=bolvan`) and asserted by the control-layer slice — so this
+/// passes the corpus' dominant supplier and leaves the naming to that test.
+pub(crate) fn convert_corpus_profile(name: &str) -> Result<ConvertedStrategy, ConvertError> {
+    let path = fixture_root().join("corpus").join("winws1").join(name);
+    let source = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("could not read {}: {error}", path.display()));
+    let mut assets = fixture_assets();
+    convert_profile(
+        &source,
+        &ConvertOptions {
+            source: crate::zapret::batconv::ZAPRETGUI_SOURCE,
+            ..ConvertOptions::new(name, crate::zapret::batconv::ZAPRETGUI_TAG)
+        },
+        &mut assets,
+    )
+}
+
 /// Every `<supplier>/<name>.txt` fixture under `fixtures/zapret/profile/`, sorted.
 ///
 /// Only files one level down are returned, so a `.txt` dropped loose in `profile/` is invisible

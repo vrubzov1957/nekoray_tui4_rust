@@ -1306,16 +1306,18 @@ cmd_import() {
 # # What it imports
 #
 # The default source is the **complete raw z1 corpus** copied from the installer:
-# `fixtures/zapret/corpus/winws1/` (149 profiles). It is not reduced to the two novel recipes. Each
-# file is attempted through the real importer; representable profiles enter the catalog and a file
-# whose syntax or IR is still unsupported is reported and skipped. A failed file must not abort the
-# rest of the corpus, because this command is also the reproducible compatibility report.
+# `fixtures/zapret/corpus/winws1/` (149 profiles). It is not reduced to the two novel recipes. The
+# whole corpus is attempted through the real importer **in one process**: a batch reports each file
+# it cannot convert and carries on, so the compatibility report and the "do not abort on one bad
+# file" property both survive, and a 149-file corpus is not 149 spawns that each reopen the database
+# — which is what made this command read as a hang rather than as work.
 #
-# Supplier is derived only for the two known authors whose names state it: `original_bolvan_*` gets
-# `[bolvan]`, every other installer profile gets `[zapretgui]`. This prevents the seven republished
-# Bolvan recipes from being relabelled as ZapretGUI. The curated `profile/<supplier>/` directory remains
-# the small focused fixture set used by tests; it is not a second copy installed into the production
-# catalog.
+# Supplier is derived only for the two known authors whose names state it: `original_bolvan*` gets
+# `[bolvan]`, every other installer profile gets `[zapretgui]`. This prevents the republished Bolvan
+# recipes from being relabelled as ZapretGUI, and `--supplier-prefix` is what lets that be decided
+# per file inside one batch instead of one call per file. The curated `profile/<supplier>/` directory
+# remains the small focused fixture set used by tests; it is not a second copy installed into the
+# production catalog.
 #
 # The **tag** is the installer's version, not a git tag: the tree came out of
 # `Zapret2Setup_21_1_1_7.exe` and there is no commit to pin (`upstream/zapretgui.toml`).
@@ -1332,19 +1334,12 @@ cmd_import_suppliers() {
         corpus=fixtures/zapret/corpus/winws1
         say ""
         say "the complete ZapretGUI z1 corpus (149 nfqws profiles, tag $tag)"
-        for file in "$corpus"/*.txt; do
-            [ -f "$file" ] || continue
-            name=${file##*/}
-            case "$name" in
-                original_bolvan_*) supplier=bolvan ;;
-                *) supplier=zapretgui ;;
-            esac
-            # One broken source file is a compatibility result, not a reason to hide the other 148.
-            # `if` makes the expected importer refusal non-fatal under `set -e`.
-            if ! in_home zapret import "$file" --assets fixtures/zapret/assets --tag "$tag" --supplier "$supplier"; then
-                say "rejected $name (see the importer reason above)"
-            fi
-        done
+        # One broken source file is a compatibility result, not a reason to hide the other 148, so
+        # the batch's non-zero exit — it fails when any file failed — is reported rather than fatal.
+        if ! in_home zapret import "$corpus" --assets fixtures/zapret/assets --tag "$tag" \
+            --supplier zapretgui --supplier-prefix original_bolvan=bolvan; then
+            say "some corpus files were rejected (see the reasons above)"
+        fi
     else
         for dir in "$root"/*/; do
             dir=${dir%/}

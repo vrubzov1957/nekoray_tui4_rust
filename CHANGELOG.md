@@ -2,16 +2,46 @@
 
 ## Unreleased — iteration 31
 
+- **The z1 corpus installs, in one process, and every rule that refused it is gone** (`ADR-0091`).
+  This pass answers what the maintainer saw when they ran `just zapret-ctr-setup`: 22 of the 149
+  `winws1` profiles rejected, and `import-suppliers` importing them one process per file.
+
+  - **The refusals were our rules, not the corpus'.** `nfqws` reads a profile by joining every line
+    with a space and word-expanding the result (`config_from_file`), so a value written across lines
+    is one argument list and an option may take its value from the next line; and it parses with
+    `getopt_long_only`, where one dash names the same long option. `tokenize_profile` now has that
+    continuation rule and canonicalises `-flag` to `--flag`. `--hostlist=<file>,<domains>` is split
+    into the hostlist asset plus `--hostlist-domains` — as written it makes `nfqws` open one file
+    named after the whole string and **exit**, because a failed hostlist load is fatal. `Fooling::HopByHop2`
+    was simply missing from the IR (`FOOL_HOPBYHOP2`, used 20 times by `alt6_181`/`alt6_182`).
+  - **`UnconsumedKnob` is a warning now, not an error.** A representable knob that no op in the
+    profile reads used to refuse the whole file; that is stricter than the engine, which parses the
+    profile before anything asks which op reads which knob, and it cost eight vendored presets that
+    **run**. The knob is emitted as the raw engine option it is (`Technique::Unknown`) and the
+    conversion carries an `unconsumed_knob` warning, so the "no silent loss" rule is satisfied without
+    refusing what the engine accepts — and the compiled argv stays identical to upstream's.
+  - **A corpus with two authors imports in one batch.** `ZapretImportDefaults::source_prefixes` and
+    `nekotui zapret import --supplier-prefix PREFIX=SUPPLIER` let the supplier be decided per file
+    inside one call, which is what `import-suppliers` needed: it now makes one batch import over the
+    whole directory. Measured: **149 of 149, exit 0, ~13 s**, against ~2 s × 149 processes; the nine
+    `original_bolvan*` rows are still `[bolvan]` and the other 140 `[zapretgui]`.
+  - **Guarded by tests, not by a log.** `neko-import`'s `the_whole_installer_corpus_converts` asserts
+    all 149 convert and `neko-control`'s `a_corpus_of_two_authors_imports_in_one_batch` asserts the
+    149 rows and their per-file suppliers, so a file that stops converting fails a test instead of
+    disappearing quietly from a user's catalog.
+  - **Nothing is promoted by this.** All 149 rows are imported, testable catalog entries; `ADR-0089`'s
+    per-service tunnel sweep is still what decides whether any becomes a shipped/default recipe.
+
 - **zapret1 gains a second input format, and the flags its corpus was refused for**
   (`docs/working/nekotui-rs-iteration-31-working.md`).
 
   - **The corpus that motivated it is `ZapretGUI 21.1.1.7`'s `winws1_builtin/` — 149 `nfqws` profiles,
     not `.bat` scripts.** `batconv`'s original lexer reads a Windows command line; a profile is one
-    `--flag=value` per line, with `#` comments and **no continuation**. `convert_profile` /
-    `tokenize_profile` read it and share `parse_flags` with the `.bat` path, so the flag vocabulary
-    stays single and only the lexing differs. A line that is not a flag is **reported, not guessed
-    at** — the format has no join rule, so the six apparent continuation lines in the corpus are
-    defects, checked against ZapretGUI's own `src/profile/parser.py::_parse_profile`.
+    `--flag=value` per line, with `#` comments. `convert_profile` / `tokenize_profile` read it and
+    share `parse_flags` with the `.bat` path, so the flag vocabulary stays single and only the lexing
+    differs. *(Corrected by `ADR-0091` below: this bullet originally claimed the format has no
+    continuation rule and that the corpus' apparent continuation lines are defects. Both were wrong —
+    the engine has the rule, and the lines are the engine's own spelling.)*
   - **The G1 gap was exactly 11 flags, and it was ours, not the engine's.** In the pinned `v72.13`
     `nfq/nfqws.c` the option table holds 124 flags and the corpus uses 50 — all 50 accepted, 0
     unknown. Handled: `--comment` (inert in the engine: `case IDX_COMMENT: break;`), `--dup`,
@@ -20,7 +50,11 @@
     reason** rather than silently dropped: `--dup-autottl`, `--dup-autottl6`, `--dpi-desync-autottl6`,
     `--ipset-ip`, `--ipset-exclude-ip` (an anonymous inline ipset — there is no file for `AssetRef` to
     point at) and `--ipcache-hostname` (it sets the global `params.cache_hostname`, not a profile
-    field).
+    field). *(Corrected: the four flags that name a real `nfqws` option — `--dup-autottl`,
+    `--dup-autottl6`, `--dpi-desync-autottl6`, `--ipset-ip`/`--ipset-exclude-ip`,
+    `--ipcache-hostname` — are **preserved as raw `Technique::Unknown` options** for the argv backend,
+    not refused; the reason above says why the typed IR has no field for them, which is a different
+    statement from refusing the file.)*
   - **`Technique::Dup` is a new IR variant, and it is not a desync mode.** `--dup=N` duplicates the
     **real** packet through `tcp_orig_send` — nothing is fabricated, so unlike every `fake`-based
     technique it is expected to survive the container tunnel (`ADR-0041`). It is a separate variant
@@ -43,6 +77,9 @@
   - The funnel that produced "55 new recipes" was re-run with the parser now in place. The three gates
     intersect to **three** presets, not fifty-five: **24** of 149 pass G1 (every flag understood),
     **65** pass G4 (the capture window is within the 10 000-port cap), and **3** pass both.
+    *(Two different questions, and `ADR-0091` separates them: this funnel sizes what is worth
+    **vendoring as a recommendation**, while **conversion** is now 149 of 149. A preset that converts
+    is a catalog entry a user can try; a preset worth shipping still needs the tunnel measurement.)*
   - **Novelty is measured per recipe, not per preset, and that changes the answer.** Of the three,
     `original_bolvan_v2_badsum_test` and `discord_voice_dtls` each contribute one recipe the catalog
     does not carry (`multidisorder|multisplit` beside the `--dup=2 --dup-cutoff=n3` layer;

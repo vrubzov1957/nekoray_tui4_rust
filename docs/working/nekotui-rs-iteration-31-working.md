@@ -214,10 +214,22 @@ zapret-ctr-setup`»). Новый поставщик z1 встраивается 
 | 14 | Отчёт итерации и production reinstall | **сделано**: `docs/iteration_reports/nekotui-rs-iteration-31-report.md`; production DB сначала очищена scoped-delete с backup `catalog-v1.sqlite3.backup-zapret-revendor-20261007-054846.gz`, затем pipeline установил 149 z1 + 21 z2 = 170 |
 | 15 | Проверить полный z2 corpus `winws2_builtin` | **сделано**: 107 scanned; G2 Lua reject 30, G4 window reject 56, all 21 survivors build in a temporary 21-entry pack with 61 assets; 19 existing Flowseal rows + 2 new ZapretGUI rows installed |
 | 16 | Separate pack lineage | **сделано**: `curated-zapretgui-z2.toml`, `upstream/zapretgui-z2.toml`, separate pack and `pack-install-zapretgui`; store supersession is scoped by Pack `source`, so installing the second pack no longer marks the first pack stale |
+| 17 | Прогон maintainer-ом показал две беды: 22 из 149 z1-файлов отвергнуты, и импорт идёт по одному файлу за процесс (минуты, похоже на зависание) | **сделано**: см. шаги 18–21 |
+| 18 | Профиль читается так, как его читает `nfqws`, а не так, как хотел конвертер | **сделано**: продолжение строки (свёрнутый список `--ipset-exclude-ip`, значение на следующей строке `--wssize`+`1:6`), один дефис как длинная опция (`getopt_long_only`), `--hostlist=файл,домены` → ассет + `--hostlist-domains`, `Fooling::HopByHop2` |
+| 19 | `UnconsumedKnob` перестаёт быть ошибкой | **сделано**: нечитаемый ни одним опом ноб передаётся в движок как есть (raw `Technique::Unknown`) с предупреждением `unconsumed_knob`; правило «не терять молча» сохранено, а отказ профиля — сильнее, чем оно требует |
+| 20 | Импорт корпуса — одна команда, а не 149 процессов | **сделано**: `ZapretImportDefaults::source_prefixes` + `--supplier-prefix PREFIX=SUPPLIER`; `import-suppliers` делает один batch-вызов. Замер: **149 из 149, exit 0, ~13 с** (было ~2 с × 149) |
+| 21 | Проверка того, что выход реально получит | **сделано**: argv экспортирован для всех пяти классов (список исключений склеен, `--wssize=1:6`, hostlist разбит, `hopbyhop2`, проход ноба); плюс два сторожевых теста — `the_whole_installer_corpus_converts` (149 файлов) и `a_corpus_of_two_authors_imports_in_one_batch` (149 строк, поставщик по файлу). **ADR-0091** |
 
 **Порядок шагов 7–8 выбран так, чтобы шаг 9 был возможен, а шаг 10 — осмыслен.** Ни один пресет не
 вендорится до шага 10: правило итерации 30 (рецепт — свойство сервиса, обоснование — пер-пресетное)
 не отменяется тем, что кандидатов стало больше.
+
+**Этап 17–21 (`ADR-0091`) отменяет §3/§8 в одном месте: «проходят G1 — 0» и «22 отвергнуты» больше не
+верны.** Сводка «149 — 65 после G4 — 3 после G1 — 2 новых рецепта» из §3 описывала **воронку
+кандидатов** (что стоит вендорить), и остаётся верной в этом смысле. Но конвертер отказывал по
+правилам, которых у движка нет, поэтому теперь конвертируются все 149 — это по-прежнему не значит,
+что все 149 стоит рекомендовать: за это отвечает шаг 10, туннель. Импортировать и рекомендовать —
+разные утверждения.
 
 ---
 

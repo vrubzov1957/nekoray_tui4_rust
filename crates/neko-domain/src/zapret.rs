@@ -1099,6 +1099,12 @@ pub enum Fooling {
     DataNoAck,
     #[serde(rename = "hopbyhop")]
     HopByHop,
+    /// A second IPv6 hop-by-hop extension header. `nfqws`' `parse_fooling` accepts it beside
+    /// `hopbyhop` (`FOOL_HOPBYHOP2`, `nfq/nfqws.c` at the pinned tag), and the vendored
+    /// `ZapretGUI` corpus uses it (`alt6_181.txt`/`alt6_182.txt`), so it is a capability the engine
+    /// has and the IR was missing rather than a corpus defect.
+    #[serde(rename = "hopbyhop2")]
+    HopByHop2,
 }
 
 impl Fooling {
@@ -1116,6 +1122,7 @@ impl Fooling {
             Self::BadSum => "badsum",
             Self::DataNoAck => "datanoack",
             Self::HopByHop => "hopbyhop",
+            Self::HopByHop2 => "hopbyhop2",
         }
     }
 }
@@ -2118,6 +2125,7 @@ mod tests {
             Fooling::BadSum,
             Fooling::DataNoAck,
             Fooling::HopByHop,
+            Fooling::HopByHop2,
         ] {
             let encoded = serde_json::to_string(&fooling).expect("serialize fooling");
             assert_eq!(
