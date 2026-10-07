@@ -149,7 +149,10 @@ pub(super) fn compile(
 
     let last = program.profiles.len().saturating_sub(1);
     for (index, profile) in program.profiles.iter().enumerate() {
-        push(&mut argv, format!("--name={}", profile.name));
+        push(
+            &mut argv,
+            format!("--name={}", canonical_label(&profile.name)),
+        );
         let at = ProfileAt::new(&spec.name, index, &profile.name);
         // The shared filter emitter; its returned names are unused here because an nfqws2 program
         // has no `Unknown` passthrough that could collide with them.
@@ -176,6 +179,165 @@ pub(super) fn compile(
     }
 
     argv
+}
+
+/// The form a profile's **label** takes on the command line.
+///
+/// `--name` is the only token in an nfqws2 program that is prose rather than a network fact, and it
+/// is prose taken verbatim from an upstream preset — ZapretGUI's own `general ALT9 1.9.4` names its
+/// profiles `Все сайты (айпи)` and `Голосовые звонки/чаты`. Every other token is something the engine
+/// acts on (`--hostlist=`, `--lua-desync=host=…`), so this canonicalisation is applied **here and
+/// nowhere else**: rewriting a hostname or a blob name would change what the strategy does, while
+/// rewriting a label cannot. The engine uses it for two things only — `dp->name` in its own log
+/// lines, and the `profile_name` field of the table it hands to a Lua function — and no function in
+/// the pinned index reads that field, so no desynchronisation decision can depend on the spelling.
+///
+/// Why it has to be rewritten at all: the label crosses a boundary the rest of the argv does not
+/// survive either, but this is the one place upstream actually puts free text. [`crate::zapret::exit`]
+/// writes the argv into a file the container's entrypoint reads, and a token containing whitespace
+/// is not one token on the far side of that file. The alternative — refusing the strategy, which is
+/// what happened — costs more than the label is worth: two of the shipped zapret2 presets became
+/// unrunnable, and the refusal aborted the sweep that met them (ADR-0094).
+///
+/// The rules are the ones a canonical slug uses, because that is what a label crossing a
+/// byte-oriented boundary has needed since URLs: transliterate to ASCII, fold to lower case, keep
+/// `[a-z0-9]`, map every other run of characters to a single `-`, and trim. Deterministic and
+/// total — any input yields a token the transport can carry, so no upstream name can take the
+/// product down again.
+///
+/// It is **not** injective, and that is accepted: two labels that differ only in punctuation collapse
+/// to the same slug. The cost is a log line that does not say which of the two a profile was, and the
+/// price of making it injective — a numeric suffix that moves when a preset gains a profile — is a
+/// label that means something different after every upstream release.
+fn canonical_label(name: &str) -> String {
+    let mut slug = String::with_capacity(name.len());
+    let mut pending_separator = false;
+    for ch in transliterate(name).chars() {
+        if ch.is_ascii_alphanumeric() {
+            if pending_separator && !slug.is_empty() {
+                slug.push('-');
+            }
+            pending_separator = false;
+            slug.push(ch.to_ascii_lowercase());
+        } else {
+            pending_separator = true;
+        }
+    }
+    if slug.is_empty() {
+        // A label made entirely of characters the slug drops — `+++`, or a Cyrillic string the
+        // transliteration table has no entry for. `profile` is what the engine's own log then says,
+        // which is honest: the upstream name carried nothing the transport could keep.
+        "profile".to_owned()
+    } else {
+        slug
+    }
+}
+
+/// Cyrillic and accented Latin in, ASCII out; **every other character** accounted for by a rule
+/// rather than by a table.
+///
+/// Three layers, and the order is the point:
+///
+/// 1. **A table**, for the two scripts a preset is actually written in — Cyrillic, and Latin with a
+///    diacritic. It exists for readability alone: `Все сайты (айпи)` should read as `vse-sayty-aypi`
+///    in an engine log, not as six escape sequences. A transliteration table cannot be derived from
+///    Unicode data, so every transliterator has one.
+/// 2. **An escape**, for any *other* character Unicode calls alphabetic or numeric — Arabic, Greek,
+///    CJK, Hebrew, Devanagari, anything the table has never heard of. It becomes `u` plus its code
+///    point in lowercase hex, which is ASCII, distinct, and needs no knowledge of the script. This is
+///    the layer that makes the function **total**: the table can be as incomplete as it likes and no
+///    input can reach the transport unmangled, which is the failure this whole function exists to
+///    prevent. A table that silently passed unknown characters through was the bug.
+/// 3. **A separator**, for everything else: punctuation, whitespace, symbols, emoji, control
+///    characters. Those carry no information a label needs and cannot be spelled in ASCII anyway, so
+///    they become the `-` the slug collapses.
+///
+/// No Unicode-normalisation dependency is taken, deliberately. `NFKD` would fold accented Latin
+/// without a table, but it would not touch Cyrillic — the script that actually needs folding here —
+/// so the table stays either way, and a crate pulled into `neko-runtime` to replace forty lines of
+/// it would have to be worth more than a log line.
+fn transliterate(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            // First, before the table and before the escape: an ASCII letter or digit is already
+            // exactly what the transport can carry — `UDP` in a preset is three characters, not
+            // three code points to spell.
+            ch if ch.is_ascii_alphanumeric() => out.push(ch),
+            'а' | 'А' => out.push_str("a"),
+            'б' | 'Б' => out.push_str("b"),
+            'в' | 'В' => out.push_str("v"),
+            'г' | 'Г' | 'ґ' | 'Ґ' => out.push_str("g"),
+            'д' | 'Д' => out.push_str("d"),
+            'е' | 'Е' | 'ё' | 'Ё' | 'э' | 'Э' | 'є' | 'Є' => out.push_str("e"),
+            'ж' | 'Ж' => out.push_str("zh"),
+            'з' | 'З' => out.push_str("z"),
+            'и' | 'И' | 'і' | 'І' => out.push_str("i"),
+            'й' | 'Й' => out.push_str("y"),
+            'ї' | 'Ї' => out.push_str("yi"),
+            'к' | 'К' => out.push_str("k"),
+            'л' | 'Л' => out.push_str("l"),
+            'м' | 'М' => out.push_str("m"),
+            'н' | 'Н' => out.push_str("n"),
+            'о' | 'О' => out.push_str("o"),
+            'п' | 'П' => out.push_str("p"),
+            'р' | 'Р' => out.push_str("r"),
+            'с' | 'С' => out.push_str("s"),
+            'т' | 'Т' => out.push_str("t"),
+            'у' | 'У' => out.push_str("u"),
+            'ф' | 'Ф' => out.push_str("f"),
+            'х' | 'Х' => out.push_str("h"),
+            'ц' | 'Ц' => out.push_str("c"),
+            'ч' | 'Ч' => out.push_str("ch"),
+            'ш' | 'Ш' => out.push_str("sh"),
+            'щ' | 'Щ' => out.push_str("sch"),
+            'ы' | 'Ы' => out.push('y'),
+            // The two signs have no sound of their own and no Latin spelling: dropping them is what
+            // every transliteration table does, and `ъедут` should not become `-edut`.
+            'ъ' | 'Ъ' | 'ь' | 'Ь' => {}
+            'ю' | 'Ю' => out.push_str("yu"),
+            'я' | 'Я' => out.push_str("ya"),
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' =>
+            {
+                out.push('a');
+            }
+            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'È' | 'É' | 'Ê' | 'Ë' => out.push('e'),
+            'ì' | 'í' | 'î' | 'ï' | 'ī' | 'Ì' | 'Í' | 'Î' | 'Ï' => out.push('i'),
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' => {
+                out.push('o')
+            }
+            'ù' | 'ú' | 'û' | 'ü' | 'ū' | 'Ù' | 'Ú' | 'Û' | 'Ü' => out.push('u'),
+            'ñ' | 'Ñ' => out.push('n'),
+            'ç' | 'Ç' => out.push('c'),
+            'š' | 'Š' | 'ß' => out.push_str("s"),
+            'ž' | 'Ž' => out.push('z'),
+            'č' | 'Č' => out.push('c'),
+            'ř' | 'Ř' => out.push('r'),
+            'ł' | 'Ł' => out.push('l'),
+            'ż' | 'Ż' => out.push('z'),
+            'ć' | 'Ć' => out.push('c'),
+            'ń' | 'Ń' => out.push('n'),
+            'ś' | 'Ś' => out.push('s'),
+            'ý' | 'Ý' => out.push('y'),
+            'þ' | 'Þ' => out.push_str("th"),
+            'ð' | 'Ð' => out.push('d'),
+            'æ' | 'Æ' => out.push_str("ae"),
+            'œ' | 'Œ' => out.push_str("oe"),
+            // Layer 2 — the last arm the table falls through to, and the one that makes this total.
+            // A character the table does not know is still a character the caller wrote, so it is
+            // *spelled* rather than dropped: `u` plus its code point in lowercase hex. `is_alphanumeric`
+            // is Unicode's own answer to "is this a letter or a number in some script", so this arm
+            // covers Arabic, Greek, CJK, Hebrew and every script this file has never heard of —
+            // without knowing their names, and without a new upstream alphabet being able to break
+            // the product the way an unknown Cyrillic name did.
+            other if other.is_alphanumeric() => out.push_str(&format!("u{:x}", u32::from(other))),
+            // Layer 3: punctuation, whitespace, symbols, emoji, control characters. Not
+            // alphanumeric, so not a letter or a digit of any script — they become the separator the
+            // slug collapses. Nothing here can reach the transport.
+            _ => out.push(' '),
+        }
+    }
+    out
 }
 
 /// The flag name a global key spells.
@@ -208,6 +370,7 @@ fn push(argv: &mut Vec<OsString>, token: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::zapret::CompiledZapretConfig;
     use crate::zapret::compiler::compile as compile_spec;
     use crate::zapret::lua_index::LuaIndex;
     use neko_domain::{
@@ -422,5 +585,122 @@ mod tests {
         let error = compile_spec(&spec, crate::zapret::CompileTarget::Nfqws2Argv)
             .expect_err("a debug function is refused");
         assert_eq!(error.code, ErrorCode::ZapretIncompatibleField);
+    }
+
+    /// The label is the one token upstream fills with prose, and it is the one token the argv file
+    /// cannot carry as written. These are the names ZapretGUI's own `general ALT9 1.9.4` ships.
+    #[test]
+    fn a_profile_label_is_canonicalised_because_the_argv_file_cannot_carry_prose() {
+        for (name, expected) in [
+            ("Все сайты (айпи)", "vse-sayty-aypi"),
+            ("Все сайты UDP (айпи)", "vse-sayty-udp-aypi"),
+            ("Голосовые звонки/чаты", "golosovye-zvonki-chaty"),
+            ("Исключения (RU сайты)", "isklyucheniya-ru-sayty"),
+            ("Мои сайты", "moi-sayty"),
+            ("youtube.com (интерфейс)", "youtube-com-interfeys"),
+            (
+                "googlevideo.com (CDN сервера)",
+                "googlevideo-com-cdn-servera",
+            ),
+            ("discord.media (voice RTC)", "discord-media-voice-rtc"),
+            ("rutor.info (.is)", "rutor-info-is"),
+            ("Twitter/X", "twitter-x"),
+            ("git.zapret.moe", "git-zapret-moe"),
+            ("Roblox TCP", "roblox-tcp"),
+        ] {
+            assert_eq!(canonical_label(name), expected, "from {name:?}");
+        }
+
+        // Layer 2, the one that makes this total rather than tabular: scripts the table has never
+        // heard of are spelled by code point instead of being passed through. The old table's
+        // fall-through arm is what let an unknown name reach the transport and break the product.
+        assert_eq!(canonical_label("اسم"), "u627u633u645");
+        assert_eq!(canonical_label("中文"), "u4e2du6587");
+        assert_eq!(canonical_label("αβ"), "u3b1u3b2");
+        assert_eq!(
+            canonical_label("من أمازون"),
+            "u645u646-u623u645u627u632u648u646"
+        );
+
+        // Layer 3: a label of nothing but symbols and emoji carries nothing the transport can keep,
+        // so it becomes the fallback rather than an empty argument or a stray separator.
+        assert_eq!(canonical_label(""), "profile");
+        assert_eq!(canonical_label("+++"), "profile");
+        assert_eq!(canonical_label("😀🎉"), "profile");
+        assert_eq!(canonical_label("один 😀 два"), "odin-dva");
+
+        // The property the transport needs, stated over every shape of input at once: whatever the
+        // upstream name is, the token it becomes is ASCII, non-empty and free of anything a shell
+        // word-split could re-interpret — whitespace, quotes, globs, `$`.
+        for name in [
+            "Все сайты (айпи)",
+            "Голосовые звонки/чаты",
+            "اسم",
+            "中文",
+            "😀",
+            "  ",
+            "*",
+            "$(rm -rf /)",
+            "a\tb",
+            "a\nb",
+            "кириллица",
+            "--name=x",
+            "a';rm -rf /;echo '",
+        ] {
+            let label = canonical_label(name);
+            assert!(
+                label
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-'),
+                "{name:?} produced {label:?}, which the transport still cannot carry"
+            );
+            assert!(!label.is_empty(), "{name:?} produced an empty label");
+            assert!(
+                !label.starts_with('-') && !label.ends_with('-'),
+                "{name:?} produced {label:?}, which reads as a flag or a trailing separator"
+            );
+        }
+    }
+
+    /// And the canonicalisation stays on the label: every other token is a network fact, and
+    /// rewriting one would change what the strategy does rather than what it is called.
+    #[test]
+    fn the_label_is_the_only_token_that_is_rewritten() {
+        let program = Nfqws2Program {
+            globals: Vec::new(),
+            blobs: Vec::new(),
+            profiles: vec![Nfqws2Profile {
+                name: "Все сайты (айпи)".to_owned(),
+                filter: filter(Proto::Tcp, &["443"]),
+                steps: vec![Nfqws2Step::Desync {
+                    call: call(
+                        "hostfakesplit",
+                        &[("host", Some("Озон.рф")), ("repeats", Some("4"))],
+                    ),
+                }],
+            }],
+        };
+        let spec = z2_spec("label", program);
+        let compiled = compile_spec(&spec, crate::zapret::CompileTarget::Nfqws2Argv)
+            .expect("a one-profile program compiles");
+        let CompiledZapretConfig::Argv(compiled) = compiled else {
+            panic!("an argv target produces an argv");
+        };
+        let argv = compiled
+            .argv
+            .iter()
+            .map(|token| token.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            argv.iter().any(|token| token == "--name=vse-sayty-aypi"),
+            "the label is canonicalised: {argv:?}"
+        );
+        // The hostname the desync actually sends is untouched — transliterating it would point the
+        // fake at a different host, which is a change in behaviour, not in spelling.
+        assert!(
+            argv.iter()
+                .any(|token| token.contains("--lua-desync=hostfakesplit:host=Озон.рф")),
+            "the host argument is verbatim: {argv:?}"
+        );
     }
 }

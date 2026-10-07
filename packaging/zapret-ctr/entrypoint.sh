@@ -43,31 +43,18 @@ if [ ! -s "$mount_dir/argv.txt" ]; then
     exit 2
 fi
 
-if [ -s "$mount_dir/rule.nft" ]; then
-    # NET_ADMIN is what this needs; the launcher grants it. A failure here is fatal on purpose: an
-    # exit that cannot steer is an exit that cannot do the one thing it exists for, and continuing
-    # would produce the "enabled but nothing happens" state this whole track was opened to remove.
-    nft -f "$mount_dir/rule.nft"
-    echo "zapret-exit: capture rule installed"
-else
-    echo "zapret-exit: no capture rule — the strategy declares no window, so nothing is steered"
-fi
-
-# The engine's working directory, which is where it opens the names in its argv.
-cd "$work_dir"
-
-"$bin_dir/sing-box" run -c "$mount_dir/singbox.json" &
-sing_box_pid=$!
-
-# The command line is one token per line and is word-split here, which is why the host refuses to
-# write a token containing whitespace (`zapret::exit`'s module docs). Quoting the whole thing would
-# pass it to `nfqws` as a single argument.
+# **Which engine runs** is the one thing this script cannot infer. `nfqws` and `nfqws2` take the same
+# shape of argv and differ in almost every flag, so the name of the binary is chosen from the bundle's
+# `engine` file, not guessed from the argv. `nfqws` is the default when the file is absent, which is
+# what an image or a bundle predating zapret2 sees — so this cannot alter the behaviour of an existing
+# z1 exit (ADR-0076).
 #
-# **Which engine reads it** is the one thing this script cannot infer. `nfqws` and `nfqws2` take the
-# same shape of argv and differ in almost every flag, so the name of the binary is chosen from the
-# bundle's `engine` file, not guessed from the argv. `nfqws` is the default when the file is absent,
-# which is what an image or a bundle predating zapret2 sees — so this change cannot alter the
-# behaviour of an existing z1 exit (ADR-0076).
+# It is resolved **here, before anything is started**, and that ordering is a fix rather than a
+# preference. It used to sit after the listener was launched, so a bundle asking for an engine this
+# image does not have left a `sing-box` running behind the refusal — a SOCKS listener on a netns
+# nothing steers, which is the "up and unreachable" state this script's own supervision exists to
+# prevent. In a container the entrypoint's exit takes the child with it, so the leak was invisible;
+# the contract test caught it, which is what it is for.
 engine=nfqws
 if [ -s "$mount_dir/engine" ]; then
     # Newline-free by contract (`exit::write` writes it without one), so `cat` is the whole read.
@@ -77,7 +64,8 @@ fi
 # A dispatch on an explicit list, with no catch-all that starts `nfqws`. Falling back would turn a
 # corrupt or unexpected value into a container that is up, bound to the queue, and running the
 # **wrong** engine for the chosen strategy — a state no other layer could detect, and the exact
-# silent-degradation shape this whole exit track exists to remove. Refusing is loud and immediate.
+# silent-degradation shape this whole exit track exists to remove. Refusing is loud and immediate,
+# and now it is immediate in the literal sense too: nothing has been started yet.
 case "$engine" in
     nfqws) engine_bin="$bin_dir/nfqws" ;;
     nfqws2)
@@ -95,8 +83,46 @@ case "$engine" in
         ;;
 esac
 
-# shellcheck disable=SC2046
-"$engine_bin" $(cat "$mount_dir/argv.txt") &
+if [ -s "$mount_dir/rule.nft" ]; then
+    # NET_ADMIN is what this needs; the launcher grants it. A failure here is fatal on purpose: an
+    # exit that cannot steer is an exit that cannot do the one thing it exists for, and continuing
+    # would produce the "enabled but nothing happens" state this whole track was opened to remove.
+    nft -f "$mount_dir/rule.nft"
+    echo "zapret-exit: capture rule installed"
+else
+    echo "zapret-exit: no capture rule — the strategy declares no window, so nothing is steered"
+fi
+
+# The engine's working directory, which is where it opens the names in its argv.
+cd "$work_dir"
+
+"$bin_dir/sing-box" run -c "$mount_dir/singbox.json" &
+sing_box_pid=$!
+
+# The command line is **one token per line**, and it is read as lines.
+#
+# It used to be read with `$(cat …)`, which is word-splitting and then pathname expansion, and that
+# was a lie about the format the host writes (ADR-0094). Two ways it broke a strategy, both silent:
+#
+# * A token containing whitespace arrived as two arguments. ZapretGUI's own zapret2 presets name
+#   their profiles in prose — `--name=Все сайты (айпи)` — so the engine was handed a command line
+#   nobody compiled, which is exactly the failure this whole exit track exists to stop producing.
+# * A token containing `*`, `?` or `[` was **expanded against the working directory**, which holds
+#   the strategy's own assets. A `--hostlist=*.txt` would have become a list of every list file.
+#
+# `IFS= read -r` takes the whole line and nothing but the line, and `"$@"` hands each token on
+# unmodified — no splitting, no expansion, no quote removal. The `|| [ -n "$token" ]` is what keeps a
+# last line with no trailing newline: `read` reports end-of-file *and* fills the variable, and
+# without the test that final token would be dropped.
+#
+# Which binary reads it was resolved above, before anything was started — `$engine_bin` is already
+# the path this bundle asked for, or this script has already exited.
+set --
+while IFS= read -r token || [ -n "$token" ]; do
+    set -- "$@" "$token"
+done < "$mount_dir/argv.txt"
+
+"$engine_bin" "$@" &
 engine_pid=$!
 
 echo "zapret-exit: socks on :$(sed -n 's/.*"listen_port": *\([0-9]*\).*/\1/p' "$mount_dir/singbox.json")" \

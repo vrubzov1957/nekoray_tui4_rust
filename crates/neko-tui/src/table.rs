@@ -351,7 +351,22 @@ fn test_outcome_display(outcome: Option<neko_domain::TestOutcome>) -> (String, S
         Some(neko_domain::TestOutcome::Unreachable) => {
             ("unreachable".into(), Style::default().fg(theme::RED))
         }
+        // `RED` like `unreachable` and `error`, and the same band is right: this one is worse, not
+        // different in kind, and a third colour would be a second encoding of a distinction the word
+        // already carries. What matters is that it is *not* the muted band `unusable` reads in — a
+        // reader who saw the two side by side would take both for "not a result", and this one is the
+        // loudest result the tester produces.
+        Some(neko_domain::TestOutcome::Harmful) => {
+            ("harmful".into(), Style::default().fg(theme::RED))
+        }
         Some(neko_domain::TestOutcome::Error) => ("error".into(), Style::default().fg(theme::RED)),
+        // Not `RED` like the two above: those say the network refused, and the reader's next move is
+        // to try another strategy. This one says the strategy cannot be run on this machine at all,
+        // so the move is to leave it alone — and it reads in the muted band because it is not a
+        // result, it is the absence of one.
+        Some(neko_domain::TestOutcome::Unusable) => {
+            ("unusable".into(), Style::default().fg(theme::MUTED))
+        }
         Some(neko_domain::TestOutcome::Unknown) => {
             ("untested".into(), Style::default().fg(theme::MUTED))
         }

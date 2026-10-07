@@ -74,6 +74,15 @@ pub struct TestTarget {
     pub group: &'static str,
     /// The URL requested. Always `https://`.
     pub url: &'static str,
+    /// Whether this endpoint is a **control**: one that answers on the machine's own path, with no
+    /// strategy in the way, so that its fate under a strategy says something the blocked endpoints
+    /// cannot say on their own.
+    ///
+    /// It is a property of the target rather than a list of group names held somewhere else, because
+    /// the two have to move together: the moment a target stops answering on the direct path it stops
+    /// being a control, and the only place that is visible is the target's own line. See
+    /// [`overall_outcome`] for what the field is used for and ADR-0095 for why it exists.
+    pub control: bool,
 }
 
 /// §9.4's hardcoded MVP endpoint set.
@@ -84,6 +93,14 @@ pub struct TestTarget {
 /// blocked by a *different* policy than the one a strategy defeats would make the report lie in the
 /// other direction, so the control group is part of the design rather than filler.
 ///
+/// The two control targets carry `control: true` and the other seven do not, and that flag is what
+/// [`overall_outcome`] reads to tell "this strategy does not unblock Discord and YouTube here" from
+/// "this strategy is why nothing works" (ADR-0095). The set is only useful as a reference while the
+/// controls answer on the machine's own path, which is why the tester measures that rather than
+/// assuming it — measured on 2026-10-07 from a censored network, `www.google.com` and
+/// `www.cloudflare.com` answered in 0.25 s and 1.33 s on the direct path while all seven blocked
+/// endpoints timed out at the full budget.
+///
 /// `redirector.googlevideo.com` and `i.ytimg.com` are in the set on purpose: the video bytes and the
 /// thumbnails are served from hosts other than `www.youtube.com`, and a strategy that unblocks the
 /// front page while the CDN stays cut looks like success to a naive probe and like a broken video to
@@ -93,46 +110,55 @@ pub const MVP_TARGETS: &[TestTarget] = &[
         key: "discord-main",
         group: "Discord",
         url: "https://discord.com",
+        control: false,
     },
     TestTarget {
         key: "discord-gateway",
         group: "Discord",
         url: "https://gateway.discord.gg",
+        control: false,
     },
     TestTarget {
         key: "discord-cdn",
         group: "Discord",
         url: "https://cdn.discordapp.com",
+        control: false,
     },
     TestTarget {
         key: "youtube-web",
         group: "YouTube",
         url: "https://www.youtube.com",
+        control: false,
     },
     TestTarget {
         key: "youtube-short",
         group: "YouTube",
         url: "https://youtu.be",
+        control: false,
     },
     TestTarget {
         key: "youtube-image",
         group: "YouTube",
         url: "https://i.ytimg.com",
+        control: false,
     },
     TestTarget {
         key: "youtube-video-redirect",
         group: "YouTube",
         url: "https://redirector.googlevideo.com",
+        control: false,
     },
     TestTarget {
         key: "google-web",
         group: "Google",
         url: "https://www.google.com",
+        control: true,
     },
     TestTarget {
         key: "cloudflare-web",
         group: "Cloudflare",
         url: "https://www.cloudflare.com",
+        control: true,
     },
 ];
 
@@ -521,6 +547,21 @@ pub struct ZapretTestReport {
     pub route: Option<ProbeRoute>,
     /// Per-endpoint detail, in `config.targets` order. Empty when `from_cache` is set.
     pub probes: Vec<TargetProbe>,
+    /// The **reference**: the control endpoints probed on the machine's own route, with no strategy
+    /// in the path.
+    ///
+    /// Measured only when it can change the verdict — the strategy's probes answered nothing at all
+    /// — and only when the strategy's own probes ran through something other than
+    /// [`ProbeRoute::Host`]. Empty otherwise, and empty means "not measured": a report whose
+    /// `outcome` is [`TestOutcome::Harmful`] always has it, and that is the only verdict that reads
+    /// it. See [`overall_outcome`] for what it decides and ADR-0095 for why a run cannot decide that
+    /// question by itself.
+    ///
+    /// It is carried on the report rather than left inside the tester because it is half of what
+    /// `harmful` *means*, and a reader who cannot see it cannot check the claim. It is deliberately
+    /// **not** part of `probes`: those are the strategy's measurement, these are the machine's, and a
+    /// report that mixed them would make `answered()` count an endpoint twice.
+    pub baseline: Vec<TargetProbe>,
 }
 
 impl ZapretTestReport {
@@ -568,17 +609,34 @@ impl ZapretTestReport {
     /// group is classified once, by a `match` whose arms are the three cases, rather than by two
     /// independent filters that a later edit could make overlap.
     ///
-    /// A report whose verdict is [`TestOutcome::Error`] has an **empty** degree, whatever the probes
-    /// counted. `Error` means every probe failed without any of them being cut — see
-    /// [`overall_outcome`] — which is a run that never reached the engine and therefore measured
-    /// nothing about the strategy. Returning `0/9` for it would put a number where the honest answer
-    /// is "no measurement happened": `9` claims nine endpoints were exercised, and the row then
-    /// reads as a strategy that blocks everything, which is a verdict nobody reached. The empty
-    /// degree is also what makes the store drop the column (it reads `test_total == 0` as "no
-    /// observation") and the TUI fall back to the verdict, so `error` is what a reader sees.
+    /// A report whose verdict is [`TestOutcome::Error`], [`TestOutcome::Unusable`] or
+    /// [`TestOutcome::Harmful`] has an **empty** degree, whatever the probes counted — `Error`
+    /// because no probe reached an endpoint, `Unusable` because no probe was issued at all, and
+    /// `Harmful` because the number is the wrong one to show. `Error` means every probe failed
+    /// without any of them being cut — see [`overall_outcome`] — which is a run that never reached
+    /// the engine and therefore measured nothing about the strategy. Returning `0/9` for it would put
+    /// a number where the honest answer is "no measurement happened": `9` claims nine endpoints were
+    /// exercised, and the row then reads as a strategy that blocks everything, which is a verdict
+    /// nobody reached. The empty degree is also what makes the store drop the column (it reads
+    /// `test_total == 0` as "no observation") and the TUI fall back to the verdict, so `error` is what
+    /// a reader sees.
+    ///
+    /// `Harmful` joins them for the last of those reasons and not the first two. Its probes *did* run,
+    /// so `0/9` is arithmetically true — but it is the same cell an all-cut strategy gets, and it
+    /// reads as "unblocks nothing" where the finding is "breaks everything". The verdict is the whole
+    /// content of this observation, so the row has to show the verdict; suppressing the degree is what
+    /// makes it. This is the same trade ADR-0092 made for `Error`, applied to the one other verdict
+    /// whose number says something other than what happened.
     #[must_use]
     pub fn degree(&self) -> ZapretTestDegree {
-        if self.outcome == TestOutcome::Error {
+        // `Unusable` joins `Error` here for the same reason: a strategy that could not be put in the
+        // path has no probe results to summarise, and `0/9` would claim nine endpoints were exercised
+        // against it. The two are kept apart in the *verdict* — see `TestOutcome` — because one says
+        // "the network did not answer" and the other says "the run never started".
+        if matches!(
+            self.outcome,
+            TestOutcome::Error | TestOutcome::Unusable | TestOutcome::Harmful
+        ) {
             return ZapretTestDegree {
                 answered: 0,
                 total: 0,
@@ -629,17 +687,45 @@ impl ZapretTestReport {
 /// The rule is deliberately conservative and stated once here rather than per probe:
 ///
 /// * **every** endpoint answered -> [`TestOutcome::Reachable`];
-/// * **no** endpoint answered, and at least one connection was cut -> [`TestOutcome::Unreachable`],
-///   because something on the path is interfering with the traffic, which is what a strategy is
-///   supposed to fix;
-/// * **no** endpoint answered and nothing was cut -> [`TestOutcome::Error`], because that is the
-///   machine having no usable network (or no DNS) rather than a strategy failing to do its job;
 /// * some answered and some did not -> [`TestOutcome::Unreachable`]. §25's rule against optimistic
 ///   reporting decides this case: a strategy that unblocks the front page and leaves the video CDN
 ///   cut has not done what the user asked, and calling that `Reachable` is the failure mode the
 ///   target set above exists to prevent.
+/// * **no** endpoint answered and at least one connection was cut -> [`TestOutcome::Unreachable`],
+///   because something on the path is interfering with the traffic, which is what a strategy is
+///   supposed to fix;
+/// * **no** endpoint answered and nothing was cut -> [`TestOutcome::Error`], because that is the
+///   machine having no usable network (or no DNS) rather than a strategy failing to do its job;
+/// * **no** endpoint answered, and `baseline` says the control endpoints *do* answer on the machine's
+///   own path -> [`TestOutcome::Harmful`]. See below.
+///
+/// # `baseline`, and the one case a run cannot judge by itself
+///
+/// Everything above is read off the run's own probes. `Harmful` cannot be, because the two
+/// situations it has to separate produce the same nine lines: a strategy that unblocks nothing and a
+/// strategy that breaks everything both show `0/9` with every endpoint failing. The endpoints that
+/// tell them apart are the two that carry [`TestTarget::control`] — they answer with no strategy in
+/// the way — but "no endpoint answered" already includes them, so the run alone can say only that
+/// they failed, never *whether they were expected to succeed*.
+///
+/// `baseline` is that expectation, measured: the same control endpoints, probed on
+/// [`ProbeRoute::Host`] in the same run. So the claim `Harmful` makes is a comparison of two
+/// measurements taken moments apart — the controls answered on the machine's own path and did not
+/// answer through the strategy — and not an inference from the shape of the failure. When the
+/// baseline is empty (the strategy itself ran on the host route, so there is nothing to compare
+/// against) or the controls did not all answer on it, the verdict falls back to the two above, and a
+/// machine whose own path cannot reach the controls never produces `Harmful` at all.
+///
+/// Measured on 2026-10-07: `2:general ALT11 [flowseal]` and `2:general ALT7 [flowseal]` time out all
+/// nine endpoints, Google and Cloudflare included, while `www.google.com` answers in 0.25 s and
+/// `www.cloudflare.com` in 1.33 s on the same machine at the same instant and `2:general ALT4
+/// [flowseal]` reaches 8 of 9 through an exit on the same port. The mechanism is in the strategy:
+/// its last TCP profile is filtered **only** by `--ipset-exclude`, so it claims every flow the
+/// earlier profiles did not, and its recipe (`fake:blob=tls_max:…:tcp_ts=-600000`) is one this
+/// project measured as fatal to unblocked traffic. Reporting that as `0/9` said "unblocks nothing"
+/// about a strategy whose actual effect is "breaks everything".
 #[must_use]
-pub fn overall_outcome(probes: &[TargetProbe]) -> TestOutcome {
+pub fn overall_outcome(probes: &[TargetProbe], baseline: &[TargetProbe]) -> TestOutcome {
     if probes.is_empty() {
         return TestOutcome::Error;
     }
@@ -653,6 +739,12 @@ pub fn overall_outcome(probes: &[TargetProbe]) -> TestOutcome {
     if answered > 0 {
         return TestOutcome::Unreachable;
     }
+    // Nothing answered, so the controls failed too — the question is only whether they were expected
+    // not to. `controls_answered_directly` is that expectation, and it is false whenever the baseline
+    // was not measured, which keeps this arm from firing on a run that has no reference.
+    if controls_answered_directly(baseline) {
+        return TestOutcome::Harmful;
+    }
     if probes
         .iter()
         .any(|probe| probe.outcome == ProbeOutcome::Cut)
@@ -661,6 +753,21 @@ pub fn overall_outcome(probes: &[TargetProbe]) -> TestOutcome {
     } else {
         TestOutcome::Error
     }
+}
+
+/// Whether the reference run reached **every** control endpoint on the machine's own path.
+///
+/// `all` rather than `any`: the claim this licenses is "the endpoints that need no bypass were
+/// reachable without one and are not reachable with this strategy", and a control that did not answer
+/// on the direct path was never evidence of anything. An empty baseline answers `false`, which is
+/// what makes "not measured" and "measured and unfavourable" the same verdict rather than two — see
+/// [`overall_outcome`].
+#[must_use]
+pub fn controls_answered_directly(baseline: &[TargetProbe]) -> bool {
+    !baseline.is_empty()
+        && baseline
+            .iter()
+            .all(|probe| probe.outcome == ProbeOutcome::Answered)
 }
 
 // =============================================================================================
@@ -761,6 +868,31 @@ impl<P: ZapretProbe> ZapretTester<P> {
             // No probe ran, so there is no path to name. `from_cache` already says why.
             route: None,
             probes: Vec::new(),
+            // And no reference was measured: a cached answer is not a run, and `harmful` is never
+            // reachable from this constructor because a cached outcome was decided by a run that had
+            // its own baseline.
+            baseline: Vec::new(),
+        }
+    }
+
+    /// A report for a strategy that could not be put in the path at all.
+    ///
+    /// `from_cache` is **false** on purpose, and it is the whole reason this is not
+    /// [`Self::cached_report`]: a rate-limited answer must not be written back over the row it came
+    /// from, while this one must be — the refusal is a fresh conclusion about the strategy, and a row
+    /// left reading `unknown` is exactly what a user could not tell apart from "never tried"
+    /// (ADR-0094).
+    #[must_use]
+    pub fn unusable_report(&self, id: ZapretStrategyId) -> ZapretTestReport {
+        ZapretTestReport {
+            strategy_id: id,
+            outcome: TestOutcome::Unusable,
+            from_cache: false,
+            // Nothing was started, so there is no path and no probe.
+            route: None,
+            probes: Vec::new(),
+            // Nothing was started, so there is nothing to compare against either.
+            baseline: Vec::new(),
         }
     }
 
@@ -799,7 +931,8 @@ impl<P: ZapretProbe> ZapretTester<P> {
         if cancellation.is_cancelled() {
             return cancelled(id);
         }
-        let outcome = overall_outcome(&probes);
+        let baseline = self.probe_baseline(route, &probes, cancellation).await;
+        let outcome = overall_outcome(&probes, &baseline);
         self.cache.insert(
             id,
             Observation {
@@ -813,7 +946,65 @@ impl<P: ZapretProbe> ZapretTester<P> {
             from_cache: false,
             route: Some(route),
             probes,
+            baseline,
         }
+    }
+
+    /// Measure the reference the control endpoints stand for, when it could change the verdict.
+    ///
+    /// Three conditions, and each is what keeps this from being two extra probes on every strategy in
+    /// a sweep of nearly two hundred:
+    ///
+    /// * **the strategy's probes answered nothing.** If anything answered, `overall_outcome` has
+    ///   already decided from the probes alone and the reference cannot move it. This is the common
+    ///   case and it costs nothing.
+    /// * **the strategy's probes did not run on the host's own route.** If they did, the reference
+    ///   *is* the measurement — probing the same endpoints twice through the same path would compare
+    ///   a thing with itself, and `harmful` would be unclaimable in the only situation where it would
+    ///   be meaningless anyway.
+    /// * **the configuration has controls at all.** A target set without them cannot make this claim,
+    ///   and the empty result says so rather than inventing one.
+    ///
+    /// The reference is probed **once per endpoint**, with no retry. [`ATTEMPTS_PER_TARGET`] exists
+    /// because a strategy's desync makes a handshake a coin flip; nothing is in the path here, so a
+    /// control that did not answer on the first attempt is a fact about the machine and repeating the
+    /// question would only cost another budget. That asymmetry is deliberate and it is the reason this
+    /// is a separate function rather than a call to [`Self::probe_all`] with a different target list.
+    async fn probe_baseline(
+        &self,
+        route: ProbeRoute,
+        probes: &[TargetProbe],
+        cancellation: &CancellationToken,
+    ) -> Vec<TargetProbe> {
+        if route == ProbeRoute::Host || cancellation.is_cancelled() {
+            return Vec::new();
+        }
+        if probes
+            .iter()
+            .any(|probe| probe.outcome == ProbeOutcome::Answered)
+        {
+            return Vec::new();
+        }
+        let controls: Vec<TestTarget> = self
+            .config
+            .targets
+            .iter()
+            .copied()
+            .filter(|target| target.control)
+            .collect();
+        if controls.is_empty() {
+            return Vec::new();
+        }
+        let mut baseline = Vec::with_capacity(controls.len());
+        for target in controls {
+            if let Some(line) = self
+                .probe_once(target, ProbeRoute::Host, cancellation)
+                .await
+            {
+                baseline.push(line);
+            }
+        }
+        baseline
     }
 
     /// Run every target's probe through `route`, in **waves**, and retry the ones that did not
@@ -957,6 +1148,7 @@ fn cancelled(id: ZapretStrategyId) -> ZapretTestReport {
         // verdict at all, so naming the route would attach a path to an answer that does not exist.
         route: None,
         probes: Vec::new(),
+        baseline: Vec::new(),
     }
 }
 
@@ -1478,6 +1670,56 @@ mod tests {
         }
     }
 
+    /// A probe that answers on the host's own route and cuts through an exit.
+    ///
+    /// It is the measured finding reduced to two lines: `2:general ALT11 [flowseal]` answered nothing
+    /// through its exit while the control endpoints answered on the machine's own path in the same
+    /// run. Nothing else in the tester can produce [`TestOutcome::Harmful`], so nothing else can test
+    /// it — a probe that behaved the same way on both routes could never tell the two apart.
+    #[derive(Default)]
+    struct RouteAwareProbe {
+        routes: Mutex<Vec<ProbeRoute>>,
+        urls: Mutex<Vec<String>>,
+    }
+
+    impl RouteAwareProbe {
+        fn routes(&self) -> Vec<ProbeRoute> {
+            self.routes.lock().map(|r| r.clone()).unwrap_or_default()
+        }
+
+        fn urls(&self) -> Vec<String> {
+            self.urls.lock().map(|u| u.clone()).unwrap_or_default()
+        }
+    }
+
+    // The same silence, for the same reason, as `ScriptedProbe`'s impl.
+    #[allow(clippy::unused_async_trait_impl)]
+    impl ZapretProbe for RouteAwareProbe {
+        async fn probe(
+            &self,
+            route: ProbeRoute,
+            url: &str,
+            _range_bytes: u32,
+            _timeout: Duration,
+        ) -> ProbeResponse {
+            if let Ok(mut routes) = self.routes.lock() {
+                routes.push(route);
+            }
+            if let Ok(mut urls) = self.urls.lock() {
+                urls.push(url.to_owned());
+            }
+            if route == ProbeRoute::Host {
+                answered()
+            } else {
+                ProbeResponse::failed(
+                    ProbeFailureKind::Cut,
+                    "the middlebox won this handshake",
+                    Duration::from_millis(5),
+                )
+            }
+        }
+    }
+
     fn config(targets: usize) -> ZapretTestConfig {
         config_with_attempts(targets, 1)
     }
@@ -1527,13 +1769,22 @@ mod tests {
         assert_eq!(classify(&timeout), ProbeOutcome::Failed);
     }
 
-    /// The strategy-level rule, in all four of its cases.
+    /// The strategy-level rule, in all five of its cases.
+    ///
+    /// Every case passes an **empty** baseline except the `harmful` one, which is the point: with no
+    /// reference measured the rule is the four-case one it always was, so this test also pins that
+    /// adding `harmful` did not change any verdict a run without a baseline can reach.
     #[test]
     fn the_strategy_verdict_separates_a_blocked_path_from_a_broken_one() {
         use ProbeOutcome::{Answered, Cut, Failed};
 
         let target = MVP_TARGETS[0];
-        let line = |outcome: ProbeOutcome| TargetProbe {
+        let control = MVP_TARGETS
+            .iter()
+            .copied()
+            .find(|target| target.control)
+            .expect("the MVP set carries controls");
+        let line_for = |target: TestTarget, outcome: ProbeOutcome| TargetProbe {
             target,
             outcome,
             status: None,
@@ -1542,28 +1793,248 @@ mod tests {
             attempts: 1,
             detail: None,
         };
+        let line = |outcome: ProbeOutcome| line_for(target, outcome);
         assert_eq!(
-            overall_outcome(&[line(Answered), line(Answered)]),
+            overall_outcome(&[line(Answered), line(Answered)], &[]),
             TestOutcome::Reachable
         );
         // Something is cutting the traffic: that is a strategy not doing its job.
         assert_eq!(
-            overall_outcome(&[line(Cut), line(Cut)]),
+            overall_outcome(&[line(Cut), line(Cut)], &[]),
             TestOutcome::Unreachable
         );
         // Nothing is cutting it and nothing works: the machine has no usable network.
         assert_eq!(
-            overall_outcome(&[line(Failed), line(Failed)]),
+            overall_outcome(&[line(Failed), line(Failed)], &[]),
             TestOutcome::Error
         );
         // Partial success is still not success.
         assert_eq!(
-            overall_outcome(&[line(Answered), line(Cut)]),
+            overall_outcome(&[line(Answered), line(Cut)], &[]),
+            TestOutcome::Unreachable
+        );
+        // Nothing answered, and the control — a target that needs no strategy — answered on the
+        // machine's own path. Same nine lines as the `Cut` case above; the reference is the only
+        // thing that separates them.
+        assert_eq!(
+            overall_outcome(
+                &[line(Cut), line(Failed)],
+                &[line_for(control, Answered), line_for(control, Answered)],
+            ),
+            TestOutcome::Harmful
+        );
+    }
+
+    /// `harmful` is a claim about a *comparison*, so it needs both halves — and each half alone must
+    /// leave the verdict where it was.
+    ///
+    /// The three cases are the three ways the reference can fail to license the claim: it was not
+    /// measured, it was measured and the controls did not answer, or it was measured with only some
+    /// of the controls answering. A rule that read the strategy's probes alone would report `harmful`
+    /// for all three, which is the over-claim this test exists to prevent — a machine whose own path
+    /// cannot reach Google and Cloudflare would label every all-cut strategy as breaking the network.
+    #[test]
+    fn harmful_needs_a_reference_that_actually_answered() {
+        use ProbeOutcome::{Answered, Cut, Failed};
+
+        let cut = MVP_TARGETS[0];
+        let control = MVP_TARGETS
+            .iter()
+            .copied()
+            .filter(|target| target.control)
+            .collect::<Vec<_>>();
+        assert!(control.len() >= 2, "the claim needs more than one control");
+        let line_for = |target: TestTarget, outcome: ProbeOutcome| TargetProbe {
+            target,
+            outcome,
+            status: None,
+            bytes: 0,
+            elapsed_ms: 1,
+            attempts: 1,
+            detail: None,
+        };
+        let probes = [line_for(cut, Cut), line_for(cut, Cut)];
+
+        // Not measured at all.
+        assert_eq!(overall_outcome(&probes, &[]), TestOutcome::Unreachable);
+        // Measured, and the controls did not answer on the machine's own path either.
+        assert_eq!(
+            overall_outcome(
+                &probes,
+                &[line_for(control[0], Cut), line_for(control[1], Failed),],
+            ),
+            TestOutcome::Unreachable
+        );
+        // Measured, and only some of the controls answered — one that did not is not evidence.
+        assert_eq!(
+            overall_outcome(
+                &probes,
+                &[line_for(control[0], Answered), line_for(control[1], Cut),],
+            ),
+            TestOutcome::Unreachable
+        );
+        // All of them answered: the claim holds.
+        assert_eq!(
+            overall_outcome(
+                &probes,
+                &[
+                    line_for(control[0], Answered),
+                    line_for(control[1], Answered),
+                ],
+            ),
+            TestOutcome::Harmful
+        );
+        // And the reference is only consulted when nothing answered: a partial run is decided by its
+        // own probes, whatever the controls did.
+        assert_eq!(
+            overall_outcome(
+                &[line_for(cut, Answered), line_for(cut, Cut)],
+                &[
+                    line_for(control[0], Answered),
+                    line_for(control[1], Answered),
+                ],
+            ),
             TestOutcome::Unreachable
         );
     }
 
-    /// §9.4's rate-limit: a second test inside the window returns the cached outcome and performs
+    /// A strategy that answers nothing through an exit while the controls answer on the host's own
+    /// path is `harmful`, and the reference it was judged against is on the report.
+    ///
+    /// The whole claim is "these two measurements disagree", so the test asserts both of them: the
+    /// nine probes went through the exit and every one of them was cut, and exactly the two control
+    /// endpoints were then probed on [`ProbeRoute::Host`] and answered. A report that carried the
+    /// verdict without the reference would be unfalsifiable, which is why `baseline` is a field.
+    #[tokio::test]
+    async fn a_strategy_that_breaks_the_controls_is_harmful_and_carries_its_reference() {
+        let probe = RouteAwareProbe::default();
+        let mut tester = ZapretTester::new(probe, config(MVP_TARGETS.len()));
+        let route = ProbeRoute::socks(2081);
+
+        let report = tester
+            .test(ZapretStrategyId::new(), route, &CancellationToken::new())
+            .await;
+        assert_eq!(report.outcome, TestOutcome::Harmful);
+        assert_eq!(report.probes.len(), 9);
+        assert!(
+            report
+                .probes
+                .iter()
+                .all(|probe| probe.outcome == ProbeOutcome::Cut)
+        );
+        assert_eq!(
+            report.baseline.len(),
+            2,
+            "one reference line per control: {:?}",
+            report.baseline
+        );
+        assert!(
+            report
+                .baseline
+                .iter()
+                .all(|probe| probe.outcome == ProbeOutcome::Answered),
+            "the controls answered on the host's own path: {:?}",
+            report.baseline
+        );
+        assert!(report.baseline.iter().all(|probe| probe.target.control));
+        assert!(
+            report.degree().is_empty(),
+            "`harmful` shows its verdict, not `0/9`: {:?}",
+            report.degree()
+        );
+
+        // The routes are the evidence that the two halves were measured on different paths — and
+        // that the reference was measured *after* the strategy, on the machine's own route, once per
+        // control and with no retry.
+        let routes = tester.probe.routes();
+        assert_eq!(routes.len(), 11);
+        assert!(routes[..9].iter().all(|seen| *seen == route));
+        assert!(routes[9..].iter().all(|seen| *seen == ProbeRoute::Host));
+        let urls = tester.probe.urls();
+        let controls: Vec<&str> = MVP_TARGETS
+            .iter()
+            .filter(|target| target.control)
+            .map(|target| target.url)
+            .collect();
+        assert_eq!(urls[9..].to_vec(), controls);
+    }
+
+    /// The reference is measured only when it can change the verdict, and each of the three
+    /// conditions is asserted, because each of them is what keeps it from being two extra probes on
+    /// every strategy of a sweep of nearly two hundred.
+    #[tokio::test]
+    async fn the_reference_is_measured_only_when_it_could_change_the_verdict() {
+        // 1. Something answered. The verdict is decided from the probes alone, so the reference is
+        //    not consulted — a scripted probe cannot answer only on the host route, so the assertion
+        //    is on the call count: nine probes for nine targets and not one more.
+        let mut script =
+            vec![ProbeResponse::failed(ProbeFailureKind::Cut, "cut", Duration::from_millis(1)); 8];
+        script.push(answered());
+        let probe = ScriptedProbe::new(script);
+        let mut tester = ZapretTester::new(probe, config(MVP_TARGETS.len()));
+        let report = tester
+            .test(
+                ZapretStrategyId::new(),
+                ProbeRoute::socks(2081),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(report.outcome, TestOutcome::Unreachable);
+        assert!(report.baseline.is_empty());
+        assert_eq!(
+            tester.probe.calls(),
+            9,
+            "a run with an answer measured nothing extra"
+        );
+
+        // 2. The strategy ran on the host's own route, so the reference *is* the measurement.
+        //    Probing the controls again would compare a thing with itself.
+        let probe = ScriptedProbe::new(vec![
+            ProbeResponse::failed(
+                ProbeFailureKind::Cut,
+                "cut",
+                Duration::from_millis(1)
+            );
+            MVP_TARGETS.len()
+        ]);
+        let mut tester = ZapretTester::new(probe, config(MVP_TARGETS.len()));
+        let report = tester
+            .test(
+                ZapretStrategyId::new(),
+                ProbeRoute::Host,
+                &CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(report.outcome, TestOutcome::Unreachable);
+        assert!(report.baseline.is_empty());
+        assert_eq!(tester.probe.calls(), 9);
+
+        // 3. The configuration has no control endpoints, so the claim cannot be made. This is the
+        //    `MVP_TARGETS.iter().take(2)` shape every other test in this module uses — two Discord
+        //    endpoints and nothing to compare against — and it must stay `Unreachable` rather than
+        //    becoming `Harmful` because the reference came back empty for the wrong reason.
+        let probe = ScriptedProbe::new(vec![
+            ProbeResponse::failed(
+                ProbeFailureKind::Cut,
+                "cut",
+                Duration::from_millis(1)
+            );
+            2
+        ]);
+        let mut tester = ZapretTester::new(probe, config(2));
+        let report = tester
+            .test(
+                ZapretStrategyId::new(),
+                ProbeRoute::socks(2081),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(report.outcome, TestOutcome::Unreachable);
+        assert!(report.baseline.is_empty());
+        assert_eq!(tester.probe.calls(), 2);
+    }
+
+    /// The rate-limit: a second test inside the window returns the cached outcome and performs
     /// **no** network I/O.
     #[tokio::test]
     async fn a_repeat_test_inside_the_window_runs_no_probes() {
@@ -1926,24 +2397,37 @@ mod tests {
     /// exists for.
     #[test]
     fn a_fully_blocked_target_set_is_unreachable_rather_than_an_error() {
-        let probes: Vec<TargetProbe> = MVP_TARGETS
+        let cut = |target: TestTarget| TargetProbe {
+            target,
+            outcome: classify(&ProbeResponse::failed(
+                ProbeFailureKind::Cut,
+                "client error (Connect): operation timed out",
+                Duration::from_secs(5),
+            )),
+            status: None,
+            bytes: 0,
+            elapsed_ms: 5000,
+            attempts: 1,
+            detail: None,
+        };
+        let probes: Vec<TargetProbe> = MVP_TARGETS.iter().take(3).copied().map(cut).collect();
+        assert_eq!(overall_outcome(&probes, &[]), TestOutcome::Unreachable);
+
+        // The same nine lines, with the reference measured: the controls answered on the machine's
+        // own path and nothing answered through the strategy. `Unreachable` and `Harmful` are the
+        // same probes and differ only in the second argument, which is the whole reason the second
+        // argument exists.
+        let baseline: Vec<TargetProbe> = MVP_TARGETS
             .iter()
-            .take(3)
+            .copied()
+            .filter(|target| target.control)
             .map(|target| TargetProbe {
-                target: *target,
-                outcome: classify(&ProbeResponse::failed(
-                    ProbeFailureKind::Cut,
-                    "client error (Connect): operation timed out",
-                    Duration::from_secs(5),
-                )),
-                status: None,
-                bytes: 0,
-                elapsed_ms: 5000,
-                attempts: 1,
-                detail: None,
+                outcome: ProbeOutcome::Answered,
+                status: Some(200),
+                ..cut(target)
             })
             .collect();
-        assert_eq!(overall_outcome(&probes), TestOutcome::Unreachable);
+        assert_eq!(overall_outcome(&probes, &baseline), TestOutcome::Harmful);
     }
 
     /// The degree counts endpoints and sorts each service into one of **three** states: whole,
@@ -1978,6 +2462,7 @@ mod tests {
                     detail: None,
                 })
                 .collect(),
+            baseline: Vec::new(),
         };
 
         // Nothing probed: a cached report, whose emptiness is what tells the caller not to persist.
@@ -2102,37 +2587,60 @@ mod tests {
     /// and the verdict when there is not, so a stored `0/9` reached the reader as a verdict on the
     /// strategy. The outcome is taken from [`overall_outcome`] rather than passed in, so the test
     /// fails if either half of the pair moves.
+    ///
+    /// The third shape is ADR-0095's and it is the one that *is* a measurement: every endpoint cut
+    /// while the controls answered on the machine's own path. It keeps the probes and loses the
+    /// numbers, because `0/9` is the cell a merely-ineffective strategy gets and the finding here is
+    /// the opposite of that.
     #[test]
     fn an_error_has_no_degree_where_an_all_cut_run_has_a_zero_one() {
-        let report = |kind: ProbeFailureKind| {
+        let line = |target: TestTarget, outcome: ProbeOutcome| TargetProbe {
+            target,
+            outcome,
+            status: None,
+            bytes: 0,
+            elapsed_ms: 5000,
+            attempts: 1,
+            detail: None,
+        };
+        let report = |kind: ProbeFailureKind, baseline: Vec<TargetProbe>| {
             let probes: Vec<TargetProbe> = MVP_TARGETS
                 .iter()
-                .map(|target| TargetProbe {
-                    target: *target,
-                    outcome: classify(&ProbeResponse::failed(
-                        kind,
-                        kind.as_str(),
-                        Duration::from_secs(5),
-                    )),
-                    status: None,
-                    bytes: 0,
-                    elapsed_ms: 5000,
-                    attempts: 1,
-                    detail: None,
+                .map(|target| {
+                    line(
+                        *target,
+                        classify(&ProbeResponse::failed(
+                            kind,
+                            kind.as_str(),
+                            Duration::from_secs(5),
+                        )),
+                    )
                 })
                 .collect();
             ZapretTestReport {
                 strategy_id: ZapretStrategyId::new(),
-                outcome: overall_outcome(&probes),
+                outcome: overall_outcome(&probes, &baseline),
                 from_cache: false,
                 route: Some(ProbeRoute::Host),
                 probes,
+                baseline,
             }
         };
+        // The reference the controls stand for, when it answered.
+        let controls_answered: Vec<TargetProbe> = MVP_TARGETS
+            .iter()
+            .copied()
+            .filter(|target| target.control)
+            .map(|target| TargetProbe {
+                status: Some(200),
+                outcome: ProbeOutcome::Answered,
+                ..line(target, ProbeOutcome::Answered)
+            })
+            .collect();
 
         // Nothing resolved: the probe never left the machine, so there is no verdict on the strategy
         // and no numbers to put beside one.
-        let no_dns = report(ProbeFailureKind::Dns);
+        let no_dns = report(ProbeFailureKind::Dns, Vec::new());
         assert_eq!(no_dns.outcome, TestOutcome::Error);
         assert_eq!(
             no_dns.probes.len(),
@@ -2146,18 +2654,34 @@ mod tests {
         );
 
         // Nothing connected, for the same reason and with the same result.
-        let no_connect = report(ProbeFailureKind::Connect);
+        let no_connect = report(ProbeFailureKind::Connect, Vec::new());
         assert_eq!(no_connect.outcome, TestOutcome::Error);
         assert!(no_connect.degree().is_empty());
 
         // Everything connected and everything was cut: this *is* a verdict, and `0/9` is the count it
         // was reached from. Suppressing the degree here would erase a real observation.
-        let all_cut = report(ProbeFailureKind::Cut);
+        let all_cut = report(ProbeFailureKind::Cut, Vec::new());
         assert_eq!(all_cut.outcome, TestOutcome::Unreachable);
         let degree = all_cut.degree();
         assert_eq!(degree.ratio(), "0/9");
         assert!(!degree.is_empty());
         assert!(degree.clear_groups.is_empty());
+
+        // The same probes with the reference measured: the strategy is why nothing worked, so the
+        // row has to read `harmful` — and it can only do that if the degree is empty, because the
+        // renderer shows the degree in preference to the verdict whenever there is one.
+        let harmful = report(ProbeFailureKind::Cut, controls_answered);
+        assert_eq!(harmful.outcome, TestOutcome::Harmful);
+        assert_eq!(
+            harmful.probes.len(),
+            9,
+            "the probes did run; the verdict is not about them not running"
+        );
+        assert!(
+            harmful.degree().is_empty(),
+            "`0/9` is the cell an ineffective strategy gets, and this one is not that: {:?}",
+            harmful.degree()
+        );
     }
 
     /// The badge the TUI draws abbreviates a clear group by its first letter, so two groups that

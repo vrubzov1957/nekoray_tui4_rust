@@ -127,6 +127,134 @@ const VISIBILITY_POLLS: u32 = 20;
 /// The pause between visibility polls.
 const VISIBILITY_INTERVAL: Duration = Duration::from_millis(200);
 
+/// How long [`Carrier::run`] watches a container it just started before it will call it started.
+///
+/// The entrypoint installs the capture rule, starts the SOCKS listener and starts the engine — and
+/// the engine can **refuse**. That refusal is fast and fatal: measured on 2026-10-07,
+/// `1:original_bolvan_v2_badsum_3 [bolvan]`, whose argv the zapret1 engine rejects with
+/// `could not mod tls`, is `exited 1` 1.2 s after `docker run -d` returns, while `2:general ALT11
+/// [flowseal]` stays up indefinitely. The window is a margin over that measured number rather than a
+/// round one.
+///
+/// It is deliberately **not** a health probe. A container is `running` from the moment its process
+/// starts, so the only thing this can detect is a container that *stopped* — a slow start can never
+/// be mistaken for a failure, which is what makes a fixed window safe here where a "wait until ready"
+/// budget would not be.
+///
+/// What it costs is up to 2.6 s on every activation, and it passes as soon as the window closes
+/// rather than waiting for anything to happen. What it buys is that a strategy the engine refuses is
+/// reported **as refused**, carrying the engine's own words, instead of as an exit that is up while
+/// every probe through it fails — which is how nine rows in the production catalogue came to read
+/// `error` with no reason attached (ADR-0096).
+const SETTLE_POLLS: u32 = 13;
+
+/// The pause between settle polls.
+const SETTLE_INTERVAL: Duration = Duration::from_millis(200);
+
+/// How many of the engine's last lines [`engine_last_words`] reports.
+///
+/// More than one, because "the last line is the reason" is a claim about an upstream project this
+/// product does not own, and the engine is free to print a routine line after a complaint. It does:
+/// the measured `1:original_bolvan_v2_badsum_3 [bolvan]` reports `could not mod tls` and then the
+/// profile count it had already computed, so a one-line window would have named the profile count.
+///
+/// Three is enough to span a complaint and its trailing context and small enough to stay a message
+/// rather than a log excerpt. It is an upper bound, not a target: an engine that says one thing
+/// reports one thing.
+const ENGINE_LAST_WORDS: usize = 3;
+
+/// A container's log, kept as the two streams the runtime wrote it to.
+///
+/// It is two fields rather than one string because `docker logs` **demuxes** the container's two
+/// streams onto the CLI's own two streams: the container's stdout becomes the CLI's stdout and its
+/// stderr becomes the CLI's stderr. A reader that captures only stdout therefore never sees a single
+/// line the container wrote to stderr — and that is where the engine reports everything that went
+/// wrong. Measured on `1:original_bolvan_v2_badsum_3 [bolvan]`, the reason the engine refuses it
+/// (`could not mod tls`) was on the container's stderr while the routine output was on its stdout, so
+/// the one thing the message existed to carry was the one thing the reader dropped.
+///
+/// The engine's own logging contract is what makes the split meaningful rather than incidental. Both
+/// engines route by severity, in `params.c`:
+///
+/// ```c
+/// int DLOG_CON(const char *format, int syslog_priority, va_list args)
+/// {
+///     return DLOG_FILE(syslog_priority==LOG_ERR ? stderr : stdout, format, args);
+/// }
+/// ```
+///
+/// `DLOG_ERR` is the `LOG_ERR` entry point and everything else — the version banner, the profile
+/// count, the queue binding — goes to stdout. So "the engine's stderr" *is* "the engine's errors",
+/// by the engine's own construction, and reading it is not a heuristic about which line looks like a
+/// failure. That distinction is exactly what [`engine_last_words`] needs and what one merged string
+/// would throw away.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExitLog {
+    /// What the container wrote to its stdout: the entrypoint's progress lines and the engine's
+    /// routine output.
+    pub stdout: String,
+    /// What the container wrote to its stderr: the entrypoint's own complaints, and — by the contract
+    /// above — every error the engine reports.
+    pub stderr: String,
+}
+
+impl ExitLog {
+    /// Both streams as one block of text, for a caller that only displays it.
+    ///
+    /// The entrypoint's progress comes first and the complaints second, which is the order a reader
+    /// wants: what it was doing, then what went wrong. Nothing decides anything from this — the
+    /// separation survives in the fields, and this is for the two consumers that print.
+    #[must_use]
+    pub fn merged(&self) -> String {
+        let mut text = self.stdout.clone();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&self.stderr);
+        text
+    }
+}
+
+/// The lines one stream holds that the engine wrote, with the entrypoint's own removed.
+///
+/// The entrypoint prefixes its lines with `zapret-exit:` and neither engine does, so the filter is a
+/// property of this product's own script rather than a guess about an upstream project's phrasing.
+fn engine_lines(stream: &str) -> Vec<&str> {
+    stream
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("zapret-exit:"))
+        .collect()
+}
+
+/// Why the engine stopped, in its own words.
+///
+/// The **errors first**: the engine's stderr is where it says what went wrong, so when it said
+/// anything there that is the whole answer, and the routine output it printed first is noise in a
+/// one-line message. Only when it died silently does this fall back to its stdout, which is then the
+/// best available evidence — that it got as far as binding a queue and said nothing else.
+///
+/// The **last few** lines rather than the last, because the engine can print after its complaint: the
+/// measured `1:original_bolvan_v2_badsum_3 [bolvan]` reports `could not mod tls` and then a routine
+/// profile count, so the final line alone names the wrong thing.
+///
+/// The lines are joined with ` · ` so the result is one line wherever it is printed: a message with
+/// embedded newlines breaks the CLI's `Error: …` shape and the TUI's single-line status.
+#[must_use]
+pub fn engine_last_words(logs: &ExitLog) -> String {
+    let errors = engine_lines(&logs.stderr);
+    let lines = if errors.is_empty() {
+        engine_lines(&logs.stdout)
+    } else {
+        errors
+    };
+    if lines.is_empty() {
+        return "the engine printed nothing".to_owned();
+    }
+    let start = lines.len().saturating_sub(ENGINE_LAST_WORDS);
+    lines[start..].join(" · ")
+}
+
 /// The ecosystem commands to run when no container runtime is available.
 ///
 /// A constant rather than a message built at each site, because it is printed by the CLI, by the
@@ -176,9 +304,10 @@ struct WslCarrier {
 pub struct ExitStarted {
     /// The container's name.
     pub name: String,
-    /// The runtime's log output so far, for a caller that shows why an exit is unhappy. Empty when
-    /// the entrypoint has not printed anything yet, which is the normal case for a healthy start.
-    pub logs: String,
+    /// The container's log so far, for a caller that shows why an exit is unhappy. Both streams, so
+    /// the engine's own errors are in it. Empty when the entrypoint has not printed anything yet,
+    /// which is the normal case for a healthy start.
+    pub logs: ExitLog,
 }
 
 /// One exit to start, with every choice already made by the caller.
@@ -206,7 +335,11 @@ pub struct ExitRun<'a> {
     pub queue: u16,
     /// The bundle directory, mounted read-only at [`exit::MOUNT_DIR`].
     pub bundle_dir: &'a Path,
-    /// The engine's working directory, mounted read-only at [`exit::ENGINE_CWD`].
+    /// The engine's working directory, mounted **writable** at [`exit::ENGINE_CWD`].
+    ///
+    /// The one mount an exit does not make read-only, because the engine writes here: its
+    /// `--hostlist-auto` cache is a file in its working directory. [`Self::run`] carries the
+    /// measurement and the reason it is still safe.
     pub assets_dir: &'a Path,
     /// The resolver the container's own `/etc/resolv.conf` gets.
     ///
@@ -629,49 +762,7 @@ impl Carrier {
         // refuse.
         let _ = self.output(&["rm", "-f", &spec.name]).await;
 
-        let mut args = vec![
-            "run".to_owned(),
-            "-d".to_owned(),
-            "--name".to_owned(),
-            spec.name.clone(),
-            // The two capabilities `nft -f` and a raw socket need. Nothing else is added: the exit
-            // is a packet filter, not a privileged helper.
-            "--cap-add".to_owned(),
-            "NET_ADMIN".to_owned(),
-            "--cap-add".to_owned(),
-            "NET_RAW".to_owned(),
-            "--dns".to_owned(),
-            spec.resolver.to_owned(),
-            // A bare `-p <p>:<p>` would publish on every interface *and* tie the exit's identity to
-            // a number the image owns. The host is bound explicitly: loopback unless the user asked
-            // for LAN sharing (`shift+-`), so the default is the direction only this machine can
-            // reach. The two ports differ because the container listens on its own fixed port and the
-            // host publishes it somewhere nekotui chose.
-            "-p".to_owned(),
-            format!(
-                "{}:{}:{}",
-                spec.publish_host(),
-                spec.host_port,
-                spec.container_port
-            ),
-            "-v".to_owned(),
-            format!(
-                "{}:{}:ro",
-                self.mount_path(spec.bundle_dir),
-                exit::MOUNT_DIR
-            ),
-            "-v".to_owned(),
-            format!(
-                "{}:{}:ro",
-                self.mount_path(spec.assets_dir),
-                exit::ENGINE_CWD
-            ),
-        ];
-        for label in spec.labels() {
-            args.push("--label".to_owned());
-            args.push(label);
-        }
-        args.push(self.image.clone());
+        let args = self.exit_argv(spec);
 
         // No `--restart`: a crashed exit must be visible as crashed rather than silently resurrected,
         // which is the complaint that opened this track (handbook §5.4).
@@ -681,6 +772,11 @@ impl Carrier {
             // The container is torn down before the error travels: leaving it would make the next
             // attempt on this port remove it anyway, and in between a user would see an exit in the
             // list that is not steering anything.
+            let _ = self.output(&["rm", "-f", &spec.name]).await;
+            return Err(error);
+        }
+
+        if let Err(error) = self.confirm_running(&spec.name).await {
             let _ = self.output(&["rm", "-f", &spec.name]).await;
             return Err(error);
         }
@@ -724,6 +820,76 @@ impl Carrier {
             .await?
             .trim()
             .to_owned())
+    }
+
+    /// The arguments one `docker run` for an **exit** becomes.
+    ///
+    /// Separate from [`Self::run`] for the reason [`Self::container_argv`] is separate from
+    /// [`Self::run_container`]: the mapping from a description to a command line is the part that can
+    /// be wrong in a way nobody notices. This one was inline for as long as it existed, and the mount
+    /// modes below are exactly what that cost — the working directory was read-only, which is correct
+    /// for a file the container only reads and wrong for the one the engine writes, and no test could
+    /// see it because there was no function to test.
+    fn exit_argv(&self, spec: &ExitRun<'_>) -> Vec<String> {
+        let mut args = vec![
+            "run".to_owned(),
+            "-d".to_owned(),
+            "--name".to_owned(),
+            spec.name.clone(),
+            // The two capabilities `nft -f` and a raw socket need. Nothing else is added: the exit
+            // is a packet filter, not a privileged helper.
+            "--cap-add".to_owned(),
+            "NET_ADMIN".to_owned(),
+            "--cap-add".to_owned(),
+            "NET_RAW".to_owned(),
+            "--dns".to_owned(),
+            spec.resolver.to_owned(),
+            // A bare `-p <p>:<p>` would publish on every interface *and* tie the exit's identity to
+            // a number the image owns. The host is bound explicitly: loopback unless the user asked
+            // for LAN sharing (`shift+-`), so the default is the direction only this machine can
+            // reach. The two ports differ because the container listens on its own fixed port and the
+            // host publishes it somewhere nekotui chose.
+            "-p".to_owned(),
+            format!(
+                "{}:{}:{}",
+                spec.publish_host(),
+                spec.host_port,
+                spec.container_port
+            ),
+            // The bundle: the command line, the capture rule, the resolver document. The engine never
+            // writes here, so it is read-only.
+            "-v".to_owned(),
+            format!(
+                "{}:{}:ro",
+                self.mount_path(spec.bundle_dir),
+                exit::MOUNT_DIR
+            ),
+            // The engine's working directory, **writable** — the only mount here that is.
+            //
+            // The engine's cwd is not only where it *reads* its relative file names, it is where it
+            // *writes* them: `--hostlist-auto=<file>` is a discovery cache the engine creates and
+            // appends to as it finds hosts, and upstream runs the engine from the zapret directory,
+            // which is writable. A read-only cwd turns that feature into a startup refusal — measured
+            // on `1:YTDisBystro_34_2 [zapretgui]` and `1:YTDisBystro_34_4 [zapretgui]`, whose engine
+            // exits 1 with `cannot create autohostlist.txt` while the capture rule is installed and
+            // the queue is bound, so the exit reports "up" and every probe through it times out. The
+            // two strategies are in the vendored corpus and their argv is correct; the mount was not.
+            //
+            // It is safe because of what this directory is. It is *derived state*: `exit::reset`
+            // removes the whole bundle before every export, and the export re-materialises each asset
+            // from the content-addressed store, which is never mounted into the container. So nothing
+            // the engine writes here can outlive one activation, and nothing it writes can reach a
+            // file the product owns. The `..` of this mount is the container's own `/`, not the host's
+            // parent directory, so there is nowhere else for it to write either.
+            "-v".to_owned(),
+            format!("{}:{}", self.mount_path(spec.assets_dir), exit::ENGINE_CWD),
+        ];
+        for label in spec.labels() {
+            args.push("--label".to_owned());
+            args.push(label);
+        }
+        args.push(self.image.clone());
+        args
     }
 
     /// The arguments one `docker run` for `spec` becomes.
@@ -826,13 +992,23 @@ impl Carrier {
         self.output(&["rm", "-f", name]).await.map(|_| ())
     }
 
-    /// The container's log output, for a caller that shows why an exit is unhappy.
+    /// The container's log, both streams.
+    ///
+    /// **Both**, and that is the whole point of this signature. The runtime demuxes the container's
+    /// two streams onto the CLI's own, so a reader that returns the CLI's stdout returns only what the
+    /// container wrote to *its* stdout — the engine's routine output, with every error missing. See
+    /// [`ExitLog`] for the measurement and for why the split is the engine's own logging contract
+    /// rather than a guess.
+    ///
+    /// `--tail 40` bounds it because the common case is a healthy exit whose log nobody reads, and a
+    /// container that has been up for a week would otherwise be read in full on every call.
     ///
     /// # Errors
     ///
     /// [`ErrorCode::ExternalProcessFailed`] when the container does not exist.
-    pub async fn logs(&self, name: &str) -> Result<String, PublicError> {
-        self.output(&["logs", "--tail", "40", name]).await
+    pub async fn logs(&self, name: &str) -> Result<ExitLog, PublicError> {
+        let (stdout, stderr) = self.output_streams(&["logs", "--tail", "40", name]).await?;
+        Ok(ExitLog { stdout, stderr })
     }
 
     /// The program and arguments a subcommand becomes on this carrier.
@@ -908,6 +1084,67 @@ impl Carrier {
         )))
     }
 
+    /// Refuse to call an exit started when it has already stopped.
+    ///
+    /// A container that starts and stops within a second is the shape this exists for, and it is
+    /// indistinguishable from a healthy one at every earlier point: `docker run -d` succeeds, the
+    /// bundle is mounted and readable, and the SOCKS listener binds. Only the engine refuses, and its
+    /// refusal takes the whole container down with it because the entrypoint stops the other child as
+    /// soon as either exits — which is the correct behaviour and the reason this check can be a
+    /// liveness poll rather than a log inspection.
+    ///
+    /// The error is [`ErrorCode::ZapretIncompatibleField`] on purpose. It is the code
+    /// `ZapretService::test` reads as "this is a property of the strategy, not of the machine"
+    /// (`is_strategy_fault`), so a strategy the engine refuses is recorded as `unusable` and the sweep
+    /// walks past it rather than stopping on it or filing nine timeouts under its name. The engine's
+    /// own last words go in the `detail`, because "the engine refused" without the reason is a
+    /// message a user cannot act on.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::ZapretIncompatibleField`] when the container stopped inside the settle window, and
+    /// [`ErrorCode::ExternalProcessFailed`] when the runtime cannot be asked about it at all — the
+    /// second is not a strategy fault and must not be classified as one.
+    async fn confirm_running(&self, name: &str) -> Result<(), PublicError> {
+        for _ in 0..SETTLE_POLLS {
+            match self
+                .output(&["inspect", "-f", "{{.State.Status}}", name])
+                .await
+            {
+                Ok(status) if status.trim() == "running" => {}
+                Ok(status) => {
+                    let logs = self.logs(name).await.unwrap_or_default();
+                    // The engine's words go in the **message**, not only in the `detail`, and that is
+                    // a deliberate departure from how the rest of this module reports. `PublicError`'s
+                    // `Display` is the message alone and `nekotui` converts errors with
+                    // `anyhow::Error::msg`, so a `detail` never reaches a terminal — and the reason
+                    // the engine refused is the one thing a user can act on. It is also what the
+                    // sweep's log line prints, so a sweep of two hundred strategies leaves a record
+                    // of *why* each unusable one was unusable.
+                    return Err(PublicError::new(
+                        ErrorCode::ZapretIncompatibleField,
+                        format!(
+                            "the exit started and stopped: the engine refused this strategy ({})",
+                            engine_last_words(&logs)
+                        ),
+                    )
+                    .detail(format!(
+                        "{name} is {}, and the engine's own last words are above. The strategy is \
+                         recorded as unusable and is skipped; it will fail the same way until the \
+                         strategy or the exit image changes. The container was removed.",
+                        status.trim(),
+                    )));
+                }
+                // The runtime cannot describe a container it just started, which is a fault of the
+                // runtime and not of the strategy. Returning the refusal as it stands keeps the two
+                // apart: a machine that cannot answer is not a strategy that cannot run.
+                Err(error) => return Err(error),
+            }
+            tokio::time::sleep(SETTLE_INTERVAL).await;
+        }
+        Ok(())
+    }
+
     /// Run one subcommand and return its stdout, or the refusal that names it.
     async fn output(&self, args: &[&str]) -> Result<String, PublicError> {
         let owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
@@ -915,6 +1152,29 @@ impl Carrier {
     }
 
     async fn output_owned(&self, args: &[String], limit: Duration) -> Result<String, PublicError> {
+        let (stdout, _) = self.output_streams_owned(args, limit).await?;
+        Ok(stdout)
+    }
+
+    /// Both of a subcommand's streams, with the same shape as [`Self::output`].
+    async fn output_streams(&self, args: &[&str]) -> Result<(String, String), PublicError> {
+        let owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        self.output_streams_owned(&owned, CLI_TIMEOUT).await
+    }
+
+    /// Run one subcommand and return **both** of its streams.
+    ///
+    /// The pair exists because one subcommand's stderr is data rather than a complaint: `logs` puts
+    /// the container's stderr records there, and the only way to see them is to read the CLI's stderr
+    /// as well. Everything else wants [`Self::output_owned`], which discards it.
+    ///
+    /// A non-zero status is still an error whichever subcommand it was: a `logs` that failed has a
+    /// reason on one of the two streams, and that reason is the error's message.
+    async fn output_streams_owned(
+        &self,
+        args: &[String],
+        limit: Duration,
+    ) -> Result<(String, String), PublicError> {
         let (program, argv) = self.invocation(args);
         let future = Command::new(&program).args(&argv).output();
         let output = tokio::time::timeout(limit, future)
@@ -937,9 +1197,9 @@ impl Carrier {
                 )
                 .detail(error.to_string())
             })?;
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
             let message = if stderr.trim().is_empty() {
                 stdout.trim().to_owned()
             } else {
@@ -955,7 +1215,7 @@ impl Carrier {
             )
             .detail(message));
         }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        Ok((stdout, stderr))
     }
 }
 
@@ -1135,6 +1395,169 @@ mod tests {
     use super::*;
     use crate::zapret::exit;
 
+    /// Why a container stopped is in the engine's **error** stream, and the entrypoint's own lines
+    /// have to be filtered out of it to reach it.
+    ///
+    /// The log below is `docker logs` from `1:original_bolvan_v2_badsum_3 [bolvan]`, copied verbatim
+    /// and split the way the runtime splits it: the CLI's stdout on the left, its stderr on the right.
+    /// Two things about that split are what this helper is shaped around.
+    ///
+    /// **The refusal is on stderr and the routine output is on stdout.** `could not mod tls` is what
+    /// the engine reports, and `github version …` / `we have 5 …` are what it says on the way. A
+    /// reader that took the CLI's stdout alone — which is what this used to do — saw the routine
+    /// lines and nothing else, and reported them as the reason.
+    ///
+    /// **The engine prints after its complaint.** Within stdout the profile count comes last, so even
+    /// with both streams in hand a one-line window would have named the wrong thing.
+    #[test]
+    fn the_reason_a_container_stopped_is_in_the_engines_error_stream_not_the_entrypoints() {
+        let logs = ExitLog {
+            stdout: "\
+zapret-exit: capture rule installed
+zapret-exit: socks on :1080 · nfqws pid 15
+github version v72.13 (87e058624c72863db53bdaf7fb6f16576dddb6ab)
+
+we have 5 user defined desync profile(s) and default low priority profile 0
+"
+            .to_owned(),
+            stderr: "\
+could not mod tls
+zapret-exit: a child exited; stopping the other
+"
+            .to_owned(),
+        };
+
+        // What the two naive readings would produce, asserted so the shape has something to be a fix
+        // for. The CLI's stdout alone — which is what the reader used to return — never held the
+        // refusal at all; and within it the last engine line is the routine profile count.
+        assert!(
+            !logs.stdout.contains("could not mod tls"),
+            "the refusal is not on the container's stdout, which is why reading only stdout lost it"
+        );
+        let routine = engine_lines(&logs.stdout);
+        assert_eq!(
+            routine.last().copied(),
+            Some("we have 5 user defined desync profile(s) and default low priority profile 0"),
+            "the refusal is not the last line of the routine output either"
+        );
+
+        // The answer is the error stream, with the entrypoint's notice filtered out of it.
+        assert_eq!(engine_last_words(&logs), "could not mod tls");
+
+        // A silent engine falls back to what it did say, rather than to nothing: that it bound a
+        // queue and stopped is the only evidence there is, and it is better than a blank.
+        let quiet = ExitLog {
+            stdout:
+                "zapret-exit: socks on :1080 · nfqws pid 15\nbinding this socket to queue '200'\n"
+                    .to_owned(),
+            stderr: "zapret-exit: a child exited; stopping the other\n".to_owned(),
+        };
+        assert_eq!(
+            engine_last_words(&quiet),
+            "binding this socket to queue '200'",
+            "an engine that said nothing on stderr is reported by what it did say"
+        );
+
+        // Nothing to report is a sentence, not an empty string: the message it is interpolated into
+        // has to read as a sentence whatever the log holds.
+        assert_eq!(
+            engine_last_words(&ExitLog::default()),
+            "the engine printed nothing"
+        );
+        assert_eq!(
+            engine_last_words(&ExitLog {
+                stdout: String::new(),
+                stderr: "zapret-exit: socks on :1080 · nfqws pid 15\n".to_owned(),
+            }),
+            "the engine printed nothing",
+            "the entrypoint's lines are not the engine's words even when they are all there is"
+        );
+
+        // One line, whatever it holds: the result is interpolated into a CLI `Error:` line and a
+        // single-line TUI status, so an embedded newline would break both.
+        let many = ExitLog {
+            stdout: String::new(),
+            stderr: "a\nb\nc\nd\n".to_owned(),
+        };
+        assert!(!engine_last_words(&many).contains('\n'));
+        assert_eq!(engine_last_words(&many), "b · c · d");
+
+        // The two streams are still both reachable for the callers that display rather than decide:
+        // a user running `exit up` sees what the engine said *and* what it complained about.
+        assert!(logs.merged().contains("github version"));
+        assert!(logs.merged().contains("could not mod tls"));
+        assert!(
+            !logs.merged().contains("\n\n\n"),
+            "no blank block between them"
+        );
+    }
+
+    /// The exit's two mounts differ in exactly one thing, and getting it backwards is invisible until
+    /// a strategy needs it.
+    ///
+    /// The bundle is what the engine *reads* — its command line, its capture rule, its resolver
+    /// document — and it is read-only. The working directory is what the engine *writes*, because
+    /// `--hostlist-auto=<file>` is a file the engine creates in its own cwd, and it is writable.
+    /// Measured the wrong way round on `1:YTDisBystro_34_2 [zapretgui]`, whose engine exits 1 with
+    /// `cannot create autohostlist.txt`: the capture rule installs, the queue binds, `exit up` reports
+    /// success, and every probe through the exit times out. Nothing in the argv said so, which is why
+    /// this asserts the argv.
+    #[test]
+    fn an_exits_bundle_is_read_only_and_its_working_directory_is_not() {
+        let carrier = Carrier {
+            cli: "docker".to_owned(),
+            image: "nekotui-zapret-exit:latest".to_owned(),
+            wsl: None,
+        };
+        let spec = ExitRun {
+            name: "nekotui-zapret-exit-2081".to_owned(),
+            host_port: 2081,
+            container_port: exit::CONTAINER_SOCKS_PORT,
+            strategy: "ALT11 [flowseal]",
+            engine: EngineFamily::Nfqws2,
+            queue: 200,
+            bundle_dir: Path::new("/state/exits/2081"),
+            assets_dir: Path::new("/state/exits/2081/assets"),
+            resolver: "1.1.1.1",
+            share_lan: false,
+            role: exit::ZapretExitRole::Transport,
+        };
+        let line = carrier.exit_argv(&spec).join(" ");
+
+        assert!(
+            line.starts_with("run -d --name nekotui-zapret-exit-2081"),
+            "{line}"
+        );
+        // The bundle keeps `:ro`; the working directory must not have it.
+        assert!(
+            line.contains(&format!("-v /state/exits/2081:{}:ro", exit::MOUNT_DIR)),
+            "{line}"
+        );
+        assert!(
+            line.contains(&format!(
+                "-v /state/exits/2081/assets:{} ",
+                exit::ENGINE_CWD
+            )),
+            "the engine's working directory is the one mount that stays writable: {line}"
+        );
+        assert!(
+            !line.contains(&format!(
+                "-v /state/exits/2081/assets:{}:ro",
+                exit::ENGINE_CWD
+            )),
+            "a read-only working directory is what the engine answers with `cannot create \
+             autohostlist.txt`: {line}"
+        );
+        // Loopback by default, and the two capabilities `nft -f` and a raw socket need — nothing more.
+        assert!(line.contains("-p 127.0.0.1:2081:1080"), "{line}");
+        assert!(
+            line.contains("--cap-add NET_ADMIN --cap-add NET_RAW"),
+            "{line}"
+        );
+        assert!(!line.contains("--restart"), "{line}");
+    }
+
+    /// The listing format asks for the labels the records are built from.
     #[test]
     fn the_listing_format_asks_for_the_labels_the_records_are_built_from() {
         // A rename that reached the constants and not the format string would make every exit look

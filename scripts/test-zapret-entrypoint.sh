@@ -47,14 +47,22 @@ fail() {
     failures=$((failures + 1))
 }
 
-# The fake engines. Each appends its own name and the argv it received to a log, then sleeps long
-# enough that the entrypoint's liveness loop is still polling when we kill it.
+# The fake engines. Each appends its own name, its argument **count**, and then one line per
+# argument, to a log; then it sleeps long enough that the entrypoint's liveness loop is still polling
+# when we kill it.
+#
+# One line per argument rather than `"$*"`, because `"$*"` joins the arguments with a space and so
+# cannot tell "one token containing a space" from "two tokens" — which is exactly the distinction the
+# argv transport turns on, and the reason this file has a case for it at all.
 make_fakes() {
     mkdir -p "$tmp/fakebin" "$tmp/opt/zapret2" "$tmp/etc/zapret" "$tmp/zapret"
     for name in nfqws sing-box; do
         cat > "$tmp/fakebin/$name" <<'EOF_FAKE'
 #!/bin/sh
-printf '%s\t%s\n' "$(basename "$0")" "$*" >> "$NEKOTUI_TEST_LOG"
+{
+    printf '%s\targc=%s\n' "$(basename "$0")" "$#"
+    for arg in "$@"; do printf 'ARG[%s]\n' "$arg"; done
+} >> "$NEKOTUI_TEST_LOG"
 sleep 30
 EOF_FAKE
         chmod +x "$tmp/fakebin/$name"
@@ -63,7 +71,10 @@ EOF_FAKE
     # *path* the script chose, not just that some binary ran.
     cat > "$tmp/opt/zapret2/nfqws2" <<'EOF_FAKE'
 #!/bin/sh
-printf '%s\t%s\n' "$(basename "$0")" "$*" >> "$NEKOTUI_TEST_LOG"
+{
+    printf '%s\targc=%s\n' "$(basename "$0")" "$#"
+    for arg in "$@"; do printf 'ARG[%s]\n' "$arg"; done
+} >> "$NEKOTUI_TEST_LOG"
 sleep 30
 EOF_FAKE
     chmod +x "$tmp/opt/zapret2/nfqws2"
@@ -76,6 +87,10 @@ EOF_FAKE
 run_case() {
     label=$1
     engine=$2
+    # The command line, one token per line, as the host writes it. The default is the ordinary shape;
+    # the whitespace case passes its own.
+    argv=${3:-'--qnum=200
+--filter-tcp=80,443'}
     log="$tmp/log-$label"
     : > "$log"
 
@@ -83,7 +98,7 @@ run_case() {
     if [ "$engine" != "__absent__" ]; then
         printf '%s' "$engine" > "$tmp/etc/zapret/engine"
     fi
-    printf -- '--qnum=200\n--filter-tcp=80,443\n' > "$tmp/etc/zapret/argv.txt"
+    printf '%s\n' "$argv" > "$tmp/etc/zapret/argv.txt"
     printf '{"log":{"level":"warn"},"inbounds":[{"type":"socks","tag":"socks-in","listen_port":2080}]}' \
         > "$tmp/etc/zapret/singbox.json"
 
@@ -97,11 +112,13 @@ run_case() {
     child=$!
 
     # The script starts sing-box first and the engine second, so the case is only observable once the
-    # log holds both lines. Polling for that rather than sleeping a fixed time keeps the test fast and
-    # stops it passing merely because the script was slow.
+    # log holds a banner from **both** children. Counting banners rather than lines is what makes that
+    # true now that each fake writes one line per argument: sing-box alone writes several, so a line
+    # count would let the poll return before the engine had even been started.
     waited=0
     while [ "$waited" -lt 200 ]; do
-        if [ "$(wc -l < "$log" 2>/dev/null || echo 0)" -ge 2 ]; then
+        banners=$(grep -c 'argc=' "$log" 2>/dev/null || true)
+        if [ "${banners:-0}" -ge 2 ]; then
             break
         fi
         sleep 0.05
@@ -229,6 +246,49 @@ fi
 checks=$((checks + 1))
 if [ -s "$tmp/log-noz2" ]; then
     fail "a z2 exit against an image without nfqws2 must start no engine, got: $(cat "$tmp/log-noz2")"
+fi
+
+echo "== a token is a token, whatever is in it =="
+
+# 7. The argv transport, which is the reason this case exists at all (ADR-0094).
+#
+# `$(cat argv.txt)` word-split the file and then pathname-expanded it. ZapretGUI's own zapret2 presets
+# name their profiles in prose, so `--name=Все сайты (айпи)` reached the engine as three arguments and
+# the strategy was refused — two shipped presets became unrunnable, and the refusal aborted the sweep
+# that met them. A `*` in a token was worse: it expanded against the working directory, which holds
+# the strategy's own assets, so the engine was handed a list of files nobody asked for.
+#
+# Both are asserted here against the real script, because both are silent: the container comes up and
+# the engine desynchronises something, just not what the strategy said.
+# The working directory holds the strategy's own assets, so a bare glob token is what the old reader
+# would have replaced with them. The decoy makes that visible instead of a no-op: an unmatched glob
+# stays literal, so without a file to match, both readers would have agreed.
+: > "$tmp/zapret/decoy.txt"
+prose_argv='--qnum=200
+--name=Все сайты (айпи)
+*.txt'
+out=$(run_case transport nfqws "$prose_argv")
+checks=$((checks + 1))
+if printf '%s\n' "$out" | grep -q '^ARG\[--name=Все сайты (айпи)\]$'; then
+    :
+else
+    fail "a token with spaces must arrive as one argument, log was: $out"
+fi
+checks=$((checks + 1))
+if printf '%s\n' "$out" | grep -q '^ARG\[\*\.txt\]$'; then
+    :
+else
+    fail "a glob token must arrive verbatim, not expanded, log was: $out"
+fi
+checks=$((checks + 1))
+if printf '%s\n' "$out" | grep -q '^ARG\[decoy\.txt\]$'; then
+    fail "a glob token must not be pathname-expanded against the working directory, log was: $out"
+fi
+checks=$((checks + 1))
+if printf '%s\n' "$out" | grep -q '^nfqws	argc=3$'; then
+    :
+else
+    fail "three lines of argv must be exactly three arguments, log was: $out"
 fi
 
 echo "== a missing argv is still refused =="

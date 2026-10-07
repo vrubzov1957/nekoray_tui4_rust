@@ -1546,7 +1546,36 @@ impl ZapretService {
         if let Some(outcome) = self.cached_outcome(&strategy, refresh) {
             return Ok(self.tester.cached_report(strategy.id, outcome));
         }
-        let planned = self.plan_test_route(&strategy).await?;
+        let planned = match self.plan_test_route(&strategy).await {
+            Ok(planned) => planned,
+            // A refusal that is a property of the **strategy** — it cannot be compiled, or its
+            // bundle cannot be written — is an observation, not a failure of the operation. It is
+            // recorded as one and reported as `unusable`, so a caller walking a catalogue can carry
+            // on and a user sees *why* a row has no numbers.
+            //
+            // This is the shape of the bug ADR-0094 records: the refusal used to travel back as an
+            // `Err`, `run_zapret_sweep` ended on it, and the strategies after it were never measured
+            // at all — with the refused row still reading `unknown`, which is the one thing a reader
+            // cannot distinguish from "nobody has tried this yet".
+            Err(error) if is_strategy_fault(error.code) => {
+                let report = self.tester.unusable_report(strategy.id);
+                self.db
+                    .zapret_record_test(strategy.id, report.outcome, report.degree())
+                    .await?;
+                tracing::warn!(
+                    strategy = %strategy.name,
+                    code = ?error.code,
+                    message = %error.message,
+                    "the strategy cannot be run on this machine; recorded as unusable"
+                );
+                return Ok(report);
+            }
+            // Everything else — no container runtime, a daemon that will not answer, a port pool with
+            // no free slot — is a fact about the machine, and it is returned as a failure because
+            // continuing a sweep through it would measure the strategies after it against a datapath
+            // this step never established.
+            Err(error) => return Err(error),
+        };
         let report = self
             .probe_and_record(&strategy, planned.route, cancellation)
             .await?;
@@ -1985,7 +2014,8 @@ pub struct ZapretExit {
     pub assets: usize,
     /// Where the bundle the container mounts lives.
     pub bundle: PathBuf,
-    /// The runtime's log output so far, empty when the entrypoint has printed nothing.
+    /// The container's log so far — both streams, the engine's errors included — empty when the
+    /// entrypoint has printed nothing.
     pub logs: String,
 }
 
@@ -2592,7 +2622,7 @@ impl ZapretService {
             dropped: exported.dropped,
             assets: exported.bundle.assets.len(),
             bundle: exported.bundle.dir.clone(),
-            logs: started.logs,
+            logs: started.logs.merged(),
         })
     }
 
@@ -2978,6 +3008,36 @@ pub fn exit_target_for(spec: &neko_domain::ZapretStrategySpec) -> CompileTarget 
 
 pub const fn exit_target() -> CompileTarget {
     CompileTarget::NfqwsArgv
+}
+
+/// Whether `code` says "this **strategy** cannot be run here" rather than "the machine cannot run
+/// anything right now".
+///
+/// The distinction decides whether a test that never issued a probe is an observation or a failure,
+/// and it is drawn on the error codes the *strategy* produces rather than on the stage that produced
+/// them, because the same stage also reports machine faults: planning a route compiles the strategy
+/// **and** starts a container, and only the first of those is about the strategy.
+///
+/// The three:
+///
+/// * [`ErrorCode::ZapretIncompatibleField`] — the compiler refused the strategy, including the case
+///   where a token of its command line cannot be carried into the container (ADR-0094).
+/// * [`ErrorCode::ZapretLuaUnknownFunction`] — an `nfqws2` strategy names a Lua function the pinned
+///   engine does not have. Running it would start an engine that desynchronises nothing.
+/// * [`ErrorCode::ZapretAssetMissing`] — a payload or list the strategy references is not in the
+///   catalog. Running it would mean running a strategy with bytes removed from it.
+///
+/// All three are stable properties: the same strategy will fail the same way on the next press, which
+/// is what makes recording them worth doing. A `PortBusy` or an absent daemon is not — those are
+/// transient, and the sweep still stops on them.
+#[must_use]
+pub const fn is_strategy_fault(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::ZapretIncompatibleField
+            | ErrorCode::ZapretLuaUnknownFunction
+            | ErrorCode::ZapretAssetMissing
+    )
 }
 
 #[cfg(test)]
@@ -3932,5 +3992,34 @@ mod tests {
         let snapshot = RuntimeSnapshot::default();
         assert_eq!(snapshot_port_holder(&snapshot, 2081), None);
         assert_eq!(snapshot_port_holder(&snapshot, 2080), None);
+    }
+
+    /// The line between "this strategy cannot run here" and "the machine cannot run anything right
+    /// now" is what decides whether a test that issued no probe is recorded or ends a sweep
+    /// (ADR-0094). Both halves are asserted, because widening the set would turn a transient daemon
+    /// failure into a permanent verdict on the strategy.
+    #[test]
+    fn only_a_strategy_fault_is_a_strategy_fault() {
+        for code in [
+            ErrorCode::ZapretIncompatibleField,
+            ErrorCode::ZapretLuaUnknownFunction,
+            ErrorCode::ZapretAssetMissing,
+        ] {
+            assert!(is_strategy_fault(code), "{code:?} is about the strategy");
+        }
+        for code in [
+            ErrorCode::ExternalProcessFailed,
+            ErrorCode::Timeout,
+            ErrorCode::PortBusy,
+            ErrorCode::NotFound,
+            ErrorCode::InvalidArgument,
+            ErrorCode::DatabaseError,
+            ErrorCode::Cancelled,
+        ] {
+            assert!(
+                !is_strategy_fault(code),
+                "{code:?} is about the machine or the call, and a sweep must still stop on it"
+            );
+        }
     }
 }

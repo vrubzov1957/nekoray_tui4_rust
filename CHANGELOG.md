@@ -1,5 +1,124 @@
 # Changelog
 
+## Unreleased — iteration 34
+
+- **The sweep never stops on a strategy, a refusal is a verdict with the engine's own reason, and a
+  strategy that takes the controls down with it is reported as such** (`ADR-0094`, `ADR-0095`,
+  `ADR-0096`). The maintainer reported three shapes of the same complaint — some strategies «пишет error
+  но восстаналивается», some «совсем не верно работает — останавливая тестер не позволяя перейти к
+  иным, и даже не написано error», and some at «доступность 0 … особенно для zapret2» — and asked for
+  measurements rather than a guess: «проверить врено ли активируем, произвести замеры через контейнеры
+  с такими конфигами, понять в чем л дело, чт оименно как и почему блокируется и починить».
+
+  - **The measurement, class 3 (0 availability).** One port, one image, one instant, four strategies, the
+    same nine probes. The machine's own path is censored: every Discord and YouTube endpoint times out
+    while `www.google.com` answers `200` in 0.25 s and `www.cloudflare.com` in 1.33 s — so the two
+    controls `MVP_TARGETS` already declares are real, and `1:general ALT12` proves the exit machinery
+    works end to end at **9 of 9** through a container. `2:general ALT4` reaches 8 of 9. `2:general
+    ALT11` and `2:general ALT7` reach **0 of 9** — including both controls. Their activation is correct:
+    `rule.nft` installed, the engine bound to queue 200, and `verify-z2-apply.py` reports 21/21 exported
+    with 203 profiles token-identical. The mechanism is in the preset: their last TCP profile's **only**
+    filter is `--ipset-exclude=ipset-exclude.txt`, so it claims Google and Cloudflare too, and its
+    `fake:blob=tls_max:…:tcp_ts=-600000` recipe is fatal to unblocked traffic. **`0/9` meant "breaks
+    everything", not "unblocks nothing"** — which is why the verdict vocabulary needed a word for it.
+
+  - **`TestOutcome::Harmful`, and the reference that makes it measurable.** A run that reaches nothing
+    is `Error` (ADR-0092); a run that cuts every endpoint *and* whose own controls answer on the direct
+    path is `Harmful` — a statement about the strategy, not about the machine. The claim needs a
+    baseline, so the tester now probes the two control endpoints **directly** before the exit is
+    started, and `nekotui zapret test` prints those lines under a `baseline` header so the claim can be
+    checked rather than taken on faith. `harmful` has no degree: the sweep's summary counts it apart
+    from `partial`.
+
+  - **A container that started and stopped is not an exit that is up.** The nine `error` rows in the
+    production catalogue all had the same shape: `exit up` reports success, `exit status` lists an exit,
+    and all nine probes return `000` in ~0.3 ms — a connection refused by a port with nothing behind it.
+    The container was `exited 1` about **1.1 s** after `docker run -d` returned (measured 6/6 on
+    `1:original_bolvan_v2_badsum_3 [bolvan]`, polling exactly as the product does). `Carrier::run` now
+    confirms the container is still `running` before it returns an `ExitStarted`, tearing it down and
+    reporting a refusal otherwise. The code is `ZapretIncompatibleField`, which `is_strategy_fault`
+    reads as "this is the strategy's property, not the machine's", so the sweep records `unusable` and
+    walks past instead of stopping.
+
+  - **The reason was on the container's stderr, and the reader only looked at stdout.** `docker logs`
+    demuxes the container's two streams onto the CLI's *own* two, and `Carrier::logs` returned the CLI's
+    stdout — so it never saw a single line the container wrote to stderr. By the engines' own logging
+    contract that is where every error goes (`nfq/nfqws.c` and `nfq2/params.c`: `DLOG_FILE(syslog_priority
+    == LOG_ERR ? stderr : stdout, …)`). Measured end-to-end: **0 of 5** runs carried the engine's reason
+    before, **5 of 5** after. `Carrier::logs` now returns an `ExitLog { stdout, stderr }` and
+    `engine_last_words` reports the engine's errors first, falling back to its routine output only when
+    it said nothing on stderr. All nine rows now name their cause, deterministically, 2 of 2 each: seven
+    at `could not mod tls`, two at `could not read bin/tls_clienthello_N.bin`.
+
+  - **One of those causes was ours: the engine's working directory was read-only.**
+    `--hostlist-auto=autohostlist.txt` is a discovery cache the engine **creates and appends to** in its
+    working directory — upstream runs the engine from the zapret directory, which is writable. The exit
+    mounted it read-only, so `1:YTDisBystro_34_2 [zapretgui]` and `_34_4` died with `cannot create
+    autohostlist.txt` while the rule installed and the queue bound. The working directory is now the one
+    mount that is writable; it is derived state (`exit::reset` removes the whole bundle before every
+    export, and the assets are re-materialised from the content-addressed store, which is never mounted),
+    so nothing the engine writes there can outlive an activation or reach a file the product owns.
+    `Carrier::exit_argv` was extracted from `run` so the mount modes are testable — it had been inline
+    for as long as it existed and no test could see any of it.
+
+  - **A profile label is now a canonical slug, so no upstream name can take the transport down.**
+    `2:general ALT9 1.9.4 [flowseal]` compiles to a command line carrying `--name=Все сайты (айпи)` —
+    ZapretGUI's own prose. The entrypoint read `argv.txt` with `$(cat …)`, which word-splits and then
+    pathname-expands, so the label arrived as three arguments; `exit::write` compensated by refusing the
+    strategy, which aborted the sweep and left the row at `unknown` rather than `error`. The entrypoint
+    now reads the file as lines (`IFS= read -r` into `set --`), and `compile_nfqws2::canonical_label`
+    transliterates a label to ASCII: a table for Cyrillic and accented Latin, an `u<hex>` escape for any
+    other alphabetic or numeric character — Arabic, Greek, CJK, anything — and `-` for the rest.
+    **Deterministic and total**, so no upstream name can fail the transport again. `verify-z2-apply.py`
+    compares the label as a count and a shape on both sides and asserts the emitted side is a slug.
+
+  - **A container that cannot see its bundle is refused before anything is started.** The entrypoint
+    resolved which engine to run *after* launching `sing-box`, so a bundle asking for an engine the image
+    lacks left a SOCKS listener behind on a netns nothing steered. Resolution moved to the top; the
+    contract test caught the leak, which is what it is for.
+
+  - **Schema step `0014`.** The `CHECK(test_outcome IN (…))` constraint did not admit `unusable` (added
+    earlier in this iteration) or `harmful` — verified against the production database, where
+    `UPDATE … SET test_outcome='unusable'` returned `CHECK constraint failed`. The write path for
+    `unusable` had been dead code since it was written, and only the fact that the sweep stopped before
+    reaching one kept it from failing in the field. `0014` rebuilds the table with the widened constraint,
+    restates all 21 columns, recreates the three indexes, and needs `PRAGMA foreign_keys = OFF` because
+    `zapret_engine_state.active_strategy_id` references it. The new test asserts both new values are
+    *rejected* before the migration and *accepted* after it, that every column is copied, and that the
+    rebuilt table's shape matches a freshly migrated one.
+
+  - **Two causes are measured and left for iteration 35**, both recorded in
+    `docs/working/nekotui-rs-iteration-34-working.md` §4 with the experiments behind them:
+    `could not mod tls` (seven rows) is the engine refusing a profile that sets `fake-tls-mod` alongside a
+    fake TLS that is not a valid ClientHello — isolated A/B/C against the engine itself — and the host can
+    decide that from the argv at export time; and `Technique::FakedSplit.pattern` is typed as a raw byte
+    pattern, so a `--dpi-desync-fakedsplit-pattern=<file>` (two rows) is never resolved or staged, even
+    though every file-naming value in the vendored zapret1 corpus uses exactly one prefix (`bin/`, 4602
+    occurrences) and the asset is present.
+
+  - **The build is the one step that needs the internet, and it needs it from inside the VM.**
+    `just zapret-ctr-setup` failed on this machine with `the daemon cannot reach the registry`, while
+    the host reached both registries in under half a second — so the remedy the message offered
+    ("nothing in this repository can supply that") was wrong about the cause. Measured: with the tunnel
+    down the daemon timed out on 443 to **docker.io and ghcr.io alike** (`dial tcp …: i/o timeout`),
+    and with the TUN up the same pull returned `rc=0`. `ghcr.io` is not a way round this — it is
+    blocked by the same route. Both places a reader meets the failure (`cmd_build`'s refusal and
+    `cmd_doctor`'s advice) now name the actual remedy — bring the tunnel up, the TUN control or the
+    system VPN, because the container VM reaches the network through this host — and `Justfile` says
+    the same on `zapret-ctr-build` and `zapret-ctr-setup`. The base image stays
+    `debian:bookworm-slim` from Docker Hub.
+
+  - **Checks.** `cargo fmt --all -- --check` clean; `cargo check --workspace --all-targets
+    --all-features --locked` warning-free; `cargo test --workspace --locked --no-fail-fast` with only the
+    known `neko-platform::identity` sandbox pair failing (`neko-runtime` 281 passed / 0 failed,
+    `neko-store` 35 passed / 0 failed); `scripts/verify-static.py` 173 passed / 1 failed (the known
+    "no generated build caches"); `scripts/verify-z2-apply.py` 21/21 exported, 203 profiles identical,
+    38 canonical labels, 0 substantive differences; `scripts/test-zapret-entrypoint.sh` 18 checks, all
+    passed; `just zapret-pack-check` up to date. **`cargo clippy … -- -D warnings` is not green and was
+    not before this iteration either** — the baseline stops at `neko-domain`, and once that is fixed ~60
+    further findings appear in `neko-store/src/actor.rs`, `neko-platform` and `neko-import`, none of them
+    in a file this iteration touched.
+
 ## Unreleased — iteration 33
 
 - **A service is reported as whole, partly or absent — and the zapret2 flakiness is the address, not

@@ -1099,7 +1099,7 @@ pub enum Fooling {
     DataNoAck,
     #[serde(rename = "hopbyhop")]
     HopByHop,
-    /// A second IPv6 hop-by-hop extension header. `nfqws`' `parse_fooling` accepts it beside
+    /// A second `IPv6` hop-by-hop extension header. `nfqws`' `parse_fooling` accepts it beside
     /// `hopbyhop` (`FOOL_HOPBYHOP2`, `nfq/nfqws.c` at the pinned tag), and the vendored
     /// `ZapretGUI` corpus uses it (`alt6_181.txt`/`alt6_182.txt`), so it is a capability the engine
     /// has and the IR was missing rather than a corpus defect.
@@ -1526,7 +1526,7 @@ pub struct ZapretStrategySummary {
 /// partially far more often than it came back not at all, because one of its four endpoints resolves
 /// to a single rotating address that is sometimes dead (see `MVP_TARGETS`). Under a two-state badge
 /// that group's contribution disappeared exactly when it had the most to say, and the row read the
-/// same whether YouTube was half-working or entirely cut.
+/// same whether `YouTube` was half-working or entirely cut.
 ///
 /// Keeping the distinction in the *data* rather than in the renderer is what lets the badge show it
 /// as `y` beside `D`/`G`/`C`: the TUI, the CLI report and any future consumer all read the same two
@@ -1560,14 +1560,64 @@ impl ZapretTestDegree {
 }
 
 /// Result of the last connectivity probe of a strategy.
+///
+/// The probe outcomes are about the **network**: something answered, nothing did, or the run never
+/// got far enough to say. [`Self::Unusable`] is about the **strategy**, and it is separate for the
+/// reason [`Self::Error`] is separate from [`Self::Unreachable`]: a reader has to be able to tell
+/// "this strategy does not unblock `YouTube` here" from "this strategy cannot be run here at all",
+/// because only the first is a statement about the strategy's merit.
+///
+/// [`Self::Harmful`] is the third kind of claim and it is about the **combination**: the strategy ran,
+/// the run reached the network, and nothing worked — not even the endpoints that work without a
+/// strategy. It is separated from [`Self::Unreachable`] because a reader's next move is different,
+/// not because the number is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TestOutcome {
+    /// Never measured, or measured so long ago that the observation was dropped.
     Unknown,
+    /// A run is in flight. A UI-only state: it is never persisted as an observation.
     Testing,
+    /// Every endpoint answered.
     Reachable,
+    /// The probes ran, **something** answered, and not all of it did — the ordinary "this strategy
+    /// unblocks some of what was asked and not the rest" verdict, and the only one a degree is
+    /// attached to besides [`Self::Reachable`].
     Unreachable,
+    /// The probes ran and **nothing** answered, while the control endpoints — the two that answer with
+    /// no strategy in the path — answered on the machine's own route in the same run.
+    ///
+    /// The two halves of that sentence are two measurements taken moments apart, and both are needed.
+    /// "Nothing answered" is read off the run's own probes, and by itself it cannot separate this from
+    /// [`Self::Unreachable`]: a strategy that unblocks nothing and a strategy that breaks everything
+    /// both produce nine failed probes. What separates them is that `www.google.com` and
+    /// `www.cloudflare.com` need no bypass, so a run in which they *would* have answered and did not
+    /// is a run in which the strategy is the reason nothing worked.
+    ///
+    /// Measured on `2:general ALT11 [flowseal]`, whose last TCP profile is filtered only by
+    /// `--ipset-exclude` and therefore claims Google and Cloudflare as well, and whose recipe
+    /// (`tcp_ts=-600000`) is one this project had already measured as fatal to unblocked traffic. Its
+    /// nine endpoints all timed out at the full budget while the same machine, at the same instant,
+    /// answered `www.google.com` in 0.25 s and `www.cloudflare.com` in 1.33 s on the direct path.
+    ///
+    /// The distinction is the difference between a reader's two next moves. `unreachable` means "try
+    /// another strategy"; this one means "this strategy is the reason nothing works". Folding it into
+    /// [`Self::Unreachable`] — which is what the vocabulary did before ADR-0095 — showed `0/9` for
+    /// both, and `0/9` reads as "unblocks nothing" rather than "breaks everything".
+    Harmful,
+    /// The probes ran and **none** of them reached an endpoint, without any being cut — a run that
+    /// measured nothing about the strategy (ADR-0092). Distinct from [`Self::Unreachable`], which
+    /// requires at least one probe to have been cut.
     Error,
+    /// The strategy could not be put in the path at all, so no probe was issued: the compiler or the
+    /// exit bundle refused it. This is a property of the strategy and of this machine rather than of
+    /// the network, it does not change between runs, and re-testing it will produce the same answer
+    /// until one of the two changes.
+    ///
+    /// It exists because a sweep used to end on the first such strategy, leaving its row reading
+    /// `unknown` forever and every strategy after it unmeasured — which is how a user came to see a
+    /// catalogue that stops halfway with no explanation (ADR-0094).
+    Unusable,
 }
 
 /// Lifecycle of the single raw-tier engine slot.

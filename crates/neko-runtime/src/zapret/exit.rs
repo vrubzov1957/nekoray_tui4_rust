@@ -41,13 +41,19 @@
 //!
 //! # The one thing the entrypoint cannot represent
 //!
-//! [`ARGV_FILE`] holds one token per line and the container's entrypoint reads it with
-//! `$(cat argv.txt)`, which is word-splitting on whitespace. A token containing whitespace would
-//! therefore be silently split into two arguments — an engine that starts with a mangled command
-//! line, which is the class of failure this whole track exists to stop producing. [`write`] refuses
-//! such a token instead of writing it, and the refusal is a real case rather than a hypothetical
-//! one: `AssetRef::has_safe_name` forbids path traversal but not spaces, so a `.bat` that references
-//! `list general.txt` is representable in the catalog and not representable here.
+//! [`ARGV_FILE`] holds one token per line, and the container's entrypoint reads it as lines — one
+//! `read` per token, handed on with `"$@"`, so no splitting and no pathname expansion (ADR-0094).
+//! The format's own limits are therefore the whole of the contract: a token may hold any byte
+//! **except a newline**, and no token may be empty. Both are refused by [`write`] rather than
+//! written, because either one would produce an engine that starts with a command line nobody
+//! compiled — the class of failure this whole track exists to stop producing.
+//!
+//! Whitespace used to be on that list, and is deliberately not any more. The entrypoint word-split
+//! the file, so `--name=Все сайты (айпи)` — a profile name ZapretGUI's own zapret2 presets carry —
+//! arrived as three arguments and the strategy was refused outright. That made two shipped presets
+//! unrunnable and aborted the sweep that met them; the label is now canonicalised before it is
+//! written (see [`crate::zapret::compile_nfqws2`]), and the reader was corrected to the format it
+//! was always documented to read.
 //!
 //! # Two ports and one shared pool, which is what makes an exit an AUX
 //!
@@ -645,7 +651,7 @@ pub fn plan(config: &CompiledZapretConfig, queue: u16) -> Result<ExitPlan, Publi
 ///
 /// # Errors
 ///
-/// [`ErrorCode::InvalidArgument`] when a token cannot survive the trip through [`ARGV_FILE`] — see
+/// `ZapretIncompatibleField` when a token cannot survive the trip through [`ARGV_FILE`] — see
 /// the module docs. [`ErrorCode::IoError`] when a file cannot be written, and
 /// [`ErrorCode::ZapretAssetMissing`] when the catalog does not hold an asset the strategy references.
 pub fn write(
@@ -746,21 +752,33 @@ pub fn reset(dir: &Path) -> Result<(), PublicError> {
 
 /// Refuse a command line the container's entrypoint cannot reproduce.
 ///
-/// `$(cat argv.txt)` splits on whitespace, so a token containing any is not a token any more. The
-/// engine would then start with a command line that is not the compiled one — and a mangled argv is
-/// precisely the failure that looks like "this strategy does not work on this network".
+/// [`ARGV_FILE`] is one token per line and the entrypoint reads it that way, so the two things that
+/// cannot survive the file are exactly the two refused here: a token holding a line break, which
+/// would be read as two tokens, and an empty token, which is an argument no engine has a use for and
+/// is always a compiler bug rather than a strategy. Everything else — whitespace, punctuation,
+/// quotes, globs, non-ASCII — travels the file verbatim.
+///
+/// The refusal is not a formality: a mangled argv is precisely the failure that looks like "this
+/// strategy does not work on this network", which is the reading ADR-0037 exists to keep out of this
+/// subsystem. It is also no longer the end of a sweep — see
+/// `neko_control::app::AppService::run_zapret_sweep`, which records the refusal against the strategy
+/// and moves on.
 fn check_tokens(argv: &[OsString]) -> Result<(), PublicError> {
     for token in argv {
         let text = token.to_string_lossy();
-        if text.chars().any(char::is_whitespace) || text.is_empty() {
+        if text.contains('\n') || text.contains('\r') || text.is_empty() {
+            // `ZapretIncompatibleField` rather than `InvalidArgument`: the caller has to be able to
+            // tell "this strategy cannot be expressed for this placement" from "you passed a bad
+            // argument", because only the first is a fact about the strategy that a sweep should
+            // record and walk past (`neko_control::zapret::is_strategy_fault`).
             return Err(PublicError::new(
-                ErrorCode::InvalidArgument,
+                ErrorCode::ZapretIncompatibleField,
                 "a token in the compiled command line cannot be handed to a container",
             )
             .detail(format!(
-                "the entrypoint reads {ARGV_FILE} by word-splitting, so a token containing \
-                 whitespace (or an empty token) would be split or dropped; the offending token is \
-                 {text:?}"
+                "the entrypoint reads {ARGV_FILE} one token per line, so a token holding a line \
+                 break would be read as two (and an empty token as an argument with no meaning); \
+                 the offending token is {text:?}"
             )));
         }
     }
@@ -1053,28 +1071,65 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The file is one token per line, so a line break is the one byte a token cannot hold — and an
+    /// empty token is the one shape that has no meaning.
     #[test]
-    fn a_token_that_word_splitting_would_mangle_is_refused() {
-        // `$(cat argv.txt)` splits on whitespace, so an asset name with a space is representable in
-        // the catalog (`has_safe_name` forbids traversal, not spaces) and not representable here.
-        // Refusing is the whole point: writing it would start the engine with a command line that is
-        // not the compiled one, and a mangled argv looks exactly like "this strategy does not work".
-        let dir = temp_dir("whitespace");
+    fn only_a_line_break_or_an_empty_token_is_refused() {
+        let dir = temp_dir("line-break");
         let config = argv_config(
-            &["--hostlist=list general.txt"],
+            &["--hostlist=list\ngeneral.txt"],
             window(&["443"], &[]),
             Vec::new(),
         );
-        let plan = plan(&config, 200).expect("a plan");
-        let error = write(&plan, &network(), &dir, &dir.join("exit")).expect_err("must refuse");
-        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        let exit_plan = plan(&config, 200).expect("a plan");
+        let error =
+            write(&exit_plan, &network(), &dir, &dir.join("exit")).expect_err("must refuse");
+        assert_eq!(error.code, ErrorCode::ZapretIncompatibleField);
         assert!(
             error
                 .detail
                 .unwrap_or_default()
-                .contains("list general.txt")
+                .contains("list\\ngeneral.txt")
         );
         assert!(!dir.join("exit").exists(), "nothing was written");
+        let _ = fs::remove_dir_all(&dir);
+
+        let dir = temp_dir("empty-token");
+        let config = argv_config(&["--filter-tcp=443", ""], window(&["443"], &[]), Vec::new());
+        let exit_plan = plan(&config, 200).expect("a plan");
+        let error =
+            write(&exit_plan, &network(), &dir, &dir.join("exit")).expect_err("must refuse");
+        assert_eq!(error.code, ErrorCode::ZapretIncompatibleField);
+        assert!(!dir.join("exit").exists(), "nothing was written");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Everything else reaches the file verbatim, which is what the entrypoint's line-oriented read
+    /// makes possible. The token with a space is the case that used to be refused — and refusing it
+    /// made two shipped zapret2 presets unrunnable, because ZapretGUI names its profiles in prose.
+    #[test]
+    fn a_token_holding_whitespace_quotes_or_a_glob_is_written_verbatim() {
+        let dir = temp_dir("verbatim");
+        let tokens = [
+            "--name=vse-sayty-aypi",
+            "--name=a label with spaces",
+            "--hostlist=*.txt",
+            "--lua-desync=hostfakesplit:host=a\"b'c",
+            "--ipset=a$b`c`",
+        ];
+        let config = argv_config(&tokens, window(&["443"], &[]), Vec::new());
+        let plan = plan(&config, 200).expect("a plan");
+        let bundle = write(&plan, &network(), &dir, &dir.join("exit")).expect("a bundle");
+        let written = fs::read_to_string(&bundle.argv).expect("read the command line");
+        let lines = written.lines().collect::<Vec<_>>();
+        // `--qnum` is added by the planner and leads, exactly as it does for every other bundle.
+        let expected = std::iter::once("--qnum=200")
+            .chain(tokens)
+            .collect::<Vec<_>>();
+        assert_eq!(lines, expected, "one token per line, byte for byte");
+        // And the file is newline-terminated, so the entrypoint's `read` loop ends on a clean EOF
+        // rather than on a partial line it would have to special-case.
+        assert!(written.ends_with('\n'));
         let _ = fs::remove_dir_all(&dir);
     }
 

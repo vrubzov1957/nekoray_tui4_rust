@@ -1385,7 +1385,9 @@ async fn test(
         .context("probe the endpoints")?;
     print_report(&report, &config);
     if report.outcome == neko_domain::TestOutcome::Unreachable
+        || report.outcome == neko_domain::TestOutcome::Harmful
         || report.outcome == neko_domain::TestOutcome::Error
+        || report.outcome == neko_domain::TestOutcome::Unusable
     {
         // A non-zero exit is what makes the tester usable in a loop over strategies, which is how
         // the upstream tool it mirrors is used.
@@ -1433,6 +1435,25 @@ fn print_report(report: &ZapretTestReport, config: &ZapretTestConfig) {
              (0 answered, 0 cut) — nothing here is a measurement of the strategy",
             report.probes.len()
         );
+    } else if report.outcome == neko_domain::TestOutcome::Unusable {
+        // Not "0/9": no probe was issued, so there is no denominator. A reader who saw numbers here
+        // would read a blocked strategy, and the remedy for that is another strategy — while the
+        // remedy for this one is nothing at all, because the strategy cannot be run in a container.
+        println!(
+            "test     {outcome} — the strategy could not be put in the path, so nothing was \
+             measured; it will fail the same way until the strategy or this machine changes"
+        );
+    } else if report.outcome == neko_domain::TestOutcome::Harmful {
+        // The two halves of the claim, printed as the two measurements they are: what the strategy
+        // did, and what the same endpoints did with nothing in the path. A reader who is going to
+        // stop using a strategy on the strength of this line has to be able to see both — and the
+        // `baseline` lines below are what make it checkable rather than asserted.
+        println!(
+            "test     {outcome} — none of the {} endpoints answered, and the control endpoints \
+             answered on this machine's own path with no strategy in the way: this strategy is why \
+             nothing works, not merely a strategy that unblocks nothing",
+            report.probes.len()
+        );
     } else {
         println!(
             "test     {outcome} — {}/{} endpoints answered, {} cut",
@@ -1452,28 +1473,21 @@ fn print_report(report: &ZapretTestReport, config: &ZapretTestConfig) {
         HttpsProbe::DESCRIPTION,
     );
     for probe in &report.probes {
-        let status = probe
-            .status
-            .map_or_else(|| "-".to_owned(), |status| status.to_string());
-        // The attempt count is only worth a reader's attention when it is not one: "answered on
-        // attempt 2" is a fact about the path that a single `answered` would hide, and a line that
-        // said `attempt 1` on every healthy endpoint would be noise.
-        let note = match (probe.attempts, probe.detail.as_deref()) {
-            (1, Some(detail)) => detail.to_owned(),
-            (1, None) => String::new(),
-            (attempts, Some(detail)) => format!("attempt {attempts}: {detail}"),
-            (attempts, None) => format!("attempt {attempts}"),
-        };
+        print_probe_line(probe);
+    }
+    // The reference, when one was measured — which is exactly when the strategy's own probes answered
+    // nothing. Printed after the strategy's lines and under a header that says what it is, because a
+    // reader who took these for more strategy probes would read nine failures where the interesting
+    // fact is the two endpoints that *worked* without the strategy.
+    if !report.baseline.is_empty() {
         println!(
-            "  {:<8} {:<12} {:<24} {:<6} {:>6}ms {:>7}B  {}",
-            probe.outcome.as_str(),
-            probe.target.group,
-            probe.target.key,
-            status,
-            probe.elapsed_ms,
-            probe.bytes,
-            note,
+            "baseline {} control endpoints, probed on this machine's own path with no strategy in \
+             the way — what the rows above are measured against",
+            report.baseline.len()
         );
+        for probe in &report.baseline {
+            print_probe_line(probe);
+        }
     }
     // The same two-state reading the TUI's badge shows, spelled out: a service is *whole* when every
     // one of its endpoints answered and *partly* when only some did, and a service in neither list
@@ -1492,6 +1506,36 @@ fn print_report(report: &ZapretTestReport, config: &ZapretTestConfig) {
             group_names(&degree.partial_groups)
         );
     }
+}
+
+/// One endpoint's line, shared by the strategy's probes and the control baseline.
+///
+/// Shared rather than duplicated because the two lists are meant to be read *against* each other —
+/// "the strategy timed out `google-web`, the baseline answered it in 240 ms" is one comparison, and
+/// two formats would be two things for a reader to line up.
+fn print_probe_line(probe: &neko_runtime::zapret::tester::TargetProbe) {
+    let status = probe
+        .status
+        .map_or_else(|| "-".to_owned(), |status| status.to_string());
+    // The attempt count is only worth a reader's attention when it is not one: "answered on
+    // attempt 2" is a fact about the path that a single `answered` would hide, and a line that
+    // said `attempt 1` on every healthy endpoint would be noise.
+    let note = match (probe.attempts, probe.detail.as_deref()) {
+        (1, Some(detail)) => detail.to_owned(),
+        (1, None) => String::new(),
+        (attempts, Some(detail)) => format!("attempt {attempts}: {detail}"),
+        (attempts, None) => format!("attempt {attempts}"),
+    };
+    println!(
+        "  {:<8} {:<12} {:<24} {:<6} {:>6}ms {:>7}B  {}",
+        probe.outcome.as_str(),
+        probe.target.group,
+        probe.target.key,
+        status,
+        probe.elapsed_ms,
+        probe.bytes,
+        note,
+    );
 }
 
 /// A group list as a comma-separated run, or `none` when it is empty.
@@ -1518,7 +1562,9 @@ fn outcome_name(outcome: neko_domain::TestOutcome) -> &'static str {
         neko_domain::TestOutcome::Testing => "testing",
         neko_domain::TestOutcome::Reachable => "reachable",
         neko_domain::TestOutcome::Unreachable => "unreachable",
+        neko_domain::TestOutcome::Harmful => "harmful",
         neko_domain::TestOutcome::Error => "error",
+        neko_domain::TestOutcome::Unusable => "unusable",
     }
 }
 
@@ -1743,6 +1789,7 @@ mod tests {
             neko_domain::TestOutcome::Reachable,
             neko_domain::TestOutcome::Unreachable,
             neko_domain::TestOutcome::Error,
+            neko_domain::TestOutcome::Unusable,
         ] {
             assert!(!outcome_name(outcome).is_empty());
         }

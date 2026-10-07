@@ -135,7 +135,9 @@ pub(crate) fn test_outcome_to_db(outcome: TestOutcome) -> &'static str {
         TestOutcome::Testing => "testing",
         TestOutcome::Reachable => "reachable",
         TestOutcome::Unreachable => "unreachable",
+        TestOutcome::Harmful => "harmful",
         TestOutcome::Error => "error",
+        TestOutcome::Unusable => "unusable",
     }
 }
 
@@ -145,7 +147,9 @@ pub(crate) fn test_outcome_from_db(value: &str) -> Option<TestOutcome> {
         "testing" => Some(TestOutcome::Testing),
         "reachable" => Some(TestOutcome::Reachable),
         "unreachable" => Some(TestOutcome::Unreachable),
+        "harmful" => Some(TestOutcome::Harmful),
         "error" => Some(TestOutcome::Error),
+        "unusable" => Some(TestOutcome::Unusable),
         _ => None,
     }
 }
@@ -250,7 +254,9 @@ mod tests {
             TestOutcome::Testing,
             TestOutcome::Reachable,
             TestOutcome::Unreachable,
+            TestOutcome::Harmful,
             TestOutcome::Error,
+            TestOutcome::Unusable,
         ] {
             assert_eq!(
                 test_outcome_from_db(test_outcome_to_db(outcome)),

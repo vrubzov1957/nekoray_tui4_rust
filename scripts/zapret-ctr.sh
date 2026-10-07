@@ -971,9 +971,13 @@ cmd_doctor() {
             say "         the whole of the build's dependence on the network. It is made by the"
             say "         daemon rather than by this host, so a host that can pull is not evidence."
             say ""
-            say "advice   run 'zapret-ctr-repair'. If it reports nothing to repair, the network the"
-            say "         daemon sits on cannot reach docker.io at all, and nothing in this repository"
-            say "         can supply that."
+            say "advice   run 'zapret-ctr-repair'. If it reports nothing to repair, the daemon's"
+            say "         machine has no route to the registry rather than a broken one. The container"
+            say "         VM reaches the network through this host, so whatever tunnel the host needs"
+            say "         to reach it — the TUN control, or the system VPN — has to be up before the"
+            say "         base image can be fetched. A host that can pull is not evidence that the VM"
+            say "         can: the two fail independently, and the host's own success is exactly what"
+            say "         makes this read as a broken daemon. Bring the tunnel up and retry."
             verdict=1
             ;;
     esac
@@ -1207,7 +1211,11 @@ cmd_build() {
 Its output above says why; 'zapret-ctr-doctor' reports the same facts"
             fi
             die "the daemon cannot reach the registry, so the image cannot be built. \
-Run 'zapret-ctr-repair' for what was found and what could not be fixed, or 'zapret-ctr-doctor'"
+Run 'zapret-ctr-repair' for what was found and what could not be fixed, or 'zapret-ctr-doctor'. \
+If neither has anything to repair, the daemon's machine has no route to the registry rather than a \
+broken one: the container VM reaches the network through this host, so whatever tunnel the host \
+needs to reach it — the TUN control, or the system VPN — has to be up before the base image can be \
+fetched"
         fi
         ok "the daemon reached the registry after the repair"
     else

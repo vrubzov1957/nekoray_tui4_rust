@@ -17,10 +17,11 @@ const MIGRATION_10: &str = include_str!("../migrations/0010_dns_journal.sql");
 const MIGRATION_11: &str = include_str!("../migrations/0011_zapret_engine_family.sql");
 const MIGRATION_12: &str = include_str!("../migrations/0012_warp_state.sql");
 const MIGRATION_13: &str = include_str!("../migrations/0013_zapret_partial_groups.sql");
+const MIGRATION_14: &str = include_str!("../migrations/0014_zapret_outcome_vocabulary.sql");
 /// A **repair**, not a schema step — see the block in [`migrate`] and the file's own header for why
 /// it lives outside `migrations/`.
 const REPAIR_9: &str = include_str!("../repairs/0009_zapret_last_strategy_restored.sql");
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 13;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 14;
 
 pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
@@ -292,6 +293,20 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         )?;
         tx.commit()?;
     }
+    if current < 14 {
+        // `0014` widens `zapret_strategies.test_outcome` to admit `harmful` and `unusable`, which
+        // means rebuilding the table — SQLite has no way to redefine a `CHECK`. The rebuild needs
+        // enforcement off, and the reason is *not* the one `0004` had: nothing cascades **out of**
+        // `zapret_strategies`, but `zapret_engine_state.active_strategy_id` references it with
+        // `ON DELETE SET NULL`, so an enforced `DROP TABLE` would run an implicit `DELETE` and clear
+        // the user's active strategy. `apply_zapret_migration` is the shared helper for exactly this
+        // shape — toggle outside the transaction, run, restore, `PRAGMA foreign_key_check`.
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        let outcome = apply_outcome_vocabulary_migration(conn);
+        let restored = conn.execute_batch("PRAGMA foreign_keys = ON;");
+        outcome?;
+        restored?;
+    }
     ensure_seed_data(conn)?;
     Ok(())
 }
@@ -323,13 +338,40 @@ fn apply_zapret_migration(conn: &Connection) -> rusqlite::Result<()> {
     tx.commit()?;
     // With enforcement off, the rebuild could not have reported a broken reference. Fail loudly
     // rather than leave a catalog whose rows point at groups that no longer exist.
+    verify_foreign_keys(conn, "0004")
+}
+
+/// `0014`: rebuild `zapret_strategies` so its `test_outcome` `CHECK` admits `harmful` and `unusable`.
+///
+/// Split out from the block in [`migrate`] for the same reason [`apply_zapret_migration`] is: the
+/// caller has to toggle `PRAGMA foreign_keys` **around** the transaction — the pragma is silently
+/// ignored inside one — and a helper is what keeps the toggle, the batch and the verification in one
+/// readable place. The `PRAGMA foreign_key_check` at the end is not decoration: with enforcement off
+/// nothing would have reported a copy that broke a reference, and the table it rebuilds is the one
+/// `zapret_engine_state.active_strategy_id` points into.
+fn apply_outcome_vocabulary_migration(conn: &Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(MIGRATION_14)?;
+    tx.execute(
+        "INSERT INTO schema_migrations(version, applied_at) VALUES(14, ?1)",
+        [now_ms()],
+    )?;
+    tx.commit()?;
+    verify_foreign_keys(conn, "0014")
+}
+
+/// Refuse to leave a rebuilt schema whose references do not resolve.
+///
+/// `step` names the migration in the error, because the two callers rebuild different tables and a
+/// reader needs to know which one left the catalog inconsistent.
+fn verify_foreign_keys(conn: &Connection, step: &str) -> rusqlite::Result<()> {
     let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
     let mut rows = stmt.query([])?;
     if let Some(row) = rows.next()? {
         let table: String = row.get(0)?;
         return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
             std::io::Error::other(format!(
-                "migration 0004 left dangling foreign key references in `{table}`"
+                "migration {step} left dangling foreign key references in `{table}`"
             )),
         )));
     }
@@ -1231,6 +1273,172 @@ mod tests {
         )
         .expect("record applied version 12");
         conn
+    }
+
+    /// Build a database that is exactly at schema version 13 — the shape iteration 33 left behind —
+    /// so the v13 -> v14 rebuild is exercised against a table with rows and an active strategy.
+    fn open_v13(path: &Path) -> Connection {
+        let conn = open_v12(path);
+        conn.execute_batch(MIGRATION_13).expect("migration 13");
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(13, ?1)",
+            [now_ms()],
+        )
+        .expect("record applied version 13");
+        conn
+    }
+
+    /// `0014` widens the outcome vocabulary, and the three ways a table rebuild goes wrong are what
+    /// this asserts against.
+    ///
+    /// * **A dropped column.** A rebuild restates the schema in full, so a column omitted from the
+    ///   `CREATE TABLE` is a column silently *gone* — `0008` lost `last_strategy_id` that way and
+    ///   `0009` had to restore it. `table_shape` is compared against a freshly migrated database, so
+    ///   a column the rebuild forgets fails here rather than at the first read of it.
+    /// * **A lost selection.** `zapret_engine_state.active_strategy_id` references
+    ///   `zapret_strategies(id)` with `ON DELETE SET NULL`, so an enforced `DROP TABLE` inside the
+    ///   rebuild would run an implicit `DELETE` and clear the user's active strategy. The test seeds
+    ///   one and requires it to survive.
+    /// * **A vocabulary that still does not fit.** The point of the step: the two values the tester
+    ///   can now reach must be writable. `unusable` was already reachable before this migration and
+    ///   its write would have failed with a `CHECK` violation, which is why the assertion is on both
+    ///   values and not only on the new one.
+    ///
+    /// It also checks the three indexes the rebuild has to recreate, because `DROP TABLE` takes them
+    /// with it and nothing else would notice.
+    #[test]
+    fn upgrading_a_v13_database_widens_the_outcome_vocabulary_without_losing_a_column_or_a_selection()
+     {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-migrate-v13-outcomes-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let conn = open_v13(&path);
+        let group = seed_v3_catalog(&conn);
+        let strategy = seed_zapret_strategy(&conn, group);
+        // A strategy whose row already carries an observation, so the copy is asserted to carry the
+        // values and not only the columns.
+        conn.execute(
+            "UPDATE zapret_strategies SET test_outcome='unreachable',test_answered=7,test_total=9,\
+             test_clear_groups='Discord',test_partial_groups='YouTube',engine_family='nfqws2' \
+             WHERE id=?1",
+            params![strategy.to_string()],
+        )
+        .expect("record an observation");
+        conn.execute(
+            "INSERT INTO zapret_engine_state(id,active_strategy_id,engine,generation,pid,status,last_error,updated_at,last_strategy_id) VALUES(1,?1,'nfqws',4,NULL,'running',NULL,?2,?1)",
+            params![strategy.to_string(), now_ms()],
+        )
+        .expect("seed the engine slot");
+
+        // The old vocabulary really is the old one, so the assertions below are about this step and
+        // not about a `CHECK` that was already wide enough.
+        for value in ["harmful", "unusable"] {
+            assert!(
+                conn.execute(
+                    "UPDATE zapret_strategies SET test_outcome=?1 WHERE id=?2",
+                    params![value, strategy.to_string()],
+                )
+                .is_err(),
+                "`{value}` must be rejected before 0014 — otherwise this test proves nothing"
+            );
+        }
+
+        let before = table_shape(&conn, "zapret_strategies");
+        migrate(&conn).expect("upgrade v13 -> v14");
+
+        // Every outcome the domain can now reach is writable, and the row still reads back.
+        for value in ["harmful", "unusable", "unreachable"] {
+            conn.execute(
+                "UPDATE zapret_strategies SET test_outcome=?1 WHERE id=?2",
+                params![value, strategy.to_string()],
+            )
+            .unwrap_or_else(|error| panic!("`{value}` must be writable after 0014: {error}"));
+        }
+        conn.execute(
+            "UPDATE zapret_strategies SET test_outcome='unreachable' WHERE id=?1",
+            params![strategy.to_string()],
+        )
+        .expect("restore the stored observation");
+
+        let stored: (i64, i64, String, String, String) = conn
+            .query_row(
+                "SELECT test_answered,test_total,test_clear_groups,test_partial_groups,engine_family FROM zapret_strategies WHERE id=?1",
+                params![strategy.to_string()],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .expect("read the row back");
+        assert_eq!(
+            stored,
+            (
+                7,
+                9,
+                "Discord".to_owned(),
+                "YouTube".to_owned(),
+                "nfqws2".to_owned()
+            ),
+            "the rebuild must copy every column's value, not only its declaration"
+        );
+
+        let active: Option<String> = conn
+            .query_row(
+                "SELECT active_strategy_id FROM zapret_engine_state WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read the engine slot");
+        assert_eq!(
+            active.as_deref(),
+            Some(strategy.to_string().as_str()),
+            "the rebuild must not clear the user's active strategy"
+        );
+
+        let fresh_path = std::env::temp_dir().join(format!(
+            "nekotui-migrate-v13-fresh-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let fresh = Connection::open(&fresh_path).expect("open a fresh database");
+        migrate(&fresh).expect("build the current schema from empty");
+        assert_eq!(
+            before,
+            table_shape(&conn, "zapret_strategies"),
+            "a rebuild that widens a CHECK must not change the table's shape"
+        );
+        assert_eq!(
+            table_shape(&conn, "zapret_strategies"),
+            table_shape(&fresh, "zapret_strategies"),
+            "an upgraded strategies table must be indistinguishable from a freshly created one"
+        );
+        for index in [
+            "idx_zapret_strategies_group_order",
+            "idx_zapret_strategies_group_name",
+            "idx_zapret_strategies_one_active",
+        ] {
+            for (label, connection) in [("upgraded", &conn), ("fresh", &fresh)] {
+                let present: i64 = connection
+                    .query_row(
+                        "SELECT COUNT(1) FROM sqlite_master WHERE type='index' AND name=?1",
+                        params![index],
+                        |row| row.get(0),
+                    )
+                    .expect("count the index");
+                assert_eq!(present, 1, "`{index}` must exist on the {label} database");
+            }
+        }
+        migrate(&conn).expect("a second migrate is idempotent");
+
+        drop(fresh);
+        drop(conn);
+        let _ = std::fs::remove_file(fresh_path);
+        let _ = std::fs::remove_file(path);
     }
 
     /// The WARP state row appears on a database that predates it, and it carries no secret.

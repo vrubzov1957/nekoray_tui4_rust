@@ -220,6 +220,14 @@ zapret-ctr-repair:
 # Lua no longer matches the index the product was compiled against (ADR-0076). The build finishes by
 # running the image's own `nfqws2 --version` and requiring the `lua_compat` it prints to be the one
 # `upstream/zapret2.toml` pins.
+#
+# **This recipe is the one step in the track that needs the internet, and it needs it from inside the
+# VM rather than from here.** The base image (`debian:bookworm-slim`, `packaging/zapret-ctr/Dockerfile`)
+# is fetched by the *daemon*, so a host that can pull is not evidence that the daemon can: measured on
+# this machine with the tunnel down, the daemon timed out on 443 to **both** docker.io and ghcr.io while
+# the host reached both in under half a second. If the build fails with "the daemon cannot reach the
+# registry", bring the tunnel up — the TUN control, or the system VPN — and retry. Nothing else in the
+# ecosystem, and nothing at all in `import`/`pack-install`, touches the network.
 zapret-ctr-build:
     {{ctr}} build
 
@@ -336,6 +344,11 @@ zapret-ctr-import-app:
 # command is `just zapret-ctr-exit-up <strategy>`. On Windows it starts with `zapret-ctr-carrier`, so the
 # setup no longer aborts on a machine whose only daemon is Docker Desktop: the carrier the exits need is
 # brought up first, and `zapret-ctr-doctor` then has a daemon it can pass.
+#
+# The one thing here that needs the internet is the image build — and it needs it from inside the VM, so
+# a tunnel may have to be up first. `zapret-ctr-build` carries the measurement and the remedy; the short
+# version is that "the daemon cannot reach the registry" with a working host route means the TUN (or the
+# system VPN) is down.
 zapret-ctr-setup home="package": zapret-ctr-carrier zapret-ctr-doctor
     {{ctr}} build
     NEKOTUI_CTR_HOME={{home}} {{ctr}} import

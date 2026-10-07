@@ -4590,6 +4590,8 @@ impl AppService {
         let mut completed = 0u64;
         let mut whole = 0usize;
         let mut partial = 0usize;
+        let mut harmful = 0usize;
+        let mut unusable = 0usize;
         let mut errored = 0usize;
         let mut failure: Option<PublicError> = None;
         for selector in &selectors {
@@ -4616,19 +4618,39 @@ impl AppService {
                         neko_domain::TestOutcome::Unreachable => {
                             partial = partial.saturating_add(1);
                         }
+                        // Counted apart from `unreachable` for the same reason the verdict is: a
+                        // sweep summary that folded them together would report "N partial" for a
+                        // run in which some of those N broke the whole path, and the count is what a
+                        // reader uses to decide whether the corpus is worth another pass.
+                        neko_domain::TestOutcome::Harmful => {
+                            harmful = harmful.saturating_add(1);
+                        }
+                        // Counted apart from `error` because the two send a reader somewhere
+                        // different: `unusable` is a strategy this build cannot run at all, while
+                        // `error` is a strategy that ran and measured nothing. Both are walks-past
+                        // rather than failures — the sweep carries on to the next selector.
+                        neko_domain::TestOutcome::Unusable => {
+                            unusable = unusable.saturating_add(1);
+                        }
                         _ => errored = errored.saturating_add(1),
                     }
                     self.emit_zapret_step(&step).await;
                     self.publish_operation_progress(
                         id,
                         completed,
-                        Some(format!("{whole} ok · {partial} partial · {errored} error")),
+                        Some(format!(
+                            "{whole} ok · {partial} partial · {harmful} harmful · {unusable} \
+                             unusable · {errored} error"
+                        )),
                     )
                     .await;
                 }
-                // The first failure ends the sweep. Continuing would measure the strategies after it
-                // against a datapath the failed step never established, and reporting those as their
-                // own results is the same lie a probe-without-activation would tell.
+                // What reaches here is a failure of the **machine**, not of the strategy: a step that
+                // could not run a strategy at all comes back as `Unusable` and is walked past
+                // (`ZapretService::test` decides which is which). So the first failure ends the
+                // sweep. Continuing would measure the strategies after it against a datapath the
+                // failed step never established, and reporting those as their own results is the
+                // same lie a probe-without-activation would tell.
                 Err(error) => {
                     // The row was announced in flight and nothing replaced the announcement, so it
                     // goes back to the observation it had. Without this a step that failed after the
@@ -4652,7 +4674,7 @@ impl AppService {
         let cancelled = cancellation.is_cancelled();
         let message = format!(
             "zapret sweep {} · {completed}/{total} · {whole} ok · {partial} partial · \
-             {errored} error · raw tier untouched",
+             {harmful} harmful · {unusable} unusable · {errored} error · raw tier untouched",
             if cancelled { "cancelled" } else { "complete" }
         );
         self.finish_operation(id, message).await;
