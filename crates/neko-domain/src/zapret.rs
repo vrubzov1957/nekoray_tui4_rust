@@ -909,6 +909,36 @@ pub enum Technique {
     },
     /// IP identification field control.
     IpId { mode: IpIdMode },
+    /// Send copies of the **real** packet before the desync modes hand the original to the kernel.
+    ///
+    /// Not a desync mode, and deliberately not one: `nfqws` reads `--dup` as its own flag on the
+    /// profile's original-send path (`nfq/desync.c`, `tcp_orig_send`), where `dp->dup_repeats` gates
+    /// the whole branch. It is therefore emitted *beside* the modes rather than as one, which is the
+    /// same shape as [`Technique::IpId`] and [`Technique::WsSize`].
+    ///
+    /// It earns its own variant — rather than a trip through [`Technique::Unknown`] — because of what
+    /// it does to the bytes: every packet it sends is a copy of one the connection would have sent
+    /// anyway. Nothing is fabricated, so it is one of the few tricks in the vendored Windows corpora
+    /// that is not expected to break under our tunnel exit (`ADR-0041`), where a fake packet's
+    /// forged TTL no longer dies at an intermediate hop. That is a hypothesis about *behaviour* and
+    /// is measured per strategy, not assumed here (`ADR-0089`); what the IR records is only that the
+    /// copies exist and what was asked of them.
+    ///
+    /// `--dup` without `--dup-cutoff` makes the engine duplicate **every** packet it processes, which
+    /// its own `check_dp` warns about as a "TRASH FLOOD". The cutoff is therefore kept as a real
+    /// field rather than an optional nicety: dropping it would turn a bounded strategy into a flood.
+    Dup {
+        /// `--dup=N`. The engine accepts `0..=1024` (`nfq/nfqws.c`), so this is wider than
+        /// [`Technique::Fake::repeats`], which is the `1..=255` of `--dpi-desync-repeats`.
+        repeats: u16,
+        /// `--dup-cutoff`, the same opaque `[n|d|s]N` counter shape as
+        /// [`ZapretProfile::cutoff`], and never parsed into a number here either.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cutoff: Option<String>,
+        /// `--dup-fooling`, the same vocabulary as [`Technique::Fake::fooling`].
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fooling: Vec<Fooling>,
+    },
     /// Forward-compatibility escape hatch: an unrecognised option is preserved verbatim and the
     /// compiler must either pass it through or report it as incompatible — never drop it silently
     /// (handbook §6.3).
@@ -939,6 +969,7 @@ impl Technique {
             | Self::DestOpt
             | Self::WsSize { .. }
             | Self::IpId { .. }
+            | Self::Dup { .. }
             | Self::Unknown { .. } => false,
         }
     }
@@ -959,6 +990,9 @@ impl Technique {
             | Self::FakedSplit { .. }
             | Self::FakedDisorder { .. }
             | Self::HostFakeSplit { .. }
+            // Duplicating a packet means `rawsend`ing it, which the degraded macOS `proxy`
+            // transport cannot do for the same reason it cannot inject a fake.
+            | Self::Dup { .. }
             | Self::Unknown { .. } => true,
             Self::Multisplit { seqovl, .. } | Self::Multidisorder { seqovl, .. } => {
                 seqovl.is_some()
@@ -1119,6 +1153,17 @@ pub enum StrategyProvenance {
     BatConvert {
         source_file: String,
         /// Pinned upstream tag, so a future pin bump cannot silently change what the fixture means.
+        upstream_tag: String,
+    },
+    /// Converted from an `nfqws` profile file — one `--flag=value` per line.
+    ///
+    /// A separate variant rather than a reuse of [`Self::BatConvert`], because the input is not a
+    /// `.bat`: Flowseal ships a Windows batch script and `ZapretGUI` ships profiles, and recording one
+    /// as the other would put a false statement about the source format into the catalog. The two
+    /// are otherwise the same tier — both are z1 strategies the product converts on import.
+    ProfileConvert {
+        source_file: String,
+        /// The installer version when there is no tag to pin (see `upstream/zapretgui.toml`).
         upstream_tag: String,
     },
     /// Hand-authored in the product.

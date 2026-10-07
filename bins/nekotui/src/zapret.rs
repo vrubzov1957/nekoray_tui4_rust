@@ -63,10 +63,10 @@ pub(crate) enum ZapretAction {
     /// Report the engine, the daemon, the catalog and the capture mechanism. Changes nothing and
     /// asks for no privilege.
     Status,
-    /// Import a strategy: a `winws` `.bat` file, a directory of them, or a `zapret://` link. `-`
-    /// reads standard input.
+    /// Import a strategy: a `winws` `.bat` file, an `nfqws` `.txt` profile, a directory of either,
+    /// or a `zapret://` link. `-` reads standard input.
     Import {
-        /// Path to a `.bat` file, a directory of them, or `-` for standard input.
+        /// Path to a `.bat` or `.txt` strategy file, a directory of them, or `-` for standard input.
         source: String,
         /// Override the strategy name derived from the file name. Refused for a directory, where
         /// there is no single strategy to name.
@@ -79,6 +79,13 @@ pub(crate) enum ZapretAction {
         /// the user provides makes no version claim.
         #[arg(long)]
         tag: Option<String>,
+        /// Supplier recorded in every display name (ADR-0086), e.g. `flowseal` or `zapretgui`.
+        ///
+        /// Defaults to `flowseal`, which is where the `.bat` corpus comes from. A profile corpus is
+        /// a different supplier and has to say so: the name is not recoverable from the file, and
+        /// `ZapretGUI` ships presets it wrote beside ones it republished from bol-van.
+        #[arg(long)]
+        supplier: Option<String>,
         /// Extra directory to search for the assets a `.bat` references. Repeatable, and searched
         /// after the `.bat`'s own directory and its `lists/`/`bin/` subdirectories.
         ///
@@ -231,6 +238,7 @@ pub(crate) async fn run(
             name,
             group,
             tag,
+            supplier,
             assets,
         } => {
             import(
@@ -241,6 +249,7 @@ pub(crate) async fn run(
                     name,
                     group,
                     tag,
+                    supplier,
                     assets,
                 },
             )
@@ -1031,6 +1040,7 @@ struct ImportOptions {
     name: Option<String>,
     group: Option<String>,
     tag: Option<String>,
+    supplier: Option<String>,
     assets: Vec<PathBuf>,
 }
 
@@ -1044,6 +1054,7 @@ async fn import(
         name,
         group,
         tag,
+        supplier,
         assets,
     } = options;
     // No owner lock and no runtime, on purpose. Importing writes the database and the asset catalog
@@ -1062,6 +1073,7 @@ async fn import(
         request.name = name;
         request.group = group;
         request.upstream_tag = tag;
+        request.source = supplier;
         request.extra_asset_dirs = assets;
         let outcome = service
             .import(&request)
@@ -1087,6 +1099,7 @@ async fn import(
             group,
             upstream_tag: tag,
             extra_asset_dirs: assets,
+            source: supplier,
         };
         let batch = service
             .import_directory(&path, &defaults)
@@ -1108,6 +1121,7 @@ async fn import(
     request.name = name;
     request.group = group;
     request.upstream_tag = tag;
+    request.source = supplier;
     request.extra_asset_dirs = assets;
     let outcome = service
         .import(&request)

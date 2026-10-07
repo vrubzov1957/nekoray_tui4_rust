@@ -56,7 +56,9 @@
 #   repair              fix the daemon's own proxy and resolver, and verify it can fetch the base image
 #   build               fetch the carrier's Linux engines and build the image (cached by digest)
 #   import [source]     convert the Flowseal corpus into the home `NEKOTUI_CTR_HOME` names
-#   pack-install        install the vendored zapret2 pack into the home `NEKOTUI_CTR_HOME` names
+#   pack-install        install Flowseal's vendored zapret2 pack into the home
+#   import-suppliers    convert the complete other-supplier z1 corpus, after `pack-install` has run
+#   pack-install-zapretgui install ZapretGUI's accepted z2 pack after its z1 corpus
 #   dns-setup           prepare the DNS resolver's ecosystem — fetch the pinned image, start nothing
 #   status              the carrier, the image, and the exits the **product** is running
 #   shell [name]        a shell inside a running exit, for debugging
@@ -87,7 +89,8 @@
 #             to be the one those commands read.
 #   <path>    anything else is a directory.
 #
-# Only `import`, `pack-install`, `dns-setup` and `nekotui` use it. The other commands are about the
+# Only `import`, `pack-install`, `import-suppliers`, `dns-setup` and `nekotui` use it. The other
+# commands are about the
 # *ecosystem* — the
 # carrier and the image — which has no home: a docker image is global to the daemon, so `build` writes
 # its receipt into this script's own default and nothing about the image belongs to a run. `dns-setup`
@@ -1267,6 +1270,9 @@ Run 'zapret-ctr-repair' for what was found and what could not be fixed, or 'zapr
 #
 # Needs no engine and no proxy binary — importing writes the database and the asset catalog and never
 # starts a runtime — which is why this is the one command that works on a machine with no carrier.
+#
+# **Flowseal's z1 corpus only.** The other suppliers' z1 corpora are `import-suppliers`, which runs
+# after `pack-install` so that Flowseal's z1 and z2 both come first in the catalog (ADR-0090).
 cmd_import() {
     source=${1:-fixtures/zapret/bat}
     tag=${NEKOTUI_CTR_TAG:-1.10.3}
@@ -1280,6 +1286,92 @@ cmd_import() {
     in_home zapret import "$source" --assets fixtures/zapret/assets --tag "$tag"
     say ""
     in_home zapret list
+}
+
+# Convert the **other suppliers'** z1 corpora — every directory under `fixtures/zapret/profile/`.
+#
+# # Why this is a command of its own rather than a second half of `import`
+#
+# `zapret_insert` assigns `sort_order` as `MAX(sort_order) + 10` inside the group
+# (`neko-store/src/actor.rs`), so an imported strategy is ordered by **when it was imported**. The
+# `sort_order` bands in `packaging/zapret-pack/curated.toml` are checked for pack entries only,
+# because the pack writes its own values; everything the importer inserts simply appends. The
+# catalog's order is therefore the order of these calls, and that is a property of the pipeline
+# rather than of the data — recorded as ADR-0090.
+#
+# So the requested order — Flowseal's z1, then Flowseal's z2, then another supplier's z1 — is
+# produced by running `import`, then `pack-install`, then this. Folding this into `import` would put
+# another supplier's z1 ahead of Flowseal's z2, because `import` runs first.
+#
+# # What it imports
+#
+# The default source is the **complete raw z1 corpus** copied from the installer:
+# `fixtures/zapret/corpus/winws1/` (149 profiles). It is not reduced to the two novel recipes. Each
+# file is attempted through the real importer; representable profiles enter the catalog and a file
+# whose syntax or IR is still unsupported is reported and skipped. A failed file must not abort the
+# rest of the corpus, because this command is also the reproducible compatibility report.
+#
+# Supplier is derived only for the two known authors whose names state it: `original_bolvan_*` gets
+# `[bolvan]`, every other installer profile gets `[zapretgui]`. This prevents the seven republished
+# Bolvan recipes from being relabelled as ZapretGUI. The curated `profile/<supplier>/` directory remains
+# the small focused fixture set used by tests; it is not a second copy installed into the production
+# catalog.
+#
+# The **tag** is the installer's version, not a git tag: the tree came out of
+# `Zapret2Setup_21_1_1_7.exe` and there is no commit to pin (`upstream/zapretgui.toml`).
+#
+# A caller may still pass a directory explicitly. In that mode the directory name is the supplier,
+# preserving the original one-directory-per-supplier contract for external corpora.
+cmd_import_suppliers() {
+    root=${1:-fixtures/zapret/profile}
+    tag=${NEKOTUI_CTR_PROFILE_TAG:-21.1.1.7}
+    describe_home
+    say "database $(product_path db)"
+    say "catalog  $(product_path zapret-catalog)"
+    if [ "$root" = "fixtures/zapret/profile" ] && [ -d fixtures/zapret/corpus/winws1 ]; then
+        corpus=fixtures/zapret/corpus/winws1
+        say ""
+        say "the complete ZapretGUI z1 corpus (149 nfqws profiles, tag $tag)"
+        for file in "$corpus"/*.txt; do
+            [ -f "$file" ] || continue
+            name=${file##*/}
+            case "$name" in
+                original_bolvan_*) supplier=bolvan ;;
+                *) supplier=zapretgui ;;
+            esac
+            # One broken source file is a compatibility result, not a reason to hide the other 148.
+            # `if` makes the expected importer refusal non-fatal under `set -e`.
+            if ! in_home zapret import "$file" --assets fixtures/zapret/assets --tag "$tag" --supplier "$supplier"; then
+                say "rejected $name (see the importer reason above)"
+            fi
+        done
+    else
+        for dir in "$root"/*/; do
+            dir=${dir%/}
+            [ -d "$dir" ] || continue
+            supplier=$(basename "$dir")
+            say ""
+            say "the $supplier corpus (nfqws profiles, tag $tag)"
+            if ! in_home zapret import "$dir" --assets fixtures/zapret/assets --tag "$tag" --supplier "$supplier"; then
+                say "rejected supplier directory $dir"
+            fi
+        done
+    fi
+    say ""
+    in_home zapret list
+}
+
+# Install the two z2 presets selected from the ZapretGUI installer. This is a separate pack because
+# its source is an installer archive, not the Flowseal git source in the embedded pack. It runs after
+# `import-suppliers`, preserving the requested supplier order: Flowseal z1 -> Flowseal z2 -> other
+# supplier z1 -> other supplier z2.
+cmd_pack_install_zapretgui() {
+    pack=${NEKOTUI_ZAPRETGUI_Z2_PACK:-packaging/zapret-pack/zapretgui-z2-v1.jsonl.deflate}
+    [ -f "$pack" ] || die "ZapretGUI z2 pack is missing: $pack (run just zapretgui-z2-pack-build)"
+    describe_home
+    say "database $(product_path db)"
+    say ""
+    in_home zapret pack install --file "$pack"
 }
 
 # Install the **zapret2 pack** into the home `NEKOTUI_CTR_HOME` names.
@@ -1490,6 +1582,11 @@ case "$command" in
     # because the two have separate sources of truth, and composed by the recipes so that a
     # prepared home holds both engines' strategies rather than only the z1 corpus.
     pack-install) cmd_pack_install "$@" ;;
+    # The other suppliers' z1 corpora. A command of its own because the catalog's order is the order
+    # of the calls (ADR-0090): this one has to run *after* `pack-install` for Flowseal's z1 and z2 to
+    # come first, which folding it into `import` would prevent.
+    import-suppliers) cmd_import_suppliers "$@" ;;
+    pack-install-zapretgui) cmd_pack_install_zapretgui "$@" ;;
     # The second ecosystem, prepared and not activated — the same contract as the zapret half, and the
     # other half of `just net-ctr-setup`.
     dns-setup) cmd_dns_setup "$@" ;;

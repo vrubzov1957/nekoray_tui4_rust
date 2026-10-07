@@ -60,6 +60,7 @@
 //! | [`Technique::Unknown`] | refused — `zapretd` resolves `op` through a registry | passed through, and a `dpi-desync` escape hatch becomes a real mode |
 //! | [`Technique::Block`] | `block`, a registered op | refused — blocking is an nftables rule, not a desync mode |
 //! | [`Technique::TlsRec`] | `tlsrec`, a registered op | refused — `tlsrec` is a `tpws` feature, absent from `desync.c` |
+//! | [`Technique::Dup`] | refused — no `dup` op in `zapretd`'s registry | `--dup`, `--dup-cutoff`, `--dup-fooling`, none of which is a mode |
 //! | multi-valued fake payloads | collapsed to one per kind, reported in `dropped` | all of them, as repeated flags |
 //!
 //! One escape-hatch key is the exception to "passed through", and it is not a technique: see
@@ -852,6 +853,13 @@ fn compile_op(
                     "{key}={value} has no op in zapretd's registry, and its loader rejects an op \
                      name it does not know; this strategy needs an engine the IR cannot target yet"
                 ),
+                // `dup` is a `nfqws` flag on the original-send path, not a registered `zapretd`
+                // op, so there is nothing to name here either. Emitting it under some other op
+                // would mean something different, which is worse than refusing.
+                Technique::Dup { .. } => "duplicating the original packet is an nfqws flag \
+                                           (`--dup`) with no op in zapretd's registry, so this \
+                                           strategy needs the argv backend"
+                    .to_owned(),
                 _ => "a bare tamper op would forward the request unchanged, and IR v1 has no home \
                       for the mod keys that would make it do something"
                     .to_owned(),
@@ -889,7 +897,7 @@ fn op_name(technique: &Technique) -> Option<&'static str> {
         Technique::DestOpt => "destopt",
         Technique::WsSize { .. } => "wssize",
         Technique::IpId { .. } => "ip_id",
-        Technique::Tamper | Technique::Unknown { .. } => return None,
+        Technique::Tamper | Technique::Unknown { .. } | Technique::Dup { .. } => return None,
     })
 }
 
@@ -986,7 +994,9 @@ fn apply_knobs(
         }
         Technique::IpId { mode } => op.mode = Some(ip_id_token(*mode).to_owned()),
         // Refused before this point, because the op name itself is unusable.
-        Technique::Tamper | Technique::Unknown { .. } => return Err(Refused),
+        Technique::Tamper | Technique::Unknown { .. } | Technique::Dup { .. } => {
+            return Err(Refused);
+        }
     }
     Ok(())
 }
@@ -1363,6 +1373,17 @@ const ONCE_FLAG_ORDER: &[&str] = &[
     "--dpi-desync-badseq-increment",
     "--wssize",
     "--ip-id",
+    // `--dup` and its two knobs. They are last because they are not a desync mode: nothing else in
+    // this list is affected by them, and keeping them together is what makes an argv diffable.
+    //
+    // They are here because `collect_dup` sets them, and a flag a knob sets but that is missing from
+    // this list is **silently omitted** — which is exactly what happened for one iteration: `Dup`
+    // was added to the IR and `collect_dup` set the flags, but the list was not extended, so every
+    // compiled argv for a `--dup` strategy lost the duplication and no test noticed. The guard test
+    // below now carries a `Dup` op, so this cannot happen again.
+    "--dup",
+    "--dup-cutoff",
+    "--dup-fooling",
 ];
 
 fn compile_argv(
@@ -1772,6 +1793,13 @@ fn collect_op(
         Technique::IpId { mode } => {
             flags.set("--ip-id", ip_id_token(*mode).to_owned(), at, &op, report);
         }
+        // Not a desync mode, so `desync_mode` has already declined to emit a `--dpi-desync=` entry
+        // for it: everything that makes `dup` mean anything is emitted here.
+        Technique::Dup {
+            repeats,
+            cutoff,
+            fooling,
+        } => collect_dup(flags, *repeats, cutoff.as_deref(), fooling, at, &op, report),
         Technique::Unknown { key, value } => collect_unknown(flags, key, value, at, &op, report),
     }
 }
@@ -1947,6 +1975,50 @@ fn collect_seqovl(
 }
 
 /// `--dpi-desync-fooling`, which is a single comma list per profile.
+/// The largest `--dup=` the engine accepts, from `nfq/nfqws.c` (`dup_repeats must be within 0..1024`).
+///
+/// Not `u8`-bounded, unlike `--dpi-desync-repeats`: the engine allows up to 1024 here, so the IR's
+/// `u16` is what has to be range-checked and a `u8` would have been a silent narrowing.
+const DUP_MAX_REPEATS: u16 = 1024;
+
+/// `dup`: the repeat count, the cutoff that bounds it, and the fooling applied to the copies.
+///
+/// Three separate flags rather than one, because that is what they are — `nfqws` reads `--dup` on
+/// the original-send path, not as a `--dpi-desync` mode. The count goes out unconditionally because
+/// it is the flag that enables the technique at all; zero is legal to the engine but inert, and the
+/// importer refuses that case rather than this backend silently emitting a no-op.
+///
+/// `cutoff` is modelled as `Option` in the IR, but its absence is not a nicety: the engine's own
+/// `check_dp` warns that `--dup` without `--dup-cutoff` duplicates **every** packet the profile
+/// processes ("TRASH FLOOD"), which is why `neko-import` requires the pair and this function only
+/// has to emit what it is given.
+fn collect_dup(
+    flags: &mut ProfileArgv,
+    repeats: u16,
+    cutoff: Option<&str>,
+    fooling: &[Fooling],
+    at: ProfileAt<'_>,
+    op: &str,
+    report: &mut Report,
+) {
+    if repeats > DUP_MAX_REPEATS {
+        at.fatal(
+            report,
+            op,
+            format!(
+                "--dup={repeats} is above the {DUP_MAX_REPEATS} the engine accepts; nfqws exits \
+                 rather than clamping, so emitting it would start nothing at all"
+            ),
+        );
+        return;
+    }
+    flags.set("--dup", repeats.to_string(), at, op, report);
+    if let Some(cutoff) = cutoff {
+        flags.set("--dup-cutoff", cutoff.to_owned(), at, op, report);
+    }
+    flags.set_csv("--dup-fooling", &fooling_tokens(fooling), at, op, report);
+}
+
 fn set_fooling(
     flags: &mut ProfileArgv,
     fooling: &[Fooling],
@@ -2142,7 +2214,8 @@ fn asset_names(assets: &[AssetRef]) -> Vec<String> {
 
 fn source_of(spec: &ZapretStrategySpec) -> Option<String> {
     match &spec.provenance {
-        StrategyProvenance::BatConvert { source_file, .. } => Some(source_file.clone()),
+        StrategyProvenance::BatConvert { source_file, .. }
+        | StrategyProvenance::ProfileConvert { source_file, .. } => Some(source_file.clone()),
         // A pack row names its origin as `zapretgui@<commit>`, which is the closest thing a
         // pack-installed strategy has to a source file — it is where the preset came from.
         StrategyProvenance::Pack { source, .. } => Some(source.clone()),
@@ -4052,6 +4125,13 @@ mod tests {
             Technique::IpId {
                 mode: IpIdMode::Seq,
             },
+            // Carries a fooling mode on purpose: `--dup-fooling` is only emitted when there is one,
+            // so an op without it would let the flag go unasserted and the list go unguarded.
+            Technique::Dup {
+                repeats: 2,
+                cutoff: Some("n3".to_owned()),
+                fooling: vec![Fooling::BadSeq],
+            },
         ];
         let argv = argv_of(&spec_of(ops), CompileTarget::NfqwsArgv);
         let names = flag_names(&argv);
@@ -4064,6 +4144,12 @@ mod tests {
         assert!(
             argv.contains(&"--wssize=128:6".to_owned()),
             "the scale travels with the size: {argv:?}"
+        );
+        // The values, not just the names: a `--dup` that emitted but lost its cutoff would pass the
+        // loop above and still change what the engine does.
+        assert!(
+            argv.contains(&"--dup=2".to_owned()) && argv.contains(&"--dup-cutoff=n3".to_owned()),
+            "the repeat count and the cutoff both travel: {argv:?}"
         );
     }
 

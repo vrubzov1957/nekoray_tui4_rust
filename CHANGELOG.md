@@ -1,5 +1,92 @@
 # Changelog
 
+## Unreleased — iteration 31
+
+- **zapret1 gains a second input format, and the flags its corpus was refused for**
+  (`docs/working/nekotui-rs-iteration-31-working.md`).
+
+  - **The corpus that motivated it is `ZapretGUI 21.1.1.7`'s `winws1_builtin/` — 149 `nfqws` profiles,
+    not `.bat` scripts.** `batconv`'s original lexer reads a Windows command line; a profile is one
+    `--flag=value` per line, with `#` comments and **no continuation**. `convert_profile` /
+    `tokenize_profile` read it and share `parse_flags` with the `.bat` path, so the flag vocabulary
+    stays single and only the lexing differs. A line that is not a flag is **reported, not guessed
+    at** — the format has no join rule, so the six apparent continuation lines in the corpus are
+    defects, checked against ZapretGUI's own `src/profile/parser.py::_parse_profile`.
+  - **The G1 gap was exactly 11 flags, and it was ours, not the engine's.** In the pinned `v72.13`
+    `nfq/nfqws.c` the option table holds 124 flags and the corpus uses 50 — all 50 accepted, 0
+    unknown. Handled: `--comment` (inert in the engine: `case IDX_COMMENT: break;`), `--dup`,
+    `--dup-cutoff`, `--dup-fooling`, and `--dpi-desync-split-tls` (a deprecated alias of
+    `--dpi-desync-split-pos`, byte-identical to `host+1`/`sniext+1`/`midsld`). Refused **with a stated
+    reason** rather than silently dropped: `--dup-autottl`, `--dup-autottl6`, `--dpi-desync-autottl6`,
+    `--ipset-ip`, `--ipset-exclude-ip` (an anonymous inline ipset — there is no file for `AssetRef` to
+    point at) and `--ipcache-hostname` (it sets the global `params.cache_hostname`, not a profile
+    field).
+  - **`Technique::Dup` is a new IR variant, and it is not a desync mode.** `--dup=N` duplicates the
+    **real** packet through `tcp_orig_send` — nothing is fabricated, so unlike every `fake`-based
+    technique it is expected to survive the container tunnel (`ADR-0041`). It is a separate variant
+    precisely because that difference decides whether a recipe can work here at all. The argv backend
+    emits `--dup*` (the engine's bound is `0..=1024`); the registry backend refuses it.
+  - **A profile records its own provenance.** `StrategyProvenance::ProfileConvert` is distinct from
+    `BatConvert`: a profile is not a `.bat`, and recording one as the other would put a false
+    statement about the source format in the catalog. The **converter** decides, not the caller, so
+    the two cannot drift apart.
+  - **The supplier is told, never inferred** (`--supplier`, `ADR-0086`). ZapretGUI ships presets it
+    wrote beside ones it republished from bol-van, in one directory; the importing caller is the only
+    party that knows which is which. `nekotui zapret import` takes `--supplier`, the directory
+    walker now accepts `.txt` beside `.bat`, and the committed corpus groups presets **one directory
+    per supplier** (`profile/bolvan/`, `profile/zapretgui/`) — the directory name *is* the supplier
+    statement, which is the convention the z2 pack already uses (`FixturePresets::read_preset`), and
+    it is the only convention that survives a third supplier.
+
+- **The measured answer is "two, not fifty-five" — and the count is the finding.**
+
+  - The funnel that produced "55 new recipes" was re-run with the parser now in place. The three gates
+    intersect to **three** presets, not fifty-five: **24** of 149 pass G1 (every flag understood),
+    **65** pass G4 (the capture window is within the 10 000-port cap), and **3** pass both.
+  - **Novelty is measured per recipe, not per preset, and that changes the answer.** Of the three,
+    `original_bolvan_v2_badsum_test` and `discord_voice_dtls` each contribute one recipe the catalog
+    does not carry (`multidisorder|multisplit` beside the `--dup=2 --dup-cutoff=n3` layer;
+    `fake,tamper` on UDP 50000–50099, the Discord-voice gap), while **`original_bolvan_v2_badsum_6`
+    contributes none** — its single profile is `fake,multidisorder` with a `--dpi-desync-fake-tls-mod`
+    this corpus already uses 22 times. It is **excluded** rather than vendored: the "identical ⇒ do
+    not add" rule applied, rather than a count reported.
+  - **The blocker is structural, not a missing flag.** Flowseal's 22 strategies use **zero**
+    `--dpi-desync-autottl` and **zero** `--dpi-desync-ttl`, while the ZapretGUI corpus is built on
+    them (104 presets use `autottl`, 32 `ttl`, 32 `udplen-increment`, 27 `udplen-pattern`). IR v1 has
+    **no TTL field** — the same reason `--dpi-desync-ttl` was already refused — so those presets are
+    not unparsed, they are unrepresentable. Adding a TTL field is an ADR, not a vendoring decision.
+  - **The assets the survivors need exist only in the installer, and were copied by hand.**
+    `dtls_clienthello_w3_org.bin` (226 B), `discord.txt` (672 B) and `russia-blacklist.txt`
+    (1 773 215 B) were each **verified absent from Flowseal's public repository first**, so no script
+    could have fetched them; `upstream/zapretgui.toml` records all three as `[[extracted]]` entries
+    with digests, byte counts and that check. This is the rule stated once: an input in a public git
+    repository is scripted and pinned by commit, an input that exists only inside the installer is
+    copied manually and recorded as installer-extracted.
+  - **Nothing is vendored into the shipped *list* yet.** Per `ADR-0089` a recipe is a property of the
+    *service*, justified per preset by measurement, and the tunnel sweep is that measurement. What is
+    committed is **fixtures**: `fixtures/zapret/profile/<supplier>/` (2 presets) and eight assets,
+    with digests and provenance in `fixtures/zapret/README.md`.
+
+- **The catalog's order is the order of the imports, and the pipeline is sequenced to put Flowseal
+  first** (`ADR-0090`).
+
+  - `zapret_insert` orders a row it has not seen before by `MAX(sort_order) + 10`, and the bands in
+    `packaging/zapret-pack/curated.toml` are checked **for pack entries only** — so an imported row
+    appends, and the catalog is ordered by *when each corpus was imported*. Measured rather than
+    reasoned: importing the profile corpus from inside `import` placed its rows at `sort_order` 0 and
+    10, **above all 22 Flowseal rows**.
+  - **`import-suppliers` is therefore a command of its own**, not a second half of `import`: the
+    requested order — Flowseal z1, then Flowseal z2, then another supplier's z1 — is produced by
+    `import` → `pack-install` → `import-suppliers`, which is what `just zapret-ctr-import`,
+    `zapret-ctr-import-app` and `zapret-ctr-setup` now run. A fresh home measures 43 rows: Flowseal z1
+    at 0–230, Flowseal z2 at 1000–1190, `original_bolvan_v2_badsum_test [bolvan]` at 1200,
+    `discord_voice_dtls [zapretgui]` at 1210.
+  - **A band would be the robust fix, and it is not taken yet** — because the store has no supplier to
+    band by. `BatConvert` and `ProfileConvert` persist `source_file` and `upstream_tag` and nothing
+    else, so the supplier lives only in the display-name suffix; only `Pack` carries a `source`.
+    Making the supplier provenance data is the prerequisite for a band, and the ADR records that as
+    the follow-up rather than leaving a half-done one behind.
+
 ## Unreleased — iteration 30
 
 - **A zapret1 strategy is named like its zapret2 twin: `general ALT11 [flowseal]`, not

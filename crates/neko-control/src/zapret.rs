@@ -39,7 +39,7 @@ use neko_domain::{
 use neko_import::zapret::{
     ZapretSource,
     assets::CatalogAssets,
-    batconv::{self, ConvertOptions},
+    batconv::{self, ConvertOptions, FLOWSEAL_SOURCE},
     codec, detect_source,
 };
 use neko_platform::AppPaths;
@@ -200,6 +200,12 @@ pub struct ZapretImportRequest {
     /// serves every strategy that references it — and a user who unzipped an upstream release
     /// somewhere unusual has the same problem for the same reason.
     pub extra_asset_dirs: Vec<PathBuf>,
+    /// The supplier the display name is bracketed with (ADR-0086); [`FLOWSEAL_SOURCE`] when `None`.
+    ///
+    /// Passed in rather than derived from the file, because "who wrote this" is not recoverable from
+    /// a name: `ZapretGUI` ships presets it wrote next to ones it republished from bol-van, in one
+    /// directory. The caller importing a known corpus is the only party that knows which is which.
+    pub source: Option<String>,
 }
 
 impl ZapretImportRequest {
@@ -217,6 +223,7 @@ impl ZapretImportRequest {
             group: None,
             upstream_tag: None,
             extra_asset_dirs: Vec::new(),
+            source: None,
         }
     }
 
@@ -231,6 +238,7 @@ impl ZapretImportRequest {
             group: None,
             upstream_tag: None,
             extra_asset_dirs: Vec::new(),
+            source: None,
         }
     }
 
@@ -239,6 +247,13 @@ impl ZapretImportRequest {
         self.upstream_tag
             .clone()
             .unwrap_or_else(|| UNKNOWN_TAG.to_owned())
+    }
+
+    /// The supplier to record.
+    fn supplier(&self) -> String {
+        self.source
+            .clone()
+            .unwrap_or_else(|| FLOWSEAL_SOURCE.to_owned())
     }
 }
 
@@ -285,6 +300,8 @@ pub struct ZapretImportDefaults {
     pub upstream_tag: Option<String>,
     /// Extra asset directories, as in [`ZapretImportRequest::extra_asset_dirs`].
     pub extra_asset_dirs: Vec<PathBuf>,
+    /// Supplier recorded in every display name, as in [`ZapretImportRequest::source`].
+    pub source: Option<String>,
 }
 
 /// One file a batch import refused, and why.
@@ -734,7 +751,10 @@ impl ZapretService {
         // before it are called by the slug of their source file. The slug travels as a fallback
         // key so a re-import renames the row it replaces instead of adding a second one.
         let aliases = match &provenance {
-            StrategyProvenance::BatConvert { source_file, .. } if !source_file.is_empty() => {
+            StrategyProvenance::BatConvert { source_file, .. }
+            | StrategyProvenance::ProfileConvert { source_file, .. }
+                if !source_file.is_empty() =>
+            {
                 vec![batconv::legacy_name(source_file)]
             }
             _ => Vec::new(),
@@ -835,7 +855,7 @@ impl ZapretService {
         })
     }
 
-    /// Import every `.bat` in `dir` into one zapret group.
+    /// Import every strategy file in `dir` into one zapret group.
     ///
     /// This is the "populate the strategy group" operation: a user who unpacks an upstream strategy
     /// release gets a directory of scripts, and importing them one command at a time is 22 commands
@@ -843,22 +863,25 @@ impl ZapretService {
     /// [`Self::import`] — one call per file — so a strategy imported here is indistinguishable from
     /// one imported singly.
     ///
+    /// Both z1 formats are accepted in one pass: `.bat` files and `.txt` profiles are classified per
+    /// file by [`provenance_of`], so pointing at a directory holding both imports both.
+    ///
     /// Files are read in a stable order (by name) so a report can be compared between runs. A file
     /// that fails is recorded and the batch continues.
     ///
     /// # Errors
     ///
     /// * [`ErrorCode::NotFound`] when `dir` is not a directory.
-    /// * [`ErrorCode::InvalidArgument`] when the directory holds no `.bat` at all — reported as an
-    ///   error rather than an empty success, because "0 imported, 0 failed" reads like the import
-    ///   worked.
+    /// * [`ErrorCode::InvalidArgument`] when the directory holds no strategy file at all — reported
+    ///   as an error rather than an empty success, because "0 imported, 0 failed" reads like the
+    ///   import worked.
     /// * Whatever the store reports for the group lookup or creation.
     pub async fn import_directory(
         &mut self,
         dir: &Path,
         defaults: &ZapretImportDefaults,
     ) -> Result<ZapretBatchOutcome, PublicError> {
-        let files = bat_files_in(dir)?;
+        let files = strategy_files_in(dir)?;
         let group_name = defaults
             .group
             .clone()
@@ -887,6 +910,7 @@ impl ZapretService {
             request
                 .extra_asset_dirs
                 .clone_from(&defaults.extra_asset_dirs);
+            request.source.clone_from(&defaults.source);
             match self.import(&request).await {
                 Ok(outcome) => imported.push(outcome),
                 Err(error) => failed.push(ZapretBatchFailure {
@@ -926,7 +950,7 @@ impl ZapretService {
         })?;
         match source {
             ZapretSource::Uri => Ok((codec::decode(request.text.trim())?, Vec::new())),
-            ZapretSource::Bat => {
+            ZapretSource::Bat | ZapretSource::Profile => {
                 let mut search_dirs =
                     asset_search_dirs(request.path.as_deref(), &request.extra_asset_dirs);
                 // Appended last, so every directory the caller named wins over the default. The
@@ -936,15 +960,25 @@ impl ZapretService {
                 search_dirs.push(user_lists_dir);
                 let mut assets = CatalogAssets::new(self.paths.zapret_catalog_dir(), search_dirs);
                 let tag = request.tag();
+                let supplier = request.supplier();
                 let mut options = ConvertOptions::new(&request.source_file, &tag);
                 options.name.clone_from(&request.name);
-                let converted =
-                    batconv::convert(&request.text, &options, &mut assets).map_err(|error| {
-                        PublicError::new(ErrorCode::InvalidArgument, error.to_string()).detail(
-                            "handbook §14.1: a .bat that cannot be represented in IR is refused \
-                             rather than partially converted",
-                        )
-                    })?;
+                options.source = &supplier;
+                // Two front ends, one flag vocabulary: the formats differ only in lexing, so the
+                // choice of converter is the whole difference between importing a `.bat` and a
+                // profile. Everything around it — assets, user lists, warnings — is shared.
+                let converted = match source {
+                    ZapretSource::Profile => {
+                        batconv::convert_profile(&request.text, &options, &mut assets)
+                    }
+                    _ => batconv::convert(&request.text, &options, &mut assets),
+                }
+                .map_err(|error| {
+                    PublicError::new(ErrorCode::InvalidArgument, error.to_string()).detail(
+                        "handbook §14.1: an input that cannot be represented in IR is refused \
+                         rather than partially converted",
+                    )
+                })?;
                 let mut warnings: Vec<String> = converted
                     .warnings
                     .iter()
@@ -2765,6 +2799,10 @@ fn provenance_of(request: &ZapretImportRequest) -> StrategyProvenance {
             source_file: request.source_file.clone(),
             upstream_tag: request.tag(),
         },
+        Some(ZapretSource::Profile) => StrategyProvenance::ProfileConvert {
+            source_file: request.source_file.clone(),
+            upstream_tag: request.tag(),
+        },
         _ => StrategyProvenance::Imported,
     }
 }
@@ -2788,11 +2826,16 @@ fn asset_search_dirs(path: Option<&Path>, extra: &[PathBuf]) -> Vec<PathBuf> {
     dirs
 }
 
-/// Every `.bat` in `dir`, sorted by name.
+/// Every strategy file in `dir`, sorted by name.
+///
+/// Two extensions are accepted because there are two z1 input formats (iteration 31): the Flowseal
+/// corpus is `.bat`, and `ZapretGUI` ships the same engine's configuration as `.txt` profiles. The
+/// extension only *selects candidates* — [`provenance_of`] re-runs the content detector on each
+/// file, so a `.txt` that is not a profile is classified on its contents rather than its suffix.
 ///
 /// The extension test is case-insensitive because the corpus and a user's own files are not
 /// consistent about it, and a `.BAT` that was silently skipped would look like a missing strategy.
-fn bat_files_in(dir: &Path) -> Result<Vec<PathBuf>, PublicError> {
+fn strategy_files_in(dir: &Path) -> Result<Vec<PathBuf>, PublicError> {
     let entries = std::fs::read_dir(dir).map_err(|error| {
         PublicError::new(
             ErrorCode::NotFound,
@@ -2803,10 +2846,10 @@ fn bat_files_in(dir: &Path) -> Result<Vec<PathBuf>, PublicError> {
     let mut files = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        let is_bat = path
+        let is_strategy = path
             .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("bat"));
-        if is_bat && path.is_file() {
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("txt"));
+        if is_strategy && path.is_file() {
             files.push(path);
         }
     }
@@ -2814,11 +2857,11 @@ fn bat_files_in(dir: &Path) -> Result<Vec<PathBuf>, PublicError> {
     if files.is_empty() {
         return Err(PublicError::new(
             ErrorCode::InvalidArgument,
-            format!("{} holds no .bat file", dir.display()),
+            format!("{} holds no .bat or .txt strategy file", dir.display()),
         )
         .detail(
-            "point at a directory of winws scripts — the Flowseal release unpacks to one — or pass \
-             a single .bat instead",
+            "point at a directory of winws scripts — the Flowseal release unpacks to one — or at a \
+             directory of nfqws profiles, or pass a single file instead",
         ));
     }
     Ok(files)
@@ -3418,15 +3461,33 @@ mod tests {
         assert_eq!(asset_search_dirs(None, &extra), extra);
     }
 
-    /// A directory with no `.bat` is an error, not an empty success: "0 imported, 0 failed" reads
-    /// like the import worked.
+    /// A directory with no strategy file is an error, not an empty success: "0 imported, 0 failed"
+    /// reads like the import worked.
     #[test]
-    fn a_directory_without_bats_is_refused() {
+    fn a_directory_without_strategies_is_refused() {
         let dir = std::env::temp_dir().join(format!("nekotui-empty-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create the probe directory");
-        let error = bat_files_in(&dir).expect_err("an empty directory is not a batch");
+        let error = strategy_files_in(&dir).expect_err("an empty directory is not a batch");
         assert_eq!(error.code, ErrorCode::InvalidArgument);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// Both z1 formats are picked up in one pass, and a file that is neither is ignored rather than
+    /// imported as an empty strategy.
+    #[test]
+    fn a_directory_yields_both_bat_and_profile_files() {
+        let dir = std::env::temp_dir().join(format!("nekotui-mixed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create the probe directory");
+        for name in ["a.bat", "b.txt", "c.BAT", "notes.md", "d.TXT"] {
+            std::fs::write(dir.join(name), "--wf-tcp=443\n").expect("write the probe file");
+        }
+        let found = strategy_files_in(&dir).expect("two formats are found");
+        let names: Vec<String> = found
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["a.bat", "b.txt", "c.BAT", "d.TXT"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A pasted `.bat` with no path is still classified, and gets no search path — so its missing

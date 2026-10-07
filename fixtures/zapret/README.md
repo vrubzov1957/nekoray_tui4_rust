@@ -11,10 +11,24 @@ reach the network (handbook §19).
 | [`Flowseal/zapret-discord-youtube`](https://github.com/Flowseal/zapret-discord-youtube) | tag `1.10.3` | MIT (see `LICENSES/`) |
 | [`Flowseal/zapret-discord-youtube`](https://github.com/Flowseal/zapret-discord-youtube) | commit `3b6023c` | MIT (see `LICENSES/`) |
 | [`naladwepo/zapret-for-mac`](https://github.com/naladwepo/zapret-for-mac) | tag `v0.2.0` | MIT (see `LICENSES/`) |
+| ZapretGUI `21.1.1.7` | **no commit** — extracted installer, archive sha256 `5886b287…` | MIT (see `LICENSES/zapretgui.txt`) |
 
 The first and third pins are the ones fixed by handbook §1 п.10. `bat/` and `assets/` come from the
 first pin and are the input to `neko-import::zapret::batconv`; `toml/` comes from the third and is the
 expected output of `neko-runtime::zapret::compiler::to_toml`.
+
+**The fourth row has no commit to point at, and that is deliberate.** `profile/` and eight of the
+`assets/` files came out of `Zapret2Setup_21_1_1_7.exe`, a Windows installer — not a git checkout — so
+the pin is the archive's own sha256 plus the extraction date, recorded in full in
+`upstream/zapretgui.toml`. The same rule governs every exe-sourced input: an installer is pinned by
+digest, a repository by commit, and neither is ever spelled as the other.
+
+**Which inputs a script may fetch, and which are copied by hand.** An input that exists in a public git
+repository is copied by a script and pinned by commit; an input that exists **only** inside the installer
+is copied into this tree by hand and recorded as installer-extracted. Three of the `assets/` files —
+`dtls_clienthello_w3_org.bin`, `discord.txt`, `russia-blacklist.txt` — are in the second category:
+Flowseal's public repository ships neither of the two lists nor the blob, so there is no script that could
+fetch them. The distinction is the point of the pin: a commit can be re-read forever, an archive cannot.
 
 **The second pin is not in the handbook, and it is the one that makes the golden test possible.**
 `zapret-for-mac` `v0.2.0` does not record which Flowseal revision it converted, and tag `1.10.3` is not
@@ -34,6 +48,7 @@ The corpora are not the same strategy set, and every difference is load-bearing:
 | `bat/` ↔ `toml/` | 18 of 22 | the corpus the product ships; three strategies are Flowseal input drift after `3b6023c`, and the drifted leaves are pinned by path in the test |
 | `bat/` only — `general-alt13` | 1 | added after `3b6023c`, so no published TOML exists; the criterion is only "reasonable TOML": it must compile and pass the schema-key guard |
 | `toml/` only — `cloud-gaming` | 1 | hand-authored upstream, with no `.bat` to convert from, so it is outside the compiler's scope |
+| `profile/` | 2 | the second z1 **input** format (see below), grouped one directory per supplier; no published TOML exists, so the criterion is only "converts faithfully and passes the schema-key guard" |
 
 ## `bat/` — normalized Flowseal `.bat` files at tag `1.10.3`
 
@@ -149,14 +164,28 @@ exact key vocabulary the compiler is allowed to emit. See `docs/architecture/zap
 ## `assets/` — real payload blobs and list files
 
 The `bin/*.bin` payload templates and `lists/*.txt` domain/address lists the strategies name, copied
-verbatim from the upstream trees. They are small — 16 files, 11 632 bytes in total — which is why they
-are committed rather than synthesised: the converter's `AssetRef` carries a real SHA-256, and the golden
-tests assert digests computed over the real published bytes.
+verbatim from the upstream trees. Sixteen of them come from the Flowseal and `zapret-for-mac` trees and
+are tiny — 11 632 bytes together — which is why they are committed rather than synthesised: the
+converter's `AssetRef` carries a real SHA-256, and the golden tests assert digests computed over the real
+published bytes.
 
-Fifteen names come from tag `1.10.3`. The sixteenth, `quic_initial_4pda.to.bin`, exists only because
-the parity corpus needs it: `e5fde17` renamed it to `quic_initial_4pda_to.bin` (underscore) after
-`3b6023c`, and only `general-exp.bat` references it — in the old spelling at `3b6023c` and the new one
-at `1.10.3`. Both spellings are the same 1250 bytes, so the rename was name-only, and the
+Eight more were added in iteration 31, for the ZapretGUI `21.1.1.7` corpus in `profile/`. They are **not**
+small — `cloudflare-ipset.txt` alone is 121 333 bytes and `russia-blacklist.txt` is 1 773 215 — and they
+are the reason the z1 candidates that survive the gate funnel can be converted at all. They are committed
+for the same reason as the rest: the digest is asserted, so a synthetic stand-in would prove nothing.
+
+Three of the eight exist **only inside the installer** and are therefore copied by hand rather than by a
+script (see "Refreshing"): `dtls_clienthello_w3_org.bin`, `discord.txt` and `russia-blacklist.txt`. All
+three are named by `discord_voice_dtls.txt`, and none of them is in Flowseal's public repository — its
+`lists/` holds six files and none is `russia-blacklist.txt` or `discord.txt`, and its `bin/` holds only
+Windows-oriented files (`winws.exe`, `WinDivert*`, `cygwin1.dll`). `russia-blacklist.txt` is by far the
+largest file in this tree and is the price of that one preset; it is needed by the two `fake`-based TCP
+profiles, not by the Discord-voice profile that makes the preset worth having.
+
+Fifteen of the Flowseal-side names come from tag `1.10.3`. The sixteenth, `quic_initial_4pda.to.bin`,
+exists only because the parity corpus needs it: `e5fde17` renamed it to `quic_initial_4pda_to.bin`
+(underscore) after `3b6023c`, and only `general-exp.bat` references it — in the old spelling at `3b6023c`
+and the new one at `1.10.3`. Both spellings are the same 1250 bytes, so the rename was name-only, and the
 `general-exp` deviation in the Z2 test records exactly that.
 
 Three names are deliberately **absent**: `list-general-user.txt`, `list-exclude-user.txt` and
@@ -170,20 +199,114 @@ the reference. `neko-import::zapret::test_support` supplies them as empty blobs,
 |---|---|---|
 | `ACTIVE_DISCORD_UDP.bin` | `2fe18b3bd20807d36704d0b072092ee49ae84edca907a4420ab9a0f0f28fddcf` | 1200 |
 | `ACTIVE_GAME_UDP.bin` | `e065870cb0d13152e6132807bbf42218a9e7cd8d96f5602b61674cc540f3a56e` | 1250 |
+| `cloudflare-ipset.txt` | `56986735403917c41509ccfb07e1d0640bfc3132add1845d8a70bce94d032cf1` | 121333 |
+| `discord.txt` | `56f8707485b80e66e8f69041799771b94d53a80026bb3c1b65aa97b53e78d40d` | 672 |
+| `dtls_clienthello_w3_org.bin` | `5bacd8cb6bd451f2374e55bc066b632e3c88fb852e3a44f19e6246c04d127be5` | 226 |
+| `faceinsta.txt` | `de55901bfa80b91ea5d088506c8a448ab6310f273512cecd0031b1e8fdebc4a0` | 73 |
 | `ipset-all.txt` | `19123a22bf1108815c07bda3cda8df282b30bd63e4939949928969c0fd195873` | 18 |
 | `ipset-exclude.txt` | `96c03954012765ce4ab03b9c30f29ab1ca1b698c6752224d03828e6d182eb0fc` | 135 |
+| `ipset-youtube.txt` | `3a0a0e35ee363c0b2c5d5129469600ef7ff9b12aa52521b822cedeabeca6ea25` | 235 |
 | `list-exclude.txt` | `c5eaabb284d9e5c11340454c0d11776f8b62f519e4d71e41254f757de7bbc0d0` | 1716 |
 | `list-general.txt` | `9ff3ae9e4bf0edbcf8fecb1bba7aac951aace2036cdb732ec3ef65dfc6db443b` | 1067 |
 | `list-google.txt` | `4104b8f5119f76a3642e3176987bbcf817d98daa4899a7ecf9ee2c254958e33b` | 453 |
 | `quic_initial_4pda.to.bin` | `e065870cb0d13152e6132807bbf42218a9e7cd8d96f5602b61674cc540f3a56e` | 1250 |
 | `quic_initial_4pda_to.bin` | `e065870cb0d13152e6132807bbf42218a9e7cd8d96f5602b61674cc540f3a56e` | 1250 |
 | `quic_initial_www_google_com.bin` | `f4589c57749f956bb30538197a521d7005f8b0a8723b4707e72405e51ddac50a` | 1200 |
+| `russia-blacklist.txt` | `c2e4a7390c3b2a0194750ac2dd7567b168107074453711af56bc6d61f22b560b` | 1773215 |
 | `stun.bin` | `9cd5469309780ca56c0bd97266524a48c7ee529d02c3179cfecb20b260a59641` | 100 |
 | `stun2.bin` | `b7c2497496039c541f7337ac8536813f0a1cf52363ab2faa5213b7816d458813` | 120 |
+| `tls_clienthello_11.bin` | `70d12b145219e8252aca422dfd4ea6214cec6ce9dbda911a3cf31aba1e437681` | 286 |
 | `tls_clienthello_4pda_to.bin` | `eefeaf09dde8d69b1f176212541f63c68b314a33a335eced99a8a29f17254da8` | 284 |
 | `tls_clienthello_max_ru.bin` | `4ee0870abe0a0128600b0095189987ba1d210dae8bf963bc725aff49cf922624` | 664 |
 | `tls_clienthello_sochi_park.bin` | `ad552922acfe029521da884ea29f4bb28bb6bdcee9b1a70b46adbfd266c11d4d` | 244 |
 | `tls_clienthello_www_google_com.bin` | `936c2bee4cfb80aa3c426b2dcbcc834b3fbcd1adb17172959dc569c73a14275c` | 681 |
+| `youtube.txt` | `5d50a48a8d6289ba5c8a1b6418075c94cc6fa053732f7675e1e1ba1dbabd3bf2` | 425 |
+
+## `profile/` — focused nfqws1 fixtures from the ZapretGUI installer
+
+Two focused presets, in the **second** z1 input format, grouped into one directory per supplier. The
+complete 149-file installer corpus is in `corpus/winws1/` below and is also attempted by the production
+`import-suppliers` command.
+
+`batconv`'s original lexer reads Flowseal `.bat` files — a Windows command line with quotes, `^`
+continuations and `%VAR%` expansion. ZapretGUI ships its nfqws1 strategies as plain `.txt` profiles
+instead, where one trimmed line is one token and `#` starts a comment. `convert_profile` /
+`tokenize_profile` read that format; both feed the same `parse_flags`, so the flag vocabulary is shared
+and only the lexing differs.
+
+### The directory *is* the supplier
+
+```
+profile/
+  bolvan/    original_bolvan_v2_badsum_test.txt
+  zapretgui/ discord_voice_dtls.txt
+```
+
+A profile carries no supplier field, and a naming convention would not survive a third supplier, so the
+directory name is the statement and `import` is told what it is (`--supplier`). This is the same
+convention the z2 pack uses (`FixturePresets::read_preset`), and `test_support::profile_supplier`
+panics on an unknown directory rather than defaulting, so a new supplier cannot arrive silently.
+`scripts/zapret-ctr.sh import-suppliers` walks these directories and imports each under its own name —
+after `pack-install`, so that Flowseal's z1 and z2 both come first in the catalog (ADR-0090).
+
+### What the gate funnel actually yielded
+
+Of the 149 z1 presets in the installer, **24** get past G1 (every flag understood), **65** get past G4
+(the capture window is within the 10 000-port cap), and **3** get past both:
+
+| Preset | Outcome | Why |
+|---|---|---|
+| `original_bolvan_v2_badsum_test` | **vendored** | 1 new recipe — `multidisorder` \| `multisplit`, the recorded tunnel-safe split — plus the `--dup=2 --dup-cutoff=n3` layer |
+| `discord_voice_dtls` | **vendored** | 1 new recipe — `fake,tamper` on UDP 50000–50099, the Discord-voice gap |
+| `original_bolvan_v2_badsum_6` | **excluded** | **0 new recipes.** Its single profile is `fake,multidisorder` with `--dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com`, a combination this corpus already uses 22 times |
+
+Novelty is measured per **recipe** — the `--dpi-desync` tuple — not per preset, which matters: a preset
+is only worth adding if it contributes at least one recipe the catalog does not already carry. The other
+three profiles of `discord_voice_dtls` are duplicates of coverage we have; the one that earns the preset
+its place is the Discord-voice profile, and that one needs no asset at all.
+
+Note what the presets' own `# Description:` header says: `Imported from bat/discord_voice_dtls.txt`.
+These are not hand-authored profiles — ZapretGUI produced them by converting a `.bat` of the same name,
+which is why the two formats share a vocabulary at all.
+
+There is **no continuation rule** in this format, and that is a finding rather than an omission:
+ZapretGUI's own `src/profile/parser.py` (`_parse_profile`) keeps every unrecognised line as its own
+segment. The six apparent continuation lines in the corpus — the `--ipset-exclude-ip=1.1.1.1,` block in
+the five `YTDisBystro_31_*` presets, and `--wssize` / `1:6` in two `md5sigpadencapwssize` presets — are
+therefore **corpus defects**, not a feature. A line that is not a flag is reported by name instead of
+being guessed at, which also catches the genuine one-dash typo in `original_bolvan_v2_badsum_lite.txt`.
+
+| File | Preset name | sha256 | Bytes |
+|---|---|---|---|
+| `bolvan/original_bolvan_v2_badsum_test.txt` | `original_bolvan_v2_badsum_test` | `f4129039a75e6debaaeb73bad591d96c2738a4df7555eb80f14a3c68563570fb` | 1164 |
+| `zapretgui/discord_voice_dtls.txt` | `discord_voice_dtls` | `caf4c30e44de6ff6cf79e6bfa1aafe208cebfb53ddcb78c69b8f59b0cf6bdcec` | 1468 |
+
+## Complete installer corpus — source material, not an automatic catalog import
+
+The maintainer asked for the whole installer payload, not just the handful of candidates that pass the
+IR gates. `scripts/zapret-vendor-copy.py` copies the complete non-Windows corpus from an unpacked
+`exe_Zapret/Stable/` tree:
+
+| Tree | Installer input | Repository destination | Result |
+|---|---:|---|---:|
+| payloads | `bin/` — 94 files / 380 KB | `fixtures/zapret/assets/` and `fixtures/zapret2/assets/bin/` | copied; `.exe`, `.dll`, `.sys`, `.py` skipped as Windows/tooling files |
+| lists | `lists/base/` — 127 files / 2.7 MB | `fixtures/zapret/assets/` and `fixtures/zapret2/assets/lists/` | copied; `lists/user/` is empty and remains user-owned |
+| Lua | `lua/` — 27 files / 728 KB | `fixtures/zapret2/lua/` | copied wholesale for future G2/Lua-index work |
+| z1 source corpus | `presets/winws1_builtin/` — 149 profiles | `fixtures/zapret/corpus/winws1/` | all 149 are attempted by `import-suppliers`; 127 convert now, 22 are explicitly rejected |
+| z2 source corpus | `presets/winws2_builtin/` — 107 profiles | `fixtures/zapret/corpus/winws2/` | all 107 are gate-scanned; 21 build, with 19 Flowseal pack rows + 2 ZapretGUI pack rows installed |
+
+This distinction is deliberate: copying a preset file is not the same as claiming its flags are
+representable in our IR, its assets resolve, its capture window is safe, or its recipe works through
+our tunnel. `scripts/zapret-vendor-candidates.py` is the gate funnel; `import-suppliers` attempts all
+149 z1 files and reports the 22 that still cannot be represented; `pack-install` installs Flowseal's
+z2 pack and `pack-install-zapretgui` installs the separate two-entry ZapretGUI z2 pack. The raw corpus
+is retained so a future IR/Lua change can be re-evaluated without re-extracting an installer.
+
+The copy script is conflict-safe: an existing same-name file is skipped only when byte-identical; a
+different digest is reported and the repository copy is kept. Eleven collisions were measured between
+Flowseal and ZapretGUI, including the Sberbank payload name and shared lists. The Flowseal bytes remain
+because their digests are already golden-tested; ZapretGUI's distinct bytes are still available in the
+raw corpus and the conflict report records both hashes.
 
 ## Refreshing
 
@@ -212,5 +335,12 @@ To refresh by hand:
    must stay byte-for-byte untouched.
 5. Re-copy `assets/` and rewrite every digest table in this file and the two count assertions in
    `crates/neko-runtime/tests/zapret_toml_golden.rs`.
-6. Run `cargo test -p neko-runtime` and `cargo test -p neko-import`. A difference against a published
+6. For the ZapretGUI half, re-extract the installer and run
+   `just zapret-vendor-copy source=/path/to/exe_Zapret/Stable`. The script copies all 94 payloads,
+   127 base lists, 27 Lua files and the 149/107 raw preset corpora; it never overwrites a conflict.
+   Re-copy `profile/` only when the two accepted profiles change, then rewrite the digest tables here
+   and update `upstream/zapretgui.toml` (archive sha256, version, extraction date). There is **no
+   commit to bump** — see the provenance note above. A file whose digest is not the recorded one is
+   not the tree these measurements were taken on.
+7. Run `cargo test -p neko-runtime` and `cargo test -p neko-import`. A difference against a published
    document is a failure unless it is listed by path in the deviation tables, with its reason.

@@ -1,0 +1,1636 @@
+{
+  "id": "2a6e4f21-96b6-8184-a8fe-8d9fc37e9dbf",
+  "name": "general ALT9 1.9.5 [zapretgui]",
+  "description": "general ALT9 1.9.5 (https://git.zapret.moe/zapretdiscordyoutube/zapretgui/releases/download/21.1.1.7/Zapret2Setup_21_1_1_7.exe@installer-5886b2879557b35c994fcaaf303ac8f7f7ee83af37cda21a1870f30da64df594), converted from the zapret2 preset \"general ALT9 1.9.5\"",
+  "window": {
+    "tcp": [
+      "80",
+      "443",
+      "2053",
+      "2083",
+      "2087",
+      "2096",
+      "8443"
+    ],
+    "udp": [
+      "443",
+      "19294-19344",
+      "50000-50100"
+    ]
+  },
+  "hostlists": [
+    {
+      "sha256": "fe20bdc7d38b80bea63be96abb965161a1c5d739624a23d5889f67ca173617c8",
+      "name": "git-zapret-moe.txt",
+      "size": 15
+    },
+    {
+      "sha256": "e4155a4b4b394b708b8da9081653273d0188a3a8669636fac2563c7bcda152a6",
+      "name": "ipset-ru.txt",
+      "size": 10198
+    },
+    {
+      "sha256": "f0c2c764c7b59fb38ea7d61b6bbfb8f56f42bb51b588cfd23dfb5a35ec45640e",
+      "name": "ipset-dns.txt",
+      "size": 309
+    },
+    {
+      "sha256": "96c03954012765ce4ab03b9c30f29ab1ca1b698c6752224d03828e6d182eb0fc",
+      "name": "ipset-exclude.txt",
+      "size": 135
+    },
+    {
+      "sha256": "e9f016e5582e07c270a0cbaff6499d17d17fcc1cb1d665b689860129f71c93dd",
+      "name": "discord-media.txt",
+      "size": 13
+    },
+    {
+      "sha256": "b6231674dd12fc9365c78d627ed9046186293762b85f3ce165a5258bbb838e51",
+      "name": "googlevideo.txt",
+      "size": 15
+    },
+    {
+      "sha256": "5d50a48a8d6289ba5c8a1b6418075c94cc6fa053732f7675e1e1ba1dbabd3bf2",
+      "name": "youtube.txt",
+      "size": 425
+    },
+    {
+      "sha256": "f5e85dca3c96cbe4488fecd240e70637ac9b32a553456a94c4560c4d136af421",
+      "name": "discord.txt",
+      "size": 713
+    },
+    {
+      "sha256": "47bddd7ceb076f3434552d9ccc5a1288a4b638c1d0a9227f3e257df7ca276c96",
+      "name": "ipset-all.txt",
+      "size": 238929
+    },
+    {
+      "sha256": "3423487db01a26394ad2731fc98eb8f5180d9cc7f62bc2168eb4aa8dd94ccda1",
+      "name": "soundcloud.txt",
+      "size": 394
+    },
+    {
+      "sha256": "e24f1b4b14300ed8ba88e02983d002176e4928e65c1ea30bb8a9473898e8f7ed",
+      "name": "rutracker.txt",
+      "size": 217
+    },
+    {
+      "sha256": "1b32d38ef68596fb3995c03339ad13858b8e02544ec5cb8cec34a2592683a126",
+      "name": "rutor.txt",
+      "size": 20
+    },
+    {
+      "sha256": "59178ce4746749b7d32d0ae665f6a70f161e2b15f5ca7a6e300d0d8e8448ca4d",
+      "name": "roblox.txt",
+      "size": 1129
+    },
+    {
+      "sha256": "18a8c7f8a3ff0ba9c644d4d0170a5a6ac6e5fc3d02956c9931171022d98b42ab",
+      "name": "itch.txt",
+      "size": 80
+    },
+    {
+      "sha256": "6cf15ee01f5c337cc2989cacacee20556de7c5939d79b6213db9b8c14ce65ff2",
+      "name": "facebook.txt",
+      "size": 45
+    },
+    {
+      "sha256": "faf28dd94ce5ff5524856cc849e0b2bb756a356c2e2310317e8daf5df2eb2176",
+      "name": "instagram.txt",
+      "size": 31
+    },
+    {
+      "sha256": "5451b7fd5de5a7d8087eabc21d5f4a3995da963e596303f9f427990c2728f432",
+      "name": "twitter.txt",
+      "size": 35
+    },
+    {
+      "sha256": "67008e166d59b9259d59d98ddf98205c7c1da97db55d1ce7cb1033a9e95f6a8c",
+      "name": "whatsapp.txt",
+      "size": 72
+    }
+  ],
+  "provenance": {
+    "kind": "pack",
+    "pack_id": "2026.10.7-zapretgui",
+    "slug": "zapretgui-z2-general-alt9-1-9-5",
+    "source": "https://git.zapret.moe/zapretdiscordyoutube/zapretgui/releases/download/21.1.1.7/Zapret2Setup_21_1_1_7.exe@installer-5886b2879557b35c994fcaaf303ac8f7f7ee83af37cda21a1870f30da64df594",
+    "license": "MIT",
+    "superseded": false
+  },
+  "engine": "nfqws2",
+  "nfqws2": {
+    "globals": [
+      {
+        "key": "ctrack_disable",
+        "value": "0"
+      },
+      {
+        "key": "ipcache_lifetime",
+        "value": "8400"
+      },
+      {
+        "key": "ipcache_hostname",
+        "value": "1"
+      }
+    ],
+    "blobs": [
+      {
+        "name": "tls_google",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "936c2bee4cfb80aa3c426b2dcbcc834b3fbcd1adb17172959dc569c73a14275c",
+            "name": "tls_clienthello_www_google_com.bin",
+            "size": 681
+          }
+        }
+      },
+      {
+        "name": "tls1",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "072a353ff8a71f44d8075ed785b18132c9a1d8d70d6db9d18485c58ea799ae4d",
+            "name": "tls_clienthello_1.bin",
+            "size": 517
+          }
+        }
+      },
+      {
+        "name": "tls2",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "e5938780152169f720383f80eabb309e9477369b83b5ec40cc137c397f862cde",
+            "name": "tls_clienthello_2.bin",
+            "size": 652
+          }
+        }
+      },
+      {
+        "name": "tls2n",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "936c2bee4cfb80aa3c426b2dcbcc834b3fbcd1adb17172959dc569c73a14275c",
+            "name": "tls_clienthello_2n.bin",
+            "size": 681
+          }
+        }
+      },
+      {
+        "name": "tls3",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "9db8772636bb332f1970e8767bc7d628bfa640714bd0b7e699fbe92d559e666e",
+            "name": "tls_clienthello_3.bin",
+            "size": 517
+          }
+        }
+      },
+      {
+        "name": "tls4",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "d6d63c53bc0e1d97e913a43fc4db34f6558bb807228bf6100e3b6863f0720404",
+            "name": "tls_clienthello_4.bin",
+            "size": 517
+          }
+        }
+      },
+      {
+        "name": "tls5",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "fc3d6b7ebfcc2c2ffa348737fac7ffaeb951d541806a5efdb518330b856dab8e",
+            "name": "tls_clienthello_5.bin",
+            "size": 209
+          }
+        }
+      },
+      {
+        "name": "tls6",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "b16bd9b1aa82f3fb0b81fe4856c67e9b301834e8c2db6e55ef4b92712c4544be",
+            "name": "tls_clienthello_6.bin",
+            "size": 208
+          }
+        }
+      },
+      {
+        "name": "tls7",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "42fda11a366a5a47b27a4567f588e62deec67c502e53445e970f8bab7dd77355",
+            "name": "tls_clienthello_7.bin",
+            "size": 306
+          }
+        }
+      },
+      {
+        "name": "tls8",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "901bab626e0cb8846b3bac443939b6b99bab0c5fd2211040bd58174091e5537e",
+            "name": "tls_clienthello_8.bin",
+            "size": 280
+          }
+        }
+      },
+      {
+        "name": "tls9",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "aaaf593606c285662286c1eef9a7d73a8ea310268c314108d61f4a58b386ced8",
+            "name": "tls_clienthello_9.bin",
+            "size": 721
+          }
+        }
+      },
+      {
+        "name": "tls10",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "ecabfe2280b3291acc6774d34bd1dbe7e307e8b80e4fb2cfd7f033c6316df771",
+            "name": "tls_clienthello_10.bin",
+            "size": 305
+          }
+        }
+      },
+      {
+        "name": "tls11",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "70d12b145219e8252aca422dfd4ea6214cec6ce9dbda911a3cf31aba1e437681",
+            "name": "tls_clienthello_11.bin",
+            "size": 286
+          }
+        }
+      },
+      {
+        "name": "tls12",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "0f44d524ed295e7df3ba9cae1dda7f43701dde30c98347e4cbd3dd04d05152a3",
+            "name": "tls_clienthello_12.bin",
+            "size": 289
+          }
+        }
+      },
+      {
+        "name": "tls13",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "b60f50c804baeefdfc711f658c1acf8c79e1b7da9a4505ce67208bdd4240869d",
+            "name": "tls_clienthello_13.bin",
+            "size": 300
+          }
+        }
+      },
+      {
+        "name": "tls14",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "72c0bbc8d02077e28f8b41574a0673ebbdcfb4a86274c3468160b11a320e17d1",
+            "name": "tls_clienthello_14.bin",
+            "size": 228
+          }
+        }
+      },
+      {
+        "name": "tls17",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "7c120e7191dab6264c8fd10f227d3a87e1d5194e530907c8f82453f4c89fcb19",
+            "name": "tls_clienthello_17.bin",
+            "size": 309
+          }
+        }
+      },
+      {
+        "name": "tls18",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "364ecb8ff5c99d1ab84df16c02602e241e8d49416035d0b3afbbb4b441014543",
+            "name": "tls_clienthello_18.bin",
+            "size": 226
+          }
+        }
+      },
+      {
+        "name": "tls_sber",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "d10110e695ec16cdbed292cfbba3e779b8f08acb92bfa1023ad56a8cccd3aae6",
+            "name": "tls_clienthello_sberbank_ru.bin",
+            "size": 517
+          }
+        }
+      },
+      {
+        "name": "tls_sber_v2",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "e661d6fdf204f2d70c27b1b10b854968f279394b31ba5231d17a5d289acab951",
+            "name": "tls_clienthello_sberbank_ru_v2.bin",
+            "size": 1827
+          }
+        }
+      },
+      {
+        "name": "tls_vk",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "d6d63c53bc0e1d97e913a43fc4db34f6558bb807228bf6100e3b6863f0720404",
+            "name": "tls_clienthello_vk_com.bin",
+            "size": 517
+          }
+        }
+      },
+      {
+        "name": "tls_vk_kyber",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "b930e34be4a0f7fe388d4cb9886838f9a7b68fd62d3461629885e4cefcfe3805",
+            "name": "tls_clienthello_vk_com_kyber.bin",
+            "size": 1812
+          }
+        }
+      },
+      {
+        "name": "tls_deepseek",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "713112c4ef1de109cb86b1d247f0b950e6a2d317cae033ec7ca5ef2e493a5722",
+            "name": "tls_clienthello_chat_deepseek_com.bin",
+            "size": 517
+          }
+        }
+      },
+      {
+        "name": "tls_max",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "741bf7660081fe572f93582735d2c36ffbb93a0e59ff8bd7a6bced05ca8ade49",
+            "name": "tls_clienthello_max_ru.bin",
+            "size": 193
+          }
+        }
+      },
+      {
+        "name": "tls_iana",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "9db8772636bb332f1970e8767bc7d628bfa640714bd0b7e699fbe92d559e666e",
+            "name": "tls_clienthello_iana_org.bin",
+            "size": 517
+          }
+        }
+      },
+      {
+        "name": "tls_4pda",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "eefeaf09dde8d69b1f176212541f63c68b314a33a335eced99a8a29f17254da8",
+            "name": "tls_clienthello_4pda_to.bin",
+            "size": 284
+          }
+        }
+      },
+      {
+        "name": "tls_gosuslugi",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "ec581c9877ebc4b69e6cdab48f46e0f7b0eeb67c5fefe849f21525faa1ff4f74",
+            "name": "tls_clienthello_gosuslugi_ru.bin",
+            "size": 517
+          }
+        }
+      },
+      {
+        "name": "syndata3",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "9db8772636bb332f1970e8767bc7d628bfa640714bd0b7e699fbe92d559e666e",
+            "name": "tls_clienthello_3.bin",
+            "size": 517
+          }
+        }
+      },
+      {
+        "name": "syn_packet",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "92b092ff4f9c18263ba17c108bf224f99ab6c8ede28353893504937a28dc161a",
+            "name": "syn_packet.bin",
+            "size": 32
+          }
+        }
+      },
+      {
+        "name": "dtls_w3",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "5bacd8cb6bd451f2374e55bc066b632e3c88fb852e3a44f19e6246c04d127be5",
+            "name": "dtls_clienthello_w3_org.bin",
+            "size": 226
+          }
+        }
+      },
+      {
+        "name": "quic_google",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "f4589c57749f956bb30538197a521d7005f8b0a8723b4707e72405e51ddac50a",
+            "name": "quic_initial_www_google_com.bin",
+            "size": 1200
+          }
+        }
+      },
+      {
+        "name": "quic_vk",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "f86d488593a65132c10e7e5b5e02f32ff8e0862988b30bebc6a671c5380f3976",
+            "name": "quic_initial_vk_com.bin",
+            "size": 1357
+          }
+        }
+      },
+      {
+        "name": "quic1",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "f4589c57749f956bb30538197a521d7005f8b0a8723b4707e72405e51ddac50a",
+            "name": "quic_1.bin",
+            "size": 1200
+          }
+        }
+      },
+      {
+        "name": "quic2",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "e4d572e6bf6de04c648744cb7271644cb40fd6c79d718e911716d734cbb53841",
+            "name": "quic_2.bin",
+            "size": 136
+          }
+        }
+      },
+      {
+        "name": "quic3",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "f86d488593a65132c10e7e5b5e02f32ff8e0862988b30bebc6a671c5380f3976",
+            "name": "quic_3.bin",
+            "size": 1357
+          }
+        }
+      },
+      {
+        "name": "quic4",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "0e53683f2408bab1f52bc3db10c11b3a2bf238f68db64f4d0ea8aff37e07a61d",
+            "name": "quic_4.bin",
+            "size": 1200
+          }
+        }
+      },
+      {
+        "name": "quic5",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "a7ea947b0efe4690b91f6180ff16c0f750443901f0f6310d94dca9f0b8606dac",
+            "name": "quic_5.bin",
+            "size": 1200
+          }
+        }
+      },
+      {
+        "name": "quic6",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "97f544d62aaa0d85db91dbb611a3e1782647dda243777417d57096ed7e668a1c",
+            "name": "quic_6.bin",
+            "size": 1200
+          }
+        }
+      },
+      {
+        "name": "quic7",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "4a6f8a103646793bac9cdcfff9b0ed9f23ef3b43e588ac870c835d3f23fe6e28",
+            "name": "quic_7.bin",
+            "size": 1200
+          }
+        }
+      },
+      {
+        "name": "stun_pat",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "9cd5469309780ca56c0bd97266524a48c7ee529d02c3179cfecb20b260a59641",
+            "name": "stun.bin",
+            "size": 100
+          }
+        }
+      },
+      {
+        "name": "quic_test",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "96032bf86c2cd113f793285516822702cab4f89cbd2b7356f9682843fbb5420e",
+            "name": "quic_test_00.bin",
+            "size": 144
+          }
+        }
+      },
+      {
+        "name": "fake_tls",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "417486136b2938616e10b327df4a80d80ce5de479e535e024ee5a4b20a8b7699",
+            "name": "fake_tls_1.bin",
+            "size": 225
+          }
+        }
+      },
+      {
+        "name": "fake_tls_1",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "417486136b2938616e10b327df4a80d80ce5de479e535e024ee5a4b20a8b7699",
+            "name": "fake_tls_1.bin",
+            "size": 225
+          }
+        }
+      },
+      {
+        "name": "fake_tls_2",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "b20530263cf4b4ef7bfd1ecf1d071da8d74e839328bea67410dd81696c989e4c",
+            "name": "fake_tls_2.bin",
+            "size": 228
+          }
+        }
+      },
+      {
+        "name": "fake_tls_3",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "e5938780152169f720383f80eabb309e9477369b83b5ec40cc137c397f862cde",
+            "name": "fake_tls_3.bin",
+            "size": 652
+          }
+        }
+      },
+      {
+        "name": "fake_tls_4",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "a274651c7ee20c696b1454c25355f8c2a6c8116f7746b8686c932ff63893fdf8",
+            "name": "fake_tls_4.bin",
+            "size": 314
+          }
+        }
+      },
+      {
+        "name": "fake_tls_5",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "de66eca5d91ecfd12593cd83218d4aee33a04674c736be4bd7b3de9ad26ba3b3",
+            "name": "fake_tls_5.bin",
+            "size": 306
+          }
+        }
+      },
+      {
+        "name": "fake_tls_6",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "fc3d6b7ebfcc2c2ffa348737fac7ffaeb951d541806a5efdb518330b856dab8e",
+            "name": "fake_tls_6.bin",
+            "size": 209
+          }
+        }
+      },
+      {
+        "name": "fake_tls_7",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "364ecb8ff5c99d1ab84df16c02602e241e8d49416035d0b3afbbb4b441014543",
+            "name": "fake_tls_7.bin",
+            "size": 226
+          }
+        }
+      },
+      {
+        "name": "fake_tls_8",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "83ccbc02a89a4017ccdccbb66c1aad01a52c6db1644480977355a98e398cdb69",
+            "name": "fake_tls_8.bin",
+            "size": 318
+          }
+        }
+      },
+      {
+        "name": "fake_quic",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "a7341421e156184678f11b293fd8037fbc0a2dc46ef4168b4c976f754b1f85fb",
+            "name": "fake_quic.bin",
+            "size": 1200
+          }
+        }
+      },
+      {
+        "name": "fake_quic_1",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "a7341421e156184678f11b293fd8037fbc0a2dc46ef4168b4c976f754b1f85fb",
+            "name": "fake_quic_1.bin",
+            "size": 1200
+          }
+        }
+      },
+      {
+        "name": "fake_quic_2",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "f4589c57749f956bb30538197a521d7005f8b0a8723b4707e72405e51ddac50a",
+            "name": "fake_quic_2.bin",
+            "size": 1200
+          }
+        }
+      },
+      {
+        "name": "fake_quic_3",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "4a6f8a103646793bac9cdcfff9b0ed9f23ef3b43e588ac870c835d3f23fe6e28",
+            "name": "fake_quic_3.bin",
+            "size": 1200
+          }
+        }
+      },
+      {
+        "name": "fake_default_udp",
+        "source": {
+          "kind": "hex",
+          "hex": "0x00000000000000000000000000000000"
+        }
+      },
+      {
+        "name": "http_req",
+        "source": {
+          "kind": "asset",
+          "asset": {
+            "sha256": "f77d1cdaff02b6311d4276eeb8479830ab777d8fce4a4b116135c7768f3a284a",
+            "name": "http_iana_org.bin",
+            "size": 418
+          }
+        }
+      },
+      {
+        "name": "hex_0e0e0f0e",
+        "source": {
+          "kind": "hex",
+          "hex": "0x0E0E0F0E"
+        }
+      },
+      {
+        "name": "hex_0f0e0e0f",
+        "source": {
+          "kind": "hex",
+          "hex": "0x0F0E0E0F"
+        }
+      },
+      {
+        "name": "hex_0f0f0f0f",
+        "source": {
+          "kind": "hex",
+          "hex": "0x0F0F0F0F"
+        }
+      },
+      {
+        "name": "hex_00",
+        "source": {
+          "kind": "hex",
+          "hex": "0x00"
+        }
+      }
+    ],
+    "profiles": [
+      {
+        "name": "git.zapret.moe",
+        "filter": {
+          "proto": "tcp",
+          "ports": [
+            "443"
+          ],
+          "hostlist": [
+            {
+              "sha256": "fe20bdc7d38b80bea63be96abb965161a1c5d739624a23d5889f67ca173617c8",
+              "name": "git-zapret-moe.txt",
+              "size": 15
+            }
+          ]
+        },
+        "steps": [
+          {
+            "step": "out_range",
+            "range": "-d8"
+          },
+          {
+            "step": "desync",
+            "call": {
+              "func": "hostfakesplit",
+              "args": [
+                {
+                  "key": "host",
+                  "value": "ozon.ru"
+                },
+                {
+                  "key": "tcp_ts",
+                  "value": "-1000"
+                },
+                {
+                  "key": "tcp_md5"
+                },
+                {
+                  "key": "repeats",
+                  "value": "4"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "Исключения (RU сайты)",
+        "filter": {
+          "proto": "tcp",
+          "ports": [
+            "80",
+            "443-65535"
+          ],
+          "ipset": [
+            {
+              "sha256": "e4155a4b4b394b708b8da9081653273d0188a3a8669636fac2563c7bcda152a6",
+              "name": "ipset-ru.txt",
+              "size": 10198
+            },
+            {
+              "sha256": "f0c2c764c7b59fb38ea7d61b6bbfb8f56f42bb51b588cfd23dfb5a35ec45640e",
+              "name": "ipset-dns.txt",
+              "size": 309
+            },
+            {
+              "sha256": "96c03954012765ce4ab03b9c30f29ab1ca1b698c6752224d03828e6d182eb0fc",
+              "name": "ipset-exclude.txt",
+              "size": 135
+            }
+          ]
+        },
+        "steps": [
+          {
+            "step": "out_range",
+            "range": "-d8"
+          },
+          {
+            "step": "payload",
+            "types": [
+              "tls_client_hello"
+            ]
+          },
+          {
+            "step": "desync",
+            "call": {
+              "func": "pass"
+            }
+          }
+        ]
+      },
+      {
+        "name": "Все сайты (айпи)",
+        "filter": {
+          "proto": "tcp",
+          "ports": [
+            "80",
+            "443-65535"
+          ],
+          "ipset_exclude": [
+            {
+              "sha256": "e4155a4b4b394b708b8da9081653273d0188a3a8669636fac2563c7bcda152a6",
+              "name": "ipset-ru.txt",
+              "size": 10198
+            },
+            {
+              "sha256": "f0c2c764c7b59fb38ea7d61b6bbfb8f56f42bb51b588cfd23dfb5a35ec45640e",
+              "name": "ipset-dns.txt",
+              "size": 309
+            },
+            {
+              "sha256": "96c03954012765ce4ab03b9c30f29ab1ca1b698c6752224d03828e6d182eb0fc",
+              "name": "ipset-exclude.txt",
+              "size": 135
+            }
+          ]
+        },
+        "steps": [
+          {
+            "step": "out_range",
+            "range": "-d8"
+          },
+          {
+            "step": "desync",
+            "call": {
+              "func": "hostfakesplit",
+              "args": [
+                {
+                  "key": "host",
+                  "value": "ozon.ru"
+                },
+                {
+                  "key": "repeats",
+                  "value": "4"
+                },
+                {
+                  "key": "tcp_ts",
+                  "value": "-600000"
+                },
+                {
+                  "key": "tcp_md5"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "Все сайты UDP (айпи)",
+        "filter": {
+          "proto": "udp",
+          "ports": [
+            "443-65535"
+          ],
+          "ipset_exclude": [
+            {
+              "sha256": "e4155a4b4b394b708b8da9081653273d0188a3a8669636fac2563c7bcda152a6",
+              "name": "ipset-ru.txt",
+              "size": 10198
+            },
+            {
+              "sha256": "f0c2c764c7b59fb38ea7d61b6bbfb8f56f42bb51b588cfd23dfb5a35ec45640e",
+              "name": "ipset-dns.txt",
+              "size": 309
+            },
+            {
+              "sha256": "96c03954012765ce4ab03b9c30f29ab1ca1b698c6752224d03828e6d182eb0fc",
+              "name": "ipset-exclude.txt",
+              "size": 135
+            }
+          ]
+        },
+        "steps": [
+          {
+            "step": "out_range",
+            "range": "-n8"
+          },
+          {
+            "step": "payload",
+            "types": [
+              "quic_initial"
+            ]
+          },
+          {
+            "step": "desync",
+            "call": {
+              "func": "fake",
+              "args": [
+                {
+                  "key": "blob",
+                  "value": "quic_google"
+                },
+                {
+                  "key": "repeats",
+                  "value": "6"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "Голосовые звонки/чаты",
+        "filter": {
+          "proto": "any",
+          "l7": [
+            "stun",
+            "discord"
+          ]
+        },
+        "steps": [
+          {
+            "step": "out_range",
+            "range": "-n8"
+          },
+          {
+            "step": "payload",
+            "types": [
+              "stun",
+              "discord_ip_discovery"
+            ]
+          },
+          {
+            "step": "desync",
+            "call": {
+              "func": "fake",
+              "args": [
+                {
+                  "key": "blob",
+                  "value": "fake_default_udp"
+                },
+                {
+                  "key": "repeats",
+                  "value": "6"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "discord.media (voice RTC)",
+        "filter": {
+          "proto": "tcp",
+          "ports": [
+            "80",
+            "443",
+            "1080",
+            "2053",
+            "2083",
+            "2087",
+            "2096",
+            "8443"
+          ],
+          "hostlist": [
+            {
+              "sha256": "e9f016e5582e07c270a0cbaff6499d17d17fcc1cb1d665b689860129f71c93dd",
+              "name": "discord-media.txt",
+              "size": 13
+            }
+          ]
+        },
+        "steps": [
+          {
+            "step": "out_range",
+            "range": "-d10"
+          },
+          {
+            "step": "desync",
+            "call": {
+              "func": "hostfakesplit",
+              "args": [
+                {
+                  "key": "host",
+                  "value": "www.google.com"
+                },
+                {
+                  "key": "repeats",
+                  "value": "4"
+                },
+                {
+                  "key": "tcp_ts",
+                  "value": "-600000"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "googlevideo.com (CDN сервера)",
+        "filter": {
+          "proto": "tcp",
+          "ports": [
+            "80",
+            "443"
+          ],
+          "hostlist": [
+            {
+              "sha256": "b6231674dd12fc9365c78d627ed9046186293762b85f3ce165a5258bbb838e51",
+              "name": "googlevideo.txt",
+              "size": 15
+            }
+          ]
+        },
+        "steps": [
+          {
+            "step": "out_range",
+            "range": "-d8"
+          },
+          {
+            "step": "desync",
+            "call": {
+              "func": "hostfakesplit",
+              "args": [
+                {
+                  "key": "host",
+                  "value": "www.google.com"
+                },
+                {
+                  "key": "repeats",
+                  "value": "4"
+                },
+                {
+                  "key": "tcp_ts",
+                  "value": "-600000"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "youtube.com (интерфейс)",
+        "filter": {
+          "proto": "tcp",
+          "ports": [
+            "80",
+            "443"
+          ],
+          "hostlist": [
+            {
+              "sha256": "5d50a48a8d6289ba5c8a1b6418075c94cc6fa053732f7675e1e1ba1dbabd3bf2",
+              "name": "youtube.txt",
+              "size": 425
+            }
+          ]
+        },
+        "steps": [
+          {
+            "step": "out_range",
+            "range": "-d8"
+          },
+          {
+            "step": "desync",
+            "call": {
+              "func": "hostfakesplit",
+              "args": [
+                {
+                  "key": "host",
+                  "value": "www.google.com"
+                },
+                {
+                  "key": "repeats",
+                  "value": "4"
+                },
+                {
+                  "key": "tcp_ts",
+                  "value": "-600000"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "discord.com",
+        "filter": {
+          "proto": "tcp",
+          "ports": [
+            "80",
+            "443",
+            "1080",
+            "2053",
+            "2083",
+            "2087",
+            "2096",
+            "8443"
+          ],
+          "hostlist": [
+            {
+              "sha256": "f5e85dca3c96cbe4488fecd240e70637ac9b32a553456a94c4560c4d136af421",
+              "name": "discord.txt",
+              "size": 713
+            }
+          ]
+        },
+        "steps": [
+          {
+            "step": "out_range",
+            "range": "-d8"
+          },
+          {
+            "step": "desync",
+            "call": {
+              "func": "hostfakesplit",
+              "args": [
+                {
+                  "key": "host",
+                  "value": "www.google.com"
+                },
+                {
+                  "key": "repeats",
+                  "value": "4"
+                },
+                {
+                  "key": "tcp_ts",
+                  "value": "-600000"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "Мои сайты",
+        "filter": {
+          "proto": "tcp",
+          "ports": [
+            "80",
+            "443-65535"
+          ],
+          "ipset": [
+            {
+              "sha256": "47bddd7ceb076f3434552d9ccc5a1288a4b638c1d0a9227f3e257df7ca276c96",
+              "name": "ipset-all.txt",
+              "size": 238929
+            }
+          ]
+        },
+        "steps": [
+          {
+            "step": "out_range",
+            "range": "-d8"
+          },
+          {
+            "step": "desync",
+            "call": {
+              "func": "hostfakesplit",
+              "args": [
+                {
+                  "key": "host",
+                  "value": "www.google.com"
+                },
+                {
+                  "key": "repeats",
+                  "value": "4"
+                },
+                {
+                  "key": "tcp_ts",
+                  "value": "-600000"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "SoundCloud",
+        "filter": {
+          "proto": "tcp",
+          "ports": [
+            "80",
+            "443"
+          ],
+          "hostlist": [
+            {
+              "sha256": "3423487db01a26394ad2731fc98eb8f5180d9cc7f62bc2168eb4aa8dd94ccda1",
+              "name": "soundcloud.txt",
+              "size": 394
+            }
+          ]
+        },
+        "steps": [
+          {
+            "step": "out_range",
+            "range": "-d8"
+          },
+          {
+            "step": "desync",
+            "call": {
+              "func": "hostfakesplit",
+              "args": [
+                {
+                  "key": "host",
+                  "value": "www.google.com"
+                },
+                {
+                  "key": "repeats",
+                  "value": "4"
+                },
+                {
+                  "key": "tcp_ts",
+                  "value": "-600000"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "rutracker.org",
+        "filter": {
+          "proto": "tcp",
+          "ports": [
+            "80",
+            "443"
+          ],
+          "hostlist": [
+            {
+              "sha256": "e24f1b4b14300ed8ba88e02983d002176e4928e65c1ea30bb8a9473898e8f7ed",
+              "name": "rutracker.txt",
+              "size": 217
+            }
+          ]
+        },
+        "steps": [
+          {
+            "step": "out_range",
+            "range": "-d8"
+          },
+          {
+            "step": "desync",
+            "call": {
+              "func": "hostfakesplit",
+              "args": [
+                {
+                  "key": "host",
+                  "value": "www.google.com"
+                },
+                {
+                  "key": "repeats",
+                  "value": "4"
+                },
+                {
+                  "key": "tcp_ts",
+                  "value": "-600000"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "rutor.info (.is)",
+        "filter": {
+          "proto": "tcp",
+          "ports": [
+            "80",
+            "443"
+          ],
+          "hostlist": [
+            {
+              "sha256": "1b32d38ef68596fb3995c03339ad13858b8e02544ec5cb8cec34a2592683a126",
+              "name": "rutor.txt",
+              "size": 20
+            }
+          ]
+        },
+        "steps": [
+          {
+            "step": "out_range",
+            "range": "-d8"
+          },
+          {
+            "step": "desync",
+            "call": {
+              "func": "hostfakesplit",
+              "args": [
+                {
+                  "key": "host",
+                  "value": "www.google.com"
+                },
+                {
+                  "key": "repeats",
+                  "value": "4"
+                },
+                {
+                  "key": "tcp_ts",
+                  "value": "-600000"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "Roblox TCP",
+        "filter": {
+          "proto": "tcp",
+          "ports": [
+            "80",
+            "443-65535"
+          ],
+          "hostlist": [
+            {
+              "sha256": "59178ce4746749b7d32d0ae665f6a70f161e2b15f5ca7a6e300d0d8e8448ca4d",
+              "name": "roblox.txt",
+              "size": 1129
+            }
+          ]
+        },
+        "steps": [
+          {
+            "step": "out_range",
+            "range": "-d8"
+          },
+          {
+            "step": "desync",
+            "call": {
+              "func": "hostfakesplit",
+              "args": [
+                {
+                  "key": "host",
+                  "value": "www.google.com"
+                },
+                {
+                  "key": "repeats",
+                  "value": "4"
+                },
+                {
+                  "key": "tcp_ts",
+                  "value": "-600000"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "itch.io",
+        "filter": {
+          "proto": "tcp",
+          "ports": [
+            "80",
+            "443"
+          ],
+          "hostlist": [
+            {
+              "sha256": "18a8c7f8a3ff0ba9c644d4d0170a5a6ac6e5fc3d02956c9931171022d98b42ab",
+              "name": "itch.txt",
+              "size": 80
+            }
+          ]
+        },
+        "steps": [
+          {
+            "step": "out_range",
+            "range": "-d8"
+          },
+          {
+            "step": "desync",
+            "call": {
+              "func": "hostfakesplit",
+              "args": [
+                {
+                  "key": "host",
+                  "value": "www.google.com"
+                },
+                {
+                  "key": "repeats",
+                  "value": "4"
+                },
+                {
+                  "key": "tcp_ts",
+                  "value": "-600000"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "Facebook",
+        "filter": {
+          "proto": "tcp",
+          "ports": [
+            "80",
+            "443"
+          ],
+          "hostlist": [
+            {
+              "sha256": "6cf15ee01f5c337cc2989cacacee20556de7c5939d79b6213db9b8c14ce65ff2",
+              "name": "facebook.txt",
+              "size": 45
+            }
+          ]
+        },
+        "steps": [
+          {
+            "step": "out_range",
+            "range": "-d8"
+          },
+          {
+            "step": "desync",
+            "call": {
+              "func": "hostfakesplit",
+              "args": [
+                {
+                  "key": "host",
+                  "value": "www.google.com"
+                },
+                {
+                  "key": "repeats",
+                  "value": "4"
+                },
+                {
+                  "key": "tcp_ts",
+                  "value": "-600000"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "Instagram",
+        "filter": {
+          "proto": "tcp",
+          "ports": [
+            "80",
+            "443"
+          ],
+          "hostlist": [
+            {
+              "sha256": "faf28dd94ce5ff5524856cc849e0b2bb756a356c2e2310317e8daf5df2eb2176",
+              "name": "instagram.txt",
+              "size": 31
+            }
+          ]
+        },
+        "steps": [
+          {
+            "step": "out_range",
+            "range": "-d8"
+          },
+          {
+            "step": "desync",
+            "call": {
+              "func": "hostfakesplit",
+              "args": [
+                {
+                  "key": "host",
+                  "value": "www.google.com"
+                },
+                {
+                  "key": "repeats",
+                  "value": "4"
+                },
+                {
+                  "key": "tcp_ts",
+                  "value": "-600000"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "Twitter/X",
+        "filter": {
+          "proto": "tcp",
+          "ports": [
+            "80",
+            "443"
+          ],
+          "hostlist": [
+            {
+              "sha256": "5451b7fd5de5a7d8087eabc21d5f4a3995da963e596303f9f427990c2728f432",
+              "name": "twitter.txt",
+              "size": 35
+            }
+          ]
+        },
+        "steps": [
+          {
+            "step": "out_range",
+            "range": "-d8"
+          },
+          {
+            "step": "desync",
+            "call": {
+              "func": "hostfakesplit",
+              "args": [
+                {
+                  "key": "host",
+                  "value": "www.google.com"
+                },
+                {
+                  "key": "repeats",
+                  "value": "4"
+                },
+                {
+                  "key": "tcp_ts",
+                  "value": "-600000"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "WhatsApp",
+        "filter": {
+          "proto": "tcp",
+          "ports": [
+            "80",
+            "443"
+          ],
+          "hostlist": [
+            {
+              "sha256": "67008e166d59b9259d59d98ddf98205c7c1da97db55d1ce7cb1033a9e95f6a8c",
+              "name": "whatsapp.txt",
+              "size": 72
+            }
+          ]
+        },
+        "steps": [
+          {
+            "step": "out_range",
+            "range": "-d8"
+          },
+          {
+            "step": "desync",
+            "call": {
+              "func": "hostfakesplit",
+              "args": [
+                {
+                  "key": "host",
+                  "value": "www.google.com"
+                },
+                {
+                  "key": "repeats",
+                  "value": "4"
+                },
+                {
+                  "key": "tcp_ts",
+                  "value": "-600000"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "ir_schema_version": 1
+}

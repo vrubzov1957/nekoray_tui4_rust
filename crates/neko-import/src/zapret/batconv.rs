@@ -40,12 +40,28 @@
 //! | `--dpi-desync-split-seqovl[-pattern]` | [`Technique::Multisplit`], [`Technique::Multidisorder`] |
 //! | `--dpi-desync-hostfakesplit-mod` | [`Technique::HostFakeSplit`] |
 //! | `--dpi-desync-cutoff` | the profile, not an op |
+//! | `--dpi-desync-split-tls` | [`Technique::FakedSplit`], [`Technique::Multisplit`], [`Technique::Multidisorder`] — translated into a split position, see below |
+//! | `--dup`, `--dup-cutoff`, `--dup-fooling` | their own [`Technique::Dup`] op, appended after the desync modes |
 //! | `--ip-id` | its own [`Technique::IpId`] op, appended after the desync modes |
 //! | `--wssize` | its own [`Technique::WsSize`] op, appended after the desync modes |
 //!
-//! The two pseudo-ops go last because both only mutate a packet that a desync mode already planned
-//! (`desync.Phase == PhaseModify` in `nfq/desync.c`). `winws` accepts them anywhere on the command
-//! line, but the argv backend has to emit them in phase order.
+//! The pseudo-ops go last because `wssize` and `ip_id` only mutate a packet that a desync mode
+//! already planned (`desync.Phase == PhaseModify` in `nfq/desync.c`). `winws` accepts them anywhere
+//! on the command line, but the argv backend has to emit them in phase order. `--dup` is appended
+//! last for a different reason: it acts on the **original** packet, which `nfq/desync.c` hands to
+//! `tcp_orig_send` *after* the modes have had their say, so "after the modes" is where it belongs
+//! in the emitted order too.
+//!
+//! Two flags are accepted and deliberately produce nothing:
+//!
+//! * `--comment` is inert in the engine itself — `nfqws.c`'s arm is `case IDX_COMMENT: break;` and
+//!   `struct desync_profile` has no field for it. It exists so a generated command line can carry a
+//!   label. Discarding it therefore loses no meaning, which is the one case where the
+//!   never-drop-silently rule has nothing to protect.
+//! * `--dpi-desync-split-tls` is deprecated by `nfqws` itself ("use `--dpi-desync-split-pos` with
+//!   markers") and appends to the same `dp->splits[]` array, so it is a *spelling* of a split
+//!   position rather than a mode. Its three accepted names are translated, not passed through —
+//!   see [`split_tls_pos`].
 //!
 //! # Batch syntax
 //!
@@ -55,6 +71,16 @@
 //! `--dpi-desync-fake-tls=^!`, where the value is a single `!`. Only the statement containing
 //! `winws.exe` is read, and everything before its first `--` token is the `start "…" /min "…"`
 //! prefix and is discarded.
+//!
+//! # The second input format
+//!
+//! `winws` also runs from a one-flag-per-line profile file — the shape `ZapretGUI` ships as
+//! `presets/winws1_builtin/*.txt`, and the shape `nfqws2` uses natively. [`convert_profile`] reads
+//! it. The two formats differ only in **lexing**: a profile file has `#` comments, no `^`
+//! continuation, no `%VAR%` expansion, and one argument per line, so a value may contain spaces
+//! (`--comment=Russia blacklist TCP wide`). Both formats feed the *same* [`parse_flags`], because
+//! the flag vocabulary is identical — only the way the words are cut apart differs. Adding a second
+//! parser would have duplicated every arm in [`apply_known_flag`] and [`apply_desync_flag`].
 //!
 //! `%BIN%` and `%LISTS%` expand to nothing, because the converter records the bare file name and the
 //! asset store addresses bytes by digest. `%GameFilterTCP%`/`%GameFilterUDP%`/`%GameFilter%` expand
@@ -74,6 +100,14 @@ use thiserror::Error;
 /// Upstream release the golden fixtures are pinned to (handbook §1 п.10).
 pub const FLOWSEAL_TAG: &str = "1.10.3";
 
+/// `ZapretGUI` distribution the profile-format fixtures were extracted from.
+///
+/// Not a tag, because there is none to point at: the corpus came out of `Zapret2Setup_21_1_1_7.exe`,
+/// and `upstream/zapretgui.toml` records the installer, its archive digest and the extraction date
+/// instead of inventing a commit. The value here is the version a reader will recognise, and the
+/// provenance record is what carries the rest.
+pub const ZAPRETGUI_TAG: &str = "21.1.1.7";
+
 /// Port `service.bat` substitutes for a game-filter side that is switched off.
 ///
 /// `12` is deliberately a port nothing listens on, so the window and the game-filter profiles match
@@ -85,6 +119,13 @@ pub const GAME_FILTER_DEFAULT_PORTS: &str = "1024-65535";
 
 /// Longest generated profile name, in bytes.
 const MAX_PROFILE_NAME_BYTES: usize = 80;
+
+/// Largest `--dup=` the engine accepts, from `nfq/nfqws.c` (`dup-repeats must be within 0..1024`).
+///
+/// Shared with the compiler as a fact about the engine rather than a policy of ours: the converter
+/// refuses a larger value at import and the argv backend refuses it again at compile, so a spec that
+/// arrived from somewhere other than this converter cannot smuggle one past either.
+pub const DUP_MAX_REPEATS: u16 = 1024;
 
 // ---------------------------------------------------------------------------------------------
 // Options and results
@@ -184,7 +225,7 @@ pub struct ConvertOptions<'a> {
     pub source_file: &'a str,
     /// Pinned upstream tag, recorded so a future pin bump is visible in the stored spec.
     pub upstream_tag: &'a str,
-    /// Strategy name; the display name [`display_name`] derives from the source when `None`.
+    /// Strategy name; the display name [`display_name_for`] derives from the source when `None`.
     pub name: Option<String>,
     /// Free-text description; a generated one when `None`.
     pub description: Option<String>,
@@ -192,6 +233,13 @@ pub struct ConvertOptions<'a> {
     pub game_filter: GameFilter,
     /// Identifier to assign; a fresh one when `None`.
     pub id: Option<ZapretStrategyId>,
+    /// The supplier the display name is bracketed with (ADR-0086), e.g. `flowseal`.
+    ///
+    /// Told to the converter rather than inferred from the file, because "who wrote this" is not
+    /// recoverable from a file name: `ZapretGUI` ships presets it wrote next to ones it republished
+    /// from bol-van, and both arrive in the same directory. The vendoring manifest knows which is
+    /// which; the converter does not, and must not guess.
+    pub source: &'a str,
 }
 
 impl<'a> ConvertOptions<'a> {
@@ -205,6 +253,7 @@ impl<'a> ConvertOptions<'a> {
             description: None,
             game_filter: GameFilter::default(),
             id: None,
+            source: FLOWSEAL_SOURCE,
         }
     }
 }
@@ -354,8 +403,105 @@ pub fn convert(
     let derived_name = options
         .name
         .clone()
-        .unwrap_or_else(|| display_name(src, options.source_file));
-    project(&parsed, &refs, options, derived_name)
+        .unwrap_or_else(|| display_name_for(src, options.source_file, options.source));
+    project(&parsed, &refs, options, derived_name, InputFormat::Bat)
+}
+
+/// Read a `winws` **profile file** — one flag per line, `#` comments, `--new` between profiles.
+///
+/// This is the shape `ZapretGUI` ships as `presets/winws1_builtin/*.txt`, and the shape `nfqws2`
+/// uses natively. It is a second input *format*, not a second parser: the flag vocabulary is
+/// identical to the `.bat` corpus, so this shares [`parse_flags`] and every arm behind it. Only the
+/// way the words are cut apart differs, which is what [`tokenize_profile`] does.
+///
+/// # Errors
+///
+/// The same classes as [`convert`], plus [`ConvertError::NotAFlag`] for a line that is neither
+/// blank, nor a comment, nor a flag.
+pub fn convert_profile(
+    src: &str,
+    options: &ConvertOptions<'_>,
+    assets: &mut dyn AssetResolver,
+) -> Result<ConvertedStrategy, ConvertError> {
+    let tokens = tokenize_profile(src, options)?;
+    let parsed = parse_flags(&tokens, options)?;
+    let refs = resolve_assets(&parsed, options, assets)?;
+    let derived_name = options
+        .name
+        .clone()
+        .unwrap_or_else(|| display_name_for(src, options.source_file, options.source));
+    project(&parsed, &refs, options, derived_name, InputFormat::Profile)
+}
+
+/// Which of the two z1 input formats a conversion read.
+///
+/// It exists so the *result* can say which it was: the two produce the same IR, and the only thing
+/// that must not be lost is where the strategy came from. `BatConvert` and `ProfileConvert` are
+/// different claims about the source, and a converter that emitted one for both would put a false
+/// statement in the catalog — the failure the slice test `the_profile_corpus_imports_as_its_own_format`
+/// exists to catch.
+#[derive(Debug, Clone, Copy)]
+enum InputFormat {
+    /// A `winws` batch script — the Flowseal corpus.
+    Bat,
+    /// An `nfqws` profile file — the `ZapretGUI` corpus.
+    Profile,
+}
+
+impl InputFormat {
+    /// The phrase the generated description uses for this format.
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Bat => "winws strategy",
+            Self::Profile => "nfqws profile",
+        }
+    }
+}
+
+/// Tokenise a `winws` profile file: one argument per line.
+///
+/// The whole trimmed line is **one token**, and that is the point of this format rather than an
+/// accident of it: a value may contain spaces (`--comment=Russia blacklist TCP wide`) and there is
+/// no quoting to recover them, so splitting on whitespace — which is what the `.bat` lexer has to do
+/// — would corrupt it.
+///
+/// There is deliberately **no continuation rule**, and that is a measurement rather than an
+/// omission. The vendored corpus contains six lines that look like wrapped values
+/// (`--ipset-exclude-ip=1.1.1.1,` followed by `1.0.0.1,`), and `ZapretGUI`'s own reader
+/// (`src/profile/parser.py`) has no code to rejoin them: an unrecognised line falls through to its
+/// `match` bucket and is handed to the engine as its own argument. They are defects in the corpus,
+/// not a feature of it — and the five presets carrying them are refused here for an independent
+/// reason anyway (`--ipset-exclude-ip` has no IR field). A line that is neither blank, nor a
+/// comment, nor a flag is therefore reported rather than guessed at, which is also what catches
+/// `original_bolvan_v2_badsum_lite.txt`'s `-dpi-desync-fake-tls=` (one leading dash).
+fn tokenize_profile(src: &str, options: &ConvertOptions<'_>) -> Result<Vec<Token>, ConvertError> {
+    let file = options.source_file;
+    let normalised = src.replace("\r\n", "\n").replace('\r', "\n");
+    let mut tokens = Vec::new();
+    for (offset, raw) in normalised.split('\n').enumerate() {
+        let line = offset + 1;
+        let text = raw.trim();
+        if text.is_empty() || text.starts_with('#') {
+            continue;
+        }
+        if !text.starts_with("--") {
+            return Err(ConvertError::NotAFlag {
+                file: file.to_owned(),
+                line,
+                token: text.to_owned(),
+            });
+        }
+        tokens.push(Token {
+            text: text.to_owned(),
+            line,
+        });
+    }
+    if tokens.is_empty() {
+        return Err(ConvertError::NoCommandLine {
+            file: file.to_owned(),
+        });
+    }
+    Ok(tokens)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -369,36 +515,19 @@ pub fn convert(
 /// (it has a column — ADR-0085 decision 1).
 pub const FLOWSEAL_SOURCE: &str = "flowseal";
 
-/// The upstream file name this strategy is published under, as `<name>.bat`.
+/// The supplier for the `winws1` profile-format presets vendored from `ZapretGUI`'s distribution.
 ///
-/// Two spellings of the same fact exist on disk and this reads whichever is there:
-///
-/// * the **golden fixtures** rename the corpus so test paths stay stable (`general-alt11.bat`) and
-///   carry the published name in a `:: File:` provenance header, which the batch parser ignores;
-/// * a **real Flowseal checkout** carries it in the file name itself (`general (ALT11).bat`) and
-///   has no such header.
-///
-/// The header wins when both are present, because the fixture's own file name is the renormalised
-/// one. A `:: File:` value that does not end in `.bat` is not this header — it is a comment that
-/// happens to start with the same four characters — and falls through to the file name.
-fn upstream_file_name<'a>(src: &'a str, source_file: &'a str) -> &'a str {
-    fn ends_with_bat(value: &str) -> bool {
-        // `get`, not slicing: a byte offset that lands mid-character must decline the header
-        // rather than panic on it.
-        value
-            .get(value.len().saturating_sub(4)..)
-            .is_some_and(|ext| ext.eq_ignore_ascii_case(".bat"))
-    }
+/// `ZapretGUI` **republishes** as well as writes, so this is not the supplier of every file in
+/// `fixtures/zapret/profile/` — see [`BOLVAN_SOURCE`].
+pub const ZAPRETGUI_SOURCE: &str = "zapretgui";
 
-    src.lines()
-        .filter_map(|line| {
-            let rest = line.trim().strip_prefix("::")?.trim_start();
-            let value = rest.strip_prefix("File:")?.trim();
-            (!value.is_empty()).then_some(value)
-        })
-        .find(|value| ends_with_bat(value))
-        .unwrap_or(source_file)
-}
+/// The supplier for the presets `ZapretGUI` ships under its `original_bolvan_*` names.
+///
+/// Those names state their own authorship ("original bol-van v2"), and the recipes match bol-van's
+/// own published examples, so `ZapretGUI` is the *distributor* here rather than the author — which
+/// is exactly the distinction ADR-0081 draws when it puts the author in the name and the
+/// distribution in the provenance.
+pub const BOLVAN_SOURCE: &str = "bolvan";
 
 /// The display name of a converted strategy: `<upstream name> [<source>]`, e.g.
 /// `general ALT11 [flowseal]`.
@@ -414,7 +543,8 @@ fn upstream_file_name<'a>(src: &'a str, source_file: &'a str) -> &'a str {
 /// # Errors
 ///
 /// Never: an empty upstream name degrades to `"strategy"`, the same floor [`slug`] has.
-pub fn display_name(src: &str, source_file: &str) -> String {
+#[must_use]
+pub fn display_name_for(src: &str, source_file: &str, source: &str) -> String {
     let raw = upstream_file_name(src, source_file);
     // Case-insensitive `.bat` strip. The ends-with check also proves the tail is ASCII, so the
     // byte slice below lands on a char boundary.
@@ -441,9 +571,69 @@ pub fn display_name(src: &str, source_file: &str) -> String {
     }
     out.push(' ');
     out.push('[');
-    out.push_str(FLOWSEAL_SOURCE);
+    out.push_str(source);
     out.push(']');
     out
+}
+
+/// [`display_name_for`] for the Flowseal corpus, which is what the `.bat` path always is.
+#[must_use]
+pub fn display_name(src: &str, source_file: &str) -> String {
+    display_name_for(src, source_file, FLOWSEAL_SOURCE)
+}
+
+/// The supplier spelled as the start of a sentence, for the generated description.
+///
+/// The bracket in the display name keeps the supplier lowercase because it is an identity token
+/// (ADR-0086); prose wants a capital. Only the first character is touched, so a supplier that is
+/// already capitalised — or stylised, like `bolvan` — is left alone rather than "corrected".
+fn source_label(source: &str) -> String {
+    let mut characters = source.chars();
+    match characters.next() {
+        None => "unknown".to_owned(),
+        Some(first) => first.to_uppercase().collect::<String>() + characters.as_str(),
+    }
+}
+
+/// The upstream file name this strategy is published under, without its extension.
+///
+/// Three spellings of the same fact exist on disk and this reads whichever is there, in this order:
+///
+/// * a **profile file** (`ZapretGUI`'s `presets/winws1_builtin/*.txt`) carries its published name in
+///   a `# Preset: alt1` header, and its file name is a renormalised version of it;
+/// * the **golden fixtures** rename the corpus so test paths stay stable (`general-alt11.bat`) and
+///   carry the published name in a `:: File:` provenance header, which the batch parser ignores;
+/// * a **real Flowseal checkout** carries it in the file name itself (`general (ALT11).bat`) and has
+///   no such header.
+///
+/// A header wins over the file name because the file name is the renormalised one. A `:: File:`
+/// value that does not end in `.bat` is not this header — it is a comment that happens to start with
+/// the same four characters — and falls through to the next spelling.
+fn upstream_file_name<'a>(src: &'a str, source_file: &'a str) -> &'a str {
+    fn ends_with_bat(value: &str) -> bool {
+        // `get`, not slicing: a byte offset that lands mid-character must decline the header
+        // rather than panic on it.
+        value
+            .get(value.len().saturating_sub(4)..)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(".bat"))
+    }
+
+    let preset_header = src.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix('#')?.trim_start();
+        let value = rest.strip_prefix("Preset:")?.trim();
+        (!value.is_empty()).then_some(value)
+    });
+    preset_header
+        .or_else(|| {
+            src.lines()
+                .filter_map(|line| {
+                    let rest = line.trim().strip_prefix("::")?.trim_start();
+                    let value = rest.strip_prefix("File:")?.trim();
+                    (!value.is_empty()).then_some(value)
+                })
+                .find(|value| ends_with_bat(value))
+        })
+        .unwrap_or(source_file)
 }
 
 /// The name this strategy was catalogued under **before** ADR-0086: the slug of `source_file`
@@ -454,6 +644,7 @@ pub fn display_name(src: &str, source_file: &str) -> String {
 /// display would otherwise leave the old row behind and add a second one — a catalog of 44 rows
 /// holding 22 strategies. `zapret_insert` matches this key as a fallback, scoped to the same engine,
 /// and renames the row in place.
+#[must_use]
 pub fn legacy_name(source_file: &str) -> String {
     slug(source_file)
 }
@@ -737,6 +928,18 @@ struct ProfileFlags {
     cutoff: Option<String>,
     ip_id: Option<IpIdMode>,
     wssize: Option<(u32, Option<u32>)>,
+    /// `--dup=N`, the flag that enables the whole technique.
+    dup_repeats: Option<u16>,
+    /// `--dup-cutoff`, kept as an opaque `[n|d|s]N` token exactly like [`ProfileFlags::cutoff`].
+    dup_cutoff: Option<String>,
+    /// `--dup-fooling`, the same vocabulary as [`ProfileFlags::fooling`].
+    dup_fooling: Vec<Fooling>,
+    /// Known nfqws flags for which IR v1 has no typed field. They are retained as raw engine options
+    /// rather than dropped, so the Linux nfqws argv backend can still run the upstream profile. The
+    /// registry/TOML backend remains conservative and refuses `Technique::Unknown`.
+    raw_flags: Vec<(String, String)>,
+    /// Assets referenced by a raw flag (`--hostlist-auto` or `--dpi-desync-fake-syndata`).
+    raw_assets: Vec<AssetKey>,
     fakes: FakeRefs,
 }
 
@@ -769,6 +972,7 @@ impl ProfileFlags {
                 }
             }
         }
+        out.extend(self.raw_assets.iter().cloned());
         out
     }
 
@@ -810,6 +1014,9 @@ impl Consumed {
     const SEQOVL: &'static str = "--dpi-desync-split-seqovl";
     const SEQOVL_PATTERN: &'static str = "--dpi-desync-split-seqovl-pattern";
     const HOST_MOD: &'static str = "--dpi-desync-hostfakesplit-mod";
+    const DUP_REPEATS: &'static str = "--dup";
+    const DUP_CUTOFF: &'static str = "--dup-cutoff";
+    const DUP_FOOLING: &'static str = "--dup-fooling";
 
     fn claim(&mut self, knob: &'static str) {
         if !self.claimed(knob) {
@@ -868,12 +1075,20 @@ fn apply_flag(
         });
     }
     let Some(value) = value else {
-        // A token with no `=value` is either a converter directive that never takes one
-        // (`--skip`) or a `winws` flag whose value went missing (`--dpi-desync-ttl` with no `=`).
-        // Both are refused, but only the second is a malformed command line: for the ones
-        // [`UNREPRESENTABLE`] already knows, its reason is the useful message, so ask it first.
-        if UNREPRESENTABLE.iter().any(|(name, _)| *name == flag) {
+        // nfqws treats the optional `--dpi-desync-any-protocol` argument as enabled when omitted.
+        // Preserve the engine's meaning instead of demanding an artificial `=1` in the source.
+        if flag == "--dpi-desync-any-protocol" {
+            return apply_known_flag(window, profile, flag, "1", token, options);
+        }
+        // Known options with no typed IR field are retained as a bare raw engine option. `--skip`
+        // is different: it is ZapretGUI's converter directive, not an nfqws flag, so dropping a
+        // profile because of it remains the honest behaviour.
+        if flag == "--skip" {
             return Err(classify_unhandled(flag, token, options));
+        }
+        if UNREPRESENTABLE.iter().any(|(name, _)| *name == flag) {
+            profile.raw_flags.push((flag.to_owned(), String::new()));
+            return Ok(());
         }
         return Err(ConvertError::FlagNeedsValue {
             file: file.to_owned(),
@@ -897,6 +1112,13 @@ fn apply_known_flag(
     token: &Token,
     options: &ConvertOptions<'_>,
 ) -> Result<(), ConvertError> {
+    // `--comment` carries a label and nothing else: `nfqws`'s own arm is `case IDX_COMMENT: break;`
+    // and `struct desync_profile` has no field to hold it. Recognised here rather than left to fall
+    // through to `classify_unhandled`, so a profile file carrying one is not reported as a typo —
+    // and discarding it is faithful rather than lossy, because the engine discards it too.
+    if flag == "--comment" {
+        return Ok(());
+    }
     match flag {
         "--wf-tcp" => push_ports(
             &mut window.tcp,
@@ -941,6 +1163,11 @@ fn apply_known_flag(
         "--hostlist" => profile
             .hostlist
             .push(asset_name(value, flag, token, options)?),
+        "--hostlist-auto" => {
+            let name = asset_name(value, flag, token, options)?;
+            profile.raw_assets.push((AssetKind::Hostlist, name.clone()));
+            profile.raw_flags.push((flag.to_owned(), name));
+        }
         "--hostlist-exclude" => profile
             .hostlist_exclude
             .push(asset_name(value, flag, token, options)?),
@@ -994,6 +1221,22 @@ fn apply_desync_flag(
         "--dpi-desync-hostfakesplit-mod" => profile.host_mod = Some(value.to_owned()),
         "--dpi-desync-fakedsplit-pattern" => profile.faked_pattern = Some(value.to_owned()),
         "--dpi-desync-split-pos" => profile.split_pos.extend(csv(value)),
+        // Deprecated in `nfqws` itself, and it appends to the same `dp->splits[]` array that
+        // `--dpi-desync-split-pos` does — so it is a *spelling* of a split position, not a mode.
+        // Translated rather than passed through, because the marker vocabulary is what the IR and
+        // the argv backend both speak.
+        "--dpi-desync-split-tls" => profile
+            .split_pos
+            .push(split_tls_pos(value, token, options)?),
+        // The duplicate-packet family. `--dup` enables it and the other two qualify it; all three
+        // become one `Technique::Dup` op, because that is how the engine stores them (one
+        // `dup_*` group in `struct desync_profile`).
+        "--dup" => profile.dup_repeats = Some(parse_dup_repeats(value, token, options)?),
+        "--dup-cutoff" => {
+            check_counter(value, flag, token, options)?;
+            profile.dup_cutoff = Some(value.to_owned());
+        }
+        "--dup-fooling" => parse_dup_fooling(profile, value, token, options)?,
         "--dpi-desync-split-seqovl" => {
             profile.seqovl = Some(parse_positive_u32(value, flag, token, options)?);
         }
@@ -1004,6 +1247,11 @@ fn apply_desync_flag(
             .fakes
             .tls
             .push(blob_ref(value, flag, token, options)?),
+        "--dpi-desync-fake-syndata" => {
+            let name = asset_name(value, flag, token, options)?;
+            profile.raw_assets.push((AssetKind::Payload, name.clone()));
+            profile.raw_flags.push((flag.to_owned(), name));
+        }
         "--dpi-desync-fake-http" => profile
             .fakes
             .http
@@ -1030,15 +1278,23 @@ fn apply_desync_flag(
             .push(blob_ref(value, flag, token, options)?),
         "--ip-id" => profile.ip_id = Some(parse_ip_id(value, token, options)?),
         "--wssize" => profile.wssize = Some(parse_wssize(value, token, options)?),
+        _ if UNREPRESENTABLE.iter().any(|(name, _)| *name == flag) => {
+            // Preserve the exact engine option for the nfqws argv backend. It is deliberately an
+            // `Unknown` IR op rather than a fake typed field: the value is faithful, but the generic
+            // zapretd registry cannot claim to understand it.
+            profile.raw_flags.push((flag.to_owned(), value.to_owned()));
+        }
         _ => return Err(classify_unhandled(flag, token, options)),
     }
     Ok(())
 }
 
-/// Every `winws` flag the converter knows about but cannot represent, with the reason.
+/// Every `winws` flag the typed IR does not model, with the reason a typed field would need.
 ///
-/// Kept as data rather than as a chain of `match` arms so each reason is stated once and the message
-/// can be specific. Anything not listed here and not handled by [`apply_flag`] is an unknown flag.
+/// These are now preserved as [`Technique::Unknown`] raw options for the real nfqws argv backend, so
+/// the source command is not silently changed. The reason remains useful documentation and is still
+/// used for `--skip`, the one converter directive that is not an engine option. Anything not listed
+/// here and not handled by [`apply_flag`] is an unknown flag.
 const UNREPRESENTABLE: &[(&str, &str)] = &[
     (
         "--dpi-desync-ttl",
@@ -1093,6 +1349,33 @@ const UNREPRESENTABLE: &[(&str, &str)] = &[
         "the IR carries a wssize value but no wssize cutoff",
     ),
     ("--hostlist-auto", "the IR has no auto-hostlist field"),
+    (
+        "--dup-autottl",
+        "the IR has no TTL field, so a strategy whose duplicates die on the way to the server would \
+         silently keep the original TTL and reach it instead",
+    ),
+    (
+        "--dup-autottl6",
+        "the IR has no TTL field, so a strategy whose duplicates die on the way to the server would \
+         silently keep the original TTL and reach it instead",
+    ),
+    (
+        "--dpi-desync-autottl6",
+        "the IR has no TTL field, so a strategy relying on an IPv6 autottl would silently lose it",
+    ),
+    (
+        "--ipset-ip",
+        "the IR addresses IP sets by asset, and an inline address list has no file to point at",
+    ),
+    (
+        "--ipset-exclude-ip",
+        "the IR addresses IP sets by asset, and an inline address list has no file to point at",
+    ),
+    (
+        "--ipcache-hostname",
+        "it is a global engine setting (`params.cache_hostname`), not a profile knob, and the IR \
+         has no global section to carry it",
+    ),
     (
         "--skip",
         "upstream's --skip is a converter directive rather than a winws flag; this converter refuses to drop a profile silently",
@@ -1206,6 +1489,39 @@ fn parse_fooling(
     token: &Token,
     options: &ConvertOptions<'_>,
 ) -> Result<(), ConvertError> {
+    let parsed = fooling_list(value, "--dpi-desync-fooling", token, options)?;
+    profile.fooling.extend(parsed);
+    Ok(())
+}
+
+/// `--dup-fooling`: the same vocabulary as `--dpi-desync-fooling`, aimed at the copies instead.
+///
+/// A separate field rather than a reuse of [`ProfileFlags::fooling`], because the engine keeps them
+/// apart too — `dp->dup_fooling_mode` and `dp->desync_fooling_mode` are two members of
+/// `struct desync_profile` and a profile may legitimately set both to different values.
+fn parse_dup_fooling(
+    profile: &mut ProfileFlags,
+    value: &str,
+    token: &Token,
+    options: &ConvertOptions<'_>,
+) -> Result<(), ConvertError> {
+    let parsed = fooling_list(value, "--dup-fooling", token, options)?;
+    profile.dup_fooling.extend(parsed);
+    Ok(())
+}
+
+/// The fooling vocabulary, shared by `--dpi-desync-fooling` and `--dup-fooling`.
+///
+/// One table rather than two, because the engine has one: both are parsed by `parse_fooling` in
+/// `nfq/nfqws.c` into the same bit vocabulary, and a value accepted by one and refused by the other
+/// would be a difference that does not exist.
+fn fooling_list(
+    value: &str,
+    flag: &str,
+    token: &Token,
+    options: &ConvertOptions<'_>,
+) -> Result<Vec<Fooling>, ConvertError> {
+    let mut out = Vec::new();
     for item in csv(value) {
         if item == "none" {
             continue;
@@ -1221,14 +1537,72 @@ fn parse_fooling(
                 return Err(ConvertError::BadValue {
                     file: options.source_file.to_owned(),
                     line: token.line,
-                    flag: "--dpi-desync-fooling".to_owned(),
+                    flag: flag.to_owned(),
                     detail: format!("{item:?} is not a fooling mode"),
                 });
             }
         };
-        profile.fooling.push(fooling);
+        out.push(fooling);
     }
-    Ok(())
+    Ok(out)
+}
+
+/// `--dup=N`. `nfqws` accepts `0..=1024` and exits above it (`dup-repeats must be within 0..1024`).
+///
+/// Zero is accepted because the engine accepts it — it means "no duplicates" and is inert, not an
+/// error. The bound is `u16` rather than `u8` for the same reason: 1024 does not fit in a byte, and
+/// narrowing here would refuse a command line the engine runs happily.
+fn parse_dup_repeats(
+    value: &str,
+    token: &Token,
+    options: &ConvertOptions<'_>,
+) -> Result<u16, ConvertError> {
+    value
+        .parse::<u16>()
+        .ok()
+        .filter(|count| *count <= DUP_MAX_REPEATS)
+        .ok_or_else(|| ConvertError::BadValue {
+            file: options.source_file.to_owned(),
+            line: token.line,
+            flag: "--dup".to_owned(),
+            detail: format!("{value:?} is not a duplicate count in 0..={DUP_MAX_REPEATS}"),
+        })
+}
+
+/// `--dpi-desync-split-tls=<marker>`, translated into `--dpi-desync-split-pos` vocabulary.
+///
+/// `nfqws` parses this with `parse_tlspos`, which accepts exactly three names and writes a
+/// `struct proto_pos` into the same `dp->splits[]` array `--dpi-desync-split-pos` fills. Each
+/// result is therefore byte-identical to a split-position marker `parse_posmarker` understands:
+///
+/// | `--dpi-desync-split-tls` | `parse_tlspos` | equivalent split position |
+/// |---|---|---|
+/// | `sni` | `{PM_HOST, 1}` | `host+1` |
+/// | `sniext` | `{PM_SNI_EXT, 1}` | `sniext+1` |
+/// | `snisld` | `{PM_HOST_MIDSLD, 0}` | `midsld` |
+///
+/// Translating rather than preserving the raw spelling keeps one marker vocabulary in the IR, so
+/// the argv backend has nothing to special-case. Every one of the 85 uses in the vendored `ZapretGUI`
+/// corpus is `sniext`.
+fn split_tls_pos(
+    value: &str,
+    token: &Token,
+    options: &ConvertOptions<'_>,
+) -> Result<String, ConvertError> {
+    match value {
+        "sni" => Ok("host+1".to_owned()),
+        "sniext" => Ok("sniext+1".to_owned()),
+        "snisld" => Ok("midsld".to_owned()),
+        other => Err(ConvertError::BadValue {
+            file: options.source_file.to_owned(),
+            line: token.line,
+            flag: "--dpi-desync-split-tls".to_owned(),
+            detail: format!(
+                "{other:?} is not a TLS split position; nfqws accepts sni, sniext and snisld, and \
+                 it deprecates this flag in favour of --dpi-desync-split-pos"
+            ),
+        }),
+    }
 }
 
 fn parse_repeats(
@@ -1452,6 +1826,7 @@ fn project(
     refs: &HashMap<AssetKey, AssetRef>,
     options: &ConvertOptions<'_>,
     derived_name: String,
+    format: InputFormat,
 ) -> Result<ConvertedStrategy, ConvertError> {
     let mut profiles = Vec::with_capacity(parsed.profiles.len());
     let mut warnings = Vec::new();
@@ -1484,17 +1859,26 @@ fn project(
         name: derived_name,
         description: Some(options.description.clone().unwrap_or_else(|| {
             format!(
-                "Converted from the Flowseal winws strategy {:?} (tag {}).",
-                options.source_file, options.upstream_tag
+                "Converted from the {} {} {:?} (tag {}).",
+                source_label(options.source),
+                format.noun(),
+                options.source_file,
+                options.upstream_tag
             )
         })),
         window: parsed.window.clone(),
         profiles,
         hostlists,
         payloads,
-        provenance: StrategyProvenance::BatConvert {
-            source_file: options.source_file.to_owned(),
-            upstream_tag: options.upstream_tag.to_owned(),
+        provenance: match format {
+            InputFormat::Bat => StrategyProvenance::BatConvert {
+                source_file: options.source_file.to_owned(),
+                upstream_tag: options.upstream_tag.to_owned(),
+            },
+            InputFormat::Profile => StrategyProvenance::ProfileConvert {
+                source_file: options.source_file.to_owned(),
+                upstream_tag: options.upstream_tag.to_owned(),
+            },
         },
         engine: neko_domain::EngineFamily::Nfqws1,
         nfqws2: None,
@@ -1522,6 +1906,33 @@ fn build_profile(
     if let Some(mode) = flags.ip_id {
         // `--ip-id` always becomes its own op, so it is never an unconsumed knob.
         ops.push(Technique::IpId { mode });
+    }
+    // Last, because it acts on the original packet that the modes hand to the kernel afterwards.
+    // `--dup` is what brings the op into existence, so it is also what makes its two qualifiers
+    // consumed: a `--dup-fooling` with no `--dup` fools nothing, and `check_consumed` reports it.
+    if let Some(repeats) = flags.dup_repeats {
+        consumed.claim(Consumed::DUP_REPEATS);
+        if flags.dup_cutoff.is_some() {
+            consumed.claim(Consumed::DUP_CUTOFF);
+        }
+        if !flags.dup_fooling.is_empty() {
+            consumed.claim(Consumed::DUP_FOOLING);
+        }
+        ops.push(Technique::Dup {
+            repeats,
+            cutoff: flags.dup_cutoff.clone(),
+            fooling: flags.dup_fooling.clone(),
+        });
+    }
+    // Keep every known nfqws option that IR v1 does not yet model. This is not a claim that the
+    // registry/TOML backend understands it — that backend still refuses Unknown — but it means the
+    // actual Linux nfqws argv path does not silently lose TTL, UDP-length, inline-ipset or global
+    // cache options from a source profile.
+    for (key, value) in &flags.raw_flags {
+        ops.push(Technique::Unknown {
+            key: key.trim_start_matches('-').to_owned(),
+            value: value.clone(),
+        });
     }
     if ops.is_empty() {
         return Err(ConvertError::EmptyProfile {
@@ -1766,6 +2177,9 @@ fn check_consumed(
         (Consumed::SEQOVL, flags.seqovl.is_some()),
         (Consumed::SEQOVL_PATTERN, flags.seqovl_pattern.is_some()),
         (Consumed::HOST_MOD, flags.host_mod.is_some()),
+        (Consumed::DUP_REPEATS, flags.dup_repeats.is_some()),
+        (Consumed::DUP_CUTOFF, flags.dup_cutoff.is_some()),
+        (Consumed::DUP_FOOLING, !flags.dup_fooling.is_empty()),
     ];
     set.extend(
         flags
@@ -1865,7 +2279,8 @@ fn slug(source_file: &str) -> String {
 mod tests {
     use super::*;
     use crate::zapret::test_support::{
-        all_bat_fixtures, convert_fixture, fixture_assets, golden_assets, upstream_name,
+        all_bat_fixtures, all_profile_fixtures, convert_fixture, convert_profile_fixture,
+        fixture_assets, golden_assets, profile_supplier, upstream_name,
     };
 
     #[test]
@@ -1914,6 +2329,284 @@ mod tests {
             &ConvertOptions::new("inline.bat", FLOWSEAL_TAG),
             &mut assets,
         )
+    }
+
+    /// Convert a profile-format source built from `flags`, one flag per line.
+    fn inline_profile(flags: &str) -> Result<ConvertedStrategy, ConvertError> {
+        let source = format!("# Preset: inline\n# IconColor: #60cdff\n\n{flags}\n");
+        let mut assets = golden_assets();
+        convert_profile(
+            &source,
+            &ConvertOptions {
+                source: ZAPRETGUI_SOURCE,
+                ..ConvertOptions::new("inline.txt", ZAPRETGUI_TAG)
+            },
+            &mut assets,
+        )
+    }
+
+    #[test]
+    fn every_profile_fixture_converts_under_its_own_supplier() {
+        // The whole point of the second format is that the corpus behind it is usable, so this is
+        // the test that catches a parser gap: typed knobs and known raw nfqws options must survive
+        // conversion rather than being silently discarded.
+        let fixtures = all_profile_fixtures();
+        assert!(
+            !fixtures.is_empty(),
+            "the profile corpus is committed, so this cannot pass vacuously"
+        );
+        // Both suppliers must be represented, or the corpus could quietly shrink to one of them and
+        // the `[supplier]` bracket would look correct while proving nothing about the second.
+        for supplier in ["bolvan", "zapretgui"] {
+            assert!(
+                fixtures.iter().any(|name| name.starts_with(supplier)),
+                "no preset is published under {supplier}; corpus: {fixtures:?}"
+            );
+        }
+        for name in &fixtures {
+            let converted = convert_profile_fixture(name)
+                .unwrap_or_else(|error| panic!("{name} should convert: {error}"));
+            assert_eq!(converted.spec.engine, neko_domain::EngineFamily::Nfqws1);
+            assert!(
+                converted
+                    .spec
+                    .name
+                    .ends_with(&format!("[{}]", profile_supplier(name))),
+                "{name}: expected the {} supplier, got {:?}",
+                profile_supplier(name),
+                converted.spec.name
+            );
+            assert!(
+                !converted.spec.profiles.is_empty(),
+                "{name}: a converted strategy has profiles"
+            );
+        }
+    }
+
+    #[test]
+    fn the_badsum_test_profile_carries_the_duplicate_layer() {
+        // `--dup=2 --dup-cutoff=n3` beside a `multisplit`, which is the combination that makes this
+        // preset worth vendoring: it is the recorded tunnel-safe recipe plus a duplicate layer that
+        // copies a *real* packet rather than fabricating one.
+        let converted =
+            convert_profile_fixture("bolvan/original_bolvan_v2_badsum_test.txt").expect("converts");
+        let dup = converted
+            .spec
+            .profiles
+            .iter()
+            .flat_map(|profile| profile.ops.iter())
+            .find_map(|op| match op {
+                Technique::Dup {
+                    repeats,
+                    cutoff,
+                    fooling,
+                } => Some((*repeats, cutoff.clone(), fooling.clone())),
+                _ => None,
+            })
+            .expect("the preset sets --dup, so a Dup op exists");
+        assert_eq!(dup.0, 2);
+        assert_eq!(dup.1.as_deref(), Some("n3"));
+        assert!(dup.2.is_empty(), "this preset sets no --dup-fooling");
+    }
+
+    #[test]
+    fn a_profile_file_keeps_a_value_that_contains_spaces() {
+        // One argument per line is what makes this format readable without quoting: a `--comment`
+        // value is free text and would be shredded by the `.bat` lexer's whitespace split.
+        let converted = inline_profile(
+            "--wf-tcp=443\n--filter-tcp=443\n--comment=Russia blacklist TCP wide\n\
+             --dpi-desync=multisplit\n--dpi-desync-split-pos=1\n",
+        )
+        .expect("converts");
+        assert_eq!(converted.spec.profiles.len(), 1);
+        // The comment leaves no trace, which is the contract: the engine discards it too.
+        assert_eq!(converted.spec.profiles[0].ops.len(), 1);
+    }
+
+    #[test]
+    fn a_line_that_is_not_a_flag_is_reported_rather_than_guessed_at() {
+        // The corpus has both shapes of this defect: a wrapped `--ipset-exclude-ip` value whose
+        // continuation lines start with a digit, and a one-dash typo. Neither is a continuation
+        // rule — `ZapretGUI`'s own reader has none — so both are errors here.
+        let error = inline_profile("--wf-tcp=443\n1.0.0.1,\n").expect_err("not a flag");
+        assert!(matches!(error, ConvertError::NotAFlag { .. }), "{error:?}");
+        let error =
+            inline_profile("--wf-tcp=443\n-dpi-desync-fake-tls=x.bin\n").expect_err("not a flag");
+        assert!(matches!(error, ConvertError::NotAFlag { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn a_profile_with_no_flags_is_not_a_strategy() {
+        let error = inline_profile("# only a header\n").expect_err("no flags");
+        assert!(
+            matches!(error, ConvertError::NoCommandLine { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn split_tls_is_translated_into_the_split_position_it_equals() {
+        // `nfqws` parses `--dpi-desync-split-tls` with `parse_tlspos` into the same `dp->splits[]`
+        // array `--dpi-desync-split-pos` fills, so each accepted name is byte-identical to a marker
+        // the IR already speaks. `sniext` is the only spelling the vendored corpus uses.
+        for (source, expected) in [
+            ("sniext", "sniext+1"),
+            ("sni", "host+1"),
+            ("snisld", "midsld"),
+        ] {
+            let converted = inline_profile(&format!(
+                "--wf-tcp=443\n--filter-tcp=443\n--dpi-desync=multisplit\n\
+                 --dpi-desync-split-tls={source}\n"
+            ))
+            .unwrap_or_else(|error| panic!("{source}: {error}"));
+            let positions = match &converted.spec.profiles[0].ops[0] {
+                Technique::Multisplit { split_pos, .. } => split_pos.clone(),
+                other => panic!("{source}: expected a multisplit, got {other:?}"),
+            };
+            assert_eq!(positions, vec![expected.to_owned()], "for {source}");
+        }
+    }
+
+    #[test]
+    fn a_split_tls_value_the_engine_rejects_is_refused() {
+        let error = inline_profile(
+            "--wf-tcp=443\n--filter-tcp=443\n--dpi-desync=multisplit\n\
+             --dpi-desync-split-tls=host\n",
+        )
+        .expect_err("host is not a TLS position");
+        assert!(matches!(error, ConvertError::BadValue { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn the_duplicate_family_maps_onto_one_op() {
+        let converted = inline_profile(
+            "--wf-tcp=443\n--filter-tcp=443\n--dpi-desync=multisplit\n\
+             --dpi-desync-split-pos=1\n--dup=2\n--dup-cutoff=n3\n--dup-fooling=md5sig\n",
+        )
+        .expect("converts");
+        let ops = &converted.spec.profiles[0].ops;
+        assert_eq!(ops.len(), 2, "the mode, then the duplicate layer: {ops:?}");
+        assert!(matches!(ops[0], Technique::Multisplit { .. }));
+        match &ops[1] {
+            Technique::Dup {
+                repeats,
+                cutoff,
+                fooling,
+            } => {
+                assert_eq!(*repeats, 2);
+                assert_eq!(cutoff.as_deref(), Some("n3"));
+                assert_eq!(fooling, &vec![Fooling::Md5Sig]);
+            }
+            other => panic!("expected Dup last, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_duplicate_knob_without_the_count_that_enables_it_is_reported() {
+        // `--dup-fooling` with no `--dup` fools nothing: the engine has no copies to apply it to.
+        // This is the same "unconsumed knob" class as `--dpi-desync-fake-tls` beside a `multisplit`.
+        let error = inline_profile(
+            "--wf-tcp=443\n--filter-tcp=443\n--dpi-desync=multisplit\n--dup-fooling=md5sig\n",
+        )
+        .expect_err("fooling with no duplicates");
+        assert!(
+            matches!(error, ConvertError::UnconsumedKnob { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn the_duplicate_count_is_bounded_by_what_the_engine_accepts() {
+        // `nfqws` rejects `--dup` above 1024 outright. Accepting it here would produce a spec that
+        // cannot start, and 1024 is why the IR field is `u16` rather than the `u8` of
+        // `--dpi-desync-repeats`.
+        let ok = inline_profile(
+            "--wf-tcp=443\n--filter-tcp=443\n--dpi-desync=multisplit\n--dup=1024\n--dup-cutoff=n3\n",
+        )
+        .expect("1024 is the inclusive upper bound");
+        assert!(matches!(
+            ok.spec.profiles[0].ops[1],
+            Technique::Dup { repeats: 1024, .. }
+        ));
+
+        let error = inline_profile(
+            "--wf-tcp=443\n--filter-tcp=443\n--dpi-desync=multisplit\n--dup=1025\n--dup-cutoff=n3\n",
+        )
+        .expect_err("1025 is above the bound");
+        assert!(matches!(error, ConvertError::BadValue { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn ttl_shaped_duplicate_knobs_are_preserved_for_the_nf_qws_backend() {
+        // These are still not typed IR fields, but the raw argv backend must not lose them. The
+        // registry/TOML backend remains conservative because it cannot model the options.
+        for flag in [
+            "--dup-autottl",
+            "--dup-autottl6=1",
+            "--dpi-desync-autottl6=1",
+        ] {
+            let converted = inline_profile(&format!(
+                "--wf-tcp=443\n--filter-tcp=443\n--dpi-desync=multisplit\n{flag}\n"
+            ))
+            .expect("raw nfqws option is preserved");
+            assert!(
+                converted.spec.profiles[0].ops.iter().any(|op| matches!(
+                    op,
+                    Technique::Unknown { key, .. } if flag.starts_with(&format!("--{key}"))
+                )),
+                "{flag}: {:?}",
+                converted.spec.profiles[0].ops
+            );
+        }
+    }
+
+    #[test]
+    fn inline_asset_lists_are_preserved_as_raw_nf_qws_options() {
+        // `--ipset-ip` builds an anonymous set from addresses on the command line. It cannot be a
+        // typed `AssetRef`, but the engine can still run it as an exact raw option.
+        for flag in [
+            "--ipset-ip=1.1.1.1",
+            "--ipset-exclude-ip=1.1.1.1",
+            "--ipcache-hostname=1",
+        ] {
+            let converted = inline_profile(&format!(
+                "--wf-tcp=443\n--filter-tcp=443\n--dpi-desync=multisplit\n{flag}\n"
+            ))
+            .expect("raw nfqws option is preserved");
+            assert!(
+                converted.spec.profiles[0].ops.iter().any(|op| matches!(
+                    op,
+                    Technique::Unknown { key, .. } if flag.starts_with(&format!("--{key}"))
+                )),
+                "{flag}: {:?}",
+                converted.spec.profiles[0].ops
+            );
+        }
+    }
+
+    #[test]
+    fn a_profile_file_names_its_strategy_from_its_preset_header() {
+        // The `.txt` corpus states its published name in a header rather than in the file name,
+        // which is a renormalised version of it — the same relationship the `.bat` fixtures have.
+        let converted =
+            convert_profile_fixture("zapretgui/discord_voice_dtls.txt").expect("converts");
+        assert_eq!(
+            converted.spec.name, "discord_voice_dtls [zapretgui]",
+            "the file name and the header agree, and the supplier says who published it"
+        );
+    }
+
+    #[test]
+    fn the_two_lexers_agree_on_a_command_line_they_can_both_read() {
+        // The formats differ only in lexing, so the same flags must project to the same IR. If a
+        // future arm is added to only one path, this is what notices.
+        let flags = "--wf-tcp=443 --filter-tcp=443 --dpi-desync=multisplit \
+                     --dpi-desync-split-pos=1 --dup=2 --dup-cutoff=n3";
+        let from_bat = inline(flags).expect("converts");
+        let per_line = flags.replace(' ', "\n");
+        let from_profile = inline_profile(&per_line).expect("converts");
+        assert_eq!(from_bat.spec.profiles, from_profile.spec.profiles);
+        assert_eq!(from_bat.spec.window, from_profile.spec.window);
     }
 
     fn ops_of(converted: &ConvertedStrategy, profile: usize) -> &[Technique] {
@@ -2302,7 +2995,7 @@ mod tests {
     }
 
     #[test]
-    fn unrepresentable_flags_name_the_flag_and_say_why() {
+    fn unrepresentable_flags_are_preserved_except_converter_directives() {
         for (flags, flag) in [
             (
                 "--wf-tcp=443 --dpi-desync=fake --dpi-desync-ttl=3",
@@ -2320,24 +3013,20 @@ mod tests {
                 "--wf-tcp=443 --dpi-desync=fake --wssize-cutoff=n2",
                 "--wssize-cutoff",
             ),
-            (
-                "--wf-tcp=443 --dpi-desync=fake --hostlist-auto=auto.txt",
-                "--hostlist-auto",
-            ),
-            ("--wf-tcp=443 --dpi-desync=fake --skip", "--skip"),
         ] {
-            let error = inline(flags).expect_err(flags);
-            let ConvertError::Unrepresentable {
-                flag: found,
-                detail,
-                ..
-            } = &error
-            else {
-                panic!("expected Unrepresentable for {flags}, got {error:?}");
-            };
-            assert_eq!(found, flag, "for {flags}");
-            assert!(!detail.is_empty(), "the reason must be stated for {flags}");
+            let converted = inline(flags).expect(flags);
+            assert!(
+                converted.spec.profiles[0].ops.iter().any(|op| matches!(
+                    op,
+                    Technique::Unknown { key, .. } if flag == format!("--{key}")
+                )),
+                "{flag}: {:?}",
+                converted.spec.profiles[0].ops
+            );
         }
+        let error = inline("--wf-tcp=443 --dpi-desync=fake --skip")
+            .expect_err("--skip is a converter directive, not an engine option");
+        assert!(matches!(error, ConvertError::Unrepresentable { flag, .. } if flag == "--skip"));
     }
 
     /// The upstream rule, and the one that catches a mismatched profile: a representable knob whose

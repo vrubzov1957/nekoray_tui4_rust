@@ -4,7 +4,9 @@
 //! hermetic: no network, no upstream checkout required (handbook §19).
 
 use crate::zapret::assets::InMemoryAssets;
-use crate::zapret::batconv::{ConvertError, ConvertOptions, ConvertedStrategy, convert};
+use crate::zapret::batconv::{
+    ConvertError, ConvertOptions, ConvertedStrategy, convert, convert_profile,
+};
 use neko_domain::{
     AssetRef, FakePayload, FakePayloads, FilterSet, Fooling, IpIdMode, PortSpec, Proto,
     StrategyProvenance, Technique, WindowSpec, ZapretProfile, ZapretStrategyId, ZapretStrategySpec,
@@ -65,6 +67,90 @@ pub(crate) fn convert_fixture(name: &str) -> Result<ConvertedStrategy, ConvertEr
         &ConvertOptions::new(&upstream, crate::zapret::batconv::FLOWSEAL_TAG),
         &mut assets,
     )
+}
+
+/// Contents of `fixtures/zapret/profile/<relative>` — the one-flag-per-line `winws` profile format.
+///
+/// The argument is a path *relative to* `fixtures/zapret/profile/`, because the corpus is grouped by
+/// supplier (`bolvan/`, `zapretgui/`). The grouping is the supplier statement, so the directory has
+/// to travel with the file name.
+pub(crate) fn profile_source(relative: &str) -> String {
+    let path = fixture_root().join("profile").join(relative);
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("could not read {}: {error}", path.display()))
+}
+
+/// Convert `fixtures/zapret/profile/<relative>` with the golden asset set.
+///
+/// The supplier is read from the directory rather than guessed from the file name: `ZapretGUI`
+/// ships presets it wrote beside ones it republished from bol-van, and no naming convention survives
+/// a third supplier. This mirrors the z2 pack, whose `FixturePresets::read_preset` also takes the
+/// supplier from the subdirectory name, so a fixture cannot pass by being bracketed with a supplier
+/// it does not have.
+pub(crate) fn convert_profile_fixture(relative: &str) -> Result<ConvertedStrategy, ConvertError> {
+    let source = profile_source(relative);
+    let file = Path::new(relative)
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or_else(|| panic!("{relative} has no file name"));
+    let mut assets = golden_assets();
+    convert_profile(
+        &source,
+        &ConvertOptions {
+            source: profile_supplier(relative),
+            ..ConvertOptions::new(file, crate::zapret::batconv::ZAPRETGUI_TAG)
+        },
+        &mut assets,
+    )
+}
+
+/// The supplier a profile fixture is published under, named by the directory that holds it.
+///
+/// An unknown directory panics rather than falling back: a new supplier is a decision about who
+/// wrote a preset, and it must not be able to arrive as a silent default.
+pub(crate) fn profile_supplier(relative: &str) -> &'static str {
+    let directory = Path::new(relative)
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or_else(|| panic!("{relative} is not inside a supplier directory"));
+    match directory {
+        "bolvan" => crate::zapret::batconv::BOLVAN_SOURCE,
+        "zapretgui" => crate::zapret::batconv::ZAPRETGUI_SOURCE,
+        other => panic!("{other} is not a known supplier directory"),
+    }
+}
+
+/// Every `<supplier>/<name>.txt` fixture under `fixtures/zapret/profile/`, sorted.
+///
+/// Only files one level down are returned, so a `.txt` dropped loose in `profile/` is invisible
+/// here — which is the point: it would have no supplier to be published under.
+pub(crate) fn all_profile_fixtures() -> Vec<String> {
+    let mut names = Vec::new();
+    let root = fixture_root().join("profile");
+    for entry in std::fs::read_dir(&root)
+        .expect("profile fixture directory")
+        .filter_map(Result::ok)
+    {
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let supplier = entry.file_name().to_string_lossy().into_owned();
+        for file in std::fs::read_dir(entry.path())
+            .expect("supplier directory")
+            .filter_map(Result::ok)
+        {
+            let name = file.file_name().to_string_lossy().into_owned();
+            if Path::new(&name)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("txt"))
+            {
+                names.push(format!("{supplier}/{name}"));
+            }
+        }
+    }
+    names.sort();
+    names
 }
 
 /// Every `.bat` fixture file name, sorted.

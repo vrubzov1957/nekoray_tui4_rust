@@ -101,6 +101,7 @@ async fn the_corpus_imports_into_a_zapret_group_and_reads_back() {
         group: None,
         upstream_tag: Some("1.10.3".to_owned()),
         extra_asset_dirs: vec![fixtures().join("assets")],
+        source: None,
     };
     let batch = service
         .import_directory(&fixtures().join("bat"), &defaults)
@@ -198,6 +199,7 @@ async fn a_second_import_replaces_the_rows_rather_than_duplicating_them() {
         group: Some("strategies".to_owned()),
         upstream_tag: None,
         extra_asset_dirs: vec![fixtures().join("assets")],
+        source: None,
     };
     let first = service
         .import_directory(&fixtures().join("bat"), &defaults)
@@ -263,6 +265,7 @@ async fn the_pack_installs_idempotently_and_leaves_the_imported_rows_alone() {
         group: None,
         upstream_tag: Some("1.10.3".to_owned()),
         extra_asset_dirs: vec![fixtures().join("assets")],
+        source: None,
     };
     let imported = service
         .import_directory(&fixtures().join("bat"), &defaults)
@@ -452,6 +455,7 @@ async fn a_group_of_another_kind_is_refused() {
         group: Some("servers".to_owned()),
         upstream_tag: None,
         extra_asset_dirs: vec![fixtures().join("assets")],
+        source: None,
     };
     let error = service
         .import_directory(&fixtures().join("bat"), &defaults)
@@ -462,4 +466,70 @@ async fn a_group_of_another_kind_is_refused() {
         "the refusal names the group: {}",
         error.message
     );
+}
+
+/// The second z1 input format imports through the same path as the first, for two suppliers at once.
+///
+/// `fixtures/zapret/profile/<supplier>/` holds `nfqws` profiles rather than `.bat` scripts. This is
+/// the test that proves the profile front end is wired into the *product* and not merely into the
+/// converter: detection, the supplier bracket, the provenance variant and the asset staging all have
+/// to line up before these rows exist. It also proves the two suppliers coexist in one catalog —
+/// the bracket is not decoration, it is what tells a bol-van preset from a `ZapretGUI` one.
+#[tokio::test]
+async fn the_profile_corpus_imports_as_its_own_format() {
+    let temp = TempRoot::new("profiles");
+    let mut service = temp.service();
+
+    let mut imported_all = Vec::new();
+    for supplier in ["bolvan", "zapretgui"] {
+        let defaults = ZapretImportDefaults {
+            group: None,
+            // The installer's version, not a git tag: an extracted tree has no commit to pin.
+            upstream_tag: Some("21.1.1.7".to_owned()),
+            extra_asset_dirs: vec![fixtures().join("assets")],
+            // Told, not inferred: the directory states the supplier, and the caller passes it on.
+            source: Some(supplier.to_owned()),
+        };
+        let batch = service
+            .import_directory(&fixtures().join("profile").join(supplier), &defaults)
+            .await
+            .unwrap_or_else(|error| panic!("import the {supplier} corpus: {error}"));
+
+        assert_eq!(batch.total(), 1, "{supplier} publishes one preset");
+        assert!(
+            batch.failed.is_empty(),
+            "{supplier}: every preset must convert; failures: {:?}",
+            batch.failed
+        );
+        // ADR-0086: the supplier the caller named is what the display name is bracketed with.
+        for imported in &batch.imported {
+            assert!(
+                imported.name.ends_with(&format!("[{supplier}]")),
+                "{:?} should carry its supplier",
+                imported.name
+            );
+        }
+        imported_all.extend(batch.imported);
+    }
+
+    assert_eq!(imported_all.len(), 2, "two presets across two suppliers");
+
+    // The provenance records *which format* the row came from, so a catalog dump cannot claim a
+    // profile was a Windows batch script.
+    let verify = DbHandle::open(temp.paths.db_file()).expect("reopen the catalog database");
+    for imported in &imported_all {
+        let spec = verify
+            .zapret_get_spec(imported.id)
+            .await
+            .expect("read the stored spec");
+        assert!(
+            matches!(
+                spec.provenance,
+                neko_domain::StrategyProvenance::ProfileConvert { .. }
+            ),
+            "{:?} came from a profile, not a .bat: {:?}",
+            imported.name,
+            spec.provenance
+        );
+    }
 }

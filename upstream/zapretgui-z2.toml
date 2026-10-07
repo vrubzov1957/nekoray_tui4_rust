@@ -1,0 +1,10 @@
+# Source manifest for the two z2 profiles selected from the ZapretGUI 21.1.1.7 installer.
+# This is separate from `upstream/zapretgui.toml` only because the pack builder's source schema needs
+# one repository/revision pair in its header. The revision is the installer archive digest, not a git
+# commit; the full installer inventory and the extracted-file table remain in that manifest.
+version = "21.1.1.7"
+repository = "https://git.zapret.moe/zapretdiscordyoutube/zapretgui/releases/download/21.1.1.7/Zapret2Setup_21_1_1_7.exe"
+revision = "installer-5886b2879557b35c994fcaaf303ac8f7f7ee83af37cda21a1870f30da64df594"
+license = "MIT"
+license_file = "LICENSES/zapretgui.txt"
+license_sha256 = "bc008546523c3622c88b02577e072e02f0f2794d66f8659773c7139ee8f1df00"

@@ -3964,23 +3964,24 @@ fn zapret_pack_install(
     };
     let mut by_slug: std::collections::HashMap<String, (ZapretStrategyId, String)> =
         std::collections::HashMap::new();
-    let mut pack_rows: Vec<(ZapretStrategyId, String, String)> = Vec::new();
+    let mut pack_rows: Vec<(ZapretStrategyId, String, String, String)> = Vec::new();
     for (id, ir_json, provenance_json, _sort) in &existing {
         let Ok(provenance) = serde_json::from_str::<StrategyProvenance>(provenance_json) else {
             continue;
         };
-        let StrategyProvenance::Pack { slug, .. } = provenance else {
+        let StrategyProvenance::Pack { slug, source, .. } = provenance else {
             continue;
         };
         let id = parse_id(id.clone()).map_err(db_error)?;
         by_slug.insert(slug.clone(), (id, ir_json.clone()));
-        pack_rows.push((id, slug, provenance_json.clone()));
+        pack_rows.push((id, slug, source, provenance_json.clone()));
     }
 
     let now = now_ms();
     let tx = conn.transaction().map_err(db_error)?;
     let mut outcome = ZapretPackInstallOutcome::default();
     let mut incoming: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut incoming_sources = std::collections::BTreeSet::new();
     for row in rows {
         row.spec.validate().map_err(|invalid| {
             PublicError::new(
@@ -3993,13 +3994,14 @@ fn zapret_pack_install(
             )
             .detail(invalid.to_string())
         })?;
-        let StrategyProvenance::Pack { slug, .. } = &row.spec.provenance else {
+        let StrategyProvenance::Pack { slug, source, .. } = &row.spec.provenance else {
             return Err(PublicError::new(
                 ErrorCode::InvalidArgument,
                 "a pack row must carry `StrategyProvenance::Pack`",
             ));
         };
         incoming.insert(slug.clone());
+        incoming_sources.insert(source.clone());
         let provenance_json = serde_json::to_string(&row.spec.provenance).map_err(|err| {
             PublicError::new(ErrorCode::Internal, "could not serialize pack provenance")
                 .detail(err.to_string())
@@ -4066,9 +4068,23 @@ fn zapret_pack_install(
         }
     }
 
+    // A catalog can now receive more than one independently pinned pack (for example Flowseal's
+    // git pack followed by ZapretGUI's installer pack). A pack may supersede only rows from its own
+    // source lineage; otherwise installing the second pack would mark every strategy from the first
+    // pack stale. One pack must have one source header, so reject a malformed mixed-source pack.
+    let incoming_source = match incoming_sources.len() {
+        0 => None,
+        1 => incoming_sources.into_iter().next(),
+        _ => {
+            return Err(PublicError::new(
+                ErrorCode::InvalidArgument,
+                "a pack must contain one source lineage",
+            ));
+        }
+    };
     // Rule §10.5 п.5: a slug the new pack dropped is marked, never deleted.
-    for (id, slug, provenance_json) in pack_rows {
-        if incoming.contains(&slug) {
+    for (id, slug, source, provenance_json) in pack_rows {
+        if incoming.contains(&slug) || incoming_source.as_deref() != Some(source.as_str()) {
             continue;
         }
         let Ok(mut provenance) = serde_json::from_str::<StrategyProvenance>(&provenance_json)

@@ -54,6 +54,13 @@ pub enum ZapretSource {
     Uri,
     /// A `winws` `.bat` strategy file, converted by [`batconv::convert`].
     Bat,
+    /// An `nfqws` profile file — one `--flag=value` per line — converted by
+    /// [`batconv::convert_profile`].
+    ///
+    /// This is the second z1 input format (iteration 31). Both formats configure the same engine and
+    /// name the same flags; they differ only in how they are **lexed**, so the converter shares one
+    /// flag vocabulary and two front ends.
+    Profile,
 }
 
 /// Classify `input` as a zapret strategy, given the path it was read from when there is one.
@@ -64,6 +71,10 @@ pub enum ZapretSource {
 /// so a buffer is also accepted as a `.bat` when it carries both `winws.exe` and a `--dpi-desync`
 /// flag. Those two markers together are specific enough that no proxy subscription can produce them
 /// by accident.
+///
+/// A profile is recognised by its opening flag instead (see [`is_profile_body`]), and is checked
+/// last: a `.bat` names `winws.exe` and never opens with a `--` line, so the two rules cannot both
+/// claim one input.
 #[must_use]
 pub fn detect_source(input: &str, path: Option<&Path>) -> Option<ZapretSource> {
     if path
@@ -80,7 +91,30 @@ pub fn detect_source(input: &str, path: Option<&Path>) -> Option<ZapretSource> {
     {
         return Some(ZapretSource::Bat);
     }
+    if is_profile_body(input) {
+        return Some(ZapretSource::Profile);
+    }
     None
+}
+
+/// Whether `input` opens with an `nfqws` profile flag.
+///
+/// The signal is the **first meaningful line**: blank lines and `#` comments are skipped, and what
+/// remains must start with `--`. That is deliberately narrow, because the alternatives are all too
+/// loose: a `.txt` extension is not enough (half the files a user might point at are `.txt`), and
+/// "contains `--dpi-desync`" would also match a pasted fragment of a `.bat`, which the marker check
+/// in [`detect_source`] has already claimed.
+///
+/// The line-oriented shape is the format's own contract rather than a convenience: a profile has no
+/// continuation rule, so a line that does not begin with `--` is a defect to report, not a token to
+/// join to the previous one.
+#[must_use]
+fn is_profile_body(input: &str) -> bool {
+    input
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .is_some_and(|line| line.starts_with("--"))
 }
 
 #[cfg(test)]
@@ -99,6 +133,42 @@ mod tests {
     #[test]
     fn a_pasted_bat_body_is_recognised_by_its_markers() {
         let body = "@echo off\nstart /min \"%BIN%winws.exe\" --wf-tcp=443 --dpi-desync=fake\n";
+        assert_eq!(detect_source(body, None), Some(ZapretSource::Bat));
+    }
+
+    #[test]
+    fn a_profile_is_recognised_by_its_opening_flag() {
+        let body = "# Preset: original_bolvan_v2_badsum_test\n# IconColor: #60cdff\n\n\
+                    --wf-tcp=80,443\n\n--filter-tcp=443\n--dpi-desync=multisplit\n";
+        assert_eq!(detect_source(body, None), Some(ZapretSource::Profile));
+    }
+
+    #[test]
+    fn leading_comments_and_blank_lines_do_not_hide_a_profile() {
+        // The header block is arbitrary: `#` comments and blank lines are skipped until the first
+        // meaningful line, so a preset whose comments grow stays detectable.
+        let body = "\n\n# a\n\n# b\n\n--wf-udp=443\n";
+        assert_eq!(detect_source(body, None), Some(ZapretSource::Profile));
+    }
+
+    #[test]
+    fn a_txt_path_alone_is_not_a_profile() {
+        // The extension must not decide: a domain list is also `.txt`, and treating one as a
+        // strategy would import a file whose every line is a hostname.
+        assert_eq!(
+            detect_source(
+                "example.com\nyoutube.com\n",
+                Some(&PathBuf::from("list.txt"))
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_bat_body_is_not_mistaken_for_a_profile() {
+        // The marker check runs first, so the shared `--dpi-desync` flag cannot pull a `.bat`
+        // into the profile branch.
+        let body = "start /min \"%BIN%winws.exe\" --wf-tcp=443 --dpi-desync=fake\n";
         assert_eq!(detect_source(body, None), Some(ZapretSource::Bat));
     }
 
