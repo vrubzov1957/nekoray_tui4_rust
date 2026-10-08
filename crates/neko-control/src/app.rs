@@ -2466,7 +2466,7 @@ impl AppService {
                 &stored.spec,
                 ServerTestMode::Latency,
                 cancellation.clone(),
-                None,
+                warp_port,
             )
             .await;
         if cancellation.is_cancelled() {
@@ -2995,7 +2995,7 @@ impl AppService {
                 &stored.spec,
                 ServerTestMode::Speed,
                 cancellation.clone(),
-                None,
+                warp_port,
             )
             .await;
         if cancellation.is_cancelled() {

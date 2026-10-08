@@ -176,23 +176,13 @@ impl ApiServer {
         let normal = normal
             .route(WARP_STATUS_PATH, get(warp_status))
             .route(WARP_SETUP_PATH, post(warp_setup))
-            .route(WARP_UP_PATH, post(warp_up))
-            .route(WARP_DOWN_PATH, post(warp_down))
-            .route(WARP_TOGGLE_PATH, post(warp_toggle))
-            .route(WARP_TEST_PATH, post(warp_test))
-            .route(WARP_DOCTOR_PATH, get(warp_doctor))
-            .route(WARP_FORGET_PATH, post(warp_forget))
-            .route(WARP_ENSURE_PATH, post(warp_ensure))
-            // The profile catalogue (`ADR-0100`). `GET` on the collection and `POST` on it are the
-            // same path with two verbs, which is why they share one `route` call: registering them
-            // as two calls would be two chances to typo the path into a second collection.
+            // The catalogue surface, trimmed by `ADR-0117`: reads and the two add arms remain; the
+            // operation routes (up/down/toggle/test/doctor/forget/ensure/use/remove) died with the
+            // catalogue flow they drove - nodes are ordinary rows, driven by the ordinary APIs.
             .route(
                 WARP_PROFILES_PATH,
                 get(warp_profiles).post(warp_profile_add),
-            )
-            .route(WARP_PROFILE_PATH, axum::routing::delete(warp_profile_remove))
-            .route(WARP_PROFILE_USE_PATH, post(warp_profile_use))
-            .route(WARP_PROFILE_TEST_PATH, post(warp_profile_test));
+            );
         let import = Router::new()
             .route("/v1/import/preview", post(import_preview))
             .route("/v1/import/apply", post(import_apply))
@@ -563,78 +553,11 @@ async fn warp_setup(
     }
     Ok(Json(s.app.warp_setup(v.via.as_deref()).await?))
 }
-#[cfg(feature = "warp")]
-async fn warp_up(
-    State(s): State<ApiState>,
-    Json(v): Json<WarpUpRequest>,
-) -> Result<Json<neko_domain::warp::WarpSnapshot>, ApiErr> {
-    Ok(Json(
-        s.app
-            .warp_up(v.profile.as_deref(), v.variant.as_deref())
-            .await?,
-    ))
-}
-#[cfg(feature = "warp")]
-async fn warp_down(
-    State(s): State<ApiState>,
-) -> Result<Json<neko_domain::warp::WarpSnapshot>, ApiErr> {
-    Ok(Json(s.app.warp_down().await?))
-}
-#[cfg(feature = "warp")]
-async fn warp_toggle(
-    State(s): State<ApiState>,
-) -> Result<Json<neko_domain::warp::WarpSnapshot>, ApiErr> {
-    Ok(Json(s.app.warp_toggle().await?))
-}
-#[cfg(feature = "warp")]
-async fn warp_test(
-    State(s): State<ApiState>,
-    Json(v): Json<WarpTestRequest>,
-) -> Result<Json<Vec<neko_domain::warp::WarpProbeReport>>, ApiErr> {
-    Ok(Json(s.app.warp_test(v.profile.as_deref()).await?))
-}
 
 /// `POST /v1/warp/ensure` — the row a profile publishes as (`ADR-0112`).
 ///
 /// The one route the pivot adds. `all` is the modal's case (a group with every node in it);
 /// otherwise one profile, named or active.
-#[cfg(feature = "warp")]
-async fn warp_ensure(
-    State(s): State<ApiState>,
-    Json(v): Json<WarpEnsureRequest>,
-) -> Result<Json<WarpEnsureResponse>, ApiErr> {
-    if v.all {
-        let ensured = s.app.warp_ensure_rows().await?;
-        return Ok(Json(WarpEnsureResponse {
-            ensured,
-            ..WarpEnsureResponse::default()
-        }));
-    }
-    let ensured = s.app.warp_ensure(v.profile.as_deref()).await?;
-    Ok(Json(WarpEnsureResponse {
-        server_id: Some(ensured.server_id),
-        slot: Some(ensured.slot),
-        port: Some(ensured.port),
-        ensured: 1,
-    }))
-}
-#[cfg(feature = "warp")]
-async fn warp_doctor(State(s): State<ApiState>) -> Json<neko_control::WarpDoctor> {
-    Json(s.app.warp_doctor().await)
-}
-#[cfg(feature = "warp")]
-async fn warp_forget(
-    State(s): State<ApiState>,
-) -> Result<Json<neko_domain::warp::WarpSnapshot>, ApiErr> {
-    Ok(Json(s.app.warp_forget().await?))
-}
-
-// ── WARP profiles (`ADR-0100`) ───────────────────────────────────────────────────────────────────
-//
-// The catalogue is shared state, so these five are plain reads and writes over it: no operation
-// handle, no event, and no secret in any response — [`neko_domain::warp::WarpProfileSummary`] cannot
-// hold one by construction (rule §22.11). The TUI reaches a profile only through here, which is why
-// this surface exists at all rather than the view reading `warp_profiles` directly.
 
 #[cfg(feature = "warp")]
 async fn warp_profiles(
@@ -677,29 +600,6 @@ async fn warp_profile_add(
     }
 }
 
-#[cfg(feature = "warp")]
-async fn warp_profile_remove(
-    State(s): State<ApiState>,
-    Path(id): Path<String>,
-) -> Result<Json<neko_domain::warp::WarpSnapshot>, ApiErr> {
-    Ok(Json(s.app.warp_profile_remove(&id).await?))
-}
-
-#[cfg(feature = "warp")]
-async fn warp_profile_use(
-    State(s): State<ApiState>,
-    Path(id): Path<String>,
-) -> Result<Json<neko_domain::warp::WarpSnapshot>, ApiErr> {
-    Ok(Json(s.app.warp_profile_use(&id).await?))
-}
-
-#[cfg(feature = "warp")]
-async fn warp_profile_test(
-    State(s): State<ApiState>,
-    Path(id): Path<String>,
-) -> Result<Json<Vec<neko_domain::warp::WarpProbeReport>>, ApiErr> {
-    Ok(Json(s.app.warp_profile_test(Some(&id)).await?))
-}
 async fn runtime_flows(
     State(s): State<ApiState>,
 ) -> Result<Json<Vec<neko_domain::RuntimeFlowSummary>>, ApiErr> {

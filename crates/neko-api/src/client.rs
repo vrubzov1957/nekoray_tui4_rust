@@ -873,23 +873,6 @@ impl Client {
     /// `profile` is `None` for the active profile (`ADR-0112`): the wire field is absent, which is
     /// what a caller that predates the pivot sends, so the meaning of a bare `warp up` is unchanged.
     #[cfg(feature = "warp")]
-    pub async fn warp_up(
-        &self,
-        profile: Option<&str>,
-        variant: Option<&str>,
-    ) -> Result<WarpSnapshot, PublicError> {
-        match self {
-            Self::Embedded(a) => a.warp_up(profile, variant).await,
-            Self::Remote(r) => {
-                r.request(
-                    Method::POST,
-                    crate::wire::WARP_UP_PATH,
-                    Some(serde_json::json!({ "variant": variant, "profile": profile })),
-                )
-                .await
-            }
-        }
-    }
 
     /// Bring one profile's `servers` row to its contract, and answer it (`ADR-0112`).
     ///
@@ -902,106 +885,21 @@ impl Client {
     /// [`neko_domain::ErrorCode::WarpProfileNotFound`] for an id that is not in the catalogue, and
     /// [`neko_domain::ErrorCode::ConnectionLimit`] when every WARP slot is taken.
     #[cfg(feature = "warp")]
-    pub async fn warp_ensure(
-        &self,
-        profile: Option<&str>,
-        all: bool,
-    ) -> Result<WarpEnsureResponse, PublicError> {
-        match self {
-            Self::Embedded(a) => {
-                if all {
-                    let ensured = a.warp_ensure_rows().await?;
-                    Ok(WarpEnsureResponse {
-                        ensured,
-                        ..WarpEnsureResponse::default()
-                    })
-                } else {
-                    let ensured = a.warp_ensure(profile).await?;
-                    Ok(WarpEnsureResponse {
-                        server_id: Some(ensured.server_id),
-                        slot: Some(ensured.slot),
-                        port: Some(ensured.port),
-                        ensured: 1,
-                    })
-                }
-            }
-            Self::Remote(r) => {
-                r.request(
-                    Method::POST,
-                    crate::wire::WARP_ENSURE_PATH,
-                    Some(serde_json::json!({ "profile": profile, "all": all })),
-                )
-                .await
-            }
-        }
-    }
 
     /// Take the tunnel down, restoring the Primary first (§7.3 OFF).
     #[cfg(feature = "warp")]
-    pub async fn warp_down(&self) -> Result<WarpSnapshot, PublicError> {
-        match self {
-            Self::Embedded(a) => a.warp_down().await,
-            Self::Remote(r) => {
-                r.request(Method::POST, crate::wire::WARP_DOWN_PATH, None)
-                    .await
-            }
-        }
-    }
 
     /// The `w` key (§7.3): the union of `warp_up` and `warp_down`.
     #[cfg(feature = "warp")]
-    pub async fn warp_toggle(&self) -> Result<WarpSnapshot, PublicError> {
-        match self {
-            Self::Embedded(a) => a.warp_toggle().await,
-            Self::Remote(r) => {
-                r.request(Method::POST, crate::wire::WARP_TOGGLE_PATH, None)
-                    .await
-            }
-        }
-    }
 
     /// Probe every variant of one profile (`warp test`).
     #[cfg(feature = "warp")]
-    pub async fn warp_test(
-        &self,
-        profile: Option<&str>,
-    ) -> Result<Vec<WarpProbeReport>, PublicError> {
-        match self {
-            Self::Embedded(a) => a.warp_test(profile).await,
-            Self::Remote(r) => {
-                r.request(
-                    Method::POST,
-                    crate::wire::WARP_TEST_PATH,
-                    Some(serde_json::json!({ "profile": profile })),
-                )
-                .await
-            }
-        }
-    }
 
     /// What `nekotui warp doctor` reports: availability, or the first reason it is unavailable.
     #[cfg(feature = "warp")]
-    pub async fn warp_doctor(&self) -> Result<WarpDoctor, PublicError> {
-        match self {
-            Self::Embedded(a) => Ok(a.warp_doctor().await),
-            Self::Remote(r) => {
-                r.request(Method::GET, crate::wire::WARP_DOCTOR_PATH, None)
-                    .await
-            }
-        }
-    }
 
     /// Forget the account. Does nothing when the Primary could not be restored (§11.2).
     #[cfg(feature = "warp")]
-    pub async fn warp_forget(&self) -> Result<WarpSnapshot, PublicError> {
-        match self {
-            Self::Embedded(a) => a.warp_forget().await,
-            Self::Remote(r) => {
-                r.request(Method::POST, crate::wire::WARP_FORGET_PATH, None)
-                    .await
-            }
-        }
-    }
 
     /// The profile catalogue (`ADR-0100`).
     ///
@@ -1087,52 +985,13 @@ impl Client {
 
     /// Choose the profile the next `warp up` will start.
     #[cfg(feature = "warp")]
-    pub async fn warp_profile_use(&self, id: &str) -> Result<WarpSnapshot, PublicError> {
-        match self {
-            Self::Embedded(a) => a.warp_profile_use(id).await,
-            Self::Remote(r) => {
-                r.request(
-                    Method::POST,
-                    &crate::wire::WARP_PROFILE_USE_PATH.replace("{id}", id),
-                    None,
-                )
-                .await
-            }
-        }
-    }
 
     /// Remove a profile and its secrets file.
     #[cfg(feature = "warp")]
-    pub async fn warp_profile_remove(&self, id: &str) -> Result<WarpSnapshot, PublicError> {
-        match self {
-            Self::Embedded(a) => a.warp_profile_remove(id).await,
-            Self::Remote(r) => {
-                r.request(
-                    Method::DELETE,
-                    &crate::wire::WARP_PROFILE_PATH.replace("{id}", id),
-                    None,
-                )
-                .await
-            }
-        }
-    }
 
     /// Sweep a profile's variants. The service answers only for the **active** profile, so a
     /// non-active id comes back as `InvalidArgument` rather than as someone else's results.
     #[cfg(feature = "warp")]
-    pub async fn warp_profile_test(&self, id: &str) -> Result<Vec<WarpProbeReport>, PublicError> {
-        match self {
-            Self::Embedded(a) => a.warp_profile_test(Some(id)).await,
-            Self::Remote(r) => {
-                r.request(
-                    Method::POST,
-                    &crate::wire::WARP_PROFILE_TEST_PATH.replace("{id}", id),
-                    None,
-                )
-                .await
-            }
-        }
-    }
 
     pub async fn start_latency_current(&self) -> Result<OperationSnapshot, PublicError> {
         self.start_latency_current_from(None, TestOrder::Original)

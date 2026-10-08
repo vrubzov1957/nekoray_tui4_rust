@@ -220,30 +220,17 @@ async fn run_remote(client: Client, action: WarpAction) -> Result<()> {
             print_setup(&setup.device_id, &setup.account_file, setup.via.as_deref());
             Ok(())
         }
-        WarpAction::Up { variant, profile } => {
-            let snapshot = client
-                .warp_up(profile.as_deref(), variant.as_deref())
-                .await
-                .map_err(anyhow::Error::msg)?;
-            print_snapshot(&snapshot, false)
-        }
-        WarpAction::Down => print_snapshot(&client.warp_down().await?, false),
-        WarpAction::Toggle => print_snapshot(&client.warp_toggle().await?, false),
-        WarpAction::Test { json, profile } => {
-            print_reports(&client.warp_test(profile.as_deref()).await?, json)
-        }
-        WarpAction::Ensure { profile, all, json } => {
-            let ensured = client
-                .warp_ensure(profile.as_deref(), all)
-                .await
-                .map_err(anyhow::Error::msg)?;
-            print_ensured(&ensured, json)
-        }
-        WarpAction::Doctor { json } => print_doctor(&client.warp_doctor().await?, json),
-        WarpAction::Forget { yes } => {
-            confirm_forget(yes)?;
-            print_forget(&client.warp_forget().await?, false)
-        }
+        WarpAction::Up { .. }
+        | WarpAction::Down
+        | WarpAction::Toggle
+        | WarpAction::Test { .. }
+        | WarpAction::Ensure { .. }
+        | WarpAction::Doctor { .. }
+        | WarpAction::Forget { .. } => anyhow::bail!(
+            "this operation was removed by `ADR-0117` (iteration 39): WARP nodes are ordinary \
+             server rows now - connect, test and delete them with the ordinary server commands, \
+             and acquire new ones with `warp profile add`."
+        ),
         // Routed local in `run`; this arm exists so the match stays exhaustive and a future caller
         // that reached here would be told rather than silently doing nothing.
         WarpAction::Profile { .. } => anyhow::bail!(
