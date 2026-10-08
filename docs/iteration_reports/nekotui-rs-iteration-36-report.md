@@ -281,7 +281,7 @@ should always have covered.
 
 ## 10. Delivery
 
-The iteration is delivered as a source drop, **`nekoray_tui4_rust-iteration-36.tar.gz`** (≈5.4 MB, 1482
+The iteration is delivered as a source drop, **`nekoray_tui4_rust-iteration-36.tar.gz`** (≈5.5 MB, 1483
 members), unpacking to `nekoray_tui4_rust-iteration-36/`. The archive cannot carry its own sha256 — editing
 this file changes the hash — so the hash of the drop as handed over is reported alongside it rather than in
 it.
