@@ -171,8 +171,7 @@ fn empty_secret() -> SecretString {
 }
 
 /// The peer public key every WARP WireGuard profile dials: Cloudflare's stable gateway key.
-pub const WARP_PEER_PUBLIC_KEY: &str =
-    "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=";
+pub const WARP_PEER_PUBLIC_KEY: &str = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=";
 
 impl std::fmt::Debug for WgAccount {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

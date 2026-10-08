@@ -183,30 +183,35 @@ fn append_protocol_fields(rows: &mut Vec<(&'static str, String)>, spec: &ServerS
                 },
             ));
         }
-        // A `WGx`/`Mu` node has **two** addresses, and this is the one place both are visible: the
-        // tunnel (what the node is about — the same value the `address` column and the summary carry)
-        // and the sidecar (what the runtime dials). Both are read off the spec and neither is derived
-        // here, which is why this arm needs no WARP knowledge and no port arithmetic: the ports are
-        // fields, not something to work out (`ADR-0113`).
-        ServerSpec::Wgx(node) => append_warp_node(rows, node, "WireGuard/UDP"),
-        ServerSpec::Mu(node) => append_warp_node(rows, node, "MASQUE/QUIC"),
+        // A `WGx`/`Mu` node is self-contained (`ADR-0117`): the details show the tunnel (what the
+        // node is about — the same value the `address` column and the summary carry) and the device
+        // it dials as. The sidecar's dial address is a start-time decision and is deliberately not
+        // a field here.
+        ServerSpec::Wgx(node) => {
+            append_warp_node(rows, &node.tunnel, &node.account.device_id, "WireGuard/UDP")
+        }
+        ServerSpec::Mu(node) => {
+            append_warp_node(rows, &node.tunnel, &node.account.device_id, "MASQUE/QUIC")
+        }
     }
 }
 
-/// The two addresses of a `WGx`/`Mu` node, plus the transport the badge names.
+/// The tunnel a `WGx`/`Mu` node is about, plus the device it was registered for.
 fn append_warp_node(
     rows: &mut Vec<(&'static str, String)>,
-    node: &neko_domain::WarpNodeSpec,
+    tunnel: &neko_domain::Endpoint,
+    device_id: &str,
     network: &str,
 ) {
     rows.push(("Network", network.to_owned()));
+    rows.push(("Endpoint", format!("{}:{}", tunnel.host, tunnel.port)));
     rows.push((
-        "Endpoint",
-        format!("{}:{}", node.tunnel.host, node.tunnel.port),
-    ));
-    rows.push((
-        "Sidecar",
-        format!("{}:{}", node.sidecar.host, node.sidecar.port),
+        "Device",
+        if device_id.is_empty() {
+            "imported".to_owned()
+        } else {
+            device_id.to_owned()
+        },
     ));
 }
 

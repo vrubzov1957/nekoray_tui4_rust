@@ -798,8 +798,8 @@ mod warp_node_tests {
         Endpoint, ImportFormat, MasqueWarpSpec, ProtocolKind, RequiredBackend, ServerSpec,
         SourceKind, SourceMeta, WgWarpSpec,
     };
-    use crate::warp_node::{MasqueAccount, WgAccount};
     use crate::WarpDecoy;
+    use crate::warp_node::{MasqueAccount, WgAccount};
 
     fn source() -> SourceMeta {
         SourceMeta {

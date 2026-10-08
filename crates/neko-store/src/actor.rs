@@ -20,7 +20,7 @@ use crate::{
 // The WARP row's two types, imported separately from the group above because an attribute on a
 // nested `use`-tree item is not accepted by rustc — the whole statement has to carry the `cfg`.
 #[cfg(feature = "warp")]
-use crate::warp::{WarpPersistedState, WarpProfileDraft, WarpProfileRow, WarpRowEnsure};
+use crate::warp::{WarpPersistedState, WarpProfileDraft, WarpProfileRow};
 use neko_domain::{
     AssetKind, AssetRef, AssetSource, DesiredRuntime, ErrorCode, GroupId, GroupKind, GroupSummary,
     Profile, ProfileId, ProfileMode, PublicError, RequiredBackend, RuleAction, RuleId,
@@ -308,11 +308,13 @@ enum DbMsg {
     /// cannot do this job; `ADR-0112` explains why it is one row **per profile** rather than one per
     /// installation, and `ADR-0113` why the row is the tunnel rather than the sidecar.
     #[cfg(feature = "warp")]
-    WarpEnsureRowFor {
+    WarpInsertNode {
         group_id: GroupId,
         expected_revision: u64,
-        request: crate::warp::WarpRowRequest,
-        reply: Reply<WarpRowEnsure>,
+        name: String,
+        dedupe_key: String,
+        spec: ServerSpec,
+        reply: Reply<ServerId>,
     },
     /// The lowest WARP port slot no profile holds, or `None` when the block is full.
     #[cfg(feature = "warp")]
@@ -1101,23 +1103,23 @@ impl DbHandle {
         recv(rx).await
     }
 
-    /// Bring one profile's node row to its contract, creating it when it is gone (`ADR-0112`).
-    ///
-    /// Idempotent by construction: the same call on a compliant row answers the same id with
-    /// `created = false, repaired = false` and writes nothing, which is what makes "the next connect
-    /// heals a row the user deleted" (§11.3) the same operation as "the first connect creates it".
+    /// Write one self-contained WARP node row (`ADR-0117`); idempotent per dedupe key.
     #[cfg(feature = "warp")]
-    pub async fn warp_ensure_row_for(
+    pub async fn warp_insert_node(
         &self,
         group_id: GroupId,
         expected_revision: u64,
-        request: crate::warp::WarpRowRequest,
-    ) -> Result<WarpRowEnsure, PublicError> {
+        name: String,
+        dedupe_key: String,
+        spec: ServerSpec,
+    ) -> Result<ServerId, PublicError> {
         let (tx, rx) = oneshot::channel();
-        self.send(DbMsg::WarpEnsureRowFor {
+        self.send(DbMsg::WarpInsertNode {
             group_id,
             expected_revision,
-            request,
+            name,
+            dedupe_key,
+            spec,
             reply: tx,
         })
         .await?;
@@ -1725,14 +1727,23 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
             send_reply(reply, crate::warp::any_survives(conn, &ids));
         }
         #[cfg(feature = "warp")]
-        DbMsg::WarpEnsureRowFor {
+        DbMsg::WarpInsertNode {
             group_id,
             expected_revision,
-            request,
+            name,
+            dedupe_key,
+            spec,
             reply,
         } => send_reply(
             reply,
-            crate::warp::ensure_row_for(conn, group_id, expected_revision, &request),
+            crate::warp::insert_warp_node(
+                conn,
+                group_id,
+                expected_revision,
+                &name,
+                &dedupe_key,
+                spec,
+            ),
         ),
         #[cfg(feature = "warp")]
         DbMsg::WarpNextFreeSlot(reply) => {

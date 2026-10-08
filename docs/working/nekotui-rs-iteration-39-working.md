@@ -237,3 +237,21 @@ WgWarpSpec {                      MasqueWarpSpec {
   (2) Каскад control (warp.rs/app.rs — актёр, ensure_sidecar_for c подстановкой моста, tester.test
   +4-й аргумент), api (wire/client/server), tui (server_details/reducer/app), bins/nekotui/warp.rs,
   тест warp_slice.rs. (3) A4 фолд, A5 порты, B-E по плану §1.
+- **2026-10-08, чекпоинт «дерево зелёное по компиляции»:** store (A3-min: `insert_warp_node` в
+  warp.rs, DbMsg::WarpInsertNode/`warp_insert_node` в actor.rs, старый контракт + upgrade_tests
+  удалены, 44 теста store зелёные) → control (warp.rs: import/ensure/row_matches_sidecar/row_request
+  — `ensure` и `ensure_sidecar_for` = честные стабы «rebuilding, ADR-0117», testers получают 4-й
+  аргумент None) → tui (server_details: Endpoint+Device вместо sidecar) → warp_slice.rs (sidecar-
+  assert удалён). **check --workspace --all-targets --all-features = 0 ошибок.** Тесты
+  1151/16/2: 5 средовых (/bin/ps) + 11 warp_slice (старый контракт up/ensure через каталог —
+  переписываются/удаляются в фазе B/C против новой модели). verify-static: 4 FAIL — guard'ы
+  ADR-0112/0113/0115/«row in one place» закрепляют старую модель; репоинт — фаза D3.
+- **Оставшийся объём (~40%):** (1) фаза B2-реал: `ensure_sidecar_for` из спека (компиляция
+  spec.rs/xray_wg.rs от account+decoy, AUX-порт, RunningWarp::start, реестр по ServerId, stop на
+  teardown), testers получают реальный порт; (2) B3/B4: удаление WarpService-словаря (up/down/
+  toggle/test/profile_*/doctor/forget), WarpSnapshot/Event::WarpStateChanged, API-путей, CLI;
+  (3) 11 warp_slice-тестов против новой модели; (4) A4 фолд (0017 + WarpFold, файлы→spec_json,
+  дроп warp_profiles/warp_state, TOS→app_state); (5) A5 удаление WARP_SLOTS; (6) C: метка группы,
+  `a`-scoping, `w`; (7) D: ADR-0117 + supersede-указатели + репоинт guard'ов + README; (8) E: гейты,
+  `just run-package` на копии БД, архив. Дубликаты типов (runtime decoy.rs/account.rs vs domain
+  warp_node.rs) удалить в B1 — сейчас они сосуществуют, чтобы компилироваться.

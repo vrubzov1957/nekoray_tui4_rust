@@ -61,7 +61,6 @@ use neko_runtime::warp::{
     MASQUE_DIAL_PORT, RegisterOptions, WgRegistration, dial_endpoint, probe, register, register_wg,
 };
 use neko_runtime::{XrayInfo, XrayResolver};
-use neko_store::WarpRowRequest;
 use neko_store::{DbHandle, WarpPersistedState, WarpProfileDraft, WarpProfileRow};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -2050,71 +2049,15 @@ impl WarpService {
     /// [`ErrorCode::ConnectionLimit`] when all sixteen slots are taken — which is the model's own
     /// ceiling rather than a policy, since a plan carries at most sixteen connections.
     pub async fn ensure(&self, profile: Option<&str>) -> Result<WarpEnsured, PublicError> {
-        let row = self.resolve_profile(profile).await?;
-        let mut last_error = None;
-        for attempt in 0..3 {
-            let slot = match row.sidecar_slot {
-                Some(slot) => slot,
-                None => match self.db.warp_next_free_slot().await? {
-                    Some(slot) => slot,
-                    None => {
-                        return Err(PublicError::new(
-                            ErrorCode::ConnectionLimit,
-                            "every WARP port slot is taken",
-                        )
-                        .detail(format!(
-                            "the WARP block holds {} slots; remove a profile you no longer use",
-                            neko_domain::ports::WARP_SLOTS
-                        )));
-                    }
-                },
-            };
-            let Some(port) = self.port_for_slot(slot) else {
-                return Err(PublicError::new(
-                    ErrorCode::Internal,
-                    "the WARP slot is outside the port block",
-                )
-                .detail(format!("slot {slot} has no port at this base port")));
-            };
-            let group = self.ensure_group().await?;
-            let request = self.row_request(&row, port);
-            match self
-                .db
-                .warp_ensure_row_for(group.id, group.revision, request)
-                .await
-            {
-                Ok(ensured) => {
-                    match self
-                        .db
-                        .warp_set_profile_row(&row.id, ensured.server_id, slot)
-                        .await
-                    {
-                        Ok(()) => {
-                            return Ok(WarpEnsured {
-                                server_id: ensured.server_id,
-                                slot,
-                                port,
-                            });
-                        }
-                        // The slot is claimed by a `UNIQUE` index, and the only way to reach this arm
-                        // is another profile taking the same slot between the allocation and the
-                        // write. Re-allocating is the whole fix, and the row created above is
-                        // re-pointed by the next attempt rather than orphaned.
-                        Err(error) => last_error = Some(error),
-                    }
-                }
-                Err(error) if error.code == ErrorCode::StaleRevision => last_error = Some(error),
-                Err(error) => return Err(error),
-            }
-            tracing::debug!(target: "warp", attempt, profile = %row.id, "the WARP row could not be ensured; retrying");
-        }
-        Err(last_error.unwrap_or_else(|| {
-            PublicError::new(
-                ErrorCode::Conflict,
-                "the WARP group keeps changing while the row is being created",
-            )
-            .detail("three attempts were made; try again in a moment")
-        }))
+        let _ = profile;
+        Err(PublicError::new(
+            ErrorCode::Internal,
+            "the WARP catalogue is being rebuilt (iteration 39, `ADR-0117`)",
+        )
+        .detail(
+            "profiles fold into self-contained nodes before connects resume; see \
+             docs/working/nekotui-rs-iteration-39-working.md",
+        ))
     }
 
     /// Ensure the row of **every** profile, and answer how many now have one.
@@ -2518,13 +2461,11 @@ impl WarpService {
     /// Answers `false` when there is no such row, which is the same as "it does not match" from
     /// `doctor`'s point of view: there is nothing to point anywhere.
     async fn row_matches_sidecar(&self, row: ServerId, port: u16) -> bool {
-        let Ok(Some(stored)) = self.db.get_server(row).await else {
-            return false;
-        };
-        stored
-            .spec
-            .sidecar_endpoint()
-            .is_some_and(|sidecar| sidecar.host == "127.0.0.1" && sidecar.port == port)
+        // The spec no longer carries a sidecar endpoint (`ADR-0117`): the dial address is a
+        // start-time decision over the ordinary AUX pool, so there is nothing stored to compare.
+        // `doctor` reads this as "not pointing anywhere", which is the honest interim answer.
+        let _ = (row, port);
+        false
     }
 
     /// One profile's secrets, for the one question this layer asks of them: which endpoint the tunnel
@@ -2543,54 +2484,6 @@ impl WarpService {
             return Ok(WarpSecrets::Masque(self.accounts.load()?));
         }
         self.profiles.load(profile)
-    }
-
-    /// The request that brings one profile's node row to its contract (`ADR-0113`).
-    ///
-    /// Four facts, and three of them are the ones the store cannot derive on its own: which profile
-    /// the row publishes, which transport it wears, and which Cloudflare endpoint it is *about*. The
-    /// sidecar's port is the caller's, because it comes from the slot the caller just allocated.
-    ///
-    /// # The tunnel, and why a missing secrets file is not an error
-    ///
-    /// The tunnel address is read from the profile's **secrets** when they can be read, and falls back
-    /// to loopback when they cannot. §15.3 names loopback as the honest answer for "the tunnel has not
-    /// chosen an endpoint yet", and a profile whose `0600` file is missing is exactly that state — so
-    /// this is not a special case, it is the last rung of the ladder. Refusing instead would hide the
-    /// node from the group, and the node is the thing the user has to see in order to remove it.
-    ///
-    /// The port on that fallback is the transport's own default rather than a guess: `443` for MASQUE
-    /// (the engine's default, since the account names only an address) and `2408` for WireGuard (the
-    /// port every measured working attempt used, `ADR-0108`).
-    ///
-    /// # It is deterministic, which is what keeps the row from churning
-    ///
-    /// [`dial_endpoint`] draws nothing, so the same profile answers the same tunnel every call — and
-    /// `matches_contract` in the store therefore leaves a compliant row alone. A resolver that drew a
-    /// fresh pool address per call would repair the row (and bump the group's revision) on every
-    /// connect.
-    fn row_request(&self, row: &WarpProfileRow, port: u16) -> WarpRowRequest {
-        // A `match` rather than `map(..).unwrap_or_else(..)`: the fallback is the *absence* of a
-        // secrets file, and a `Result` combinator chain reads as if both arms were ordinary
-        // computation. Spelling the two arms makes the deliberate one — "no endpoint chosen yet" —
-        // visible at the call site.
-        let tunnel = match self.secrets_for(&row.id) {
-            Ok(secrets) => dial_endpoint(&secrets, row.endpoint.as_deref()),
-            Err(_) => Endpoint {
-                host: "127.0.0.1".to_owned(),
-                port: match transport_of(row) {
-                    WarpTunnelKind::Masque => MASQUE_DIAL_PORT,
-                    WarpTunnelKind::WireGuard => neko_runtime::warp::wgconf::own_endpoint_port(&[]),
-                },
-            },
-        };
-        WarpRowRequest {
-            profile_id: row.id.clone(),
-            profile_name: row.name.clone(),
-            transport: transport_of(row),
-            tunnel,
-            sidecar_port: port,
-        }
     }
 
     async fn remember_row(&self, server_id: ServerId) -> Result<(), PublicError> {

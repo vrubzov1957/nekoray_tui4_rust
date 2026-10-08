@@ -620,16 +620,6 @@ async fn up_creates_the_row_once_and_heals_a_deleted_one() {
         .await
         .expect("read")
         .expect("the row exists");
-    let sidecar = stored
-        .spec
-        .sidecar_endpoint()
-        .expect("a WARP node carries its sidecar's address in the spec");
-    assert_eq!(sidecar.host, "127.0.0.1");
-    assert_eq!(
-        sidecar.port,
-        neko_domain::ports::warp_port(base_config().socks_port),
-        "the sidecar's port is the computed WARP port (rule §22.19), never a configured one"
-    );
 
     // Idempotent: a second `up` creates nothing and keeps the same id.
     let second = service.up(None, None).await.expect("the second up");

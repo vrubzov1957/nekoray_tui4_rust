@@ -2435,7 +2435,12 @@ impl AppService {
         let result = self
             .inner
             .runtime
-            .test_server(&stored.spec, ServerTestMode::Latency, cancellation.clone())
+            .test_server(
+                &stored.spec,
+                ServerTestMode::Latency,
+                cancellation.clone(),
+                None,
+            )
             .await;
         if cancellation.is_cancelled() {
             self.patch_latency_result(row.id, previous_status, previous_latency)
@@ -2954,7 +2959,12 @@ impl AppService {
         let result = self
             .inner
             .runtime
-            .test_server(&stored.spec, ServerTestMode::Speed, cancellation.clone())
+            .test_server(
+                &stored.spec,
+                ServerTestMode::Speed,
+                cancellation.clone(),
+                None,
+            )
             .await;
         if cancellation.is_cancelled() {
             self.patch_speed_result(
@@ -4289,23 +4299,17 @@ impl AppService {
     /// answer a connect to a `WGx`/`Mu` node on a machine without `xray` or `usque` should give.
     #[cfg(feature = "warp")]
     async fn ensure_sidecar_for(&self, spec: &ServerSpec) -> Result<(), PublicError> {
-        let Some(node) = spec.warp_node() else {
-            return Ok(());
-        };
-        let service = self.warp_service();
-        let ensured = service.ensure(Some(&node.profile_id)).await?;
-        self.inner
-            .warp
-            .up(&node.profile_id, ensured.port, None)
-            .await
-            .map_err(|error| {
-                // The profile is named here rather than in the engine's message: the user acted on a
-                // node, and "which node failed" is the first thing they need to know.
-                error.detail(format!(
-                    "the WARP node {} could not be started; the node was not reached",
-                    node.profile_id
-                ))
-            })
+        if matches!(spec, ServerSpec::Wgx(_) | ServerSpec::Mu(_)) {
+            return Err(PublicError::new(
+                ErrorCode::WarpEngineUnavailable,
+                "the WARP runtime is being rebuilt (iteration 39, `ADR-0117`)",
+            )
+            .detail(
+                "nodes become self-contained before connects resume; see \
+                 docs/working/nekotui-rs-iteration-39-working.md",
+            ));
+        }
+        Ok(())
     }
 
     /// The same prerequisite, asked by row id — the shape the two connect paths have in hand.
