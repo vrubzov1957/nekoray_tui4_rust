@@ -192,3 +192,22 @@ WgWarpSpec {                      MasqueWarpSpec {
     `neko-import/src/export.rs` (`Wgx|Mu => None` для share-link сохранить) — механика;
   - тесты `warp_slice.rs`/`engine.rs` — фикстуры на новых типах.
 - Порядок gate'ов после каскада: fmt → check×2 → тесты → verify-static (фаза A6).
+- **2026-10-08, A1 (server.rs заменён, каскад начат — ДЕРЕВО КРАСНОЕ, WIP не закоммичен):**
+  `server.rs`: `WarpNodeSpec` удалён; `ServerSpec::Wgx(WgWarpSpec)`/`Mu(MasqueWarpSpec)`;
+  `sidecar_endpoint()`/`warp_node()` удалены; `endpoint()` → `v.tunnel`; Debug-arms раздельные;
+  тест-модуль `warp_node_tests` переписан (новые фикстуры, redacted-Debug проверка, round-trip с
+  `is_usable`). `neko-domain` зелёный (74 теста).
+  **Текущие ошибки компиляции** (check --all-features --all-targets, до消除 control/tui — они за
+  упавшими слоями):
+  1. `crates/neko-import/src/canonical.rs:67-68` — arm `Wgx|Mu` читает `v.profile_id` (канонический
+     отпечаток) ⇒ заменить на хэш от account-материала (`tunnel` + публичные поля, БЕЗ секретов).
+  2. `crates/neko-import/src/normalize.rs:396` — arm `Wgx|Mu` (endpoint-нормализация) — под новый
+     тип; sidecar-нормализация больше не нужна.
+  3. `crates/neko-store/src/warp.rs:41` — import `WarpNodeSpec`; `:347` — `spec.warp_node()`.
+     Здесь же продолжить план A3 (удалить writer-машинерию, ввести `insert_warp_node`).
+  4. `crates/neko-runtime/src/singbox/compiler.rs:592` — 3 ошибки: arms `Wgx|Mu` строят
+     socks-outbound из `v.sidecar` ⇒ теперь: socks-outbound на loopback с портом-параметром
+     (приходит из plan/ensure на этапе сборки; см. A2/B2), `v.sidecar` не существует.
+  Дальше по каскаду (появятся после зелёных store/import/runtime): neko-control (warp.rs, app.rs —
+  `ensure_sidecar_for`, актёр), neko-api (wire/client/server), neko-tui (server_details, reducer,
+  app), bins/nekotui/src/warp.rs, тесты warp_slice.rs. Полный список правок — §1 A1–A3, B1–B5.
