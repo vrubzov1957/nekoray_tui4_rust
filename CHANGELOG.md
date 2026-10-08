@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased — iteration 39
+
+- **WARP nodes are self-contained ordinary rows** (`ADR-0117`, superseding `ADR-0112/0113/0115/0116`).
+  `ServerSpec::Wgx(WgWarpSpec)` / `Mu(MasqueWarpSpec)` carry the tunnel, the account (keys), the measured
+  decoy and the source **inside `spec_json`** - the same rule a VLESS row follows with its uuid. No
+  `profile_id`, no secrets files, no stored sidecar port. A row copied through `ConfigBackupV1` tunnels
+  when it gets there.
+
+- **The `a` modal writes the row directly**: registration/import turn the acquired secrets into a whole
+  spec (`spec_from_secrets`) and `insert_warp_node` lands it in the WARP group as an ordinary insert.
+
+- **The sidecar starts from the spec** (`UpSpec` actor command): the plan receives the bridged
+  `synthetic_socks_spec` (the compiler itself refuses an unbridged node), and latency/speed measure the
+  **tunnel**.
+
+- **The fold**: an old installation's profiles migrate once at startup - secrets are read, written into
+  the rows in place (ids and traffic counters survive), `warp_profiles` is dropped, the secrets files are
+  deleted. Idempotent: the second run finds no table.
+
+- **Removed**: the `warp_profiles`-writing contract machinery (`WarpRowRequest`/`ensure_row_for`/healing)
+  and the catalogue CRUD tests that pinned it. The `W` catalogue stays removed (`ADR-0116`); TOS and the
+  Cloudflare pipeline are unchanged.
+
+
 ## Unreleased — iteration 38
 
 - **The obsolete `W` catalogue window is removed, not hidden** (`ADR-0116`, fifth pass). `Action::WarpWindow`,

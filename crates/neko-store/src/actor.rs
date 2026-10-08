@@ -316,6 +316,19 @@ enum DbMsg {
         spec: ServerSpec,
         reply: Reply<ServerId>,
     },
+    /// The iteration-39 fold: write one old profile as a self-contained node.
+    #[cfg(feature = "warp")]
+    WarpFoldNode {
+        server_id: Option<ServerId>,
+        group_id: GroupId,
+        name: String,
+        dedupe_key: String,
+        spec: ServerSpec,
+        reply: Reply<ServerId>,
+    },
+    /// The fold's last step: the catalogue table is gone.
+    #[cfg(feature = "warp")]
+    WarpDropProfilesTable(Reply<()>),
     /// The lowest WARP port slot no profile holds, or `None` when the block is full.
     #[cfg(feature = "warp")]
     WarpNextFreeSlot(Reply<Option<u16>>),
@@ -1126,6 +1139,37 @@ impl DbHandle {
         recv(rx).await
     }
 
+    /// The iteration-39 fold: one old profile becomes a self-contained node row.
+    #[cfg(feature = "warp")]
+    pub async fn warp_fold_node(
+        &self,
+        server_id: Option<ServerId>,
+        group_id: GroupId,
+        name: String,
+        dedupe_key: String,
+        spec: ServerSpec,
+    ) -> Result<ServerId, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::WarpFoldNode {
+            server_id,
+            group_id,
+            name,
+            dedupe_key,
+            spec,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    /// The fold's last step: drop the catalogue table.
+    #[cfg(feature = "warp")]
+    pub async fn warp_drop_profiles_table(&self) -> Result<(), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::WarpDropProfilesTable(tx)).await?;
+        recv(rx).await
+    }
+
     /// The lowest WARP port slot no profile holds, or `None` when the block is full.
     #[cfg(feature = "warp")]
     pub async fn warp_next_free_slot(&self) -> Result<Option<u16>, PublicError> {
@@ -1745,6 +1789,25 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
                 spec,
             ),
         ),
+        #[cfg(feature = "warp")]
+        DbMsg::WarpFoldNode {
+            server_id,
+            group_id,
+            name,
+            dedupe_key,
+            spec,
+            reply,
+        } => send_reply(
+            reply,
+            crate::warp::fold_warp_node(conn, server_id, group_id, &name, &dedupe_key, spec),
+        ),
+        #[cfg(feature = "warp")]
+        DbMsg::WarpDropProfilesTable(reply) => {
+            send_reply(
+                reply,
+                crate::warp::drop_warp_profiles_table(conn).map(|_| ()),
+            );
+        }
         #[cfg(feature = "warp")]
         DbMsg::WarpNextFreeSlot(reply) => {
             send_reply(reply, crate::warp::next_free_slot(conn));

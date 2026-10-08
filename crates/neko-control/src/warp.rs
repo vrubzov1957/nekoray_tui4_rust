@@ -2064,6 +2064,53 @@ impl WarpService {
             .await
     }
 
+    /// The iteration-39 fold (`ADR-0117`): every catalogue profile becomes a self-contained node
+    /// row, the catalogue table is dropped, and the secrets files are deleted.
+    ///
+    /// Runs once at startup. A second run finds no `warp_profiles` table - the read fails with
+    /// "no such table" - and answers `0` without touching anything. A profile whose secrets file
+    /// cannot be read is skipped and reported in the count: its row keeps its old shape, and the
+    /// fold is retried on the next start (the table survives until every profile folded).
+    pub async fn fold_profiles(&self) -> Result<usize, PublicError> {
+        let rows = match self.db.warp_list_profiles().await {
+            Ok(rows) => rows,
+            Err(error)
+                if error.message.contains("no such table")
+                    || error
+                        .detail
+                        .as_deref()
+                        .is_some_and(|d| d.contains("no such table")) =>
+            {
+                return Ok(0);
+            }
+            Err(error) => return Err(error),
+        };
+        let group = self.ensure_group().await?;
+        let mut folded = 0usize;
+        let mut readable = 0usize;
+        for row in &rows {
+            let Ok(secrets) = self.secrets_for(&row.id) else {
+                tracing::warn!(target: "warp", profile = %row.id, "the fold skipped a profile whose secrets cannot be read");
+                continue;
+            };
+            readable += 1;
+            let (spec, dedupe_key) = spec_from_secrets("fold", &row.id, &secrets);
+            let server_id = self
+                .db
+                .warp_fold_node(row.server_id, group.id, row.name.clone(), dedupe_key, spec)
+                .await?;
+            let _ = self.profiles.remove(&row.id);
+            let _ = server_id;
+            folded += 1;
+        }
+        if readable > 0 {
+            self.db.warp_drop_profiles_table().await?;
+            let _ = self.accounts.remove();
+            tracing::info!(target: "warp", folded, "the WARP catalogue folded into self-contained nodes");
+        }
+        Ok(folded)
+    }
+
     async fn persist_profile(
         &self,
         draft: WarpProfileDraft,

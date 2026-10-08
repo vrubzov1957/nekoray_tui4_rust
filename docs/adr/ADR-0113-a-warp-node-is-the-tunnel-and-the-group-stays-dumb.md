@@ -1,6 +1,6 @@
 # ADR-0113 — a WARP node **is** the tunnel, and the group stays dumb
 
-**Status:** Accepted
+**Status:** Accepted — **Superseded by `ADR-0117`** (итерация 39): узел самодостаточен, секреты в `spec_json`.
 **Date:** 2026-10-08
 **Introduced by:** iteration 38, third round, from the maintainer's brief after the second round
 shipped: «нужно чтобы нажали `w` и у нас рядом с zapret группой в начале списка всех групп появилась

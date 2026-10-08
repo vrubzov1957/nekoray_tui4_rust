@@ -9,7 +9,7 @@
 //!   are a pair that must not be half-written: §7.3 п.4 is write-ahead, so a save path that wrote one
 //!   column per call would leave a window in which Primary is the WARP row and there is nothing
 //!   recorded to go back to.
-//! * [`ensure_row_for`] — the only writer of a WARP profile's node row. Handbook §11.3 requires the
+//! * [`insert_warp_node`] — the only writer of a WARP node row (self-contained, `ADR-0117`). Handbook §11.3 requires the
 //!   row to be created on the first connect, recreated when the user deletes it, and *brought back to
 //!   the contract* when the user edits it. A single owner of that contract is what makes those three
 //!   the same operation; a service that patched the row through the generic update path would have
@@ -76,8 +76,8 @@ pub struct WarpPersistedState {
 
 /// Write **one** self-contained WARP node row (`ADR-0117`).
 ///
-/// The old contract machinery is gone: there is no `WarpRowRequest` to reconcile, no sidecar port to
-/// repair, no per-profile healing. The `a` modal builds the **whole** spec - credentials inside, the
+/// The old contract machinery is gone: nothing is reconciled, no sidecar port is stored, and
+/// there is no per-profile healing. The `a` modal builds the **whole** spec - credentials inside, the
 /// same rule every ordinary protocol follows - names it, and writes it once, here. A re-acquisition
 /// under the same dedupe key updates the row **in place** (keeping its id, its traffic counters and
 /// its position), and a row that already says exactly what this call would write is returned
@@ -601,4 +601,73 @@ pub(crate) fn any_survives(
     bound.extend(rest);
     conn.query_row(&sql, params_from_iter(bound.iter()), |row| row.get(0))
         .map_err(db_error)
+}
+
+/// Write one folded node: the iteration-39 migration of an old installation's profile (`ADR-0117`).
+///
+/// With a recorded row id the fold is an in-place `UPDATE` (the id, the traffic counters and the
+/// row's position survive); without one it is an ordinary insert. The spec arrives complete - the
+/// fold read the secrets file and closed it.
+pub(crate) fn fold_warp_node(
+    conn: &Connection,
+    server_id: Option<ServerId>,
+    group_id: GroupId,
+    name: &str,
+    dedupe_key: &str,
+    spec: ServerSpec,
+) -> Result<ServerId, PublicError> {
+    let stored = StoredServer::from_draft(
+        server_id.unwrap_or_else(ServerId::new),
+        group_id,
+        0,
+        ServerDraft {
+            name: name.to_owned(),
+            spec,
+            compatibility: RuntimeCompatibility::Supported,
+            canonical_uri: None,
+            dedupe_key: dedupe_key.to_owned(),
+        },
+    );
+    let spec_json = serde_json::to_string(&stored.spec).map_err(|error| {
+        PublicError::new(
+            ErrorCode::Internal,
+            "could not serialize the folded WARP node spec",
+        )
+        .detail(error.to_string())
+    })?;
+    match server_id {
+        Some(id) => {
+            conn.execute(
+                "UPDATE servers SET name=?1,protocol=?2,runtime_backend=?3,address=?4,port=?5,\
+                 spec_json=?6,search_key=?7,updated_at=?8 WHERE id=?9",
+                params![
+                    stored.summary.name.as_ref(),
+                    protocol_to_db(stored.summary.protocol),
+                    backend_to_db(stored.summary.required_backend),
+                    stored.summary.address.as_ref(),
+                    i64::from(stored.summary.port),
+                    spec_json,
+                    stored.summary.search_key.as_ref(),
+                    now_ms(),
+                    id.to_string()
+                ],
+            )
+            .map_err(db_error)?;
+            Ok(id)
+        }
+        None => {
+            let tx = conn.unchecked_transaction().map_err(db_error)?;
+            crate::actor::insert_server(&tx, &stored)?;
+            tx.commit().map_err(db_error)?;
+            Ok(stored.summary.id)
+        }
+    }
+}
+
+/// Drop the profile catalogue's table. One way street: the fold has already run, and every
+/// node now lives in `servers` with its secrets beside it.
+pub(crate) fn drop_warp_profiles_table(conn: &Connection) -> Result<(), PublicError> {
+    conn.execute("DROP TABLE IF EXISTS warp_profiles", [])
+        .map_err(db_error)?;
+    Ok(())
 }

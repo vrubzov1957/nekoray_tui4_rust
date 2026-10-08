@@ -277,6 +277,28 @@ impl AppService {
                         )
                         .await;
         }
+        // The iteration-39 fold (`ADR-0117`): an old installation's profiles become self-contained
+        // nodes before anything else reads the WARP subsystem. Idempotent; failure defers to the
+        // next start rather than blocking startup.
+        #[cfg(feature = "warp")]
+        match this.warp_service().fold_profiles().await {
+            Ok(0) => {}
+            Ok(count) => {
+                this.inner
+                    .events
+                    .log(
+                        "event",
+                        format!("WARP fold: {count} profile(s) became self-contained nodes"),
+                    )
+                    .await;
+            }
+            Err(error) => {
+                this.inner
+                    .events
+                    .log("warn", format!("WARP fold deferred: {}", error.message))
+                    .await;
+            }
+        }
         if this.inner.cfg.recover_runtime {
             if this.inner.cfg.mode == BackendMode::Daemon
                 && let Ok(persisted) = this.inner.db.load_runtime_state().await

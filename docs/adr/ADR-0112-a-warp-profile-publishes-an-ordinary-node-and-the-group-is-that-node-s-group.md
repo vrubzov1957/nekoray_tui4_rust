@@ -1,6 +1,6 @@
 # ADR-0112 — a WARP profile publishes an ordinary node, and the group is that node's group
 
-**Status:** Accepted
+**Status:** Accepted — **Superseded by `ADR-0117`** (итерация 39): узел самодостаточен, секреты в `spec_json`.
 **Date:** 2026-10-08
 **Introduced by:** iteration 38, second round, from the maintainer's brief: «надо было делать как иные
 группы с нодами серверами, а мы слишком провалились в кастомную реализацию как в zapret — поэтому
