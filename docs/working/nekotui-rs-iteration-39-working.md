@@ -1,0 +1,163 @@
+# nekotui-rs — iteration 39 working doc: WARP откат к «обычной группе», узлы самодостаточны
+
+**Статус:** в работе.
+**Решение мейнтейнера (дословно, итерация 38 → 39):** «можно избавиться от большей части warp кода
+типа warpprofiles и иного warp-подобного — большая часть устарела. Весь функционал сводится к умной
+модалке, запускаемой по `a` в специальной группе warp (по сути обычная manual-группа с меткой warp,
+потому что в ней может активироваться модалка получения конфига с Cloudflare), и она добавляет в базу
+WGx и Mu конфиги, которые могут понимать любые обычные группы».
+
+**Ключевое требование к данным:** WARP-credentials хранятся **в БД, в `servers.spec_json`, как у всех
+обычных серверов** — не в файлах (`account.json`, `profiles/<id>.json`), не в отдельных таблицах.
+
+---
+
+## 0. Что остаётся и что удаляется
+
+### 0.1 Остаётся (это «ключевая фишка» и рантайм туннеля)
+
+| Компонент | Файл | Роль в новой модели |
+|---|---|---|
+| Пайплайн регистрации Cloudflare | `crates/neko-runtime/src/warp/register.rs` (1693) | движок умной модалки `a` |
+| Импорт WG-конфига | `crates/neko-runtime/src/warp/wgconf.rs` (844) | вторая ветка модалки `a` |
+| Пул вариантов эндпоинта | `crates/neko-runtime/src/warp/variants.rs` | перебор адресов при регистрации |
+| Резолвер usque | `crates/neko-runtime/src/warp/resolver.rs` | разрешение адреса при регистрации |
+| Компиляция конфига сайдкара | `crates/neko-runtime/src/warp/spec.rs` + `xray_wg.rs` | теперь читает секреты **из спека узла** |
+| Decoy (измерено: без него — жёсткий хэнг) | `crates/neko-runtime/src/warp/decoy.rs` | часть рецепта, уходит в спек |
+| Redact | `crates/neko-runtime/src/warp/redact.rs` | гигиена логов |
+| Запуск сайдкара с фиксами §17-38 | `crates/neko-runtime/src/warp/engine.rs` (только `RunningWarp` + sweep) | порт до файлов, child-pid, no-sweep-on-busy |
+| TOS-гейт | `require_warp_tos` в `neko-control` | только на register-ветке |
+| Умная модалка `a` | `ModalState::WarpAdd` в neko-tui | единственная WARP-поверхность UI |
+
+### 0.2 Удаляется целиком
+
+| Компонент | Где | Почему устарел |
+|---|---|---|
+| Таблица `warp_profiles` (+ миграции 0015/0016 как **схема**) | neko-store | каталог профилей = вторая сущность; строка узла самодостаточна |
+| Таблица `warp_state` (миграция 0012) | neko-store | TOS-состояние уходит в `app_state` kv; probe-состояние удаляется |
+| `ProfileStore` (файлы 0600) | `neko-runtime/src/warp/profile_store.rs` | секреты в `spec_json`; файлы мигрируют и удаляются |
+| `AccountStore` (legacy `account.json`) | `neko-runtime/src/warp/account.rs` (тип `AccountStore`; тип `WarpAccount` сохраняется как полез.load пакет MASQUE) | файлы уходят |
+| Актёр `WarpEngineHandle` (`Up/Down/Test/Refresh`, health-tick, snapshot-broadcast) | `neko-control/src/warp.rs` | группа обычная; жизненный цикл сайдкара — прозрачная предпосылка на connect (уже существует `ensure_sidecar_for`), как у zapret-exit |
+| `WarpService`-словарь: `up/down/toggle/test/profile_use/profile_remove/profile_list/profile_test/ensure/ensure_rows/doctor/forget` | `neko-control/src/warp.rs`, `neko-control/src/app.rs`, neko-api, CLI | всё это заменяется обычным connect/тестерами/удалением строк |
+| `WarpSnapshot`/`WarpVerdict`/`WarpProbeReport`/`WarpIncident`/`WarpPhase` + `Event::WarpStateChanged` | neko-domain, neko-api wire, neko-tui | снимок подсистемы не нужен: таблица серверов и есть состояние |
+| Спец-блок портов `WARP_SLOTS`/`warp_port_at`/`2096+` | neko-domain `ports.rs` | сайдкары живут в **общем пуле AUX** (2081..2095 + расширение), как все группы |
+| `ensure_row_for`/`find_row`/`repair_row`/`next_free_slot`/`WarpRowRequest`/`sidecar_slot` | neko-store `warp.rs` | Healing-модель заменяется «модалка пишет строку один раз, обычным writer'ом» |
+| WARP-ветки в API: `/v1/warp/up|down|toggle|test|doctor|forget|ensure|profiles` | neko-api | остаются `/v1/warp` (краткий статус), `/v1/warp/acquire`, `/v1/warp/setup` |
+
+### 0.3 Целевая модель данных
+
+`ServerSpec::Wgx(WgWarpSpec)` / `ServerSpec::Mu(MasqueWarpSpec)` — **самодостаточные** спеки:
+
+```
+WgWarpSpec {                      MasqueWarpSpec {
+  tunnel: Endpoint,    // Cloudflare host:port (address-колонка)      tunnel: Endpoint,
+  interface: WgIface { // приватный ключ + адреса интерфейса           account: MasqueAccount, // токен-пакет usque
+    private_key: SecretString, addresses: Vec<IpNet> }                decoy: WarpDecoy,        // рецепт
+  peer: WgPeer { public_key: String, endpoint_host }                  source: SourceMeta }
+  decoy: WarpDecoy,
+  source: SourceMeta }
+```
+
+* `profile_id` **удаляется**; `sidecar: Endpoint` **удаляется** — порт сайдкара выбирается из общего
+  AUX-пула при запуске и не хранится в спеке.
+* Секреты в `spec_json` — ровно как `VlessSpec.uuid`; попадают в `ConfigBackupV1` автоматически,
+  отдельного бэкап-кода не нужно.
+* Группа «WARP» — обычная строка `groups` (`kind=manual`) с новой колонкой-меткой
+  `groups.warp_label INTEGER NOT NULL DEFAULT 0` (0017). Метка влияет **только** на то, что `a`
+  в такой группе открывает модалку получения конфига. Пин группы к началу обхода сохраняется,
+  предикат — метка, а не имя.
+
+---
+
+## 1. Фазы (каждая фаза = компилируемое дерево; отметки по мере выполнения)
+
+### Фаза A — самодостаточные спеки (domain → store → runtime)
+
+- [ ] **A1. domain.** `neko-domain/src/server.rs`: заменить `WarpNodeSpec` на `WgWarpSpec`/`MasqueWarpSpec`
+      (см. §0.3); `ServerSpec::{Wgx,Mu}` меняют полезную нагрузку; `warp_node()` → два аккуратных
+      ассессора (`wg_warp()`, `masque_warp()`) или один `warp_secrets()`; `sidecar_endpoint()` удалить.
+- [ ] **A2. runtime-компиляция.** `spec.rs`/`xray_wg.rs`: вход — спек узла (секреты изнутри), выход —
+      конфиг сайдкара на **заданном** AUX-порту (порт приходит параметром, не хранится).
+- [ ] **A3. store.** Новый единственный writer: `store::warp::insert_warp_node(group_id, spec) -> ServerId`
+      (обычный INSERT в `servers`, dedupe-ключ `warp:<transport>:<hash(public)>`). Удалить
+      `WarpRowRequest`/`WarpRowEnsure`/`ensure_row_for`/`find_row`/`repair_row`/`next_free_slot`/`warp_node_spec`.
+- [ ] **A4. Fold-миграция (schema 17).** SQL `0017_warp_label.sql`: `groups.warp_label`; гарантируем
+      строку группы `WARP` (kind=manual, warp_label=1), переносим `servers.group_id` всех WARP-строк.
+      Данные: **`WarpFold`** в neko-control bootstrap (идемпотентен, маркер в `app_state`): для каждой
+      строки `warp_profiles` читаем файл секретов → пишем самодостаточный `spec_json` в строку сервера
+      (создаём строку, если `server_id` NULL) → после успеха: `drop_warp_tables()` (store: `DROP TABLE
+      warp_profiles, warp_state`), TOS из `warp_state` → `app_state`, удалить файлы
+      `warp/account.json`, `warp/profiles/`. Файл отсутствует ⇒ строка мертва: удалить её, счётчик
+      неуспехов — в отчёт фолда (`app_state`), surfaced одним notice'ом.
+- [ ] **A5. Порты.** Удалить `WARP_SLOTS`/`warp_port_at` из `neko-domain/ports.rs`; сайдкар берёт порт
+      из общего AUX-пула (`neko-control` allocator, тот же, что у всех).
+- [ ] **A6. Гейты фазы A.** fmt/check×2/test; `verify-static.py` — только репоинт сломанных guard'ов
+      (полный репоинт — фаза E).
+
+### Фаза B — удаление актёра и сервисного словаря
+
+- [ ] **B1.** `RunningWarp` остаётся как «запустить/остановить один сайдкар по скомпилированному
+      конфигу» (фиксы §17 в силе). Удалить `WarpEngineHandle`/Actor/health-tick/snapshot-broadcast из
+      `neko-control/src/warp.rs`.
+- [ ] **B2.** `ensure_sidecar_for(&spec)` в app.rs: переписать на (компиляция из спека) + (резерв AUX
+      порта) + (`RunningWarp::start`) + реестр запущенных (pid-файлы, sweep при старте — уже есть).
+      Остановка — существующий teardown плана (прецедент zapret-exit).
+- [ ] **B3.** Удалить `WarpService::{up,down,toggle,test,profile_use,profile_remove,profile_list,
+      profile_test,ensure,ensure_rows,doctor,forget}` + `PrimarySwitch`-мостики; Primary-роль двигает
+      только обычный connect.
+- [ ] **B4.** `WarpService` сжимается до `WarpAcquire`: `status()` (число строк с меткой), `setup/tos`,
+      `acquire(register|import) -> ServerId` (пишет через A3), `forget` (удаляет строки помеченной
+      группы + TOS-состояние). Аппи-слой: `/v1/warp`, `/v1/warp/acquire`, `/v1/warp/setup`; остальные
+      WARP-пути удалить из `neko-api/src/{wire,client,server}.rs`.
+- [ ] **B5.** CLI `bins/nekotui/src/warp.rs`: `warp status|register|import|forget`; `warp up/down/toggle/
+      test/doctor/profiles` удалить (обычные команды серверов работают).
+
+### Фаза C — группа с меткой (TUI)
+
+- [ ] **C1.** `in_warp_group()` = предикат **метки** текущей группы (не имени `WARP_GROUP_NAME`); `a`
+      внутри — модалка `WarpAdd` (без изменений пайплайна, но завершение пишет `insert_warp_node`
+      прямо в текущую группу; `CatalogInvalidated` — обычный путь).
+- [ ] **C2.** Удалить из neko-tui всё `WarpSnapshot`-хозяйство: `Event::WarpStateChanged`,
+      `warp_verdict*`, probe-таблицу, `WarpMessage::*` (кроме notice'ов acquire), статус-строку
+      подсистемы (её заменяет обычная строка группы).
+- [ ] **C3.** `w` остаётся shortcut'ом: раскрыть/скрыть и перейти к группе с меткой. Пин к началу
+      обхода — по метке (существующее partition-логика в state.rs, предикат меняется).
+- [ ] **C4.** `d`/`y`/`Enter`/`+`/`shift+n`/`L`/`S`/`p` — обычные пути, ноль WARP-веток (существующие
+      тесты §15 остаются, репоинт имени предиката).
+
+### Фаза D — документация и инварианты
+
+- [ ] **D1. ADR-0117** «WARP — метка на обычной группе; узлы самодостаточны» — supersede `ADR-0112`,
+      `ADR-0113`, `ADR-0115`, `ADR-0116` (частично: модалка `a` и TOS остаются).
+- [ ] **D2.** Supersede-указатели в 0112/0113/0115/0116; `ADR-0114` (счётчик обхода) не задет.
+- [ ] **D3. `verify-static.py`:** полный репоинт WARP-guard'ов: утверждения наличия
+      `WarpNodeSpec`/`profile_id`/`WARP_SLOTS`/`row_request`/`ensure_row_for`/`0016`-колонок →
+      утверждения новой модели (`WgWarpSpec`, `warp_label`, `drop_warp_tables`, отсутствие
+      `WarpEngineHandle`, отсутствие `/v1/warp/up` и т.д.). Guard `ADR-0116` (W-окно удалено) сохраняется.
+- [ ] **D4.** `README.md` WARP-раздел: данные в БД, бэкап обычный, cold-start-примечание остаётся.
+- [ ] **D5.** `CHANGELOG.md` «Unreleased — iteration 39»; отчёт `docs/iteration_reports/nekotui-rs-iteration-39-report.md`.
+
+### Фаза E — финальные ворота
+
+- [ ] **E1.** fmt / check×2 / test (обе конфигурации) / verify-static — зелёные, разделяя средовые
+      отказы (`/bin/ps` в песочнице).
+- [ ] **E2.** `just run-package` на **копии** прод-БД: фолд старой установки (профили→строки), модалка
+      `a`, connect WGx/Mu, удаление строк. Прод-БД не трогать без явного подтверждения мейнтейнера.
+- [ ] **E3.** Архив поставки + hygiene `check_archive_hygiene`.
+
+---
+
+## 2. Риски и решения
+
+| Риск | Решение |
+|---|---|
+| Файл секретов отсутствует при фолде ⇒ секреты невосстановимы | строка удаляется, счётчик — в отчёт фолда; ни один pathway не читает файлы после фолда |
+| `usque`/xray требуют секреты в файлах конфига | компиляция (`spec.rs`) пишет временный 0600-конфиг из спека в run-dir сайдкара — то же, что сейчас, только источник секрета другой |
+| Общий AUX-пул короче блока WARP (16 слотов) | число одновременных сайдкаров = число подключённых узлов, обычно 1–3; пул 2081..2095 достаточен; коллизии решаются аллокатором, а не спец-блоком |
+| Clippy RED (≈386, известный долг) | не ухудшать; A/B по изменённым файлам |
+| verify-static guard'ы ADR-0112/0113/0115 ссылаются на удаляемые символы | фаза D3: репоинт, не удаление (конвенция репозитория) |
+| Серariance-совместимость спеков | внутренне-тегированный serde: **структурные** варианты только (инвариант); round-trip тест на wire-типе |
+
+## 3. Прогресс (дописывается по мере работы)
+
+- **2026-10-08:** итерация открыта; воркинг-дока написана; фаза A не начата.
