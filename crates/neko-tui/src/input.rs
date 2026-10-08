@@ -92,15 +92,21 @@ pub fn map_key(mut k: KeyEvent, modal_active: bool) -> Option<Action> {
         // two subsystems the header shows at once, so one key cannot mean both. The Russian layout's
         // `'Я'` maps to `'Z'` in `normalize_russian_layout`, so the key survives a layout switch.
         KeyCode::Char('Z') => Some(Action::Dns),
-        // `w` toggles the emergency channel and `W` opens its window, beside `z`/`Z` for the same
-        // reason: they are the four subsystem keys the header draws side by side. The Russian
-        // layout's `ц`/`Ц` reach them through `normalize_russian_layout`.
+        // `w` shows the WARP group and `W` opens its window, beside `z`/`Z` for the same reason:
+        // they are the four subsystem keys the header draws side by side. The Russian layout's
+        // `ц`/`Ц` reach them through `normalize_russian_layout`.
+        //
+        // `w` used to toggle the emergency channel, and the meaning moved rather than the key
+        // (`ADR-0104`): reaching the channel is what the group is *for*, so it sits on `Enter`
+        // inside the view, where the profile it acts on is the one under the cursor. A key that
+        // reveals a group and a key that starts a tunnel cannot be the same key, because the
+        // second is only meaningful once the first has been pressed.
         //
         // Gated with the subsystem (`ADR-0084`): both arms name `Action` variants that do not exist
         // in a default build, and a mapping to an action nothing handles would be a key the footer
         // does not list but the reducer would still receive.
         #[cfg(feature = "warp")]
-        KeyCode::Char('w') => Some(Action::WarpToggle),
+        KeyCode::Char('w') => Some(Action::WarpGroup),
         #[cfg(feature = "warp")]
         KeyCode::Char('W') => Some(Action::WarpWindow),
         KeyCode::Char('d') => Some(Action::Service),
@@ -268,19 +274,19 @@ mod tests {
     #[test]
     fn the_warp_keys_are_in_both_layouts_and_in_the_registry() {
         // The physical key is the same in the Russian layout (`ц`/`Ц`), which is the property the
-        // other subsystem keys also hold; a user with that layout must be able to reach the
-        // emergency channel without switching layout.
+        // other subsystem keys also hold; a user with that layout must be able to reach the WARP
+        // group without switching layout.
         let lower = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE);
-        assert_eq!(map_key(lower, false), Some(Action::WarpToggle));
+        assert_eq!(map_key(lower, false), Some(Action::WarpGroup));
         let upper = KeyEvent::new(KeyCode::Char('W'), KeyModifiers::SHIFT);
         assert_eq!(map_key(upper, false), Some(Action::WarpWindow));
         let russian_lower = KeyEvent::new(KeyCode::Char('ц'), KeyModifiers::NONE);
-        assert_eq!(map_key(russian_lower, false), Some(Action::WarpToggle));
+        assert_eq!(map_key(russian_lower, false), Some(Action::WarpGroup));
         let russian_upper = KeyEvent::new(KeyCode::Char('Ц'), KeyModifiers::SHIFT);
         assert_eq!(map_key(russian_upper, false), Some(Action::WarpWindow));
 
         // And both are in the one registry the footer and `?` read.
-        for (key, action) in [("w", Action::WarpToggle), ("W", Action::WarpWindow)] {
+        for (key, action) in [("w", Action::WarpGroup), ("W", Action::WarpWindow)] {
             let binding = crate::action::bindings()
                 .find(|binding| binding.key == key)
                 .unwrap_or_else(|| panic!("{key} is not in the binding registry"));

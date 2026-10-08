@@ -4,6 +4,10 @@ use crate::{
     state::{FlashSeverity, FocusPanel, GraphMode, UiState, ZapretControl},
     table, theme, traffic,
 };
+// The WARP control's own state enum, imported separately because an attribute on a nested
+// `use`-tree item is not accepted by rustc (`ADR-0084`).
+#[cfg(feature = "warp")]
+use crate::state::WarpControl;
 use neko_domain::{OperationKind, OperationState};
 use ratatui::{
     Frame,
@@ -59,7 +63,9 @@ fn render_server_panel(frame: &mut Frame, state: &mut UiState, area: Rect) {
         chunks[0],
     );
 
-    let group_text = if state.zapret_view {
+    let group_text = if let Some(text) = warp_group_text(state) {
+        text
+    } else if state.zapret_view {
         zapret_group_text(state)
     } else {
         state
@@ -103,7 +109,7 @@ fn render_server_panel(frame: &mut Frame, state: &mut UiState, area: Rect) {
         Paragraph::new(group_bar_line(
             chunks[1].width,
             group_text,
-            !state.zapret_view && state.current_subscription().is_some(),
+            !state.zapret_view && !state.warp_view && state.current_subscription().is_some(),
         ))
         .style(Style::default().bg(theme::MANTLE).fg(theme::TEXT)),
         chunks[1],
@@ -127,7 +133,12 @@ fn render_server_panel(frame: &mut Frame, state: &mut UiState, area: Rect) {
         chunks[2],
     );
 
-    let (table_widget, formatted) = if state.zapret_view {
+    // The three tables are mutually exclusive and each helper answers `None` outside its own view,
+    // which is what lets this stay a plain chain: the WARP half is `cfg`-paired rather than `cfg`-ed
+    // here, so the default build compiles the same expression (`ADR-0084`).
+    let (table_widget, formatted) = if let Some(warp) = table::warp_table(state, chunks[3]) {
+        warp
+    } else if state.zapret_view {
         table::zapret_table(state, chunks[3])
     } else {
         table::server_table(state, chunks[3])
@@ -174,6 +185,59 @@ fn zapret_group_text(state: &UiState) -> String {
         profile,
         zapret_engine_label(&state.zapret),
     )
+}
+
+/// The group bar's text while the virtual `WARP` group is current (`ADR-0104`), or nothing.
+///
+/// An `Option` rather than a plain `String` so the caller can chain it ahead of the `Zapret` and
+/// server cases without a `cfg` of its own: the pair of functions below is the `cfg`, and the default
+/// build's half answers `None` for every state — which is every state it can be in, because the flag
+/// it tests is only ever set by a key that build does not have (`ADR-0084`).
+///
+/// The counts are the profile total and the chosen profile, because that is what the table below is
+/// showing: the bar must not count the real groups while the table is listing profiles.
+#[cfg(feature = "warp")]
+fn warp_group_text(state: &UiState) -> Option<String> {
+    state.warp_view.then(|| {
+        let active = state
+            .warp
+            .active_profile_id
+            .as_deref()
+            .and_then(|id| state.warp_profiles().iter().find(|p| p.id == id))
+            .map_or("-", |profile| profile.name.as_str());
+        format!(
+            " G:WARP  {} prof · active: {} · w to hide ",
+            state.warp_profiles().len(),
+            active,
+        )
+    })
+}
+
+#[cfg(not(feature = "warp"))]
+fn warp_group_text(_state: &UiState) -> Option<String> {
+    None
+}
+
+/// The header's counting subject while the `WARP` view is current (`ADR-0104`), or nothing.
+///
+/// `(visible_start, total, subject, unit)`, the same tuple the other two branches produce, so the
+/// title, the counter and its unit stay one decision. `cfg`-paired with [`warp_group_text`] and for
+/// the same reason.
+#[cfg(feature = "warp")]
+fn warp_header_subject(state: &UiState) -> Option<(usize, usize, &'static str, &'static str)> {
+    state.warp_view.then(|| {
+        (
+            state.warp_cursor_pos().map_or(0, |position| position + 1),
+            state.warp_profiles().len(),
+            "WARP Profiles",
+            "prof",
+        )
+    })
+}
+
+#[cfg(not(feature = "warp"))]
+fn warp_header_subject(_state: &UiState) -> Option<(usize, usize, &'static str, &'static str)> {
+    None
 }
 
 /// The engine's own status, named for the bar.
@@ -235,6 +299,15 @@ enum ControlKind {
     /// availability, whether anything is steering); there is no such derivation here, so a second
     /// enum would be a second name for one value — the drift the codebase avoids elsewhere.
     Dns(neko_domain::DnsState),
+    /// The WARP virtual-group control (`ADR-0104`). A toggle in every respect except colour, and it
+    /// carries its own state for the same reason [`Self::Zapret`] does: "the group is shown" and "the
+    /// emergency channel is up" are different facts, and only the second one is about traffic.
+    ///
+    /// Gated with the subsystem (`ADR-0084`). The variant has to carry the `cfg` rather than the whole
+    /// enum: a private enum's unconstructed variant is a `dead_code` warning, and the default build
+    /// cannot construct this one.
+    #[cfg(feature = "warp")]
+    Warp(WarpControl),
 }
 
 impl HeaderMode {
@@ -271,6 +344,17 @@ impl HeaderMode {
                 neko_domain::DnsState::On => (theme::PURPLE, theme::PURPLE),
                 neko_domain::DnsState::Degraded => (theme::YELLOW, theme::YELLOW),
             },
+            // The WARP control decides its own colour for the reason the zapret one does: the group
+            // being shown is a fact about the view, not a way of serving the current proxy mode.
+            // `Shown` is blue like an armed tier — the catalogue is on screen and waiting — and `Up`
+            // is the lit purple, which is only ever reached once the probe has said `on|plus`
+            // (rule §22.18), so a tunnel that carries nothing cannot paint itself as working.
+            #[cfg(feature = "warp")]
+            ControlKind::Warp(control) => match control {
+                WarpControl::Hidden => (theme::HEADER_MUTED, theme::HEADER_TEXT),
+                WarpControl::Shown => (theme::BLUE, theme::BLUE),
+                WarpControl::Up => (theme::PURPLE, theme::PURPLE),
+            },
             ControlKind::Toggle | ControlKind::Status if active => {
                 let accent = self.active_accent(kind);
                 (accent, accent)
@@ -296,6 +380,10 @@ impl HeaderMode {
             // Likewise unreachable, and purple for the same reason one level over: it is the resolver's
             // "on" colour, which is the only state in which this control is ever `active`.
             (_, ControlKind::Dns(_)) => theme::PURPLE,
+            // Unreachable for the same reason as the two above — `control_style` answers this kind
+            // first — and purple because that is the colour of the channel actually carrying traffic.
+            #[cfg(feature = "warp")]
+            (_, ControlKind::Warp(_)) => theme::PURPLE,
             (false, _) => self.accent,
         }
     }
@@ -432,9 +520,14 @@ fn runtime_buttons(
 }
 
 fn header_line(width: u16, state: &UiState) -> (Line<'static>, Color) {
-    // Which table the header is counting: the `Zapret` view's strategies, or the server projection.
-    // One branch so the title, the counter and its unit can never disagree with the table below.
-    let (visible_start, total, subject, unit) = if state.zapret_view {
+    // Which table the header is counting: whichever virtual group is current, or the server
+    // projection. One branch so the title, the counter and its unit can never disagree with the
+    // table below. The WARP half comes first because the two views are mutually exclusive and
+    // `warp_header_subject` answers `None` outside its own view — which is also what keeps this
+    // branch free of `cfg` (`ADR-0084`).
+    let (visible_start, total, subject, unit) = if let Some(warp) = warp_header_subject(state) {
+        warp
+    } else if state.zapret_view {
         (
             state.zapret_cursor_pos().map_or(0, |position| position + 1),
             state.zapret_strategies().len(),
@@ -507,6 +600,36 @@ fn header_line(width: u16, state: &UiState) -> (Line<'static>, Color) {
         state.service.installed,
         state.mode,
     );
+    // The `warp` control sits directly after `zapret` (`ADR-0104`), which is where the user asked for
+    // it: the two are the virtual groups, and the header then reads as the subsystems in walk order.
+    //
+    // It is inserted by **finding** `zapret` rather than at a fixed index, so a future reorder of the
+    // row cannot silently move it — the position of a button is not something a later edit should be
+    // able to break from three files away.
+    //
+    // Inserted here rather than inside `runtime_buttons` because the whole subsystem is `cfg`-gated
+    // (`ADR-0084`) and an attribute on a `vec!` element is not something rustc accepts. The binding is
+    // **shadowed** rather than declared `mut`, because in a default build the block below does not
+    // exist and a `mut` that nothing mutates is a warning.
+    #[cfg(feature = "warp")]
+    let runtime_buttons = {
+        let mut buttons = runtime_buttons;
+        let control = state.warp_control();
+        let at = buttons
+            .iter()
+            .position(|(key, ..)| *key == "z")
+            .map_or(buttons.len(), |index| index + 1);
+        buttons.insert(
+            at,
+            (
+                "w",
+                "Warp".to_owned(),
+                control.is_shown(),
+                ControlKind::Warp(control),
+            ),
+        );
+        buttons
+    };
     let mut right = String::new();
     for (key, label, _, _) in &runtime_buttons {
         right.push('┤');
@@ -1449,5 +1572,120 @@ mod zapret_group_bar_tests {
             ..running(ZapretEngineStatus::Running)
         };
         assert_eq!(zapret_engine_label(&degraded), "degraded");
+    }
+}
+
+/// The `WARP` group's bar text, its header counter and its button (`ADR-0104`).
+///
+/// Gated with the feature the group is behind (`ADR-0084`): without it these functions answer `None`
+/// for every state, which is a fact about the default build rather than about the group.
+#[cfg(all(test, feature = "warp"))]
+mod warp_group_render_tests {
+    use super::{ControlKind, HeaderMode, warp_group_text, warp_header_subject};
+    use crate::state::{WarpControl, test_state, test_warp_snapshot};
+    use crate::theme;
+
+    /// A state with the group open on a two-row catalogue, the second row chosen.
+    fn open() -> crate::state::UiState {
+        let mut state = test_state();
+        state.set_warp(test_warp_snapshot(&[("a", "one"), ("b", "two")]));
+        state.warp_group_shown = true;
+        state.warp_view = true;
+        state.warp_cursor = Some("a".to_owned());
+        state
+    }
+
+    /// The bar counts the **profiles**, and names the chosen one. Counting the real groups here would
+    /// put a number next to a table that is not showing them — the class of disagreement the bar
+    /// exists to prevent.
+    #[test]
+    fn the_group_bar_counts_profiles_and_names_the_active_one() {
+        let mut state = open();
+        assert_eq!(
+            warp_group_text(&state).as_deref(),
+            Some(" G:WARP  2 prof · active: one · w to hide ")
+        );
+
+        // With nothing chosen the name falls back to a dash rather than to the first row: the active
+        // profile is what `Enter` would start, and a bar that named a row the engine would not start
+        // would be naming the wrong thing.
+        state.warp.active_profile_id = None;
+        assert_eq!(
+            warp_group_text(&state).as_deref(),
+            Some(" G:WARP  2 prof · active: - · w to hide ")
+        );
+    }
+
+    /// No text when the view is closed, which is what lets the caller chain this ahead of the
+    /// `Zapret` and server cases without a `cfg` of its own.
+    #[test]
+    fn a_closed_group_has_no_bar_text() {
+        let mut state = open();
+        state.warp_view = false;
+        assert_eq!(warp_group_text(&state), None);
+    }
+
+    /// The header's subject is the profile table's, and the counter is the **row the cursor is on**,
+    /// one-based, exactly as the other two branches report it — so the title, the counter and the unit
+    /// remain one decision.
+    #[test]
+    fn the_header_counts_the_profiles_and_the_cursor_row() {
+        let mut state = open();
+        assert_eq!(
+            warp_header_subject(&state),
+            Some((1, 2, "WARP Profiles", "prof"))
+        );
+        state.warp_cursor = Some("b".to_owned());
+        assert_eq!(
+            warp_header_subject(&state),
+            Some((2, 2, "WARP Profiles", "prof"))
+        );
+        // A cursor that names nothing reports row 0 rather than row 1: "no row" is not "the first row".
+        state.warp_cursor = Some("gone".to_owned());
+        assert_eq!(
+            warp_header_subject(&state),
+            Some((0, 2, "WARP Profiles", "prof"))
+        );
+    }
+
+    /// The button has three states and each takes a different colour, because the colour is the whole
+    /// of what a one-letter control can say: absent, present-but-idle, and carrying traffic.
+    ///
+    /// `Hidden` keeps the **ordinary inactive pair**, the same one an off zapret tier and an off
+    /// resolver use — so what is asserted is that it is not the lit pair and not either of the two
+    /// live ones. The `Hidden` state is never actually drawn (the header inserts the button only while
+    /// the group is present), so the point is that the exhaustive match has an answer for it rather
+    /// than an accident of which arm happens to come first.
+    #[test]
+    fn the_button_is_muted_while_hidden_blue_while_shown_and_purple_while_up() {
+        // The neutral mode is the one where the controls fall back to their own defaults, which is
+        // where a per-kind colour is observable at all: an owned mode paints its accent over the top.
+        let mode = HeaderMode {
+            marker: "·",
+            label: "Idle",
+            accent: theme::BLUE,
+            surface: theme::MANTLE,
+            neutral: true,
+        };
+        let style = |control| mode.control_style(ControlKind::Warp(control), false);
+        let hidden = style(WarpControl::Hidden);
+        let shown = style(WarpControl::Shown);
+        let up = style(WarpControl::Up);
+        assert_eq!(hidden, (theme::HEADER_MUTED, theme::HEADER_TEXT));
+        assert_ne!(
+            hidden, shown,
+            "a hidden group must not look like a shown one"
+        );
+        assert_ne!(
+            shown, up,
+            "and a running tunnel must not look like an idle one"
+        );
+        assert_ne!(hidden, up);
+        assert_eq!(
+            shown,
+            (theme::BLUE, theme::BLUE),
+            "the catalogue is on screen"
+        );
+        assert_eq!(up, (theme::PURPLE, theme::PURPLE), "and the tunnel carries");
     }
 }

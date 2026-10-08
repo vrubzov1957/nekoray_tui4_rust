@@ -22,8 +22,8 @@
 //! No network: the scripted engine answers probes without one.
 //!
 //! Compiled only with the subsystem it exercises: `ADR-0084` puts `neko_control::warp` behind the
-//! `warp` feature, which is off by default, so this file is `cfg`-ed out of an ordinary
-//! `cargo test`.
+//! `warp` feature, which `ADR-0105` turned **on** by default — so an ordinary `cargo test` compiles
+//! this file, and flipping the eight defaults back to `[]` `cfg`s it out again.
 
 #![cfg(feature = "warp")]
 

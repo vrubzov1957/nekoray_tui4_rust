@@ -1,0 +1,101 @@
+# ADR-0104 — the `WARP` group is revealed by `w`, and the emergency channel moves to `Enter`
+
+**Status:** Accepted
+**Date:** 2026-10-09
+**Introduced by:** iteration 36. The user asked for the `WARP` group to be reachable the way the `Zapret`
+group is, for "obtain a tunnel" and "connect to a tunnel" to be two separate actions, and — explicitly — for
+the meaning of `w` to change: «смена смысла `w` (сейчас `WarpToggle`, а мы хотим «показать/включить
+группу»)».
+**Rules invoked:** `ADR-0084` (the subsystem is behind a default-off feature), `ADR-0100` (the catalogue is a
+virtual group), handbook §7.3 (the `w` algorithm: write-ahead `previous_primary`, return Primary then stop the
+sidecar), §11.4 (Cloudflare's terms are accepted explicitly, never by default), §14.1 (the key table),
+§22.14 (the Primary moves only through `PrimarySwitch`), §22.16 (a down that cannot restore the Primary leaves
+the sidecar running).
+**Amends:** `ADR-0100` decision 1 (the group is no longer "present unconditionally") and decision 7 (the TUI
+now reaches the catalogue).
+
+---
+
+## Context
+
+Iteration 35 built the WARP subsystem and its catalogue, and left the interface at the state the previous
+report described: `w` was `Action::WarpToggle`, the emergency channel's on/off switch, and it revealed
+nothing. The catalogue — `warp_profiles`, one `0600` file per row, `WarpProfileSummary` with its own verdict —
+was reachable only from `nekotui warp profile …`. A user with three profiles had no way to see them, choose
+one, or connect to it.
+
+Three facts forced the shape of the answer:
+
+* **The `Zapret` group already solved this** (`ADR-0036`): a virtual entry derived in the navigation order, a
+  TUI-local `*_view` flag, no `GroupId`, no write to `groups`, and `status.current_group_id` untouched so
+  that leaving costs no round trip. The WARP analogue should be that, not a new mechanism.
+* **The profile catalogue is not the runtime row.** `warp_profiles` is a table; the thing Primary/AUX/TUN
+  dial is one hidden `servers` row in `GroupKind::Warp` (`ADR-0080`, `ADR-0100` decision 4). "Obtain a
+  profile" and "connect to a profile" are therefore genuinely two operations over two different objects, and
+  the interface has to keep them apart or it will be lying about which one a key did.
+* **`w` was already taken.** It was the channel's on/off, and the channel is what the group exists to reach.
+
+## Decision
+
+1. **`w` reveals the group.** `Action::WarpToggle` is renamed `Action::WarpGroup` and its meaning moves from
+   "start or stop the emergency channel" to "show the `WARP` group and open it; pressed again, hide it". It is
+   not a new key — the key is the same and the subject changed, which is why this is an amendment to
+   `ADR-0100` rather than a new key outside §14.1.
+2. **The group is revealed, not unconditional.** `ADR-0100` decision 1 said `GroupRef::Warp` is "present
+   unconditionally". It is not: presence is the TUI-local `warp_group_shown`, set by `w` and cleared by the
+   second `w`. This is the one place the WARP group deliberately differs from `Zapret`, whose presence is a
+   *derived* predicate over the plane's liveness — a plane is a fact the TUI can read, whereas "the user wants
+   this group in the bar" is not.
+3. **The order is `[Zapret?, Warp?] + groups`.** Each virtual entry is present only when its own predicate
+   says so, and both are derived, so `group_ref_at` and `group_ref_position` stay inverses. The WARP entry is
+   **second**, so a plane that stops shifts it by one rather than making it jump a place.
+4. **`Enter` inside the group connects the profile under the cursor.** This is the key that carries over
+   unchanged from a server row rather than being re-pointed, and that is the difference between this view and
+   the `Zapret` one: a WARP profile **can** be the Primary (that is the whole point of the group), whereas a
+   zapret strategy can never be (`ADR-0042` decision 1, which is why `Enter` had to be refused there).
+   Connecting is two calls when the cursor is not on the chosen profile — `profile_use`, then `toggle` — and
+   the pair is taken only on the path where the tunnel is up on a *different* profile, where the honest
+   sequence really is down (§22.16) and then up. The channel's own §7.3 algorithm is unchanged and is still
+   `WarpService::toggle`; this decision moves the key, not the algorithm.
+5. **`a` opens one add modal**, and the modal's first question is *where the profile comes from*: generate a
+   new device here, or import a `wg-quick`/`AmneziaWG` `.conf`. It carries the transport selector for the
+   generate arm, the path for the import arm, and — because §11.4 makes the acceptance the user's — a
+   **terms checkbox that starts unticked**. `Ctrl+Enter`/`F2` creates; plain `Enter` moves between the four
+   fields, because a modal with four fields is one where `Enter` is the key that moves on.
+6. **A note at the top of the modal, before the fields.** Cloudflare's registration endpoint is blocked by
+   many providers — measured in iteration 35, and the reason `--via` exists on the CLI — so the modal says so
+   and names the two things that make it work: an egress that can reach `api.devices.cloudflare.com`, and TUN.
+   It is the answer to the question the user is about to have, which is why it precedes the fields rather than
+   following them.
+7. **The terms gate is in `AppService`, and nowhere else on that path.** `warp_profile_add_generated` takes
+   `accept_tos` and refuses with `WarpTosRequired` before anything leaves the machine. The CLI keeps its own
+   `require_tos` because it calls `WarpService` directly, one layer below. A client that defaulted the flag to
+   `true` would be this code accepting Cloudflare's terms on the user's behalf.
+8. **Obtaining does not connect.** A profile added through the modal is placed under the cursor and is
+   **not** made active: the second action is `Enter` on the row. Auto-activating would replace whichever
+   profile was already chosen, which is a decision the user did not make.
+9. **Routing by active group.** Inside the view, `a`/`i`/`d`/`t`/`Enter`/`+`/`shift+<n>` act on the profile;
+   the keys that genuinely act on a server row (`e`, `l`, `s`, `u`, `x`) are refused out loud, as they are in
+   the `Zapret` view. `t` sweeps the **active** profile only — iteration 35's contract — and says so rather
+   than testing the wrong one.
+10. **`W` is unchanged.** The window still opens on the doctor report.
+
+## Consequences
+
+* `ADR-0100` decision 1's "present unconditionally" is superseded by decision 2 above. The rest of `ADR-0100`
+  — the table, the `0600` files, the hidden `GroupKind::Warp` row, the legacy materialisation, the error
+  codes — stands unchanged.
+* `ADR-0100` decision 7's last sentence ("the TUI's dedicated profile view is likewise outstanding") is now
+  discharged: the view exists, and the HTTP surface it needed (`GET/POST /v1/warp/profiles`,
+  `DELETE /v1/warp/profiles/{id}`, `POST …/{id}/use`, `POST …/{id}/test`) was added with it.
+* The `warp` feature's key rows change: `w` is labelled "warp profiles" rather than "WARP", because the label
+  now names what the key reveals. The footer and `?` read one registry, so they cannot disagree.
+* `warp_group_shown` is deliberately **ungated** even though only the gated code ever sets it. That keeps
+  `group_count`/`group_ref_at`/`group_ref_position`/`current_group_ref` free of `#[cfg]`, and the cost is one
+  `bool` that is always `false` in a default build — where `GroupRef::Warp` is unreachable rather than absent.
+* A profile removed outside this interface leaves the cursor naming an id that is gone, so
+  `reconcile_warp_cursor` re-places it. A cursor that points at nothing while rows are on screen reads as a
+  broken group rather than as a stale pointer.
+* The `d` key gains a confirmation modal. The backend already refuses the active profile and the legacy
+  `account.json` one, but a third case exists that nothing else would catch: a secrets file is deleted with
+  the row, and adding the profile back registers a **new** key.

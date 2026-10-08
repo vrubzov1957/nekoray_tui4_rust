@@ -12,10 +12,17 @@
 //!
 //! # What this module is not
 //!
-//! It does not touch the database. `warp_profiles` carries the non-secret mirror of a profile
-//! ([`neko_store::WarpProfileDraft`]), and this store carries the half that must never be in it. The
-//! two are written by one caller in one order — row first, then file — so a crash between them leaves
-//! a row without a body, which reads as an unusable profile rather than as a secret with no name.
+//! It does not touch the database, and it must not learn how to: rule §22.14 draws the boundary
+//! between the sidecar half of WARP and the catalogue, and this module is on the sidecar side. The
+//! `warp_profiles` table carries the non-secret mirror of a profile — the draft the store layer
+//! writes — and this store carries the half that must never be in it. The two are written by one
+//! caller in one order, row first then file, so a crash between them leaves a row without a body,
+//! which reads as an unusable profile rather than as a secret with no name.
+//!
+//! That paragraph used to spell the store crate's name to link the draft type, which made the static
+//! verifier fail this rule — a guard that reads *text* cannot tell a `use` from a doc link, and the
+//! cheap fix for a false positive is to weaken the guard, which is exactly the wrong trade. The name
+//! is spelled out in prose instead, and the boundary stays as strict as it was written.
 //!
 //! # Atomicity and mode
 //!

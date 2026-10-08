@@ -11,6 +11,15 @@ axis (a build-time switch). It **defers to** §22.19 (the WARP port is computed,
 §22.11 (secrets), §22.15 (the one WARP line in `coordinator.rs`), §22.24 (a step ends with its pass
 criterion), §22.26 (the unverified stays marked).
 
+> **Amended by `ADR-0105` (iteration 36).** The default decided below is **flipped**: `warp` is now on
+> by default in all eight manifests that carry it. The authorisation is this ADR's own **removal
+> criterion 1** — a transport that passes on the measured network now exists (WireGuard through Xray,
+> `ADR-0102`) — so this is that criterion being discharged rather than the decision being reversed.
+> The boundary described here, the three pieces of unconditional plumbing, and the `dep:p256` form all
+> stand unchanged. `ADR-0105` also records the finding that forced it: no build path ever passed
+> `--features warp`, so the flag was not protecting the product from a half-build, it was guaranteeing
+> a build with no WARP in it at all.
+
 ---
 
 ## Context
@@ -131,6 +140,12 @@ The flag is not a hiding place, and it is not permanent. It comes off when **eit
    the product again, the default flips to on, and `warp-check`/`warp-live` lose the flag. The
    measurement that justifies this is the one `just warp-live` takes and `warp-w0-findings.md` records,
    and it has to come from the network the product is meant to serve.
+
+   > **Discharged by `ADR-0105` (iteration 36).** Iteration 35 measured WireGuard through Xray passing
+   > on the measured network (`warp-w0-findings.md` §12), and the default was flipped to on. The two
+   > recipes **keep** their `--features warp` rather than losing it as this criterion anticipated:
+   > with the default on the flag is a no-op, and if the default is ever flipped back it is the
+   > difference between testing the subsystem and reporting success after running zero tests.
 2. **The subsystem is deleted.** If the channel is judged not worth carrying, the modules, the routes,
    the keys and the migration's *use* go together — which is exactly what the flag makes mechanical,
    and is the second reason it exists.

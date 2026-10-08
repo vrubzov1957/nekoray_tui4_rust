@@ -1814,18 +1814,48 @@ def check_dns_subsystem() -> None:
         ),
         (
             "WARP is reachable from the shell and the keys (handbook §5 W-4, §13.5)",
-            # The surface the handbook names: a `nekotui warp` subcommand, the eight API routes, the
+            # The surface the handbook names: a `nekotui warp` subcommand, the API routes, the
             # `w`/`W` keys in one registry, and the `Event` that repaints them. Asserted as text
             # because a route that exists only in the client is a `404` that reads like a missing
             # feature rather than a bug.
+            #
+            # `w` was repointed from `WarpToggle` to `WarpGroup` in iteration 36 (`ADR-0104`): the
+            # key now reveals the virtual group, and the emergency channel moved to `Enter` inside
+            # it. The profile routes are pinned here too, because the group is useless without a
+            # way to list, add, select and remove the profiles it shows.
             (ROOT / "bins/nekotui/src/warp.rs").exists()
             and "WARP_STATUS_PATH" in read("crates/neko-api/src/wire.rs")
             and "WARP_TOGGLE_PATH" in read("crates/neko-api/src/server.rs")
             and "pub async fn warp_toggle" in read("crates/neko-api/src/client.rs")
-            and "KeyCode::Char('w') => Some(Action::WarpToggle)" in read("crates/neko-tui/src/input.rs")
+            and "WARP_PROFILES_PATH" in read("crates/neko-api/src/wire.rs")
+            and "WARP_PROFILE_USE_PATH" in read("crates/neko-api/src/wire.rs")
+            and "pub async fn warp_profile_use" in read("crates/neko-api/src/client.rs")
+            and "pub async fn warp_profile_add_generated"
+            in read("crates/neko-control/src/app.rs")
+            and "KeyCode::Char('w') => Some(Action::WarpGroup)" in read("crates/neko-tui/src/input.rs")
             and "KeyCode::Char('W') => Some(Action::WarpWindow)" in read("crates/neko-tui/src/input.rs")
             and "Event::WarpStateChanged { snapshot }" in read("crates/neko-tui/src/app.rs")
             and "EMBEDDED_PACK" in read("crates/neko-control/src/zapret.rs"),
+        ),
+        (
+            "the WARP group is revealed by `w` and the two ADRs say so (ADR-0104, ADR-0100)",
+            # `w` changed meaning in iteration 36, and the change is the kind that goes wrong silently:
+            # the key keeps working, it just does something else, and the ADR that described the old
+            # meaning goes on reading as current. So three things are asserted together — the new ADR
+            # exists and is Accepted, the old one carries a pointer to it at the decision that was
+            # amended, and the registry row names the group rather than the channel. `ADR-0100`
+            # decision 1 said "present unconditionally", which is the sentence the amendment corrects;
+            # asserting the pointer rather than the sentence is what keeps the record honest without
+            # freezing its wording.
+            (ROOT / "docs/adr/ADR-0104-the-warp-group-is-revealed-by-w-and-the-emergency-channel-moves-to-enter.md").is_file()
+            and "**Status:** Accepted"
+            in read("docs/adr/ADR-0104-the-warp-group-is-revealed-by-w-and-the-emergency-channel-moves-to-enter.md")
+            and "Amended by `ADR-0104`"
+            in read("docs/adr/ADR-0100-the-warp-catalogue-is-a-virtual-group-over-warp-profiles.md")
+            and "Discharged by `ADR-0104`"
+            in read("docs/adr/ADR-0100-the-warp-catalogue-is-a-virtual-group-over-warp-profiles.md")
+            and "Action::WarpGroup" in read("crates/neko-tui/src/action.rs")
+            and "warp_group_shown" in read("crates/neko-tui/src/state.rs"),
         ),
         (
             "the setup recipe installs both zapret engines, not only the flowseal-1 corpus",
@@ -1850,20 +1880,30 @@ def check_dns_subsystem() -> None:
             and "does **not** install the pack" not in read("packaging/zapret-pack/README.md"),
         ),
         (
-            "the WARP subsystem is behind a `warp` feature that is off by default (ADR-0084)",
-            # The subsystem is finished and tested, but the live measurement in
-            # `docs/architecture/warp-w0-findings.md` §11 showed the tunnel cannot bypass a DPI block
-            # whose egress is itself blocked, so it is not part of a default build's surface.
+            "the WARP subsystem is behind a `warp` feature that is on by default (ADR-0105)",
+            # `ADR-0105` flips the default `ADR-0084` set, and it does so by discharging that ADR's
+            # own removal criterion 1: the WireGuard-through-Xray transport now passes on the measured
+            # network (`docs/architecture/warp-w0-findings.md` §12), so the channel has a job again
+            # and hiding it from every build stopped being the honest representation of what is known.
             #
-            # Asserted as three facts that have to hold together. Every crate that carries the
-            # subsystem declares the feature **and** leaves it off: `default = []` is what makes "off"
-            # a property of the build rather than of the invocation, so a release that forgot
-            # `--features warp` gets a build without the subsystem rather than one with half of it.
-            # The forwarding chain has to reach every crate, because a feature that enables nothing is
-            # indistinguishable from one that was never declared. And the module declarations are
-            # gated, because that is the difference between hiding the surface and hiding the name.
+            # Asserted as four facts that have to hold together. Every crate that carries the
+            # subsystem declares the feature **and** turns it on in `default`, because that is what
+            # makes "on" a property of the build rather than of the invocation: the product reaches
+            # WARP from `cargo run`, `just dev` and `just package` alike, with no recipe carrying a
+            # flag. The **turn-it-off instruction** has to be in the manifest itself, because the
+            # switch is meant to be a one-line edit by whoever decides to flip it back, and an
+            # instruction that lives only in an ADR is an instruction nobody finds — note that the
+            # quoted `default = []` is text in a comment, so a manifest whose real default was
+            # reverted would still contain it, which is why the first clause is asserted separately
+            # rather than inferred from this one. The forwarding chain has to reach every crate,
+            # because a feature that enables nothing is indistinguishable from one that was never
+            # declared. And the module declarations stay gated, because that is what makes the switch
+            # a real off rather than a cosmetic one.
             all(
-                "default = []" in read(manifest) and "warp = [" in read(manifest)
+                'default = ["warp"]' in read(manifest)
+                and "warp = [" in read(manifest)
+                and "To turn it off" in read(manifest)
+                and "replace this line with `default = []`" in read(manifest)
                 for manifest in (
                     "crates/neko-domain/Cargo.toml",
                     "crates/neko-store/Cargo.toml",

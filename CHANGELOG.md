@@ -1,5 +1,107 @@
 # Changelog
 
+## Unreleased — iteration 36
+
+- **The WARP catalogue is reachable from the interface, and the `w` key changed meaning** (`ADR-0104`,
+  amending `ADR-0100`). Iteration 35 built the profiles but left them visible only to
+  `nekotui warp profile …`; the maintainer asked for the dedicated virtual group «по аналогии с zapret
+  группой», for «получение туннеля» and «подключение к туннелю» to be two separate actions, and — in as
+  many words — for `w` to stop being the channel's on/off switch and become «показать/включить группу».
+
+  - **`w` reveals the group; `Enter` carries the emergency channel.** The key is the same and the subject
+    changed, which is why this is an amendment to `ADR-0100` rather than a new key outside §14.1. Inside
+    the group `Enter` **keeps** the meaning it has on a server row — "connect this" — because a WARP
+    profile can be the Primary, which is the whole point of the group and the one fact that distinguishes
+    it from the `Zapret` view, where `Enter` had to be refused (`ADR-0042` decision 1). The §7.3 algorithm
+    is untouched: `WarpService::toggle` still reads the phase, writes the previous Primary ahead of the
+    switch, and returns the Primary before stopping the sidecar (§22.16).
+
+  - **The group is revealed, not unconditional.** `ADR-0100` decision 1 said "present unconditionally";
+    presence is now the TUI-local `warp_group_shown`, set by `w` and cleared by the second `w`. The order
+    stays derived — `[Zapret?, Warp?] + groups`, each entry present only when its own predicate says so —
+    so `group_ref_at` and `group_ref_position` remain inverses, and the WARP entry sits **second** so a
+    plane that stops shifts it by one rather than making it jump a place.
+
+  - **`a` opens one add modal with a note at the top.** Cloudflare's registration endpoint is blocked by
+    many providers — the reason `--via` exists on the CLI — so the modal says so, and names the two things
+    that make it work (an egress that reaches `api.devices.cloudflare.com`, and TUN), *before* the fields,
+    because it is the answer to the question the user is about to have. Then: source (generate here, or
+    import a `wg-quick`/`AmneziaWG` `.conf`), transport, path, and a **terms checkbox that starts
+    unticked**. `Ctrl+Enter`/`F2` creates; plain `Enter` moves between the four fields.
+
+  - **The terms gate is one function, in `AppService`.** `warp_profile_add_generated` takes `accept_tos`
+    and refuses with `WarpTosRequired` before anything leaves the machine (§11.4). The HTTP handler carries
+    the flag rather than re-judging it, so there is one rule to keep in step — and the one that drifted
+    would be the one that let a request out. Importing a `.conf` registers nothing and has no terms to
+    accept, so `accept_tos` is on the generate arm of `WarpProfileAddRequest` only.
+
+  - **Obtaining does not connect.** A profile added through the modal is placed under the cursor and is
+    **not** made active: connecting is `Enter` on the row. Auto-activating would replace whichever profile
+    was already chosen — a decision the user did not make.
+
+  - **Routing by active group.** Inside the view `a`/`i`/`d`/`t`/`Enter`/`+`/`shift+<n>` act on the
+    profile; `e`/`l`/`s`/`u`/`x` genuinely act on a server row and are refused out loud, as in the
+    `Zapret` view. `t` sweeps the **active** profile only — iteration 35's contract — and says so rather
+    than testing the wrong one. `d` gains a confirmation, because a secrets file goes with the row and
+    adding the profile back registers a **new** key.
+
+  - **New surface:** five `AppService` profile methods, five HTTP routes (`GET`/`POST
+    /v1/warp/profiles`, `DELETE /v1/warp/profiles/{id}`, `POST …/{id}/use`, `POST …/{id}/test`), the
+    matching `Client` methods, `GroupRef::Warp`, `warp_group_shown`/`warp_view`/`warp_cursor`/
+    `warp_viewport_start`, `reconcile_warp_cursor`, the profile table with its own widths and verdict
+    colours, the group-bar text and header counter, and two gated modal variants. No new crate, no new
+    dependency, no new migration; secrets stay `0600` files.
+
+  - **A defect found while gating, from iteration 35, fixed:** `crates/neko-runtime/src/warp/profile_store.rs`
+    spelled the store crate's name in a doc-comment link, which failed the `§22.14` static guard ("no file
+    in the WARP runtime reaches for the store or the control layer"). The code boundary was always
+    correct — it was prose — and the cheap fix for a false positive is to weaken the guard, which is the
+    wrong trade, so the sentence was rewritten instead. The guard is now green.
+
+  - **Also fixed, same guard run:** the `w`-binding text the verifier pinned was repointed from
+    `Action::WarpToggle` to `Action::WarpGroup`, and the check grew the profile routes it should always
+    have covered. `scripts/verify-static.py` goes from 171 passed / 3 failed at `HEAD` to
+    **174 passed / 1 failed**, the remaining failure being the known environmental `dist/` one.
+
+- **The WARP subsystem is now ON by default** (`ADR-0105`, discharging `ADR-0084`'s own removal
+  criterion 1). The interface `ADR-0104` built was unreachable in every build the product is actually
+  made from: `just dev`, `just run-package`, `just package` and `cargo run -p nekotui` all produced a
+  binary with no `w` key, no `header` button and no group, because the `warp` feature was declared and
+  forwarded correctly and then switched on by **no build path at all**. The only two recipes that passed
+  `--features warp` were the two recipes that existed to test it. `ADR-0084`'s consequence had claimed
+  the flag protected against a half-build; in practice nothing remembered it, so it guaranteed a
+  *complete* absence instead.
+
+  - **The switch moved into the manifests, not into the recipes.** `default = []` → `default = ["warp"]`
+    in the eight manifests that carry the feature (`crates/neko-{domain,store,runtime,control,api,tui}`,
+    `bins/nekotui`, `bins/nekotuid`). No build script changed, so the product's surface can no longer
+    depend on which entry point was used. Measured: a bare `cargo test -p neko-tui` lists **147** tests
+    where the feature-off build listed 125, 22 of them the subsystem's own.
+
+  - **Turning it off is a one-line edit, and the instruction is in the manifest.** Each of the eight
+    carries the same comment immediately above the line, naming the other seven and the exact
+    replacement. `scripts/verify-static.py` asserts all eight together — a partial flip fails a check
+    instead of shipping a subsystem that is on in the daemon and off in the TUI — and asserts that the
+    instruction text is present, because a switch whose instruction lives only in an ADR is a switch
+    nobody finds.
+
+  - **`ADR-0084`'s archive consequence is resolved as a side effect.** A release used to ship
+    `bin/usque` — an engine nothing in that binary could start. The default build can now start it, with
+    no change to the packaging layout.
+
+  - **The two test recipes keep `--features warp` deliberately.** With the default on the flag is a
+    no-op; if the default is ever flipped back it is the difference between testing the subsystem and
+    reporting success after running zero tests. `ADR-0084`'s criterion 1 had anticipated that they would
+    lose the flag; `ADR-0105` records why they did not.
+
+  - **Unchanged, and what makes the switch a real off:** every module, route, key and row stays
+    `#[cfg(feature = "warp")]`-gated, `ports::warp_port`/`MAX_BASE_PORT` and migration `0012` stay
+    unconditional, and `p256`/`x25519-dalek` stay behind `dep:`. `W-5` — the three-platform acceptance —
+    is still not run, and §22.26 still applies: what is accepted here is that a release ships a key
+    whose usefulness is network-dependent.
+
+- **Still outstanding:** the opt-in `sing-box-extended` engine (`ADR-0103`, deferred, unchanged).
+
 ## Unreleased — iteration 35
 
 - **WARP is alive again, over WireGuard through the already-bundled Xray** (`ADR-0099`, `ADR-0101`,

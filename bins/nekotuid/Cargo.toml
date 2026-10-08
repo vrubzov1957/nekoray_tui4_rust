@@ -9,11 +9,20 @@ license.workspace = true
 workspace = true
 
 [features]
-default = []
+# The WARP subsystem, **on by default** (`ADR-0105`, which discharges `ADR-0084`'s removal criterion 1:
+# the WireGuard-through-Xray transport now passes on the measured network, so the channel has a job
+# again — `docs/architecture/warp-w0-findings.md` §12).
+#
+# **To turn it off**, replace this line with `default = []` — in this crate *and* in the other seven
+# that carry the feature (`crates/neko-{domain,store,runtime,control,api,tui}`, `bins/nekotui`,
+# `bins/nekotuid`). `scripts/verify-static.py` asserts the eight together, so a partial flip fails a
+# check instead of shipping half a subsystem; nothing else needs editing, because the feature already
+# `#[cfg]`-gates every module, route, key and row it adds.
+default = ["warp"]
 full-parallel-tests = ["neko-control/full-parallel-tests"]
-# The daemon's half of the WARP subsystem (`ADR-0084`). Off by default. The daemon does not name
-# `neko-tui`, so it forwards five crates rather than the six `nekotui` does — and that asymmetry is
-# the point of a per-crate flag: `nekotuid` has no `w` key to enable.
+# The daemon's half of the WARP subsystem. The daemon does not name `neko-tui`, so it forwards five
+# crates rather than the six `nekotui` does — and that asymmetry is the point of a per-crate flag:
+# `nekotuid` has no `w` key to enable.
 warp = [
     "neko-api/warp",
     "neko-control/warp",

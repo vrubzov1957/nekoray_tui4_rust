@@ -15,8 +15,9 @@ use crate::{
 // `use`-tree item is not accepted by rustc — the whole statement has to carry the `cfg` (`ADR-0084`).
 #[cfg(feature = "warp")]
 use crate::wire::{
-    WARP_DOCTOR_PATH, WARP_DOWN_PATH, WARP_FORGET_PATH, WARP_SETUP_PATH, WARP_STATUS_PATH,
-    WARP_TEST_PATH, WARP_TOGGLE_PATH, WARP_UP_PATH, WarpSetupRequest, WarpUpRequest,
+    WARP_DOCTOR_PATH, WARP_DOWN_PATH, WARP_FORGET_PATH, WARP_PROFILE_PATH, WARP_PROFILE_TEST_PATH,
+    WARP_PROFILE_USE_PATH, WARP_PROFILES_PATH, WARP_SETUP_PATH, WARP_STATUS_PATH, WARP_TEST_PATH,
+    WARP_TOGGLE_PATH, WARP_UP_PATH, WarpProfileAddRequest, WarpSetupRequest, WarpUpRequest,
 };
 use axum::{
     Json, Router,
@@ -179,7 +180,17 @@ impl ApiServer {
             .route(WARP_TOGGLE_PATH, post(warp_toggle))
             .route(WARP_TEST_PATH, post(warp_test))
             .route(WARP_DOCTOR_PATH, get(warp_doctor))
-            .route(WARP_FORGET_PATH, post(warp_forget));
+            .route(WARP_FORGET_PATH, post(warp_forget))
+            // The profile catalogue (`ADR-0100`). `GET` on the collection and `POST` on it are the
+            // same path with two verbs, which is why they share one `route` call: registering them
+            // as two calls would be two chances to typo the path into a second collection.
+            .route(
+                WARP_PROFILES_PATH,
+                get(warp_profiles).post(warp_profile_add),
+            )
+            .route(WARP_PROFILE_PATH, axum::routing::delete(warp_profile_remove))
+            .route(WARP_PROFILE_USE_PATH, post(warp_profile_use))
+            .route(WARP_PROFILE_TEST_PATH, post(warp_profile_test));
         let import = Router::new()
             .route("/v1/import/preview", post(import_preview))
             .route("/v1/import/apply", post(import_apply))
@@ -584,6 +595,78 @@ async fn warp_forget(
     State(s): State<ApiState>,
 ) -> Result<Json<neko_domain::warp::WarpSnapshot>, ApiErr> {
     Ok(Json(s.app.warp_forget().await?))
+}
+
+// ── WARP profiles (`ADR-0100`) ───────────────────────────────────────────────────────────────────
+//
+// The catalogue is shared state, so these five are plain reads and writes over it: no operation
+// handle, no event, and no secret in any response — [`neko_domain::warp::WarpProfileSummary`] cannot
+// hold one by construction (rule §22.11). The TUI reaches a profile only through here, which is why
+// this surface exists at all rather than the view reading `warp_profiles` directly.
+
+#[cfg(feature = "warp")]
+async fn warp_profiles(
+    State(s): State<ApiState>,
+) -> Result<Json<Vec<neko_domain::warp::WarpProfileSummary>>, ApiErr> {
+    Ok(Json(s.app.warp_profile_list().await?))
+}
+
+/// `POST /v1/warp/profiles` — the TOS gate lives here for the same reason it lives in `warp_setup`.
+///
+/// The service always registers with the terms accepted, so this is the only place an unaccepted add
+/// can be stopped **before anything leaves the machine**. The two arms then differ in one thing that
+/// matters: `Generate` contacts Cloudflare, `Import` reads a local file and never leaves the host.
+#[cfg(feature = "warp")]
+async fn warp_profile_add(
+    State(s): State<ApiState>,
+    Json(v): Json<WarpProfileAddRequest>,
+) -> Result<Json<neko_control::WarpProfileAdded>, ApiErr> {
+    // No consent check here: the gate is [`neko_control::AppService::warp_profile_add_generated`],
+    // which both this handler and the embedded client go through. A second copy of the rule at this
+    // layer would be a second thing to keep in step, and the one that drifted would be the one that
+    // let a request out — so the flag is carried, not re-judged.
+    //
+    // The import arm needs no consent at all: it registers nothing with Cloudflare.
+    match v {
+        WarpProfileAddRequest::Generate {
+            transport,
+            via,
+            accept_tos,
+        } => Ok(Json(
+            s.app
+                .warp_profile_add_generated(transport, via.as_deref(), accept_tos)
+                .await?,
+        )),
+        WarpProfileAddRequest::Import { path } => Ok(Json(
+            s.app
+                .warp_profile_add_import(std::path::Path::new(&path))
+                .await?,
+        )),
+    }
+}
+
+#[cfg(feature = "warp")]
+async fn warp_profile_remove(
+    State(s): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<neko_domain::warp::WarpSnapshot>, ApiErr> {
+    Ok(Json(s.app.warp_profile_remove(&id).await?))
+}
+
+#[cfg(feature = "warp")]
+async fn warp_profile_use(
+    State(s): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<neko_domain::warp::WarpSnapshot>, ApiErr> {
+    Ok(Json(s.app.warp_profile_use(&id).await?))
+}
+
+#[cfg(feature = "warp")]
+async fn warp_profile_test(
+    State(s): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<neko_domain::warp::WarpProbeReport>>, ApiErr> {
+    Ok(Json(s.app.warp_profile_test(Some(&id)).await?))
 }
 async fn runtime_flows(
     State(s): State<ApiState>,

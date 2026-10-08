@@ -26,8 +26,13 @@ Two proposals were rejected before this decision:
 
 ## Decision
 
-1. **`GroupRef::Warp`** is a virtual group, like `GroupRef::Zapret` (`ADR-0036`): present unconditionally,
-   derived in the navigation order (`[Zapret, Warp] + groups`), not stored.
+1. **`GroupRef::Warp`** is a virtual group, like `GroupRef::Zapret` (`ADR-0036`): derived in the navigation
+   order (`[Zapret, Warp] + groups`), not stored.
+   > **Amended by `ADR-0104` decision 2 (iteration 36).** This decision said "present unconditionally". It is
+   > not: the group is *revealed* by `w`, and presence is the TUI-local `warp_group_shown`. The reason is the
+   > difference between the two groups' predicates — the `Zapret` entry's is derived from the plane's
+   > liveness, which the TUI can read, while "the user wants this group in the bar" is not a fact about the
+   > machine. The derived order and the absence of a stored row are unchanged.
 2. **`warp_profiles`** holds the non-secret mirror of each profile. `0015_warp_profiles.sql` carries
    `id`, `name`, `source`, `transport`, `engine` (with a `CHECK` binding it to the transport), `endpoint`,
    `decoy` (a *label*), `has_client_id`, `third_party_key`, `created_at_ms`, `last_ok_at_ms`,
@@ -54,5 +59,9 @@ Two proposals were rejected before this decision:
 * The HTTP surface (`/v1/warp/profiles*`) is **not** implemented in this iteration; the CLI is local. The
   TUI's dedicated profile view is likewise outstanding. Both are additive and are recorded in the iteration
   report.
+  > **Discharged by `ADR-0104` (iteration 36).** Both are now implemented: the five profile routes exist, and
+  > the TUI reaches them through `Client`/`AppService`. The reason this ADR gives for the CLI being local —
+  > the catalogue is shared state and no coordinator is needed to add or choose a profile — still holds and is
+  > why the routes are thin: they are a second way in to the same service, not a second implementation.
 * `singbox_ext` remains a value the schema can hold (`CHECK(engine IN ('xray','usque'))` deliberately does
   **not** include it until `ADR-0103` lands, so a row cannot name an engine the build cannot run).

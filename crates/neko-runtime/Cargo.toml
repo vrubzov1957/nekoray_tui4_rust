@@ -9,13 +9,20 @@ license.workspace = true
 workspace = true
 
 [features]
-default = []
-# The WARP subsystem's runtime half (`ADR-0084`). Off by default: the subsystem is complete and
-# tested, but it does not help bypass a DPI block on a network whose egress is itself blocked
-# (`docs/architecture/warp-w0-findings.md` §11), so it is not part of a default build's surface.
-# `neko-control/warp` forwards to this. The `dep:` form is deliberate — it is what keeps `p256` out
-# of the default graph *and* what stops cargo from inventing an implicit `p256` feature that could
-# switch the dependency on without the subsystem.
+# The WARP subsystem, **on by default** (`ADR-0105`, which discharges `ADR-0084`'s removal criterion 1:
+# the WireGuard-through-Xray transport now passes on the measured network, so the channel has a job
+# again — `docs/architecture/warp-w0-findings.md` §12).
+#
+# **To turn it off**, replace this line with `default = []` — in this crate *and* in the other seven
+# that carry the feature (`crates/neko-{domain,store,runtime,control,api,tui}`, `bins/nekotui`,
+# `bins/nekotuid`). `scripts/verify-static.py` asserts the eight together, so a partial flip fails a
+# check instead of shipping half a subsystem; nothing else needs editing, because the feature already
+# `#[cfg]`-gates every module, route, key and row it adds.
+default = ["warp"]
+# The WARP subsystem's runtime half. `neko-control/warp` forwards to this. The `dep:` form is
+# deliberate — it is what keeps `p256` and `x25519-dalek` out of a build with the feature off *and*
+# what stops cargo from inventing an implicit `p256` feature that could switch the dependency on
+# without the subsystem.
 warp = ["neko-domain/warp", "dep:p256", "dep:x25519-dalek"]
 
 [dependencies]

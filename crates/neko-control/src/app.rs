@@ -39,10 +39,10 @@ use neko_store::{DbHandle, StoredServer, SystemProxyPersistedState};
 #[cfg(feature = "warp")]
 use crate::warp::{
     BoxFuture as WarpBoxFuture, PrimarySwitch, WarpDoctor, WarpEngineContext, WarpEngineHandle,
-    WarpService, WarpSetup,
+    WarpProfileAdded, WarpService, WarpSetup,
 };
 #[cfg(feature = "warp")]
-use neko_domain::warp::{WarpProbeReport, WarpSnapshot};
+use neko_domain::warp::{WarpProbeReport, WarpProfileSummary, WarpSnapshot, WarpTunnelKind};
 #[cfg(feature = "warp")]
 use neko_runtime::warp::account::AccountStore;
 #[cfg(feature = "warp")]
@@ -4245,6 +4245,114 @@ impl AppService {
     pub async fn warp_forget(&self) -> Result<WarpSnapshot, PublicError> {
         self.warp_service().forget(self).await
     }
+
+    /// The profile catalogue, oldest first (`ADR-0100`).
+    ///
+    /// The interface's only read of the catalogue that is not the snapshot: `WarpSnapshot::profiles`
+    /// carries the same rows, but it is published on a transition, and a list that only moved when the
+    /// tunnel did would leave a freshly added profile invisible until something else happened.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the database reports.
+    pub async fn warp_profile_list(&self) -> Result<Vec<WarpProfileSummary>, PublicError> {
+        self.warp_service().profile_list().await
+    }
+
+    /// Register a fresh Cloudflare device and add it to the catalogue (`ADR-0101`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::WarpTosRequired`] before any request, plus whatever the registration reports.
+    pub async fn warp_profile_add_generated(
+        &self,
+        transport: WarpTunnelKind,
+        via: Option<&str>,
+        accept_tos: bool,
+    ) -> Result<WarpProfileAdded, PublicError> {
+        // The gate, and the only copy of it on this path. The TUI's add modal, the HTTP handler and any
+        // future caller all arrive here, so a second check anywhere else would be a second rule to keep
+        // in step — and the one that drifted would be the one that let a request out. Registering a
+        // device accepts Cloudflare's terms, and the acceptance is the user's (handbook §11.4): a
+        // default of `true` anywhere would be this code accepting on their behalf, so nothing leaves
+        // the machine until the flag is set. The CLI keeps its own `require_tos` because it calls the
+        // service directly, one layer below this.
+        require_warp_tos(accept_tos)?;
+        self.warp_service()
+            .profile_add_generated(transport, via)
+            .await
+    }
+
+    /// Add a profile from a `wg-quick`/`AmneziaWG` `.conf` on this machine (`ADR-0100`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::ParseFailed`] for a file that is not a config,
+    /// [`ErrorCode::WarpProfileImportRejected`] for one that is not a WARP profile, and
+    /// [`ErrorCode::NotFound`] when the path does not exist.
+    pub async fn warp_profile_add_import(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<WarpProfileAdded, PublicError> {
+        self.warp_service().profile_add_import(path).await
+    }
+
+    /// Choose the profile `warp_up` will start (`ADR-0100`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::WarpProfileNotFound`] when the id is not in the catalogue.
+    pub async fn warp_profile_use(&self, id: &str) -> Result<WarpSnapshot, PublicError> {
+        self.warp_service().profile_use(id).await
+    }
+
+    /// Remove a profile and its `0600` secrets file (`ADR-0100`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::Conflict`] for the legacy profile or for the active one, and
+    /// [`ErrorCode::WarpProfileNotFound`] for an id that is not there.
+    pub async fn warp_profile_remove(&self, id: &str) -> Result<WarpSnapshot, PublicError> {
+        self.warp_service().profile_remove(id).await
+    }
+
+    /// Sweep the active profile's variants (`ADR-0100`, supplement D6).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::InvalidArgument`] when `id` names a profile that is not the active one, plus the
+    /// prerequisite and engine errors the sweep reports.
+    pub async fn warp_profile_test(
+        &self,
+        id: Option<&str>,
+    ) -> Result<Vec<WarpProbeReport>, PublicError> {
+        self.warp_service().profile_test(id).await
+    }
+}
+
+/// The terms gate for registering a WARP device (handbook §11.4).
+///
+/// A free function rather than an inline `if` so the rule has one name and one test: it is the only
+/// thing standing between a mis-keyed `Ctrl+Enter` and a device registered under the user's name, and
+/// a rule that exists only as a branch inside a method is a rule nothing can assert.
+///
+/// The refusal is [`ErrorCode::WarpTosRequired`], the same code `setup` raises, so a client that
+/// handles one handles both. Its `detail` names where the flag comes from, because the two callers
+/// ask for it in different places: the CLI's `--accept-tos` and the add modal's checkbox.
+///
+/// Gated with its only caller (`ADR-0084`).
+#[cfg(feature = "warp")]
+fn require_warp_tos(accept_tos: bool) -> Result<(), PublicError> {
+    if accept_tos {
+        return Ok(());
+    }
+    Err(
+        PublicError::new(
+            ErrorCode::WarpTosRequired,
+            "Cloudflare's terms have not been accepted",
+        )
+        .detail("registering a device accepts them; `--accept-tos` on the CLI, the checkbox in the add modal"),
+    )
 }
 
 /// The one place WARP is allowed to move the Primary role (rule §22.14).
@@ -6248,5 +6356,31 @@ mod tests {
         assert_eq!(order(&after), vec![incoming]);
         assert_eq!(after[0].socks_port, None);
         only_primary_is_first(&after);
+    }
+}
+
+/// The WARP terms gate (`ADR-0104`, handbook §11.4).
+///
+/// Gated with the function it tests (`ADR-0084`). What it pins is not "the flag is checked" but the
+/// two facts a refactor would quietly lose: that the **only** accepted value is `true` — no default,
+/// no "absent means yes" — and that the refusal carries the error code a client already handles.
+#[cfg(all(test, feature = "warp"))]
+mod warp_tos_tests {
+    use super::require_warp_tos;
+    use neko_domain::ErrorCode;
+
+    #[test]
+    fn an_unticked_terms_box_refuses_with_the_code_a_client_already_knows() {
+        let error = require_warp_tos(false).expect_err("an unticked box must refuse");
+        assert_eq!(error.code, ErrorCode::WarpTosRequired);
+        assert!(
+            error.detail.is_some(),
+            "the refusal names where the flag comes from, so the user can find it"
+        );
+    }
+
+    #[test]
+    fn an_accepted_terms_box_is_the_only_thing_that_gets_through() {
+        assert!(require_warp_tos(true).is_ok());
     }
 }

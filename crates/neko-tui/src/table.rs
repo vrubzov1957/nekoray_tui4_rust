@@ -214,6 +214,138 @@ fn zapret_widths(width: u16) -> Vec<Constraint> {
     }
 }
 
+/// The `WARP` view's table: Cloudflare profiles, not servers (`ADR-0104`).
+///
+/// `None` outside the view, which is what lets `render_server_panel` chain it ahead of the zapret and
+/// server cases without a `cfg` of its own — the pair of functions here *is* the gate, and the default
+/// build's half answers `None` for every state it can reach (`ADR-0084`).
+///
+/// The row is the whole profile, not a summary of one: the name, the `label()` the domain composes
+/// (`transport · engine · endpoint · decoy`) and the verdict of the last probe. Nothing secret is
+/// reachable from here by construction — [`neko_domain::warp::WarpProfileSummary`] cannot hold a key
+/// (rule §22.11).
+#[cfg(feature = "warp")]
+#[must_use]
+pub fn warp_table(state: &UiState, area: Rect) -> Option<(Table<'_>, usize)> {
+    state.warp_view.then(|| {
+        let profiles = state.warp_profiles();
+        let visible =
+            visible_projection_range(profiles.len(), state.warp_viewport_start, area.height);
+        let cursor = state.warp_cursor_pos();
+        let mut rows = Vec::with_capacity(visible.len());
+        for position in visible {
+            let Some(profile) = profiles.get(position) else {
+                continue;
+            };
+            let on_cursor = cursor == Some(position);
+            let active = state.warp_profile_is_active(&profile.id);
+            let style = if on_cursor {
+                Style::default().bg(theme::SELECTION).fg(theme::TEXT)
+            } else if active {
+                Style::default().fg(theme::GREEN)
+            } else {
+                Style::default().fg(theme::TEXT)
+            };
+            rows.push(
+                Row::new(vec![
+                    Cell::from(if on_cursor { ">" } else { " " }),
+                    Cell::from(if active { "●" } else { " " }),
+                    Cell::from(format!("{:>4}", position + 1)),
+                    Cell::from(warp_profile_cell(profile)),
+                    Cell::from(Line::from(Span::styled(
+                        profile.verdict_cell(),
+                        warp_verdict_style(profile.verdict),
+                    ))),
+                ])
+                .style(style),
+            );
+        }
+        let formatted = rows.len();
+        let header = Row::new(vec!["", "a", "#", "profile", "verdict"]).style(
+            Style::default()
+                .fg(theme::MUTED)
+                .add_modifier(Modifier::BOLD),
+        );
+        (
+            Table::new(rows, warp_widths(area.width))
+                .header(header)
+                .column_spacing(1),
+            formatted,
+        )
+    })
+}
+
+#[cfg(not(feature = "warp"))]
+#[must_use]
+pub fn warp_table(_state: &UiState, _area: Rect) -> Option<(Table<'_>, usize)> {
+    None
+}
+
+/// Column widths for [`warp_table`], responsive the same way [`zapret_widths`] is: the profile column
+/// takes the leftover and the verdict column is dropped when narrow.
+///
+/// Five columns, matching the header: cursor, active, `#`, profile, verdict.
+#[cfg(feature = "warp")]
+fn warp_widths(width: u16) -> Vec<Constraint> {
+    if width < 70 {
+        vec![
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(4),
+            Constraint::Min(6),
+            Constraint::Length(0),
+        ]
+    } else if width < 104 {
+        vec![
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(4),
+            Constraint::Min(10),
+            Constraint::Length(12),
+        ]
+    } else {
+        vec![
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(4),
+            Constraint::Min(18),
+            Constraint::Length(18),
+        ]
+    }
+}
+
+/// The profile column's cell: the name, the domain's own `label()`, and the one flag a reader cannot
+/// get from either — that the key was made somewhere else (`third_party_key`).
+///
+/// A named function rather than an inline `format!` for the reason `strategy_name_cell` is one: the
+/// cell is then unit-tested without building twenty `Row`s. The flag is spelled out rather than
+/// abbreviated because an unexplained `!` in a column is worse than a longer cell, and the fact it
+/// carries is the one the user has to weigh before trusting the profile.
+#[cfg(feature = "warp")]
+fn warp_profile_cell(profile: &neko_domain::warp::WarpProfileSummary) -> String {
+    let mut cell = format!("{} · {}", profile.name, profile.label());
+    if profile.third_party_key {
+        cell.push_str(" · чужой ключ");
+    }
+    cell
+}
+
+/// The verdict cell's colour: green for an answer that came through WARP, red for a refusal, amber
+/// for an answer this parser does not understand, muted for a profile nobody has probed.
+///
+/// `None` is the muted case and not a zero: "never tested" is not "tested and failed", and painting
+/// it red would be the same class of lie `ADR-0092` forbids one layer down.
+#[cfg(feature = "warp")]
+fn warp_verdict_style(verdict: Option<neko_domain::warp::WarpVerdict>) -> Style {
+    use neko_domain::warp::WarpVerdict;
+    match verdict {
+        None => Style::default().fg(theme::MUTED),
+        Some(WarpVerdict::On | WarpVerdict::Plus) => Style::default().fg(theme::GREEN),
+        Some(WarpVerdict::Off | WarpVerdict::Unreachable) => Style::default().fg(theme::RED),
+        Some(WarpVerdict::Error) => Style::default().fg(theme::YELLOW),
+    }
+}
+
 /// The strategy column's cell: the engine badge, a space, then the name (handbook §14.3, Z2-4).
 ///
 /// `1` for `nfqws`, `2` for `nfqws2`, in the same cell as the name rather than in a new column — the
@@ -926,6 +1058,105 @@ mod zapret_table_tests {
         assert_eq!(
             group_badge(&[String::new()], &[String::new(), "YouTube".to_owned()]),
             "y"
+        );
+    }
+}
+
+/// The `WARP` profile table's cells and colours (`ADR-0104`).
+///
+/// The pure halves only: there is no render harness in this crate, so what is asserted is the text a
+/// cell carries and the colour a verdict takes, which is the whole of what the row decides. The table
+/// itself is built from those two, and a test that drew it would be asserting ratatui.
+#[cfg(all(test, feature = "warp"))]
+mod warp_table_tests {
+    use super::{warp_profile_cell, warp_verdict_style, warp_widths};
+    use crate::{state::test_warp_snapshot, theme};
+    use neko_domain::warp::WarpVerdict;
+    use ratatui::layout::Constraint;
+
+    fn first(rows: &[(&str, &str)]) -> neko_domain::warp::WarpProfileSummary {
+        test_warp_snapshot(rows)
+            .profiles
+            .into_iter()
+            .next()
+            .expect("the fixture built a row")
+    }
+
+    /// The profile cell carries the name and the domain's own `label()`, so the table and the CLI
+    /// cannot describe the same row two different ways.
+    #[test]
+    fn the_profile_cell_is_the_name_and_the_domains_label() {
+        let profile = first(&[("a", "WARP (WireGuard)")]);
+        let cell = warp_profile_cell(&profile);
+        assert!(cell.starts_with("WARP (WireGuard) · "), "{cell}");
+        assert!(cell.contains("wireguard"), "the transport is named: {cell}");
+        assert!(cell.contains("xray"), "and so is the engine: {cell}");
+        assert!(
+            cell.contains("162.159.192.8:2408"),
+            "and the endpoint: {cell}"
+        );
+    }
+
+    /// A key made somewhere else is the one fact neither the name nor the label carries, and the one
+    /// a user has to weigh before trusting the profile — so it is spelled out rather than abbreviated.
+    #[test]
+    fn a_third_party_key_is_named_rather_than_abbreviated() {
+        let mut profile = first(&[("a", "imported")]);
+        assert!(!warp_profile_cell(&profile).contains("чужой"));
+        profile.third_party_key = true;
+        assert!(warp_profile_cell(&profile).ends_with(" · чужой ключ"));
+    }
+
+    /// "Never probed" is not "probed and failed": the verdict cell is muted for the first and red for
+    /// the second, which is the same distinction `ADR-0092` draws one layer down.
+    #[test]
+    fn an_unprobed_profile_is_muted_and_a_refusal_is_red() {
+        assert_eq!(warp_verdict_style(None).fg, Some(theme::MUTED));
+        assert_eq!(
+            warp_verdict_style(Some(WarpVerdict::On)).fg,
+            Some(theme::GREEN)
+        );
+        assert_eq!(
+            warp_verdict_style(Some(WarpVerdict::Plus)).fg,
+            Some(theme::GREEN),
+            "WARP+ is the same tunnel on a paid plan"
+        );
+        assert_eq!(
+            warp_verdict_style(Some(WarpVerdict::Off)).fg,
+            Some(theme::RED)
+        );
+        assert_eq!(
+            warp_verdict_style(Some(WarpVerdict::Unreachable)).fg,
+            Some(theme::RED)
+        );
+        assert_eq!(
+            warp_verdict_style(Some(WarpVerdict::Error)).fg,
+            Some(theme::YELLOW),
+            "an answer this parser does not understand is neither a success nor a refusal"
+        );
+    }
+
+    /// Five columns, and the verdict is the one that goes first on a narrow terminal — the profile
+    /// itself is what the user came for, and a table that dropped it to keep a tick would be the wrong
+    /// trade at exactly the width where the trade has to be made.
+    #[test]
+    fn the_profile_column_survives_a_narrow_terminal() {
+        let narrow = warp_widths(60);
+        assert_eq!(narrow.len(), 5);
+        assert_eq!(narrow[4], Constraint::Length(0), "the verdict goes first");
+        assert!(
+            matches!(narrow[3], Constraint::Min(_)),
+            "the profile column keeps the leftover: {narrow:?}"
+        );
+
+        let middle = warp_widths(90);
+        assert_eq!(middle[4], Constraint::Length(12));
+
+        let wide = warp_widths(160);
+        assert_eq!(wide[4], Constraint::Length(18));
+        assert!(
+            matches!(wide[3], Constraint::Min(18)),
+            "and it is the widest of the three: {wide:?}"
         );
     }
 }

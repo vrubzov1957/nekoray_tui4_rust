@@ -50,15 +50,21 @@ pub enum Action {
     /// resolver is a local service the system resolver is pointed at. Sharing a key would mean the
     /// header could not show both at once, which is exactly what it has to do.
     Dns,
-    /// The `w` key: the WARP emergency channel (handbook §14.1, §7.3). The phase decides the
-    /// direction, not the last press.
+    /// The `w` key: show or hide the virtual `WARP` group (`ADR-0104`).
+    ///
+    /// It used to be `WarpToggle` — the emergency channel's on/off — and the meaning moved rather than
+    /// a second key being added, because the two cannot both be `w`: a user who pressed it expecting
+    /// the catalogue and got a tunnel would be reading the wrong subsystem's answer. The channel
+    /// itself did not lose a key; it moved to `Enter` inside the group, where "connect" already meant
+    /// "make this the Primary" and where the profile the channel would start is the one under the
+    /// cursor (handbook §7.3 is unchanged).
     ///
     /// Gated with the subsystem (`ADR-0084`). An `Action` that nothing can produce and nothing can
     /// handle is worse than an absent one: the footer, the help screen and the modal hint line all
     /// read the registry, so a variant left in would advertise `w` in a build where pressing it does
     /// nothing.
     #[cfg(feature = "warp")]
-    WarpToggle,
+    WarpGroup,
     /// The `W` key: the WARP window (handbook §14.4), a modal rather than a screen.
     #[cfg(feature = "warp")]
     WarpWindow,
@@ -336,6 +342,10 @@ pub const BINDINGS: &[Binding] = &[
     // zapret (a second packet plane), the resolver (a local service), and WARP (an emergency tunnel).
     // The Russian layout's `ц`/`Ц` map to them in `normalize_russian_layout`.
     //
+    // The label names the *group*, not the channel, because that is what the key now does
+    // (`ADR-0104`): the channel is `Enter` inside the group, and the footer is read by someone who has
+    // not pressed `w` yet.
+    //
     // They are **not** in the array above: `ADR-0084` gates them, and an attribute on an array
     // element is not something rustc accepts, so they live in [`WARP_BINDINGS`] and are joined by
     // [`bindings`]. Every reader of the registry goes through that function, which is what keeps
@@ -451,8 +461,8 @@ pub const BINDINGS: &[Binding] = &[
 const WARP_BINDINGS: &[Binding] = &[
     bind!(
         "w",
-        "warp (emergency channel)",
-        Action::WarpToggle,
+        "warp profiles",
+        Action::WarpGroup,
         HotkeyContext::Runtime,
         true
     ),

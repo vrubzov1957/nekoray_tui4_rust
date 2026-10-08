@@ -524,10 +524,11 @@ test-zapret:
 # touches the network or creates a device on Cloudflare's service, so this is a unit recipe rather
 # than one of the opt-in family.
 #
-# `--features warp` is not optional here (ADR-0084): the subsystem is behind a default-off feature,
-# so without it the name filter below matches nothing and this recipe would report success after
-# running zero tests. The filter stays as well, because the feature enables a whole crate's worth of
-# tests and this recipe is about the subsystem's own.
+# `--features warp` is kept here on purpose (`ADR-0105` turned the feature on by default, so in the
+# default build the flag is a no-op): if the default is ever flipped back, a name filter with no
+# feature behind it matches nothing and this recipe would report success after running zero tests.
+# The filter stays as well, because the feature enables a whole crate's worth of tests and this
+# recipe is about the subsystem's own.
 warp-check:
     cargo test --workspace --locked --features warp warp
 
@@ -596,10 +597,10 @@ verify-fast:
     cargo fmt --all -- --check
     cargo check --workspace --all-targets --locked
     cargo test --workspace --locked
-    # The WARP subsystem is behind a default-off feature (ADR-0084), so the run above does not
-    # compile it and CI's `--all-features` is the only other place it is exercised. A flag whose
-    # "on" configuration is never built locally is a flag that rots between releases, so the second
-    # run is part of the fast gate rather than a separate recipe nobody remembers.
+    # `ADR-0105` turned the WARP subsystem on by default, so the run above compiles it and this
+    # second run is a no-op in the default build. It stays in the fast gate anyway: it is what keeps
+    # working if the eight defaults are flipped back, and a flag whose "on" configuration is never
+    # built is a flag that rots between releases.
     cargo test --workspace --locked --features warp
     cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 

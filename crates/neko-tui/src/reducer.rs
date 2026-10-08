@@ -81,6 +81,15 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
             }
         }
         Action::AddServers => {
+            // Inside the `WARP` group the same key adds a **profile**, not a server: the group has no
+            // server rows, and the modal the server arm opens would paste a URI into a catalogue that
+            // has nowhere to put it. Routed here rather than in `perform_action` because neither arm
+            // touches a backend — both open a modal (`ADR-0104`).
+            #[cfg(feature = "warp")]
+            if state.warp_view {
+                open_warp_add(state, 0);
+                return;
+            }
             state.modal = Some(ModalState::AddServers {
                 input: String::new(),
                 source_kind: SourceKind::Manual,
@@ -88,6 +97,22 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
             });
         }
         Action::Delete => {
+            // `d` on a profile removes the row **and its secrets file**, which no re-add undoes — a
+            // new profile registers a new key. The backend refuses two of these by itself (the legacy
+            // `account.json` profile and the active one) and those come back as a notice; the modal is
+            // for the third case, which nothing else would catch (`ADR-0104`).
+            #[cfg(feature = "warp")]
+            if state.warp_view {
+                if let Some(profile) = state.warp_selected() {
+                    state.modal = Some(ModalState::WarpRemoveConfirm {
+                        id: profile.id.clone(),
+                        name: profile.name.clone(),
+                    });
+                } else {
+                    state.set_notice("no WARP profile under the cursor".to_owned());
+                }
+                return;
+            }
             if state.cursor_id.is_some() {
                 state.modal = Some(ModalState::ConfirmDelete);
             }
@@ -120,24 +145,71 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
     }
 }
 
+/// Open the `WARP` group's add modal (`ADR-0104`) on the arm `source` names: `0` generate, `1` import.
+///
+/// A free function rather than an inline literal at the two call sites (`a` in this file, `i` in
+/// `app.rs`), because the two differ in exactly one field — a second literal would be a second place
+/// for the default transport to drift out of step with this one.
+///
+/// The default transport is **`WireGuard`**, which is the measured one: iteration 35 established that
+/// `WireGuard` through the bundled Xray engine tunnels here, and that MASQUE through `usque` does not
+/// connect on this network at all. A modal that opened on the arm known not to work would be a
+/// default the user has to undo before anything can succeed.
+///
+/// The terms start **unticked**, and that is the whole point of the field: the acceptance is the
+/// user's, so the modal cannot open with it already given (handbook §11.4).
+#[cfg(feature = "warp")]
+pub(crate) fn open_warp_add(state: &mut UiState, source: u8) {
+    state.modal = Some(ModalState::WarpAdd {
+        source,
+        transport: neko_domain::warp::WarpTunnelKind::WireGuard,
+        path: String::new(),
+        field: 0,
+        accept_tos: false,
+        error: None,
+    });
+}
+
 fn move_cursor(s: &mut UiState, delta: isize, rows: usize) {
     let len = row_count(s);
     if len == 0 {
         return;
     }
-    let cur = if s.zapret_view {
-        s.zapret_cursor_pos().unwrap_or(0)
-    } else {
-        s.catalog.cursor_pos(s.cursor_id).unwrap_or(0)
-    };
-    let next = wrap_index(cur, len, delta);
+    let next = wrap_index(cursor_pos(s), len, delta);
     set_pos(s, next, rows);
 }
 
-/// How many rows the main table is showing: the `Zapret` view's strategies, or the server
-/// projection. One function so every cursor rule below counts the table the user is actually on —
-/// the two views have separate cursors and separate viewports, but one set of key bindings.
+/// Where the cursor is, in the view the cursor is on.
+///
+/// A function rather than a chain of `if`s at the call site, because the `WARP` branch needs a
+/// `cfg`-gated method and a `#[cfg]` cannot sit on one alternative of an `if`/`else` expression
+/// (`ADR-0084`). The order matches [`row_count`]'s: `WARP`, then `Zapret`, then the server
+/// projection.
+fn cursor_pos(s: &UiState) -> usize {
+    #[cfg(feature = "warp")]
+    if s.warp_view {
+        return s.warp_cursor_pos().unwrap_or(0);
+    }
+    if s.zapret_view {
+        s.zapret_cursor_pos().unwrap_or(0)
+    } else {
+        s.catalog.cursor_pos(s.cursor_id).unwrap_or(0)
+    }
+}
+
+/// How many rows the main table is showing: the `WARP` group's profiles, the `Zapret` view's
+/// strategies, or the server projection. One function so every cursor rule below counts the table the
+/// user is actually on — the three views have separate cursors and separate viewports, but one set of
+/// key bindings.
+///
+/// The `WARP` branch is `cfg`-gated because `warp_profiles()` is: without the subsystem there is no
+/// catalogue to count, and `warp_view` is a field that can never be set, so the branch is unreachable
+/// there rather than merely unused.
 fn row_count(s: &UiState) -> usize {
+    #[cfg(feature = "warp")]
+    if s.warp_view {
+        return s.warp_profiles().len();
+    }
     if s.zapret_view {
         s.zapret_strategies().len()
     } else {
@@ -194,6 +266,15 @@ fn wrap_index(current: usize, len: usize, delta: isize) -> usize {
     }
 }
 fn set_pos(s: &mut UiState, pos: usize, rows: usize) {
+    // The `WARP` cursor, and *its* viewport: the server cursor and its window are left alone so that
+    // closing the group returns to exactly the row the user was on — the same property the `Zapret`
+    // branch below has, and the reason the cursor is an id rather than a position (`ADR-0104`).
+    #[cfg(feature = "warp")]
+    if s.warp_view {
+        s.warp_cursor = s.warp_row_at(pos).map(|profile| profile.id.clone());
+        ensure_visible(&mut s.warp_viewport_start, pos, rows);
+        return;
+    }
     if s.zapret_view {
         // The strategy cursor, and *its* viewport: the server cursor and its window are left alone
         // so that leaving the view returns to exactly the row the user was on.
@@ -313,5 +394,108 @@ mod zapret_view_cursor_tests {
         reduce_local(&mut state, Action::Down, ROWS);
         reduce_local(&mut state, Action::End, ROWS);
         assert_eq!(state.zapret_cursor, None);
+    }
+}
+
+/// The `WARP` group's cursor (`ADR-0104`). The same three properties the `Zapret` view above is held
+/// to, because it is the same machinery: a table of its own, a cursor of its own, a viewport of its
+/// own, and one set of key bindings driving all of them.
+#[cfg(all(test, feature = "warp"))]
+mod warp_view_cursor_tests {
+    use super::*;
+    use crate::state::{test_state, test_warp_snapshot};
+    use neko_domain::ServerId;
+
+    fn view_state() -> UiState {
+        let mut state = test_state();
+        state.set_warp(test_warp_snapshot(&[
+            ("a", "one"),
+            ("b", "two"),
+            ("c", "three"),
+        ]));
+        state.warp_group_shown = true;
+        state.warp_view = true;
+        state.warp_cursor = Some("a".to_owned());
+        // A server cursor parked underneath, so that "the view moved its own" is observable rather
+        // than assumed: without a value there, leaving the view would look the same either way.
+        state.cursor_id = Some(ServerId::new());
+        state
+    }
+
+    const ROWS: NavigationRows = NavigationRows { servers: 5, log: 5 };
+
+    /// The two tables have two cursors: moving in the `WARP` group must not move the server cursor
+    /// parked underneath it, or closing the group would silently change where the user was.
+    #[test]
+    fn the_view_moves_its_own_cursor_and_leaves_the_server_cursor_alone() {
+        let mut state = view_state();
+        let server_cursor = state.cursor_id;
+
+        reduce_local(&mut state, Action::Down, ROWS);
+        assert_eq!(state.warp_cursor.as_deref(), Some("b"));
+        assert_eq!(state.cursor_id, server_cursor);
+
+        reduce_local(&mut state, Action::Up, ROWS);
+        assert_eq!(state.warp_cursor.as_deref(), Some("a"));
+
+        reduce_local(&mut state, Action::Up, ROWS);
+        assert_eq!(
+            state.warp_cursor.as_deref(),
+            Some("c"),
+            "wraps, like the other two tables"
+        );
+        assert_eq!(state.cursor_id, server_cursor);
+    }
+
+    /// The row count is the **catalogue**, not the server projection. This is the assertion that
+    /// catches the failure mode a shared counter has: `End` landing on the last server row instead of
+    /// the last profile, which looks like a cursor that stopped short of the table's own bottom.
+    #[test]
+    fn home_and_end_are_bounded_by_the_profiles() {
+        let mut state = view_state();
+        reduce_local(&mut state, Action::End, ROWS);
+        assert_eq!(state.warp_cursor.as_deref(), Some("c"));
+        reduce_local(&mut state, Action::Home, ROWS);
+        assert_eq!(state.warp_cursor.as_deref(), Some("a"));
+        assert_eq!(state.warp_viewport_start, 0);
+    }
+
+    /// Page keys count the same rows as the arrow keys.
+    #[test]
+    fn paging_counts_profiles() {
+        let mut state = view_state();
+        reduce_local(&mut state, Action::PageDown, ROWS);
+        assert_eq!(state.warp_cursor.as_deref(), Some("c"));
+        reduce_local(&mut state, Action::PageUp, ROWS);
+        assert_eq!(state.warp_cursor.as_deref(), Some("a"));
+    }
+
+    /// An empty catalogue must not panic or move anywhere: a machine that has never added a profile is
+    /// the state a fresh install is in, and `Enter` then reports it rather than guessing.
+    #[test]
+    fn an_empty_group_has_nowhere_to_move() {
+        let mut state = test_state();
+        state.warp_group_shown = true;
+        state.warp_view = true;
+        reduce_local(&mut state, Action::Down, ROWS);
+        reduce_local(&mut state, Action::End, ROWS);
+        assert_eq!(state.warp_cursor, None);
+    }
+
+    /// Closing the group leaves the server table exactly where it was, which is the property that
+    /// makes the group a *view*: no API call, no re-selection, and no visible jump.
+    #[test]
+    fn closing_the_group_returns_the_server_cursor_untouched() {
+        let mut state = view_state();
+        let server_cursor = state.cursor_id;
+        reduce_local(&mut state, Action::Down, ROWS);
+        state.warp_view = false;
+        state.warp_group_shown = false;
+        assert_eq!(state.cursor_id, server_cursor);
+        assert_eq!(
+            state.warp_cursor.as_deref(),
+            Some("b"),
+            "and the group's own cursor is kept, so reopening lands where it was left"
+        );
     }
 }

@@ -4,6 +4,8 @@ use crate::{
     state::{ModalState, UiState},
     theme, traffic,
 };
+#[cfg(feature = "warp")]
+use neko_domain::warp::WarpTunnelKind;
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Margin},
@@ -328,6 +330,80 @@ pub fn render(frame: &mut Frame, state: &UiState) {
                     .title_bottom(" emergency channel · not for load ")
                     .title_alignment(ratatui::layout::Alignment::Center))
                 .wrap(Wrap { trim: false }),
+            area,
+        ),
+        // The `a` modal (`ADR-0104`). The note at the top is the reason this modal exists rather than
+        // a decoration on it: on many networks the registration endpoint is blocked, and a user who
+        // presses `a` on a bare connection gets a timeout that reads like a defect in this product.
+        // The note names the two things that make it work — an unblocked egress and TUN — *before* the
+        // fields, because it is the answer to the question the user is about to have.
+        //
+        // The two arms are one modal on purpose: the first question is where the profile comes from,
+        // and both answers share everything after it. The `source` and `field` indices are `u8`s (see
+        // the variant's doc), which is why the selection is rendered from comparisons rather than
+        // from a `match` on an enum.
+        #[cfg(feature = "warp")]
+        ModalState::WarpAdd {
+            source,
+            transport,
+            path,
+            field,
+            accept_tos,
+            error,
+        } => {
+            let active = match *field {
+                0 => "source",
+                1 => "transport",
+                2 => "path",
+                _ => "terms",
+            };
+            let (generate, import) = if *source == 0 {
+                ("(*)", "( )")
+            } else {
+                ("( )", "(*)")
+            };
+            let (wireguard, masque) = if *transport == WarpTunnelKind::WireGuard {
+                ("(*)", "( )")
+            } else {
+                ("( )", "(*)")
+            };
+            let path_line = if *source == 0 {
+                "Path: — (a generated profile has no file to read)".to_owned()
+            } else {
+                format!("Path: {path}")
+            };
+            // The terms are rendered only on the arm that has them, and shown as satisfied rather than
+            // absent on the other: a user who switches arms should see the requirement change, not a
+            // line silently disappear and reappear.
+            let terms = if *source == 0 {
+                format!(
+                    "[{}] I accept Cloudflare's terms of service — required to register",
+                    if *accept_tos { "x" } else { " " }
+                )
+            } else {
+                "[–] Terms — not asked for on an import; it registers nothing".to_owned()
+            };
+            let error_line = error
+                .as_deref()
+                .map_or(String::new(), |value| format!("\n\nError: {value}"));
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "! Cloudflare's registration endpoint is blocked by many providers.\n  Connect through a server (or a zapret exit) that can reach\n  api.devices.cloudflare.com and turn TUN on first — otherwise this times out.\n\n{generate} Generate here — register a new device now\n{import} Import file — read an existing WireGuard/MASQUE profile\n\nTransport:\n{wireguard} WireGuard — through the bundled xray engine\n{masque} MASQUE — through usque\n\n{path_line}\n\n{terms}\n\nField: {active} · Tab/Shift+Tab switches · ←/→/Space selects · Ctrl+Enter/F2 creates · Esc cancels{error_line}"
+                ))
+                .block(block.title(" Add a WARP profile "))
+                .wrap(Wrap { trim: false }),
+                area,
+            );
+        }
+        // `d` on a profile (`ADR-0104`). A confirmation because the row is a **secrets file**: the
+        // removal is not undone by adding the profile back, since a new profile registers a new key.
+        #[cfg(feature = "warp")]
+        ModalState::WarpRemoveConfirm { name, .. } => frame.render_widget(
+            Paragraph::new(format!(
+                "Remove the WARP profile {name}?\n\nIts secrets file is deleted with the catalogue row. Adding the profile back registers a new key — the old one cannot be restored.\n\nThe active profile and the one that came from account.json are refused by the backend; Esc closes this and leaves everything as it was.\n\nEnter removes it · Esc cancels"
+            ))
+            .block(block.title(" Remove WARP profile "))
+            .wrap(Wrap { trim: false }),
             area,
         ),
         ModalState::ZapretAuxOnly { strategy } => {

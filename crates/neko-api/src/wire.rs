@@ -270,6 +270,50 @@ pub const WARP_DOCTOR_PATH: &str = "/v1/warp/doctor";
 #[cfg(feature = "warp")]
 pub const WARP_FORGET_PATH: &str = "/v1/warp/forget";
 
+/// The profile catalogue's routes (`ADR-0100` decision 7, supplement §5).
+///
+/// The catalogue is a collection, so it is addressed as one: `WARP_PROFILES_PATH` is the collection
+/// (`GET` to list, `POST` to add) and `WARP_PROFILE_PATH` is one member, with the two verbs that are
+/// not `DELETE` hanging off it. The id is a path segment rather than a body field because it *is* the
+/// identity — the same shape `/v1/profiles/{id}` already uses for the other catalogue in this API.
+///
+/// `WARP_PROFILE_PATH` is registered only for `DELETE`: axum carries no method in the path, and the
+/// two `POST`s below are separate constants so a typo in one cannot silently point at the other.
+#[cfg(feature = "warp")]
+pub const WARP_PROFILES_PATH: &str = "/v1/warp/profiles";
+#[cfg(feature = "warp")]
+pub const WARP_PROFILE_PATH: &str = "/v1/warp/profiles/{id}";
+#[cfg(feature = "warp")]
+pub const WARP_PROFILE_USE_PATH: &str = "/v1/warp/profiles/{id}/use";
+#[cfg(feature = "warp")]
+pub const WARP_PROFILE_TEST_PATH: &str = "/v1/warp/profiles/{id}/test";
+
+/// `POST /v1/warp/profiles` — the two ways a profile comes into existence (`ADR-0100`, supplement D5).
+///
+/// An **internally tagged** enum with **struct** variants, which is the only shape this codebase's
+/// serde rule permits for a tagged enum: a newtype over a primitive would serialize but not
+/// deserialize, and the failure would never appear in an in-process test. `Generate` carries the
+/// transport and an optional egress; `Import` carries a path. `accept_tos` is on the **generate** arm
+/// only, for the reason `WarpSetupRequest` requires it: registering a device accepts Cloudflare's
+/// terms, and a default of `true` would be this code accepting on the user's behalf. Importing a
+/// `.conf` registers nothing and has no terms to accept — the CLI's `warp profile import` has no
+/// `--accept-tos` for the same reason, and a wire field that is required but ignored would be a lie
+/// about what the request means.
+#[cfg(feature = "warp")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WarpProfileAddRequest {
+    Generate {
+        transport: neko_domain::warp::WarpTunnelKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<String>,
+        accept_tos: bool,
+    },
+    Import {
+        path: String,
+    },
+}
+
 /// `POST /v1/warp/setup`. `accept_tos` is required and explicit: without it the service refuses
 /// **before any request leaves the machine** (handbook §11.4, `WarpTosRequired`).
 #[cfg(feature = "warp")]
@@ -333,6 +377,10 @@ mod tests {
             WARP_TEST_PATH,
             WARP_DOCTOR_PATH,
             WARP_FORGET_PATH,
+            WARP_PROFILES_PATH,
+            WARP_PROFILE_PATH,
+            WARP_PROFILE_USE_PATH,
+            WARP_PROFILE_TEST_PATH,
         ];
         for path in paths {
             assert!(path.starts_with("/v1/warp"), "{path}");
@@ -342,6 +390,66 @@ mod tests {
         let before = sorted.len();
         sorted.dedup();
         assert_eq!(sorted.len(), before, "a path is registered twice");
+    }
+
+    /// The add request round-trips through serde, and the two arms are told apart by `kind`.
+    /// The round trip is the assertion that matters: an internally tagged enum over a *newtype* of a
+    /// primitive serializes happily and then fails to deserialize, and no in-process test that only
+    /// builds the value would ever see it. Both arms are exercised, and so is the absent `via`, which
+    /// is the field a hand-written JSON body is most likely to leave out.
+    #[cfg(feature = "warp")]
+    #[test]
+    fn the_profile_add_request_round_trips() {
+        let generate = WarpProfileAddRequest::Generate {
+            transport: neko_domain::warp::WarpTunnelKind::WireGuard,
+            via: None,
+            accept_tos: true,
+        };
+        let json = serde_json::to_string(&generate).expect("serialize");
+        assert!(json.contains("\"kind\":\"generate\""), "{json}");
+        assert!(json.contains("\"wireguard\""), "{json}");
+        let back: WarpProfileAddRequest = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, generate);
+
+        // A body without `via` at all, which is what a client that never read the schema sends.
+        let minimal: WarpProfileAddRequest = serde_json::from_str(
+            r#"{"kind":"generate","transport":"wireguard","accept_tos":true}"#,
+        )
+        .expect("deserialize without via");
+        assert_eq!(minimal, generate);
+
+        let import = WarpProfileAddRequest::Import {
+            path: "/tmp/WARP.conf".to_owned(),
+        };
+        let json = serde_json::to_string(&import).expect("serialize");
+        assert!(json.contains("\"kind\":\"import\""), "{json}");
+        // The import arm carries no consent, and the test says so rather than leaving it implied: a
+        // `accept_tos` that reappeared here would be this type claiming the user agreed to something
+        // the import path never asks about.
+        assert!(!json.contains("accept_tos"), "{json}");
+        let back: WarpProfileAddRequest = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, import);
+    }
+
+    /// The three per-profile templates carry the placeholder the client substitutes, and nothing else.
+    ///
+    /// The client builds a concrete path with `replace("{id}", …)` rather than a `format!` literal, so
+    /// the constant is the only place the shape lives — and a template that lost its placeholder would
+    /// make `replace` a no-op that quietly requested the *collection* for a single-member verb.
+    #[cfg(feature = "warp")]
+    #[test]
+    fn the_profile_templates_carry_the_placeholder_the_client_fills() {
+        for template in [
+            WARP_PROFILE_PATH,
+            WARP_PROFILE_USE_PATH,
+            WARP_PROFILE_TEST_PATH,
+        ] {
+            assert!(template.contains("{id}"), "{template}");
+            let filled = template.replace("{id}", "01J0EXAMPLE");
+            assert!(!filled.contains('{'), "{filled}");
+            assert!(filled.starts_with("/v1/warp/profiles/"), "{filled}");
+            assert_ne!(filled, WARP_PROFILES_PATH, "{filled} names the collection");
+        }
     }
 
     /// The resolver routes are distinct and namespaced, and the status path is **not** one of the

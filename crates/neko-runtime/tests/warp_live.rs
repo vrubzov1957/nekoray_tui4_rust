@@ -22,8 +22,9 @@
 //! registration goes through `DEFAULT_API_HOSTS` in the order the findings measured.
 //!
 //! Compiled only with the subsystem it exercises: `ADR-0084` puts `neko_runtime::warp` behind the
-//! `warp` feature, which is off by default, so this file is `cfg`-ed out of an ordinary
-//! `cargo test` — and `just warp-live` runs it with the feature on.
+//! `warp` feature, which `ADR-0105` turned **on** by default — so an ordinary `cargo test` now
+//! *builds* this file, though it still runs nothing here: the test below is `#[ignore]`d and
+//! `just warp-live` is what opts in.
 
 #![cfg(feature = "warp")]
 

@@ -17,7 +17,7 @@ use neko_domain::{
 // a nested `use`-tree item is not accepted by rustc — the whole statement has to carry the `cfg`
 // (`ADR-0084`).
 #[cfg(feature = "warp")]
-use neko_control::{WarpDoctor, WarpSetup};
+use neko_control::{WarpDoctor, WarpProfileAdded, WarpSetup};
 #[cfg(feature = "warp")]
 use neko_domain::warp::{WarpProbeReport, WarpSnapshot};
 use reqwest::Method;
@@ -938,6 +938,137 @@ impl Client {
             Self::Remote(r) => {
                 r.request(Method::POST, crate::wire::WARP_FORGET_PATH, None)
                     .await
+            }
+        }
+    }
+
+    /// The profile catalogue (`ADR-0100`).
+    ///
+    /// A separate read from [`Self::warp_status`] even though the snapshot carries the same rows: the
+    /// snapshot is published on a transition, so a list that only moved with the tunnel would hide a
+    /// profile the moment it was added.
+    #[cfg(feature = "warp")]
+    pub async fn warp_profiles(
+        &self,
+    ) -> Result<Vec<neko_domain::warp::WarpProfileSummary>, PublicError> {
+        match self {
+            Self::Embedded(a) => a.warp_profile_list().await,
+            Self::Remote(r) => {
+                r.request(Method::GET, crate::wire::WARP_PROFILES_PATH, None)
+                    .await
+            }
+        }
+    }
+
+    /// Register a fresh Cloudflare device and add it to the catalogue (`ADR-0101`).
+    ///
+    /// `accept_tos` is carried, never defaulted: the acceptance is the user's, asked for by the caller
+    /// — the CLI's `--accept-tos`, the add modal's explicit confirmation — and a client that quietly
+    /// sent `true` would be accepting Cloudflare's terms on their behalf (handbook §11.4). The gate
+    /// itself is [`neko_control::AppService::warp_profile_add_generated`], which both arms below reach,
+    /// so a caller that passes `false` gets a named refusal rather than a silent registration.
+    #[cfg(feature = "warp")]
+    pub async fn warp_profile_add_generated(
+        &self,
+        transport: neko_domain::warp::WarpTunnelKind,
+        via: Option<&str>,
+        accept_tos: bool,
+    ) -> Result<WarpProfileAdded, PublicError> {
+        match self {
+            Self::Embedded(a) => {
+                a.warp_profile_add_generated(transport, via, accept_tos)
+                    .await
+            }
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    crate::wire::WARP_PROFILES_PATH,
+                    Some(serde_json::json!({
+                        "kind": "generate",
+                        "transport": transport,
+                        "via": via,
+                        "accept_tos": accept_tos,
+                    })),
+                )
+                .await
+            }
+        }
+    }
+
+    /// Add a profile from a `wg-quick`/`AmneziaWG` `.conf` **on the machine running the service**.
+    ///
+    /// The path is a path on the *service's* host, not the client's: the daemon reads the file. A
+    /// remote client would be importing a file it cannot see, which is why the modal that uses this
+    /// is only offered against a local backend.
+    ///
+    /// No `accept_tos`: importing registers nothing with Cloudflare, so there are no terms to accept —
+    /// the same reason the CLI's `warp profile import` has no flag.
+    #[cfg(feature = "warp")]
+    pub async fn warp_profile_add_import(
+        &self,
+        path: &str,
+    ) -> Result<WarpProfileAdded, PublicError> {
+        match self {
+            Self::Embedded(a) => a.warp_profile_add_import(std::path::Path::new(path)).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    crate::wire::WARP_PROFILES_PATH,
+                    Some(serde_json::json!({
+                        "kind": "import",
+                        "path": path,
+                    })),
+                )
+                .await
+            }
+        }
+    }
+
+    /// Choose the profile the next `warp up` will start.
+    #[cfg(feature = "warp")]
+    pub async fn warp_profile_use(&self, id: &str) -> Result<WarpSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.warp_profile_use(id).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    &crate::wire::WARP_PROFILE_USE_PATH.replace("{id}", id),
+                    None,
+                )
+                .await
+            }
+        }
+    }
+
+    /// Remove a profile and its secrets file.
+    #[cfg(feature = "warp")]
+    pub async fn warp_profile_remove(&self, id: &str) -> Result<WarpSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.warp_profile_remove(id).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::DELETE,
+                    &crate::wire::WARP_PROFILE_PATH.replace("{id}", id),
+                    None,
+                )
+                .await
+            }
+        }
+    }
+
+    /// Sweep a profile's variants. The service answers only for the **active** profile, so a
+    /// non-active id comes back as `InvalidArgument` rather than as someone else's results.
+    #[cfg(feature = "warp")]
+    pub async fn warp_profile_test(&self, id: &str) -> Result<Vec<WarpProbeReport>, PublicError> {
+        match self {
+            Self::Embedded(a) => a.warp_profile_test(Some(id)).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    &crate::wire::WARP_PROFILE_TEST_PATH.replace("{id}", id),
+                    None,
+                )
+                .await
             }
         }
     }
