@@ -4538,9 +4538,14 @@ impl AppService {
         // the machine until the flag is set. The CLI keeps its own `require_tos` because it calls the
         // service directly, one layer below this.
         require_warp_tos(accept_tos)?;
-        self.warp_service()
+        let added = self
+            .warp_service()
             .profile_add_generated(transport, via)
-            .await
+            .await?;
+        // The row was written through the ordinary insert; the group's readers hear it the
+        // ordinary way.
+        self.reload_warp_group().await;
+        Ok(added)
     }
 
     /// Add a profile from a `wg-quick`/`AmneziaWG` `.conf` on this machine (`ADR-0100`).
@@ -4554,7 +4559,9 @@ impl AppService {
         &self,
         path: &std::path::Path,
     ) -> Result<WarpProfileAdded, PublicError> {
-        self.warp_service().profile_add_import(path).await
+        let added = self.warp_service().profile_add_import(path).await?;
+        self.reload_warp_group().await;
+        Ok(added)
     }
 
     /// Choose the profile `warp_up` will start (`ADR-0100`).

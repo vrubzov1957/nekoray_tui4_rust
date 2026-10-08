@@ -275,3 +275,13 @@ WgWarpSpec {                      MasqueWarpSpec {
   TOS→app_state) · A5 снос WARP_SLOTS · B3/B4 снос словаря WarpService/snapshot/API/CLI · C метка
   группы · D ADR-0117 + репоинт guard'ов + README · E гейты/архив. Дубликаты типов (runtime vs
   domain) — схлопнуть в B1.
+- **2026-10-08, модалка `a` переподключена — создание узлов работает на новой модели:**
+  `profile_add_generated`/`profile_add_import` больше не пишут `warp_profiles`/файлы: секреты
+  (регистрация или импорт) превращаются в самодостаточный `ServerSpec` (`spec_from_secrets`,
+  dedupe `warp:<kind>:<uuid>`) и пишутся одной записью `insert_node` → `warp_insert_node` в группу
+  WARP (`ensure_group` создаёт её как manual). `WarpProfileAdded.id` теперь = id строки узла.
+  app.rs-обёртки дергают `reload_warp_group()` после записи (обычный CatalogInvalidated).
+  Тест `an_imported_profile_is_listed_selectable_and_removable` (каталожный контракт) переписан в
+  `an_imported_file_becomes_a_self_contained_node_row`: 2 импорта = 2 строки, спек читается как
+  `WgWarpSpec` с usable-аккаунтом и туннелем из файла.
+  **Гейты: fmt ✓, check×2 ✓ 0 ошибок, тесты 1151/5средовых/2.**

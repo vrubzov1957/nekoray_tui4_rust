@@ -1847,23 +1847,13 @@ impl WarpService {
                 )
             }
         };
-        let draft = WarpProfileDraft {
-            id: id.clone(),
-            name: name.clone(),
-            source: WarpProfileSource::Generated,
-            tunnel: transport,
-            endpoint,
-            decoy,
-            has_client_id: secrets
-                .wireguard()
-                .is_some_and(|material| material.account.reserved.is_some()),
-            third_party_key: false,
-            created_at_ms: now,
-        };
-        self.persist_profile(draft, &secrets).await?;
+        let _ = (endpoint, decoy);
+        let server_id = self.insert_node("wg", &id, &name, &secrets).await?;
         self.mark_tos(now).await?;
-        self.engine.refresh().await?;
-        Ok(WarpProfileAdded { id, name })
+        Ok(WarpProfileAdded {
+            id: server_id.to_string(),
+            name,
+        })
     }
 
     /// Import a profile from a `wg-quick`/`AmneziaWG` `.conf` (supplement D5).
@@ -1918,21 +1908,19 @@ impl WarpService {
             decoy,
             endpoint: endpoint.clone(),
         };
-        let draft = WarpProfileDraft {
-            id: id.clone(),
-            name: name.clone(),
-            source: WarpProfileSource::Imported,
-            tunnel: WarpTunnelKind::WireGuard,
-            endpoint: Some(endpoint),
-            decoy: decoy_label,
-            has_client_id: material.account.reserved.is_some(),
-            third_party_key: true,
-            created_at_ms: now,
-        };
-        self.persist_profile(draft, &WarpSecrets::WireGuard(material))
+        let _ = (endpoint, decoy_label, id, now);
+        let server_id = self
+            .insert_node(
+                "wg",
+                &uuid::Uuid::now_v7().to_string(),
+                &name,
+                &WarpSecrets::WireGuard(material),
+            )
             .await?;
-        self.engine.refresh().await?;
-        Ok(WarpProfileAdded { id, name })
+        Ok(WarpProfileAdded {
+            id: server_id.to_string(),
+            name,
+        })
     }
 
     /// Every profile, oldest first, with the legacy `account.json` materialised into a row.
@@ -2051,6 +2039,31 @@ impl WarpService {
     /// Row first, then file: a crash between them leaves a row without a body, which reads as an
     /// unusable profile rather than as a secret with no name. A file that cannot be written rolls the
     /// row back, so the catalogue never shows a profile that cannot start.
+    /// Write the freshly acquired node as a **self-contained** row (`ADR-0117`).
+    ///
+    /// The `a` modal's one write: registration/import produced secrets, the secrets become a
+    /// `ServerSpec` with the credentials inside, and the row lands in the WARP group through the
+    /// ordinary insert. No catalogue row, no secrets file, no healing pass afterwards.
+    async fn insert_node(
+        &self,
+        kind: &str,
+        id: &str,
+        name: &str,
+        secrets: &WarpSecrets,
+    ) -> Result<ServerId, PublicError> {
+        let group = self.ensure_group().await?;
+        let (spec, dedupe_key) = spec_from_secrets(kind, id, secrets);
+        self.db
+            .warp_insert_node(
+                group.id,
+                group.revision,
+                name.to_owned(),
+                dedupe_key.clone(),
+                spec,
+            )
+            .await
+    }
+
     async fn persist_profile(
         &self,
         draft: WarpProfileDraft,
@@ -2725,6 +2738,103 @@ fn decoy_to_runtime(decoy: &neko_domain::WarpDecoy) -> neko_runtime::warp::decoy
                 }
                 neko_domain::DecoyPart::Random(count) => {
                     neko_runtime::warp::decoy::DecoyPart::Random(*count)
+                }
+            })
+            .collect(),
+        jc: decoy.jc,
+        jmin: decoy.jmin,
+        jmax: decoy.jmax,
+    }
+}
+
+/// The spec a freshly acquired node is written as (`ADR-0117`): credentials inside, the tunnel as
+/// the address everything downstream reads, the measured recipe attached.
+fn spec_from_secrets(
+    kind: &str,
+    id: &str,
+    secrets: &WarpSecrets,
+) -> (neko_domain::ServerSpec, String) {
+    let source = neko_domain::SourceMeta {
+        source_kind: neko_domain::SourceKind::Manual,
+        source_name: None,
+        imported_at_ms: now_ms(),
+        original_format: neko_domain::ImportFormat::Uri,
+    };
+    let dedupe_key = format!("warp:{kind}:{id}");
+    match secrets {
+        WarpSecrets::WireGuard(material) => {
+            let port = material
+                .account
+                .endpoint_ports
+                .first()
+                .copied()
+                .unwrap_or(neko_runtime::warp::wgconf::own_endpoint_port(&[]));
+            let spec = neko_domain::ServerSpec::Wgx(neko_domain::WgWarpSpec {
+                tunnel: neko_domain::Endpoint {
+                    host: material.endpoint.clone().into(),
+                    port,
+                },
+                account: neko_domain::WgAccount {
+                    private_key: material.account.private_key.clone(),
+                    address_v4: material.account.address_v4.clone(),
+                    address_v6: material.account.address_v6.clone(),
+                    peer_public_key: material.account.peer_public_key.clone(),
+                    mtu: material.account.mtu,
+                    reserved: material.account.reserved.clone(),
+                    device_id: material.account.device_id.clone(),
+                    access_token: material.account.access_token.clone(),
+                    endpoint_ports: material.account.endpoint_ports.clone(),
+                    created_at_ms: material.account.created_at_ms,
+                },
+                decoy: runtime_decoy_to_domain(&material.decoy),
+                source,
+            });
+            (spec, dedupe_key)
+        }
+        WarpSecrets::Masque(account) => {
+            let host = [&account.endpoint_v4, &account.endpoint_h2_v4]
+                .into_iter()
+                .find(|value| !value.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| account.ipv4.clone());
+            let spec = neko_domain::ServerSpec::Mu(neko_domain::MasqueWarpSpec {
+                tunnel: neko_domain::Endpoint {
+                    host: host.into(),
+                    port: neko_runtime::warp::profile::MASQUE_DIAL_PORT,
+                },
+                account: neko_domain::MasqueAccount {
+                    private_key: account.private_key.clone(),
+                    device_id: account.device_id.clone(),
+                    access_token: account.access_token.clone(),
+                    endpoint_pub_key: account.endpoint_pub_key.clone(),
+                    endpoint_v4: account.endpoint_v4.clone(),
+                    endpoint_v6: account.endpoint_v6.clone(),
+                    endpoint_h2_v4: account.endpoint_h2_v4.clone(),
+                    endpoint_h2_v6: account.endpoint_h2_v6.clone(),
+                    ipv4: account.ipv4.clone(),
+                    ipv6: account.ipv6.clone(),
+                    created_at_ms: account.created_at_ms,
+                },
+                decoy: neko_domain::WarpDecoy::none(),
+                source,
+            });
+            (spec, dedupe_key)
+        }
+    }
+}
+
+/// The decoy recipe, across the temporary domain/runtime split.
+fn runtime_decoy_to_domain(decoy: &neko_runtime::warp::decoy::WarpDecoy) -> neko_domain::WarpDecoy {
+    neko_domain::WarpDecoy {
+        chain: decoy
+            .chain
+            .iter()
+            .map(|part| match part {
+                neko_runtime::warp::decoy::DecoyPart::Bytes(bytes) => {
+                    neko_domain::DecoyPart::Bytes(bytes.clone())
+                }
+                neko_runtime::warp::decoy::DecoyPart::Random(count) => {
+                    neko_domain::DecoyPart::Random(*count)
                 }
             })
             .collect(),

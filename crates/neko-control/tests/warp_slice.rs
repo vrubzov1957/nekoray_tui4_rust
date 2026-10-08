@@ -807,9 +807,10 @@ const WARP_CONF: &str = "[Interface]\nPrivateKey = <placeholder>\nAddress = 172.
 /// can never connect.
 const NOT_WARP_CONF: &str = "[Interface]\nPrivateKey = <placeholder>\nAddress = 172.16.0.2/32\n\n[Peer]\nPublicKey = aGVsbG8td29ybGQtcGxhY2Vob2xkZXItbm90LWtleQ=\nAllowedIPs = 0.0.0.0/0\nEndpoint = 1.2.3.4:51820\n";
 
-/// An imported profile is listed, selectable, and removable with its secrets file.
+/// An imported `.conf` becomes a **self-contained node row** in the WARP group (`ADR-0117`): the
+/// credentials ride in the spec, two imports are two nodes, and no catalogue row is written.
 #[tokio::test]
-async fn an_imported_profile_is_listed_selectable_and_removable() {
+async fn an_imported_file_becomes_a_self_contained_node_row() {
     let root = TempRoot::new("profile-crud");
     let engine = ScriptedEngine::up_ok();
     let service = root.service(Arc::clone(&engine) as Arc<dyn TunnelEngine>);
@@ -827,45 +828,40 @@ async fn an_imported_profile_is_listed_selectable_and_removable() {
         .profile_add_import(&second_file)
         .await
         .expect("import 2");
-    let listed = service.profile_list().await.expect("list");
-    assert_eq!(listed.len(), 2, "both rows are in the catalogue");
-    assert!(listed.iter().any(|p| p.id == first.id));
-    assert!(listed.iter().any(|p| p.id == second.id));
-    let row = listed.iter().find(|p| p.id == first.id).expect("first");
-    assert_eq!(row.endpoint.as_deref(), Some("162.159.195.1"));
-    assert_eq!(row.label(), "wireguard · xray · 162.159.195.1 · quic");
 
-    // Selecting is a database fact, and removing the **active** profile is refused.
-    service.profile_use(&first.id).await.expect("use first");
-    // The active id lives in the database; the scripted engine does not compose it into a snapshot,
-    // so the assertion reads the row the service wrote.
-    let active = root
-        .db
-        .warp_active_profile()
-        .await
-        .expect("read active")
-        .expect("one is active");
-    assert_eq!(active.id, first.id);
-    let refused = service
-        .profile_remove(&first.id)
-        .await
-        .expect_err("active profile");
-    assert_eq!(refused.code, ErrorCode::Conflict);
-
-    // Switching away lets it go, secrets file included.
-    service.profile_use(&second.id).await.expect("use second");
-    let secrets = root.paths.warp_profile_file(&first.id);
-    assert!(secrets.is_file(), "the secrets file was written");
-    service
-        .profile_remove(&first.id)
-        .await
-        .expect("remove first");
+    let groups = root.db.list_groups().await.expect("groups");
+    let group = groups
+        .iter()
+        .find(|group| group.name == neko_domain::warp::WARP_GROUP_NAME)
+        .expect("the WARP group exists");
+    let (_, rows) = root.db.list_summaries(group.id).await.expect("rows");
+    assert_eq!(rows.len(), 2, "two imports, two node rows");
     assert!(
-        !secrets.exists(),
-        "the secrets file is removed with the row"
+        rows.iter().any(|row| row.id.to_string() == first.id),
+        "the added id is the node row's id"
     );
-    let listed = service.profile_list().await.expect("list");
-    assert!(listed.iter().all(|p| p.id != first.id));
+    assert!(rows.iter().any(|row| row.id.to_string() == second.id));
+    // The row is self-contained: its spec reads back as a WgWarpSpec with a usable account, and
+    // the tunnel is the file's own endpoint.
+    let stored = root
+        .db
+        .get_server(
+            rows.iter()
+                .find(|row| row.id.to_string() == first.id)
+                .expect("first")
+                .id,
+        )
+        .await
+        .expect("read")
+        .expect("exists");
+    match &stored.spec {
+        neko_domain::ServerSpec::Wgx(node) => {
+            assert!(node.account.is_usable(), "the credentials are in the spec");
+            assert_eq!(&*node.tunnel.host, "162.159.195.1");
+            assert_eq!(node.tunnel.port, 2408);
+        }
+        other => panic!("an import is a WGx node, got {other:?}"),
+    }
 }
 
 /// A non-WARP file is refused with the classification error, and nothing is written.
