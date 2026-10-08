@@ -166,8 +166,9 @@ impl ServerTester {
         spec: &ServerSpec,
         mode: ServerTestMode,
         cancellation: CancellationToken,
+        warp_socks_port: Option<u16>,
     ) -> ServerTestResult {
-        match self.run(spec, mode, cancellation).await {
+        match self.run(spec, mode, cancellation, warp_socks_port).await {
             Ok(result) => result,
             Err(error) => ServerTestResult {
                 error: Some(public_error_text(&error)),
@@ -181,7 +182,16 @@ impl ServerTester {
         spec: &ServerSpec,
         mode: ServerTestMode,
         cancellation: CancellationToken,
+        warp_socks_port: Option<u16>,
     ) -> Result<ServerTestResult, PublicError> {
+        // A WARP node's spec cannot be compiled directly (`ADR-0117`): the plan dials the node's
+        // own sidecar, whose port is a start-time decision the caller makes before testing. When
+        // the port is here, the test measures the **tunnel** through a synthetic SOCKS bridge —
+        // the same shape the Xray path below uses for its own sidecar.
+        if let Some(port) = warp_socks_port {
+            let bridged = crate::xray::synthetic_socks_spec(spec, port);
+            return self.run_sing_box(&bridged, mode, cancellation).await;
+        }
         if spec.required_backend() != RequiredBackend::Xray {
             return self.run_sing_box(spec, mode, cancellation).await;
         }

@@ -506,8 +506,11 @@ impl RuntimeHandle {
         spec: &ServerSpec,
         mode: ServerTestMode,
         cancellation: CancellationToken,
+        warp_socks_port: Option<u16>,
     ) -> ServerTestResult {
-        self.tester.test(spec, mode, cancellation).await
+        self.tester
+            .test(spec, mode, cancellation, warp_socks_port)
+            .await
     }
     pub async fn apply(
         &self,

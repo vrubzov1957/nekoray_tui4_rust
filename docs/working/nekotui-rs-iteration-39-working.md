@@ -223,3 +223,17 @@ WgWarpSpec {                      MasqueWarpSpec {
   молчаливый loopback. Тесты `outbound(...)` в хвосте файла — второй аргумент `None`.
   Тест `'"server":v.sidecar.host'`-guard в verify-static (ADR-0113) репоинтится в фазе D3 на
   наличие `warp_sidecar` в CompileInput.
+- **2026-10-08, A2 выполнен (дерево всё ещё красное из-за store):** compiler.rs WARP-arm = явный
+  отказ («must be bridged»); tester.rs `test/run` + параметр `warp_socks_port: Option<u16>` — мост
+  через `crate::xray::synthetic_socks_spec` (прецедент xray-ветки); coordinator.rs `test_server`
+  протягивает параметр. **Уточнение дизайна (заменяет CompileInput.warp_sidecar):** мост —
+  `synthetic_socks_spec`, подстановка spec'ов делается в control ДО передачи в coordinator; компилятор
+  и CompileInput НЕ меняются. neko-runtime зелёный.
+- **Дальше (следующая сессия, по порядку):** (1) store/warp.rs A3-min: заменить node-writing половину
+  (WarpRowRequest/WarpRowEnsure/matches_contract/repair_row/warp_server/warp_node_spec/
+  warp_dedupe_key/find_row, строки ~84-475) на `insert_warp_node(group_id, spec) -> ServerId`
+  (обычный INSERT servers, dedupe `warp:<transport>:<sha256(private_key)>`); профиль-каталог
+  (WarpProfileRow/Draft/CRUD) и warp_state ПРОДЕРЖАТЬ до фазы B (компилируемость), удалить в B.
+  (2) Каскад control (warp.rs/app.rs — актёр, ensure_sidecar_for c подстановкой моста, tester.test
+  +4-й аргумент), api (wire/client/server), tui (server_details/reducer/app), bins/nekotui/warp.rs,
+  тест warp_slice.rs. (3) A4 фолд, A5 порты, B-E по плану §1.
