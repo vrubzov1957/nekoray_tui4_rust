@@ -36,7 +36,7 @@ pub use coordinator::{RuntimeHandle, RuntimeManager};
 pub use runtime_log::{RuntimeLogLine, RuntimeLogStream};
 pub use singbox::{SingBoxInfo, SingBoxResolver};
 pub use tester::{ServerTestMode, ServerTestResult};
-pub use xray::{XrayInfo, XrayResolver};
+pub use xray::{XrayInfo, XrayResolver, synthetic_socks_spec};
 // The raw-tier track's public surface. `CompiledZapretConfig`/`CompileTarget` are re-exported
 // because they are the parameter types of `RuntimeHandle::zapret_apply`, and a public method whose
 // arguments can only be named through a module path is awkward to call from `neko-control`.

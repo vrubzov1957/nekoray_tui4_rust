@@ -2417,21 +2417,26 @@ impl AppService {
         // its absence is exactly what the maintainer saw: a latency of 1 ms against loopback and a
         // speed test that could never pass, because the SOCKS port had nothing behind it.
         #[cfg(feature = "warp")]
-        if let Err(error) = self.ensure_sidecar_for(&stored.spec).await {
-            self.inner
-                .events
-                .log(
-                    "debug",
-                    format!(
-                        "the WARP sidecar for {} did not start: {}",
-                        row.id, error.message
-                    ),
-                )
-                .await;
-            self.patch_latency_result(row.id, TestStatus::Error, None)
-                .await;
-            return Some(TestStatus::Error);
-        }
+        let warp_port = match self.ensure_sidecar_for(None, &stored.spec).await {
+            Ok(port) => port,
+            Err(error) => {
+                self.inner
+                    .events
+                    .log(
+                        "debug",
+                        format!(
+                            "the WARP sidecar for {} did not start: {}",
+                            row.id, error.message
+                        ),
+                    )
+                    .await;
+                self.patch_latency_result(row.id, TestStatus::Error, None)
+                    .await;
+                return Some(TestStatus::Error);
+            }
+        };
+        #[cfg(not(feature = "warp"))]
+        let warp_port = None;
         let result = self
             .inner
             .runtime
@@ -2941,21 +2946,26 @@ impl AppService {
         // a speed test against a WARP node measures the **tunnel**, so the sidecar has to be up before
         // the measuring plan is compiled (`ADR-0113`).
         #[cfg(feature = "warp")]
-        if let Err(error) = self.ensure_sidecar_for(&stored.spec).await {
-            self.inner
-                .events
-                .log(
-                    "debug",
-                    format!(
-                        "the WARP sidecar for {server_id} did not start: {}",
-                        error.message
-                    ),
-                )
-                .await;
-            self.patch_speed_result(server_id, TestStatus::Error, None, None, None, None, None)
-                .await?;
-            return Ok(Some(TestStatus::Error));
-        }
+        let warp_port = match self.ensure_sidecar_for(None, &stored.spec).await {
+            Ok(port) => port,
+            Err(error) => {
+                self.inner
+                    .events
+                    .log(
+                        "debug",
+                        format!(
+                            "the WARP sidecar for {server_id} did not start: {}",
+                            error.message
+                        ),
+                    )
+                    .await;
+                self.patch_speed_result(server_id, TestStatus::Error, None, None, None, None, None)
+                    .await?;
+                return Ok(Some(TestStatus::Error));
+            }
+        };
+        #[cfg(not(feature = "warp"))]
+        let warp_port = None;
         let result = self
             .inner
             .runtime
@@ -3392,7 +3402,17 @@ impl AppService {
         let mut specs = HashMap::with_capacity(desired.connections.len());
         for connection in &desired.connections {
             let stored = self.load_compatible_server(connection.server_id).await?;
-            specs.insert(connection.server_id, stored.spec);
+            // A WARP node is a SOCKS dial to its own sidecar from the plan's point of view
+            // (`ADR-0117`): the sidecar is started first, and the plan receives the **bridged**
+            // loopback spec - the compiler itself refuses an unbridged `WGx`/`Mu`.
+            let spec = match self
+                .ensure_sidecar_for(Some(connection.server_id), &stored.spec)
+                .await?
+            {
+                Some(port) => neko_runtime::synthetic_socks_spec(&stored.spec, port),
+                None => stored.spec,
+            };
+            specs.insert(connection.server_id, spec);
         }
         Ok(specs)
     }
@@ -4298,18 +4318,33 @@ impl AppService {
     /// [`ErrorCode::WarpEngineUnavailable`] when the profile's engine is not installed, which is the
     /// answer a connect to a `WGx`/`Mu` node on a machine without `xray` or `usque` should give.
     #[cfg(feature = "warp")]
-    async fn ensure_sidecar_for(&self, spec: &ServerSpec) -> Result<(), PublicError> {
-        if matches!(spec, ServerSpec::Wgx(_) | ServerSpec::Mu(_)) {
-            return Err(PublicError::new(
-                ErrorCode::WarpEngineUnavailable,
-                "the WARP runtime is being rebuilt (iteration 39, `ADR-0117`)",
-            )
-            .detail(
-                "nodes become self-contained before connects resume; see \
-                 docs/working/nekotui-rs-iteration-39-working.md",
-            ));
-        }
-        Ok(())
+    async fn ensure_sidecar_for(
+        &self,
+        server_id: Option<ServerId>,
+        spec: &ServerSpec,
+    ) -> Result<Option<u16>, PublicError> {
+        let Some(secrets) = crate::warp::secrets_from_spec(spec) else {
+            return Ok(None);
+        };
+        // The key is the node's id when the caller has one and the tunnel's address otherwise:
+        // both are 1:1 with "which node this sidecar is for", and the actor is idempotent per key.
+        let key = server_id
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| format!("spec:{}:{}", spec.endpoint().host, spec.endpoint().port));
+        // Interim port: the context's WARP port. One live sidecar at a time; the per-node AUX
+        // allocation lands with the label phase (working doc §1, C).
+        let port = neko_domain::ports::warp_port(self.inner.cfg.app_config.socks_port);
+        self.inner
+            .warp
+            .up_spec(&key, port, secrets)
+            .await
+            .map_err(|error| {
+                error.detail(format!(
+                    "the WARP node {} could not be started; the node was not reached",
+                    key
+                ))
+            })?;
+        Ok(Some(port))
     }
 
     /// The same prerequisite, asked by row id — the shape the two connect paths have in hand.
@@ -4327,7 +4362,9 @@ impl AppService {
             .await?
             .map(|stored| stored.spec)
             .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "server not found"))?;
-        self.ensure_sidecar_for(&spec).await
+        self.ensure_sidecar_for(Some(server_id), &spec)
+            .await
+            .map(|_| ())
     }
 
     /// Register a device and write `account.json` (handbook §11.2 `setup`).

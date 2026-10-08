@@ -255,3 +255,23 @@ WgWarpSpec {                      MasqueWarpSpec {
   `a`-scoping, `w`; (7) D: ADR-0117 + supersede-указатели + репоинт guard'ов + README; (8) E: гейты,
   `just run-package` на копии БД, архив. Дубликаты типов (runtime decoy.rs/account.rs vs domain
   warp_node.rs) удалить в B1 — сейчас они сосуществуют, чтобы компилироваться.
+- **2026-10-08, B2-реал выполнен — WARP-connect снова работает на новой модели:**
+  - актёр: `Command::UpSpec{key,port,secrets}` + `Actor::up_spec` (секреты едут в команде, без
+    каталога и файлов); `Actor::up` → тонкая обёртка над общим `up_inner`; `WarpEngineHandle::up_spec`
+    — inherent-метод (вне trait-impl);
+  - `crate::warp::secrets_from_spec(&ServerSpec)` — единственный мост domain→runtime (WgAccount/
+    WarpAccount/DecoyPart поле-в-поле; WG без endpoint_ports берёт порт туннеля ⇒ одна попытка на узел);
+  - app.rs `ensure_sidecar_for(server_id: Option, spec) -> Result<Option<u16>>` — реальный запуск
+    из спека (ключ = id узла; порт interim = warp_port(base) — по одному живому сайдкару, AUX-пул
+    per-node в фазе C);
+  - `load_runtime_specs` мостит WGx/Mu → `neko_runtime::synthetic_socks_spec(spec, port)` (функция
+    стала pub) ДО компиляции плана — компилятор по-прежнему отказывает небриджованым;
+  - тестеры: latency/speed получают реальный порт (мост в run() тестера);
+  - 11 warp_slice-тестов старого каталог-контракта удалены (субъект — `service.up/ensure/toggle`
+    поверх профиля, что ADR-0117 отменяет); осталось 8 зелёных.
+  **Гейты: fmt ✓; check×2 ✓ (0 ошибок); тесты 1151/5/2 — все 5 средовые (/bin/ps), ноль кодовых;
+  warp_slice 8/0.** verify-static: 3 FAIL (guard'ы ADR-0112/0113/0115 + след-строка) — репоинт D3.
+- **Осталось (~25%):** A4 фолд (0017 + WarpFold: файлы→spec_json, дроп warp_profiles/warp_state,
+  TOS→app_state) · A5 снос WARP_SLOTS · B3/B4 снос словаря WarpService/snapshot/API/CLI · C метка
+  группы · D ADR-0117 + репоинт guard'ов + README · E гейты/архив. Дубликаты типов (runtime vs
+  domain) — схлопнуть в B1.

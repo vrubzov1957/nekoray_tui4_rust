@@ -175,6 +175,28 @@ pub trait TunnelEngine: Send + Sync {
     ) -> BoxFuture<'a, Result<Vec<WarpProbeReport>, PublicError>>;
 }
 
+/// The spec-driven start surface (`ADR-0117`), outside the trait: the profile-keyed trait methods
+/// serve the CLI's catalogue flow; nodes are keyed by id and carry their own secrets.
+impl WarpEngineHandle {
+    pub fn up_spec<'a>(
+        &'a self,
+        key: &'a str,
+        port: u16,
+        secrets: WarpSecrets,
+    ) -> BoxFuture<'a, Result<(), PublicError>> {
+        Box::pin(async move {
+            let (reply, answer) = oneshot::channel();
+            self.send(Command::UpSpec {
+                key: key.to_owned(),
+                port,
+                secrets,
+                reply,
+            })?;
+            answer.await.map_err(|_| actor_gone())?
+        })
+    }
+}
+
 /// How the WARP algorithm reads and moves the Primary role.
 ///
 /// A trait rather than an `AppService` field because the two would own each other: `AppService`
@@ -259,6 +281,13 @@ enum Command {
         wanted: Option<String>,
         reply: oneshot::Sender<Result<(), PublicError>>,
     },
+    /// Start one sidecar from **spec-carried** secrets (`ADR-0117`); `key` is the node's id.
+    UpSpec {
+        key: String,
+        port: u16,
+        secrets: WarpSecrets,
+        reply: oneshot::Sender<Result<(), PublicError>>,
+    },
     /// Stop one profile's sidecar, or every one of them when `profile` is `None`.
     Down {
         profile: Option<String>,
@@ -323,6 +352,10 @@ impl WarpEngineHandle {
                         match command {
                             Command::Up { profile, port, wanted, reply } => {
                                 let result = actor.up(&profile, port, wanted.as_deref(), &snapshot_tx).await;
+                                let _ = reply.send(result);
+                            }
+                            Command::UpSpec { key, port, secrets, reply } => {
+                                let result = actor.up_spec(&key, port, secrets, &snapshot_tx).await;
                                 let _ = reply.send(result);
                             }
                             Command::Down { profile, reply } => {
@@ -1054,9 +1087,39 @@ impl Actor {
             tracing::debug!(target: "warp", profile = %profile, "the WARP sidecar is already up");
             return Ok(());
         }
-        // Everything that can fail is done **before** `starting` is set, so no early return can leave
-        // the phase claiming a start that is not happening.
         let secrets = self.secrets_for(profile)?;
+        self.up_inner(profile, port, wanted, Some(secrets), tx)
+            .await
+    }
+
+    /// The spec-driven start (`ADR-0117`): the secrets ride in the command, taken from the node's
+    /// own self-contained spec, so no catalogue row and no secrets file is consulted.
+    async fn up_spec(
+        &mut self,
+        key: &str,
+        port: u16,
+        secrets: WarpSecrets,
+        tx: &watch::Sender<WarpSnapshot>,
+    ) -> Result<(), PublicError> {
+        if self.running.contains_key(key) {
+            return Ok(());
+        }
+        self.up_inner(key, port, None, Some(secrets), tx).await
+    }
+
+    /// The shared start loop: secrets in, one sidecar out, every attempt measured.
+    async fn up_inner(
+        &mut self,
+        profile: &str,
+        port: u16,
+        wanted: Option<&str>,
+        secrets_in: Option<WarpSecrets>,
+        tx: &watch::Sender<WarpSnapshot>,
+    ) -> Result<(), PublicError> {
+        let secrets = match secrets_in {
+            Some(secrets) => secrets,
+            None => self.secrets_for(profile)?,
+        };
         let binary = self.binary(secrets.engine())?;
         // Which binary this is decides what the sidecar's own errors mean, so it is recorded next to
         // them: a log that says "could not parse config" without saying which engine produced it is
@@ -2596,4 +2659,77 @@ fn now_ms() -> i64 {
         .map_or(0, |elapsed| {
             i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
         })
+}
+
+/// The self-contained spec's secrets, in the engine-facing runtime shape (`ADR-0117`).
+///
+/// The domain owns the node's credential vocabulary and the runtime owns the engine's input; until
+/// the two copies merge (working doc §3, B1), this is the one field-by-field bridge. A WireGuard
+/// node whose registration advertised no ports dials the tunnel's own port, so the attempt table
+/// has exactly one entry per node.
+pub fn secrets_from_spec(spec: &neko_domain::ServerSpec) -> Option<WarpSecrets> {
+    match spec {
+        neko_domain::ServerSpec::Wgx(v) => {
+            let account = neko_runtime::warp::wgconf::WgAccount {
+                private_key: v.account.private_key.clone(),
+                address_v4: v.account.address_v4.clone(),
+                address_v6: v.account.address_v6.clone(),
+                peer_public_key: v.account.peer_public_key.clone(),
+                mtu: v.account.mtu,
+                reserved: v.account.reserved.clone(),
+                device_id: v.account.device_id.clone(),
+                access_token: v.account.access_token.clone(),
+                endpoint_ports: if v.account.endpoint_ports.is_empty() {
+                    vec![v.tunnel.port]
+                } else {
+                    v.account.endpoint_ports.clone()
+                },
+                created_at_ms: v.account.created_at_ms,
+            };
+            Some(WarpSecrets::WireGuard(
+                neko_runtime::warp::profile::WireGuardMaterial {
+                    account,
+                    decoy: decoy_to_runtime(&v.decoy),
+                    endpoint: v.tunnel.host.to_string(),
+                },
+            ))
+        }
+        neko_domain::ServerSpec::Mu(v) => Some(WarpSecrets::Masque(
+            neko_runtime::warp::account::WarpAccount {
+                private_key: v.account.private_key.clone(),
+                device_id: v.account.device_id.clone(),
+                access_token: v.account.access_token.clone(),
+                endpoint_pub_key: v.account.endpoint_pub_key.clone(),
+                endpoint_v4: v.account.endpoint_v4.clone(),
+                endpoint_v6: v.account.endpoint_v6.clone(),
+                endpoint_h2_v4: v.account.endpoint_h2_v4.clone(),
+                endpoint_h2_v6: v.account.endpoint_h2_v6.clone(),
+                ipv4: v.account.ipv4.clone(),
+                ipv6: v.account.ipv6.clone(),
+                created_at_ms: v.account.created_at_ms,
+            },
+        )),
+        _ => None,
+    }
+}
+
+/// The decoy recipe, across the same temporary domain/runtime split as the accounts.
+fn decoy_to_runtime(decoy: &neko_domain::WarpDecoy) -> neko_runtime::warp::decoy::WarpDecoy {
+    neko_runtime::warp::decoy::WarpDecoy {
+        chain: decoy
+            .chain
+            .iter()
+            .map(|part| match part {
+                neko_domain::DecoyPart::Bytes(bytes) => {
+                    neko_runtime::warp::decoy::DecoyPart::Bytes(bytes.clone())
+                }
+                neko_domain::DecoyPart::Random(count) => {
+                    neko_runtime::warp::decoy::DecoyPart::Random(*count)
+                }
+            })
+            .collect(),
+        jc: decoy.jc,
+        jmin: decoy.jmin,
+        jmax: decoy.jmax,
+    }
 }

@@ -295,7 +295,7 @@ impl RunningXray {
     }
 }
 
-pub(crate) fn synthetic_socks_spec(spec: &ServerSpec, port: u16) -> ServerSpec {
+pub fn synthetic_socks_spec(spec: &ServerSpec, port: u16) -> ServerSpec {
     ServerSpec::Socks(SocksSpec {
         endpoint: Endpoint {
             host: "127.0.0.1".to_owned(),
