@@ -160,4 +160,35 @@ WgWarpSpec {                      MasqueWarpSpec {
 
 ## 3. Прогресс (дописывается по мере работы)
 
-- **2026-10-08:** итерация открыта; воркинг-дока написана; фаза A не начата.
+- **2026-10-08:** итерация открыта; воркинг-дока написана; фаза A начата.
+- **2026-10-08, A1 (частично):** создан `crates/neko-domain/src/warp_node.rs` (+ модуль в `lib.rs`),
+  **компилируется, дерево зелёное** (check×2, verify-static 186/0). В модуле:
+  - `MasqueAccount` (бывш. `WarpAccount`, serde-имена полей неизменны — совместимость с
+    `account.json` для фолда) с `is_usable`/`unusable_because`/redacted `Debug`/`Display`;
+  - `WgAccount` (serde без изменений; `WARP_PEER_PUBLIC_KEY` перенесена — сверена с исходником
+    байт-в-байт) + `describe`/`is_usable`/`unusable_because`/redacted `Debug`;
+  - `DecoyPart` (+`pub min_len`), `WarpDecoy` (+константы `DEFAULT_QUIC_CHAIN/JC/JMIN/JMAX`,
+    `parse_chain`/`from_parts`/`label`/`none`/`default_quic`/`is_effectively_empty`/`chain_len`,
+    хелперы `looks_like_quic_initial`/`decode_hex`/`truncate`) — перенесены из runtime decoy.rs;
+    `NoiseEntry` и рендер `to_xray`/`noise_entries` **остаются** в runtime (но `noise_entries`
+    станет свободной функцией — orphan rule: inherent impl только в crate типа);
+  - **новые спеки**: `WgWarpSpec { tunnel, account: WgAccount, decoy, source }` и
+    `MasqueWarpSpec { tunnel, account: MasqueAccount, decoy, source }` — `profile_id` и
+    `sidecar` **не существуют**; порт сайдкара — из общего AUX-пула при старте;
+  - `WarpSecretsFile`/`WgMaterialFile` — serde-форма **старых файлов** секретов
+    (`profiles/<id>.json`: варианты `masque`/`wire_guard`), единственный читатель — фолд (A4).
+- **Далее (A1 продолжение — каскад замены `WarpNodeSpec`):** в `neko-domain/src/server.rs` заменить
+  `WarpNodeSpec` на два новых типа: `ServerSpec::Wgx(WgWarpSpec)`, `ServerSpec::Mu(MasqueWarpSpec)`;
+  удалить `warp_node()`/`sidecar_endpoint()`; обновить match-arms (`endpoint()` → `tunnel`, Debug,
+  `protocol()` остаётся `WGx`/`Mu`). Затем каскад по файлам (все — механика замены):
+  - `neko-store/src/warp.rs`: удалить `warp_node_spec`-writer/`matches_contract`/`WarpRowRequest`/
+    `WarpRowEnsure`/`ensure_row_for`/`find_row`/`repair_row`/`next_free_slot`; новый
+    `insert_warp_node(group_id, spec) -> ServerId`, dedupe-ключ `warp:<transport>:<hash>`;
+  - `neko-runtime/src/warp/`: `spec.rs`/`xray_wg.rs` — вход спек (порт параметром); `profile.rs`
+    удалить `WarpSecrets`/`WireGuardMaterial`/`dial_endpoint`/`MASQUE_DIAL_PORT`;
+    `profile_store.rs` удалить; `account.rs` удалить `AccountStore` (тип уехал, хелперы
+    base64 оставить); `mod.rs` re-exports;
+  - `neko-control/src/{warp,app}.rs`, `neko-api`, `neko-tui/src/server_details.rs`,
+    `neko-import/src/export.rs` (`Wgx|Mu => None` для share-link сохранить) — механика;
+  - тесты `warp_slice.rs`/`engine.rs` — фикстуры на новых типах.
+- Порядок gate'ов после каскада: fmt → check×2 → тесты → verify-static (фаза A6).
