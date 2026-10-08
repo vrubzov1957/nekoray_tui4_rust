@@ -17,11 +17,10 @@ use neko_domain::{
 // a nested `use`-tree item is not accepted by rustc — the whole statement has to carry the `cfg`
 // (`ADR-0084`).
 #[cfg(feature = "warp")]
-use crate::wire::WarpEnsureResponse;
 #[cfg(feature = "warp")]
-use neko_control::{WarpDoctor, WarpProfileAdded, WarpSetup};
+use neko_control::{WarpProfileAdded, WarpSetup};
 #[cfg(feature = "warp")]
-use neko_domain::warp::{WarpProbeReport, WarpSnapshot};
+use neko_domain::warp::WarpSnapshot;
 use reqwest::Method;
 use serde::{Serialize, de::DeserializeOwned};
 use std::time::Duration;

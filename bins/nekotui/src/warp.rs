@@ -26,11 +26,10 @@
 use anyhow::Result;
 use clap::Subcommand;
 use neko_api::Client;
-use neko_api::wire::WarpEnsureResponse;
-use neko_control::warp::{PrimarySwitch, WarpEngineContext};
-use neko_control::{WarpDoctor, WarpEngineHandle, WarpService};
-use neko_domain::warp::{WarpProfileSummary, WarpTunnelKind};
-use neko_domain::{PublicError, ServerId, ports};
+use neko_control::warp::WarpEngineContext;
+use neko_control::{WarpEngineHandle, WarpService};
+use neko_domain::ports;
+use neko_domain::warp::WarpTunnelKind;
 use neko_platform::{AppConfig, AppPaths};
 use neko_runtime::XrayResolver;
 use neko_runtime::warp::account::AccountStore;
@@ -283,158 +282,19 @@ async fn run_local(
             print_setup(&setup.device_id, &setup.account_file, setup.via.as_deref());
             Ok(())
         }
-        WarpAction::Test { json, profile } => print_reports(
-            &service
-                .test(profile.as_deref())
-                .await
-                .map_err(anyhow::Error::msg)?,
-            json,
+        WarpAction::Test { .. }
+        | WarpAction::Ensure { .. }
+        | WarpAction::Doctor { .. }
+        | WarpAction::Forget { .. }
+        | WarpAction::Profile { .. }
+        | WarpAction::Up { .. }
+        | WarpAction::Down
+        | WarpAction::Toggle => anyhow::bail!(
+            "this operation was removed by `ADR-0117` (iteration 39): WARP nodes are ordinary \
+             server rows now - connect, test and delete them with the ordinary server commands, \
+             and acquire new ones with `warp profile add`."
         ),
-        WarpAction::Ensure { profile, all, json } => {
-            // `ensure` writes the catalogue and starts nothing, so it is one of the operations that
-            // works without a runtime owner — and it is the one a script uses to make a node visible
-            // in the group before anything connects to it.
-            let ensured = if all {
-                let count = service.ensure_rows().await.map_err(anyhow::Error::msg)?;
-                WarpEnsureResponse {
-                    ensured: count,
-                    ..WarpEnsureResponse::default()
-                }
-            } else {
-                let one = service
-                    .ensure(profile.as_deref())
-                    .await
-                    .map_err(anyhow::Error::msg)?;
-                WarpEnsureResponse {
-                    server_id: Some(one.server_id),
-                    slot: Some(one.slot),
-                    port: Some(one.port),
-                    ensured: 1,
-                }
-            };
-            print_ensured(&ensured, json)
-        }
-        WarpAction::Doctor { json } => print_doctor(&service.doctor().await, json),
-        WarpAction::Forget { yes } => {
-            confirm_forget(yes)?;
-            let snapshot = service
-                .forget(&DetachedPrimary)
-                .await
-                .map_err(anyhow::Error::msg)?;
-            print_forget(&snapshot, false)
-        }
-        WarpAction::Profile { action } => run_profile_local(&service, action).await,
-        WarpAction::Up { .. } | WarpAction::Down | WarpAction::Toggle => {
-            unreachable!("refused above")
-        }
     }
-}
-
-/// `nekotui warp profile …`: the catalogue's own commands.
-///
-/// Every one of them is local — the catalogue is the database and the `0600` files beside it, and a
-/// daemon running elsewhere reads the same rows on its next compose.
-async fn run_profile_local(service: &WarpService, action: WarpProfileAction) -> Result<()> {
-    match action {
-        WarpProfileAction::Add {
-            transport,
-            accept_tos,
-            via,
-        } => {
-            require_tos(accept_tos)?;
-            let added = service
-                .profile_add_generated(transport.into(), via.as_deref())
-                .await
-                .map_err(anyhow::Error::msg)?;
-            println!("warp profile — added");
-            println!("  id:     {}", added.id);
-            println!("  name:   {}", added.name);
-            println!();
-            println!(
-                "select it with `nekotui warp profile use <id>`, then start it with the TUI's `w` key"
-            );
-            Ok(())
-        }
-        WarpProfileAction::Import { path } => {
-            let added = service
-                .profile_add_import(&path)
-                .await
-                .map_err(anyhow::Error::msg)?;
-            println!("warp profile — imported");
-            println!("  id:     {}", added.id);
-            println!("  name:   {}", added.name);
-            Ok(())
-        }
-        WarpProfileAction::List { json } => {
-            let profiles = service.profile_list().await.map_err(anyhow::Error::msg)?;
-            print_profiles(
-                &profiles,
-                service.status().active_profile_id.as_deref(),
-                json,
-            )
-        }
-        WarpProfileAction::Use { id } => {
-            let snapshot = service.profile_use(&id).await.map_err(anyhow::Error::msg)?;
-            println!("warp — active profile set to {id}");
-            print_snapshot(&snapshot, false)
-        }
-        WarpProfileAction::Remove { id, yes } => {
-            confirm_profile_remove(&id, yes)?;
-            let snapshot = service
-                .profile_remove(&id)
-                .await
-                .map_err(anyhow::Error::msg)?;
-            println!("warp — profile {id} removed");
-            print_snapshot(&snapshot, false)
-        }
-        WarpProfileAction::Test { id, json } => {
-            let reports = service
-                .profile_test(id.as_deref())
-                .await
-                .map_err(anyhow::Error::msg)?;
-            print_reports(&reports, json)
-        }
-    }
-}
-
-fn confirm_profile_remove(id: &str, yes: bool) -> Result<()> {
-    if !yes {
-        anyhow::bail!(
-            "`warp profile remove` deletes {id} and its secrets file; pass --yes to confirm"
-        );
-    }
-    Ok(())
-}
-
-/// The catalogue table: `id · name · transport · engine · endpoint · decoy · verdict`.
-///
-/// The active profile is marked, because "which one will `w` start" is the question a reader of this
-/// table is actually asking. No secret is printed; `WarpProfileSummary` cannot hold one (`ADR-0100`).
-fn print_profiles(profiles: &[WarpProfileSummary], active: Option<&str>, json: bool) -> Result<()> {
-    if json {
-        println!("{}", serde_json::to_string_pretty(profiles)?);
-        return Ok(());
-    }
-    println!("warp profiles");
-    if profiles.is_empty() {
-        println!("  none — add one with `nekotui warp profile add --accept-tos`");
-        return Ok(());
-    }
-    for profile in profiles {
-        let marker = if active == Some(profile.id.as_str()) {
-            "*"
-        } else {
-            " "
-        };
-        println!(
-            " {marker} {}  {}  [{}]  {}",
-            profile.id,
-            profile.name,
-            profile.label(),
-            profile.verdict_cell()
-        );
-    }
-    Ok(())
 }
 
 /// A `WarpService` over the database and the account file, with no coordinator.
@@ -477,36 +337,6 @@ fn local_service(
     Ok((service, handle))
 }
 
-/// The Primary when this command owns no runtime: it reports no Primary, and refuses to take one.
-///
-/// `forget` only consults it to decide whether the user is *on* WARP; with no coordinator there is
-/// nothing that could be, so `current_primary` is `None` and the removal proceeds. `connect_primary`
-/// cannot be reached from `forget`, and returning an error rather than `Ok` keeps that true if it ever
-/// is.
-struct DetachedPrimary;
-
-impl PrimarySwitch for DetachedPrimary {
-    fn current_primary(&self) -> Option<ServerId> {
-        None
-    }
-
-    fn connect_primary(
-        &self,
-        _id: ServerId,
-    ) -> neko_control::warp::BoxFuture<'_, Result<(), PublicError>> {
-        Box::pin(async {
-            Err(PublicError::new(
-                neko_domain::ErrorCode::RuntimeOwnedElsewhere,
-                "no runtime owner in this process",
-            ))
-        })
-    }
-
-    fn disconnect_primary(&self) -> neko_control::warp::BoxFuture<'_, Result<(), PublicError>> {
-        Box::pin(async { Ok(()) })
-    }
-}
-
 /// The WARP line for `nekotui doctor` (handbook §15.3): "available", or unavailable and the first
 /// reason. A coordinator-free read, so it answers while the TUI is running.
 pub(crate) async fn doctor_line(paths: &AppPaths, cfg: &AppConfig, root: &Path) -> String {
@@ -526,16 +356,6 @@ fn require_tos(accept_tos: bool) -> Result<()> {
     Ok(())
 }
 
-fn confirm_forget(yes: bool) -> Result<()> {
-    if !yes {
-        anyhow::bail!(
-            "`warp forget` deletes the account; pass --yes to confirm (a new `warp setup` is needed \
-             afterwards and creates a new device)"
-        );
-    }
-    Ok(())
-}
-
 fn print_setup(device_id: &str, account_file: &str, via: Option<&str>) {
     println!("warp — registered");
     println!("  device:      {device_id}");
@@ -550,33 +370,6 @@ fn print_setup(device_id: &str, account_file: &str, via: Option<&str>) {
     println!(
         "database, a backup or an export. Start the tunnel with the TUI's `w` key (`nekotui warp up`)."
     );
-}
-
-/// `forget`'s own report: what it destroyed, and the one row it deliberately left.
-///
-/// The snapshot alone was not enough to answer "did it delete it?" — it is the same status table
-/// `status` prints, so a user who asked for a deletion read a table that said nothing about one.
-/// §11.2's last clause is stated here because it is the surprising half: the SOCKS row **stays**.
-fn print_forget(snapshot: &neko_domain::warp::WarpSnapshot, json: bool) -> Result<()> {
-    if json {
-        println!("{}", serde_json::to_string_pretty(snapshot)?);
-        return Ok(());
-    }
-    println!("warp — forgotten");
-    println!(
-        "  account:     deleted ({})",
-        if snapshot.registered {
-            "STILL PRESENT — the file could not be removed"
-        } else {
-            "the device and its key are gone from this machine"
-        }
-    );
-    println!("  primary:     returned before the account was removed");
-    println!("  socks row:   kept (§11.2 — the next `warp up` heals it)");
-    println!();
-    println!("register again with `nekotui warp setup --accept-tos`; that creates a NEW device.");
-    println!();
-    print_snapshot(snapshot, false)
 }
 
 fn print_snapshot(snapshot: &neko_domain::warp::WarpSnapshot, json: bool) -> Result<()> {
@@ -637,114 +430,6 @@ fn print_snapshot(snapshot: &neko_domain::warp::WarpSnapshot, json: bool) -> Res
                     .as_deref()
                     .map_or_else(String::new, |d| format!(" — {d}"))
             );
-        }
-    }
-    Ok(())
-}
-
-fn print_reports(reports: &[neko_domain::warp::WarpProbeReport], json: bool) -> Result<()> {
-    if json {
-        println!("{}", serde_json::to_string_pretty(reports)?);
-        return Ok(());
-    }
-    println!("warp variants");
-    if reports.is_empty() {
-        println!("  none probed");
-        return Ok(());
-    }
-    for report in reports {
-        println!(
-            "  {} {:?}{}{}",
-            report.variant,
-            report.verdict,
-            report
-                .latency_ms
-                .map_or_else(String::new, |ms| format!(" ({ms} ms)")),
-            report
-                .detail
-                .as_deref()
-                .map_or_else(String::new, |d| format!(" — {d}"))
-        );
-    }
-    Ok(())
-}
-
-fn print_ensured(ensured: &WarpEnsureResponse, json: bool) -> Result<()> {
-    if json {
-        println!("{}", serde_json::to_string_pretty(ensured)?);
-        return Ok(());
-    }
-    println!("warp ensure");
-    match (ensured.server_id, ensured.slot, ensured.port) {
-        // The one-profile case. The row is the node's identity and the port is where its sidecar
-        // publishes, so both are printed: a row with the wrong port is a node that dials nothing.
-        (Some(server_id), Some(slot), Some(port)) => {
-            println!("  server:      {server_id}");
-            println!("  slot:        {slot}");
-            println!("  port:        {port}");
-        }
-        // The `--all` case: sixteen rows have sixteen ids, and naming one of them would be a report
-        // the reader could only misread.
-        _ => println!(
-            "  rows:        {} profile(s) now have a row",
-            ensured.ensured
-        ),
-    }
-    Ok(())
-}
-
-fn print_doctor(doctor: &WarpDoctor, json: bool) -> Result<()> {
-    if json {
-        println!("{}", serde_json::to_string_pretty(doctor)?);
-        return Ok(());
-    }
-    println!("warp doctor");
-    println!("  summary:     {}", doctor.summary);
-    println!("  registered:  {}", doctor.registered);
-    println!(
-        "  tos:         {}",
-        if doctor.tos_accepted {
-            "accepted"
-        } else {
-            "not accepted"
-        }
-    );
-    match (&doctor.engine_path, &doctor.engine_version) {
-        (Some(path), Some(version)) => println!("  engine:      {path} ({version})"),
-        (Some(path), None) => println!("  engine:      {path}"),
-        (None, _) => println!("  engine:      not installed"),
-    }
-    println!("  secret file: {}", doctor.secret_file_mode);
-    println!("  variants:    {} known", doctor.variants_known);
-    println!(
-        "  socks row:   {}{}",
-        if doctor.row_present {
-            "present"
-        } else {
-            "absent"
-        },
-        if doctor.row_present {
-            if doctor.row_port_matches {
-                " (port matches)"
-            } else {
-                " (port does NOT match the computed WARP port)"
-            }
-        } else {
-            ""
-        }
-    );
-    println!(
-        "  primary:     {}",
-        if doctor.primary_held {
-            "held by WARP"
-        } else {
-            "not WARP"
-        }
-    );
-    if !doctor.probes.is_empty() {
-        println!("  probes:");
-        for probe in &doctor.probes {
-            println!("    {} {:?}", probe.variant, probe.verdict);
         }
     }
     Ok(())

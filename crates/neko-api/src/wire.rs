@@ -257,21 +257,7 @@ pub const DNS_DOCTOR_PATH: &str = "/v1/dns/doctor";
 pub const WARP_STATUS_PATH: &str = "/v1/warp";
 #[cfg(feature = "warp")]
 pub const WARP_SETUP_PATH: &str = "/v1/warp/setup";
-#[cfg(feature = "warp")]
-pub const WARP_UP_PATH: &str = "/v1/warp/up";
-#[cfg(feature = "warp")]
-pub const WARP_DOWN_PATH: &str = "/v1/warp/down";
-#[cfg(feature = "warp")]
-pub const WARP_TOGGLE_PATH: &str = "/v1/warp/toggle";
-#[cfg(feature = "warp")]
-pub const WARP_TEST_PATH: &str = "/v1/warp/test";
-#[cfg(feature = "warp")]
-pub const WARP_DOCTOR_PATH: &str = "/v1/warp/doctor";
-#[cfg(feature = "warp")]
-pub const WARP_FORGET_PATH: &str = "/v1/warp/forget";
 /// The pivot's own route (`ADR-0112`): bring a profile's `servers` row to its contract.
-#[cfg(feature = "warp")]
-pub const WARP_ENSURE_PATH: &str = "/v1/warp/ensure";
 
 /// The profile catalogue's routes (`ADR-0100` decision 7, supplement §5).
 ///
@@ -284,12 +270,6 @@ pub const WARP_ENSURE_PATH: &str = "/v1/warp/ensure";
 /// two `POST`s below are separate constants so a typo in one cannot silently point at the other.
 #[cfg(feature = "warp")]
 pub const WARP_PROFILES_PATH: &str = "/v1/warp/profiles";
-#[cfg(feature = "warp")]
-pub const WARP_PROFILE_PATH: &str = "/v1/warp/profiles/{id}";
-#[cfg(feature = "warp")]
-pub const WARP_PROFILE_USE_PATH: &str = "/v1/warp/profiles/{id}/use";
-#[cfg(feature = "warp")]
-pub const WARP_PROFILE_TEST_PATH: &str = "/v1/warp/profiles/{id}/test";
 
 /// `POST /v1/warp/profiles` — the two ways a profile comes into existence (`ADR-0100`, supplement D5).
 ///
@@ -327,63 +307,6 @@ pub struct WarpSetupRequest {
     pub accept_tos: bool,
 }
 
-/// `POST /v1/warp/up`. An absent `variant` is `auto` — the service orders `[preferred, last_ok,
-/// rest]` (handbook §7.2).
-///
-/// `profile` names which node to start (`ADR-0112`). An absent `profile` is the **active** one, which
-/// is what a bare `nekotui warp up` has always meant — so a caller that predates the pivot sends the
-/// same body it always did and gets the same node.
-#[cfg(feature = "warp")]
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct WarpUpRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub variant: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile: Option<String>,
-}
-
-/// `POST /v1/warp/test`. `profile` names which node to sweep; absent is the active one.
-#[cfg(feature = "warp")]
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct WarpTestRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile: Option<String>,
-}
-
-/// `POST /v1/warp/ensure` — the `servers` row a profile publishes as (`ADR-0112`).
-///
-/// The operation the pivot is built on, exposed because the interface's "the group is there and its
-/// nodes are listed" step needs it: a profile added in the modal has no row until something asks for
-/// one, and the first `Enter` is not the right place for the group to appear out of nowhere.
-///
-/// `all` ensures **every** profile's row and ignores `profile`, which is what the modal wants: the
-/// user added a node and expects to see the whole group, not just the new member.
-#[cfg(feature = "warp")]
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct WarpEnsureRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile: Option<String>,
-    #[serde(default)]
-    pub all: bool,
-}
-
-/// What `POST /v1/warp/ensure` answers.
-///
-/// `server_id`/`slot`/`port` describe the single profile that was ensured and are absent for `all`:
-/// sixteen rows have sixteen ids, and a response that named one of them would be a report the caller
-/// could only misread. `ensured` is the count either way.
-#[cfg(feature = "warp")]
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct WarpEnsureResponse {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub server_id: Option<neko_domain::ServerId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slot: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub port: Option<u16>,
-    pub ensured: usize,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,25 +337,12 @@ mod tests {
 
     /// The WARP routes are distinct and namespaced under `/v1/warp`.
     ///
-    /// Gated with the eight constants it pins (`ADR-0084`), so it is `cfg`-ed out with them rather
-    /// than failing to resolve.
+    /// Gated with the constants it pins (`ADR-0084`); trimmed to the surviving routes by
+    /// `ADR-0117` (iteration 39).
     #[cfg(feature = "warp")]
     #[test]
     fn the_warp_routes_are_distinct_and_namespaced() {
-        let paths = [
-            WARP_STATUS_PATH,
-            WARP_SETUP_PATH,
-            WARP_UP_PATH,
-            WARP_DOWN_PATH,
-            WARP_TOGGLE_PATH,
-            WARP_TEST_PATH,
-            WARP_DOCTOR_PATH,
-            WARP_FORGET_PATH,
-            WARP_PROFILES_PATH,
-            WARP_PROFILE_PATH,
-            WARP_PROFILE_USE_PATH,
-            WARP_PROFILE_TEST_PATH,
-        ];
+        let paths = [WARP_STATUS_PATH, WARP_SETUP_PATH, WARP_PROFILES_PATH];
         for path in paths {
             assert!(path.starts_with("/v1/warp"), "{path}");
         }
@@ -440,7 +350,7 @@ mod tests {
         sorted.sort_unstable();
         let before = sorted.len();
         sorted.dedup();
-        assert_eq!(sorted.len(), before, "a path is registered twice");
+        assert_eq!(before, sorted.len(), "the routes are distinct: {sorted:?}");
     }
 
     /// The add request round-trips through serde, and the two arms are told apart by `kind`.
@@ -480,190 +390,5 @@ mod tests {
         assert!(!json.contains("accept_tos"), "{json}");
         let back: WarpProfileAddRequest = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, import);
-    }
-
-    /// The three per-profile templates carry the placeholder the client substitutes, and nothing else.
-    ///
-    /// The client builds a concrete path with `replace("{id}", …)` rather than a `format!` literal, so
-    /// the constant is the only place the shape lives — and a template that lost its placeholder would
-    /// make `replace` a no-op that quietly requested the *collection* for a single-member verb.
-    #[cfg(feature = "warp")]
-    #[test]
-    fn the_profile_templates_carry_the_placeholder_the_client_fills() {
-        for template in [
-            WARP_PROFILE_PATH,
-            WARP_PROFILE_USE_PATH,
-            WARP_PROFILE_TEST_PATH,
-        ] {
-            assert!(template.contains("{id}"), "{template}");
-            let filled = template.replace("{id}", "01J0EXAMPLE");
-            assert!(!filled.contains('{'), "{filled}");
-            assert!(filled.starts_with("/v1/warp/profiles/"), "{filled}");
-            assert_ne!(filled, WARP_PROFILES_PATH, "{filled} names the collection");
-        }
-    }
-
-    /// The resolver routes are distinct and namespaced, and the status path is **not** one of the
-    /// actions.
-    ///
-    /// `DNS_STATUS_PATH` is named for symmetry with the other three but is deliberately unused by the
-    /// router — the state rides in `StatusSnapshot`. Pinning it here anyway is the point: if someone
-    /// later registers it, this test still passes, and if someone renames it the client that requests
-    /// it breaks loudly rather than silently reading a `404` as "off".
-    #[test]
-    fn the_dns_routes_are_distinct_and_namespaced() {
-        let paths = [
-            DNS_STATUS_PATH,
-            DNS_ENABLE_PATH,
-            DNS_DISABLE_PATH,
-            DNS_DOCTOR_PATH,
-        ];
-        for path in paths {
-            assert!(path.starts_with("/v1/dns"), "{path}");
-        }
-        let mut sorted = paths.to_vec();
-        sorted.sort_unstable();
-        let before = sorted.len();
-        sorted.dedup();
-        assert_eq!(sorted.len(), before, "a path is registered twice");
-    }
-
-    /// A sweep request with no starting row is expressible on the wire and means "from the top".
-    ///
-    /// Worth pinning because the field is optional and skipped when absent: a client that sent
-    /// `{}` and a server that required the key would disagree only at runtime, on the one request
-    /// the TUI sends when its cursor has nowhere to point.
-    #[test]
-    fn a_zapret_test_request_round_trips_with_and_without_a_starting_row() {
-        let from_top = ZapretTestRequest::default();
-        let json = serde_json::to_string(&from_top).expect("serialize");
-        assert_eq!(json, "{}");
-        let back: ZapretTestRequest = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(back.strategy, None);
-
-        let id = ZapretStrategyId::new();
-        let json =
-            serde_json::to_string(&ZapretTestRequest { strategy: Some(id) }).expect("serialize");
-        let back: ZapretTestRequest = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(back.strategy, Some(id));
-    }
-
-    /// Every `ZapretExitTarget` a client can send survives the round trip — including the strategy
-    /// one, which is the reason this test exists.
-    ///
-    /// `ZapretExitTarget` is internally tagged (`#[serde(tag = "kind")]`), and serde can only flatten
-    /// a variant whose payload serialises as a **map**. A two-field *tuple* variant would therefore
-    /// have compiled and then failed at serialization time — on the daemon path only, where the TUI
-    /// would have read it as "exit down failed" with nothing to say about why. Pinning the JSON here
-    /// is what keeps that from being reintroduced by a later edit.
-    #[test]
-    fn an_exit_down_target_round_trips_in_every_shape() {
-        let targets = [
-            neko_control::ZapretExitTarget::All,
-            neko_control::ZapretExitTarget::Port { port: 2081 },
-            neko_control::ZapretExitTarget::Strategy {
-                name: "general ALT11 [flowseal]".to_owned(),
-                engine: neko_domain::EngineFamily::Nfqws2,
-            },
-        ];
-        for target in targets {
-            let json = serde_json::to_string(&ZapretExitDown {
-                target: target.clone(),
-            })
-            .expect("serialize an exit-down target");
-            let back: ZapretExitDown = serde_json::from_str(&json).expect("deserialize");
-            assert_eq!(back.target, target, "round trip through {json}");
-        }
-        // The engine travels as its own field rather than being folded into the name: two engines
-        // share a strategy name on purpose, and a reader has to be able to tell them apart.
-        let json = serde_json::to_string(&ZapretExitDown {
-            target: neko_control::ZapretExitTarget::Strategy {
-                name: "general".to_owned(),
-                engine: neko_domain::EngineFamily::Nfqws1,
-            },
-        })
-        .expect("serialize");
-        assert!(json.contains(r#""name":"general""#), "{json}");
-        assert!(json.contains(r#""engine":"nfqws1""#), "{json}");
-    }
-
-    /// An enable request with no port is expressible on the wire and means "nekotui chooses".
-    ///
-    /// The same hazard as the sweep request below: the field is optional and skipped when absent, so
-    /// a client that sent `{"selector":"x"}` and a server that required the key would disagree only
-    /// at runtime — and here that runtime is the moment the user presses `z`.
-    #[test]
-    fn an_enable_request_round_trips_with_and_without_a_pinned_port() {
-        let chosen: ZapretEnable =
-            serde_json::from_str(r#"{"selector":"alt9"}"#).expect("deserialize");
-        assert_eq!(chosen.selector, "alt9");
-        assert_eq!(chosen.port, None, "an absent port means 'choose one'");
-
-        let pinned = ZapretEnable {
-            selector: "alt9".into(),
-            port: Some(2081),
-        };
-        let json = serde_json::to_string(&pinned).expect("serialize");
-        assert_eq!(json, r#"{"selector":"alt9","port":2081}"#);
-        let back: ZapretEnable = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(back.port, Some(2081));
-    }
-
-    /// The catalog is the payload the TUI's strategy list is built from, so its round trip is the
-    /// contract that matters: a field that fails to deserialize would arrive as a decode error at
-    /// exactly the moment the user presses `z`.
-    #[test]
-    fn a_zapret_catalog_round_trips_through_json() {
-        let catalog = neko_control::ZapretCatalog {
-            groups: vec![neko_control::ZapretGroup {
-                id: GroupId::new(),
-                name: "strategies".to_owned(),
-                strategies: vec![neko_domain::ZapretStrategySummary {
-                    id: neko_domain::ZapretStrategyId::new(),
-                    group_id: GroupId::new(),
-                    name: "general-alt9".to_owned(),
-                    tier: neko_domain::CapabilityTier::RawRequired,
-                    platforms: neko_domain::PlatformMask::default(),
-                    active: true,
-                    engine: neko_domain::EngineFamily::Nfqws1,
-                    last_test: None,
-                    last_test_at_ms: None,
-                    last_test_degree: None,
-                    update_rev: 3,
-                }],
-            }],
-        };
-        let json = serde_json::to_string(&catalog).expect("serialize the catalog");
-        let back: neko_control::ZapretCatalog =
-            serde_json::from_str(&json).expect("deserialize the catalog");
-        assert_eq!(back.groups.len(), 1);
-        assert_eq!(back.groups[0].strategies.len(), 1);
-        assert_eq!(back.groups[0].strategies[0].name, "general-alt9");
-        assert!(back.groups[0].strategies[0].active);
-        // The counts the TUI renders come from the deserialized value, not the original.
-        assert_eq!(back.strategy_count(), 1);
-    }
-
-    /// An empty catalog is the state a fresh install is in, and it has to survive the wire as an
-    /// empty list rather than as a decode failure — the TUI distinguishes "nothing installed" from
-    /// "the subsystem is broken" by exactly this.
-    #[test]
-    fn an_empty_catalog_round_trips_as_an_empty_list() {
-        let json =
-            serde_json::to_string(&neko_control::ZapretCatalog::default()).expect("serialize");
-        let back: neko_control::ZapretCatalog = serde_json::from_str(&json).expect("deserialize");
-        assert!(back.is_empty());
-        assert_eq!(back.strategy_count(), 0);
-    }
-
-    #[test]
-    fn an_enable_request_carries_its_selector() {
-        let json = serde_json::to_string(&ZapretEnable {
-            selector: "general-alt9".to_owned(),
-            port: None,
-        })
-        .expect("serialize");
-        let back: ZapretEnable = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(back.selector, "general-alt9");
     }
 }

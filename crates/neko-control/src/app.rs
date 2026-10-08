@@ -38,8 +38,8 @@ use neko_store::{DbHandle, StoredServer, SystemProxyPersistedState};
 // the bottom of this file come and go together.
 #[cfg(feature = "warp")]
 use crate::warp::{
-    BoxFuture as WarpBoxFuture, PrimarySwitch, TunnelEngine as WarpTunnelEngine, WarpDoctor,
-    WarpEngineContext, WarpEngineHandle, WarpEnsured, WarpProfileAdded, WarpService, WarpSetup,
+    BoxFuture as WarpBoxFuture, PrimarySwitch, WarpDoctor, WarpEngineContext, WarpEngineHandle,
+    WarpEnsured, WarpProfileAdded, WarpService, WarpSetup,
 };
 #[cfg(feature = "warp")]
 use neko_domain::warp::{WarpProbeReport, WarpProfileSummary, WarpSnapshot, WarpTunnelKind};

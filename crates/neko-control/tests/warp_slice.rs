@@ -32,17 +32,17 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use neko_control::warp::{
     BoxFuture, PrimarySwitch, TunnelEngine, WarpEngineContext, WarpEngineHandle, WarpService,
 };
 use neko_domain::warp::{WarpPhase, WarpProbeReport, WarpSnapshot, WarpVerdict};
-use neko_domain::{ErrorCode, PublicError, ServerId};
+use neko_domain::{ErrorCode, ServerId};
 use neko_platform::{AppConfig, AppPaths};
 use neko_runtime::XrayResolver;
 use neko_runtime::warp::resolver::UsqueResolver;
 use neko_store::DbHandle;
+use std::time::Duration;
 
 // ── the doubles ──────────────────────────────────────────────────────────────────────────────────
 
@@ -96,18 +96,6 @@ impl ScriptedEngine {
             refresh_calls: AtomicUsize::new(0),
             account_file: None,
             unavailable: true,
-        })
-    }
-
-    fn refuses_up(error: neko_domain::PublicError) -> Arc<Self> {
-        Arc::new(Self {
-            snapshot: Mutex::new(WarpSnapshot::default()),
-            up_result: Mutex::new(Some(Err(error))),
-            down_calls: AtomicUsize::new(0),
-            up_calls: AtomicUsize::new(0),
-            refresh_calls: AtomicUsize::new(0),
-            account_file: None,
-            unavailable: false,
         })
     }
 
@@ -221,38 +209,8 @@ struct RecordingPrimary {
 }
 
 impl RecordingPrimary {
-    fn with_primary(id: ServerId) -> Arc<Self> {
-        Arc::new(Self {
-            current: Mutex::new(Some(id)),
-            connects: Mutex::new(Vec::new()),
-            disconnects: AtomicUsize::new(0),
-            fail_with: Mutex::new(None),
-        })
-    }
-
     fn empty() -> Arc<Self> {
         Arc::new(Self::default())
-    }
-
-    fn refuses(&self, error: neko_domain::PublicError) {
-        *self.fail_with.lock().expect("the failure lock") = Some(error);
-    }
-
-    fn order(&self) -> String {
-        let mut events: Vec<String> = self
-            .connects
-            .lock()
-            .expect("the connect log")
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        if self.disconnects.load(Ordering::SeqCst) > 0 {
-            events.push(format!(
-                "disconnect x{}",
-                self.disconnects.load(Ordering::SeqCst)
-            ));
-        }
-        events.join(",")
     }
 }
 
@@ -414,44 +372,6 @@ impl TempRoot {
     /// A real row rather than a bare `ServerId`, because §7.3 OFF п.1 restores `previous_primary` only
     /// if it **still exists**, and `warp_state.previous_primary` is deliberately not a foreign key
     /// (§8.2). A test that invented an id would be testing the disconnect branch.
-    async fn seed_server(&self) -> ServerId {
-        let group = self
-            .db
-            .list_groups()
-            .await
-            .expect("groups")
-            .into_iter()
-            .find(|group| group.name == "Default")
-            .expect("the seeded Default group");
-        let id = ServerId::new();
-        let draft = neko_domain::ServerDraft {
-            name: "Primary A".to_owned(),
-            spec: neko_domain::ServerSpec::Socks(neko_domain::SocksSpec {
-                endpoint: neko_domain::Endpoint {
-                    host: "127.0.0.1".to_owned(),
-                    port: 1080,
-                },
-                version: neko_domain::SocksVersion::V5,
-                username: None,
-                password: None,
-                source: neko_domain::SourceMeta {
-                    source_kind: neko_domain::SourceKind::Manual,
-                    source_name: None,
-                    imported_at_ms: 1,
-                    original_format: neko_domain::ImportFormat::Uri,
-                },
-            }),
-            compatibility: neko_domain::RuntimeCompatibility::Supported,
-            canonical_uri: None,
-            dedupe_key: "primary-a".to_owned(),
-        };
-        let stored = neko_store::StoredServer::from_draft(id, group.id, 0, draft);
-        self.db
-            .apply_import(group.id, group.revision, vec![stored])
-            .await
-            .expect("insert Primary A");
-        id
-    }
 
     /// Wait until `predicate` holds, or give up with the last snapshot in the panic.
     async fn wait_for_snapshot(
@@ -480,10 +400,6 @@ impl TempRoot {
             .save_warp_state(state)
             .await
             .expect("write the state row");
-    }
-
-    async fn state(&self) -> neko_store::WarpPersistedState {
-        self.db.load_warp_state().await.expect("read the state row")
     }
 
     async fn group_named(&self, name: &str) -> Option<neko_domain::GroupSummary> {
@@ -535,10 +451,6 @@ fn fixture_account() -> neko_runtime::warp::account::WarpAccount {
         ipv6: String::new(),
         created_at_ms: 1_700_000_000_000,
     }
-}
-
-fn conflict() -> neko_domain::PublicError {
-    neko_domain::PublicError::new(ErrorCode::Conflict, "stale revision")
 }
 
 /// The catalogue row the actor materialises for a machine whose only WARP state is `account.json`.

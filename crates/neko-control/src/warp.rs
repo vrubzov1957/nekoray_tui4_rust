@@ -46,7 +46,7 @@ use neko_domain::warp::{
     WarpIncident, WarpPhase, WarpProbeReport, WarpProfileSource, WarpProfileSummary, WarpSnapshot,
     WarpTunnelKind, WarpVerdict,
 };
-use neko_domain::{Endpoint, ErrorCode, GroupId, GroupKind, PublicError, ServerId};
+use neko_domain::{ErrorCode, GroupId, GroupKind, PublicError, ServerId};
 use neko_platform::{AppConfig, AppPaths};
 use neko_runtime::coordinator::RuntimeHandle;
 use neko_runtime::warp::account::AccountStore;
@@ -57,9 +57,7 @@ use neko_runtime::warp::profile::{WarpSecrets, attempts_for};
 use neko_runtime::warp::profile_store::ProfileStore;
 use neko_runtime::warp::resolver::{UsqueInfo, UsqueResolver};
 use neko_runtime::warp::spec::render_for;
-use neko_runtime::warp::{
-    MASQUE_DIAL_PORT, RegisterOptions, WgRegistration, dial_endpoint, probe, register, register_wg,
-};
+use neko_runtime::warp::{RegisterOptions, WgRegistration, probe, register, register_wg};
 use neko_runtime::{XrayInfo, XrayResolver};
 use neko_store::{DbHandle, WarpPersistedState, WarpProfileDraft, WarpProfileRow};
 use serde::{Deserialize, Serialize};
@@ -2109,20 +2107,6 @@ impl WarpService {
             tracing::info!(target: "warp", folded, "the WARP catalogue folded into self-contained nodes");
         }
         Ok(folded)
-    }
-
-    async fn persist_profile(
-        &self,
-        draft: WarpProfileDraft,
-        secrets: &WarpSecrets,
-    ) -> Result<(), PublicError> {
-        let id = draft.id.clone();
-        self.db.warp_add_profile(draft).await?;
-        if let Err(error) = self.profiles.store(&id, secrets) {
-            let _ = self.db.warp_remove_profile(&id).await;
-            return Err(error);
-        }
-        Ok(())
     }
 
     /// Record that the terms were accepted by the act of adding a profile.

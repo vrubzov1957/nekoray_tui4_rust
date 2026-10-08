@@ -15,10 +15,7 @@ use crate::{
 // `use`-tree item is not accepted by rustc — the whole statement has to carry the `cfg` (`ADR-0084`).
 #[cfg(feature = "warp")]
 use crate::wire::{
-    WARP_DOCTOR_PATH, WARP_DOWN_PATH, WARP_ENSURE_PATH, WARP_FORGET_PATH, WARP_PROFILE_PATH,
-    WARP_PROFILE_TEST_PATH, WARP_PROFILE_USE_PATH, WARP_PROFILES_PATH, WARP_SETUP_PATH,
-    WARP_STATUS_PATH, WARP_TEST_PATH, WARP_TOGGLE_PATH, WARP_UP_PATH, WarpEnsureRequest,
-    WarpEnsureResponse, WarpProfileAddRequest, WarpSetupRequest, WarpTestRequest, WarpUpRequest,
+    WARP_PROFILES_PATH, WARP_SETUP_PATH, WARP_STATUS_PATH, WarpProfileAddRequest, WarpSetupRequest,
 };
 use axum::{
     Json, Router,
