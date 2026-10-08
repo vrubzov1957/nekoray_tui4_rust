@@ -2573,10 +2573,8 @@ fn reveal_warp_group(
     state: &mut UiState,
 ) -> Result<(), neko_domain::PublicError> {
     state.set_warp_hidden(false);
-    // `all` because the user asked for the **group**, not for one node: the modal's `a` ensures the
-    // whole catalogue for the same reason, and a group that listed one of three profiles would be a
-    // group that lies about the catalogue behind it.
-    let ensured = rt.block_on(client.warp_ensure(None, true))?;
+    // The group is an ordinary stored group (`ADR-0117`): revealing it is a reload, and there is
+    // no catalogue to "ensure" behind it any more.
     let groups = rt.block_on(client.groups())?;
     state.set_groups(groups);
     let Some(index) = state
@@ -2587,7 +2585,7 @@ fn reveal_warp_group(
         state.set_notice(warp_empty_notice().to_owned());
         return Ok(());
     };
-    state.set_notice(warp_shown_notice(ensured.ensured));
+    state.set_notice(warp_shown_notice(0));
     switch_group_index(client, rt, state, index)
 }
 
@@ -2699,18 +2697,11 @@ async fn run_warp_intent(client: &Client, intent: WarpIntent) -> WarpOutcome {
             };
             match added {
                 Ok(added) => {
-                    // Give the new profile its **node** before the interface redraws (`ADR-0112`).
-                    // The user is standing in the group they added it to, so a group that did not grow
-                    // would read as a modal that did nothing. Best-effort: a failure here is not a
-                    // failure to add the profile, and the next `Enter` on the node runs the same
-                    // `ensure` and heals the row (§11.3).
-                    let row = client
-                        .warp_ensure(Some(&added.id), false)
-                        .await
-                        .ok()
-                        .and_then(|ensured| ensured.server_id);
+                    // The backend wrote the **node row** in the same operation (`ADR-0117`): there is
+                    // no catalogue to ensure behind it. The row's id is the added id.
+                    let row = added.id.parse::<neko_domain::ServerId>().ok();
                     WarpOutcome {
-                        warp: client.warp_status().await.ok(),
+                        warp: None,
                         message: Some(WarpMessage::Added {
                             name: added.name,
                             server_id: row,

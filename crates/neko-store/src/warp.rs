@@ -403,17 +403,26 @@ pub struct WarpProfileDraft {
 /// all, and a list that reordered two same-instant rows by an opaque string would make the catalogue
 /// visibly shuffle between reads.
 pub(crate) fn list_profiles(conn: &Connection) -> Result<Vec<WarpProfileRow>, PublicError> {
-    let mut stmt = conn
-        .prepare(&format!(
-            "SELECT {PROFILE_COLUMNS} FROM warp_profiles ORDER BY created_at_ms, rowid"
-        ))
-        .map_err(db_error)?;
+    // After the iteration-39 fold the table is **gone**, and an empty catalogue is the honest
+    // answer: every node lives in `servers` now. Missing-table maps to `Ok(empty)`, not to an error.
+    let mut stmt = match conn.prepare(&format!(
+        "SELECT {PROFILE_COLUMNS} FROM warp_profiles ORDER BY created_at_ms, rowid"
+    )) {
+        Ok(stmt) => stmt,
+        Err(error) if is_missing_table(&error) => return Ok(Vec::new()),
+        Err(error) => return Err(db_error(error)),
+    };
     let rows = stmt
         .query_map([], read_profile)
         .map_err(db_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(db_error)?;
     Ok(rows)
+}
+
+/// Whether an SQLite error is "the table is not there" - the fold's own idempotence signal.
+fn is_missing_table(error: &rusqlite::Error) -> bool {
+    error.to_string().contains("no such table")
 }
 
 /// Read one profile by id. `Ok(None)` when there is no such row.

@@ -285,3 +285,17 @@ WgWarpSpec {                      MasqueWarpSpec {
   `an_imported_file_becomes_a_self_contained_node_row`: 2 импорта = 2 строки, спек читается как
   `WgWarpSpec` с usable-аккаунтом и туннелем из файла.
   **Гейты: fmt ✓, check×2 ✓ 0 ошибок, тесты 1151/5средовых/2.**
+- **2026-10-08, вечер: TUI-поток переподключен; каталог-чтения толерантны:**
+  - `reveal_warp_group` (клавиша `w`): больше не `warp_ensure` (стаб бы отказал) — просто reload
+    групп + показать; `warp_shown_notice(0)`.
+  - Модалка `a`: после `profile_add_*` НЕТ `warp_ensure` (строку пишет сам бэкенд в той же
+    операции); `server_id` = `added.id.parse()`; `WarpOutcome.warp: None` (снапшот не нужен).
+  - store `list_profiles`: «no such table» после фолда → `Ok(empty)` — API-чтения каталога не
+    падают 500-й на свёрнутой установке.
+  **Гейты: fmt ✓; check×2 ✓ 0 ошибок; тесты 1151/5средовых/2.**
+- **Остаток 39-й (~10%), механика без развилок:** B3/B4 — удалить мёртвую поверхность: 11 app.rs
+  врапперов (warp_up/down/toggle/test/doctor/forget/ensure/ensure_rows/profile_use/remove/test),
+  WarpService-методы под ними, 12 API-хендлеров + маршруты (server.rs 547-701), client.rs-методы,
+  wire.rs-пути, CLI-субкоманды (bins/nekotui/src/warp.rs); оставить setup/status/add_*/fold.
+  Затем A5 (WARP_SLOTS — нужен AUX-аллокатор для сайдкаров), C (groups.warp_label), B1 (схлоп
+  дубликатов типов), E (run-package на копии БД, архив).
