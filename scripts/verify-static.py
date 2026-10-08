@@ -1833,17 +1833,16 @@ def check_dns_subsystem() -> None:
             # the obsolete second profile catalogue (`ADR-0116`).
             (ROOT / "bins/nekotui/src/warp.rs").exists()
             and "WARP_STATUS_PATH" in read("crates/neko-api/src/wire.rs")
-            and "WARP_TOGGLE_PATH" in read("crates/neko-api/src/server.rs")
-            and "pub async fn warp_toggle" in read("crates/neko-api/src/client.rs")
             and "WARP_PROFILES_PATH" in read("crates/neko-api/src/wire.rs")
-            and "WARP_PROFILE_USE_PATH" in read("crates/neko-api/src/wire.rs")
-            and "pub async fn warp_profile_use" in read("crates/neko-api/src/client.rs")
             and "pub async fn warp_profile_add_generated"
             in read("crates/neko-control/src/app.rs")
             and "KeyCode::Char('w') => Some(Action::WarpGroup)" in read("crates/neko-tui/src/input.rs")
             and "Action::WarpWindow" not in read("crates/neko-tui/src/input.rs")
             and "Event::WarpStateChanged { snapshot }" in read("crates/neko-tui/src/app.rs")
             and "EMBEDDED_PACK" in read("crates/neko-control/src/zapret.rs"),
+            # **Repointed by `ADR-0117` (iteration 39):** the toggle/ensure/profile-use routes and
+            # client methods were deleted with the catalogue flow they drove; the shell reaches WARP
+            # through `warp status/setup/profile add` and the ordinary node APIs.
         ),
         (
             "the WARP group is revealed by `w` and the two ADRs say so (ADR-0104, ADR-0100)",
