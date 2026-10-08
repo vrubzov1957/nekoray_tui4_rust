@@ -53,9 +53,21 @@ Three facts forced the shape of the answer:
    > `bool` and stays ungated, for exactly the reason this decision gives. The user-owned half is a new
    > `cfg`-gated `warp_group_hidden`, which nothing on a `cfg`-free navigation path reads.
 
+   > **Superseded by `ADR-0112` (iteration 38).** The group is neither revealed-and-derived nor
+   > revealed-and-session-local: it is an ordinary `Manual` group named `WARP` that is **always in `groups`**
+   > and is dropped from the walk by a filter while one `bool` — `warp_hidden` — is set. `warp_group_shown`,
+   > `warp_group_hidden` and the whole presence derivation are deleted. What this decision established and
+   > `ADR-0112` keeps is that the *session* owns the hide; what changed is that a hide is now a filter on a
+   > real row rather than the presence of a virtual one.
+
 3. **The order is `[Zapret?, Warp?] + groups`.** Each virtual entry is present only when its own predicate
    says so, and both are derived, so `group_ref_at` and `group_ref_position` stay inverses. The WARP entry is
    **second**, so a plane that stops shifts it by one rather than making it jump a place.
+
+   > **Superseded by `ADR-0112` (iteration 38).** The order is `[Zapret?] + groups`, with the `WARP` group
+   > taking its place among the others by its own index — and dropped from the walk while `warp_hidden` is
+   > set. The property this decision asked for is unchanged and is now what the filter has to preserve:
+   > `group_ref_at` and `group_ref_position` stay inverses, because the filter is applied **before** the sort.
 4. **`Enter` inside the group connects the profile under the cursor.** This is the key that carries over
    unchanged from a server row rather than being re-pointed, and that is the difference between this view and
    the `Zapret` one: a WARP profile **can** be the Primary (that is the whole point of the group), whereas a
@@ -64,6 +76,12 @@ Three facts forced the shape of the answer:
    the pair is taken only on the path where the tunnel is up on a *different* profile, where the honest
    sequence really is down (§22.16) and then up. The channel's own §7.3 algorithm is unchanged and is still
    `WarpService::toggle`; this decision moves the key, not the algorithm.
+
+   > **Superseded by `ADR-0112` (iteration 38).** There is no `profile_use` + `toggle` pair on this key any
+   > more. The cursor is on an ordinary node, so `Enter` is `AppService::connect_primary`, which starts that
+   > node's sidecar as a transparent prerequisite and then moves the Primary through the ordinary
+   > `PrimarySwitch`. "The chosen profile" is not a concept the interface needs: a profile becomes active by
+   > its node being connected.
 5. **`a` opens one add modal**, and the modal's first question is *where the profile comes from*: generate a
    new device here, or import a `wg-quick`/`AmneziaWG` `.conf`. It carries the transport selector for the
    generate arm, the path for the import arm, and — because §11.4 makes the acceptance the user's — a
@@ -98,10 +116,34 @@ Three facts forced the shape of the answer:
 8. **Obtaining does not connect.** A profile added through the modal is placed under the cursor and is
    **not** made active: the second action is `Enter` on the row. Auto-activating would replace whichever
    profile was already chosen, which is a decision the user did not make.
+
+   > **Amended by `ADR-0111` (iteration 38).** What `Enter` on the row *is* was left open here, and the
+   > answer this ADR's title implies — that `Enter` is the emergency channel — is reversed. `Enter` is the
+   > ordinary connect, in the ordinary three cases (already Primary → no-op; already up → `connect_primary`;
+   > otherwise → start the tunnel, which is the emergency channel's own leg and the only one that speaks
+   > while it runs). A landed connect says nothing. What is *not* reversed: the row still has to be
+   > connected by a second, separate action, and obtaining still does not take the Primary.
 9. **Routing by active group.** Inside the view, `a`/`i`/`d`/`t`/`Enter`/`+`/`shift+<n>` act on the profile;
    the keys that genuinely act on a server row (`e`, `l`, `s`, `u`, `x`) are refused out loud, as they are in
    the `Zapret` view. `t` sweeps the **active** profile only — iteration 35's contract — and says so rather
    than testing the wrong one.
+
+   > **Amended by `ADR-0110` (iteration 38).** The list above is no longer the key map. `t` is **TUN** here
+   > as it is on every other row, and the sweep moved to `T` (`Action::WarpSweep`): re-pointing `t` made TUN
+   > unreachable in the one view where a WARP row can hold the Primary. `l`/`s` are no longer refused —
+   > they are the **ordinary testers**, run against the WARP group's row, because a WARP row is an ordinary
+   > SOCKS row on loopback and the runtime already treats it as one. The refusals that stay are `e`/`v`,
+   > `y`, `x` and `u`, which act on a row the user never sees. `p` is refused too, and that is a defect fix
+   > rather than a policy: it was not refused at all, and reached `current_group_id`, which this decision's
+   > view deliberately leaves naming the last *real* group.
+
+   > **Superseded by `ADR-0112` (iteration 38).** There is no key map to route: the group's rows are ordinary
+   > rows, so `Enter`, `+`, `shift+<n>`, `l`/`s`, `t` and `d` are the ordinary keys and reach them through the
+   > ordinary handlers. `T`/`Action::WarpSweep` was **never implemented** — `ADR-0110` decision 1 described a
+   > key that the tree did not have, and `ADR-0112` puts the sweep in the `W` window instead. The refusals
+   > this decision kept are gone with the view: `e`, `y`, `x` and `u` now act on a real node, which is what
+   > "the group is an ordinary group" means. The paste refusal stays, and it is one of the three differences.
+
 10. **`W` is unchanged.** The window still opens on the doctor report.
 
 ## Consequences

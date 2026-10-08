@@ -42,6 +42,17 @@ regression test for the reported symptom is what produced the second defect.
 
 ## Decision
 
+> **Superseded by `ADR-0112` (iteration 38), in full.** There is no derivation left to state. The `WARP`
+> group is an ordinary `Manual` group: it is in `groups` whenever it exists, its presence is not a question
+> the walk asks, and hiding it is a filter on `UiState::group_order()` driven by one `bool`. `warp_group_shown`,
+> `warp_group_hidden`, `reconcile_warp_presence` and `set_warp_group_hidden` are deleted, and the decisions
+> below are kept as the record of a rule that was right about its own problem — a session-local hide, a notice
+> with three answers, a catalogue read before the first frame — and wrong about the shape of the group.
+> Two of the three survive in `ADR-0112`: the hide is still the session's (`warp_hidden`), and the notice still
+> has three answers (`warp_hidden_notice`/`warp_shown_notice`/`warp_empty_notice`). What went is the middle
+> step — a presence derived from the catalogue — because a real group with no rows is a group with an empty
+> table rather than a group that is absent.
+
 1. **Presence is derived: `!warp_group_hidden && !warp.profiles.is_empty()`.** Two facts, and both are needed.
    The catalogue decides whether there is anything to show — a group row leading to an empty table is a promise
    the interface cannot keep. The session's own hide decides whether the user wants to see it — that is a fact

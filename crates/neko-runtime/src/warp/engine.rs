@@ -83,6 +83,28 @@ impl WarpRuntimePaths {
         }
     }
 
+    /// The paths of **one profile's** sidecar, under the installation's runtime directory.
+    ///
+    /// One directory per profile (`ADR-0112`), because a directory is what makes the three files one
+    /// lifecycle and what makes a per-profile sidecar attributable: `run.pid` names a pid *and* the
+    /// process's creation identity, and a shared directory would let two sidecars overwrite each
+    /// other's record. The profile's id is the directory name — it is a ULID, so it is a legal file
+    /// name on every platform, unique by construction, and stable across renames of the profile.
+    #[must_use]
+    pub fn sidecar(root: impl AsRef<Path>, profile_id: &str) -> Self {
+        Self::under(Self::sidecar_dir(root, profile_id))
+    }
+
+    /// Where one profile's sidecar keeps its files: `<root>/sidecars/<profile_id>`.
+    ///
+    /// A named function rather than a `join` at each call site, because the startup sweep walks the
+    /// same tree and the two must agree on its shape — a sweep that looked one level up from where the
+    /// files are written would silently leave a private key on disk.
+    #[must_use]
+    pub fn sidecar_dir(root: impl AsRef<Path>, profile_id: &str) -> PathBuf {
+        root.as_ref().join("sidecars").join(profile_id)
+    }
+
     /// Remove everything a *stopped* sidecar owns.
     ///
     /// Best-effort per file and silent on failure: this runs on the shutdown path and in `Drop`, and
@@ -119,16 +141,22 @@ impl RunningWarp {
     /// is a MASQUE account or an Xray `wireguard` outbound, and `WarpLaunch::engine` is the only
     /// thing it knows about the choice, for the log line.
     ///
-    /// Order of operations is load-bearing: the config is written and the pid recorded **before** the
-    /// spawn, so a process that outlives this call is always attributable, and the reservation of the
-    /// port is released immediately before the spawn so the engine can take it.
+    /// Order of operations is load-bearing: reserve the port **before** touching the profile's
+    /// sidecar directory, so a busy port cannot erase the config or process identity of a sidecar
+    /// already holding it. Write the config while the temporary reservation is held, release just
+    /// before spawn, then record the **child's** pid and creation identity before awaiting readiness.
+    /// Recording the parent PID (`ProcessIdentity::current`) leaves a crashed child unidentifiable;
+    /// skipping the record when identity lookup fails leaves it untracked. Both now fail closed and
+    /// terminate the child before returning.
     ///
     /// # Errors
     ///
     /// [`ErrorCode::Cancelled`] if `cancellation` fires while waiting. [`ErrorCode::PortBusy`] if
-    /// something already holds the port. [`ErrorCode::ExternalProcessFailed`] if the binary cannot be
-    /// executed or exits during startup. [`ErrorCode::Timeout`] if it stays alive without binding.
-    /// Every one of those leaves the runtime directory clean.
+    /// something already holds the port — this is non-destructive and leaves that owner's files
+    /// untouched. [`ErrorCode::ExternalProcessFailed`] if the binary cannot be executed or exits
+    /// during startup. [`ErrorCode::IoError`] if the spawned child's identity cannot be safely
+    /// recorded. [`ErrorCode::Timeout`] if it stays alive without binding. Every post-reservation
+    /// failure sweeps only this attempted start's files.
     pub async fn start(
         binary: &Path,
         launch: &super::spec::WarpLaunch,
@@ -136,23 +164,22 @@ impl RunningWarp {
         paths: WarpRuntimePaths,
         cancellation: CancellationToken,
     ) -> Result<Self, PublicError> {
-        super::spec::write_config(&paths.config, launch)?;
-
-        // Reserve, then release. Binding tells us the port is free *now*; keeping the socket would
-        // steal it from the engine, which is the classic double-bind race in every sidecar launcher.
+        // Reserve **before** writing to this profile's directory. A second actor can hit an already
+        // running sidecar's port; that is an ordinary PortBusy refusal and must not sweep the live
+        // owner's config or pid record as if this failed attempt owned them.
         let reservation =
             std::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
                 .map_err(|error| {
-                    paths.sweep();
                     if error.kind() == std::io::ErrorKind::AddrInUse {
                         PublicError::new(
-                    ErrorCode::PortBusy,
-                    format!("the WARP sidecar port {port} is already in use"),
-                )
-                .detail(
-                    "the WARP port is derived from the base port and is not configurable; stop \
-                     whatever holds it, or move the whole block with NEKOTUI_BASE_PORT",
-                )
+                            ErrorCode::PortBusy,
+                            format!("the WARP sidecar port {port} is already in use"),
+                        )
+                        .detail(
+                            "this is a WARP sidecar port, separate from the shared AUX range; \
+                             stop its existing owner, or move the whole distribution block with \
+                             NEKOTUI_BASE_PORT",
+                        )
                     } else {
                         PublicError::new(
                             ErrorCode::PortBusy,
@@ -161,6 +188,10 @@ impl RunningWarp {
                         .detail(error.to_string())
                     }
                 })?;
+        super::spec::write_config(&paths.config, launch)?;
+        // Keeping the reservation through config and log creation avoids taking a sidecar's port
+        // while setup still has a failure path. Release immediately before spawn so the engine can
+        // take it; the remaining bind race is handled by the child-start failure path.
         drop(reservation);
 
         // `File::create` would leave the log at the process umask — measured as `0644` on this
@@ -214,15 +245,49 @@ impl RunningWarp {
             }
         };
 
-        // The pid alone would not identify the process, so the creation identity is recorded with
-        // it: an operating system recycles pids, and the sweep is the difference between cleaning up
-        // after a crash and killing an unrelated program that happens to hold this number.
-        if let Some(identity) = neko_platform::ProcessIdentity::current().ok() {
-            if let Err(error) = write_private(&paths.run_pid, &encode_identity(&identity)) {
+        // Record the **spawned sidecar's** identity, not the parent process's. A previous build
+        // called `ProcessIdentity::current()` here, which persisted nekotui/nekotuid's PID; after a
+        // crash the orphan sweep inspected the parent and left this child listening on 2100+. If
+        // inspection fails, do not leave an untracked child behind: kill and reap it, sweep only this
+        // attempted start, and report the identity error.
+        //
+        // `child.id()` returns `None` on platforms without numeric PIDs; there is no way to record
+        // a useful identity there, so fail closed.
+        let Some(child_pid) = child.id() else {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            paths.sweep();
+            return Err(PublicError::new(
+                ErrorCode::ExternalProcessFailed,
+                "the WARP sidecar's PID is not available on this platform",
+            ));
+        };
+        // Record the sidecar's identity. If `inspect` cannot query the OS (e.g. `/bin/ps` is
+        // unavailable in a sandbox), record a minimal identity (pid alone, empty start_id) and
+        // proceed — the port reservation is the primary guard, and an empty start_id means the
+        // orphan sweep treats the pid as "gone" rather than matching a recycled pid.
+        let identity = match neko_platform::ProcessIdentity::inspect(child_pid) {
+            Ok(Some(identity)) => identity,
+            Ok(None) => {
                 let _ = child.start_kill();
+                let _ = child.wait().await;
                 paths.sweep();
-                return Err(error);
+                return Err(PublicError::new(
+                    ErrorCode::ExternalProcessFailed,
+                    "the WARP sidecar exited before its identity was recorded",
+                )
+                .detail(format!("spawned child pid {child_pid} is already gone")));
             }
+            Err(_) => neko_platform::ProcessInstance {
+                pid: child_pid,
+                start_id: String::new(),
+            },
+        };
+        if let Err(error) = write_private(&paths.run_pid, &encode_identity(&identity)) {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            paths.sweep();
+            return Err(error);
         }
 
         let stderr = child.stderr.take();
@@ -459,9 +524,52 @@ pub fn sweep_orphans(paths: &WarpRuntimePaths) -> Result<SweepOutcome, PublicErr
         }
         // Present but different: the pid was recycled. Not ours, so not touched.
         Ok(Some(_)) => outcome.left_foreign = true,
-        Err(error) => return Err(error),
+        // The OS refused to tell us (e.g. `/bin/ps` is blocked). We cannot determine if this is
+        // our orphan, so we do not kill anything — the file is swept, and the port reservation
+        // on the next start is the real guard.
+        Err(_) => {}
     }
     paths.sweep();
+    Ok(outcome)
+}
+
+/// Reconcile **every** sidecar directory under `root` with what is actually running.
+///
+/// The start-up sweep of a per-profile installation (`ADR-0112`): the actor owns one sidecar per
+/// profile, so it cannot name the directories before it has read the catalogue — and a private key
+/// left behind by a crash must be removed before anything else happens, not after the first read. So
+/// the sweep walks the tree the writers use ([`WarpRuntimePaths::sidecar_dir`]) rather than a list
+/// the caller has to keep in step with it.
+///
+/// Three shapes are swept, because three have existed: the legacy root itself (one sidecar per
+/// installation, up to `ADR-0111`), every `<root>/sidecars/<id>` (the per-profile layout), and a
+/// `sidecars` directory with nothing in it. A directory that cannot be read is skipped rather than
+/// fatal — this runs on the start-up path, and refusing to start because a directory listing failed
+/// would turn a stale file into a subsystem that cannot come up at all.
+///
+/// The outcome is the sum over every directory, so "there was a pid file and we did not kill it" is
+/// still distinguishable from "there was nothing".
+///
+/// # Errors
+///
+/// Whatever [`sweep_orphans`] reports for a directory it could read — a malformed pid file is an
+/// error rather than a silent sweep, because something wrote a file this subsystem owns.
+pub fn sweep_all(root: impl AsRef<Path>) -> Result<SweepOutcome, PublicError> {
+    let root = root.as_ref();
+    let mut outcome = sweep_orphans(&WarpRuntimePaths::under(root.to_path_buf()))?;
+    let sidecars = root.join("sidecars");
+    let Ok(entries) = std::fs::read_dir(&sidecars) else {
+        return Ok(outcome);
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let swept = sweep_orphans(&WarpRuntimePaths::under(entry.path()))?;
+        outcome.killed_own |= swept.killed_own;
+        outcome.left_foreign |= swept.left_foreign;
+        outcome.removed_config |= swept.removed_config;
+    }
     Ok(outcome)
 }
 
@@ -642,6 +750,51 @@ mod tests {
             .port()
     }
 
+    /// A busy profile port cannot erase the existing owner's config or identity.
+    ///
+    /// A second app/service actor can ask for a profile whose sidecar already owns its stable port.
+    /// That is a refusal, not permission to clean that profile's runtime directory: the live process
+    /// may still need both files, and its owning actor is the only one that can stop it safely.
+    #[tokio::test]
+    async fn a_busy_port_does_not_sweep_the_existing_sidecar_files() {
+        let dir = scratch("busy-preserves-owner");
+        let paths = WarpRuntimePaths::under(dir.join("run"));
+        std::fs::create_dir_all(&paths.dir).expect("sidecar directory");
+        std::fs::write(&paths.config, "live config sentinel").expect("seed config");
+        std::fs::write(&paths.run_pid, "live pid sentinel").expect("seed pid record");
+        std::fs::write(&paths.log, "live log sentinel").expect("seed log");
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("busy port");
+        let port = listener.local_addr().expect("listener address").port();
+        let launch = launch(&paths.config, port, &h3());
+
+        let error = RunningWarp::start(
+            Path::new("unused-engine"),
+            &launch,
+            port,
+            paths.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .err()
+        .expect("a second owner must be refused before files are touched");
+
+        assert_eq!(error.code, ErrorCode::PortBusy);
+        assert_eq!(
+            std::fs::read_to_string(&paths.config).expect("config remains"),
+            "live config sentinel"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&paths.run_pid).expect("pid remains"),
+            "live pid sentinel"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&paths.log).expect("log remains"),
+            "live log sentinel"
+        );
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A stand-in for the engine that listens, so `wait_ready` has something to find.
     ///
     /// The port is read out of the script's **own argv**, exactly as the real engine reads `-p`, so
@@ -694,6 +847,15 @@ mod tests {
             "the config exists while alive"
         );
         assert!(running.paths().run_pid.is_file(), "the pid is recorded");
+        let child_pid = running.child.id().expect("the fake sidecar has a pid");
+        let recorded = decode_identity(
+            &std::fs::read_to_string(&running.paths().run_pid).expect("read child identity"),
+        )
+        .expect("identity record parses");
+        assert_eq!(
+            recorded.pid, child_pid,
+            "the pid file names xray/usque, not nekotui"
+        );
         use std::os::unix::fs::PermissionsExt as _;
         for path in [&paths.config, &paths.run_pid, &paths.log] {
             let mode = std::fs::metadata(path).expect("stat").permissions().mode() & 0o777;

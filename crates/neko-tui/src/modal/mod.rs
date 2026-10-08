@@ -315,23 +315,6 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             frame.render_widget(Paragraph::new(body).block(block.title(" Active connections / live flows ")).wrap(Wrap { trim: false }), area);
         }
         ModalState::Info { body } => frame.render_widget(Paragraph::new(body.as_str()).block(block.title(" Runtime / backend info ")).wrap(Wrap { trim: false }), area),
-        // The `W` window (handbook §14.4). A read-only report in this iteration: the phase, the
-        // account, the transport table and the first reason the channel is unavailable. Esc closes it
-        // through the generic modal path; the `s`/`t`/`u`/`d`/`x` actions are the next slice.
-        //
-        // Gated with the variant and the key that opens it (`ADR-0084`). The `match` below is
-        // exhaustive over `ModalState`, so an arm left behind would be an unreachable pattern rather
-        // than a missing one — the compiler catches it either way, which is why the `cfg` belongs on
-        // both sides.
-        #[cfg(feature = "warp")]
-        ModalState::Warp { body } => frame.render_widget(
-            Paragraph::new(body.as_str())
-                .block(block.title(" WARP ")
-                    .title_bottom(" emergency channel · not for load ")
-                    .title_alignment(ratatui::layout::Alignment::Center))
-                .wrap(Wrap { trim: false }),
-            area,
-        ),
         // The `a` modal (`ADR-0104`). The note at the top is the reason this modal exists rather than
         // a decoration on it: on many networks the registration endpoint is blocked, and a user who
         // presses `a` on a bare connection gets a timeout that reads like a defect in this product.
@@ -406,17 +389,6 @@ pub fn render(frame: &mut Frame, state: &UiState) {
                 area,
             );
         }
-        // `d` on a profile (`ADR-0104`). A confirmation because the row is a **secrets file**: the
-        // removal is not undone by adding the profile back, since a new profile registers a new key.
-        #[cfg(feature = "warp")]
-        ModalState::WarpRemoveConfirm { name, .. } => frame.render_widget(
-            Paragraph::new(format!(
-                "Remove the WARP profile {name}?\n\nIts secrets file is deleted with the catalogue row. Adding the profile back registers a new key — the old one cannot be restored.\n\nThe active profile and the one that came from account.json are refused by the backend; Esc closes this and leaves everything as it was.\n\nEnter removes it · Esc cancels"
-            ))
-            .block(block.title(" Remove WARP profile "))
-            .wrap(Wrap { trim: false }),
-            area,
-        ),
         ModalState::ZapretAuxOnly { strategy } => {
             // The two things a refusal owes the user: why, and what to press instead. Naming the
             // strategy makes it clear the key landed on a row rather than nowhere.
@@ -1275,6 +1247,27 @@ mod tests {
         // marker come from one list, so they cannot disagree.
         assert!(rows[0].starts_with(' '), "{}", rows[0]);
         assert!(rows[1].starts_with('>'), "{}", rows[1]);
+    }
+
+    /// `G` lists the same numbered walk the bar and `[`/`]` use (`ADR-0114`): Zapret, WARP,
+    /// Default, then the remaining sorted groups. With the tier off, only Zapret disappears and the
+    /// WARP numerator and denominator both move back by one.
+    #[test]
+    fn the_group_modal_numbers_zapret_warp_and_default_as_one_walk() {
+        let mut state = armed(with_group());
+        state.groups = vec![named("Sub", 0), named("Default", 0), named("WARP", 3)];
+        state.group_sort = crate::state::GroupSort::NameAsc;
+        let rows = group_manager_rows(&state, 0);
+        assert!(rows[0].contains("1. Zapret"), "{}", rows[0]);
+        assert!(rows[1].contains("2. WARP"), "{}", rows[1]);
+        assert!(rows[2].contains("3. Default"), "{}", rows[2]);
+        assert!(rows[3].contains("4. Sub"), "{}", rows[3]);
+
+        state.zapret.status = neko_domain::ZapretEngineStatus::Idle;
+        let rows = group_manager_rows(&state, 0);
+        assert!(rows[0].contains("1. WARP"), "{}", rows[0]);
+        assert!(rows[1].contains("2. Default"), "{}", rows[1]);
+        assert!(rows[2].contains("3. Sub"), "{}", rows[2]);
     }
 
     /// The `*` marker is one question with two answers: the virtual row is current while the table

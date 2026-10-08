@@ -20,6 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 FAILURES: list[str] = []
 PASSES: list[str] = []
+WARNINGS: list[str] = []
 
 # One character, one escape, or a `\\u{…}` escape — see `_char_literal_end`. The trailing `'` and the
 # exclusion of a bare newline are what keep a lifetime (`'a`) from matching.
@@ -49,6 +50,17 @@ def fail(name: str, detail: str) -> None:
 
 def require(name: str, condition: bool, detail: str) -> None:
     (ok(name) if condition else fail(name, detail))
+
+
+def warn(name: str, detail: str) -> None:
+    """Record an environmental condition instead of failing the gate.
+
+    Some checks walk the *working tree* rather than the delivered archive, so a developer checkout
+    trips them by merely existing (`target/`, `dist/`, `.git`). Those are reported here: visible in
+    the output, counted in the summary, but never able to turn the exit code red.
+    """
+    WARNINGS.append(f"{name}: {detail}")
+    print(f"WARN  {name}: {detail}")
 
 
 def read(path: str) -> str:
@@ -1815,14 +1827,10 @@ def check_dns_subsystem() -> None:
         (
             "WARP is reachable from the shell and the keys (handbook §5 W-4, §13.5)",
             # The surface the handbook names: a `nekotui warp` subcommand, the API routes, the
-            # `w`/`W` keys in one registry, and the `Event` that repaints them. Asserted as text
-            # because a route that exists only in the client is a `404` that reads like a missing
-            # feature rather than a bug.
-            #
-            # `w` was repointed from `WarpToggle` to `WarpGroup` in iteration 36 (`ADR-0104`): the
-            # key now reveals the virtual group, and the emergency channel moved to `Enter` inside
-            # it. The profile routes are pinned here too, because the group is useless without a
-            # way to list, add, select and remove the profiles it shows.
+            # lowercase `w` group key, and the `Event` that repaints it. Asserted as text because a
+            # route that exists only in the client is a `404` that reads like a missing feature rather
+            # than a bug. Profile routes remain for CLI/service workflows; the TUI no longer exposes
+            # the obsolete second profile catalogue (`ADR-0116`).
             (ROOT / "bins/nekotui/src/warp.rs").exists()
             and "WARP_STATUS_PATH" in read("crates/neko-api/src/wire.rs")
             and "WARP_TOGGLE_PATH" in read("crates/neko-api/src/server.rs")
@@ -1833,7 +1841,7 @@ def check_dns_subsystem() -> None:
             and "pub async fn warp_profile_add_generated"
             in read("crates/neko-control/src/app.rs")
             and "KeyCode::Char('w') => Some(Action::WarpGroup)" in read("crates/neko-tui/src/input.rs")
-            and "KeyCode::Char('W') => Some(Action::WarpWindow)" in read("crates/neko-tui/src/input.rs")
+            and "Action::WarpWindow" not in read("crates/neko-tui/src/input.rs")
             and "Event::WarpStateChanged { snapshot }" in read("crates/neko-tui/src/app.rs")
             and "EMBEDDED_PACK" in read("crates/neko-control/src/zapret.rs"),
         ),
@@ -1855,7 +1863,14 @@ def check_dns_subsystem() -> None:
             and "Discharged by `ADR-0104`"
             in read("docs/adr/ADR-0100-the-warp-catalogue-is-a-virtual-group-over-warp-profiles.md")
             and "Action::WarpGroup" in read("crates/neko-tui/src/action.rs")
-            and "warp_group_shown" in read("crates/neko-tui/src/state.rs"),
+            # Repointed by `ADR-0112` (iteration 38): the key still exists and still shows or hides the
+            # group, but what it writes is one `bool` the walk filters on — `warp_group_shown`, the
+            # derived presence and `GroupRef::Warp` are all gone. The assertion is kept rather than
+            # dropped because "the registry row names the group rather than the channel" is still the
+            # fact this check exists for, and a `w` that had quietly become the channel's switch again
+            # would still satisfy the clause above.
+            and "warp_hidden" in read("crates/neko-tui/src/state.rs")
+            and "fn set_warp_hidden" in read("crates/neko-tui/src/state.rs"),
         ),
         (
             "the setup recipe installs both zapret engines, not only the flowseal-1 corpus",
@@ -1989,15 +2004,37 @@ def check_dns_subsystem() -> None:
             # §11.3: the user may delete the row, and an edit to its port has to be undone. Both are
             # the same operation only if there is exactly one writer of the contract — hence this
             # check on `neko_store`, and the absence of any catalog write in the control layer.
-            "fn ensure_row(" in warp_store
+            #
+            # **Repointed by `ADR-0112` (iteration 38).** The operation is per **profile** now, so the
+            # writer is `ensure_row_for` and the contract is checked against the profile's name and its
+            # derived port. `WARP_ROW_NAME` is gone with the one-row ceiling: a row is named after the
+            # profile it publishes. The property is the same one, and it is the one §11.3 needs — one
+            # writer, and idempotent, so "heal a row the user deleted" and "create the row the first
+            # time" cannot drift apart.
+            #
+            # **Repointed again by `ADR-0113` (iteration 38, third round).** The contract now travels
+            # as one `WarpRowRequest` instead of six positional arguments, and the row it writes is a
+            # `Wgx`/`Mu` node rather than a SOCKS row. The property is unchanged and so is the reason:
+            # one writer, one expression of the contract.
+            "fn ensure_row_for(" in warp_store
+            and "request: &WarpRowRequest" in warp_store
             and "fn matches_contract" in warp_store
             and "fn repair_row" in warp_store
-            and "WARP_ROW_NAME" in warp_store
+            and "fn warp_node_spec" in warp_store
+            and "fn next_free_slot" in warp_store
+            # The node kind is written in exactly one place, and it is the store: the modal builds a
+            # request, and the store is what turns it into a `ServerSpec`. A second writer — the
+            # control layer assembling a `ServerSpec` itself — is how the badge and the address would
+            # drift from the row's contract.
+            and "ServerSpec::Wgx(node)" in warp_store
+            and "ServerSpec::Mu(node)" in warp_store
             # The control layer reaches the row through exactly this call, and never through the
             # generic import path — a second writer is how the contract drifts. Asserted on the
-            # call and its three arguments rather than on `self.db.`, because rustfmt is free to
-            # break a method chain across lines and a reformat is not a second writer.
-            and ".warp_ensure_row(group.id, group.revision, self.port)" in warp_control
+            # call and its arguments rather than on `self.db.`, because rustfmt is free to break a
+            # method chain across lines and a reformat is not a second writer.
+            and ".warp_ensure_row_for(group.id, group.revision, request)" in warp_control
+            and "fn row_request(&self, row: &WarpProfileRow, port: u16) -> WarpRowRequest"
+            in warp_control
             and "apply_import" not in warp_control,
         ),
         (
@@ -2040,11 +2077,22 @@ def check_dns_subsystem() -> None:
             # one. The production gate's name changed with ADR-0083: with a populated table the refusal
             # comes from the engine, not the table, and the property is the same — an `up` that cannot
             # tunnel leaves no row, no group and no remembered id.
+            #
+            # **Two names repointed by `ADR-0112` (iteration 38).** `…_and_creates_nothing` and
+            # `…_creates_nothing_and_moves_no_primary` became `a_sidecar_that_cannot_tunnel_refuses` and
+            # `a_failed_up_leaves_the_node_but_moves_no_primary`, because the pivot reversed their second
+            # clause: a failed `up` **does** leave a node now — a row is an ordinary catalogue entry and
+            # a tunnel that is down is an ordinary state — and what it must not do is move the Primary.
+            # The new names are asserted, and the old ones are asserted **absent**, so a revert that put
+            # the old name back would fail here rather than pass by finding the string in a comment.
             "the_w_key_walks_primary_a_to_warp_and_back" in warp_slice
-            and "a_sidecar_that_cannot_tunnel_refuses_and_creates_nothing" in warp_slice
+            and "a_sidecar_that_cannot_tunnel_refuses" in warp_slice
+            and "a_sidecar_that_cannot_tunnel_refuses_and_creates_nothing" not in warp_slice
             and "up_creates_the_row_once_and_heals_a_deleted_one" in warp_slice
+            and "two_profiles_get_two_rows_on_two_ports" in warp_slice
             and "w_off_does_not_restore_a_primary_the_user_has_moved_away_from" in warp_slice
-            and "a_failed_up_creates_nothing_and_moves_no_primary" in warp_slice
+            and "a_failed_up_leaves_the_node_but_moves_no_primary" in warp_slice
+            and "a_failed_up_creates_nothing_and_moves_no_primary" not in warp_slice
             and "a_first_w_with_no_primary_disconnects_instead_of_inventing_one" in warp_slice
             and "failed_does_not_move_the_primary_and_a_restart_still_remembers_a" in warp_slice
             and "the_doctor_does_not_call_a_failed_channel_available" in warp_slice
@@ -2206,19 +2254,31 @@ def check_dns_subsystem() -> None:
             # The forward pointer in `ADR-0104` is asserted for the same reason the existing guard asserts
             # the `ADR-0100` one — an amendment that the amended decision does not mention leaves the old
             # sentence reading as current.
+            #
+            # **Repointed by `ADR-0112` (iteration 38).** The derivation is gone: the group is a real
+            # `Manual` group and hiding it is a filter on the walk order. `ADR-0106` is therefore
+            # superseded in full, and what this check asserts now is the replacement — the one flag, the
+            # one filter, and the pointer that keeps `ADR-0106` from reading as current. The two halves
+            # the old rule was derived from are still the two halves that matter, and they are asserted
+            # through the filter: `warp_hidden` is the session's own, and the catalogue is no longer part
+            # of the question (a group with no rows is an empty table, not an absent group).
             (ROOT / "docs/adr/ADR-0106-the-warp-groups-presence-is-derived-from-its-catalogue.md").is_file()
             and "**Status:** Accepted"
             in read("docs/adr/ADR-0106-the-warp-groups-presence-is-derived-from-its-catalogue.md")
+            and "Superseded by `ADR-0112`"
+            in read("docs/adr/ADR-0106-the-warp-groups-presence-is-derived-from-its-catalogue.md")
             and "Amended by `ADR-0106`"
             in read("docs/adr/ADR-0104-the-warp-group-is-revealed-by-w-and-the-emergency-channel-moves-to-enter.md")
-            and "fn warp_presence" in read("crates/neko-tui/src/state.rs")
-            and "!self.warp_group_hidden && !self.warp.profiles.is_empty()" in read("crates/neko-tui/src/state.rs")
-            and "fn reconcile_warp_presence" in read("crates/neko-tui/src/state.rs")
-            and "fn set_warp_group_hidden" in read("crates/neko-tui/src/state.rs")
-            # The reconciliation runs before the first frame **and** on the tick, because the catalogue
-            # changes behind the TUI's back: a profile added from the CLI must put the group in the bar
-            # without a keypress, and a profile removed must take it out.
-            and read("crates/neko-tui/src/app.rs").count("reconcile_warp_presence") >= 2,
+            and "fn set_warp_hidden" in read("crates/neko-tui/src/state.rs")
+            # The filter is on the walk order, applied before the sort, and it reads the flag — the three
+            # facts together are what keeps `group_ref_at` and `group_ref_position` inverses.
+            and "self.warp_hidden && is_warp_group(&self.groups[index].name)"
+            in read("crates/neko-tui/src/state.rs")
+            and "fn group_order" in read("crates/neko-tui/src/state.rs")
+            # The hide is the session's and survives a catalogue refresh, which is the property the old
+            # derivation needed a reconcile for and the filter gets for free. Asserted as its own test
+            # name, because a regression here would be silent: the group would simply reappear.
+            and "the_hide_survives_a_catalogue_refresh" in read("crates/neko-tui/src/state.rs"),
         ),
         (
             "the WARP terms are accepted by the action and not by a checkbox (ADR-0107)",
@@ -2286,21 +2346,254 @@ def check_dns_subsystem() -> None:
             # intent, the background runner, and the single landing point. A notice in both directions is
             # asserted with it, because "no notice" and "frozen" were reported as two items and turned out
             # to share the wrong-flag cause (`ADR-0106`).
+            #
+            # **Repointed by `ADR-0112` (iteration 38).** Three of the symbols this check named are gone
+            # and are replaced rather than dropped, because the invariant is unchanged: the transitions
+            # are the sweep and the create now (the connect is the ordinary `Enter` and is not a WARP
+            # transition at all), and the two notices are the ones `w` leaves. `warp_view_notice` and
+            # `let target = !state.warp_group_shown;` went with the virtual view; `warp_protocol_badge`
+            # and `warp_test_result_display` went with the group's own table — and their absence **is**
+            # the invariant now, so it is asserted as an absence rather than as a repointed symbol: the
+            # whole point of the pivot is that there is one table, and a second one reappearing is the
+            # regression a guard should catch.
             "struct PendingWarp" in read("crates/neko-tui/src/app.rs")
             and "enum WarpIntent" in read("crates/neko-tui/src/app.rs")
             and "fn request_warp" in read("crates/neko-tui/src/app.rs")
             and "async fn run_warp_intent" in read("crates/neko-tui/src/app.rs")
             and "fn apply_pending_warp" in read("crates/neko-tui/src/app.rs")
             and "fn warp_in_flight" in read("crates/neko-tui/src/app.rs")
-            and "fn warp_view_notice" in read("crates/neko-tui/src/app.rs")
-            # The toggle targets the *presence*, not the view — the defect that made `w` unable to hide
-            # the group and produced no notice, because no state changed.
-            and "let target = !state.warp_group_shown;" in read("crates/neko-tui/src/app.rs")
-            # …and the table is an ordinary group's table: the brown `WGx` badge for WireGuard-through-Xray,
-            # and a test column that names the variant that worked rather than a bare verdict.
-            and "pub const BROWN" in read("crates/neko-tui/src/theme.rs")
-            and "fn warp_protocol_badge" in read("crates/neko-tui/src/table.rs")
-            and "fn warp_test_result_display" in read("crates/neko-tui/src/table.rs"),
+            # The two notices `w` leaves, and the one it leaves when the catalogue is empty — the third
+            # answer `ADR-0106` decision 6 asked for, kept through the pivot.
+            and "fn warp_hidden_notice" in read("crates/neko-tui/src/app.rs")
+            and "fn warp_shown_notice" in read("crates/neko-tui/src/app.rs")
+            and "fn warp_empty_notice" in read("crates/neko-tui/src/app.rs")
+            # The key writes the flag rather than toggling a derived presence.
+            and "state.set_warp_hidden(true);" in read("crates/neko-tui/src/app.rs")
+            # …and the group is drawn by the ordinary table: no second table, no second badge, no second
+            # test-result cell. The former W-profile catalogue is removed with the third-pass pivot.
+            and "fn warp_table" not in read("crates/neko-tui/src/table.rs")
+            and "fn warp_protocol_badge" not in read("crates/neko-tui/src/table.rs")
+            and "fn warp_test_result_display" not in read("crates/neko-tui/src/table.rs")
+            and "fn warp_profile_rows" not in read("crates/neko-tui/src/modal/mod.rs")
+            and "ModalState::Warp {" not in read("crates/neko-tui/src/modal/mod.rs"),
+        ),
+        (
+            "a WARP profile publishes an ordinary node and the group is that node's group (ADR-0112)",
+            # The pivot, and the reason it is a guard rather than a paragraph: the whole iteration is the
+            # claim that the group differs from an ordinary group in exactly three ways, and the claim is
+            # falsifiable in one direction only — by the virtual machinery growing back. So the check
+            # asserts the pivot's **positive** half (one profile, one row; the port derived from a slot;
+            # the block that holds the slots) and the **negative** half (every symbol the old shape was
+            # built from is gone). The negative half is what a later edit would break: re-adding
+            # `GroupRef::Warp` is a one-line change that would compile and would silently restore the
+            # second table.
+            (ROOT / "docs/adr/ADR-0112-a-warp-profile-publishes-an-ordinary-node-and-the-group-is-that-node-s-group.md").is_file()
+            and "**Status:** Accepted"
+            in read("docs/adr/ADR-0112-a-warp-profile-publishes-an-ordinary-node-and-the-group-is-that-node-s-group.md")
+            # Every ADR the pivot supersedes says so at the decision it superseded, which is the same
+            # rule the `ADR-0100`/`ADR-0104` pointers above are asserted by.
+            and "Superseded by `ADR-0112`"
+            in read("docs/adr/ADR-0100-the-warp-catalogue-is-a-virtual-group-over-warp-profiles.md")
+            and "Superseded by `ADR-0112`"
+            in read("docs/adr/ADR-0104-the-warp-group-is-revealed-by-w-and-the-emergency-channel-moves-to-enter.md")
+            and "Corrected by `ADR-0112`"
+            in read("docs/adr/ADR-0110-the-warp-groups-keys-are-the-ordinary-groups-keys.md")
+            and "Superseded by `ADR-0112`"
+            in read("docs/adr/ADR-0111-enter-is-the-ordinary-connect-and-the-connect-is-silent.md")
+            # The positive half. `ensure` is the operation the pivot rests on, the slot is what the port
+            # is derived from, and the row is an ordinary node — a WARP node is a node.
+            #
+            # **Repointed by `ADR-0113` (iteration 38, third round).** The prerequisite is now keyed on
+            # the **spec** (`ensure_sidecar_for`) rather than on the `warp_profiles.server_id` column,
+            # and it is called from the two connect paths *and* the two test paths. That is the fix for
+            # the reported "latency pings localhost in 1 ms" and "speed tests do not work": the tester
+            # only ever holds a spec, so a prerequisite that needs a row id could not run there.
+            and "pub async fn ensure(" in read("crates/neko-control/src/warp.rs")
+            and "fn row_request(&self, row: &WarpProfileRow, port: u16) -> WarpRowRequest"
+            in read("crates/neko-control/src/warp.rs")
+            and "fn ensure_sidecar_for" in read("crates/neko-control/src/app.rs")
+            and "spec.warp_node()" in read("crates/neko-control/src/app.rs")
+            # Definition plus the two test paths (`probe_latency_row`, `probe_speed_server`).
+            and read("crates/neko-control/src/app.rs").count("ensure_sidecar_for") >= 3
+            and "fn ensure_row_for" in read("crates/neko-store/src/warp.rs")
+            and "fn next_free_slot" in read("crates/neko-store/src/warp.rs")
+            and "pub const WARP_SLOTS: u16 = 16;" in read("crates/neko-domain/src/ports.rs")
+            and "pub const fn warp_port_at(" in read("crates/neko-domain/src/ports.rs")
+            and "u16::MAX - AUX_SLOTS - WARP_SLOTS" in read("crates/neko-domain/src/ports.rs")
+            and "sidecar_slot" in read("crates/neko-store/migrations/0016_warp_profile_rows.sql")
+            and "server_id" in read("crates/neko-store/migrations/0016_warp_profile_rows.sql")
+            # The transparent prerequisite, in the two places a row can be connected from.
+            and read("crates/neko-control/src/app.rs").count("ensure_warp_sidecar") >= 3
+            # The negative half, and it is asserted as **properties with tests** rather than as absent
+            # strings. Three of the symbols the old shape was built from are named in the doc comments
+            # that record their removal — this ADR's own subject is why each one went — so a `not in` on
+            # the bare name would be satisfied by the explanation rather than by the code. Each property
+            # below is a test that could not pass if the virtual machinery came back: a `WARP` group
+            # that is a `GroupRef::Warp` again would fail the first, a presence derived from the
+            # catalogue would fail the second, and a `d` that opened the profile's confirmation would
+            # fail the last.
+            and "the_warp_group_is_pinned_to_the_front_of_the_walk" in read("crates/neko-tui/src/state.rs")
+            and "the_pin_survives_the_unsorted_order" in read("crates/neko-tui/src/state.rs")
+            and "hiding_the_warp_group_closes_the_order_behind_it" in read("crates/neko-tui/src/state.rs")
+            and "standing_on_a_hidden_group_leaves_the_bar_without_a_current_entry"
+            in read("crates/neko-tui/src/state.rs")
+            and "the_name_test_is_exact" in read("crates/neko-tui/src/state.rs")
+            and "in_warp_group_reads_the_selection" in read("crates/neko-tui/src/state.rs")
+            and "the_add_key_asks_for_a_tunnel_only_inside_the_group" in read("crates/neko-tui/src/reducer.rs")
+            and "the_delete_key_is_the_ordinary_one_inside_the_group" in read("crates/neko-tui/src/reducer.rs")
+            and "tunnel_creation_is_scoped_by_the_selected_group" in read("crates/neko-tui/src/reducer.rs")
+            # The second table and the second key map, asserted as declarations — a module or an
+            # `Action` variant is not a thing a comment contains.
+            and "mod warp_table_tests" not in read("crates/neko-tui/src/table.rs")
+            and "Action::WarpSweep" not in read("crates/neko-tui/src/action.rs")
+            # **The WARP-specific tester is gone (`ADR-0113`).** `warp_profile_test`, the sweep's two
+            # messages and the `Test` intent were deleted rather than moved, so these are asserted as
+            # **absent declarations**: a function or an enum variant is not a thing a comment contains,
+            # and the doc comments that record their removal would satisfy a substring test on the bare
+            # name. What replaced them is the ordinary tester, which the group already has.
+            and "fn warp_profile_test" not in read("crates/neko-tui/src/app.rs")
+            and "fn warp_sweep_summary" not in read("crates/neko-tui/src/app.rs")
+            and "WarpIntent::Test" not in read("crates/neko-tui/src/app.rs")
+            and "WarpMessage::Sweep" not in read("crates/neko-tui/src/app.rs")
+            # The obsolete second catalogue is removed, not hidden: no key/action/modal/renderer or
+            # confirmation path remains. `d` is still the ordinary row delete in the server table.
+            #
+            # **Repointed by `ADR-0116` (fifth pass).** The bare `KeyCode::Char('W')` string returned:
+            # the regression test proves the key is unbound by asserting `map_key` answers `None` for
+            # it, so absence of the string would forbid the proof. The test's own name is the
+            # invariant now — a bound `W` fails it, and no other line may carry it.
+            and "Action::WarpWindow" not in read("crates/neko-tui/src/action.rs")
+            and "fn only_the_lowercase_warp_group_key_is_registered" in read("crates/neko-tui/src/input.rs")
+            and "ModalState::Warp {" not in read("crates/neko-tui/src/state.rs")
+            and "ModalState::WarpRemoveConfirm" not in read("crates/neko-tui/src/app.rs")
+            and "pub fn warp_profiles(" not in read("crates/neko-tui/src/state.rs")
+            and "client.warp_profile_remove" not in read("crates/neko-tui/src/app.rs")
+            and "ModalState::WarpAdd" in read("crates/neko-tui/src/modal/mod.rs")
+            # The badge is the ordinary one, which is the whole of "the group is dumb": the colour is
+            # chosen from `ProtocolKind` in the same match that paints a VLESS row.
+            and "neko_domain::ProtocolKind::Wgx | neko_domain::ProtocolKind::Mu"
+            in read("crates/neko-tui/src/table.rs")
+            and "pub const BROWN: Color = Color::Rgb(180, 138, 92);"
+            in read("crates/neko-tui/src/theme.rs")
+            # The three differences, each asserted where it lives: `a` inside the group, the paste
+            # refusal, and the hide.
+            and "state.in_warp_group()" in read("crates/neko-tui/src/reducer.rs")
+            and "fn paste_refusal" in read("crates/neko-tui/src/app.rs")
+            and "fn toggle_warp_group" in read("crates/neko-tui/src/app.rs"),
+        ),
+        (
+            "a WARP node is the tunnel and the group stays dumb (ADR-0113)",
+            # The third round's claim, and it is a claim about **absence**: the group is ordinary
+            # because no file in the dumb zone branches on WARP. That is only checkable as a set of
+            # properties, so each clause below names the specific thing that would be true if the
+            # second round's shape came back.
+            (ROOT / "docs/adr/ADR-0113-a-warp-node-is-the-tunnel-and-the-group-stays-dumb.md").is_file()
+            and "**Status:** Accepted"
+            in read("docs/adr/ADR-0113-a-warp-node-is-the-tunnel-and-the-group-stays-dumb.md")
+            # The two variants exist, are named, and are **not** behind the feature: `Wgx`/`Mu` are
+            # node kinds like `Vless`, and gating them would put a `#[cfg]` on a match arm in the
+            # runtime's compiler — the feature leaking into the data plane, which `ADR-0084` forbids.
+            and "Wgx," in read("crates/neko-domain/src/server.rs")
+            and "Mu," in read("crates/neko-domain/src/server.rs")
+            and "pub struct WarpNodeSpec {" in read("crates/neko-domain/src/server.rs")
+            and "pub sidecar: Endpoint," in read("crates/neko-domain/src/server.rs")
+            and "pub tunnel: Endpoint," in read("crates/neko-domain/src/server.rs")
+            and "pub profile_id: String," in read("crates/neko-domain/src/server.rs")
+            # The address the node is *about* is the tunnel; the address the plan dials is a second,
+            # separately named accessor. Conflating the two is the defect this ADR records.
+            and "Self::Wgx(v) | Self::Mu(v) => &v.tunnel," in read("crates/neko-domain/src/server.rs")
+            and "pub fn sidecar_endpoint(&self) -> Option<&Endpoint>" in read("crates/neko-domain/src/server.rs")
+            and "pub fn warp_node(&self) -> Option<&WarpNodeSpec>" in read("crates/neko-domain/src/server.rs")
+            # `ProtocolKind` is not gated: the node kind is ordinary, the subsystem is what the feature
+            # gates. Asserted on the enum declaration's own line, which a `#[cfg]` would sit above.
+            and '#[cfg(feature = "warp")]\npub enum ProtocolKind'
+            not in read("crates/neko-domain/src/server.rs")
+            # The data plane: the plan dials the **sidecar**, and the badge is the protocol's own name.
+            and '"server":v.sidecar.host' in read("crates/neko-runtime/src/singbox/compiler.rs")
+            and '"server_port":v.sidecar.port' in read("crates/neko-runtime/src/singbox/compiler.rs")
+            # The store is the single writer of the node kind, and its contract covers the tunnel too,
+            # so a row whose profile was re-pinned is repaired rather than believed.
+            and "node.tunnel == request.tunnel" in read("crates/neko-store/src/warp.rs")
+            and "node.sidecar.port == request.sidecar_port" in read("crates/neko-store/src/warp.rs")
+            # The tunnel resolver draws nothing: the row would otherwise be repaired, and its group's
+            # revision bumped, on every connect.
+            and "pub fn dial_endpoint(secrets: &WarpSecrets, pinned: Option<&str>) -> Endpoint"
+            in read("crates/neko-runtime/src/warp/profile.rs")
+            and "pub const MASQUE_DIAL_PORT: u16 = 443;" in read("crates/neko-runtime/src/warp/profile.rs")
+            # The pin is **not** inside the `is_sorted()` branch — `Original` is the state the
+            # interface is in by default, and a pin there would not apply to it.
+            and read("crates/neko-tui/src/state.rs").index(
+                ".partition(|&index| is_warp_group(&self.groups[index].name));"
+            )
+            < read("crates/neko-tui/src/state.rs").index("if !self.group_sort.is_sorted()")
+            # A `WGx`/`Mu` node has no share-link form, so `y`/`Y` copy nothing: `ADR-0037` rather than
+            # a gap, because the Cloudflare endpoint means nothing without the profile's key.
+            and "ServerSpec::Wgx(_) | ServerSpec::Mu(_) => None,"
+            in read("crates/neko-import/src/export.rs"),
+        ),
+        (
+            "the WARP counter and the group modal number the same walk (ADR-0114)",
+            # The number is a position in GroupRef order (including virtual Zapret), and the total
+            # is that order's own length. The two named regression tests hold the virtual/stored
+            # pair and the exact WARP/Default positions, with the tier both armed and down.
+            (ROOT / "docs/adr/ADR-0114-the-group-counter-numbers-one-walk.md").is_file()
+            and "**Статус:** принято" in read("docs/adr/ADR-0114-the-group-counter-numbers-one-walk.md")
+            and "pub fn current_group_number(&self) -> Option<usize>" in read("crates/neko-tui/src/state.rs")
+            and "state.current_group_number().unwrap_or(1)" in read("crates/neko-tui/src/render.rs")
+            and "state.group_count()," in read("crates/neko-tui/src/render.rs")
+            and "the_bar_numbers_the_whole_walk_in_both_shapes" in read("crates/neko-tui/src/state.rs")
+            and "the_group_modal_numbers_zapret_warp_and_default_as_one_walk"
+            in read("crates/neko-tui/src/modal/mod.rs")
+        ),
+        (
+            "a stale WARP row under its private key is repaired in place (ADR-0115)",
+            # The profile-key namespace is owned by this subsystem. A previous pass wrote SOCKS
+            # projections there; a later build must repair rather than turn the old spec into a
+            # ConversionFailure modal. Hold both legacy/unreadable repair and compliant no-op.
+            (ROOT / "docs/adr/ADR-0115-a-row-under-the-warp-key-is-healed-not-refused.md").is_file()
+            and "**Статус:** принято" in read("docs/adr/ADR-0115-a-row-under-the-warp-key-is-healed-not-refused.md")
+            and "Option<ServerSpec>" in read("crates/neko-store/src/warp.rs")
+            and "serde_json::from_str::<ServerSpec>(&spec_json).ok()" in read("crates/neko-store/src/warp.rs")
+            and 'invalid_db("a WARP row is not a WARP node")' not in read("crates/neko-store/src/warp.rs")
+            and "a_legacy_row_is_repaired_rather_than_refused" in read("crates/neko-store/src/warp.rs")
+            and "an_unreadable_row_is_repaired_rather_than_refused" in read("crates/neko-store/src/warp.rs")
+            and "a_compliant_row_is_left_alone" in read("crates/neko-store/src/warp.rs")
+        ),
+        (
+            "the obsolete WARP catalogue modal is removed while tunnel creation remains (ADR-0116)",
+            (ROOT / "docs/adr/ADR-0116-the-warp-group-has-no-secondary-profile-catalogue.md").is_file()
+            and "**Статус:** принято" in read("docs/adr/ADR-0116-the-warp-group-has-no-secondary-profile-catalogue.md")
+            and "only_the_lowercase_warp_group_key_is_registered" in read("crates/neko-tui/src/input.rs")
+            and "Action::WarpWindow" not in read("crates/neko-tui/src/action.rs")
+            and "ModalState::WarpRemoveConfirm" not in read("crates/neko-tui/src/state.rs")
+            and "WarpAdd" in read("crates/neko-tui/src/state.rs")
+            and "ProcessIdentity::inspect(child_pid)" in read("crates/neko-runtime/src/warp/engine.rs")
+            and "a_busy_port_does_not_sweep_the_existing_sidecar_files"
+            in read("crates/neko-runtime/src/warp/engine.rs")
+            and "recorded.pid, child_pid" in read("crates/neko-runtime/src/warp/engine.rs"),
+        ),
+        (
+            "shifted AUX digits are accepted across terminals and replace runtime-owned listeners",
+            # Shifted digits arrive as either punctuation or digit+SHIFT. Once handled, an already
+            # applied runtime listener is known to belong to us and must not be misclassified by the
+            # separate Zapret container lookup.
+            "shifted_aux_digits_accept_both_terminal_encodings" in read("crates/neko-tui/src/input.rs")
+            and "runtime_owns_applied_port" in read("crates/neko-control/src/app.rs")
+            and "runtime_owns_applied_port(&current.applied.connections, target)"
+            in read("crates/neko-control/src/app.rs")
+            and "a_runtime_owned_aux_port_does_not_need_the_zapret_lookup"
+            in read("crates/neko-control/src/app.rs")
+        ),
+        (
+            "the README explains WARP and its cold-start constraint",
+            # Keep the introduction beside the DNS section, and ensure the first-use caveat cannot
+            # disappear while a later edit preserves only the feature overview.
+            "## ☁️ Подсистема Cloudflare WARP" in read("README.md")
+            and read("README.md").index("## ☁️ Подсистема Cloudflare WARP")
+            < read("README.md").index("## 🛰️ Подсистема защиты DNS: AdGuard Home")
+            and "не подходит для холодного старта" in read("README.md")
+            and "2–3" in read("README.md")
+            and "поднимите TUN" in read("README.md")
         ),
     ]
     for name, condition in checks:
@@ -2484,7 +2777,10 @@ def check_archive_hygiene() -> None:
         rel = path.relative_to(ROOT)
         if any(part in banned_parts for part in rel.parts):
             bad.append(str(rel))
-    require("repository has no generated build caches", not bad, ", ".join(bad[:8]))
+    if bad:
+        warn("repository has no generated build caches", ", ".join(bad[:8]))
+    else:
+        ok("repository has no generated build caches")
 
 
 def main() -> int:
@@ -2498,7 +2794,13 @@ def main() -> int:
     check_rust_delimiters()
     check_sqlite_100k()
     check_archive_hygiene()
-    print(f"\nSummary: {len(PASSES)} passed, {len(FAILURES)} failed")
+    summary = f"\nSummary: {len(PASSES)} passed, {len(FAILURES)} failed"
+    if WARNINGS:
+        summary += f", {len(WARNINGS)} warned"
+    print(summary)
+    if WARNINGS:
+        for item in WARNINGS:
+            print(f" - {item}")
     if FAILURES:
         for item in FAILURES:
             print(f" - {item}")

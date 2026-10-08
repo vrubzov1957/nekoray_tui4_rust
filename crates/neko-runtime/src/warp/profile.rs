@@ -28,7 +28,7 @@
 //! [`attempts_for`] refuses a name instead of resolving it, and names the pool.
 
 use neko_domain::warp::{WarpEngineKind, WarpTunnelKind};
-use neko_domain::{ErrorCode, PublicError};
+use neko_domain::{Endpoint, ErrorCode, PublicError};
 
 use super::account::WarpAccount;
 use super::decoy::WarpDecoy;
@@ -293,8 +293,95 @@ pub fn attempts_for(
     }
 }
 
-/// Put a remembered attempt at the front of the table, adding it when it is not already there.
+/// The port a MASQUE tunnel dials when neither the profile nor the account names one.
 ///
+/// The account's endpoint fields are bare addresses — `endpoint_v4` is what the registration answered
+/// and `endpoint_h2_v4` is the client's own constant — and the `config.json` `usque` reads carries no
+/// port at all, so the port is the engine's default. Both transports use it: the H2 path exists for
+/// networks that drop UDP/443, not for a different port.
+pub const MASQUE_DIAL_PORT: u16 = 443;
+
+/// The endpoint a profile's tunnel is built to — the address a `WGx`/`Mu` node is *about*.
+///
+/// This is the function behind `ServerSpec::endpoint()` for a WARP node (`ADR-0113`): the `address`
+/// column, the `search_key`, the geo lookup and the `WarpNodeSpec::tunnel` all read its answer. The
+/// sidecar's loopback address is a different thing and is computed by the caller from the profile's
+/// slot (§22.19) — the two must never be confused, because confusing them is what made the latency
+/// test measure loopback.
+///
+/// `pinned` is the catalogue's `warp_profiles.endpoint`, i.e. the address the user's profile was
+/// registered or imported with. It wins over the account's because it is the more specific statement:
+/// a profile re-pointed at another pool address must show that address.
+///
+/// # It is deterministic, and that is a requirement rather than a nicety
+///
+/// The store compares a row's tunnel against this answer on **every** connect (`matches_contract`), so
+/// a resolver that drew a fresh pool address per call would turn "ensure" into "repair the row and bump
+/// the group revision, every time". Nothing here draws: the profile's pinned address, the account's
+/// address and `own_endpoint_port` are all stored values.
+#[must_use]
+pub fn dial_endpoint(secrets: &WarpSecrets, pinned: Option<&str>) -> Endpoint {
+    let pinned = pinned.map(str::trim).filter(|value| !value.is_empty());
+    match secrets {
+        WarpSecrets::WireGuard(material) => {
+            // The same preference `attempts_for` uses for the first attempt, so the address shown in
+            // the list is the address the sweep tries first.
+            let registered: Vec<u16> = if material.account.endpoint_ports.is_empty() {
+                REGISTERED_ENDPOINT_PORTS.to_vec()
+            } else {
+                material.account.endpoint_ports.clone()
+            };
+            let default_port = own_endpoint_port(&registered);
+            match split_host_port(pinned)
+                .or_else(|| split_host_port(Some(material.endpoint.as_str())))
+            {
+                Some((host, port)) => Endpoint {
+                    host,
+                    port: port.unwrap_or(default_port),
+                },
+                None => Endpoint {
+                    host: "127.0.0.1".to_owned(),
+                    port: default_port,
+                },
+            }
+        }
+        WarpSecrets::Masque(account) => {
+            let fallback = [
+                account.endpoint_v4.as_str(),
+                account.endpoint_h2_v4.as_str(),
+            ]
+            .into_iter()
+            .find(|value| value.parse::<std::net::IpAddr>().is_ok());
+            let (host, port) = split_host_port(pinned)
+                .or_else(|| fallback.map(|value| (value.to_owned(), None)))
+                .unwrap_or_else(|| ("127.0.0.1".to_owned(), None));
+            Endpoint {
+                host,
+                port: port.unwrap_or(MASQUE_DIAL_PORT),
+            }
+        }
+    }
+}
+
+/// Split `"1.2.3.4:2408"` / `"1.2.3.4"` / `"[2606:4700::1]:2408"` into its halves.
+///
+/// `None` for anything that is not a literal address, and for a host name on purpose: the subsystem
+/// refuses a name at every other layer (`attempts_for`), because the name Cloudflare's own client dials
+/// does not resolve on the network this was built for (`warp-w0-findings.md` §12). A caller that got a
+/// name here would put it in the `address` column and then fail to dial it.
+fn split_host_port(raw: Option<&str>) -> Option<(String, Option<u16>)> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(address) = raw.parse::<std::net::IpAddr>() {
+        return Some((address.to_string(), None));
+    }
+    let socket = raw.parse::<std::net::SocketAddr>().ok()?;
+    Some((socket.ip().to_string(), Some(socket.port())))
+}
+
+/// Put a remembered attempt at the front of the table, adding it when it is not already there.
 /// [`order_attempts`] can only reorder, and since `ADR-0108` the `WireGuard` table is mostly random
 /// draws — so a remembered `wg:addr:port` the pool did not happen to draw would be *dropped*, and the
 /// whole purpose of `warp_state`'s two columns is that the endpoint that worked last time is tried

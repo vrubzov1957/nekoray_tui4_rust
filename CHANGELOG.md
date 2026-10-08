@@ -1,5 +1,121 @@
 # Changelog
 
+## Unreleased — iteration 38
+
+- **The obsolete `W` catalogue window is removed, not hidden** (`ADR-0116`, fifth pass). `Action::WarpWindow`,
+  the `ModalState::Warp`/`WarpRemoveConfirm` variants, their render arms, key handlers and the profile body
+  are deleted; `WARP_BINDINGS` is one `w` binding. The catalogue was the tail of the pre-pivot model: its own
+  profile list, cursor and delete path contradicted «one profile — one ordinary row» (`ADR-0112`), and its
+  ports (`2096+`) held nodes deleted from the main list. The one WARP-specific surface that remains is the
+  managed `a` modal in the group labelled `warp`, which publishes ordinary `WGx`/`Mu` rows.
+- **The sidecar lifecycle no longer destroys a live owner's files.** `RunningWarp::start` reserves the port
+  **before** writing config/pid/log, returns `PortBusy` **without** sweeping on bind conflict, and records
+  the **spawned child's** identity (`ProcessIdentity::inspect(child_pid)`) in `run.pid` — the previous build
+  persisted the parent's PID, so an orphan sweep could not recognize the real listener and the reported
+  «port 2100 is already in use» on `shift+3` (target 2083) came with the live owner's files erased. When the
+  platform cannot report a process identity, a minimal record (pid, empty `start_id`) is written rather than
+  failing the start: the port reservation is the primary guard, and an empty `start_id` makes the sweep treat
+  the pid as gone rather than matching a recycled one.
+
+- **The WARP view is an ordinary group** (`ADR-0110`–`ADR-0113`), not a second server table. `w` only
+  hides/reveals the ordinary group; `a` is the managed tunnel-creation entry point, and paste into this
+  group is refused. `Enter`, `+`, `shift+<n>`, `l`/`s`, columns, and row actions otherwise use the ordinary
+  server paths. The former second key map, profile cursor as a table cursor, and special tester were
+  removed.
+
+- **A WARP node is the tunnel, not its sidecar** (`ADR-0113`, correcting the second pass). `WGx` and `Mu`
+  are ordinary protocol kinds; `WarpNodeSpec` carries both the tunnel endpoint (shown/tested) and the
+  loopback sidecar endpoint (dialled by the compiled plan). This fixes the old `SOCKS 127.0.0.1` display,
+  loopback latency and failed speed tests. The sidecar is started from the node spec on ordinary connect,
+  AUX and tester paths; no group-specific port guessing or WARP tester was added.
+
+- **Multiple WARP profile nodes are represented as ordinary server rows** (`ADR-0112`): migration 0016
+  adds per-profile row/slot references, the WARP port block has sixteen derived slots, and the sidecar
+  actor tracks profiles independently. `WARP` is pinned first among stored groups (after virtual Zapret),
+  including when the sort is `Original`.
+
+- **Upgrades heal rows written by the second pass** (`ADR-0115`). The `warp:sidecar:<profile_id>` namespace
+  belongs exclusively to this subsystem, so an old `Socks` spec or unreadable spec under that key is stale
+  product data, not a user row to preserve. `find_row` returns an optional parsed spec and the existing
+  repair path updates the row in place, keeping its id and counters. No schema migration was needed for
+  this repair.
+
+- **A newly-created node is visible without switching groups.** `warp_ensure` and `warp_ensure_rows` now
+  reload the WARP catalogue and emit the normal `CatalogInvalidated` event after writing the row. This is
+  intentionally not done in the per-connect sidecar prerequisite.
+
+- **Pinned AUX keys now survive terminal differences and active slots.** `shift+1` can arrive as `!` or as
+  digit `1` with SHIFT; both encodings map to the same action before the ordinary sort-digit handler. When
+  replacing a port already held by the applied runtime plan, the controller does not ask the container
+  subsystem to identify its own SOCKS listener. Zapret-exit displacement and the running-probe refusal
+  remain intact.
+
+- **The group counter uses one walk** (`ADR-0114`): the group bar, `[`/`]` and the `G` modal agree on the
+  virtual Zapret entry plus the sorted stored groups. With the tier up the example is `Zapret 1/94`,
+  `WARP 2/94`, `Default 3/94`; with it down, `WARP 1/93`. The WARP/CDN README section before AdGuard Home
+  documents the cold-start limitation and the recommended 2–3 imported/generated profiles.
+
+- **The blocker above is lifted: several WARP nodes can be live at once** (`ADR-0112`). The per-profile
+  pivot was executed as a unit — migration `0016` (`warp_profiles.server_id`, `sidecar_slot`), the
+  `WARP_SLOTS`/`warp_port_at` block, `ensure_rows()` per profile, and a per-profile engine set — and the
+  group is now drawn by `server_table` with no second table of its own. The three differences that remain
+  are the ones the maintainer listed: `a` opens the tunnel modal, a paste into the group is refused, and
+  `w` hides it from the walk.
+
+  - **The group survives a restart and is pinned to the front of the walk** (`ADR-0113`): it sits beside
+    the virtual `Zapret` entry and ahead of `Default`, extracted before the sort is consulted, so no sort
+    can move it.
+
+- **The node *is* the tunnel, and the group stayed dumb** (`ADR-0113`, amending `ADR-0112`). The second
+  pass published the **sidecar** as if it were the node, so the `proto` column read `SOCKS`, the `address`
+  column showed `127.0.0.1`, the tester measured the loopback hop in 1 ms and the speed test never ran.
+  `ServerSpec::{Wgx, Mu}(WarpNodeSpec)` carries two addresses: `tunnel` (what `endpoint()` answers and
+  what the user reads) and `sidecar` (the loopback address the plan dials). Both badges are ordinary
+  `ProtocolKind` values and are **not** gated by the `warp` feature — the *view* of a node is general,
+  only the subsystem is gated.
+
+  - **No WARP tester, no port guessing.** `l`/`s` are the ordinary testers; the one thing a `WGx`/`Mu`
+    node needs before them is `ensure_sidecar_for(&spec)`, and that is a property of the **node**, not of
+    the group — the tester does not know which group the row is in.
+  - **The row is written in one place.** `WarpRowRequest { profile_id, profile_name, transport, tunnel,
+    sidecar_port }` is the modal→store contract; `neko-store::warp_node_spec` is its only writer and
+    `matches_contract` its only comparison (name, variant, `profile_id`, loopback sidecar port, tunnel).
+    The `sidecar` port is **derived** from the slot, never stored and never parsed out of a name.
+
+- **An upgraded installation no longer gets a modal** (`ADR-0115`, amending `ADR-0113`). `w` answered
+  «SQLite operation failed / Conversion error from type Text at index: 0, a WARP row is not a WARP node»
+  on machines whose rows the **second pass** had written: `warp:sidecar:<profile_id>` is this subsystem's
+  own key, so nothing a user did can put a foreign row there — the row was stale, not someone else's.
+  `find_row` now returns `Option<ServerSpec>` and the existing repair path heals it in place, keeping the
+  id, the traffic counters and the row's place in the group. No migration: the schema already carried it.
+
+- **A tunnel added by `a` shows up without switching groups.** The service's catalogue is a **cache** and
+  `AppService::catalog` refills it only when the active group changes, so `reload_current()` — which the
+  TUI did call — read the snapshot taken before the row existed. `warp_ensure`/`warp_ensure_rows` now call
+  `reload_catalog(…, CatalogReason::Mutation)` for the `WARP` group, which is the same contract every
+  other mutation uses and which also emits `CatalogInvalidated`, so a remote client is told too.
+  Deliberately **not** on `ensure_sidecar_for`: that runs per row on `L`/`S`.
+
+- **`shift+<n>` works across terminal encodings and on runtime-owned slots.** Crossterm terminals may
+  send punctuation (`!`…`(`) or the digit plus a SHIFT modifier. Both forms now map to the same pinned-AUX
+  action instead of falling through to sort or being ignored. When the target is already bound by the
+  applied runtime, the controller recognizes its owner from the runtime snapshot and replaces it without
+  asking the container subsystem. Other busy ports still use the Zapret-exit lookup; a running probe
+  still refuses displacement (`ADR-0047`).
+
+- **The group counter numbers one walk** (`ADR-0114`, amending `ADR-0036`). The bar read `1/93` on the
+  `WARP` group while `[` from it lands on `Zapret` first: the numerator counted stored groups and the
+  denominator did too, while `[`/`]` and the `G` modal walk the stored groups **plus** the virtual entry.
+  The bar now reads `zapret 1/94 · warp 2/94 · default 3/94`, and `warp 1/93 · default 2/93` with the tier
+  down — one sequence, three readers. The virtual entry's own bar went from `Z/{groups.len()}` (a number
+  that appears in no walk) to `Z 1/{group_count()}`.
+
+- **The README documents the Cloudflare WARP subsystem**, in the shape the maintainer asked for: what it
+  is (infrastructure of a large CDN provider, obtained configs living as ordinary servers), a table of the
+  keys, and — as the section's note — that it is **not a cold start**: the addresses used to obtain
+  tunnels are themselves blocked, so one working config from elsewhere plus TUN is what obtains the first
+  two or three, and more than that has no point.
+
 ## Unreleased — iteration 37
 
 - **The `WARP` group survives a restart, and `w` toggles it** (`ADR-0106`, amending `ADR-0104` decision 2).

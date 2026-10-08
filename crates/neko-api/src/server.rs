@@ -15,9 +15,10 @@ use crate::{
 // `use`-tree item is not accepted by rustc — the whole statement has to carry the `cfg` (`ADR-0084`).
 #[cfg(feature = "warp")]
 use crate::wire::{
-    WARP_DOCTOR_PATH, WARP_DOWN_PATH, WARP_FORGET_PATH, WARP_PROFILE_PATH, WARP_PROFILE_TEST_PATH,
-    WARP_PROFILE_USE_PATH, WARP_PROFILES_PATH, WARP_SETUP_PATH, WARP_STATUS_PATH, WARP_TEST_PATH,
-    WARP_TOGGLE_PATH, WARP_UP_PATH, WarpProfileAddRequest, WarpSetupRequest, WarpUpRequest,
+    WARP_DOCTOR_PATH, WARP_DOWN_PATH, WARP_ENSURE_PATH, WARP_FORGET_PATH, WARP_PROFILE_PATH,
+    WARP_PROFILE_TEST_PATH, WARP_PROFILE_USE_PATH, WARP_PROFILES_PATH, WARP_SETUP_PATH,
+    WARP_STATUS_PATH, WARP_TEST_PATH, WARP_TOGGLE_PATH, WARP_UP_PATH, WarpEnsureRequest,
+    WarpEnsureResponse, WarpProfileAddRequest, WarpSetupRequest, WarpTestRequest, WarpUpRequest,
 };
 use axum::{
     Json, Router,
@@ -181,6 +182,7 @@ impl ApiServer {
             .route(WARP_TEST_PATH, post(warp_test))
             .route(WARP_DOCTOR_PATH, get(warp_doctor))
             .route(WARP_FORGET_PATH, post(warp_forget))
+            .route(WARP_ENSURE_PATH, post(warp_ensure))
             // The profile catalogue (`ADR-0100`). `GET` on the collection and `POST` on it are the
             // same path with two verbs, which is why they share one `route` call: registering them
             // as two calls would be two chances to typo the path into a second collection.
@@ -566,7 +568,11 @@ async fn warp_up(
     State(s): State<ApiState>,
     Json(v): Json<WarpUpRequest>,
 ) -> Result<Json<neko_domain::warp::WarpSnapshot>, ApiErr> {
-    Ok(Json(s.app.warp_up(v.variant.as_deref()).await?))
+    Ok(Json(
+        s.app
+            .warp_up(v.profile.as_deref(), v.variant.as_deref())
+            .await?,
+    ))
 }
 #[cfg(feature = "warp")]
 async fn warp_down(
@@ -583,8 +589,34 @@ async fn warp_toggle(
 #[cfg(feature = "warp")]
 async fn warp_test(
     State(s): State<ApiState>,
+    Json(v): Json<WarpTestRequest>,
 ) -> Result<Json<Vec<neko_domain::warp::WarpProbeReport>>, ApiErr> {
-    Ok(Json(s.app.warp_test().await?))
+    Ok(Json(s.app.warp_test(v.profile.as_deref()).await?))
+}
+
+/// `POST /v1/warp/ensure` — the row a profile publishes as (`ADR-0112`).
+///
+/// The one route the pivot adds. `all` is the modal's case (a group with every node in it);
+/// otherwise one profile, named or active.
+#[cfg(feature = "warp")]
+async fn warp_ensure(
+    State(s): State<ApiState>,
+    Json(v): Json<WarpEnsureRequest>,
+) -> Result<Json<WarpEnsureResponse>, ApiErr> {
+    if v.all {
+        let ensured = s.app.warp_ensure_rows().await?;
+        return Ok(Json(WarpEnsureResponse {
+            ensured,
+            ..WarpEnsureResponse::default()
+        }));
+    }
+    let ensured = s.app.warp_ensure(v.profile.as_deref()).await?;
+    Ok(Json(WarpEnsureResponse {
+        server_id: Some(ensured.server_id),
+        slot: Some(ensured.slot),
+        port: Some(ensured.port),
+        ensured: 1,
+    }))
 }
 #[cfg(feature = "warp")]
 async fn warp_doctor(State(s): State<ApiState>) -> Json<neko_control::WarpDoctor> {

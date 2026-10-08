@@ -46,6 +46,19 @@ pub fn map_key(mut k: KeyEvent, modal_active: bool) -> Option<Action> {
     if k.code == KeyCode::Char('\\') {
         return Some(Action::ResetRuntime);
     }
+    // Terminals disagree about how Shift+digit is encoded. Some send the resulting US-layout
+    // punctuation (`!`, `@`, …), others send the original digit plus a SHIFT modifier — particularly
+    // when a non-US keyboard layout is active. The latter used to fall through to the ordinary
+    // digit handler (`Sort(1)` for shift+1) or disappear for 5–9, so the AUX binding depended on
+    // terminal/keymap representation. Recognize both forms before the unshifted digit arm.
+    if k.modifiers.contains(KeyModifiers::SHIFT)
+        && let KeyCode::Char(digit @ '1'..='9') = k.code
+    {
+        return digit
+            .to_digit(10)
+            .and_then(|slot| u8::try_from(slot).ok())
+            .map(Action::ToggleAuxPinned);
+    }
     match k.code {
         KeyCode::Char('?') => Some(Action::Help),
         KeyCode::Char('q') => Some(Action::Quit),
@@ -92,9 +105,8 @@ pub fn map_key(mut k: KeyEvent, modal_active: bool) -> Option<Action> {
         // two subsystems the header shows at once, so one key cannot mean both. The Russian layout's
         // `'Я'` maps to `'Z'` in `normalize_russian_layout`, so the key survives a layout switch.
         KeyCode::Char('Z') => Some(Action::Dns),
-        // `w` shows the WARP group and `W` opens its window, beside `z`/`Z` for the same reason:
-        // they are the four subsystem keys the header draws side by side. The Russian layout's
-        // `ц`/`Ц` reach them through `normalize_russian_layout`.
+        // `w` shows or hides the WARP group beside `z`/`Z`, the other subsystem controls. The Russian
+        // layout's `ц` reaches it through `normalize_russian_layout`; uppercase `W` has no WARP UI.
         //
         // `w` used to toggle the emergency channel, and the meaning moved rather than the key
         // (`ADR-0104`): reaching the channel is what the group is *for*, so it sits on `Enter`
@@ -107,8 +119,6 @@ pub fn map_key(mut k: KeyEvent, modal_active: bool) -> Option<Action> {
         // does not list but the reducer would still receive.
         #[cfg(feature = "warp")]
         KeyCode::Char('w') => Some(Action::WarpGroup),
-        #[cfg(feature = "warp")]
-        KeyCode::Char('W') => Some(Action::WarpWindow),
         KeyCode::Char('d') => Some(Action::Service),
         KeyCode::Char('b') => Some(Action::Engine),
         KeyCode::Char('A') => Some(Action::Autostart),
@@ -248,6 +258,36 @@ mod tests {
     }
 
     #[test]
+    fn shifted_aux_digits_accept_both_terminal_encodings() {
+        // One terminal reports the shifted glyph; another preserves the digit and adds SHIFT. Both
+        // are the same physical action, regardless of keyboard layout or the Kitty protocol.
+        for (glyph, slot) in [
+            ('!', 1),
+            ('@', 2),
+            ('#', 3),
+            ('$', 4),
+            ('%', 5),
+            ('^', 6),
+            ('&', 7),
+            ('*', 8),
+            ('(', 9),
+        ] {
+            let event = KeyEvent::new(KeyCode::Char(glyph), KeyModifiers::SHIFT);
+            assert_eq!(map_key(event, false), Some(Action::ToggleAuxPinned(slot)));
+        }
+        for slot in 1_u8..=9 {
+            let event = KeyEvent::new(KeyCode::Char(char::from(b'0' + slot)), KeyModifiers::SHIFT);
+            assert_eq!(
+                map_key(event, false),
+                Some(Action::ToggleAuxPinned(slot)),
+                "a terminal can preserve the digit and report SHIFT separately"
+            );
+        }
+        let unshifted = KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE);
+        assert_eq!(map_key(unshifted, false), Some(Action::Sort(1)));
+    }
+
+    #[test]
     fn both_reset_keys_are_in_the_footer_registry() {
         // Handbook §15.12: one registry is the source for input handling, help and the footer. A key
         // that exists only in `map_key` is invisible in the interface — and that matters most for
@@ -269,33 +309,56 @@ mod tests {
         }
     }
 
-    /// Gated with the mapping and the registry rows it pins (`ADR-0084`).
+    /// The group has one WARP control; the former uppercase catalogue key is deliberately absent
+    /// (`ADR-0116`).
     #[cfg(feature = "warp")]
     #[test]
-    fn the_warp_keys_are_in_both_layouts_and_in_the_registry() {
-        // The physical key is the same in the Russian layout (`ц`/`Ц`), which is the property the
-        // other subsystem keys also hold; a user with that layout must be able to reach the WARP
-        // group without switching layout.
+    fn only_the_lowercase_warp_group_key_is_registered() {
         let lower = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE);
         assert_eq!(map_key(lower, false), Some(Action::WarpGroup));
-        let upper = KeyEvent::new(KeyCode::Char('W'), KeyModifiers::SHIFT);
-        assert_eq!(map_key(upper, false), Some(Action::WarpWindow));
         let russian_lower = KeyEvent::new(KeyCode::Char('ц'), KeyModifiers::NONE);
         assert_eq!(map_key(russian_lower, false), Some(Action::WarpGroup));
-        let russian_upper = KeyEvent::new(KeyCode::Char('Ц'), KeyModifiers::SHIFT);
-        assert_eq!(map_key(russian_upper, false), Some(Action::WarpWindow));
-
-        // And both are in the one registry the footer and `?` read.
-        for (key, action) in [("w", Action::WarpGroup), ("W", Action::WarpWindow)] {
-            let binding = crate::action::bindings()
-                .find(|binding| binding.key == key)
-                .unwrap_or_else(|| panic!("{key} is not in the binding registry"));
-            assert_eq!(binding.action, action);
-            assert!(
-                binding.footer,
-                "{key} is registered but hidden from the footer"
-            );
+        for key in [
+            KeyEvent::new(KeyCode::Char('W'), KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Char('Ц'), KeyModifiers::SHIFT),
+        ] {
+            assert_eq!(map_key(key, false), None, "uppercase W has no modal");
         }
+
+        let binding = crate::action::bindings()
+            .find(|binding| binding.key == "w")
+            .expect("the group key is registered");
+        assert_eq!(binding.action, Action::WarpGroup);
+        assert!(
+            binding.footer,
+            "the WARP group key is visible in the footer"
+        );
+        assert!(
+            crate::action::bindings().all(|binding| binding.key != "W"),
+            "the obsolete catalogue key is absent from help and footer"
+        );
+    }
+
+    /// `t` means TUN, in the `WARP` group as everywhere else (`ADR-0110` decision 1).
+    ///
+    /// It used to be pinned to a `T` sweep beside it. Since `ADR-0112` there is no WARP-only key in the
+    /// group at all — the group's keys are the ordinary ones — so what is left to hold is the single
+    /// fact that made the sweep move in the first place, and it is worth holding on its own: the group
+    /// is the one place a WARP node can hold the Primary, which is exactly the case where TUN has to
+    /// be reachable.
+    #[cfg(feature = "warp")]
+    #[test]
+    fn tun_is_t_in_the_warp_group_too() {
+        let lower = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE);
+        assert_eq!(
+            map_key(lower, false),
+            Some(Action::Tun),
+            "`t` is TUN on every row, including a WARP one"
+        );
+        // The Russian layout's `е` is the same physical key as `t`, and `normalize_russian_layout` is
+        // what keeps TUN reachable when the user has that layout active.
+        let russian = KeyEvent::new(KeyCode::Char('е'), KeyModifiers::NONE);
+        assert_eq!(map_key(russian, false), Some(Action::Tun));
     }
 
     #[test]

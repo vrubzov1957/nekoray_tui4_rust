@@ -60,6 +60,13 @@ pub fn dedupe_key_v1(spec: &ServerSpec) -> String {
             w.field("username", v.username.as_ref().map_or("", |s| s.expose()));
             w.field("password", v.password.as_ref().map_or("", |s| s.expose()));
         }
+        // A WARP node has no share-link form and no auth identity: what makes two of them the same
+        // node is the profile they publish, and the protocol and the tunnel endpoint are already in
+        // the key above (`endpoint()` answers the tunnel). The profile id is what distinguishes two
+        // profiles that were pinned to the same Cloudflare endpoint (`ADR-0113`).
+        ServerSpec::Wgx(v) | ServerSpec::Mu(v) => {
+            w.field("profile", &v.profile_id);
+        }
     }
     hex::encode(Sha256::digest(w.buf))
 }

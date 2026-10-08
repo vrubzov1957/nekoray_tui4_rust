@@ -17,6 +17,8 @@ use neko_domain::{
 // a nested `use`-tree item is not accepted by rustc — the whole statement has to carry the `cfg`
 // (`ADR-0084`).
 #[cfg(feature = "warp")]
+use crate::wire::WarpEnsureResponse;
+#[cfg(feature = "warp")]
 use neko_control::{WarpDoctor, WarpProfileAdded, WarpSetup};
 #[cfg(feature = "warp")]
 use neko_domain::warp::{WarpProbeReport, WarpSnapshot};
@@ -866,16 +868,68 @@ impl Client {
         }
     }
 
-    /// Bring the tunnel up, optionally naming a transport.
+    /// Bring one node's tunnel up, optionally naming a transport.
+    ///
+    /// `profile` is `None` for the active profile (`ADR-0112`): the wire field is absent, which is
+    /// what a caller that predates the pivot sends, so the meaning of a bare `warp up` is unchanged.
     #[cfg(feature = "warp")]
-    pub async fn warp_up(&self, variant: Option<&str>) -> Result<WarpSnapshot, PublicError> {
+    pub async fn warp_up(
+        &self,
+        profile: Option<&str>,
+        variant: Option<&str>,
+    ) -> Result<WarpSnapshot, PublicError> {
         match self {
-            Self::Embedded(a) => a.warp_up(variant).await,
+            Self::Embedded(a) => a.warp_up(profile, variant).await,
             Self::Remote(r) => {
                 r.request(
                     Method::POST,
                     crate::wire::WARP_UP_PATH,
-                    Some(serde_json::json!({ "variant": variant })),
+                    Some(serde_json::json!({ "variant": variant, "profile": profile })),
+                )
+                .await
+            }
+        }
+    }
+
+    /// Bring one profile's `servers` row to its contract, and answer it (`ADR-0112`).
+    ///
+    /// `all` ensures every profile's row instead, which is the interface's case: a node was just
+    /// added and the whole group should be listed.
+    ///
+    /// # Errors
+    ///
+    /// [`neko_domain::ErrorCode::WarpNotRegistered`] when the machine has no profile,
+    /// [`neko_domain::ErrorCode::WarpProfileNotFound`] for an id that is not in the catalogue, and
+    /// [`neko_domain::ErrorCode::ConnectionLimit`] when every WARP slot is taken.
+    #[cfg(feature = "warp")]
+    pub async fn warp_ensure(
+        &self,
+        profile: Option<&str>,
+        all: bool,
+    ) -> Result<WarpEnsureResponse, PublicError> {
+        match self {
+            Self::Embedded(a) => {
+                if all {
+                    let ensured = a.warp_ensure_rows().await?;
+                    Ok(WarpEnsureResponse {
+                        ensured,
+                        ..WarpEnsureResponse::default()
+                    })
+                } else {
+                    let ensured = a.warp_ensure(profile).await?;
+                    Ok(WarpEnsureResponse {
+                        server_id: Some(ensured.server_id),
+                        slot: Some(ensured.slot),
+                        port: Some(ensured.port),
+                        ensured: 1,
+                    })
+                }
+            }
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    crate::wire::WARP_ENSURE_PATH,
+                    Some(serde_json::json!({ "profile": profile, "all": all })),
                 )
                 .await
             }
@@ -906,14 +960,21 @@ impl Client {
         }
     }
 
-    /// Probe every variant (`warp test`).
+    /// Probe every variant of one profile (`warp test`).
     #[cfg(feature = "warp")]
-    pub async fn warp_test(&self) -> Result<Vec<WarpProbeReport>, PublicError> {
+    pub async fn warp_test(
+        &self,
+        profile: Option<&str>,
+    ) -> Result<Vec<WarpProbeReport>, PublicError> {
         match self {
-            Self::Embedded(a) => a.warp_test().await,
+            Self::Embedded(a) => a.warp_test(profile).await,
             Self::Remote(r) => {
-                r.request(Method::POST, crate::wire::WARP_TEST_PATH, None)
-                    .await
+                r.request(
+                    Method::POST,
+                    crate::wire::WARP_TEST_PATH,
+                    Some(serde_json::json!({ "profile": profile })),
+                )
+                .await
             }
         }
     }

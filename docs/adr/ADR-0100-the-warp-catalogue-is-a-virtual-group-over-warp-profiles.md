@@ -33,16 +33,32 @@ Two proposals were rejected before this decision:
    > difference between the two groups' predicates — the `Zapret` entry's is derived from the plane's
    > liveness, which the TUI can read, while "the user wants this group in the bar" is not a fact about the
    > machine. The derived order and the absence of a stored row are unchanged.
+
+   > **Superseded by `ADR-0112` (iteration 38).** `GroupRef::Warp` is **deleted**: the group is the ordinary
+   > `Manual` group named `WARP` (decision 4 below), holding ordinary `servers` rows, one per profile. The
+   > walk has one virtual entry — `Zapret` — and always did. What survives of this decision is the *reason*
+   > it gave for preferring a derived entry over a stored row, and the `Zapret` entry is where it is still
+   > applied. Decisions 2, 3, 5, 6 and 7 stand unchanged.
 2. **`warp_profiles`** holds the non-secret mirror of each profile. `0015_warp_profiles.sql` carries
    `id`, `name`, `source`, `transport`, `engine` (with a `CHECK` binding it to the transport), `endpoint`,
    `decoy` (a *label*), `has_client_id`, `third_party_key`, `created_at_ms`, `last_ok_at_ms`,
    `last_ok_variant`, `verdict`, `is_active`, `updated_at`. Listing is oldest-first with ties broken by
    insertion order.
+
+   > **Extended by `ADR-0112` (iteration 38).** `0016_warp_profile_rows.sql` adds `server_id` (the node the
+   > profile publishes as) and `sidecar_slot` (its place in the sixteen-port WARP block), both by
+   > `ALTER TABLE … ADD COLUMN`. `is_active` keeps its `UNIQUE` index: it answers "which profile a bare
+   > `warp up` starts", which still has exactly one answer.
 3. **Secrets are one `0600` file per profile**: `<data_dir>/warp/profiles/<id>.json`. They are never in the
    database, a backup, an export, the journal, an event or an API response. The row's `id` names the file.
 4. **One hidden `servers` row per installation** in `GroupKind::Warp` (a partition, `is_user_group() == false`,
    `ADR-0062`) is the loopback SOCKS channel Primary/AUX/TUN use. `GroupKind::Warp` is **not** the catalogue;
    the catalogue is the table.
+
+   > **Superseded by `ADR-0112` (iteration 38).** There is no hidden row and no `GroupKind::Warp` in this
+   > path any more. Each profile publishes its **own** ordinary `servers` row — a `ServerSpec::Socks` on
+   > `127.0.0.1:<warp_port_at(base, slot)>` — inside the ordinary `Manual` group named `WARP`. The name is
+   > still the identity, which is what this decision established and what `ADR-0112` reuses.
 5. **The legacy `account.json` materialises into a profile** (id `legacy-masque`, name `WARP (MASQUE)`)
    lazily, by the actor, idempotently by id. Its secrets are not copied: the row dereferences to
    `account.json`, which `usque` reads.

@@ -21,11 +21,11 @@
 //! # The shape of the block
 //!
 //! ```text
-//!   base          base + 1                base + AUX_SLOTS        base + AUX_SLOTS + 1
-//!     │              │                          │                            │
-//!     ▼              ▼                          ▼                            ▼
-//!   Primary      AUX slot 1   …   AUX slot n   AUX slot 15              WARP sidecar
-//!    2080          2081                          2095                       2096
+//!   base          base + 1                base + AUX_SLOTS     +1        +WARP_SLOTS
+//!     │              │                          │               │             │
+//!     ▼              ▼                          ▼               ▼             ▼
+//!   Primary      AUX slot 1   …   AUX slot n   AUX slot 15   WARP slot 0 … WARP slot 15
+//!    2080          2081                          2095           2096          2111
 //! ```
 //!
 //! [`AUX_SLOTS`] is fifteen because that is how many AUX channels the runtime model can hold: a plan is
@@ -33,13 +33,20 @@
 //! number is stated once here and the model's own ceiling is expressed in terms of it, so the pool and
 //! the model cannot drift apart.
 //!
-//! The WARP sidecar sits **one above** the run rather than inside it, and the reason is ownership, not
-//! spacing. An AUX port is handed out by the pool to whatever asks ([`aux_port`] has no owner), while
-//! the sidecar's port is named by the group `WARP`'s single SOCKS row and has to mean the same thing in
-//! every plan that ever contains that row. If it came out of the pool, two runtimes with two sidecars
-//! could publish two different ports under one row's name and the row would resolve to whichever answer
-//! arrived last. So the block reserves exactly one number above the run for it: not configurable, not
-//! allocated, derived — like everything else here, from the base (`ADR-0078` decision 8).
+//! # The WARP block sits above the run, and why it is a block and not one number
+//!
+//! The WARP sidecars sit **above** the AUX run rather than inside it, and the reason is ownership, not
+//! spacing. An AUX port is handed out by the pool to whatever asks ([`aux_port`] has no owner), while a
+//! sidecar's port is named by the SOCKS row of one WARP profile and has to mean the same thing in every
+//! plan that ever contains that row. If it came out of the pool, two runtimes with two sidecars could
+//! publish two different ports under one row's name and the row would resolve to whichever answer
+//! arrived last.
+//!
+//! [`WARP_SLOTS`] is sixteen because it is the same ceiling as the AUX run, for the same reason: a plan
+//! carries at most sixteen connections, so an installation can never have more than sixteen WARP rows
+//! connected at once, and a wider block would not add a port the model can ask for. The block is not
+//! configurable and not allocated — it is derived, like everything else here, from the base
+//! (`ADR-0078` decision 8).
 
 /// The base port a fresh installation uses: the Primary's listener.
 ///
@@ -60,6 +67,14 @@ pub const AUX_SLOTS: u16 = 15;
 /// The same quantity the allocators want, since a bounded search of `span` ports from the first AUX
 /// port reaches the last one.
 pub const AUX_SPAN: u16 = AUX_SLOTS - 1;
+
+/// How many WARP sidecar ports the block holds.
+///
+/// Sixteen, and the runtime model is the reason: a plan carries at most sixteen connections, so an
+/// installation can never have more than sixteen WARP rows dialling a sidecar at once. One profile,
+/// one sidecar, one row, one port — the whole point of the per-profile pivot, and the reason this is a
+/// block rather than the single number it used to be.
+pub const WARP_SLOTS: u16 = 16;
 
 /// The environment variable that moves the block for one run.
 ///
@@ -117,25 +132,49 @@ pub fn is_aux_port(base: u16, port: u16) -> bool {
     (first_aux_port(base)..=last_aux_port(base)).contains(&port)
 }
 
-/// The port WARP's sidecar publishes on for `base`.
+/// The first WARP sidecar port for `base` — the port the block's first profile dials.
 ///
 /// One above the last AUX slot, and therefore outside the pool by construction rather than by
 /// convention: [`is_aux_port`] is false for it, the allocator in `neko-runtime::ports` never hands it
-/// out, and nothing in the AUX path can collide with it. `MAX_BASE_PORT` is derived so that this
-/// function cannot overflow the `u16` the whole block is expressed in.
+/// out, and nothing in the AUX path can collide with it.
 #[must_use]
 pub const fn warp_port(base: u16) -> u16 {
     base.saturating_add(AUX_SLOTS).saturating_add(1)
 }
 
+/// The port WARP sidecar slot `slot` publishes on, or `None` when there is no such slot.
+///
+/// `slot` is 0-based, because it is a **storage** fact rather than a key: a profile is given the
+/// lowest free slot when its row is first created and keeps it for life, so the port its SOCKS row
+/// names does not move when another profile is added or removed. (The AUX slots next door are 1-based
+/// because a *key* names them — `shift+1` is slot 1 — and the two conventions differ for exactly that
+/// reason.)
+///
+/// The port is **derived** from the slot and the base rather than stored, so moving the whole block
+/// with `NEKOTUI_BASE_PORT` moves every sidecar with it — the rule `ADR-0078` decision 8 states and
+/// §22.19 repeats.
+#[must_use]
+pub const fn warp_port_at(base: u16, slot: u16) -> Option<u16> {
+    if slot >= WARP_SLOTS {
+        return None;
+    }
+    Some(warp_port(base).saturating_add(slot))
+}
+
+/// The WARP block for `base`, as a range.
+#[must_use]
+pub fn warp_range(base: u16) -> std::ops::RangeInclusive<u16> {
+    warp_port(base)..=warp_port(base).saturating_add(WARP_SLOTS - 1)
+}
+
 /// The largest base port that still leaves room for the whole block.
 ///
-/// A base above this would push the WARP port past `u16::MAX`, and a block that wraps is worse than a
-/// block that is refused: the ports would silently become low numbers another service owns. The ceiling
-/// is therefore the base whose **WARP** port is `u16::MAX`, which is one lower than it was before WARP
-/// joined the block — a change to a constant that every launcher already consults, made here rather
-/// than in each of them.
-pub const MAX_BASE_PORT: u16 = u16::MAX - AUX_SLOTS - 1;
+/// A base above this would push the last WARP port past `u16::MAX`, and a block that wraps is worse
+/// than a block that is refused: the ports would silently become low numbers another service owns. The
+/// ceiling is therefore the base whose **last WARP port** is `u16::MAX`, which is fifteen lower than it
+/// was while the block held a single sidecar port — a change to a constant every launcher already
+/// consults, made here rather than in each of them.
+pub const MAX_BASE_PORT: u16 = u16::MAX - AUX_SLOTS - WARP_SLOTS;
 
 /// Parse a base port as a launcher writes it.
 ///
@@ -157,8 +196,8 @@ pub fn parse_base_port(raw: &str) -> Result<u16, String> {
     }
     if port > MAX_BASE_PORT {
         return Err(format!(
-            "{BASE_PORT_ENV}={port} leaves no room for the {AUX_SLOTS} AUX ports and the WARP port \
-             above it (the largest usable base is {MAX_BASE_PORT})"
+            "{BASE_PORT_ENV}={port} leaves no room for the {AUX_SLOTS} AUX ports and the \
+             {WARP_SLOTS} WARP sidecar ports above them (the largest usable base is {MAX_BASE_PORT})"
         ));
     }
     Ok(port)
@@ -223,19 +262,55 @@ mod tests {
     }
 
     #[test]
-    fn the_block_leaves_room_for_the_warp_port_too() {
-        // The ceiling is now the base whose WARP port is `u16::MAX`; the AUX run alone would have
-        // allowed one more, and a base one higher would wrap the WARP port to a low number that some
-        // unrelated service owns.
-        assert_eq!(warp_port(MAX_BASE_PORT), u16::MAX);
-        assert_eq!(last_aux_port(MAX_BASE_PORT), u16::MAX - 1);
+    fn the_block_leaves_room_for_the_whole_warp_block_too() {
+        // The ceiling is now the base whose **last** WARP port is `u16::MAX`: the AUX run alone would
+        // have allowed sixteen more, and a base above that would wrap a sidecar port to a low number
+        // some unrelated service owns.
+        assert_eq!(
+            warp_port_at(MAX_BASE_PORT, WARP_SLOTS - 1),
+            Some(u16::MAX),
+            "the last sidecar slot is the number the ceiling is derived from"
+        );
+        assert_eq!(last_aux_port(MAX_BASE_PORT), u16::MAX - WARP_SLOTS);
         assert!(parse_base_port(&(MAX_BASE_PORT + 1).to_string()).is_err());
-        // The shipped default is nowhere near either ceiling — and saying so by comparing the two exact
-        // numbers above is stronger than comparing the base to the ceiling, which is a tautology over
-        // two constants.
         // Saturation rather than wrapping, as for every other derivation here: a base a caller invented
         // cannot produce a port below it, and `parse_base_port` is the first line of defence.
         assert_eq!(warp_port(u16::MAX), u16::MAX);
+    }
+
+    /// The WARP block is a **block**, and the reason it is one: one profile, one sidecar, one row, one
+    /// port. Sixteen slots, consecutive, immediately above the AUX run, and none of them an AUX port.
+    #[test]
+    fn the_warp_block_is_sixteen_consecutive_ports_above_the_run() {
+        assert_eq!(warp_port_at(DEFAULT_BASE_PORT, 0), Some(2096));
+        assert_eq!(warp_port_at(DEFAULT_BASE_PORT, 1), Some(2097));
+        assert_eq!(warp_port_at(DEFAULT_BASE_PORT, WARP_SLOTS - 1), Some(2111));
+        assert_eq!(
+            warp_range(DEFAULT_BASE_PORT).count(),
+            usize::from(WARP_SLOTS)
+        );
+        assert_eq!(warp_range(DEFAULT_BASE_PORT), 2096..=2111);
+        // Slot zero is the number the single-sidecar version published, so a machine whose one row was
+        // at 2096 keeps that address after the pivot.
+        assert_eq!(
+            warp_port_at(DEFAULT_BASE_PORT, 0),
+            Some(warp_port(DEFAULT_BASE_PORT))
+        );
+        // Past the last slot there is no port, and the answer is `None` rather than a number outside
+        // the block: a caller with an index from a database must be able to be told "no".
+        assert_eq!(warp_port_at(DEFAULT_BASE_PORT, WARP_SLOTS), None);
+        // Every slot is outside the AUX run, which is what keeps a sidecar and an AUX listener from
+        // being the same socket.
+        for slot in 0..WARP_SLOTS {
+            let port = warp_port_at(DEFAULT_BASE_PORT, slot).expect("in range");
+            assert!(
+                !is_aux_port(DEFAULT_BASE_PORT, port),
+                "{port} is not an AUX port"
+            );
+        }
+        // And no port of the block is an AUX port of another base either — the property that made
+        // "the pools drifted" visible rather than a silent double-bind.
+        assert!(!is_aux_port(DEFAULT_BASE_PORT, warp_port(3055)));
     }
 
     #[test]
@@ -252,9 +327,10 @@ mod tests {
         assert!(parse_base_port("0").is_err());
         assert!(parse_base_port("http").is_err());
         assert!(parse_base_port("70000").is_err());
-        // The last usable base is the one whose **WARP** port is `u16::MAX`, so its last AUX port is one
-        // below: the block is base + AUX run + WARP, and the ceiling covers all of it.
-        assert_eq!(last_aux_port(MAX_BASE_PORT), u16::MAX - 1);
+        // The last usable base is the one whose **last WARP port** is `u16::MAX`, so its last AUX port
+        // is `WARP_SLOTS` below: the block is base + AUX run + WARP block, and the ceiling covers all
+        // of it.
+        assert_eq!(last_aux_port(MAX_BASE_PORT), u16::MAX - WARP_SLOTS);
         assert!(parse_base_port(&(MAX_BASE_PORT + 1).to_string()).is_err());
     }
 

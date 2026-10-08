@@ -12,6 +12,16 @@ pub enum ProtocolKind {
     Hysteria2,
     Tuic,
     Socks,
+    /// Cloudflare WARP over WireGuard, built by the `xray` sidecar (`ADR-0113`).
+    ///
+    /// A **node kind**, not a subsystem's private state: a node of this kind can live in any group,
+    /// exactly as a `Vless` one can, and the group it happens to be in is not what makes it what it
+    /// is. The label is the one the maintainer asked for — `WGx`, for WireGuard through the `xray`
+    /// sidecar — and it is spelled here rather than composed from a transport and a backend, because
+    /// it is a name a user reads in the `proto` column.
+    Wgx,
+    /// Cloudflare WARP over MASQUE, built by the `usque` sidecar (`ADR-0113`).
+    Mu,
 }
 
 impl fmt::Display for ProtocolKind {
@@ -24,6 +34,8 @@ impl fmt::Display for ProtocolKind {
             Self::Hysteria2 => "HY2",
             Self::Tuic => "TUIC",
             Self::Socks => "SOCKS",
+            Self::Wgx => "WGx",
+            Self::Mu => "Mu",
         };
         f.write_str(label)
     }
@@ -469,6 +481,48 @@ pub enum SocksVersion {
     V5,
 }
 
+/// A Cloudflare WARP tunnel, as an ordinary node (`ADR-0113`).
+///
+/// The node **is** the tunnel; the sidecar is how it is built. That is the whole of the change this
+/// type carries: before it, the catalogue row was a SOCKS listener on loopback and the tunnel lived
+/// beside it in `warp_profiles`, so the table said `SOCKS 127.0.0.1:2096` about a node whose subject
+/// was a tunnel to `162.159.192.8`, and every tester measured the loopback hop because the loopback
+/// hop was all the spec described.
+///
+/// Two addresses, and both are facts about one node:
+///
+/// * [`Self::sidecar`] — the loopback SOCKS listener the runtime dials. It is *derived* from the
+///   profile's slot in the WARP port block (§22.19) and is healed back to that derivation if it
+///   drifts, which is why it lives in the spec at all: the plan compiler has no database.
+/// * [`Self::tunnel`] — the Cloudflare endpoint the tunnel is built to. It is what
+///   [`ServerSpec::endpoint`] answers, so the table's `address` column, the search key and the geo
+///   lookup are all about the tunnel rather than about the sidecar.
+///
+/// [`Self::profile_id`] is the catalogue id of the profile whose `0600` secrets file the sidecar
+/// reads. It is an **id**, not a secret: the id names the file, and the file is the secret (§22.11).
+/// Nothing in this type can hold a key, which is what lets a node of this kind be exported, listed,
+/// evented and logged like any other row.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct WarpNodeSpec {
+    /// What the runtime dials: the sidecar's loopback SOCKS listener.
+    pub sidecar: Endpoint,
+    /// What the node is: the Cloudflare endpoint the tunnel is built to.
+    pub tunnel: Endpoint,
+    /// The catalogue profile this node publishes. Names a `0600` file; holds no secret itself.
+    pub profile_id: String,
+    pub source: SourceMeta,
+}
+impl fmt::Debug for WarpNodeSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WarpNodeSpec")
+            .field("sidecar", &self.sidecar)
+            .field("tunnel", &self.tunnel)
+            .field("profile_id", &self.profile_id)
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SocksSpec {
     pub endpoint: Endpoint,
@@ -499,6 +553,14 @@ pub enum ServerSpec {
     Hysteria2(Hysteria2Spec),
     Tuic(TuicSpec),
     Socks(SocksSpec),
+    /// A Cloudflare WARP tunnel over WireGuard (`ADR-0113`).
+    ///
+    /// Two variants rather than one with a transport field, because the transport is what the user
+    /// reads in the `proto` column and what the plan's own vocabulary is keyed on: `Wgx` and `Mu` are
+    /// the two things a node of this kind can be, and neither is a setting of the other.
+    Wgx(WarpNodeSpec),
+    /// A Cloudflare WARP tunnel over MASQUE (`ADR-0113`).
+    Mu(WarpNodeSpec),
 }
 
 impl fmt::Debug for ServerSpec {
@@ -511,6 +573,7 @@ impl fmt::Debug for ServerSpec {
             Self::Hysteria2(v) => v.fmt(f),
             Self::Tuic(v) => v.fmt(f),
             Self::Socks(v) => v.fmt(f),
+            Self::Wgx(v) | Self::Mu(v) => v.fmt(f),
         }
     }
 }
@@ -533,6 +596,8 @@ impl ServerSpec {
             Self::Hysteria2(_) => ProtocolKind::Hysteria2,
             Self::Tuic(_) => ProtocolKind::Tuic,
             Self::Socks(_) => ProtocolKind::Socks,
+            Self::Wgx(_) => ProtocolKind::Wgx,
+            Self::Mu(_) => ProtocolKind::Mu,
         }
     }
 
@@ -578,6 +643,13 @@ impl ServerSpec {
             // Tuic and Socks share that answer: the current model preserves no Xray-only feature
             // for either, so they stay on sing-box for the same reason.
             Self::Hysteria2(_) | Self::Tuic(_) | Self::Socks(_) => false,
+            // A WARP node is a SOCKS listener from the plan's point of view (`ADR-0113`): the plan's
+            // outbound dials the sidecar on loopback, and the sidecar — not `xray`'s *plan* builder —
+            // is what speaks WireGuard or MASQUE. So the required backend is sing-box, and the node's
+            // own label says which sidecar it needs. This is also what keeps `protocol_badge` honest
+            // without a special case: it appends `x` for the `Xray` backend only, and `WGx`/`Mu` are
+            // already complete names.
+            Self::Wgx(_) | Self::Mu(_) => false,
         } {
             RequiredBackend::Xray
         } else {
@@ -595,9 +667,17 @@ impl ServerSpec {
             Self::Hysteria2(v) => &v.source,
             Self::Tuic(v) => &v.source,
             Self::Socks(v) => &v.source,
+            Self::Wgx(v) | Self::Mu(v) => &v.source,
         }
     }
 
+    /// The address the node is **about**.
+    ///
+    /// For a WARP node that is the tunnel's endpoint and not the sidecar's loopback address
+    /// (`ADR-0113`), and this is the one place the choice is made: everything downstream — the
+    /// summary's `address`/`port`, the `search_key`, the geo lookup, the table's `address` column —
+    /// reads this function, so a reader sees `162.159.192.8:2408` for a node whose runtime
+    /// nevertheless dials `127.0.0.1:2096`. The dial address is [`Self::sidecar_endpoint`].
     #[must_use]
     pub fn endpoint(&self) -> &Endpoint {
         match self {
@@ -608,6 +688,32 @@ impl ServerSpec {
             Self::Hysteria2(v) => &v.endpoint,
             Self::Tuic(v) => &v.endpoint,
             Self::Socks(v) => &v.endpoint,
+            Self::Wgx(v) | Self::Mu(v) => &v.tunnel,
+        }
+    }
+
+    /// The loopback address the runtime dials, for a node that is built by a sidecar.
+    ///
+    /// `None` for every other kind, where the dial address and [`Self::endpoint`] are the same thing
+    /// and a second accessor would be a second answer to one question.
+    #[must_use]
+    pub fn sidecar_endpoint(&self) -> Option<&Endpoint> {
+        match self {
+            Self::Wgx(v) | Self::Mu(v) => Some(&v.sidecar),
+            _ => None,
+        }
+    }
+
+    /// The WARP node's spec, whichever transport it is.
+    ///
+    /// One accessor for the two variants, so the callers that care about the *node* — the sidecar
+    /// prerequisite, the store's contract check — do not have to spell the two arms out and cannot
+    /// drift into handling one of them.
+    #[must_use]
+    pub fn warp_node(&self) -> Option<&WarpNodeSpec> {
+        match self {
+            Self::Wgx(v) | Self::Mu(v) => Some(v),
+            _ => None,
         }
     }
 }
@@ -737,5 +843,116 @@ mod test_status_tests {
             source: source(),
         });
         assert_eq!(plain_hy2.required_backend(), RequiredBackend::SingBox);
+    }
+}
+
+/// The WARP node kind (`ADR-0113`), pinned where the interface reads it.
+///
+/// Two things are asserted and they are the two the maintainer's report was about: the label a user
+/// reads in the `proto` column, and **which address** [`ServerSpec::endpoint`] answers with. The
+/// second is the one that matters: a node whose runtime dials `127.0.0.1:2096` must still describe
+/// itself as `162.159.192.8:2408`, because the address column, the search key and the geo lookup all
+/// read that one function — and reading the sidecar there is exactly the defect that made every
+/// tunnel in the list look like a local SOCKS proxy.
+#[cfg(test)]
+mod warp_node_tests {
+    use super::{
+        Endpoint, ImportFormat, ProtocolKind, RequiredBackend, ServerSpec, SourceKind, SourceMeta,
+        WarpNodeSpec,
+    };
+
+    fn source() -> SourceMeta {
+        SourceMeta {
+            source_kind: SourceKind::Manual,
+            source_name: None,
+            imported_at_ms: 0,
+            original_format: ImportFormat::Uri,
+        }
+    }
+
+    fn node() -> WarpNodeSpec {
+        WarpNodeSpec {
+            sidecar: Endpoint {
+                host: "127.0.0.1".into(),
+                port: 2096,
+            },
+            tunnel: Endpoint {
+                host: "162.159.192.8".into(),
+                port: 2408,
+            },
+            profile_id: "01J8Z0PROFILE".into(),
+            source: source(),
+        }
+    }
+
+    #[test]
+    fn the_two_transports_are_two_protocol_labels() {
+        assert_eq!(ServerSpec::Wgx(node()).protocol().to_string(), "WGx");
+        assert_eq!(ServerSpec::Mu(node()).protocol().to_string(), "Mu");
+        // …and they are two kinds, not one kind with a flag: the badge is the name, and a match on
+        // the protocol has to be able to tell them apart.
+        assert_ne!(ProtocolKind::Wgx, ProtocolKind::Mu);
+    }
+
+    #[test]
+    fn the_node_describes_itself_as_the_tunnel_and_dials_the_sidecar() {
+        for spec in [ServerSpec::Wgx(node()), ServerSpec::Mu(node())] {
+            assert_eq!(&*spec.endpoint().host, "162.159.192.8");
+            assert_eq!(spec.endpoint().port, 2408);
+            let sidecar = spec.sidecar_endpoint().expect("a WARP node has a sidecar");
+            assert_eq!(&*sidecar.host, "127.0.0.1");
+            assert_eq!(sidecar.port, 2096);
+            assert_eq!(
+                spec.warp_node().expect("a WARP node has a spec").profile_id,
+                "01J8Z0PROFILE"
+            );
+        }
+        // Every other kind answers `None` rather than a second copy of its own endpoint.
+        let socks = ServerSpec::Socks(super::SocksSpec {
+            endpoint: Endpoint {
+                host: "10.0.0.1".into(),
+                port: 1080,
+            },
+            version: super::SocksVersion::V5,
+            username: None,
+            password: None,
+            source: source(),
+        });
+        assert!(socks.sidecar_endpoint().is_none());
+        assert!(socks.warp_node().is_none());
+    }
+
+    /// The plan's outbound for a WARP node is a plain SOCKS dial, so the required backend is
+    /// sing-box — and `protocol_badge` therefore appends no `x`, which is what keeps `WGx` from
+    /// reading `WGxx`.
+    #[test]
+    fn a_warp_node_runs_on_sing_box_and_its_label_is_complete() {
+        for spec in [ServerSpec::Wgx(node()), ServerSpec::Mu(node())] {
+            assert_eq!(spec.required_backend(), RequiredBackend::SingBox);
+        }
+    }
+
+    /// The wire round trip, which is the shape the store's `spec_json` column is.
+    ///
+    /// Internally-tagged serde flattens **struct** variants only, so a new variant is worth a real
+    /// serialization rather than a `matches!`: a variant that failed to serialize would compile,
+    /// pass an in-process test and fail on the first write to the database.
+    #[test]
+    fn the_node_round_trips_through_its_wire_form() {
+        for (spec, tag) in [
+            (ServerSpec::Wgx(node()), "wgx"),
+            (ServerSpec::Mu(node()), "mu"),
+        ] {
+            let json = serde_json::to_string(&spec).expect("a WARP node serializes");
+            assert!(json.contains(&format!("\"protocol\":\"{tag}\"")), "{json}");
+            let back: ServerSpec = serde_json::from_str(&json).expect("and reads back");
+            assert_eq!(back.protocol(), spec.protocol());
+            assert_eq!(back.endpoint(), spec.endpoint());
+            assert_eq!(
+                back.sidecar_endpoint().map(|e| e.port),
+                Some(2096),
+                "the dial address survives the round trip: {json}"
+            );
+        }
     }
 }

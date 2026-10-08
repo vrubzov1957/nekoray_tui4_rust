@@ -583,6 +583,20 @@ fn outbound(spec: &ServerSpec) -> Result<Value, String> {
             }
             x
         }
+        // A WARP node is a **SOCKS dial to its own sidecar** from the plan's point of view
+        // (`ADR-0113`). That is the whole trick: the plan does not speak WireGuard or MASQUE, it
+        // speaks to a loopback listener that does, and every feature built on top of the plan — TUN,
+        // the Primary role, the AUX listeners, the tester — therefore works on a WARP node with no
+        // WARP-specific code. `server` is `sidecar` and never `endpoint()`: dialling the tunnel's
+        // Cloudflare address directly would be a different program's job.
+        ServerSpec::Wgx(v) | ServerSpec::Mu(v) => {
+            json!({
+                "type":"socks",
+                "server":v.sidecar.host,
+                "server_port":v.sidecar.port,
+                "version":"5"
+            })
+        }
     };
     value["domain_resolver"] = domain_resolver("direct");
     Ok(value)

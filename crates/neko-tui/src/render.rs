@@ -63,9 +63,7 @@ fn render_server_panel(frame: &mut Frame, state: &mut UiState, area: Rect) {
         chunks[0],
     );
 
-    let group_text = if let Some(text) = warp_group_text(state) {
-        text
-    } else if state.zapret_view {
+    let group_text = if state.zapret_view {
         zapret_group_text(state)
     } else {
         state
@@ -94,8 +92,16 @@ fn render_server_panel(frame: &mut Frame, state: &mut UiState, area: Rect) {
                         // The position in the *walk* order, not the index in `groups`: the list can
                         // be sorted, and `]` steps through the sorted order, so a bar numbering the
                         // database's order would jump `3/40` → `37/40` between two presses.
-                        state.current_stored_group_position().unwrap_or(1),
-                        state.groups.len(),
+                        //
+                        // `ADR-0114`: the walk includes the virtual `Zapret` entry while the tier is
+                        // up, so the pair reads `warp 2/94 · default 3/94` on a machine where `]`
+                        // from `warp` reaches `Zapret` — the numerator and the key name the same
+                        // place. Without the tier the same machine reads `warp 1/93`.
+                        state.current_group_number().unwrap_or(1),
+                        // The denominator is the same walk (`ADR-0112`, `ADR-0114`): a group the user
+                        // put away is one `]` cannot reach, and counting it would make the last
+                        // reachable position read `n-1/n`.
+                        state.group_count(),
                         g.server_count,
                         profile,
                         source,
@@ -109,7 +115,7 @@ fn render_server_panel(frame: &mut Frame, state: &mut UiState, area: Rect) {
         Paragraph::new(group_bar_line(
             chunks[1].width,
             group_text,
-            !state.zapret_view && !state.warp_view && state.current_subscription().is_some(),
+            !state.zapret_view && state.current_subscription().is_some(),
         ))
         .style(Style::default().bg(theme::MANTLE).fg(theme::TEXT)),
         chunks[1],
@@ -133,12 +139,10 @@ fn render_server_panel(frame: &mut Frame, state: &mut UiState, area: Rect) {
         chunks[2],
     );
 
-    // The three tables are mutually exclusive and each helper answers `None` outside its own view,
-    // which is what lets this stay a plain chain: the WARP half is `cfg`-paired rather than `cfg`-ed
-    // here, so the default build compiles the same expression (`ADR-0084`).
-    let (table_widget, formatted) = if let Some(warp) = table::warp_table(state, chunks[3]) {
-        warp
-    } else if state.zapret_view {
+    // The two tables are mutually exclusive and the zapret helper answers `None` outside its own
+    // view, which is what lets this stay a plain chain. There is no third table any more: the `WARP`
+    // group's nodes are `servers` rows, so the ordinary table draws them (`ADR-0112`).
+    let (table_widget, formatted) = if state.zapret_view {
         table::zapret_table(state, chunks[3])
     } else {
         table::server_table(state, chunks[3])
@@ -179,65 +183,17 @@ fn zapret_group_text(state: &UiState) -> String {
         .find(|p| p.active)
         .map_or("-", |p| p.name.as_str());
     format!(
-        " G:Zapret  Z/{} · {} strateg · P:{} · engine: {} ",
-        state.groups.len(),
+        // `Z` is still the entry's name — the marker that says this row is not a stored group — and
+        // the number beside it is now its position in the walk (`ADR-0114`), which is 1 while the
+        // entry is present, and whose denominator is the walk rather than `groups`: the bar has to
+        // read `Z 1/94` on the machine where its neighbour reads `2/94`.
+        " G:Zapret  Z {}/{} · {} strateg · P:{} · engine: {} ",
+        state.current_group_number().unwrap_or(1),
+        state.group_count(),
         state.zapret_strategies().len(),
         profile,
         zapret_engine_label(&state.zapret),
     )
-}
-
-/// The group bar's text while the virtual `WARP` group is current (`ADR-0104`), or nothing.
-///
-/// An `Option` rather than a plain `String` so the caller can chain it ahead of the `Zapret` and
-/// server cases without a `cfg` of its own: the pair of functions below is the `cfg`, and the default
-/// build's half answers `None` for every state — which is every state it can be in, because the flag
-/// it tests is only ever set by a key that build does not have (`ADR-0084`).
-///
-/// The counts are the profile total and the chosen profile, because that is what the table below is
-/// showing: the bar must not count the real groups while the table is listing profiles.
-#[cfg(feature = "warp")]
-fn warp_group_text(state: &UiState) -> Option<String> {
-    state.warp_view.then(|| {
-        let active = state
-            .warp
-            .active_profile_id
-            .as_deref()
-            .and_then(|id| state.warp_profiles().iter().find(|p| p.id == id))
-            .map_or("-", |profile| profile.name.as_str());
-        format!(
-            " G:WARP  {} prof · active: {} · w to hide ",
-            state.warp_profiles().len(),
-            active,
-        )
-    })
-}
-
-#[cfg(not(feature = "warp"))]
-fn warp_group_text(_state: &UiState) -> Option<String> {
-    None
-}
-
-/// The header's counting subject while the `WARP` view is current (`ADR-0104`), or nothing.
-///
-/// `(visible_start, total, subject, unit)`, the same tuple the other two branches produce, so the
-/// title, the counter and its unit stay one decision. `cfg`-paired with [`warp_group_text`] and for
-/// the same reason.
-#[cfg(feature = "warp")]
-fn warp_header_subject(state: &UiState) -> Option<(usize, usize, &'static str, &'static str)> {
-    state.warp_view.then(|| {
-        (
-            state.warp_cursor_pos().map_or(0, |position| position + 1),
-            state.warp_profiles().len(),
-            "WARP Profiles",
-            "prof",
-        )
-    })
-}
-
-#[cfg(not(feature = "warp"))]
-fn warp_header_subject(_state: &UiState) -> Option<(usize, usize, &'static str, &'static str)> {
-    None
 }
 
 /// The engine's own status, named for the bar.
@@ -520,14 +476,11 @@ fn runtime_buttons(
 }
 
 fn header_line(width: u16, state: &UiState) -> (Line<'static>, Color) {
-    // Which table the header is counting: whichever virtual group is current, or the server
-    // projection. One branch so the title, the counter and its unit can never disagree with the
-    // table below. The WARP half comes first because the two views are mutually exclusive and
-    // `warp_header_subject` answers `None` outside its own view — which is also what keeps this
-    // branch free of `cfg` (`ADR-0084`).
-    let (visible_start, total, subject, unit) = if let Some(warp) = warp_header_subject(state) {
-        warp
-    } else if state.zapret_view {
+    // Which table the header is counting: the virtual `Zapret` group, or the server projection. One
+    // branch so the title, the counter and its unit can never disagree with the table below. There is
+    // no `WARP` branch any more — the group's nodes are counted by the projection like every other
+    // group's (`ADR-0112`).
+    let (visible_start, total, subject, unit) = if state.zapret_view {
         (
             state.zapret_cursor_pos().map_or(0, |position| position + 1),
             state.zapret_strategies().len(),
@@ -601,7 +554,10 @@ fn header_line(width: u16, state: &UiState) -> (Line<'static>, Color) {
         state.mode,
     );
     // The `warp` control sits directly after `zapret` (`ADR-0104`), which is where the user asked for
-    // it: the two are the virtual groups, and the header then reads as the subsystems in walk order.
+    // it. What the two have in common is that each names a subsystem whose state the header has to
+    // carry, not that they are the same kind of row: `Zapret` is an entry the walk synthesises and
+    // `WARP` is a real group this control can also *hide* (`ADR-0112`). The header is a list of
+    // subsystems, so both belong in it and the order between them is the one the user chose.
     //
     // It is inserted by **finding** `zapret` rather than at a fixed index, so a future reorder of the
     // row cannot silently move it — the position of a button is not something a later edit should be
@@ -1498,23 +1454,30 @@ mod zapret_group_bar_tests {
         }
     }
 
-    /// The bar names the virtual entry instead of numbering it, and its denominator is the count
-    /// `[`/`]` actually walks — so the number a user reads here is one they can reach.
+    /// The bar names the virtual entry and **numbers** it, and both halves of the pair are the walk
+    /// `[`/`]` actually steps through (`ADR-0114`) — so the number a user reads here is one the key
+    /// reaches.
+    ///
+    /// It used to read `Z/<count of groups>`: the entry was named and its position left out, which
+    /// put the bar's two halves in two different orders — the denominator counted `groups` while `]`
+    /// walked the entry plus `groups`. On a machine with 74 real groups that reads `Z/74` next to a
+    /// neighbour reading `2/75`, and the pair is what the maintainer reported as "zapret is not
+    /// counted in the list".
     #[test]
-    fn the_bar_names_the_virtual_group_and_counts_only_the_real_ones() {
+    fn the_bar_names_the_virtual_group_and_numbers_its_place_in_the_walk() {
         let mut state = test_state();
         state.zapret = running(ZapretEngineStatus::Running);
         state.zapret_view = true;
         state.zapret_catalog = test_zapret_catalog(&[("a", false), ("b", true)]);
         let text = zapret_group_text(&state);
-        assert!(text.starts_with(" G:Zapret  Z/0 "), "{text}");
+        assert!(text.starts_with(" G:Zapret  Z 1/1 "), "{text}");
         assert!(text.contains("2 strateg"), "{text}");
         assert!(text.contains("engine: running"), "{text}");
 
-        // With real groups present the denominator is their count — **not** the navigation order's
-        // length. The order includes the virtual entry, so numbering it made the bar read `1/75` on
-        // a machine with 74 real groups: a total no `]` walk reaches, because the last real group is
-        // `74/74`. The virtual entry is named instead.
+        // With real groups present the denominator is the **navigation order's** length, which is
+        // one more than `groups` because the order holds the virtual entry too. That is the same
+        // total the neighbouring bar reads (`2/2` here), which is the property being held: one walk,
+        // two readers, one number.
         let mut with_groups = test_state();
         with_groups.zapret = running(ZapretEngineStatus::Running);
         with_groups.groups = vec![neko_domain::GroupSummary {
@@ -1532,13 +1495,19 @@ mod zapret_group_bar_tests {
         with_groups.status.current_group_id = with_groups.groups.first().map(|group| group.id);
         with_groups.zapret_view = true;
         let text = zapret_group_text(&with_groups);
-        assert!(text.starts_with(" G:Zapret  Z/1 "), "{text}");
-        // The virtual entry is still *in* the order — it is only the counter that does not number
-        // it. If this ever stops being true the bar's denominator is hiding a real entry.
+        assert!(text.starts_with(" G:Zapret  Z 1/2 "), "{text}");
+        // The virtual entry is still *in* the order, and now the bar's own number says so: the entry
+        // is 1 of 2 and the real group is 2 of 2. If this ever stops being true the denominator is
+        // hiding a real entry.
         assert_eq!(
             with_groups.group_count(),
             2,
             "the navigation order still holds both entries"
+        );
+        assert_eq!(
+            with_groups.current_group_position(),
+            Some(0),
+            "the view is the order's first entry"
         );
     }
 
@@ -1575,87 +1544,26 @@ mod zapret_group_bar_tests {
     }
 }
 
-/// The `WARP` group's bar text, its header counter and its button (`ADR-0104`).
+/// The `WARP` control in the header (`ADR-0104`).
 ///
-/// Gated with the feature the group is behind (`ADR-0084`): without it these functions answer `None`
-/// for every state, which is a fact about the default build rather than about the group.
+/// The bar text and the header counter the module beside this one used to hold are gone with the
+/// second table (`ADR-0112`): the group's nodes are counted by the ordinary projection, and the bar
+/// names the group from `groups` like any other. What is left is the **control**, which is the one
+/// surface that answers about the session rather than about the table — and its three states still
+/// have to take three different colours, or a one-letter control says nothing.
 #[cfg(all(test, feature = "warp"))]
-mod warp_group_render_tests {
-    use super::{ControlKind, HeaderMode, warp_group_text, warp_header_subject};
-    use crate::state::{WarpControl, test_state, test_warp_snapshot};
+mod warp_control_render_tests {
+    use super::{ControlKind, HeaderMode};
+    use crate::state::WarpControl;
     use crate::theme;
 
-    /// A state with the group open on a two-row catalogue, the second row chosen.
-    fn open() -> crate::state::UiState {
-        let mut state = test_state();
-        state.set_warp(test_warp_snapshot(&[("a", "one"), ("b", "two")]));
-        state.warp_group_shown = true;
-        state.warp_view = true;
-        state.warp_cursor = Some("a".to_owned());
-        state
-    }
-
-    /// The bar counts the **profiles**, and names the chosen one. Counting the real groups here would
-    /// put a number next to a table that is not showing them — the class of disagreement the bar
-    /// exists to prevent.
-    #[test]
-    fn the_group_bar_counts_profiles_and_names_the_active_one() {
-        let mut state = open();
-        assert_eq!(
-            warp_group_text(&state).as_deref(),
-            Some(" G:WARP  2 prof · active: one · w to hide ")
-        );
-
-        // With nothing chosen the name falls back to a dash rather than to the first row: the active
-        // profile is what `Enter` would start, and a bar that named a row the engine would not start
-        // would be naming the wrong thing.
-        state.warp.active_profile_id = None;
-        assert_eq!(
-            warp_group_text(&state).as_deref(),
-            Some(" G:WARP  2 prof · active: - · w to hide ")
-        );
-    }
-
-    /// No text when the view is closed, which is what lets the caller chain this ahead of the
-    /// `Zapret` and server cases without a `cfg` of its own.
-    #[test]
-    fn a_closed_group_has_no_bar_text() {
-        let mut state = open();
-        state.warp_view = false;
-        assert_eq!(warp_group_text(&state), None);
-    }
-
-    /// The header's subject is the profile table's, and the counter is the **row the cursor is on**,
-    /// one-based, exactly as the other two branches report it — so the title, the counter and the unit
-    /// remain one decision.
-    #[test]
-    fn the_header_counts_the_profiles_and_the_cursor_row() {
-        let mut state = open();
-        assert_eq!(
-            warp_header_subject(&state),
-            Some((1, 2, "WARP Profiles", "prof"))
-        );
-        state.warp_cursor = Some("b".to_owned());
-        assert_eq!(
-            warp_header_subject(&state),
-            Some((2, 2, "WARP Profiles", "prof"))
-        );
-        // A cursor that names nothing reports row 0 rather than row 1: "no row" is not "the first row".
-        state.warp_cursor = Some("gone".to_owned());
-        assert_eq!(
-            warp_header_subject(&state),
-            Some((0, 2, "WARP Profiles", "prof"))
-        );
-    }
-
     /// The button has three states and each takes a different colour, because the colour is the whole
-    /// of what a one-letter control can say: absent, present-but-idle, and carrying traffic.
+    /// of what a one-letter control can say: put away, present-but-idle, and carrying traffic.
     ///
     /// `Hidden` keeps the **ordinary inactive pair**, the same one an off zapret tier and an off
     /// resolver use — so what is asserted is that it is not the lit pair and not either of the two
-    /// live ones. The `Hidden` state is never actually drawn (the header inserts the button only while
-    /// the group is present), so the point is that the exhaustive match has an answer for it rather
-    /// than an accident of which arm happens to come first.
+    /// live ones. Since `ADR-0112` the state is reachable in a way it was not before: `w` sets it, and
+    /// the group's row stays in `groups` while it does.
     #[test]
     fn the_button_is_muted_while_hidden_blue_while_shown_and_purple_while_up() {
         // The neutral mode is the one where the controls fall back to their own defaults, which is

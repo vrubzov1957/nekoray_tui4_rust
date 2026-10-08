@@ -269,6 +269,9 @@ pub const WARP_TEST_PATH: &str = "/v1/warp/test";
 pub const WARP_DOCTOR_PATH: &str = "/v1/warp/doctor";
 #[cfg(feature = "warp")]
 pub const WARP_FORGET_PATH: &str = "/v1/warp/forget";
+/// The pivot's own route (`ADR-0112`): bring a profile's `servers` row to its contract.
+#[cfg(feature = "warp")]
+pub const WARP_ENSURE_PATH: &str = "/v1/warp/ensure";
 
 /// The profile catalogue's routes (`ADR-0100` decision 7, supplement §5).
 ///
@@ -326,11 +329,59 @@ pub struct WarpSetupRequest {
 
 /// `POST /v1/warp/up`. An absent `variant` is `auto` — the service orders `[preferred, last_ok,
 /// rest]` (handbook §7.2).
+///
+/// `profile` names which node to start (`ADR-0112`). An absent `profile` is the **active** one, which
+/// is what a bare `nekotui warp up` has always meant — so a caller that predates the pivot sends the
+/// same body it always did and gets the same node.
 #[cfg(feature = "warp")]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WarpUpRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+/// `POST /v1/warp/test`. `profile` names which node to sweep; absent is the active one.
+#[cfg(feature = "warp")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WarpTestRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+/// `POST /v1/warp/ensure` — the `servers` row a profile publishes as (`ADR-0112`).
+///
+/// The operation the pivot is built on, exposed because the interface's "the group is there and its
+/// nodes are listed" step needs it: a profile added in the modal has no row until something asks for
+/// one, and the first `Enter` is not the right place for the group to appear out of nowhere.
+///
+/// `all` ensures **every** profile's row and ignores `profile`, which is what the modal wants: the
+/// user added a node and expects to see the whole group, not just the new member.
+#[cfg(feature = "warp")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WarpEnsureRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub all: bool,
+}
+
+/// What `POST /v1/warp/ensure` answers.
+///
+/// `server_id`/`slot`/`port` describe the single profile that was ensured and are absent for `all`:
+/// sixteen rows have sixteen ids, and a response that named one of them would be a report the caller
+/// could only misread. `ensured` is the count either way.
+#[cfg(feature = "warp")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WarpEnsureResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<neko_domain::ServerId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    pub ensured: usize,
 }
 
 #[cfg(test)]

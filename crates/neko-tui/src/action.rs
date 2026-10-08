@@ -50,14 +50,16 @@ pub enum Action {
     /// resolver is a local service the system resolver is pointed at. Sharing a key would mean the
     /// header could not show both at once, which is exactly what it has to do.
     Dns,
-    /// The `w` key: show or hide the virtual `WARP` group (`ADR-0104`).
+    /// The `w` key: show or hide the `WARP` group (`ADR-0104`, `ADR-0112`).
     ///
     /// It used to be `WarpToggle` — the emergency channel's on/off — and the meaning moved rather than
     /// a second key being added, because the two cannot both be `w`: a user who pressed it expecting
-    /// the catalogue and got a tunnel would be reading the wrong subsystem's answer. The channel
-    /// itself did not lose a key; it moved to `Enter` inside the group, where "connect" already meant
-    /// "make this the Primary" and where the profile the channel would start is the one under the
-    /// cursor (handbook §7.3 is unchanged).
+    /// the catalogue and got a tunnel would be reading the wrong subsystem's answer.
+    ///
+    /// Since `ADR-0112` the group is an ordinary group with ordinary nodes, so there is no separate
+    /// "connect the channel" key to lose: `Enter` connects the row under the cursor, `+`/`shift+<n>`
+    /// put it on AUX, `l`/`s` test it — the same machinery every other group uses. The only thing
+    /// `w` still owns is the hide.
     ///
     /// Gated with the subsystem (`ADR-0084`). An `Action` that nothing can produce and nothing can
     /// handle is worse than an absent one: the footer, the help screen and the modal hint line all
@@ -65,9 +67,6 @@ pub enum Action {
     /// nothing.
     #[cfg(feature = "warp")]
     WarpGroup,
-    /// The `W` key: the WARP window (handbook §14.4), a modal rather than a screen.
-    #[cfg(feature = "warp")]
-    WarpWindow,
     Service,
     Engine,
     Autostart,
@@ -338,18 +337,16 @@ pub const BINDINGS: &[Binding] = &[
         HotkeyContext::Runtime,
         true
     ),
-    // `w`/`W` sit beside `z`/`Z` because they are the fourth and fifth subsystems the header shows:
-    // zapret (a second packet plane), the resolver (a local service), and WARP (an emergency tunnel).
-    // The Russian layout's `ц`/`Ц` map to them in `normalize_russian_layout`.
+    // `w` sits beside `z`/`Z` because it is the WARP group control alongside the DNS and Zapret
+    // controls. The Russian layout's `ц` maps to it in `normalize_russian_layout`; uppercase `W` is
+    // deliberately unbound because the obsolete profile catalogue window was removed (`ADR-0116`).
     //
-    // The label names the *group*, not the channel, because that is what the key now does
-    // (`ADR-0104`): the channel is `Enter` inside the group, and the footer is read by someone who has
-    // not pressed `w` yet.
+    // The label names the *group*, not the channel (`ADR-0104`): the nodes are ordinary server rows,
+    // and the footer is read by someone who has not pressed `w` yet.
     //
-    // They are **not** in the array above: `ADR-0084` gates them, and an attribute on an array
-    // element is not something rustc accepts, so they live in [`WARP_BINDINGS`] and are joined by
-    // [`bindings`]. Every reader of the registry goes through that function, which is what keeps
-    // help, the footer and the modal hint line from disagreeing about whether `w` exists.
+    // It is **not** in the array above: `ADR-0084` gates it, and an attribute on an array element is
+    // not something rustc accepts, so it lives in [`WARP_BINDINGS`] and is joined by [`bindings`].
+    // Every reader of the registry goes through that function, keeping help and the footer consistent.
     bind!(
         "d",
         "install/remove service",
@@ -450,26 +447,20 @@ pub const BINDINGS: &[Binding] = &[
     ),
 ];
 
-/// The two `w`/`W` registry entries, or nothing (`ADR-0084`).
+/// The WARP group's one `w` entry, or nothing (`ADR-0084`, `ADR-0116`).
 ///
-/// A separate slice rather than two more elements of [`BINDINGS`] because an attribute on an array
-/// element is not something rustc accepts — the only way for two entries to disappear from a literal
-/// is for them to live in an item that can carry the `cfg`. The empty arm is not a stub: "this build
-/// has no `w`" is exactly what an empty registry means, and [`bindings`] makes it indistinguishable
-/// from the array simply never having had those two rows.
+/// A separate slice rather than an element of [`BINDINGS`] because an attribute on an array element
+/// is not something rustc accepts — the one key disappears with the subsystem at the item boundary.
+/// The empty arm is not a stub: "this build has no `w`" is exactly what an empty registry means, and
+/// [`bindings`] makes it indistinguishable from the array simply never having had that row.
 #[cfg(feature = "warp")]
 const WARP_BINDINGS: &[Binding] = &[
+    // The key reveals the ordinary node group; the `W` catalogue window is deliberately gone
+    // (`ADR-0116`). Tunnel acquisition is the `a` modal inside this group.
     bind!(
         "w",
-        "warp profiles",
+        "warp group",
         Action::WarpGroup,
-        HotkeyContext::Runtime,
-        true
-    ),
-    bind!(
-        "W",
-        "warp window",
-        Action::WarpWindow,
         HotkeyContext::Runtime,
         true
     ),

@@ -38,17 +38,21 @@ pub enum FocusPanel {
 /// The virtual member is a *reference*, not a row: it never becomes a [`GroupSummary`], is never
 /// written to `catalog-v1.sqlite3`, and carries no `GroupId` (`zapret-open-work.md` §4.2,
 /// ADR-0035).
+///
+/// # There is one virtual entry, and `ADR-0112` is why there is not a second
+///
+/// Iterations 36–38 gave `WARP` a variant of its own, on the argument that a profile is not a
+/// `servers` row and therefore needs a view no `GroupSummary` backs. The argument was wrong about the
+/// group and right only about the catalogue: the `WARP` group **is** an ordinary `GroupKind::Manual`
+/// row, and since the pivot its nodes are ordinary `servers` rows pointing at the profile's sidecar.
+/// A virtual entry beside a real row of the same name is the same group drawn twice, and the second
+/// drawing is what forced every key inside it to be re-pointed at a table the cursor did not index.
+/// Hiding the group is now a filter on [`UiState::group_order`], which is what "a view" should always
+/// have meant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupRef {
     /// The virtual `Zapret` group: strategies, not servers.
     Zapret,
-    /// The virtual `WARP` group: Cloudflare profiles, not servers (`ADR-0100`, `ADR-0104`).
-    ///
-    /// A second virtual entry rather than a real group for the same reason `Zapret` is one: the
-    /// catalogue is a table of its own (`warp_profiles`), a profile is not a `servers` row, and the
-    /// view has to be able to show rows no `GroupSummary` backs. The order is
-    /// `[Zapret?, Warp?] + groups`, derived from the two presence predicates and never stored.
-    Warp,
     /// A real group, by index into [`UiState::groups`].
     Real(usize),
 }
@@ -158,6 +162,23 @@ impl GroupSort {
 /// therefore un-pins the group — which is the honest outcome of a rule this shallow, and it degrades
 /// to "sorted like any other group" rather than to a wrong row.
 const PINNED_GROUP_NAME: &str = "Default";
+
+/// Whether `name` is the group `w` puts away (`ADR-0112`).
+///
+/// `#[cfg]`-paired rather than a name comparison in the open, for the reason the field's own
+/// documentation gives: [`UiState::group_order`] is `cfg`-free, but a **default build has no WARP
+/// group to hide** and a user group that happened to be called `WARP` must not vanish from the walk
+/// order there. The pair is the established shape for exactly this — a `cfg`-free caller over a
+/// gated fact (`WARP_BINDINGS` in `action.rs`, `warp_in_flight` in `app.rs`).
+#[cfg(feature = "warp")]
+fn is_warp_group(name: &str) -> bool {
+    name == neko_domain::warp::WARP_GROUP_NAME
+}
+
+#[cfg(not(feature = "warp"))]
+fn is_warp_group(_name: &str) -> bool {
+    false
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlashSeverity {
@@ -557,19 +578,6 @@ pub enum ModalState {
         duplicates: usize,
         warnings: Vec<String>,
     },
-    /// The `W` window (handbook §14.4).
-    ///
-    /// A read-only report in this iteration: the phase, the account, the transport table and the
-    /// first reason the channel is unavailable. The `s`/`t`/`u`/`d`/`x` actions inside it are the
-    /// next slice; the window exists now so the `w` key has a place to explain itself when it
-    /// refuses, which is the moment a user needs it most.
-    ///
-    /// Gated with the subsystem (`ADR-0084`): a modal variant no key can open and no arm can render
-    /// is dead state, and `ModalState` is matched exhaustively in `modal/mod.rs`.
-    #[cfg(feature = "warp")]
-    Warp {
-        body: String,
-    },
     /// The `a` modal inside the `WARP` group (`ADR-0104`): where a profile is generated or imported.
     ///
     /// One modal rather than two, because the first question a user has is *where the profile comes
@@ -605,20 +613,6 @@ pub enum ModalState {
         /// A refusal from a *deferred* create reopens the modal with this filled in — the render
         /// thread owns the state and the task that failed must not write it (see `PendingWarp`).
         error: Option<String>,
-    },
-    /// `d` inside the `WARP` group (`ADR-0104`): remove the profile under the cursor.
-    ///
-    /// A confirmation rather than an immediate removal, because the row is a **secrets file** and the
-    /// removal is not recoverable by re-adding — a new profile registers a new key. The backend
-    /// refuses two of these by itself (the legacy `account.json` profile, and the active one), and
-    /// those refusals arrive as a notice after the fact; the modal exists for the third case, which
-    /// nothing else would catch.
-    ///
-    /// Gated with the subsystem (`ADR-0084`).
-    #[cfg(feature = "warp")]
-    WarpRemoveConfirm {
-        id: String,
-        name: String,
     },
     ConfigImportConfirm {
         source: String,
@@ -719,46 +713,20 @@ pub struct UiState {
     pub zapret_cursor: Option<neko_domain::ZapretStrategyId>,
     /// The window into the `Zapret` view's rows — [`Self::viewport_start`]'s counterpart.
     pub zapret_viewport_start: usize,
-    /// Whether the virtual `WARP` group is part of the navigation order (`ADR-0104`).
+    /// Whether the user put the `WARP` group away **in this session** (`ADR-0106`, `ADR-0112`).
     ///
-    /// **Derived, not stored** (`ADR-0106`): it is the answer to "is there a group here", which the
-    /// catalogue and the session's own hide settle between them — see [`Self::warp_presence`]. The
-    /// only reason it is a field rather than a computed call is that four `cfg`-free order functions
-    /// read it ([`Self::group_count`], [`Self::group_ref_at`], [`Self::group_ref_position`] and
-    /// [`Self::current_group_ref`]) and a computed predicate would have forced a `cfg` on every one of
-    /// them. `reconcile_warp_presence` is what keeps the field equal to the derivation, and it runs
-    /// every tick.
+    /// A session fact and nothing more: "there is a catalogue" is a fact about the machine, but "I do
+    /// not want to see that group right now" is a fact about this session that nothing else can
+    /// answer. It starts `false`, so a restart shows the group again — which is the fix for the
+    /// reported "it was on, we restarted, it was off": the group is there after a restart because it
+    /// **has nodes**, not because a bit was saved.
     ///
-    /// Deliberately **not** gated with the subsystem, for the reason above: a build without the feature
-    /// simply never sets it, and `GroupRef::Warp` is unreachable there rather than absent.
-    pub warp_group_shown: bool,
-    /// Whether the user put the group away **in this session** (`ADR-0106`).
-    ///
-    /// The other half of the derivation, and the half that has to be remembered rather than computed:
-    /// "there is a catalogue" is a fact about the machine, but "I do not want to see it right now" is
-    /// a fact about this session and nothing else can answer it. It starts `false`, so a restart shows
-    /// the group again — which is the fix for the reported "it was on, we restarted, it was off": the
-    /// group is there after a restart because it **has profiles**, not because a bit was saved.
-    ///
-    /// Gated with the subsystem (`ADR-0084`) and unlike [`Self::warp_group_shown`], because nothing
-    /// `cfg`-free reads it: the derivation is the only reader and it is gated itself.
-    #[cfg(feature = "warp")]
-    pub warp_group_hidden: bool,
-    /// Whether the main table is showing the **virtual** `WARP` group instead of a real group.
-    ///
-    /// TUI-local for the same reason [`Self::zapret_view`] is: the group is a view over the catalogue
-    /// in [`Self::warp`], not a row in `groups`, so `status.current_group_id` is left exactly as it
-    /// was and leaving the view restores the server catalog with no API call.
-    pub warp_view: bool,
-    /// The cursor inside the `WARP` view, as the profile it is on.
-    ///
-    /// The profile's **id** rather than a position, unlike the zapret cursor: the catalogue is
-    /// re-read after every mutation, so a position would silently point at a different profile the
-    /// moment one was added or removed. A separate field from [`Self::cursor_id`] for the reason
-    /// [`Self::zapret_cursor`] is separate — the two describe different tables.
-    pub warp_cursor: Option<String>,
-    /// The window into the `WARP` view's rows — [`Self::viewport_start`]'s counterpart.
-    pub warp_viewport_start: usize,
+    /// Deliberately **not** gated with the subsystem. [`Self::group_order`] is the function every
+    /// navigation path goes through — `[`/`]`, the `G` modal's cursor, the group bar's `i/n` — and a
+    /// `cfg` on the field would put one on all of them. A build without the feature can never set it,
+    /// and [`is_warp_group`] answers `false` there, so the filter this drives is inert rather than
+    /// absent.
+    pub warp_hidden: bool,
     pub sort: ServerSort,
     /// The order the group list is shown in. A view order — see [`GroupSort`].
     pub group_sort: GroupSort,
@@ -857,17 +825,11 @@ impl UiState {
             zapret_view: false,
             zapret_cursor: None,
             zapret_viewport_start: 0,
-            // The group's presence is **derived** from the catalogue (`ADR-0106`), so it starts absent
-            // and the first `reconcile_warp_presence` — which runs before the first frame — puts it
-            // back the moment the catalogue arrives. A machine that has profiles therefore sees the
-            // group again after a restart, which is the reported defect; a machine that has none sees
-            // nothing, which is right.
-            warp_group_shown: false,
-            #[cfg(feature = "warp")]
-            warp_group_hidden: false,
-            warp_view: false,
-            warp_cursor: None,
-            warp_viewport_start: 0,
+            // The group is not put away until the user says so, and it is the *only* thing this flag
+            // records (`ADR-0106`): whether the group exists at all is a fact about `groups`, which the
+            // walk order reads directly. A machine that has nodes therefore sees the group again after
+            // a restart, which is the reported defect; a machine that has none has no row to hide.
+            warp_hidden: false,
             sort: ServerSort::Original,
             group_sort: GroupSort::Original,
             selected_id: b.status.selected_primary_server_id,
@@ -974,7 +936,7 @@ impl UiState {
     }
 
     /// The stored groups in the order the table walks them: `groups` indices, permuted by
-    /// [`Self::group_sort`].
+    /// [`Self::group_sort`] and with the hidden `WARP` group left out.
     ///
     /// # Computed, not cached
     ///
@@ -987,6 +949,25 @@ impl UiState {
     /// most a handful of times per keystroke and per frame. Correctness over a cache that cannot be
     /// wrong is the right trade here.
     ///
+    /// # The hidden group is filtered here, and here only
+    ///
+    /// `ADR-0112`: hiding the `WARP` group is *a filter on the walk*, not a second group the order
+    /// has to be told about. The filter is applied before the sort so the two directions of
+    /// [`Self::group_ref_at`] and [`Self::group_ref_position`] cannot disagree about which rows are in
+    /// the order — the property `[`/`]`, the `G` modal's cursor and the group bar's `i/n` all rest on.
+    /// Doing it in the renderer instead would leave the arrow keys landing on a row the bar does not
+    /// list, which is the same "cursor and action disagree" failure the missing cache is about.
+    ///
+    /// # The `WARP` group is pinned to the front, and that is not a sort
+    ///
+    /// `ADR-0113`: the group `w` reveals sits **beside the virtual `Zapret` entry and ahead of
+    /// `Default`**, so it is extracted before the sort is even consulted. Pinning it inside the sorted
+    /// branch would make its position depend on `group_sort`, and `Original` — the state the order is
+    /// in until the user asks for something else — returns the database order untouched. A group the
+    /// user can neither rename nor move has to have a place that no sort can take away from it, and
+    /// this is that place. It is a *position*, not a fourth difference of the node: the contents are
+    /// ordinary rows and nothing here looks at them.
+    ///
     /// # Stability is load-bearing
     ///
     /// `sort_by` is stable, so rows that compare equal keep the database's order. Without that, two
@@ -995,18 +976,23 @@ impl UiState {
     /// the user arranged by hand.
     #[must_use]
     pub fn group_order(&self) -> Vec<usize> {
-        let mut order: Vec<usize> = (0..self.groups.len()).collect();
+        let visible: Vec<usize> = (0..self.groups.len())
+            .filter(|&index| !(self.warp_hidden && is_warp_group(&self.groups[index].name)))
+            .collect();
+        let (mut warp, rest): (Vec<usize>, Vec<usize>) = visible
+            .into_iter()
+            .partition(|&index| is_warp_group(&self.groups[index].name));
         if !self.group_sort.is_sorted() {
-            return order;
+            warp.extend(rest);
+            return warp;
         }
         // Partition first, then sort only the tail: `Default` is pinned, and pinning it by sorting it
         // into place would need a key no other row can have.
-        let (mut pinned, mut rest): (Vec<usize>, Vec<usize>) =
-            order.drain(..).partition(|&index| {
-                self.groups[index]
-                    .name
-                    .eq_ignore_ascii_case(PINNED_GROUP_NAME)
-            });
+        let (pinned, mut rest): (Vec<usize>, Vec<usize>) = rest.into_iter().partition(|&index| {
+            self.groups[index]
+                .name
+                .eq_ignore_ascii_case(PINNED_GROUP_NAME)
+        });
         let sort = self.group_sort;
         rest.sort_by(|&left, &right| {
             let (left, right) = (&self.groups[left], &self.groups[right]);
@@ -1018,8 +1004,9 @@ impl UiState {
                 GroupSort::ServersDesc => right.server_count.cmp(&left.server_count),
             }
         });
-        pinned.extend(rest);
-        pinned
+        warp.extend(pinned);
+        warp.extend(rest);
+        warp
     }
 
     /// The 0-based position of the current entry in that order — the `G` modal's cursor.
@@ -1034,21 +1021,31 @@ impl UiState {
             .and_then(|reference| self.group_ref_position(reference))
     }
 
-    /// The 1-based position of the current **stored** group in the walk order, or `None` when the
-    /// virtual entry is current or nothing is selected.
+    /// The 1-based position of the **current entry** in the whole walk — the virtual `Zapret` entry
+    /// counted when it is present — or `None` when nothing is selected at all.
     ///
     /// The group bar's `i/n` reads this rather than [`Self::current_group_index`], and it has to:
-    /// `]` steps through the sorted order, so a bar numbering the database's order would count
-    /// `3/40` and then `37/40` on the next press. The two numbers must come from the same walk.
+    /// `]` steps through the walk, so a bar numbering the database's order would count `3/40` and
+    /// then `37/40` on the next press. The two numbers must come from the same walk.
     ///
-    /// It is counted over the *stored* groups only, which is what keeps the denominator honest: the
-    /// virtual entry is named `Z` in the bar rather than numbered, so numbering a real group with the
-    /// offset folded in would print `2/1` on a machine with one group and the tier armed.
+    /// # Why the virtual entry is counted (`ADR-0114`)
+    ///
+    /// The walk is **one** sequence: `Zapret` when the tier is up, then the `WARP` group, then
+    /// `Default` and the rest. The bar used to number the stored half of it, which is why a machine
+    /// with the tier armed read `1/93` on the `WARP` group while `[` from that same group lands on
+    /// `Zapret` first — the numerator and the key disagreed about where the user was standing. The
+    /// three now read `1/94`, `2/94`, `3/94`, which is the order `[`/`]` walks and the order the `G`
+    /// modal lists; with the tier down the same machine reads `1/93` on `WARP`, because the walk is
+    /// one shorter.
+    ///
+    /// The denominator that goes with this is [`Self::group_count`], never `groups.len()` — the pair
+    /// is one walk read in two places, and mixing them is what produced the `2/1` reading the old
+    /// numerator was written to avoid.
     #[must_use]
-    pub fn current_stored_group_position(&self) -> Option<usize> {
-        let index = self.current_group_index()?;
-        let position = self.group_order().iter().position(|&row| row == index)?;
-        Some(position.saturating_add(1))
+    pub fn current_group_number(&self) -> Option<usize> {
+        self.current_group_ref()
+            .and_then(|reference| self.group_ref_position(reference))
+            .map(|position| position.saturating_add(1))
     }
 
     /// Whether the virtual `Zapret` entry is part of the navigation order.
@@ -1067,107 +1064,110 @@ impl UiState {
         self.zapret_enabled()
     }
 
-    /// Whether the virtual `WARP` entry is part of the navigation order (`ADR-0104`).
+    /// Whether the group the table is showing is the `WARP` group (`ADR-0112`).
     ///
-    /// Ungated, unlike everything else in the subsystem, and that is what keeps the three order
-    /// functions below free of `cfg`: the flag is a `bool` this module owns, a build without the
-    /// feature can never set it, and `GroupRef::Warp` is therefore unreachable there rather than
-    /// absent. The alternative — a `cfg`-gated predicate — would have forced a `cfg` on
-    /// [`Self::group_count`], [`Self::group_ref_at`] and [`Self::group_ref_position`], and those are
-    /// the functions every navigation path goes through.
+    /// The one predicate the two remaining differences are built on: `a` opens the tunnel modal
+    /// (`D1`) and a paste is refused (`D2`) exactly when this is true, and both read the answer from
+    /// here rather than from a second copy of the name test — the same argument `paste_refusal` makes
+    /// for its two callers.
+    ///
+    /// It is a fact about the **selection**, not about the `warp` snapshot: the group's nodes are
+    /// ordinary `servers` rows in [`Self::catalog`], so "the user is looking at WARP" is answered by
+    /// which group `status.current_group_id` names, exactly as it is for every other group.
+    ///
+    /// `cfg`-free, paired with [`is_warp_group`]'s two arms: the caller is the key handler, which
+    /// exists in every build, and a `cfg` on it would put one on `Action::AddServers`.
     #[must_use]
-    pub fn warp_entry_present(&self) -> bool {
-        self.warp_group_shown
+    pub fn in_warp_group(&self) -> bool {
+        !self.zapret_view
+            && self
+                .current_group_index()
+                .is_some_and(|index| is_warp_group(&self.groups[index].name))
     }
 
-    /// One entry of the main table's navigation order — the virtual groups first, then every real
+    /// One entry of the main table's navigation order — the virtual group first, then every real
     /// group.
     ///
     /// The order is *derived* rather than stored, so a virtual member cannot drift out of sync with
-    /// `groups`, and each is a `GroupRef` rather than a `GroupSummary` because a fabricated summary
-    /// would claim a `GroupId` that no `groups` row backs — exactly the collision §4.2 exists to
-    /// prevent.
+    /// `groups`, and the one virtual entry is a `GroupRef` rather than a `GroupSummary` because a
+    /// fabricated summary would claim a `GroupId` that no `groups` row backs — exactly the collision
+    /// §4.2 exists to prevent.
     ///
-    /// `Zapret` is first and `WARP` second when both are present, which is the order `ADR-0100`
-    /// fixed: the raw tier is the older subsystem and the one that sits closest to the traffic.
+    /// `Zapret` is first when it is present, which is the order `ADR-0100` fixed: the raw tier is the
+    /// older subsystem and the one that sits closest to the traffic. The `WARP` group is a real group
+    /// and takes its place among the others (`ADR-0112`) — except that [`Self::group_order`] drops it
+    /// while [`Self::warp_hidden`] is set, which is why this counts the walk rather than `groups`.
     #[must_use]
     pub fn group_count(&self) -> usize {
-        self.groups
+        self.group_order()
             .len()
             .saturating_add(usize::from(self.zapret_entry_present()))
-            .saturating_add(usize::from(self.warp_entry_present()))
     }
 
     /// Which entry the group bar is on, if any.
     ///
-    /// `None` only when no real group is selected *and* neither virtual view is current — the state
-    /// a fresh install is in, where the bar says "no groups".
+    /// `None` when no real group is selected *and* the virtual view is not current — the state a fresh
+    /// install is in, where the bar says "no groups".
     ///
-    /// The virtual halves are checked in walk order and each is checked **against its own presence
-    /// predicate**, so a view left set by a group that has since left the order cannot report itself
-    /// as current: `reconcile_*_view` clears it, and this guard means the bar is right even in the
-    /// frame before that runs.
+    /// It is also `None` for a real group that the walk order does not hold, which since `ADR-0112` is
+    /// reachable: hiding the `WARP` group leaves `status.current_group_id` naming a row the bar no
+    /// longer lists. `w` moves the selection off the group in the same keypress, so the bar is right in
+    /// the frame that matters; this guard is what keeps it right in any other.
     #[must_use]
     pub fn current_group_ref(&self) -> Option<GroupRef> {
         if self.zapret_view && self.zapret_entry_present() {
             return Some(GroupRef::Zapret);
         }
-        if self.warp_view && self.warp_entry_present() {
-            return Some(GroupRef::Warp);
-        }
-        self.current_group_index().map(GroupRef::Real)
+        let index = self.current_group_index()?;
+        self.group_order()
+            .contains(&index)
+            .then_some(GroupRef::Real(index))
     }
 
-    /// The entry at a position in that order, the virtual ones first when they are present.
+    /// The entry at a position in that order, the virtual one first when it is present.
     ///
     /// The stored half goes through [`Self::group_order`], so a position means the row the user is
     /// looking at rather than the row the database happens to hold there: `[`/`]`, the `G` modal's
     /// cursor and the group bar all walk this one function, which is what keeps a sorted view from
-    /// being a view the navigation disagrees with.
+    /// being a view the navigation disagrees with — and, since `ADR-0112`, a *hidden* group from being
+    /// a row the arrow keys still land on.
     ///
-    /// The two virtual slots are **consecutive and conditional**, so the offset applied to the stored
-    /// half is their sum rather than either one: with both shown, position 0 is `Zapret`, position 1
-    /// is `WARP` and position 2 is the first real group, and the same code has to answer correctly
-    /// when only one, or neither, is present.
+    /// The virtual slot is conditional, so the offset applied to the stored half is its presence
+    /// rather than a constant: with the raw tier up, position 0 is `Zapret` and position 1 is the first
+    /// real group, and the same code has to answer correctly when it is not.
     #[must_use]
     pub fn group_ref_at(&self, position: usize) -> Option<GroupRef> {
         let zapret = usize::from(self.zapret_entry_present());
-        let warp = usize::from(self.warp_entry_present());
         if zapret == 1 && position == 0 {
             return Some(GroupRef::Zapret);
         }
-        if warp == 1 && position == zapret {
-            return Some(GroupRef::Warp);
-        }
         let index = self
             .group_order()
-            .get(position.saturating_sub(zapret.saturating_add(warp)))
+            .get(position.saturating_sub(zapret))
             .copied()?;
         Some(GroupRef::Real(index))
     }
 
     /// The position of an entry in that order — the inverse of [`Self::group_ref_at`].
     ///
-    /// `None` for an entry that is not in the order, which is why the two virtual arms test their own
-    /// presence rather than returning a constant: with `WARP` shown and `Zapret` not, a `Zapret` that
-    /// answered `Some(0)` would claim the slot `WARP` occupies, and the inverse property the
-    /// navigation depends on would be false in exactly the configuration this iteration added.
+    /// `None` for an entry that is not in the order, which is why the virtual arm tests its own
+    /// presence rather than returning a constant: with `Zapret` down, a `Zapret` that answered
+    /// `Some(0)` would claim the slot the first real group occupies.
     ///
-    /// It is also `None` for a stored group the order does not hold, which cannot happen while
-    /// `group_order` is a permutation of `groups` — but the callers would rather skip a step than move
-    /// the cursor to row 0 on a group they cannot find.
+    /// It is also `None` for a stored group the order does not hold, and since `ADR-0112` that is a
+    /// reachable state rather than a defensive one: the `WARP` group the user put away is a row in
+    /// `groups` and not in the walk. The callers would rather skip a step than move the cursor to row
+    /// 0 on a group they cannot find — and `w` is what moves the selection when it hides one.
     #[must_use]
     pub fn group_ref_position(&self, reference: GroupRef) -> Option<usize> {
         let zapret = usize::from(self.zapret_entry_present());
-        let warp = usize::from(self.warp_entry_present());
         match reference {
             GroupRef::Zapret => self.zapret_entry_present().then_some(0),
-            GroupRef::Warp => self.warp_entry_present().then_some(zapret),
             GroupRef::Real(index) => self
                 .group_order()
                 .iter()
                 .position(|&row| row == index)
-                .map(|position| position.saturating_add(zapret.saturating_add(warp))),
+                .map(|position| position.saturating_add(zapret)),
         }
     }
 
@@ -1185,61 +1185,13 @@ impl UiState {
         false
     }
 
-    /// Leave the virtual `WARP` view when the group has been hidden (`ADR-0104`).
+    /// Record the session's own hide (`ADR-0106`, `ADR-0112`).
     ///
-    /// The same shape as [`Self::reconcile_zapret_view`], and the same reason: `w` is what hides the
-    /// group, and the view must not survive it. Leaving is all that is needed — the view never
-    /// touched `status.current_group_id`, so the table returns to whatever real group was selected.
-    pub fn reconcile_warp_view(&mut self) -> bool {
-        if self.warp_view && !self.warp_entry_present() {
-            self.warp_view = false;
-            return true;
-        }
-        false
-    }
-
-    /// Whether the catalogue and the session's own hide agree that the group is present (`ADR-0106`).
-    ///
-    /// Two facts, and both are needed: the group is a view **over a catalogue**, so an empty catalogue
-    /// has nothing to draw and a group row leading to an empty table would be a promise the interface
-    /// cannot keep; and it is a *hideable* group, so a user who put it away must not have it come back
-    /// the next time the catalogue is re-read.
-    ///
-    /// This is the rule that replaced "the group starts hidden and `w` is the only writer". That rule
-    /// made the group's presence a session fact with no relation to its content, which is why it was
-    /// lost on restart; deriving it makes the presence follow the content, and the content survives
-    /// because it is in the database. Nothing is persisted for this — the *reason* it comes back is
-    /// that there are profiles to show.
-    #[cfg(feature = "warp")]
-    #[must_use]
-    pub fn warp_presence(&self) -> bool {
-        !self.warp_group_hidden && !self.warp.profiles.is_empty()
-    }
-
-    /// Re-derive the group's presence, returning whether it changed.
-    ///
-    /// Called every tick beside [`Self::reconcile_warp_view`], which is the point: the catalogue
-    /// arrives from three directions (the startup read, the backend's own events, and the keypress
-    /// reads) and one convergence point is what keeps the field equal to the derivation no matter
-    /// which of them moved.
-    #[cfg(feature = "warp")]
-    pub fn reconcile_warp_presence(&mut self) -> bool {
-        let wanted = self.warp_presence();
-        if self.warp_group_shown == wanted {
-            return false;
-        }
-        self.warp_group_shown = wanted;
-        true
-    }
-
-    /// Record the session's own hide, and re-derive the presence from it (`ADR-0106`).
-    ///
-    /// One setter for the one field `w` owns, so the field cannot be written without the derivation
-    /// following it — which is what `set_warp_view` needs: the frame after the keypress has to show
-    /// the group, not the frame after the next reconcile.
-    #[cfg(feature = "warp")]
-    pub fn set_warp_group_hidden(&mut self, hidden: bool) {
-        self.warp_group_hidden = hidden;
+    /// One setter for the one field `w` owns. There is no derivation to follow it any more: the walk
+    /// order reads the field directly, so the frame after the keypress shows the group — or does not —
+    /// with no reconcile in between.
+    pub fn set_warp_hidden(&mut self, hidden: bool) {
+        self.warp_hidden = hidden;
     }
 
     /// Every strategy in the `Zapret` view, in catalog order.
@@ -1821,59 +1773,16 @@ impl UiState {
         }
     }
 
-    /// The profile catalogue as the view reads it (`ADR-0100`).
-    ///
-    /// Read from the snapshot rather than from a second fetch: the view is a projection of what the
-    /// backend last published, and a view that fetched on every repaint would be a second source of
-    /// truth for the same rows. The one place that re-reads is the `w` key, which asks for a fresh
-    /// snapshot before showing the group.
-    #[cfg(feature = "warp")]
-    #[must_use]
-    pub fn warp_profiles(&self) -> &[neko_domain::warp::WarpProfileSummary] {
-        &self.warp.profiles
-    }
-
-    /// Where the `WARP` view's cursor is, by position.
-    #[cfg(feature = "warp")]
-    #[must_use]
-    pub fn warp_cursor_pos(&self) -> Option<usize> {
-        let cursor = self.warp_cursor.as_deref()?;
-        self.warp
-            .profiles
-            .iter()
-            .position(|profile| profile.id == cursor)
-    }
-
-    /// The profile at a position in the catalogue.
-    #[cfg(feature = "warp")]
-    #[must_use]
-    pub fn warp_row_at(&self, position: usize) -> Option<&neko_domain::warp::WarpProfileSummary> {
-        self.warp.profiles.get(position)
-    }
-
-    /// The profile under the cursor, if the cursor is on one.
-    ///
-    /// One accessor rather than a `warp_cursor_pos()` then `warp_row_at()` at every call site: the
-    /// two-step form has to answer "what if the cursor names a profile that is gone", and the answer
-    /// is `None` here instead of at four different places.
-    #[cfg(feature = "warp")]
-    #[must_use]
-    pub fn warp_selected(&self) -> Option<&neko_domain::warp::WarpProfileSummary> {
-        self.warp_row_at(self.warp_cursor_pos()?)
-    }
-
-    /// Whether this profile is the one `warp up` would start.
-    #[cfg(feature = "warp")]
-    #[must_use]
-    pub fn warp_profile_is_active(&self, id: &str) -> bool {
-        self.warp.active_profile_id.as_deref() == Some(id)
-    }
-
     /// What the header's `Warp` control says, and therefore what colour it takes (`ADR-0104`).
+    ///
+    /// `Hidden` since `ADR-0112` means "the user put the group away", which is now the only sense in
+    /// which the group can be absent: it is a real group, so "there is no catalogue" and "the group
+    /// has not been created yet" are both `Shown` with an empty table rather than a third state. The
+    /// control answers about the **session**, and the session is what `w` moves.
     #[cfg(feature = "warp")]
     #[must_use]
     pub fn warp_control(&self) -> WarpControl {
-        if !self.warp_entry_present() {
+        if self.warp_hidden {
             return WarpControl::Hidden;
         }
         if self.warp_on() {
@@ -1881,51 +1790,6 @@ impl UiState {
         } else {
             WarpControl::Shown
         }
-    }
-
-    /// Put the `WARP` view's cursor on a row, without disturbing the server cursor.
-    ///
-    /// The active profile is where it starts: it is the one `Enter` would act on and the one a reader
-    /// opens the group looking for. Falling back to the first row — rather than to `None` — is what
-    /// makes `Enter` work on a group that has never had a profile chosen.
-    ///
-    /// A method rather than a free function so that [`Self::reconcile_warp_cursor`] and the two
-    /// callers that open or empty the view all place the cursor by the same rule; two copies would be
-    /// two answers to "where should it be" the first time one of them changed.
-    #[cfg(feature = "warp")]
-    pub fn place_warp_cursor(&mut self) {
-        if self.warp_selected().is_some() {
-            return;
-        }
-        // The active profile first — but only while it is **still in the catalogue**. It is an id
-        // too, and a removal elsewhere can leave it naming a row that is gone; picking it then would
-        // put the cursor straight back onto nothing, which is the state this method exists to leave.
-        // The first row is the floor: a group whose only profiles are gone keeps a `None` cursor, and
-        // every key that needs one says so rather than acting on a row that is not there.
-        self.warp_cursor = self
-            .warp
-            .active_profile_id
-            .clone()
-            .filter(|id| self.warp.profiles.iter().any(|profile| &profile.id == id))
-            .or_else(|| self.warp.profiles.first().map(|profile| profile.id.clone()));
-    }
-
-    /// Re-place the `WARP` cursor when it names a profile that is gone (`ADR-0104`).
-    ///
-    /// The cursor is an **id**, so a removal that did not come from this interface — the CLI, another
-    /// TUI, a snapshot that arrived after the catalogue shrank — leaves it pointing at a row that no
-    /// longer exists. The table would then draw with no highlight and `Enter` would report "nothing
-    /// under the cursor" while rows are plainly on screen, which reads as a broken group rather than
-    /// as a stale pointer. Returns whether anything changed, so the caller repaints only when it did.
-    ///
-    /// Gated with the catalogue it reads (`ADR-0084`).
-    #[cfg(feature = "warp")]
-    pub fn reconcile_warp_cursor(&mut self) -> bool {
-        if self.warp_cursor.is_none() || self.warp_selected().is_some() {
-            return false;
-        }
-        self.place_warp_cursor();
-        true
     }
 
     /// Replace the runtime snapshot while keeping graph activation tied to observed-ready
@@ -2919,6 +2783,7 @@ pub(crate) fn test_warp_snapshot(rows: &[(&str, &str)]) -> neko_domain::warp::Wa
             last_ok_at: None,
             last_ok_variant: None,
             verdict: None,
+            server_id: None,
         })
         .collect();
     WarpSnapshot {
@@ -3072,7 +2937,7 @@ mod group_sort_tests {
 
         // The group bar's numerator is a position in this order, not an index in `groups`: the
         // current group is `Default`, which is index 2 in the database and position 1 here.
-        assert_eq!(state.current_stored_group_position(), Some(1));
+        assert_eq!(state.current_group_number(), Some(1));
     }
 
     /// The virtual entry is first in *every* mode, because it is not a row in `groups` at all — the
@@ -3095,9 +2960,69 @@ mod group_sort_tests {
             "then the last 3-server group"
         );
         assert_eq!(state.group_count(), 5, "four stored groups plus the entry");
-        // The bar's numerator counts *stored* groups only, so a real group is numbered 1..4 and not
-        // 2..5 — the virtual entry is named `Z` there rather than numbered.
-        assert_eq!(state.current_stored_group_position(), Some(1));
+        // `ADR-0114`: the bar numbers the **whole** walk, so with the tier up the current group —
+        // `Default`, the first stored row — is 2 of 5 and not 1 of 4: position 1 is `Zapret`, and
+        // `[` from here lands on it. The pair is `group_count()`, never `groups.len()`.
+        assert_eq!(
+            state.current_group_number(),
+            Some(2),
+            "the virtual entry occupies position 1 while it is present"
+        );
+    }
+
+    /// The maintainer's own arithmetic, in the two shapes it takes (`ADR-0114`).
+    ///
+    /// `zapret 1/94 · warp 2/94 · default 3/94` with the tier armed, and `warp 1/93 · default 2/93`
+    /// with it down. Written out rather than folded into the assertions above because the numbers a
+    /// reader sees on a real machine — ninety-odd subscription groups — are too large to eyeball, and
+    /// because the second shape is the one that has to survive the tier going down: a bar that kept
+    /// the virtual entry in the denominator after it left the walk would read `1/94` where `]` can
+    /// only reach 93.
+    #[test]
+    fn the_bar_numbers_the_whole_walk_in_both_shapes() {
+        // A name sort, with WARP inserted as the first stored row just as `group_order()` pins it.
+        // This models the maintainer's exact sequence: virtual Zapret, WARP, Default, other groups.
+        let mut state = state();
+        let warp = GroupSummary {
+            id: GroupId::new(),
+            name: "WARP".to_owned(),
+            kind: GroupKind::Manual,
+            revision: 0,
+            server_count: 3,
+            zapret_strategy_count: 0,
+            traffic_up_total: 0,
+            traffic_down_total: 0,
+            last_update_at_ms: None,
+            last_error: None,
+        };
+        let warp_id = warp.id;
+        state.groups.push(warp);
+        state.group_sort = GroupSort::NameAsc;
+        state.zapret.status = ZapretEngineStatus::Armed;
+
+        // `Zapret 1/6 · WARP 2/6 · Default 3/6`: one virtual entry plus five stored groups.
+        state.status.current_group_id = Some(warp_id);
+        assert_eq!(
+            state.current_group_number(),
+            Some(2),
+            "WARP follows virtual Zapret"
+        );
+        assert_eq!(state.group_count(), 6);
+        state.status.current_group_id = Some(state.groups[2].id);
+        assert_eq!(
+            state.current_group_number(),
+            Some(3),
+            "Default is the third walk entry"
+        );
+
+        // Without the tier the same walk loses exactly its virtual first entry:
+        // `WARP 1/5 · Default 2/5`.
+        state.zapret.status = ZapretEngineStatus::Idle;
+        state.status.current_group_id = Some(warp_id);
+        assert_eq!(state.current_group_number(), Some(1));
+        assert_eq!(state.group_count(), 5);
+        state.status.current_group_id = Some(state.groups[2].id);
+        assert_eq!(state.current_group_number(), Some(2));
     }
 }
 
@@ -3629,21 +3554,38 @@ mod group_view_tests {
     }
 }
 
-/// The `WARP` group's place in the navigation order, and the view that opens on it (`ADR-0104`).
+/// The `WARP` group's place in the navigation order, and the one thing that moves it: the hide
+/// (`ADR-0106`, `ADR-0112`).
 ///
-/// Gated with the feature the whole group is behind (`ADR-0084`): without it `warp_group_shown` can
-/// never be set, so every assertion here would be about an order that cannot occur.
+/// Gated with the feature the group's name test is behind (`ADR-0084`): without it `is_warp_group`
+/// answers `false` for every name, so `warp_hidden` cannot change the order and every assertion here
+/// would be about a state that cannot occur.
+///
+/// What these replaced is worth naming, because the reversal is the whole of `ADR-0112`: the module
+/// used to test `GroupRef::Warp` — a virtual entry the walk synthesised, whose presence followed the
+/// catalogue and whose *view* was a second table. There is no virtual entry now. The group is an
+/// ordinary `Manual` row named `WARP` that a filter drops while the session's own flag is set, so
+/// what has to be pinned is the filter and the inverses around it.
 #[cfg(all(test, feature = "warp"))]
 mod warp_group_tests {
     use super::*;
     use neko_domain::GroupKind;
 
-    fn with_groups(count: usize) -> UiState {
+    /// `count` groups, the `warp_at`-th of them named exactly what `ensure_group` creates.
+    ///
+    /// The name is written rather than the group being "the WARP one" by construction: the identity
+    /// the code uses is the name (`ADR-0100` decision 4), so a test that did not write it would be
+    /// testing a fixture rather than the rule.
+    fn with_groups(count: usize, warp_at: Option<usize>) -> UiState {
         let mut state = test_state();
         state.groups = (0..count)
             .map(|index| GroupSummary {
                 id: GroupId::new(),
-                name: format!("g{index}"),
+                name: if warp_at == Some(index) {
+                    neko_domain::warp::WARP_GROUP_NAME.to_owned()
+                } else {
+                    format!("g{index}")
+                },
                 kind: GroupKind::Manual,
                 revision: 0,
                 server_count: 0,
@@ -3658,222 +3600,243 @@ mod warp_group_tests {
         state
     }
 
-    /// A state whose raw tier is live, which is what puts the *first* virtual entry in the order.
+    /// A state whose raw tier is live, which is what puts the *virtual* entry in the order.
     fn live(mut state: UiState) -> UiState {
         state.zapret.status = ZapretEngineStatus::Running;
         state
     }
 
-    /// Install a catalogue and make its first row the active profile.
-    fn catalogue(state: &mut UiState, rows: &[(&str, &str)]) {
-        state.set_warp(test_warp_snapshot(rows));
-    }
-
-    /// The group is in the order exactly when `w` put it there.
-    fn shown(mut state: UiState) -> UiState {
-        state.warp_group_shown = true;
-        state
-    }
-
-    /// The order is `[Zapret?, Warp?] + groups`, and the two directions agree about it. The WARP
-    /// entry sits **second**, so that turning the raw tier off moves it by one rather than making it
-    /// jump a place — the property a reader notices first if the order is built the other way round.
-    #[test]
-    fn the_two_virtual_entries_precede_every_real_group() {
-        let state = shown(live(with_groups(3)));
-        assert_eq!(
-            state.group_count(),
-            5,
-            "two virtual entries plus three real"
-        );
-        assert_eq!(state.group_ref_at(0), Some(GroupRef::Zapret));
-        assert_eq!(state.group_ref_at(1), Some(GroupRef::Warp));
-        assert_eq!(state.group_ref_at(2), Some(GroupRef::Real(0)));
-        assert_eq!(state.group_ref_at(4), Some(GroupRef::Real(2)));
-        assert_eq!(state.group_ref_at(5), None, "past the end");
-        for position in 0..state.group_count() {
-            let reference = state.group_ref_at(position).expect("in range");
-            assert_eq!(
-                state.group_ref_position(reference),
-                Some(position),
-                "the two directions are inverses at {position}"
-            );
-        }
-    }
-
-    /// The WARP entry keeps its own position when the raw tier leaves the order: it moves from 1 to
-    /// 0, and every real group moves with it. This is the case that a hand-written offset gets wrong.
-    #[test]
-    fn the_warp_entry_survives_the_plane_going_down() {
-        let state = shown(with_groups(3));
-        assert!(!state.zapret_entry_present());
-        assert_eq!(state.group_count(), 4, "one virtual entry plus three real");
-        assert_eq!(state.group_ref_at(0), Some(GroupRef::Warp));
-        assert_eq!(state.group_ref_at(1), Some(GroupRef::Real(0)));
-        assert_eq!(state.group_ref_at(3), Some(GroupRef::Real(2)));
-        assert_eq!(state.group_ref_at(4), None);
-        for position in 0..state.group_count() {
-            let reference = state.group_ref_at(position).expect("in range");
-            assert_eq!(state.group_ref_position(reference), Some(position));
-        }
-    }
-
-    /// Hidden is the default, and it is what makes the group a thing `w` *reveals* rather than a
-    /// permanent row: with neither flag set the order is the server catalogue and nothing else. This
-    /// is the half of `ADR-0100` decision 1 that `ADR-0104` amends.
-    #[test]
-    fn a_group_that_was_never_shown_is_not_in_the_order() {
-        let state = with_groups(3);
-        assert!(!state.warp_entry_present());
-        assert_eq!(state.group_count(), 3);
-        assert_eq!(state.group_ref_at(0), Some(GroupRef::Real(0)));
-        assert_eq!(state.group_ref_at(3), None);
-        assert_eq!(
-            state.group_ref_position(GroupRef::Warp),
-            None,
-            "a hidden entry has no position, so a stale cursor cannot resolve to one"
-        );
-    }
-
-    /// `ADR-0106` from the order's side: a **catalogue** is what puts the entry in the walk order, and
-    /// the inverses hold for a group that arrived that way.
+    /// Every position in the walk resolves to an entry and back to the same position.
     ///
-    /// This is the property the `shown()` helper above cannot test, because it writes the very field
-    /// the derivation is supposed to write — it asserts the order functions, not the rule that feeds
-    /// them. What is checked here is the rule: the presence follows the content, in both directions,
-    /// and the order closes up behind it when the last profile goes.
-    #[test]
-    fn a_catalogue_is_what_puts_the_entry_in_the_order() {
-        let mut state = live(with_groups(3));
-        assert!(!state.warp_entry_present(), "no profiles yet");
-
-        catalogue(&mut state, &[("a", "one")]);
-        assert!(state.reconcile_warp_presence());
-        assert!(state.warp_entry_present(), "the catalogue put it there");
-        assert_eq!(
-            state.group_count(),
-            5,
-            "two virtual entries plus three real"
-        );
+    /// Called after every mutation rather than written into one test, because it is the property the
+    /// filter is most likely to break: dropping a row from the middle of the order is exactly the
+    /// change that makes a hand-written offset disagree with itself.
+    fn inverses_hold(state: &UiState) {
         for position in 0..state.group_count() {
-            let reference = state.group_ref_at(position).expect("in range");
+            let reference = state
+                .group_ref_at(position)
+                .unwrap_or_else(|| panic!("position {position} is in range but has no entry"));
             assert_eq!(
                 state.group_ref_position(reference),
                 Some(position),
-                "the two directions are inverses at {position}"
+                "the two directions disagree at {position}"
             );
         }
+    }
 
-        catalogue(&mut state, &[]);
-        assert!(state.reconcile_warp_presence());
-        assert!(
-            !state.warp_entry_present(),
-            "and the last profile took it away"
+    /// The `WARP` group is pinned to the **front of the stored half** (`ADR-0113`): it sits beside the
+    /// virtual `Zapret` entry and ahead of `Default`, whatever its index in the catalogue is and
+    /// whatever the sort says. This is the third pass's own requirement — "рядом с zapret группой в
+    /// начале списка всех групп" — and it is a *position*, not a fourth difference of the node: the
+    /// contents are ordinary rows and nothing in this file looks at them.
+    ///
+    /// `with_groups(3, Some(1))` puts the WARP row in the **middle** of the catalogue on purpose: an
+    /// implementation that happened to return the database order would pass a test that put it first.
+    #[test]
+    fn the_warp_group_is_pinned_to_the_front_of_the_walk() {
+        let state = with_groups(3, Some(1));
+        assert_eq!(
+            state.group_count(),
+            3,
+            "three real groups, no virtual entry"
         );
-        assert_eq!(state.group_count(), 4, "zapret plus three real");
+        assert_eq!(
+            state.group_ref_at(0),
+            Some(GroupRef::Real(1)),
+            "the WARP group is the first row of the walk, not its catalogue index"
+        );
+        assert_eq!(state.group_ref_at(1), Some(GroupRef::Real(0)));
+        assert_eq!(state.group_ref_at(2), Some(GroupRef::Real(2)));
+        assert_eq!(state.group_ref_at(3), None, "past the end");
+        inverses_hold(&state);
+    }
+
+    /// The pin is not a sort, so `Original` — the order until the user asks for something else — keeps
+    /// it. This is the test that fails if the pin is moved inside the `is_sorted()` branch, which is
+    /// the natural-looking place for it and the wrong one: the default state of the interface is
+    /// exactly the state a pin inside that branch would not apply to.
+    #[test]
+    fn the_pin_survives_the_unsorted_order() {
+        let state = with_groups(3, Some(2));
+        assert_eq!(
+            state.group_sort,
+            GroupSort::Original,
+            "the fixture must be in the state this test is about"
+        );
+        assert_eq!(state.group_ref_at(0), Some(GroupRef::Real(2)));
+    }
+
+    /// The hide is a filter on the walk: the row leaves the order and everything after it moves up
+    /// by one, which is the case a renderer-side filter would get wrong for the arrow keys.
+    #[test]
+    fn hiding_the_warp_group_closes_the_order_behind_it() {
+        let mut state = with_groups(3, Some(1));
+        state.set_warp_hidden(true);
+
+        assert_eq!(state.group_count(), 2, "the hidden group left the walk");
+        assert_eq!(state.group_ref_at(0), Some(GroupRef::Real(0)));
+        assert_eq!(
+            state.group_ref_at(1),
+            Some(GroupRef::Real(2)),
+            "the group after the hidden one took its place"
+        );
+        assert_eq!(state.group_ref_at(2), None);
+        inverses_hold(&state);
+    }
+
+    /// A hidden group has no position, so a stale reference cannot resolve to a row the bar does not
+    /// list — the same guard the `Zapret` entry has for a plane that went down.
+    #[test]
+    fn a_hidden_group_has_no_position() {
+        let mut state = with_groups(3, Some(1));
+        assert_eq!(
+            state.group_ref_position(GroupRef::Real(1)),
+            Some(0),
+            "pinned to the front of the walk"
+        );
+        state.set_warp_hidden(true);
+        assert_eq!(
+            state.group_ref_position(GroupRef::Real(1)),
+            None,
+            "the walk does not hold it, so it has no place in it"
+        );
+        assert_eq!(
+            state.group_ref_position(GroupRef::Real(2)),
+            Some(1),
+            "and the row that moved up answers with its new position"
+        );
+    }
+
+    /// `w` again is the way back, and the order is the one it was: the filter is a `bool`, not a
+    /// deletion, so nothing about the group has to be rebuilt.
+    #[test]
+    fn showing_it_again_puts_it_back_where_it_was() {
+        let mut state = with_groups(3, Some(1));
+        state.set_warp_hidden(true);
+        state.set_warp_hidden(false);
+        assert_eq!(state.group_count(), 3);
+        assert_eq!(state.group_ref_at(0), Some(GroupRef::Real(1)));
+        assert_eq!(state.group_ref_position(GroupRef::Real(1)), Some(0));
+        inverses_hold(&state);
+    }
+
+    /// A hide is the **session's** own (`ADR-0106`), so the backend re-reading the catalogue must not
+    /// undo it. This is the test that would fail if the presence were derived from the snapshot again,
+    /// which is the defect `ADR-0112` removed rather than the one it introduced.
+    #[test]
+    fn the_hide_survives_a_catalogue_refresh() {
+        let mut state = with_groups(3, Some(1));
+        state.set_warp(test_warp_snapshot(&[("a", "one")]));
+        state.set_warp_hidden(true);
+
+        state.set_warp(test_warp_snapshot(&[("a", "one"), ("b", "two")]));
+        assert!(state.warp_hidden, "a refresh is not a reason to reappear");
+        assert_eq!(state.group_count(), 2);
+    }
+
+    /// Standing on a group the walk does not hold leaves the bar with no current entry rather than
+    /// pointing at whatever row happens to share the index.
+    ///
+    /// This is the state `w` steps out of in the same keypress (`hide_warp_group` reads the position
+    /// *before* it moves the flag, because afterwards the same index names a different group), and it
+    /// is reachable anyway — a profile removal, a group delete from another window, a bootstrap that
+    /// arrives with the flag already set. The guard is what makes all of those harmless.
+    #[test]
+    fn standing_on_a_hidden_group_leaves_the_bar_without_a_current_entry() {
+        let mut state = with_groups(3, Some(1));
+        state.status.current_group_id = Some(state.groups[1].id);
+        assert_eq!(state.current_group_ref(), Some(GroupRef::Real(1)));
+
+        state.set_warp_hidden(true);
+        assert_eq!(
+            state.current_group_ref(),
+            None,
+            "the current group is not in the walk"
+        );
+        assert_eq!(state.current_group_position(), None);
+    }
+
+    /// The virtual `Zapret` entry still offsets the stored half, with a hidden group in between: the
+    /// two rules compose, and this is the arithmetic that composes them.
+    #[test]
+    fn the_zapret_entry_still_offsets_the_stored_half() {
+        let mut state = live(with_groups(3, Some(1)));
+        assert_eq!(state.group_count(), 4, "one virtual entry plus three real");
+        assert_eq!(state.group_ref_at(0), Some(GroupRef::Zapret));
+        assert_eq!(
+            state.group_ref_at(1),
+            Some(GroupRef::Real(1)),
+            "the WARP group is the first stored row, right after the virtual entry"
+        );
+        assert_eq!(state.group_ref_at(3), Some(GroupRef::Real(2)));
+        inverses_hold(&state);
+
+        state.set_warp_hidden(true);
+        assert_eq!(state.group_count(), 3, "zapret plus the two visible");
         assert_eq!(state.group_ref_at(0), Some(GroupRef::Zapret));
         assert_eq!(state.group_ref_at(1), Some(GroupRef::Real(0)));
+        assert_eq!(state.group_ref_at(2), Some(GroupRef::Real(2)));
+        assert_eq!(state.group_ref_position(GroupRef::Real(1)), None);
+        inverses_hold(&state);
     }
 
-    /// `current_group_ref` reports the view *before* the persisted group, which is what lets the
-    /// group bar and `[`/`]` agree about where the user is without an API call.
+    /// Hiding is the `WARP` group's own privilege: a flag set on a catalogue with no such group
+    /// changes nothing, which is what keeps the feature from being a general "hide a group" the
+    /// interface does not offer (`ADR-0112` decision 3).
     #[test]
-    fn the_current_entry_reports_the_view_before_the_persisted_group() {
-        let mut state = shown(with_groups(2));
-        assert_eq!(
-            state.current_group_ref(),
-            Some(GroupRef::Real(0)),
-            "the view is closed, so the persisted group is what is current"
-        );
-        state.warp_view = true;
-        assert_eq!(state.current_group_ref(), Some(GroupRef::Warp));
-        state.warp_view = false;
-        assert_eq!(
-            state.current_group_ref(),
-            Some(GroupRef::Real(0)),
-            "closing the view restores the persisted group with no round trip"
-        );
+    fn a_group_that_is_not_warp_is_never_filtered() {
+        let mut state = with_groups(3, None);
+        state.set_warp_hidden(true);
+        assert_eq!(state.group_count(), 3);
+        assert_eq!(state.group_ref_at(1), Some(GroupRef::Real(1)));
+        inverses_hold(&state);
     }
 
-    /// The view cannot outlive the group it is a view of. This is the invariant `w`'s toggle relies
-    /// on: `set_warp_view(false)` clears both flags, and the reconcile is the belt to that braces —
-    /// it is what keeps a future caller that clears only one of them from drawing a table under a
-    /// header the bar no longer lists.
+    /// The name is the identity, and it is exact: a user's own group called `WARP 2` or `warp` is not
+    /// the subsystem's group and must not be filtered, hidden or given a tunnel modal.
     #[test]
-    fn the_view_is_closed_when_the_group_is_hidden() {
-        let mut state = shown(with_groups(2));
-        state.warp_view = true;
-        state.warp_group_shown = false;
-        assert!(state.reconcile_warp_view(), "it changed something");
-        assert!(!state.warp_view, "so the server table comes back");
+    fn the_name_test_is_exact() {
+        assert!(is_warp_group(neko_domain::warp::WARP_GROUP_NAME));
+        assert!(!is_warp_group("warp"), "case matters");
+        assert!(!is_warp_group("WARP 2"));
+        assert!(!is_warp_group(" WARP"));
+        assert!(!is_warp_group(""));
+    }
+
+    /// `in_warp_group` reads the **selection**, not the snapshot: it is true exactly when the group
+    /// the table is showing is the one the name test names, and the `Zapret` view is not a group.
+    #[test]
+    fn in_warp_group_reads_the_selection() {
+        let mut state = with_groups(2, Some(1));
         assert!(
-            !state.reconcile_warp_view(),
-            "and a second call is a no-op, so the caller does not repaint forever"
+            !state.in_warp_group(),
+            "the first group is not the WARP one"
         );
+        state.status.current_group_id = Some(state.groups[1].id);
+        assert!(state.in_warp_group());
+
+        // The `Zapret` view draws a different table, so the group behind it is not what the keys act
+        // on — and `a`/`p` must not be routed to WARP while a strategy row is under the cursor.
+        state.zapret_view = true;
+        assert!(!state.in_warp_group());
     }
 
-    /// The cursor is an **id**, so a profile removed elsewhere leaves it pointing at nothing. The
-    /// reconcile re-places it — and leaves it alone when it is still valid, which is the half that
-    /// keeps a repaint from silently moving the user's cursor.
+    /// The header control's three states are the session's flag and the tunnel's phase, and nothing
+    /// else: there is no "no catalogue" state any more, because a group with no profiles is a group
+    /// with an empty table rather than a group that is absent (`ADR-0112`).
     #[test]
-    fn a_stale_cursor_is_re_placed_and_a_live_one_is_left_alone() {
-        let mut state = shown(with_groups(2));
-        catalogue(&mut state, &[("a", "WARP (WireGuard)"), ("b", "imported")]);
-        state.warp_cursor = Some("a".to_owned());
-        assert!(
-            !state.reconcile_warp_cursor(),
-            "the cursor names a profile that is there, so nothing moved"
-        );
-        assert_eq!(state.warp_cursor.as_deref(), Some("a"));
-
-        // The profile went away — the CLI, another TUI, or the `d` key's own confirmation. Note that
-        // `active_profile_id` still names it, which is the case that makes the "prefer the active
-        // profile" rule need its own check: without it the cursor would be re-placed straight back
-        // onto the id that just vanished.
-        state.warp.profiles.retain(|profile| profile.id != "a");
-        assert!(state.reconcile_warp_cursor());
-        assert_eq!(
-            state.warp_cursor.as_deref(),
-            Some("b"),
-            "it falls back to the first row that is left, not to the stale active id"
-        );
-    }
-
-    /// Placing the cursor prefers the **active** profile, because that is the row `Enter` acts on and
-    /// the one a reader opens the group looking for. With nothing chosen it falls back to the first
-    /// row, so that `Enter` works on a group that has never had a profile selected.
-    #[test]
-    fn the_cursor_prefers_the_active_profile_and_falls_back_to_the_first() {
-        let mut state = shown(with_groups(2));
-        catalogue(&mut state, &[("a", "one"), ("b", "two")]);
-        state.warp.active_profile_id = Some("b".to_owned());
-        state.place_warp_cursor();
-        assert_eq!(state.warp_cursor.as_deref(), Some("b"));
-
-        state.warp.active_profile_id = None;
-        state.warp_cursor = None;
-        state.place_warp_cursor();
-        assert_eq!(
-            state.warp_cursor.as_deref(),
-            Some("a"),
-            "no choice made yet, so the first row is the one Enter acts on"
-        );
-    }
-
-    /// The header control has three states and the group's presence picks two of them: hidden when
-    /// `w` has never revealed it, `Shown` while the group is there and the tunnel is down, `Up` while
-    /// it is carrying traffic. A control that lit up on a hidden group would be a lie about a row the
-    /// bar does not list.
-    #[test]
-    fn the_header_control_tracks_the_group_and_the_tunnel() {
-        let mut state = with_groups(2);
-        catalogue(&mut state, &[("a", "one")]);
-        assert_eq!(state.warp_control(), WarpControl::Hidden);
-
-        state.warp_group_shown = true;
+    fn the_header_control_tracks_the_hide_and_the_tunnel() {
+        let mut state = with_groups(2, Some(1));
         assert_eq!(state.warp_control(), WarpControl::Shown);
 
         state.warp.phase = neko_domain::warp::WarpPhase::Up;
         assert_eq!(state.warp_control(), WarpControl::Up);
+
+        state.set_warp_hidden(true);
+        assert_eq!(
+            state.warp_control(),
+            WarpControl::Hidden,
+            "a hide outranks a live tunnel: the control describes the group's place in the bar"
+        );
     }
 }

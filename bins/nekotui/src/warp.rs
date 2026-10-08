@@ -26,6 +26,7 @@
 use anyhow::Result;
 use clap::Subcommand;
 use neko_api::Client;
+use neko_api::wire::WarpEnsureResponse;
 use neko_control::warp::{PrimarySwitch, WarpEngineContext};
 use neko_control::{WarpDoctor, WarpEngineHandle, WarpService};
 use neko_domain::warp::{WarpProfileSummary, WarpTunnelKind};
@@ -60,19 +61,40 @@ pub(crate) enum WarpAction {
         #[arg(long, value_name = "URL")]
         via: Option<String>,
     },
-    /// Bring the tunnel up and make it the Primary. **Needs a running runtime owner** (`nekotuid`).
+    /// Bring one node's tunnel up and make it the Primary. **Needs a running runtime owner**
+    /// (`nekotuid`).
     Up {
         /// Force one transport (`h3` or `h2`) instead of the ordered walk.
         #[arg(long)]
         variant: Option<String>,
+        /// The profile to start. Omit for the active one (`ADR-0112`).
+        #[arg(long, value_name = "ID")]
+        profile: Option<String>,
     },
-    /// Take the tunnel down, returning the previous Primary first. **Needs a running runtime owner.**
+    /// Take every sidecar down, returning the previous Primary first. **Needs a running runtime
+    /// owner.**
     Down,
     /// The `w` key: `Up` if the phase is not `Up`, `Down` otherwise. **Needs a running runtime owner.**
     Toggle,
     /// Probe every variant and print the per-variant table. Works with or without a runtime.
     Test {
         /// Print the reports as JSON.
+        #[arg(long)]
+        json: bool,
+        /// The profile to sweep. Omit for the active one (`ADR-0112`).
+        #[arg(long, value_name = "ID")]
+        profile: Option<String>,
+    },
+    /// Bring a profile's `servers` row to its contract, so the node appears in the WARP group
+    /// (`ADR-0112`). Idempotent, and it starts nothing.
+    Ensure {
+        /// The profile to ensure. Omit for the active one, or pass `--all` for every profile.
+        #[arg(long, value_name = "ID")]
+        profile: Option<String>,
+        /// Ensure every profile's row.
+        #[arg(long)]
+        all: bool,
+        /// Print the answer as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -198,16 +220,25 @@ async fn run_remote(client: Client, action: WarpAction) -> Result<()> {
             print_setup(&setup.device_id, &setup.account_file, setup.via.as_deref());
             Ok(())
         }
-        WarpAction::Up { variant } => {
+        WarpAction::Up { variant, profile } => {
             let snapshot = client
-                .warp_up(variant.as_deref())
+                .warp_up(profile.as_deref(), variant.as_deref())
                 .await
                 .map_err(anyhow::Error::msg)?;
             print_snapshot(&snapshot, false)
         }
         WarpAction::Down => print_snapshot(&client.warp_down().await?, false),
         WarpAction::Toggle => print_snapshot(&client.warp_toggle().await?, false),
-        WarpAction::Test { json } => print_reports(&client.warp_test().await?, json),
+        WarpAction::Test { json, profile } => {
+            print_reports(&client.warp_test(profile.as_deref()).await?, json)
+        }
+        WarpAction::Ensure { profile, all, json } => {
+            let ensured = client
+                .warp_ensure(profile.as_deref(), all)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            print_ensured(&ensured, json)
+        }
         WarpAction::Doctor { json } => print_doctor(&client.warp_doctor().await?, json),
         WarpAction::Forget { yes } => {
             confirm_forget(yes)?;
@@ -265,8 +296,36 @@ async fn run_local(
             print_setup(&setup.device_id, &setup.account_file, setup.via.as_deref());
             Ok(())
         }
-        WarpAction::Test { json } => {
-            print_reports(&service.test().await.map_err(anyhow::Error::msg)?, json)
+        WarpAction::Test { json, profile } => print_reports(
+            &service
+                .test(profile.as_deref())
+                .await
+                .map_err(anyhow::Error::msg)?,
+            json,
+        ),
+        WarpAction::Ensure { profile, all, json } => {
+            // `ensure` writes the catalogue and starts nothing, so it is one of the operations that
+            // works without a runtime owner — and it is the one a script uses to make a node visible
+            // in the group before anything connects to it.
+            let ensured = if all {
+                let count = service.ensure_rows().await.map_err(anyhow::Error::msg)?;
+                WarpEnsureResponse {
+                    ensured: count,
+                    ..WarpEnsureResponse::default()
+                }
+            } else {
+                let one = service
+                    .ensure(profile.as_deref())
+                    .await
+                    .map_err(anyhow::Error::msg)?;
+                WarpEnsureResponse {
+                    server_id: Some(one.server_id),
+                    slot: Some(one.slot),
+                    port: Some(one.port),
+                    ensured: 1,
+                }
+            };
+            print_ensured(&ensured, json)
         }
         WarpAction::Doctor { json } => print_doctor(&service.doctor().await, json),
         WarpAction::Forget { yes } => {
@@ -619,6 +678,30 @@ fn print_reports(reports: &[neko_domain::warp::WarpProbeReport], json: bool) -> 
                 .as_deref()
                 .map_or_else(String::new, |d| format!(" — {d}"))
         );
+    }
+    Ok(())
+}
+
+fn print_ensured(ensured: &WarpEnsureResponse, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(ensured)?);
+        return Ok(());
+    }
+    println!("warp ensure");
+    match (ensured.server_id, ensured.slot, ensured.port) {
+        // The one-profile case. The row is the node's identity and the port is where its sidecar
+        // publishes, so both are printed: a row with the wrong port is a node that dials nothing.
+        (Some(server_id), Some(slot), Some(port)) => {
+            println!("  server:      {server_id}");
+            println!("  slot:        {slot}");
+            println!("  port:        {port}");
+        }
+        // The `--all` case: sixteen rows have sixteen ids, and naming one of them would be a report
+        // the reader could only misread.
+        _ => println!(
+            "  rows:        {} profile(s) now have a row",
+            ensured.ensured
+        ),
     }
     Ok(())
 }

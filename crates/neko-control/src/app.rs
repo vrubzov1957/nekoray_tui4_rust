@@ -16,15 +16,15 @@ use crate::{
 };
 use futures_util::{StreamExt, stream};
 use neko_domain::{
-    BackendMode, BootstrapSnapshot, CatalogReason, CatalogSnapshot, ConfigImportResult,
-    DesiredRuntime, DiagnosticsSnapshot, DnsSnapshot, ErrorCode, Event, GroupId, GroupKind,
-    GroupSummary, ImportWarning, InfoSnapshot, InstanceId, OperationId, OperationKind,
-    OperationSnapshot, Profile, ProfileId, ProfileMode, PublicError, RuleAction,
+    AppliedConnection, BackendMode, BootstrapSnapshot, CatalogReason, CatalogSnapshot,
+    ConfigImportResult, DesiredRuntime, DiagnosticsSnapshot, DnsSnapshot, ErrorCode, Event,
+    GroupId, GroupKind, GroupSummary, ImportWarning, InfoSnapshot, InstanceId, OperationId,
+    OperationKind, OperationSnapshot, Profile, ProfileId, ProfileMode, PublicError, RuleAction,
     RuntimeCompatibility, RuntimeConnection, RuntimeFlowSummary, RuntimeSlot, RuntimeSnapshot,
-    RuntimeStatus, ServerDetails, ServerId, ServerPatch, ServiceAction, ServiceSnapshot,
-    SourceKind, SourceMeta, SplitRule, StatusSnapshot, SystemProxySnapshot, SystemProxyStatus,
-    TestOrder, TestProgressSummary, TestStatus, TrafficPoint, TrafficScope, ZapretEngineSnapshot,
-    ZapretStrategyId, ZapretStrategySummary,
+    RuntimeStatus, ServerDetails, ServerId, ServerPatch, ServerSpec, ServiceAction,
+    ServiceSnapshot, SourceKind, SourceMeta, SplitRule, StatusSnapshot, SystemProxySnapshot,
+    SystemProxyStatus, TestOrder, TestProgressSummary, TestStatus, TrafficPoint, TrafficScope,
+    ZapretEngineSnapshot, ZapretStrategyId, ZapretStrategySummary,
 };
 use neko_import::{preview_text, source::SourceLimits};
 use neko_platform::{AppConfig, AppPaths, NativeSystemProxy, ProxySnapshot, SystemProxyBackend};
@@ -38,8 +38,8 @@ use neko_store::{DbHandle, StoredServer, SystemProxyPersistedState};
 // the bottom of this file come and go together.
 #[cfg(feature = "warp")]
 use crate::warp::{
-    BoxFuture as WarpBoxFuture, PrimarySwitch, WarpDoctor, WarpEngineContext, WarpEngineHandle,
-    WarpProfileAdded, WarpService, WarpSetup,
+    BoxFuture as WarpBoxFuture, PrimarySwitch, TunnelEngine as WarpTunnelEngine, WarpDoctor,
+    WarpEngineContext, WarpEngineHandle, WarpEnsured, WarpProfileAdded, WarpService, WarpSetup,
 };
 #[cfg(feature = "warp")]
 use neko_domain::warp::{WarpProbeReport, WarpProfileSummary, WarpSnapshot, WarpTunnelKind};
@@ -1513,6 +1513,11 @@ impl AppService {
     ) -> Result<RuntimeSnapshot, PublicError> {
         let profile = self.active_profile().await?;
         let server = self.load_compatible_server(server_id).await?;
+        // `ADR-0112`: a WARP row's peer is a local sidecar this product owns, so the sidecar has to be
+        // running before the runtime can dial the row. One call, one place — which is why the TUI's
+        // key paths contain no mention of WARP at all.
+        #[cfg(feature = "warp")]
+        self.ensure_warp_sidecar(server_id).await?;
         let current = self.inner.runtime.snapshot();
         let conns = current
             .desired
@@ -1584,6 +1589,10 @@ impl AppService {
     ) -> Result<RuntimeSnapshot, PublicError> {
         let profile = self.active_profile().await?;
         let server = self.load_compatible_server(server_id).await?;
+        // The same prerequisite as `connect_primary`'s, for the same reason: an AUX listener dials the
+        // row, and a WARP row's peer is a local process this product owns.
+        #[cfg(feature = "warp")]
+        self.ensure_warp_sidecar(server_id).await?;
         let current = self.inner.runtime.snapshot();
         let mut conns = current
             .desired
@@ -1592,6 +1601,11 @@ impl AppService {
         let has_primary = conns.iter().any(|c| c.primary);
         let primary_port = conns.iter().find(|c| c.primary).and_then(|c| c.socks_port);
         if let Some(target) = pinned_port {
+            // Snapshot this before removing any occupant below. A port already assigned to one of our
+            // RuntimeConnections is known to be ours; only an otherwise-busy port needs the separate
+            // Zapret-container lookup.
+            let runtime_owns_target =
+                runtime_owns_applied_port(&current.applied.connections, target);
             if primary_port == Some(target) {
                 return Err(PublicError::new(
                     ErrorCode::InvalidArgument,
@@ -1614,11 +1628,16 @@ impl AppService {
                 if let Some(pos) = conns.iter().position(|c| c.socks_port == Some(target)) {
                     conns.remove(pos);
                 }
-                // The slot has two possible occupants and only one of them was ever released here.
-                // A *connection* on the port is removed by the line above; a **zapret exit** publishing
-                // on it is this product's own container, and it is released here so that "put this
-                // server on slot n" means the same thing whichever writer holds the slot.
-                self.release_aux_exit(target).await?;
+                // The slot has two possible owners: an ordinary runtime connection, and a Zapret
+                // container exit. The runtime owner was detected before the removals above, so do
+                // not ask the container subsystem about a port we already know is ours — WARP's
+                // active nodes make this the common case, and a raw-tier CLI must not stand between
+                // an ordinary pinned-AUX key and its plan. Only a busy port outside our runtime set
+                // needs the container lookup; this preserves displacement of a Zapret exit and its
+                // refusal to move an in-flight probe.
+                if !runtime_owns_target {
+                    self.release_aux_exit(target).await?;
+                }
                 conns.push(RuntimeConnection {
                     group_id: server.summary.group_id,
                     server_id,
@@ -1691,14 +1710,40 @@ impl AppService {
     /// # Errors
     ///
     /// [`ErrorCode::Conflict`] when the holder is a running probe, and whatever
-    /// [`ZapretService::exit_status`] or [`ZapretService::exit_down`] report. A port held by a
-    /// **foreign** process is not an error here: nothing of ours is on it, and the plan's own port
-    /// validation is what names that case.
+    /// [`ZapretService::exit_down`] reports. Two things are deliberately **not** errors: a port held
+    /// by a **foreign** process (nothing of ours is on it, and the plan's own port validation is what
+    /// names that case) and one the **container layer cannot be asked about** — which is the state a
+    /// machine without the raw tier is permanently in, and cannot be allowed to swallow a keystroke
+    /// whose question has nothing to do with the raw tier.
     async fn release_aux_exit(&self, port: u16) -> Result<(), PublicError> {
         if ports::is_free(port) {
             return Ok(());
         }
-        let status = self.zapret_service()?.exit_status().await?;
+        // The container layer is asked **best-effort**, and the failure has to be swallowed rather
+        // than propagated. A bind probe cannot tell this product's own SOCKS listener from a foreign
+        // process, so the ordinary case reaches this line: the `WARP` group is the one a user keeps
+        // live, so its slots are busy with this product's own listeners and every `shift+<n>` there
+        // asked the raw tier's daemon — a *different* subsystem, with its own CLI and its own
+        // timeout — which exit holds a port nothing of the raw tier owns. When that daemon is not
+        // answering, "is a zapret exit on this port?" has no answer, and the honest reading is
+        // "nothing of ours could be named", which is exactly the branch the `find` below takes: the
+        // plan's own port validation names a genuinely foreign holder.
+        //
+        // The one refusal that survives is the running **probe** (the next block), because that one
+        // is not a failure to ask — it is an answer, and moving a measurement in flight is the thing
+        // `ADR-0047` forbids.
+        let status = match self.zapret_service()?.exit_status().await {
+            Ok(status) => status,
+            Err(error) => {
+                tracing::warn!(
+                    target: "runtime",
+                    port,
+                    error = %error.message,
+                    "the raw tier could not be asked which exit holds this AUX slot; assuming none"
+                );
+                return Ok(());
+            }
+        };
         let Some(row) = status
             .exits
             .iter()
@@ -2367,6 +2412,26 @@ impl AppService {
         }
         self.patch_latency_result(row.id, TestStatus::Running, None)
             .await;
+        // The node's sidecar has to be running before the plan that measures it can dial it
+        // (`ADR-0113`). This is the prerequisite the second pass was missing on the test paths, and
+        // its absence is exactly what the maintainer saw: a latency of 1 ms against loopback and a
+        // speed test that could never pass, because the SOCKS port had nothing behind it.
+        #[cfg(feature = "warp")]
+        if let Err(error) = self.ensure_sidecar_for(&stored.spec).await {
+            self.inner
+                .events
+                .log(
+                    "debug",
+                    format!(
+                        "the WARP sidecar for {} did not start: {}",
+                        row.id, error.message
+                    ),
+                )
+                .await;
+            self.patch_latency_result(row.id, TestStatus::Error, None)
+                .await;
+            return Some(TestStatus::Error);
+        }
         let result = self
             .inner
             .runtime
@@ -2867,6 +2932,25 @@ impl AppService {
         }
         self.patch_speed_result(server_id, TestStatus::Running, None, None, None, None, None)
             .await?;
+        // The same prerequisite as the latency path's, for the same reason and with the same history:
+        // a speed test against a WARP node measures the **tunnel**, so the sidecar has to be up before
+        // the measuring plan is compiled (`ADR-0113`).
+        #[cfg(feature = "warp")]
+        if let Err(error) = self.ensure_sidecar_for(&stored.spec).await {
+            self.inner
+                .events
+                .log(
+                    "debug",
+                    format!(
+                        "the WARP sidecar for {server_id} did not start: {}",
+                        error.message
+                    ),
+                )
+                .await;
+            self.patch_speed_result(server_id, TestStatus::Error, None, None, None, None, None)
+                .await?;
+            return Ok(Some(TestStatus::Error));
+        }
         let result = self
             .inner
             .runtime
@@ -4178,6 +4262,70 @@ impl AppService {
         self.warp_service().status()
     }
 
+    /// Bring the sidecar a **node** is built by up, if it is built by one.
+    ///
+    /// The pivot's **transparent prerequisite** (`ADR-0112`/`ADR-0113`, handbook §7.3): a `WGx`/`Mu`
+    /// node's peer is a local sidecar this product owns, so reaching that node means making sure the
+    /// sidecar is running. Doing it here rather than in the interface is what lets the WARP group be an
+    /// ordinary group: `Enter`, `+`, `shift+<n>` and `l`/`s` need no WARP branch anywhere, because the
+    /// only thing they call is this, `connect_primary` or `toggle_aux`.
+    ///
+    /// # It takes a **spec**, not a row id, and that is the fix of the third pass
+    ///
+    /// The second pass resolved the profile from the `warp_profiles.server_id` column and was called
+    /// only from the two connect paths — so the testers dialled a loopback SOCKS port with nothing
+    /// behind it and measured a closed socket (the maintainer's "speed tests do not work because the
+    /// tunnel does not work and is not tested"). The spec is the authoritative statement of "this node
+    /// is built by that profile": it is written when the row is created, it survives the column not
+    /// having been written yet, and it is what every data path already has in hand.
+    ///
+    /// A no-op for every ordinary row: `ServerSpec::warp_node` answers `None` and nothing is read,
+    /// started or waited for. That is the whole cost of the hook on a VLESS connect.
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`WarpService::ensure`] and [`WarpEngineHandle::up`] report — including
+    /// [`ErrorCode::WarpEngineUnavailable`] when the profile's engine is not installed, which is the
+    /// answer a connect to a `WGx`/`Mu` node on a machine without `xray` or `usque` should give.
+    #[cfg(feature = "warp")]
+    async fn ensure_sidecar_for(&self, spec: &ServerSpec) -> Result<(), PublicError> {
+        let Some(node) = spec.warp_node() else {
+            return Ok(());
+        };
+        let service = self.warp_service();
+        let ensured = service.ensure(Some(&node.profile_id)).await?;
+        self.inner
+            .warp
+            .up(&node.profile_id, ensured.port, None)
+            .await
+            .map_err(|error| {
+                // The profile is named here rather than in the engine's message: the user acted on a
+                // node, and "which node failed" is the first thing they need to know.
+                error.detail(format!(
+                    "the WARP node {} could not be started; the node was not reached",
+                    node.profile_id
+                ))
+            })
+    }
+
+    /// The same prerequisite, asked by row id — the shape the two connect paths have in hand.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::ensure_sidecar_for`], plus [`ErrorCode::NotFound`] when the row has vanished between
+    /// the caller's compatibility check and this read.
+    #[cfg(feature = "warp")]
+    async fn ensure_warp_sidecar(&self, server_id: ServerId) -> Result<(), PublicError> {
+        let spec = self
+            .inner
+            .db
+            .get_server(server_id)
+            .await?
+            .map(|stored| stored.spec)
+            .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "server not found"))?;
+        self.ensure_sidecar_for(&spec).await
+    }
+
     /// Register a device and write `account.json` (handbook §11.2 `setup`).
     ///
     /// # Errors
@@ -4189,17 +4337,85 @@ impl AppService {
         self.warp_service().setup(via).await
     }
 
-    /// Bring the tunnel up and make sure the SOCKS row exists (handbook §11.2 `up`).
+    /// Bring one profile's tunnel up, creating its row first (handbook §11.2 `up`).
+    ///
+    /// `profile` is `None` for the active profile, which is what the CLI's bare `warp up` means.
     ///
     /// # Errors
     ///
     /// [`ErrorCode::WarpNotRegistered`], [`ErrorCode::WarpTosRequired`] and
     /// [`ErrorCode::WarpEngineUnavailable`] in that order, each before anything is created; plus
     /// [`ErrorCode::WarpUnreachable`] when no variant tunnelled, [`ErrorCode::PortBusy`] when the
-    /// computed WARP port is taken, and [`ErrorCode::RuntimeOwnedElsewhere`] when another runtime
-    /// owns the sidecar.
-    pub async fn warp_up(&self, variant: Option<&str>) -> Result<WarpSnapshot, PublicError> {
-        self.warp_service().up(variant).await
+    /// profile's computed port is taken, [`ErrorCode::ConnectionLimit`] when every WARP slot is used,
+    /// and [`ErrorCode::RuntimeOwnedElsewhere`] when another runtime owns the sidecar.
+    pub async fn warp_up(
+        &self,
+        profile: Option<&str>,
+        variant: Option<&str>,
+    ) -> Result<WarpSnapshot, PublicError> {
+        self.warp_service().up(profile, variant).await
+    }
+
+    /// Bring one profile's `servers` row to its contract, and answer it (`ADR-0112`).
+    ///
+    /// The pivot's own operation: a WARP profile is an ordinary node, and this is what gives it an
+    /// ordinary row in an ordinary group. Idempotent, so it is safe on every connect.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::WarpNotRegistered`] when the machine has no profile,
+    /// [`ErrorCode::WarpProfileNotFound`] for an id that is not in the catalogue, and
+    /// [`ErrorCode::ConnectionLimit`] when all sixteen slots are taken.
+    pub async fn warp_ensure(&self, profile: Option<&str>) -> Result<WarpEnsured, PublicError> {
+        let ensured = self.warp_service().ensure(profile).await?;
+        self.reload_warp_group().await;
+        Ok(ensured)
+    }
+
+    /// Ensure the row of every profile, and answer how many now have one (`ADR-0112`).
+    ///
+    /// # Errors
+    ///
+    /// Whatever the first failing profile reports.
+    pub async fn warp_ensure_rows(&self) -> Result<usize, PublicError> {
+        let ensured = self.warp_service().ensure_rows().await?;
+        self.reload_warp_group().await;
+        Ok(ensured)
+    }
+
+    /// Re-read the `WARP` group's catalogue after a row write, and tell the interface.
+    ///
+    /// # Why this is here and not in `WarpService`
+    ///
+    /// `ensure` writes a `servers` row straight through `neko-store`, and what the interface reads is
+    /// the service's **catalogue cache** — a cache [`Self::catalog`] only refills when the *active*
+    /// group changes or when a mutating operation asks for it. A WARP row write is neither. So the
+    /// node the `a` modal had just created stayed out of the table until the user switched groups and
+    /// back: `catalog(current)` saw `active_group == current`, answered the snapshot it already had,
+    /// and the group looked empty of the row the modal had just reported creating.
+    ///
+    /// Reloading here also emits [`neko_domain::Event::CatalogInvalidated`], which is the ordinary
+    /// way the interface learns a group's contents moved — so a remote client is told without another
+    /// round trip, and an embedded one before the next frame.
+    ///
+    /// # Why it is silent
+    ///
+    /// The row is written either way. Failing the `ensure` because a *cache* could not be refilled
+    /// would report a write that succeeded as one that did not, and the next group switch reads the
+    /// row regardless. Best-effort is the honest shape: the failure is invisible to the user and
+    /// harmless to the data.
+    #[cfg(feature = "warp")]
+    async fn reload_warp_group(&self) {
+        let Ok(groups) = self.inner.db.list_groups().await else {
+            return;
+        };
+        let Some(group) = groups
+            .iter()
+            .find(|group| group.name == neko_domain::warp::WARP_GROUP_NAME)
+        else {
+            return;
+        };
+        let _ = self.reload_catalog(group.id, CatalogReason::Mutation).await;
     }
 
     /// Take the tunnel down, putting the Primary back first (handbook §11.2 `down`).
@@ -4221,14 +4437,17 @@ impl AppService {
         self.warp_service().toggle(self).await
     }
 
-    /// Probe every variant and remember the best (handbook §11.2 `test`).
+    /// Probe every variant of one profile and remember the best (handbook §11.2 `test`).
     ///
     /// # Errors
     ///
     /// [`ErrorCode::WarpNotRegistered`], [`ErrorCode::WarpEngineUnavailable`] and the empty-table
     /// [`ErrorCode::WarpUnreachable`], which says that nothing was tried.
-    pub async fn warp_test(&self) -> Result<Vec<WarpProbeReport>, PublicError> {
-        self.warp_service().test().await
+    pub async fn warp_test(
+        &self,
+        profile: Option<&str>,
+    ) -> Result<Vec<WarpProbeReport>, PublicError> {
+        self.warp_service().test(profile).await
     }
 
     /// What `nekotui doctor` says about WARP (handbook §15.3).
@@ -5698,6 +5917,18 @@ fn not_a_user_group() -> PublicError {
 
 /// The connection set after making `incoming` the Primary, given the set that is running now.
 ///
+/// Whether the runtime has an **applied listener** on `port`.
+///
+/// A bind probe cannot distinguish a runtime SOCKS listener from a Zapret exit or a foreign process.
+/// The applied plan can: if the runtime reports a listener at this port, there is no reason to call
+/// out to the container layer to ask whether *it* owns it. Use `applied`, not merely `desired`, so a
+/// planned-but-not-running connection cannot make us skip a real container-owner lookup. This matters
+/// most when a live WARP row has already been enabled with `+` and the user pins another row onto that
+/// slot — an ordinary AUX replacement, not a Zapret operation.
+fn runtime_owns_applied_port(conns: &[AppliedConnection], port: u16) -> bool {
+    conns.iter().any(|conn| conn.socks_addr.port() == port)
+}
+
 /// Pure, and that is the point: "Enter changes the Primary role and nothing else" is an invariant
 /// over a set, and an invariant that can only be exercised through a store, a coordinator and a
 /// process spawn is an invariant nobody exercises. The three cases it encodes are the three the user
@@ -6192,6 +6423,24 @@ mod tests {
     /// The ports of a set, in order. `None` is "the coordinator will allocate one".
     fn ports_of(conns: &[RuntimeConnection]) -> Vec<Option<u16>> {
         conns.iter().map(|conn| conn.socks_port).collect()
+    }
+
+    #[test]
+    fn a_runtime_owned_aux_port_does_not_need_the_zapret_lookup() {
+        // A live node has already been enabled with `+` on 2081. Replacing that slot with a
+        // `shift+1` request must recognize our own listener from the desired plan; the port being
+        // busy is not evidence that a Zapret exit owns it.
+        let applied = |port| AppliedConnection {
+            server_id: ServerId::new(),
+            socks_addr: std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            primary: false,
+            share_lan: false,
+        };
+        let active = applied(2081);
+        let others = [applied(2082)];
+
+        assert!(runtime_owns_applied_port(&[active], 2081));
+        assert!(!runtime_owns_applied_port(&others, 2081));
     }
 
     fn only_primary_is_first(conns: &[RuntimeConnection]) {

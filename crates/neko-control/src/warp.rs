@@ -46,19 +46,22 @@ use neko_domain::warp::{
     WarpIncident, WarpPhase, WarpProbeReport, WarpProfileSource, WarpProfileSummary, WarpSnapshot,
     WarpTunnelKind, WarpVerdict,
 };
-use neko_domain::{ErrorCode, GroupId, GroupKind, PublicError, ServerId};
+use neko_domain::{Endpoint, ErrorCode, GroupId, GroupKind, PublicError, ServerId};
 use neko_platform::{AppConfig, AppPaths};
 use neko_runtime::coordinator::RuntimeHandle;
 use neko_runtime::warp::account::AccountStore;
 use neko_runtime::warp::decoy::WarpDecoy;
-use neko_runtime::warp::engine::{RunningWarp, WarpRuntimePaths, sweep_orphans};
+use neko_runtime::warp::engine::{RunningWarp, WarpRuntimePaths, sweep_all};
 use neko_runtime::warp::profile::WireGuardMaterial;
 use neko_runtime::warp::profile::{WarpSecrets, attempts_for};
 use neko_runtime::warp::profile_store::ProfileStore;
 use neko_runtime::warp::resolver::{UsqueInfo, UsqueResolver};
 use neko_runtime::warp::spec::render_for;
-use neko_runtime::warp::{RegisterOptions, WgRegistration, probe, register, register_wg};
+use neko_runtime::warp::{
+    MASQUE_DIAL_PORT, RegisterOptions, WgRegistration, dial_endpoint, probe, register, register_wg,
+};
 use neko_runtime::{XrayInfo, XrayResolver};
+use neko_store::WarpRowRequest;
 use neko_store::{DbHandle, WarpPersistedState, WarpProfileDraft, WarpProfileRow};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -124,37 +127,53 @@ pub trait TunnelEngine: Send + Sync {
     /// a closed channel: the engine is no longer publishing, so nothing can promise a fresh read.
     fn refresh(&self) -> BoxFuture<'_, Result<(), PublicError>>;
 
-    /// Bring the tunnel up and reach `Up`, or say why not.
+    /// Bring **one profile's** tunnel up and reach `Up`, or say why not.
     ///
-    /// `wanted` names a variant; `None` means "the preference, then the one that worked last, then
-    /// the rest" (handbook §7.2).
+    /// `profile` names the catalogue row whose secrets are rendered; `port` is the WARP block slot it
+    /// publishes on, computed by the service from the installation's base. `wanted` names a variant;
+    /// `None` means "the preference, then the one that worked last, then the rest" (handbook §7.2).
+    ///
+    /// Several profiles may be up at once (`ADR-0112`): the actor owns a sidecar per profile, and this
+    /// call is about one of them.
     ///
     /// # Errors
     ///
-    /// [`ErrorCode::WarpNotRegistered`] when there is no usable `account.json`,
-    /// [`ErrorCode::WarpEngineUnavailable`] when `usque` cannot be found or run, and
+    /// [`ErrorCode::WarpNotRegistered`] when there is no usable profile,
+    /// [`ErrorCode::WarpEngineUnavailable`] when the profile's engine cannot be found or run, and
     /// [`ErrorCode::WarpUnreachable`] when every variant was tried and none tunnelled. On every one
     /// of them the sidecar is stopped and the runtime directory is left clean.
-    fn up<'a>(&'a self, wanted: Option<&'a str>) -> BoxFuture<'a, Result<(), PublicError>>;
+    fn up<'a>(
+        &'a self,
+        profile: &'a str,
+        port: u16,
+        wanted: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), PublicError>>;
 
-    /// Stop the sidecar: `SIGTERM`, a grace period, then kill, then sweep.
+    /// Stop one profile's sidecar — or every one of them, when `profile` is `None`.
+    ///
+    /// `SIGTERM`, a grace period, then kill, then sweep.
     ///
     /// # Errors
     ///
-    /// [`ErrorCode::IoError`] when the process cannot be polled at all. The config and the pid file
-    /// are removed regardless — the secret does not wait for the error.
-    fn down(&self) -> BoxFuture<'_, Result<(), PublicError>>;
+    /// [`ErrorCode::IoError`] when a process cannot be polled at all. The config and the pid file are
+    /// removed regardless — the secret does not wait for the error.
+    fn down<'a>(&'a self, profile: Option<&'a str>) -> BoxFuture<'a, Result<(), PublicError>>;
 
-    /// Probe **every** variant in turn, starting and stopping each one, without touching Primary.
+    /// Probe **every** variant of one profile in turn, starting and stopping each one, without
+    /// touching Primary.
     ///
-    /// §11.2: this is the operation that fills `VARIANTS`, and it is the only one that runs while the
-    /// subsystem is idle.
+    /// §11.2: this is the operation that fills the attempt table, and it is the only one that runs
+    /// while the profile is idle.
     ///
     /// # Errors
     ///
     /// [`ErrorCode::WarpEngineUnavailable`] when there is no engine, and the empty-table
     /// [`ErrorCode::WarpUnreachable`] when this build knows no variant.
-    fn test(&self) -> BoxFuture<'_, Result<Vec<WarpProbeReport>, PublicError>>;
+    fn test<'a>(
+        &'a self,
+        profile: &'a str,
+        port: u16,
+    ) -> BoxFuture<'a, Result<Vec<WarpProbeReport>, PublicError>>;
 }
 
 /// How the WARP algorithm reads and moves the Primary role.
@@ -227,16 +246,28 @@ impl std::fmt::Debug for WarpEngineContext {
 }
 
 /// A command sent to the actor. Private: the handle's methods are the vocabulary.
+///
+/// Every command that touches a process **names a profile**, because since `ADR-0112` the actor owns
+/// one sidecar per profile rather than one per installation. The port travels with the command rather
+/// than being read from the actor's context: it is derived from the profile's slot and the
+/// installation's base port, and the service — the one place that knows the base — is what computes
+/// it.
 #[derive(Debug)]
 enum Command {
     Up {
+        profile: String,
+        port: u16,
         wanted: Option<String>,
         reply: oneshot::Sender<Result<(), PublicError>>,
     },
+    /// Stop one profile's sidecar, or every one of them when `profile` is `None`.
     Down {
+        profile: Option<String>,
         reply: oneshot::Sender<Result<(), PublicError>>,
     },
     Test {
+        profile: String,
+        port: u16,
         reply: oneshot::Sender<Result<Vec<WarpProbeReport>, PublicError>>,
     },
     /// Recompose and publish without changing anything. See [`TunnelEngine::refresh`].
@@ -291,16 +322,16 @@ impl WarpEngineHandle {
                     command = rx.recv() => {
                         let Some(command) = command else { break };
                         match command {
-                            Command::Up { wanted, reply } => {
-                                let result = actor.up(wanted.as_deref(), &snapshot_tx).await;
+                            Command::Up { profile, port, wanted, reply } => {
+                                let result = actor.up(&profile, port, wanted.as_deref(), &snapshot_tx).await;
                                 let _ = reply.send(result);
                             }
-                            Command::Down { reply } => {
-                                let result = actor.down().await;
+                            Command::Down { profile, reply } => {
+                                let result = actor.down(profile.as_deref()).await;
                                 let _ = reply.send(result);
                             }
-                            Command::Test { reply } => {
-                                let result = actor.test(&snapshot_tx).await;
+                            Command::Test { profile, port, reply } => {
+                                let result = actor.test(&profile, port, &snapshot_tx).await;
                                 let _ = reply.send(result);
                             }
                             Command::Refresh { reply } => {
@@ -392,10 +423,17 @@ impl TunnelEngine for WarpEngineHandle {
         })
     }
 
-    fn up<'a>(&'a self, wanted: Option<&'a str>) -> BoxFuture<'a, Result<(), PublicError>> {
+    fn up<'a>(
+        &'a self,
+        profile: &'a str,
+        port: u16,
+        wanted: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), PublicError>> {
         Box::pin(async move {
             let (reply, answer) = oneshot::channel();
             self.send(Command::Up {
+                profile: profile.to_owned(),
+                port,
                 wanted: wanted.map(ToOwned::to_owned),
                 reply,
             })?;
@@ -403,18 +441,29 @@ impl TunnelEngine for WarpEngineHandle {
         })
     }
 
-    fn down(&self) -> BoxFuture<'_, Result<(), PublicError>> {
+    fn down<'a>(&'a self, profile: Option<&'a str>) -> BoxFuture<'a, Result<(), PublicError>> {
         Box::pin(async move {
             let (reply, answer) = oneshot::channel();
-            self.send(Command::Down { reply })?;
+            self.send(Command::Down {
+                profile: profile.map(ToOwned::to_owned),
+                reply,
+            })?;
             answer.await.map_err(|_| actor_gone())?
         })
     }
 
-    fn test(&self) -> BoxFuture<'_, Result<Vec<WarpProbeReport>, PublicError>> {
+    fn test<'a>(
+        &'a self,
+        profile: &'a str,
+        port: u16,
+    ) -> BoxFuture<'a, Result<Vec<WarpProbeReport>, PublicError>> {
         Box::pin(async move {
             let (reply, answer) = oneshot::channel();
-            self.send(Command::Test { reply })?;
+            self.send(Command::Test {
+                profile: profile.to_owned(),
+                port,
+                reply,
+            })?;
             answer.await.map_err(|_| actor_gone())?
         })
     }
@@ -455,17 +504,52 @@ impl BinaryInfo {
     }
 }
 
+/// One profile's live sidecar.
+///
+/// The variant and the port travel with the process because both are per-profile facts the health
+/// tick and the background probe need, and neither can be re-derived from the catalogue alone: the
+/// variant is what the engine actually started (it may differ from the preference), and the port is
+/// the profile's slot applied to the base this process was started with.
+///
+/// There is no `tunnelled` flag here, and its absence is the design: a `Live` is **created only by a
+/// probe that tunnelled**, so "this entry exists" and "this entry has been probed" are the same
+/// statement. Rule §22.18 (`Up` = alive *and* probed) is then a property of the map rather than of a
+/// field somebody has to remember to set — and a sidecar that is bound but not yet probed is simply
+/// not in the map, which is what makes the phase read `Starting` at exactly that moment.
+struct Live {
+    process: RunningWarp,
+    variant: String,
+    port: u16,
+}
+
 /// The actor's own state.
 struct Actor {
     ctx: Arc<WarpEngineContext>,
-    running: Option<RunningWarp>,
-    phase: WarpPhase,
-    variant: Option<String>,
+    /// One sidecar per profile (`ADR-0112`), keyed by the profile's id.
+    ///
+    /// The map is the whole of the pivot: a WARP node is an ordinary server row whose peer happens to
+    /// be a process this product owns, and a plan that carries several WARP rows therefore needs
+    /// several sidecars. The size is bounded by the model rather than by a policy — a plan carries at
+    /// most sixteen connections, so at most sixteen sidecars can be asked for, and the port block has
+    /// exactly that many slots.
+    ///
+    /// **An entry exists here only after a probe admitted it.** That is what makes `Up` mean alive
+    /// *and* probed (rule §22.18) without a second flag: a sidecar is inserted when `up` has seen a
+    /// tunnelled probe and removed when two consecutive background probes did not tunnel. A sidecar
+    /// that is bound but not yet probed is therefore absent, and the phase says `Starting`.
+    running: std::collections::HashMap<String, Live>,
+    /// Whether a start or a sweep is in flight, so the phase can say `Starting` without pretending a
+    /// sidecar exists.
+    starting: bool,
     last_probe: Option<WarpProbeReport>,
     incident: Option<WarpIncident>,
     generation: u64,
-    /// Consecutive background probes that did not tunnel (§7.2).
-    probe_failures: u32,
+    /// Consecutive background probes that did not tunnel, **per profile** (§7.2).
+    ///
+    /// Per profile because the threshold is a statement about one sidecar: profile A's bad minute must
+    /// not count towards profile B's eviction, and a single counter shared by sixteen sidecars would
+    /// make one flaky node stop another healthy one.
+    probe_failures: std::collections::HashMap<String, u32>,
     /// Resolved once at start-up: the version probe is a process spawn, and no snapshot may pay for
     /// one. Re-resolved when a start fails, because a binary that appeared later is a real state.
     binary: Option<UsqueInfo>,
@@ -473,55 +557,61 @@ struct Actor {
 
 impl Actor {
     fn new(ctx: Arc<WarpEngineContext>) -> Self {
-        let paths = WarpRuntimePaths::under(ctx.paths.warp_runtime_dir());
         // Before anything else: an orphan from a crash is a process holding this installation's WARP
-        // port and a `config.json` carrying the private key on disk.
-        if let Err(error) = sweep_orphans(&paths) {
+        // ports and a `config.json` carrying a private key on disk. The sweep walks the whole tree,
+        // because the actor cannot name the profiles before it has read the catalogue.
+        if let Err(error) = sweep_all(ctx.paths.warp_runtime_dir()) {
             tracing::warn!(target: "warp", message = %error.message, "the WARP orphan sweep failed");
         }
         let binary = ctx.resolver.resolve_optional(&ctx.cfg).ok().flatten();
-        let phase = if ctx.accounts.exists() {
-            WarpPhase::Idle
-        } else {
-            WarpPhase::Absent
-        };
         Self {
             ctx,
-            running: None,
-            phase,
-            variant: None,
+            running: std::collections::HashMap::new(),
+            starting: false,
             last_probe: None,
             incident: None,
             generation: 0,
-            probe_failures: 0,
+            probe_failures: std::collections::HashMap::new(),
             binary,
         }
     }
 
-    /// The paths this subsystem owns while it runs.
-    fn paths(&self) -> WarpRuntimePaths {
-        WarpRuntimePaths::under(self.ctx.paths.warp_runtime_dir())
+    /// The paths one profile's sidecar owns while it runs.
+    fn paths_for(&self, profile: &str) -> WarpRuntimePaths {
+        WarpRuntimePaths::sidecar(self.ctx.paths.warp_runtime_dir(), profile)
     }
 
-    fn runtime_paths(&self) -> std::net::SocketAddr {
-        std::net::SocketAddr::from(([127, 0, 0, 1], self.ctx.port))
+    /// The loopback address one profile's sidecar is probed on.
+    ///
+    /// An associated function rather than a method, because the answer is a function of the port and
+    /// nothing else — the actor owns no part of it, and a `&self` here would be a receiver that
+    /// exists only to make the call read like the others. It was called `runtime_paths_for` when the
+    /// port was a field of the actor's own state (`ADR-0112` moved it to the profile), and the name
+    /// outlived the thing it named: a method called `…paths…` that answers with an address is the
+    /// kind of name a later reader trusts instead of checking.
+    fn probe_address(port: u16) -> std::net::SocketAddr {
+        std::net::SocketAddr::from(([127, 0, 0, 1], port))
     }
 
     /// The snapshot a freshly spawned actor starts from, composed without touching the database.
     ///
     /// Everything here is a filesystem fact or a value the constructor already has, which is why it
-    /// can be synchronous: the row's id and the stored TOS are the two fields a caller cannot have
-    /// yet, and both are corrected by the actor's first publish, which runs as soon as the task is
+    /// can be synchronous: the rows' ids and the stored TOS are the fields a caller cannot have yet,
+    /// and both are corrected by the actor's first publish, which runs as soon as the task is
     /// scheduled.
     fn initial_snapshot(&self) -> WarpSnapshot {
         WarpSnapshot {
             generation: 0,
-            phase: self.phase,
+            phase: if self.ctx.accounts.exists() {
+                WarpPhase::Idle
+            } else {
+                WarpPhase::Absent
+            },
             registered: self.ctx.accounts.exists(),
             tos_accepted: false,
             engine_available: self.binary.is_some(),
             port: self.ctx.port,
-            variant: self.variant.clone(),
+            variant: None,
             server_id: None,
             primary_held: false,
             // Both are corrected by the first `compose`, the same way `server_id` and `tos_accepted`
@@ -554,6 +644,8 @@ impl Actor {
             && current.variant == composed.variant
             && current.server_id == composed.server_id
             && current.primary_held == composed.primary_held
+            && current.profiles == composed.profiles
+            && current.active_profile_id == composed.active_profile_id
             && current.last_probe == composed.last_probe
             && current.incident == composed.incident;
         if same {
@@ -564,7 +656,51 @@ impl Actor {
         true
     }
 
-    /// The snapshot the interface sees, read from the files and the row.
+    /// The subsystem's phase, derived from what is actually running (`ADR-0112`).
+    ///
+    /// One sidecar per profile means `Up` can no longer be a stored flag: it is "at least one live
+    /// sidecar", and since the map only holds probed sidecars that is rule §22.18 applied one profile
+    /// at a time rather than relaxed.
+    ///
+    /// The order of the arms is the order of the questions. A machine with no profile is `Absent`
+    /// whatever its processes say. A live, probed sidecar outranks an in-flight start, because
+    /// bringing a *second* node up must not make the header deny the first one is carrying traffic —
+    /// that denial is precisely the class of lie rule §22.18 exists to forbid. `Starting` is
+    /// therefore only reached when nothing is admitted and something is being tried, and `Failed`
+    /// only when something *is* recorded as having failed and nothing is carrying traffic.
+    fn phase(&self, registered: bool) -> WarpPhase {
+        if !registered {
+            return WarpPhase::Absent;
+        }
+        if !self.running.is_empty() {
+            return WarpPhase::Up;
+        }
+        if self.starting {
+            return WarpPhase::Starting;
+        }
+        if self.incident.is_some() {
+            return WarpPhase::Failed;
+        }
+        WarpPhase::Idle
+    }
+
+    /// The variant the header names: a live tunnel's, or the last probe's.
+    ///
+    /// A live sidecar wins over the last probe, because the last probe may belong to a profile that
+    /// has since been stopped — and a header naming a variant nothing is running is the class of lie
+    /// rule §22.18 exists to forbid. The map is walked in a fixed order so the answer does not flicker
+    /// between two live nodes from one frame to the next.
+    fn variant(&self) -> Option<String> {
+        let mut live: Vec<&Live> = self.running.values().collect();
+        live.sort_by(|left, right| left.variant.cmp(&right.variant));
+        live.first().map(|live| live.variant.clone()).or_else(|| {
+            self.last_probe
+                .as_ref()
+                .map(|report| report.variant.clone())
+        })
+    }
+
+    /// The snapshot the interface sees, read from the files and the rows.
     async fn compose(&mut self) -> WarpSnapshot {
         let state = self.ctx.db.load_warp_state().await.unwrap_or_default();
         let profiles = self.profile_summaries().await;
@@ -573,35 +709,41 @@ impl Actor {
         // old filesystem-only test would have called it absent.
         let registered = self.ctx.accounts.exists() || !profiles.is_empty();
         let primary = self.current_primary();
-        let primary_held = state.warp_server_id.is_some() && primary == state.warp_server_id;
-        let row_live = match state.warp_server_id {
-            Some(id) if !primary_held => self.row_exists(id).await,
-            Some(_) => true,
-            None => false,
-        };
-        // The **file** decides `Absent` (§8.3), never the stored column: a backup restored onto another
-        // machine carries `registered_at` and still has no account file. The other direction matters
-        // too — a file that *appears* is a registration, and an actor that was sitting in `Absent`
-        // because of it would keep reporting `Absent` for a machine that is now registered. `Idle` is
-        // the honest answer there, and it is the phase `setup` leaves behind: registered, stopped,
-        // claiming nothing about reachability.
-        self.phase = match (registered, self.phase) {
-            (false, _) => WarpPhase::Absent,
-            (true, WarpPhase::Absent) => WarpPhase::Idle,
-            (_, phase) => phase,
-        };
+        // Which WARP row — if any — holds the Primary role. Read off the catalogue's own rows rather
+        // than off the stored single id, because with one row per profile "the WARP row" is no longer
+        // a single thing.
+        let primary_held =
+            primary.is_some_and(|id| profiles.iter().any(|profile| profile.server_id == Some(id)));
+        let phase = self.phase(registered);
+        // The profile a bare `warp up` would start. Read once and used twice: it names the row the
+        // CLI's `warp status` reports when nothing holds Primary, and it is the snapshot's
+        // `active_profile_id`.
+        let active = self.active_row().await.ok().flatten();
+        // The row the CLI's `warp status` names: the one holding Primary, else the active profile's.
+        // The TUI does not read it — it reads the group's rows — but `doctor` and the CLI do, and a
+        // field that answered `None` while a WARP row carried traffic would be a report that lies.
+        let server_id = profiles
+            .iter()
+            .find(|profile| profile.server_id == primary)
+            .or_else(|| {
+                let active = active.as_ref().map(|row| row.id.as_str());
+                profiles
+                    .iter()
+                    .find(|profile| Some(profile.id.as_str()) == active)
+            })
+            .and_then(|profile| profile.server_id);
         WarpSnapshot {
             generation: self.generation.saturating_add(1),
-            phase: self.phase,
+            phase,
             registered,
             tos_accepted: state.tos_accepted_at.is_some(),
             engine_available: self.binary.is_some(),
             port: self.ctx.port,
-            variant: self.variant.clone(),
-            server_id: row_live.then_some(state.warp_server_id).flatten(),
+            variant: self.variant(),
+            server_id,
             primary_held,
             profiles,
-            active_profile_id: self.active_row().await.ok().flatten().map(|row| row.id),
+            active_profile_id: active.map(|row| row.id),
             last_probe: self.last_probe.clone(),
             incident: self.incident.clone(),
         }
@@ -610,7 +752,7 @@ impl Actor {
     /// Compose the snapshot the interface sees, and send it outward.
     ///
     /// One function publishes every fact, so `watch` can never carry a snapshot that says `Up` while
-    /// the row has been deleted, or `Absent` next to a running process. The four observations are
+    /// the rows have been deleted, or `Absent` next to a running process. The four observations are
     /// independent by design (see `WarpSnapshot`'s own docs): a file can be gone while a process still
     /// runs, and that is a reportable state rather than a contradiction to smooth over.
     async fn publish(&mut self, tx: &watch::Sender<WarpSnapshot>) {
@@ -618,15 +760,11 @@ impl Actor {
         tx.send_replace(composed);
     }
 
-    /// Whether a row id is still in the catalog.
-    async fn row_exists(&self, id: ServerId) -> bool {
-        self.ctx
-            .db
-            .warp_row_survives(vec![id])
-            .await
-            .unwrap_or(false)
-    }
-
+    /// The server that currently holds the Primary role, read off the runtime's own snapshot.
+    ///
+    /// The runtime is the authority: `warp_state.warp_server_id` is what *we* last wrote, and the
+    /// user can move Primary with `Enter` without this subsystem being told — so the question "is a
+    /// WARP row the Primary?" has to be asked of the plan rather than of our own bookkeeping.
     fn current_primary(&self) -> Option<ServerId> {
         self.ctx.runtime.as_ref().and_then(|runtime| {
             runtime
@@ -636,18 +774,6 @@ impl Actor {
                 .and_then(|desired| desired.primary())
                 .map(|connection| connection.server_id)
         })
-    }
-
-    /// Whether this machine has anything `up` could run.
-    async fn registered(&self) -> bool {
-        self.ctx.accounts.exists()
-            || !self
-                .ctx
-                .db
-                .warp_list_profiles()
-                .await
-                .unwrap_or_default()
-                .is_empty()
     }
 
     /// Materialise a legacy `account.json` into the catalogue, once (`ADR-0100`).
@@ -719,26 +845,23 @@ impl Actor {
         self.ctx.db.warp_active_profile().await
     }
 
-    /// The active profile's secrets, materialised for a renderer.
+    /// One profile's secrets, materialised for a renderer.
     ///
     /// The legacy row dereferences to `account.json`, because that is the file `usque` reads and the
     /// secrets were never copied out of it. Every other row dereferences to its own file in the
-    /// catalogue directory.
-    async fn active_secrets(&self) -> Result<WarpSecrets, PublicError> {
-        match self.active_row().await? {
-            Some(row) if row.id == WARP_LEGACY_PROFILE_ID => {
-                Ok(WarpSecrets::Masque(self.ctx.accounts.load()?))
-            }
-            Some(row) => self.ctx.profiles.load(&row.id),
-            None if self.ctx.accounts.exists() => {
-                Ok(WarpSecrets::Masque(self.ctx.accounts.load()?))
-            }
-            None => Err(PublicError::new(
-                ErrorCode::WarpNotRegistered,
-                "this machine has no WARP profile",
-            )
-            .detail("add one with `nekotui warp profile add --generate`")),
+    /// catalogue directory — and the id, not "the active profile", is what decides: since `ADR-0112`
+    /// a start names the profile it is starting, and reaching for the active one here would start the
+    /// wrong node's tunnel whenever two are up.
+    ///
+    /// Synchronous: both branches are filesystem reads, and it was `async` only while a profile could
+    /// also be resolved from the database here. A `Future` around two `read`s is a promise nobody
+    /// needs — and one clippy is right to point at, because the caller would `.await` it and pay for
+    /// a suspension point that never suspends.
+    fn secrets_for(&self, profile: &str) -> Result<WarpSecrets, PublicError> {
+        if profile == WARP_LEGACY_PROFILE_ID {
+            return Ok(WarpSecrets::Masque(self.ctx.accounts.load()?));
         }
+        self.ctx.profiles.load(profile)
     }
 
     /// The engine binary for `engine`, re-resolving once so a binary installed after start-up is
@@ -789,119 +912,159 @@ impl Actor {
         }
     }
 
-    /// One health tick. Returns whether the snapshot changed.
-    fn tick(&mut self) -> bool {
-        let Some(running) = self.running.as_mut() else {
-            return false;
-        };
-        match running.poll_exit() {
-            // Alive. Claiming `Up` here would be rule §22.18's violation: a live process is one of
-            // the two conditions, not both.
-            Ok(None) => false,
-            Ok(Some(how)) => {
-                // `poll_exit` already swept the secret-bearing files on the way out.
-                self.running = None;
-                self.phase = WarpPhase::Failed;
-                self.variant = None;
-                self.probe_failures = 0;
-                self.incident = Some(WarpIncident {
-                    code: ErrorCode::ExternalProcessFailed,
-                    message: format!("WARP: the sidecar exited ({how})"),
-                    per_variant: self.last_probe.clone().into_iter().collect(),
-                });
-                tracing::warn!(target: "warp", message = %how, "the WARP sidecar exited");
-                true
-            }
-            Err(error) => {
-                self.running = None;
-                self.phase = WarpPhase::Failed;
-                self.variant = None;
-                self.incident = Some(WarpIncident {
-                    code: error.code,
-                    message: error.message.clone(),
-                    per_variant: Vec::new(),
-                });
-                true
-            }
-        }
-    }
-
-    /// The periodic probe while `Up` (§7.2).
+    /// One health tick: poll every live sidecar. Returns whether the snapshot changed.
     ///
-    /// Returns whether the snapshot changed. Two consecutive failures make the subsystem `Failed`
-    /// **and stop the process** — §11.3's "a listener that does not tunnel is not a channel": leaving
-    /// it bound would mean the interface keeps painting a tunnel that carries nothing.
-    async fn background_probe(&mut self) -> bool {
-        if self.phase != WarpPhase::Up || self.variant.is_none() {
+    /// The poll is `try_wait` on each child, so the whole tick is a syscall per profile and never
+    /// blocks. The dead ones are collected before any is removed, because the map cannot be mutated
+    /// while it is being walked.
+    fn tick(&mut self) -> bool {
+        if self.running.is_empty() {
             return false;
         }
-        let variant = self.variant.clone().unwrap_or_default();
-        let report = probe(&variant, self.runtime_paths(), now_ms()).await;
-        self.last_probe = Some(report.clone());
-        if report.is_success() {
-            self.probe_failures = 0;
-            return true;
-        }
-        self.probe_failures = self.probe_failures.saturating_add(1);
-        tracing::info!(
-            target: "warp",
-            variant = %variant,
-            verdict = report.verdict.as_str(),
-            failures = self.probe_failures,
-            "the WARP background probe did not tunnel"
-        );
-        if self.probe_failures < PROBE_FAILURES_BEFORE_FAILED {
-            return true;
-        }
-        // §11.3: a listener that does not tunnel is stopped, not merely reported. A stop that fails is
-        // put in the incident rather than swallowed: the phase says `Failed` either way, and a user
-        // who is told "stopped" when a process is still holding the port would believe the machine is
-        // in a state it is not.
-        let stopped = self.stop_running().await;
-        self.phase = WarpPhase::Failed;
-        self.variant = None;
-        self.probe_failures = 0;
-        let message = match &stopped {
-            Ok(()) => {
-                "WARP: two probes in a row did not tunnel; the sidecar was stopped".to_owned()
+        let mut died: Vec<(String, Result<String, PublicError>)> = Vec::new();
+        for (id, live) in &mut self.running {
+            match live.process.poll_exit() {
+                // Alive. Claiming `Up` here would be rule §22.18's violation: a live process is one of
+                // the two conditions, not both — and the entry in the map already records that a probe
+                // admitted this sidecar, so there is nothing to add.
+                Ok(None) => {}
+                Ok(Some(how)) => died.push((id.clone(), Ok(how))),
+                Err(error) => died.push((id.clone(), Err(error))),
             }
-            Err(error) => format!(
-                "WARP: two probes in a row did not tunnel, and the sidecar could not be stopped \
-                 ({}); a process may still be holding port {}",
-                error.message, self.ctx.port
-            ),
-        };
-        self.incident = Some(WarpIncident {
-            code: ErrorCode::WarpUnreachable,
-            message,
-            per_variant: vec![report],
-        });
-        if let Err(error) = stopped {
-            tracing::error!(target: "warp", message = %error.message, "the WARP sidecar did not stop");
+        }
+        if died.is_empty() {
+            return false;
+        }
+        for (id, outcome) in died {
+            // `poll_exit` already swept the secret-bearing files on the way out.
+            self.running.remove(&id);
+            self.probe_failures.remove(&id);
+            let incident = match outcome {
+                Ok(how) => {
+                    tracing::warn!(target: "warp", profile = %id, message = %how, "the WARP sidecar exited");
+                    WarpIncident {
+                        code: ErrorCode::ExternalProcessFailed,
+                        message: format!("WARP: the sidecar of {id} exited ({how})"),
+                        per_variant: self.last_probe.clone().into_iter().collect(),
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(target: "warp", profile = %id, message = %error.message, "the WARP sidecar cannot be polled");
+                    WarpIncident {
+                        code: error.code,
+                        message: error.message.clone(),
+                        per_variant: Vec::new(),
+                    }
+                }
+            };
+            // Last one wins: the incident is the subsystem's most recent failure, and with several
+            // nodes there is no honest way to merge two into one sentence. `doctor` reports each
+            // profile's own verdict separately, which is where a per-node answer belongs.
+            self.incident = Some(incident);
         }
         true
     }
 
-    /// Bring the tunnel up, trying variants in the order §7.2 prescribes.
+    /// The periodic probe of every live sidecar (§7.2).
+    ///
+    /// Returns whether the snapshot changed. Two consecutive failures evict **that profile's** sidecar
+    /// and make it `Failed` — §11.3's "a listener that does not tunnel is not a channel": leaving it
+    /// bound would mean the interface keeps painting a tunnel that carries nothing. The other nodes
+    /// are untouched, which is the whole point of counting per profile.
+    async fn background_probe(&mut self) -> bool {
+        if self.running.is_empty() {
+            return false;
+        }
+        // Copied out first: the loop awaits, and holding a borrow of the map across an await would
+        // pin the actor's state for the whole probe.
+        let targets: Vec<(String, String, u16)> = self
+            .running
+            .iter()
+            .map(|(id, live)| (id.clone(), live.variant.clone(), live.port))
+            .collect();
+        for (id, variant, port) in targets {
+            let report = probe(&variant, Self::probe_address(port), now_ms()).await;
+            self.last_probe = Some(report.clone());
+            if report.is_success() {
+                self.probe_failures.remove(&id);
+                continue;
+            }
+            let failures = self
+                .probe_failures
+                .get(&id)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1);
+            self.probe_failures.insert(id.clone(), failures);
+            tracing::info!(
+                target: "warp",
+                profile = %id,
+                variant = %variant,
+                verdict = report.verdict.as_str(),
+                failures,
+                "the WARP background probe did not tunnel"
+            );
+            if failures < PROBE_FAILURES_BEFORE_FAILED {
+                continue;
+            }
+            // §11.3: a listener that does not tunnel is stopped, not merely reported. A stop that
+            // fails is put in the incident rather than swallowed: the phase says `Failed` either way,
+            // and a user who is told "stopped" when a process is still holding the port would believe
+            // the machine is in a state it is not.
+            let stopped = self.stop_running(Some(&id)).await;
+            self.probe_failures.remove(&id);
+            let message = match &stopped {
+                Ok(()) => format!(
+                    "WARP: two probes in a row did not tunnel on {id}; the sidecar was stopped"
+                ),
+                Err(error) => format!(
+                    "WARP: two probes in a row did not tunnel on {id}, and the sidecar could not be \
+                     stopped ({}); a process may still be holding port {port}",
+                    error.message
+                ),
+            };
+            self.incident = Some(WarpIncident {
+                code: ErrorCode::WarpUnreachable,
+                message,
+                per_variant: vec![report],
+            });
+            if let Err(error) = stopped {
+                tracing::error!(target: "warp", profile = %id, message = %error.message, "the WARP sidecar did not stop");
+            }
+        }
+        true
+    }
+
+    /// Bring **one profile's** tunnel up, trying variants in the order §7.2 prescribes.
+    ///
+    /// # Already up is a no-op
+    ///
+    /// When the profile already has an admitted sidecar and the caller did not name a variant, this
+    /// returns `Ok(())` without touching the process. That is what makes the call usable as a
+    /// **prerequisite** (`AppService::connect_primary` runs it before every connect): restarting a
+    /// working tunnel on each `Enter` would drop the connection the user is holding. Naming a variant
+    /// is a deliberate request for a particular transport, so that one restarts.
     async fn up(
         &mut self,
+        profile: &str,
+        port: u16,
         wanted: Option<&str>,
         tx: &watch::Sender<WarpSnapshot>,
     ) -> Result<(), PublicError> {
-        self.phase = WarpPhase::Starting;
-        self.incident = None;
-        self.publish(tx).await;
-
-        // The secrets are materialised once, and the attempt table comes out of them — so the engine
-        // is decided before a binary is looked for, and a WireGuard profile is never handed to
-        // `usque` (`ADR-0099`).
-        let secrets = self.active_secrets().await?;
+        if wanted.is_none() && self.running.contains_key(profile) {
+            tracing::debug!(target: "warp", profile = %profile, "the WARP sidecar is already up");
+            return Ok(());
+        }
+        // Everything that can fail is done **before** `starting` is set, so no early return can leave
+        // the phase claiming a start that is not happening.
+        let secrets = self.secrets_for(profile)?;
         let binary = self.binary(secrets.engine())?;
         // Which binary this is decides what the sidecar's own errors mean, so it is recorded next to
         // them: a log that says "could not parse config" without saying which engine produced it is
         // half a diagnostic (the same class as `ADR-0094`'s dropped stderr, one layer up).
         tracing::debug!(
             target: "warp",
+            profile = %profile,
             engine = %binary.describe(),
             "starting the WARP sidecar"
         );
@@ -913,20 +1076,28 @@ impl Actor {
         )
         .inspect_err(|_| {
             // §11.3: an empty table produces `WarpUnreachable` with the incident that says *nothing
-            // was tried*. The phase goes back to `Idle`, not to `Failed`: there was no attempt to
-            // fail.
-            self.phase = WarpPhase::Idle;
+            // was tried*. The phase stays whatever the other profiles make it: there was no attempt
+            // to fail here.
+            tracing::info!(target: "warp", profile = %profile, "no variant to try");
         })?;
+        // A restart is a replacement, not an addition: the old process holds this profile's port, so
+        // it has to be gone before the new one can bind it.
+        self.stop_running(Some(profile)).await?;
+        self.starting = true;
+        self.incident = None;
+        self.publish(tx).await;
+
         let deadline = tokio::time::Instant::now() + UP_BUDGET;
         let mut attempts: Vec<WarpProbeReport> = Vec::new();
         let mut first_start_error: Option<PublicError> = None;
+        let paths = self.paths_for(profile);
 
         for attempt in table {
             if tokio::time::Instant::now() >= deadline {
                 break;
             }
             let label = attempt.label();
-            let launch = match render_for(&secrets, &attempt, self.ctx.port, &self.paths().config) {
+            let launch = match render_for(&secrets, &attempt, port, &paths.config) {
                 Ok(launch) => launch,
                 Err(error) => {
                     // The same shape as a start that failed: a launch that cannot be rendered is an
@@ -945,30 +1116,30 @@ impl Actor {
                 }
             };
             let cancellation = CancellationToken::new();
-            match RunningWarp::start(
-                binary.path(),
-                &launch,
-                self.ctx.port,
-                self.paths(),
-                cancellation,
-            )
-            .await
+            match RunningWarp::start(binary.path(), &launch, port, paths.clone(), cancellation)
+                .await
             {
                 Ok(running) => {
-                    let report = probe(&label, self.runtime_paths(), now_ms()).await;
+                    let report = probe(&label, Self::probe_address(port), now_ms()).await;
                     self.last_probe = Some(report.clone());
                     if report.is_success() {
-                        self.variant = Some(label.clone());
-                        self.running = Some(running);
-                        self.phase = WarpPhase::Up;
-                        self.probe_failures = 0;
+                        self.running.insert(
+                            profile.to_owned(),
+                            Live {
+                                process: running,
+                                variant: label.clone(),
+                                port,
+                            },
+                        );
+                        self.starting = false;
+                        self.probe_failures.remove(profile);
                         self.incident = None;
-                        self.remember_success(&state, &report).await;
+                        self.remember_success(profile, &state, &report).await;
                         self.publish(tx).await;
                         return Ok(());
                     }
                     // Not tunnelled: this variant is stopped before the next one is tried, so two
-                    // processes never hold the same port and only one is ever left running.
+                    // processes never hold the same port.
                     attempts.push(report);
                     self.publish(tx).await;
                     let _ = running.stop().await;
@@ -987,8 +1158,7 @@ impl Actor {
             }
         }
 
-        self.phase = WarpPhase::Failed;
-        self.variant = None;
+        self.starting = false;
         self.remember_attempts(&attempts).await;
         // A variant that never started is a different failure from one that started and did not
         // tunnel, and the difference is what the user has to act on: `unreachable` would send them
@@ -1009,46 +1179,87 @@ impl Actor {
         Err(error)
     }
 
-    /// Stop the sidecar and return to `Idle`.
-    async fn down(&mut self) -> Result<(), PublicError> {
-        self.phase = WarpPhase::Idle;
-        self.variant = None;
-        self.incident = None;
-        self.probe_failures = 0;
-        self.stop_running().await
+    /// Stop one profile's sidecar — or every one of them — and drop its failure counter.
+    async fn down(&mut self, profile: Option<&str>) -> Result<(), PublicError> {
+        let stopped = self.stop_running(profile).await;
+        match profile {
+            Some(id) => {
+                self.probe_failures.remove(id);
+            }
+            None => {
+                self.probe_failures.clear();
+            }
+        }
+        // An incident is a statement about a node that is not carrying traffic; with nothing running
+        // there is nothing left for it to be about.
+        if self.running.is_empty() {
+            self.incident = None;
+        }
+        stopped
     }
 
-    async fn stop_running(&mut self) -> Result<(), PublicError> {
-        match self.running.take() {
-            Some(running) => running.stop().await,
+    /// Stop the named sidecar, or all of them when `profile` is `None`.
+    ///
+    /// Every process is attempted even when one refuses to stop: a `down` that gave up on the first
+    /// failure would leave the rest of the ports held, and the caller's error is about the first
+    /// failure rather than about the last success.
+    async fn stop_running(&mut self, profile: Option<&str>) -> Result<(), PublicError> {
+        let targets: Vec<String> = match profile {
+            Some(id) => self
+                .running
+                .contains_key(id)
+                .then(|| id.to_owned())
+                .into_iter()
+                .collect(),
+            None => self.running.keys().cloned().collect(),
+        };
+        let mut first_error: Option<PublicError> = None;
+        for id in targets {
             // Nothing running is not a failure: `warp down` on an idle subsystem is the state the
             // caller asked for.
+            let Some(live) = self.running.remove(&id) else {
+                continue;
+            };
+            if let Err(error) = live.process.stop().await {
+                tracing::warn!(target: "warp", profile = %id, message = %error.message, "the WARP sidecar did not stop");
+                first_error.get_or_insert(error);
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
             None => Ok(()),
         }
     }
 
-    /// Probe every variant, starting and stopping each (§11.2's `test`).
+    /// Probe every variant of one profile, starting and stopping each (§11.2's `test`).
     ///
     /// Primary is not touched, and the table is left in `warp_state.preferred_variant` — the one
     /// place a measurement is allowed to write, because the next `up` reads it.
+    ///
+    /// The profile's own sidecar is stopped first and **left stopped**: the sweep needs the port, and
+    /// a `test` that restarted the tunnel afterwards would be reporting a state it then changed. A
+    /// caller that wanted the tunnel kept should not have asked for a sweep — which is exactly the
+    /// distinction the interface now draws by using the ordinary tester for the test column.
     async fn test(
         &mut self,
+        profile: &str,
+        port: u16,
         tx: &watch::Sender<WarpSnapshot>,
     ) -> Result<Vec<WarpProbeReport>, PublicError> {
-        let secrets = self.active_secrets().await?;
+        let secrets = self.secrets_for(profile)?;
         let binary = self.binary(secrets.engine())?;
         let state = self.ctx.db.load_warp_state().await.unwrap_or_default();
         let table = attempts_for(&secrets, None, state.last_ok_variant.as_deref())?;
-        let previous = self.running.take();
-        self.phase = WarpPhase::Starting;
+        self.stop_running(Some(profile)).await?;
+        self.starting = true;
         self.publish(tx).await;
 
+        let paths = self.paths_for(profile);
         let mut reports = Vec::with_capacity(table.len());
         for attempt in table {
             let label = attempt.label();
             let cancellation = CancellationToken::new();
-            let Ok(launch) = render_for(&secrets, &attempt, self.ctx.port, &self.paths().config)
-            else {
+            let Ok(launch) = render_for(&secrets, &attempt, port, &paths.config) else {
                 reports.push(WarpProbeReport {
                     variant: label,
                     at_ms: now_ms(),
@@ -1058,28 +1269,23 @@ impl Actor {
                 });
                 continue;
             };
-            let running = match RunningWarp::start(
-                binary.path(),
-                &launch,
-                self.ctx.port,
-                self.paths(),
-                cancellation,
-            )
-            .await
-            {
-                Ok(running) => running,
-                Err(error) => {
-                    reports.push(WarpProbeReport {
-                        variant: label,
-                        at_ms: now_ms(),
-                        verdict: WarpVerdict::Unreachable,
-                        latency_ms: None,
-                        detail: Some(neko_runtime::warp::redact(&error.message)),
-                    });
-                    continue;
-                }
-            };
-            let report = probe(&label, self.runtime_paths(), now_ms()).await;
+            let running =
+                match RunningWarp::start(binary.path(), &launch, port, paths.clone(), cancellation)
+                    .await
+                {
+                    Ok(running) => running,
+                    Err(error) => {
+                        reports.push(WarpProbeReport {
+                            variant: label,
+                            at_ms: now_ms(),
+                            verdict: WarpVerdict::Unreachable,
+                            latency_ms: None,
+                            detail: Some(neko_runtime::warp::redact(&error.message)),
+                        });
+                        continue;
+                    }
+                };
+            let report = probe(&label, Self::probe_address(port), now_ms()).await;
             reports.push(report);
             let _ = running.stop().await;
         }
@@ -1087,11 +1293,6 @@ impl Actor {
         // The best is the tunnelled one with the lowest reported round trip. `preferred_variant` is
         // written even when nothing tunnelled — as NULL, which says "none is known good" rather than
         // leaving a stale preference that no longer works.
-        let was_running = previous.is_some();
-        let running_variant = previous
-            .as_ref()
-            .map(RunningWarp::variant)
-            .map(ToOwned::to_owned);
         let best = reports
             .iter()
             .filter(|report| report.is_success())
@@ -1099,40 +1300,43 @@ impl Actor {
             .map(|report| report.variant.clone());
         let mut updated = state.clone();
         updated.generation = state.generation.saturating_add(1);
-        updated.preferred_variant = best.clone();
+        updated.preferred_variant = best;
         if let Err(error) = self.ctx.db.save_warp_state(updated).await {
             tracing::warn!(target: "warp", message = %error.message, "could not record the preferred variant");
         }
 
-        // A profile's own verdict is the one a `profile test` shows, so a sweep records it where the
-        // catalogue can read it back. The active profile only: `test` runs one profile.
-        self.record_active_probe(&reports).await;
+        // A profile's own verdict is what `warp profile list` shows, so a sweep records it where the
+        // catalogue can read it back.
+        if let Some(last) = reports.last() {
+            self.record_profile_probe(profile, last).await;
+        }
         self.last_probe = reports.last().cloned();
-        self.running = previous;
-        self.phase = if was_running {
-            WarpPhase::Up
-        } else if self.registered().await {
-            WarpPhase::Idle
-        } else {
-            WarpPhase::Absent
-        };
-        self.variant = running_variant;
+        self.starting = false;
         self.publish(tx).await;
         Ok(reports)
     }
 
-    /// The actor's end: stop the child and sweep. §12.3.
+    /// The actor's end: stop every child and sweep. §12.3.
     async fn shutdown(&mut self) {
-        self.phase = WarpPhase::Idle;
-        self.variant = None;
-        if let Err(error) = self.stop_running().await {
-            tracing::warn!(target: "warp", message = %error.message, "the sidecar would not stop at shutdown");
+        if let Err(error) = self.stop_running(None).await {
+            tracing::warn!(target: "warp", message = %error.message, "a sidecar would not stop at shutdown");
         }
-        self.paths().sweep();
+        // §12.3: the config outlives nothing. `RunningWarp::stop` sweeps the directory of every sidecar
+        // it owned; the loop below is for the ones a crash left behind, and the legacy root is swept
+        // because a machine upgraded from the single-sidecar model can still hold `config.json` there.
+        WarpRuntimePaths::under(self.ctx.paths.warp_runtime_dir()).sweep();
+        for profile in self.ctx.profiles.ids() {
+            self.paths_for(&profile).sweep();
+        }
     }
 
     /// Record the variant that worked, so the next `up` tries it first (§7.2).
-    async fn remember_success(&self, state: &WarpPersistedState, report: &WarpProbeReport) {
+    async fn remember_success(
+        &self,
+        profile: &str,
+        state: &WarpPersistedState,
+        report: &WarpProbeReport,
+    ) {
         let mut updated = state.clone();
         updated.generation = state.generation.saturating_add(1);
         updated.last_ok_variant = Some(report.variant.clone());
@@ -1143,40 +1347,30 @@ impl Actor {
         // The per-profile verdict is a second, independent record: `warp_state.last_ok_variant`
         // remembers the sweep's preference, while the catalogue remembers what each profile's last
         // probe said. Both are updated because they answer different questions.
-        self.record_profile_probe(report).await;
+        self.record_profile_probe(profile, report).await;
     }
 
-    /// Record a probe's verdict on the active profile's own row.
+    /// Record a probe's verdict on **that profile's** own row.
     ///
     /// The legacy row is skipped: its verdict lives in `warp_state` and it has no catalogue entry an
     /// `up` would have to reproduce. A failure to write is logged, never fatal — a probe is an
     /// observation, and losing the record of one must not fail the tunnel it observed.
-    async fn record_profile_probe(&self, report: &WarpProbeReport) {
-        let Ok(Some(row)) = self.active_row().await else {
-            return;
-        };
-        if row.id == WARP_LEGACY_PROFILE_ID {
+    async fn record_profile_probe(&self, profile: &str, report: &WarpProbeReport) {
+        if profile == WARP_LEGACY_PROFILE_ID {
             return;
         }
         if let Err(error) = self
             .ctx
             .db
             .warp_record_profile_probe(
-                &row.id,
+                profile,
                 report.at_ms,
                 report.verdict.as_str(),
                 Some(report.variant.as_str()),
             )
             .await
         {
-            tracing::warn!(target: "warp", message = %error.message, "could not record the WARP profile probe");
-        }
-    }
-
-    /// Record a whole sweep's last verdict on the active profile.
-    async fn record_active_probe(&self, reports: &[WarpProbeReport]) {
-        if let Some(last) = reports.last() {
-            self.record_profile_probe(last).await;
+            tracing::warn!(target: "warp", profile = %profile, message = %error.message, "could not record the WARP profile probe");
         }
     }
 
@@ -1202,11 +1396,7 @@ impl Actor {
 /// keeping it here also makes it the one place a stored string is decoded, so the store's vocabulary
 /// and the domain's cannot drift in two directions at once.
 fn summary_from_row(row: &WarpProfileRow) -> WarpProfileSummary {
-    let tunnel = if row.transport == WarpTunnelKind::WireGuard.as_str() {
-        WarpTunnelKind::WireGuard
-    } else {
-        WarpTunnelKind::Masque
-    };
+    let tunnel = transport_of(row);
     let source = if row.source == WarpProfileSource::Imported.as_str() {
         WarpProfileSource::Imported
     } else {
@@ -1228,6 +1418,26 @@ fn summary_from_row(row: &WarpProfileRow) -> WarpProfileSummary {
         last_ok_at: row.last_ok_at_ms,
         last_ok_variant: row.last_ok_variant.clone(),
         verdict: verdict_from_str(row.verdict.as_deref()),
+        // Carried through so a caller can reach the `servers` row this profile publishes as without
+        // a second query — the connect path's hook runs on every connect and must not add a lookup
+        // for the rows that are not WARP's.
+        server_id: row.server_id,
+    }
+}
+
+/// The stored `transport` column back to the domain's enum.
+///
+/// `WireGuard` only when the column says so, and `Masque` otherwise — the same default
+/// [`summary_from_row`] always used, kept in one function now that a second caller needs it (the row
+/// request, which has to name the transport for the node's variant). A column written by another
+/// version is therefore read as the MASQUE branch rather than refused, which is the behaviour the
+/// catalogue already had and is the safe direction: a MASQUE profile renders through `usque` and
+/// reports its own error if the transport was wrong.
+fn transport_of(row: &WarpProfileRow) -> WarpTunnelKind {
+    if row.transport == WarpTunnelKind::WireGuard.as_str() {
+        WarpTunnelKind::WireGuard
+    } else {
+        WarpTunnelKind::Masque
     }
 }
 
@@ -1323,7 +1533,7 @@ fn endpoint_address(raw: &str) -> Option<String> {
 ///
 /// # What it may not do
 ///
-/// It never writes the catalog outside [`ensure_row`], never touches a secret, and never speaks to
+/// It never writes the catalog outside [`Self::ensure`], never touches a secret, and never speaks to
 /// the coordinator directly — Primary moves through the public `AppService` methods behind
 /// [`PrimarySwitch`] (rule §22.14).
 pub struct WarpService {
@@ -1335,6 +1545,15 @@ pub struct WarpService {
     /// The catalogue's per-profile secrets (`ADR-0100`). Derived from `paths`, so the constructor's
     /// signature does not grow a field every caller would have to thread.
     profiles: ProfileStore,
+    /// The installation's base port.
+    ///
+    /// Kept because since `ADR-0112` a profile's port is `warp_port_at(base, slot)`: the service is
+    /// the one place that knows the base, so it is the one place that can compute a row's port. The
+    /// port is still **derived and never configured** (rule §22.19) — the base is the process's own
+    /// setting and the slot is a fact about the profile.
+    base: u16,
+    /// `warp_port(base)` — the port slot 0 publishes on, and the one `doctor` and the CLI name when
+    /// they are not talking about a particular profile.
     port: u16,
 }
 
@@ -1348,6 +1567,18 @@ impl std::fmt::Debug for WarpService {
     }
 }
 
+/// What [`WarpService::ensure`] produced: the row a profile publishes as, and where.
+///
+/// The slot travels with the port because the two answer different questions: the port is what a
+/// plan dials, the slot is what the profile stores — and `doctor` compares them to tell "the block
+/// moved" from "the row was edited by hand".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarpEnsured {
+    pub server_id: ServerId,
+    pub slot: u16,
+    pub port: u16,
+}
+
 impl WarpService {
     /// The service over these handles.
     #[must_use]
@@ -1359,9 +1590,10 @@ impl WarpService {
         cfg: &AppConfig,
     ) -> Self {
         // The base port is the only thing the service needs from the config, and it is read once
-        // here rather than stored: the service never re-derives it (rule §22.19 — it is computed,
-        // never configured).
-        let port = neko_domain::ports::warp_port(cfg.socks_port);
+        // here rather than stored as a port: every profile's port is computed from it and from the
+        // profile's slot (rule §22.19 — computed, never configured).
+        let base = cfg.socks_port;
+        let port = neko_domain::ports::warp_port(base);
         let accounts = AccountStore::new(paths.warp_account_file());
         let profiles = ProfileStore::new(paths.warp_profiles_dir());
         Self {
@@ -1371,14 +1603,21 @@ impl WarpService {
             engine_handle,
             accounts,
             profiles,
+            base,
             port,
         }
     }
 
-    /// The port this subsystem's sidecar listens on: `warp_port(base)`, never configured (rule §22.19).
+    /// The port slot 0 publishes on: `warp_port(base)`, never configured (rule §22.19).
     #[must_use]
     pub const fn port(&self) -> u16 {
         self.port
+    }
+
+    /// The port a slot publishes on, or `None` when the slot is past the block.
+    #[must_use]
+    pub fn port_for_slot(&self, slot: u16) -> Option<u16> {
+        neko_domain::ports::warp_port_at(self.base, slot)
     }
 
     /// The snapshot, as the interface reports it.
@@ -1415,16 +1654,20 @@ impl WarpService {
     }
 
     /// The answer every public method returns: the engine's snapshot plus the row the database
-    /// remembers, so `w`, `down` and `forget` never answer "no row" about a row that exists.
+    /// remembers.
+    ///
+    /// The actor composes `server_id` from the catalogue and the plan, but a **scripted** engine in a
+    /// test does not, and `down`/`forget` answer about a row that is still there — so the stored id is
+    /// merged in, through the same `warp_row_survives` the actor uses, because the user may have
+    /// deleted that row (§11.3). With one row per profile (`ADR-0112`) the stored id is "the row this
+    /// installation last connected"; the per-profile answer lives on each
+    /// [`WarpProfileSummary::server_id`](neko_domain::warp::WarpProfileSummary::server_id).
     async fn reported(&self) -> WarpSnapshot {
         let row = self.live_row().await;
         Self::overlay(self.engine.snapshot(), row)
     }
 
     /// The row the database remembers, if it is still a row.
-    ///
-    /// Read through the same `warp_row_survives` the actor uses, so "the snapshot names a row" means
-    /// the same thing wherever it was composed.
     async fn live_row(&self) -> Option<ServerId> {
         let state = self.load_state().await.ok()?;
         let id = state.warp_server_id?;
@@ -1660,7 +1903,7 @@ impl WarpService {
         Ok(self.reported().await)
     }
 
-    /// Remove a profile and its secrets file.
+    /// Remove a profile, its row and its secrets file.
     ///
     /// # Errors
     ///
@@ -1684,6 +1927,18 @@ impl WarpService {
             )
             .detail("switch to another profile first"));
         }
+        // Read before the delete: the row id is a column of the profile that is about to be gone, and
+        // asking for it afterwards would answer "this profile never had a row".
+        let removed_server_id = self
+            .db
+            .warp_list_profiles()
+            .await?
+            .into_iter()
+            .find(|row| row.id == id)
+            .and_then(|row| row.server_id);
+        // The sidecar goes first, and it goes by profile: with one process per node, leaving it alive
+        // would hold the port of a row that is about to be deleted.
+        self.engine.down(Some(id)).await?;
         if !self.db.warp_remove_profile(id).await? {
             return Err(PublicError::new(
                 ErrorCode::WarpProfileNotFound,
@@ -1691,7 +1946,20 @@ impl WarpService {
             )
             .detail(format!("{id:?} is not in warp_profiles")));
         }
-        // The secret file goes second, and a failure to remove it is logged rather than fatal: a row
+        // The node goes with the profile, and it goes **after** the catalogue row: the row is what
+        // makes the node attributable, so deleting it first would leave a moment in which a live
+        // SOCKS row points at a port nothing owns. A failure here is logged rather than fatal — an
+        // orphan row is an ordinary row the user can delete with the ordinary key.
+        if let Some(server_id) = removed_server_id
+            && let Some(group) = self.warp_group().await
+            && let Err(error) = self
+                .db
+                .delete_server(group.id, server_id, group.revision)
+                .await
+        {
+            tracing::warn!(target: "warp", message = %error.message, "the WARP profile's row was not removed");
+        }
+        // The secret file goes last, and a failure to remove it is logged rather than fatal: a row
         // without a body reads as unusable, while an orphan file is swept later.
         if let Err(error) = self.profiles.remove(id) {
             tracing::warn!(target: "warp", message = %error.message, "the WARP profile's secrets file was not removed");
@@ -1700,30 +1968,20 @@ impl WarpService {
         Ok(self.reported().await)
     }
 
-    /// Probe a profile's variants.
+    /// Probe one profile's variants.
     ///
-    /// The sweep runs the **active** profile (the engine's one model of "what `up` would start"), so
-    /// testing any other profile is refused by name rather than silently testing the wrong one.
+    /// Any profile may be swept, not only the active one (`ADR-0112`): a node is a node, and with one
+    /// sidecar per profile the sweep is about the profile it names rather than about "what `up` would
+    /// start". `None` means the active profile.
     ///
     /// # Errors
     ///
-    /// [`ErrorCode::InvalidArgument`] when `id` names a profile that is not active, plus the
-    /// prerequisite and engine errors [`Self::test`] reports.
+    /// The prerequisite and engine errors [`Self::test`] reports.
     pub async fn profile_test(
         &self,
         id: Option<&str>,
     ) -> Result<Vec<WarpProbeReport>, PublicError> {
-        if let Some(id) = id {
-            let active = self.db.warp_active_profile().await?;
-            if active.as_ref().map(|row| row.id.as_str()) != Some(id) {
-                return Err(PublicError::new(
-                    ErrorCode::InvalidArgument,
-                    "the profile is not the active one",
-                )
-                .detail(format!("run `nekotui warp profile use {id}` first")));
-            }
-        }
-        self.test().await
+        self.test(id).await
     }
 
     /// Write a catalogue row and then its secrets file.
@@ -1761,19 +2019,149 @@ impl WarpService {
         self.db.save_warp_state(state).await
     }
 
-    /// Bring the tunnel up and make sure the row exists (§11.2 `up`, §7.2, §7.3 п.1–3).
+    // ── the row a profile publishes as (`ADR-0112`) ─────────────────────────────────────────────
+
+    /// Bring one profile's `servers` row to its contract and answer it.
+    ///
+    /// This is the operation the whole pivot rests on: a WARP profile is an ordinary node, so it has
+    /// an ordinary row in an ordinary group, and *this* is what makes that true. Idempotent by
+    /// construction — the same call on a compliant row writes nothing and answers the same id — which
+    /// is what makes "the next connect heals a row the user deleted" (§11.3) the same operation as
+    /// "the first connect creates it".
+    ///
+    /// The port is **derived**, never stored: the profile keeps a `sidecar_slot` and the port is
+    /// `warp_port_at(base, slot)` (rule §22.19, `ADR-0078` decision 8). A slot is allocated once and
+    /// then kept, because the port a row names has to mean the same thing in every plan that contains
+    /// it — a slot derived from the catalogue's order would renumber every row after a deletion.
+    ///
+    /// The row's **tunnel** is the profile's, not the sidecar's (`ADR-0113`): [`Self::row_request`]
+    /// reads it from the profile's secrets, and the store compares the row against it on every call.
+    /// There is deliberately no "is the row still pointing at loopback?" shortcut here any more —
+    /// that check *was* the second pass's defect, because it asked about the sidecar and then reported
+    /// the answer as the node's address.
+    ///
+    /// `profile` names a profile; `None` means the active one, which is what the CLI's `warp up`
+    /// without `--profile` means.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::WarpNotRegistered`] when the machine has no profile at all,
+    /// [`ErrorCode::WarpProfileNotFound`] when a named id is not in the catalogue, and
+    /// [`ErrorCode::ConnectionLimit`] when all sixteen slots are taken — which is the model's own
+    /// ceiling rather than a policy, since a plan carries at most sixteen connections.
+    pub async fn ensure(&self, profile: Option<&str>) -> Result<WarpEnsured, PublicError> {
+        let row = self.resolve_profile(profile).await?;
+        let mut last_error = None;
+        for attempt in 0..3 {
+            let slot = match row.sidecar_slot {
+                Some(slot) => slot,
+                None => match self.db.warp_next_free_slot().await? {
+                    Some(slot) => slot,
+                    None => {
+                        return Err(PublicError::new(
+                            ErrorCode::ConnectionLimit,
+                            "every WARP port slot is taken",
+                        )
+                        .detail(format!(
+                            "the WARP block holds {} slots; remove a profile you no longer use",
+                            neko_domain::ports::WARP_SLOTS
+                        )));
+                    }
+                },
+            };
+            let Some(port) = self.port_for_slot(slot) else {
+                return Err(PublicError::new(
+                    ErrorCode::Internal,
+                    "the WARP slot is outside the port block",
+                )
+                .detail(format!("slot {slot} has no port at this base port")));
+            };
+            let group = self.ensure_group().await?;
+            let request = self.row_request(&row, port);
+            match self
+                .db
+                .warp_ensure_row_for(group.id, group.revision, request)
+                .await
+            {
+                Ok(ensured) => {
+                    match self
+                        .db
+                        .warp_set_profile_row(&row.id, ensured.server_id, slot)
+                        .await
+                    {
+                        Ok(()) => {
+                            return Ok(WarpEnsured {
+                                server_id: ensured.server_id,
+                                slot,
+                                port,
+                            });
+                        }
+                        // The slot is claimed by a `UNIQUE` index, and the only way to reach this arm
+                        // is another profile taking the same slot between the allocation and the
+                        // write. Re-allocating is the whole fix, and the row created above is
+                        // re-pointed by the next attempt rather than orphaned.
+                        Err(error) => last_error = Some(error),
+                    }
+                }
+                Err(error) if error.code == ErrorCode::StaleRevision => last_error = Some(error),
+                Err(error) => return Err(error),
+            }
+            tracing::debug!(target: "warp", attempt, profile = %row.id, "the WARP row could not be ensured; retrying");
+        }
+        Err(last_error.unwrap_or_else(|| {
+            PublicError::new(
+                ErrorCode::Conflict,
+                "the WARP group keeps changing while the row is being created",
+            )
+            .detail("three attempts were made; try again in a moment")
+        }))
+    }
+
+    /// Ensure the row of **every** profile, and answer how many now have one.
+    ///
+    /// The whole-group counterpart of [`Self::ensure`], for the interface's "the group is there and
+    /// its nodes are listed" step: the user added a profile in a modal, and the next thing they see
+    /// should be its row.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the first failing profile reports. The ones before it keep their rows: an `ensure`
+    /// that has already succeeded is idempotent, so stopping halfway leaves a coherent catalogue
+    /// rather than a partial one.
+    pub async fn ensure_rows(&self) -> Result<usize, PublicError> {
+        let profiles = self.db.warp_list_profiles().await?;
+        let mut ensured = 0;
+        for row in &profiles {
+            self.ensure(Some(&row.id)).await?;
+            ensured += 1;
+        }
+        Ok(ensured)
+    }
+
+    /// Bring one profile's tunnel up, creating its row first (§11.2 `up`, §7.2, §7.3 п.1–3).
+    ///
+    /// # The row is created before the engine starts, and that is not §7.3's order any more
+    ///
+    /// §7.3 п.2–3 ("engine first, row second") was a rule about a model where the row existed *only*
+    /// to represent a live tunnel, so a `w` that could not tunnel had to leave nothing behind. Under
+    /// `ADR-0112` the row is a catalogue entry like any other group's — a node that is down is an
+    /// ordinary thing — and the port cannot even be computed before the profile has a slot. The rule
+    /// it is replaced by is §11.3: the next connect heals a row the user deleted.
     ///
     /// # Errors
     ///
     /// [`ErrorCode::WarpNotRegistered`], [`ErrorCode::WarpTosRequired`] and
     /// [`ErrorCode::WarpEngineUnavailable`] in that order, each **before** anything is created, plus
-    /// whatever [`TunnelEngine::up`] reports and whatever [`ensure_row`] reports.
-    pub async fn up(&self, variant: Option<&str>) -> Result<WarpSnapshot, PublicError> {
+    /// whatever [`Self::ensure`] reports and whatever [`TunnelEngine::up`] reports.
+    pub async fn up(
+        &self,
+        profile: Option<&str>,
+        variant: Option<&str>,
+    ) -> Result<WarpSnapshot, PublicError> {
         self.prerequisites().await?;
-        // Engine first, row second (§7.3): a `w` that cannot tunnel must not leave a group and a row
-        // behind, because the next thing the user would see is a selectable server that goes nowhere.
-        self.engine.up(variant).await?;
-        let ensured = self.ensure_row().await?;
+        let ensured = self.ensure(profile).await?;
+        let row = self.resolve_profile(profile).await?;
+        self.engine.up(&row.id, ensured.port, variant).await?;
         self.remember_row(ensured.server_id).await?;
         Ok(Self::overlay(
             self.engine.snapshot(),
@@ -1781,18 +2169,26 @@ impl WarpService {
         ))
     }
 
-    /// Take the tunnel down, putting the Primary back first (§7.3 OFF, rule §22.16).
+    /// Stop **every** sidecar, putting the Primary back first (§7.3 OFF, rule §22.16).
     ///
     /// # Errors
     ///
-    /// [`ErrorCode::Conflict`] when the Primary could not be restored. **The sidecar keeps running
+    /// [`ErrorCode::Conflict`] when the Primary could not be restored. **The sidecars keep running
     /// in that case** and the caller must report that as "WARP is still on" rather than as a failure
     /// to stop: the user is still pointed at a working emergency channel, and cutting it is the one
     /// outcome §22.16 forbids.
     pub async fn down(&self, primary: &dyn PrimarySwitch) -> Result<WarpSnapshot, PublicError> {
         let state = self.load_state().await?;
-        let holding = match state.warp_server_id {
-            Some(row) => primary.current_primary() == Some(row),
+        // "Is WARP the Primary?" is now a question about *any* WARP row, not about one stored id: the
+        // plan holds one Primary, and which of the sixteen rows it is depends on what the user
+        // connected.
+        let holding = match primary.current_primary() {
+            Some(id) => self
+                .db
+                .warp_profile_by_server(id)
+                .await
+                .unwrap_or(None)
+                .is_some(),
             None => false,
         };
         if holding {
@@ -1803,7 +2199,7 @@ impl WarpService {
         // moved Primary by hand, restoring the remembered one would be the algorithm overwriting a
         // decision the user just made.
         self.clear_previous().await?;
-        self.engine.down().await?;
+        self.engine.down(None).await?;
         Ok(self.reported().await)
     }
 
@@ -1817,7 +2213,7 @@ impl WarpService {
         if snapshot.phase == WarpPhase::Up {
             return self.down(primary).await;
         }
-        let snapshot = self.up(None).await?;
+        let snapshot = self.up(None, None).await?;
         let row = snapshot.server_id.ok_or_else(|| {
             PublicError::new(
                 ErrorCode::Internal,
@@ -1845,18 +2241,24 @@ impl WarpService {
         Ok(self.reported().await)
     }
 
-    /// Probe every variant (§11.2's `test`), recording the best as the preference.
+    /// Probe every variant of one profile (§11.2's `test`), recording the best as the preference.
     ///
     /// # Errors
     ///
     /// [`ErrorCode::WarpNotRegistered`], [`ErrorCode::WarpEngineUnavailable`] and the empty-table
     /// [`ErrorCode::WarpUnreachable`] carrying the incident that says nothing was tried.
-    pub async fn test(&self) -> Result<Vec<WarpProbeReport>, PublicError> {
+    pub async fn test(&self, profile: Option<&str>) -> Result<Vec<WarpProbeReport>, PublicError> {
         self.prerequisites().await?;
-        self.engine.test().await
+        let row = self.resolve_profile(profile).await?;
+        let ensured = self.ensure(Some(&row.id)).await?;
+        self.engine.test(&row.id, ensured.port).await
     }
 
     /// Everything `nekotui doctor` says about this subsystem (§15.3).
+    ///
+    /// The row half of the answer is about the **active** profile (`ADR-0112`): with one row per
+    /// profile, "is the row present and does its port match" is a question about a particular node,
+    /// and the active one is the node a bare `warp up` would start.
     pub async fn doctor(&self) -> WarpDoctor {
         let snapshot = self.status();
         let state = self.load_state().await.ok();
@@ -1871,10 +2273,16 @@ impl WarpService {
             .engine_handle
             .as_ref()
             .and_then(WarpEngineHandle::engine_info);
-        let row = state.as_ref().and_then(|state| state.warp_server_id);
-        let group = self.warp_group().await;
-        let row_port_matches = match (row, group) {
-            (Some(id), Some(group)) => self.row_port_matches(group.id, id).await,
+        let active = self.db.warp_active_profile().await.ok().flatten();
+        let row = active.as_ref().and_then(|profile| profile.server_id);
+        let row_port_matches = match (active.as_ref(), row) {
+            (Some(profile), Some(id)) => match profile
+                .sidecar_slot
+                .and_then(|slot| self.port_for_slot(slot))
+            {
+                Some(port) => self.row_matches_sidecar(id, port).await,
+                None => false,
+            },
             _ => false,
         };
         WarpDoctor {
@@ -1905,8 +2313,12 @@ impl WarpService {
     /// Forget this machine's WARP device (§11.2).
     ///
     /// The order is the one §11.2 names and the one rule §22.16 requires: put the Primary back, stop
-    /// the sidecar, delete `account.json`, clear the row. Nothing is deleted if the first step fails —
-    /// a `forget` that left a running tunnel behind an invisible row would be the worst of both.
+    /// the sidecars, delete `account.json`, clear the state. Nothing is deleted if the first step
+    /// fails — a `forget` that left a running tunnel behind an invisible row would be the worst of
+    /// both.
+    ///
+    /// The **rows stay**: they are ordinary rows in an ordinary group, and the next `warp up` on this
+    /// machine — or on the next one this backup is restored to — heals them.
     ///
     /// # Errors
     ///
@@ -1914,8 +2326,13 @@ impl WarpService {
     /// deleted; [`ErrorCode::IoError`] when the account file cannot be removed.
     pub async fn forget(&self, primary: &dyn PrimarySwitch) -> Result<WarpSnapshot, PublicError> {
         let state = self.load_state().await?;
-        let holding = match state.warp_server_id {
-            Some(row) => primary.current_primary() == Some(row),
+        let holding = match primary.current_primary() {
+            Some(id) => self
+                .db
+                .warp_profile_by_server(id)
+                .await
+                .unwrap_or(None)
+                .is_some(),
             None => false,
         };
         if holding {
@@ -1923,15 +2340,13 @@ impl WarpService {
                 .await?;
         }
         self.clear_previous().await?;
-        self.engine.down().await?;
+        self.engine.down(None).await?;
         self.accounts.remove()?;
-        // The SOCKS row stays (§11.2): it is an ordinary row in an ordinary group, and the next
-        // `warp up` on this machine — or on the next one this backup is restored to — heals it.
         let generation = state.generation.saturating_add(1);
         self.db.clear_warp_state(generation).await?;
-        // The account file and the row are two of the snapshot's inputs, and both were just changed:
-        // publish before reading, or this returns `registered: true` next to a file that no longer
-        // exists (`TunnelEngine::refresh`).
+        // The account file and the catalogue are two of the snapshot's inputs, and both were just
+        // changed: publish before reading, or this returns `registered: true` next to a file that no
+        // longer exists (`TunnelEngine::refresh`).
         self.engine.refresh().await?;
         Ok(self.reported().await)
     }
@@ -1992,33 +2407,60 @@ impl WarpService {
         Ok(())
     }
 
-    /// §7.3 п.3 and §11.3: the `WARP` group and its one row, brought to the contract.
-    async fn ensure_row(&self) -> Result<neko_store::WarpRowEnsure, PublicError> {
-        // A revision conflict is the ordinary answer when something else edited the catalog between
-        // the read and the write, so it is retried — exactly as every other write in the product does.
-        for attempt in 0..3 {
-            let group = self.ensure_group().await?;
-            match self
-                .db
-                .warp_ensure_row(group.id, group.revision, self.port)
-                .await
-            {
-                Ok(ensured) => return Ok(ensured),
-                Err(error) if error.code == ErrorCode::StaleRevision && attempt < 2 => {
-                    tracing::debug!(
-                        target: "warp",
-                        attempt,
-                        "the WARP group changed while the row was being ensured; retrying"
-                    );
+    /// The profile a call means when it does not name one.
+    ///
+    /// `None` is the active profile — the one a bare `warp up` starts — and it is resolved here
+    /// rather than at each call site so that "no profile at all" and "no such profile" stay two
+    /// different answers with two different remedies.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::WarpProfileNotFound`] for an id that is not in the catalogue, and
+    /// [`ErrorCode::WarpNotRegistered`] when the machine has no profile to fall back to.
+    async fn resolve_profile(&self, profile: Option<&str>) -> Result<WarpProfileRow, PublicError> {
+        // A profile the user just added in the modal has to be reachable before the actor's next
+        // health tick, and the legacy `account.json` materialisation runs inside the actor.
+        let _ = self.engine.refresh().await;
+        let profiles = self.db.warp_list_profiles().await?;
+        match profile {
+            Some(id) => profiles
+                .into_iter()
+                .find(|row| row.id == id)
+                .ok_or_else(|| {
+                    PublicError::new(
+                        ErrorCode::WarpProfileNotFound,
+                        "no WARP profile with this id",
+                    )
+                    .detail(format!("{id:?} is not in warp_profiles"))
+                }),
+            // One profile and no explicit active one is the same thing as active: a machine that has
+            // exactly one node has no ambiguity for the active flag to resolve.
+            None => {
+                let active = profiles.iter().position(|row| row.is_active);
+                match active {
+                    Some(index) => Ok(profiles
+                        .into_iter()
+                        .nth(index)
+                        .expect("index from position")),
+                    None if profiles.len() == 1 => {
+                        Ok(profiles.into_iter().next().expect("len checked"))
+                    }
+                    // Several profiles and none chosen is **not** "no profile": the catalogue is
+                    // there and the remedy is to pick one, which is a different sentence and a
+                    // different code from "add one".
+                    None if !profiles.is_empty() => Err(PublicError::new(
+                        ErrorCode::WarpProfileNotFound,
+                        "no WARP profile is active",
+                    )
+                    .detail("choose one with `nekotui warp profile use <id>`")),
+                    None => Err(PublicError::new(
+                        ErrorCode::WarpNotRegistered,
+                        "this machine has no WARP profile",
+                    )
+                    .detail("add one with `nekotui warp profile add --generate`")),
                 }
-                Err(error) => return Err(error),
             }
         }
-        Err(PublicError::new(
-            ErrorCode::Conflict,
-            "the WARP group keeps changing while the row is being created",
-        )
-        .detail("three attempts were made; try again in a moment"))
     }
 
     /// The `WARP` group, created on first `up` (handbook §6.2's `WARP_GROUP_NAME`).
@@ -2050,6 +2492,10 @@ impl WarpService {
         })
     }
 
+    /// The `WARP` group, if it exists.
+    ///
+    /// `None` rather than an error: "the group has not been created yet" is an ordinary state — a
+    /// machine that has profiles but has never connected has no rows to put anywhere.
     async fn warp_group(&self) -> Option<GroupRow> {
         let groups = self.db.list_groups().await.ok()?;
         groups
@@ -2061,21 +2507,90 @@ impl WarpService {
             })
     }
 
-    /// Whether the stored row still points at the computed WARP port (§15.3's last check).
+    /// Whether the active profile's row is a WARP node whose **sidecar** port is the one its slot
+    /// implies (§15.3's last check).
     ///
-    /// Answers `false` when there is no row at all, which is the same as "it does not match" from
+    /// Read from the stored `spec_json` and not from the summary's `address`/`port`, and that is the
+    /// whole of `ADR-0113`: those two columns are the **tunnel's** now, so a check against them would
+    /// be asking whether a Cloudflare address equals a loopback port. The sidecar address lives in the
+    /// spec, and this is the only place that reads it.
+    ///
+    /// Answers `false` when there is no such row, which is the same as "it does not match" from
     /// `doctor`'s point of view: there is nothing to point anywhere.
-    async fn row_port_matches(&self, group_id: GroupId, row: ServerId) -> bool {
-        let Ok(catalog) = self.db.list_summaries(group_id).await else {
+    async fn row_matches_sidecar(&self, row: ServerId, port: u16) -> bool {
+        let Ok(Some(stored)) = self.db.get_server(row).await else {
             return false;
         };
-        let (_, servers) = catalog;
-        servers
-            .iter()
-            .find(|summary| summary.id == row)
-            .is_some_and(|summary| {
-                summary.address.as_ref() == "127.0.0.1" && summary.port == self.port
-            })
+        stored
+            .spec
+            .sidecar_endpoint()
+            .is_some_and(|sidecar| sidecar.host == "127.0.0.1" && sidecar.port == port)
+    }
+
+    /// One profile's secrets, for the one question this layer asks of them: which endpoint the tunnel
+    /// dials (`ADR-0113`).
+    ///
+    /// The same dereference the engine actor performs — the legacy row reads `account.json`, every
+    /// other row reads its own `0600` file — but reached through the service's own stores, because the
+    /// service is what builds the row request and the actor is not reachable from there.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::IoError`] or a parse failure from the store when the profile's file is missing or
+    /// damaged. The one caller treats that as "no tunnel chosen yet" rather than as fatal, and says so.
+    fn secrets_for(&self, profile: &str) -> Result<WarpSecrets, PublicError> {
+        if profile == WARP_LEGACY_PROFILE_ID {
+            return Ok(WarpSecrets::Masque(self.accounts.load()?));
+        }
+        self.profiles.load(profile)
+    }
+
+    /// The request that brings one profile's node row to its contract (`ADR-0113`).
+    ///
+    /// Four facts, and three of them are the ones the store cannot derive on its own: which profile
+    /// the row publishes, which transport it wears, and which Cloudflare endpoint it is *about*. The
+    /// sidecar's port is the caller's, because it comes from the slot the caller just allocated.
+    ///
+    /// # The tunnel, and why a missing secrets file is not an error
+    ///
+    /// The tunnel address is read from the profile's **secrets** when they can be read, and falls back
+    /// to loopback when they cannot. §15.3 names loopback as the honest answer for "the tunnel has not
+    /// chosen an endpoint yet", and a profile whose `0600` file is missing is exactly that state — so
+    /// this is not a special case, it is the last rung of the ladder. Refusing instead would hide the
+    /// node from the group, and the node is the thing the user has to see in order to remove it.
+    ///
+    /// The port on that fallback is the transport's own default rather than a guess: `443` for MASQUE
+    /// (the engine's default, since the account names only an address) and `2408` for WireGuard (the
+    /// port every measured working attempt used, `ADR-0108`).
+    ///
+    /// # It is deterministic, which is what keeps the row from churning
+    ///
+    /// [`dial_endpoint`] draws nothing, so the same profile answers the same tunnel every call — and
+    /// `matches_contract` in the store therefore leaves a compliant row alone. A resolver that drew a
+    /// fresh pool address per call would repair the row (and bump the group's revision) on every
+    /// connect.
+    fn row_request(&self, row: &WarpProfileRow, port: u16) -> WarpRowRequest {
+        // A `match` rather than `map(..).unwrap_or_else(..)`: the fallback is the *absence* of a
+        // secrets file, and a `Result` combinator chain reads as if both arms were ordinary
+        // computation. Spelling the two arms makes the deliberate one — "no endpoint chosen yet" —
+        // visible at the call site.
+        let tunnel = match self.secrets_for(&row.id) {
+            Ok(secrets) => dial_endpoint(&secrets, row.endpoint.as_deref()),
+            Err(_) => Endpoint {
+                host: "127.0.0.1".to_owned(),
+                port: match transport_of(row) {
+                    WarpTunnelKind::Masque => MASQUE_DIAL_PORT,
+                    WarpTunnelKind::WireGuard => neko_runtime::warp::wgconf::own_endpoint_port(&[]),
+                },
+            },
+        };
+        WarpRowRequest {
+            profile_id: row.id.clone(),
+            profile_name: row.name.clone(),
+            transport: transport_of(row),
+            tunnel,
+            sidecar_port: port,
+        }
     }
 
     async fn remember_row(&self, server_id: ServerId) -> Result<(), PublicError> {

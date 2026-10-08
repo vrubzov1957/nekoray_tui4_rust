@@ -183,7 +183,31 @@ fn append_protocol_fields(rows: &mut Vec<(&'static str, String)>, spec: &ServerS
                 },
             ));
         }
+        // A `WGx`/`Mu` node has **two** addresses, and this is the one place both are visible: the
+        // tunnel (what the node is about — the same value the `address` column and the summary carry)
+        // and the sidecar (what the runtime dials). Both are read off the spec and neither is derived
+        // here, which is why this arm needs no WARP knowledge and no port arithmetic: the ports are
+        // fields, not something to work out (`ADR-0113`).
+        ServerSpec::Wgx(node) => append_warp_node(rows, node, "WireGuard/UDP"),
+        ServerSpec::Mu(node) => append_warp_node(rows, node, "MASQUE/QUIC"),
     }
+}
+
+/// The two addresses of a `WGx`/`Mu` node, plus the transport the badge names.
+fn append_warp_node(
+    rows: &mut Vec<(&'static str, String)>,
+    node: &neko_domain::WarpNodeSpec,
+    network: &str,
+) {
+    rows.push(("Network", network.to_owned()));
+    rows.push((
+        "Endpoint",
+        format!("{}:{}", node.tunnel.host, node.tunnel.port),
+    ));
+    rows.push((
+        "Sidecar",
+        format!("{}:{}", node.sidecar.host, node.sidecar.port),
+    ));
 }
 
 fn append_tls(rows: &mut Vec<(&'static str, String)>, tls: &TlsOptions) {

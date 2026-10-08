@@ -300,17 +300,36 @@ enum DbMsg {
         ids: Vec<ServerId>,
         reply: Reply<bool>,
     },
-    /// Bring WARP's SOCKS row to its contract — create it, or repair the user's edit of it.
+    /// Bring **one profile's** node row to its contract — create it, or repair the user's edit of it.
     ///
-    /// A store operation rather than a service loop, so that the row's contract (loopback, the
-    /// computed WARP port, SOCKS v5, no credentials) has exactly one owner. `ADR-0080` decision 4
-    /// explains why the generic import path cannot do this job.
+    /// A store operation rather than a service loop, so that the row's contract (the tunnel's
+    /// endpoint as the address, the profile's computed WARP port as the sidecar, the transport as the
+    /// protocol) has exactly one owner. `ADR-0080` decision 4 explains why the generic import path
+    /// cannot do this job; `ADR-0112` explains why it is one row **per profile** rather than one per
+    /// installation, and `ADR-0113` why the row is the tunnel rather than the sidecar.
     #[cfg(feature = "warp")]
-    WarpEnsureRow {
+    WarpEnsureRowFor {
         group_id: GroupId,
         expected_revision: u64,
-        port: u16,
+        request: crate::warp::WarpRowRequest,
         reply: Reply<WarpRowEnsure>,
+    },
+    /// The lowest WARP port slot no profile holds, or `None` when the block is full.
+    #[cfg(feature = "warp")]
+    WarpNextFreeSlot(Reply<Option<u16>>),
+    /// Record the row and the slot a profile was given.
+    #[cfg(feature = "warp")]
+    WarpSetProfileRow {
+        id: String,
+        server_id: ServerId,
+        slot: u16,
+        reply: Reply<()>,
+    },
+    /// The profile a `servers` row belongs to, if it belongs to one.
+    #[cfg(feature = "warp")]
+    WarpProfileByServer {
+        server_id: ServerId,
+        reply: Reply<Option<String>>,
     },
     /// The whole profile catalogue, oldest first.
     #[cfg(feature = "warp")]
@@ -1082,23 +1101,68 @@ impl DbHandle {
         recv(rx).await
     }
 
-    /// Bring WARP's SOCKS row to its contract, creating it when it is gone.
+    /// Bring one profile's node row to its contract, creating it when it is gone (`ADR-0112`).
     ///
     /// Idempotent by construction: the same call on a compliant row answers the same id with
-    /// `created = false, repaired = false` and writes nothing, which is what makes "the next `up`
-    /// heals a row the user deleted" (§11.3) the same operation as "the first `up` creates it".
+    /// `created = false, repaired = false` and writes nothing, which is what makes "the next connect
+    /// heals a row the user deleted" (§11.3) the same operation as "the first connect creates it".
     #[cfg(feature = "warp")]
-    pub async fn warp_ensure_row(
+    pub async fn warp_ensure_row_for(
         &self,
         group_id: GroupId,
         expected_revision: u64,
-        port: u16,
+        request: crate::warp::WarpRowRequest,
     ) -> Result<WarpRowEnsure, PublicError> {
         let (tx, rx) = oneshot::channel();
-        self.send(DbMsg::WarpEnsureRow {
+        self.send(DbMsg::WarpEnsureRowFor {
             group_id,
             expected_revision,
-            port,
+            request,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    /// The lowest WARP port slot no profile holds, or `None` when the block is full.
+    #[cfg(feature = "warp")]
+    pub async fn warp_next_free_slot(&self) -> Result<Option<u16>, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::WarpNextFreeSlot(tx)).await?;
+        recv(rx).await
+    }
+
+    /// Record the row and the slot a profile was given.
+    #[cfg(feature = "warp")]
+    pub async fn warp_set_profile_row(
+        &self,
+        id: &str,
+        server_id: ServerId,
+        slot: u16,
+    ) -> Result<(), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::WarpSetProfileRow {
+            id: id.to_owned(),
+            server_id,
+            slot,
+            reply: tx,
+        })
+        .await?;
+        recv(rx).await
+    }
+
+    /// The profile a `servers` row belongs to, if it belongs to one (`ADR-0112`).
+    ///
+    /// The question the connect path asks before it dials a row: a WARP row's peer is a local process
+    /// this product owns, so the row's sidecar has to be running before the runtime can dial it.
+    #[cfg(feature = "warp")]
+    pub async fn warp_profile_by_server(
+        &self,
+        server_id: ServerId,
+    ) -> Result<Option<String>, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::WarpProfileByServer {
+            server_id,
             reply: tx,
         })
         .await?;
@@ -1661,15 +1725,33 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
             send_reply(reply, crate::warp::any_survives(conn, &ids));
         }
         #[cfg(feature = "warp")]
-        DbMsg::WarpEnsureRow {
+        DbMsg::WarpEnsureRowFor {
             group_id,
             expected_revision,
-            port,
+            request,
             reply,
         } => send_reply(
             reply,
-            crate::warp::ensure_row(conn, group_id, expected_revision, port),
+            crate::warp::ensure_row_for(conn, group_id, expected_revision, &request),
         ),
+        #[cfg(feature = "warp")]
+        DbMsg::WarpNextFreeSlot(reply) => {
+            send_reply(reply, crate::warp::next_free_slot(conn));
+        }
+        #[cfg(feature = "warp")]
+        DbMsg::WarpSetProfileRow {
+            id,
+            server_id,
+            slot,
+            reply,
+        } => send_reply(
+            reply,
+            crate::warp::set_profile_row(conn, &id, server_id, slot),
+        ),
+        #[cfg(feature = "warp")]
+        DbMsg::WarpProfileByServer { server_id, reply } => {
+            send_reply(reply, crate::warp::profile_by_server(conn, server_id));
+        }
         #[cfg(feature = "warp")]
         DbMsg::WarpListProfiles(reply) => {
             send_reply(reply, crate::warp::list_profiles(conn));
@@ -1792,6 +1874,11 @@ fn protocol_from_db(value: &str) -> rusqlite::Result<neko_domain::ProtocolKind> 
         "hysteria2" => Ok(ProtocolKind::Hysteria2),
         "tuic" => Ok(ProtocolKind::Tuic),
         "socks" => Ok(ProtocolKind::Socks),
+        // The two WARP node kinds (`ADR-0113`). They are ordinary `protocol` column values rather
+        // than a WARP-private encoding, which is what lets a node of this kind be listed, searched,
+        // exported and re-read by the generic catalogue path with no special case.
+        "wgx" => Ok(ProtocolKind::Wgx),
+        "mu" => Ok(ProtocolKind::Mu),
         other => Err(invalid_db(format!("unknown protocol {other}"))),
     }
 }
@@ -1821,6 +1908,11 @@ pub(crate) fn protocol_to_db(value: neko_domain::ProtocolKind) -> &'static str {
         ProtocolKind::Hysteria2 => "hysteria2",
         ProtocolKind::Tuic => "tuic",
         ProtocolKind::Socks => "socks",
+        // The wire spelling of the two WARP node kinds (`ADR-0113`), lowercase like every other
+        // value in this column. `protocol_from_db` is the inverse, and the pair is asserted together
+        // in this module's tests so a value added to one and not the other fails a check.
+        ProtocolKind::Wgx => "wgx",
+        ProtocolKind::Mu => "mu",
     }
 }
 

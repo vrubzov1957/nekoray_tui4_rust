@@ -145,6 +145,12 @@ pub fn canonical_uri(spec: &ServerSpec, name: &str) -> Option<String> {
                 fragment
             ))
         }
+        // A WARP node has no share-link form, and `None` is the honest answer rather than a
+        // composed one: the Cloudflare endpoint in the `address` column means nothing without the
+        // profile's key, and the key is deliberately not in the spec (§22.11). `y`/`Y` therefore
+        // copy nothing for such a row, which is exactly what `ADR-0037` requires — a capability is
+        // not drawn when it is not there (`ADR-0113`).
+        ServerSpec::Wgx(_) | ServerSpec::Mu(_) => None,
     }
 }
 

@@ -14,12 +14,11 @@ pub const PURPLE: Color = Color::Rgb(203, 166, 247);
 pub const PEACH: Color = Color::Rgb(250, 179, 135);
 pub const CYAN: Color = Color::Rgb(148, 226, 213);
 pub const MAUVE: Color = Color::Rgb(203, 166, 247);
-/// The `WGx` badge's colour: `WireGuard` through the Xray sidecar (`ADR-0106`).
+/// The `proto` badge colour of a `WGx`/`Mu` node (`ADR-0113`).
 ///
-/// The palette has no brown and the closest hue — [`PEACH`] — is already spoken for by Shadowsocks,
-/// so this is a new entry rather than a borrow: two protocols sharing a colour would make the
-/// `proto` column say two things at once. The value is a warm mid-brown chosen for contrast on
-/// [`BASE`]/[`MANTLE`] rather than for its place in a scale; the badge is the only thing that uses it.
+/// One colour for both variants: they are the two transports of one kind of node — a Cloudflare
+/// tunnel built by a sidecar — and the badge text is what tells them apart. A second hue would be
+/// spending a colour on a distinction the label already makes.
 pub const BROWN: Color = Color::Rgb(180, 138, 92);
 
 // Go-reference header palette. The entire title row changes surface so runtime ownership is

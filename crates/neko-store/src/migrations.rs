@@ -19,10 +19,11 @@ const MIGRATION_12: &str = include_str!("../migrations/0012_warp_state.sql");
 const MIGRATION_13: &str = include_str!("../migrations/0013_zapret_partial_groups.sql");
 const MIGRATION_14: &str = include_str!("../migrations/0014_zapret_outcome_vocabulary.sql");
 const MIGRATION_15: &str = include_str!("../migrations/0015_warp_profiles.sql");
+const MIGRATION_16: &str = include_str!("../migrations/0016_warp_profile_rows.sql");
 /// A **repair**, not a schema step — see the block in [`migrate`] and the file's own header for why
 /// it lives outside `migrations/`.
 const REPAIR_9: &str = include_str!("../repairs/0009_zapret_last_strategy_restored.sql");
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 15;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 16;
 
 pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
@@ -325,6 +326,25 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         tx.execute_batch(MIGRATION_15)?;
         tx.execute(
             "INSERT INTO schema_migrations(version, applied_at) VALUES(15, ?1)",
+            [now_ms()],
+        )?;
+        tx.commit()?;
+    }
+    if current < 16 {
+        // `0016` is two `ALTER TABLE … ADD COLUMN` statements plus two partial indexes — the additive
+        // shape, like `0006`/`0007`, `0011` and `0013`, and for the same reason it needs none of
+        // `0004`'s care: nothing is dropped, nothing is rebuilt, and nothing references the new
+        // columns. Both are nullable with no default, which is what every existing row already means —
+        // a profile recorded before this column existed has no row and no slot — so there is nothing
+        // to backfill. A failure leaves the schema at version 15 rather than half-migrated.
+        //
+        // The `is_active` unique index is deliberately **not** touched: it answers "which profile a
+        // bare `warp up` starts", which stays single. Several sidecars running at once is a fact about
+        // the engine, not about this column, and the file's own header says so.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_16)?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(16, ?1)",
             [now_ms()],
         )?;
         tx.commit()?;

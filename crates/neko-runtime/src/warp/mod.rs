@@ -51,9 +51,11 @@ pub mod xray_wg;
 
 pub use account::{AccountStore, WarpAccount};
 pub use decoy::{DecoyPart, NoiseEntry, WarpDecoy};
-pub use engine::{LOG_NAME, RunningWarp, WarpRuntimePaths, sweep_orphans};
+pub use engine::{LOG_NAME, RunningWarp, WarpRuntimePaths, sweep_all, sweep_orphans};
 pub use probe::{parse_trace, probe};
-pub use profile::{WarpAttempt, WarpSecrets, WireGuardMaterial, attempts_for};
+pub use profile::{
+    MASQUE_DIAL_PORT, WarpAttempt, WarpSecrets, WireGuardMaterial, attempts_for, dial_endpoint,
+};
 pub use profile_store::ProfileStore;
 pub use redact::redact;
 pub use register::{RegisterOptions, register, register_wg};

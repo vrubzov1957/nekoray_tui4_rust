@@ -29,18 +29,17 @@
 use crate::{ErrorCode, ServerId};
 use serde::{Deserialize, Serialize};
 
-/// The name of the group WARP's SOCKS row lives in.
+/// The name of the group WARP's SOCKS rows live in.
 ///
-/// A name rather than a kind, because WARP does not get a kind: it is an ordinary group holding an
-/// ordinary row, which is what makes §22.13 hold by construction rather than by discipline.
+/// A name rather than a kind, because WARP does not get a kind: it is an ordinary group holding
+/// ordinary rows, which is what makes §22.13 hold by construction rather than by discipline.
 pub const WARP_GROUP_NAME: &str = "WARP";
 
-/// The display name of the one row that may point at the sidecar.
-///
-/// Spelled out rather than derived from the port so that the row's name survives a move of the base
-/// port — a user who reads `WARP 127.0.0.1:2096` in one run and `WARP 127.0.0.1:3171` in the next has
-/// no way to tell it is the same row.
-pub const WARP_ROW_NAME: &str = "WARP (локальный sidecar)";
+// There was a second constant here, `WARP_ROW_NAME` — the display name of the one row that could
+// point at the sidecar — and `ADR-0112` removed it with the ceiling it described. A row is now named
+// after the **profile** it publishes (`ensure_row_for`), so the name is per-node and the constant has
+// nothing to spell: a fixed name would be a fixed number of rows again, which is the thing the pivot
+// removed.
 
 /// The name the legacy single `account.json` is given when it is materialised into the catalogue.
 ///
@@ -304,6 +303,14 @@ pub struct WarpProfileSummary {
     /// The last verdict this profile's probe produced, whatever it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<WarpVerdict>,
+    /// The `servers` row this profile publishes as, once one has been created (`ADR-0112`).
+    ///
+    /// The link the connect path walks in the other direction: a row's id reaches the profile, and
+    /// the profile reaches the port its sidecar has to be listening on before that row is dialable.
+    /// `None` means the profile has never been ensured, which is an ordinary state for a profile the
+    /// user added and never connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<ServerId>,
 }
 
 impl WarpProfileSummary {
@@ -776,6 +783,7 @@ mod tests {
             last_ok_at: None,
             last_ok_variant: None,
             verdict: None,
+            server_id: None,
         };
         let value = serde_json::to_value(&profile).expect("serialize");
         let mut keys: Vec<&str> = value
@@ -838,6 +846,7 @@ mod tests {
             last_ok_at: None,
             last_ok_variant: None,
             verdict: Some(WarpVerdict::Unreachable),
+            server_id: None,
         };
         assert_eq!(profile.verdict_cell(), "✗ нет ответа");
         profile.verdict = Some(WarpVerdict::Off);
@@ -885,6 +894,5 @@ mod tests {
     #[test]
     fn the_legacy_profile_has_one_spelled_out_name() {
         assert_eq!(WARP_LEGACY_PROFILE_NAME, "WARP (MASQUE)");
-        assert_ne!(WARP_LEGACY_PROFILE_NAME, WARP_ROW_NAME);
     }
 }

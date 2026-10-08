@@ -347,6 +347,11 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
                 return Err("SOCKS credentials contain invalid characters".into());
             }
         }
+        // Nothing to normalize: a WARP node has no importable credentials, no TLS block and no
+        // transport, and its tunnel — the endpoint `validate_endpoint` above checked — is the only
+        // address a link could have carried. The sidecar is derived from the profile's slot rather
+        // than parsed, so there is nothing here that could be wrong in a file (`ADR-0113`).
+        ServerSpec::Wgx(_) | ServerSpec::Mu(_) => {}
     }
 
     Ok(MappingOutcome {
@@ -385,6 +390,10 @@ fn normalize_endpoint(spec: &mut ServerSpec) {
         ServerSpec::Hysteria2(v) => &mut v.endpoint,
         ServerSpec::Tuic(v) => &mut v.endpoint,
         ServerSpec::Socks(v) => &mut v.endpoint,
+        // The endpoint that gets trimmed and validated is the **tunnel**, because that is what
+        // `ServerSpec::endpoint()` answers and what the user reads (`ADR-0113`). The sidecar is
+        // loopback by construction and is never parsed from anything.
+        ServerSpec::Wgx(v) | ServerSpec::Mu(v) => &mut v.tunnel,
     };
     endpoint.host = endpoint
         .host
