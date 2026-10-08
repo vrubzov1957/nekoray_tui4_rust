@@ -339,24 +339,35 @@ pub fn render(frame: &mut Frame, state: &UiState) {
         // fields, because it is the answer to the question the user is about to have.
         //
         // The two arms are one modal on purpose: the first question is where the profile comes from,
-        // and both answers share everything after it. The `source` and `field` indices are `u8`s (see
-        // the variant's doc), which is why the selection is rendered from comparisons rather than
-        // from a `match` on an enum.
+        // and both answers share everything after it.
+        //
+        // The four rows are a **cursor list** (`ADR-0109`), and the shape is the one every list in
+        // this interface already has: a `>` marks the row the cursor is on, the arrows move it, and
+        // `Enter` does what the row says. The alternative — one field at a time with `Tab`, which is
+        // what this was — makes the user learn a second navigation idiom inside a modal that is only
+        // four rows tall, and hides the shape of the form: with a cursor the user can *see* that there
+        // are three settings and one action.
+        //
+        // The last row is the action rather than a fourth setting. A cursor list whose bottom row is
+        // what the user came to do is what lets plain `Enter` mean "do it" without a modifier, and the
+        // reason this modal used to refuse plain `Enter` was that it had no way to say *which* thing
+        // Enter would do.
         #[cfg(feature = "warp")]
         ModalState::WarpAdd {
             source,
             transport,
             path,
             field,
-            accept_tos,
             error,
         } => {
-            let active = match *field {
-                0 => "source",
-                1 => "transport",
-                2 => "path",
-                _ => "terms",
-            };
+            // The cursor marker, one per row, so the four lines are the same width and the eye can
+            // find the cursor without the row shifting when it arrives.
+            let (c0, c1, c2, c3) = (
+                if *field == 0 { ">" } else { " " },
+                if *field == 1 { ">" } else { " " },
+                if *field == 2 { ">" } else { " " },
+                if *field == 3 { ">" } else { " " },
+            );
             let (generate, import) = if *source == 0 {
                 ("(*)", "( )")
             } else {
@@ -367,28 +378,28 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             } else {
                 ("( )", "(*)")
             };
-            let path_line = if *source == 0 {
-                "Path: — (a generated profile has no file to read)".to_owned()
+            // The path row is drawn on both arms, and on the generate arm it says why it is inert
+            // rather than going away: a row that disappears and reappears as the cursor moves is the
+            // jump this shape exists to remove.
+            let path_value = if *source == 0 {
+                "— (a generated profile reads no file)".to_owned()
             } else {
-                format!("Path: {path}")
+                path.clone()
             };
-            // The terms are rendered only on the arm that has them, and shown as satisfied rather than
-            // absent on the other: a user who switches arms should see the requirement change, not a
-            // line silently disappear and reappear.
+            // The acceptance line replaces the tick that used to be here. It is a statement of what
+            // the button below it does, not a control: nothing to tab to, nothing to forget, and the
+            // user cannot arrive at a create that was refused for a box they did not notice.
             let terms = if *source == 0 {
-                format!(
-                    "[{}] I accept Cloudflare's terms of service — required to register",
-                    if *accept_tos { "x" } else { " " }
-                )
+                "Creating a profile registers a new device and accepts Cloudflare's terms of service."
             } else {
-                "[–] Terms — not asked for on an import; it registers nothing".to_owned()
+                "Importing registers nothing, so no terms are accepted."
             };
             let error_line = error
                 .as_deref()
                 .map_or(String::new(), |value| format!("\n\nError: {value}"));
             frame.render_widget(
                 Paragraph::new(format!(
-                    "! Cloudflare's registration endpoint is blocked by many providers.\n  Connect through a server (or a zapret exit) that can reach\n  api.devices.cloudflare.com and turn TUN on first — otherwise this times out.\n\n{generate} Generate here — register a new device now\n{import} Import file — read an existing WireGuard/MASQUE profile\n\nTransport:\n{wireguard} WireGuard — through the bundled xray engine\n{masque} MASQUE — through usque\n\n{path_line}\n\n{terms}\n\nField: {active} · Tab/Shift+Tab switches · ←/→/Space selects · Ctrl+Enter/F2 creates · Esc cancels{error_line}"
+                    "! Cloudflare's registration endpoint is blocked by many providers.\n  Connect through a server (or a zapret exit) that can reach\n  api.devices.cloudflare.com and turn TUN on first — otherwise this times out.\n\n{c0} Source      {generate} Generate here   {import} Import file\n{c1} Transport   {wireguard} WireGuard — bundled xray engine   {masque} MASQUE — usque\n{c2} Path        {path_value}\n{c3} Create      obtain the profile now\n\n{terms}\n\n↑/↓ or Tab moves · ←/→ or Space changes the row · Enter activates the row · Esc cancels{error_line}"
                 ))
                 .block(block.title(" Add a WARP profile "))
                 .wrap(Wrap { trim: false }),

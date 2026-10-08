@@ -22,11 +22,6 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-// Gated with the arm that names it (`ADR-0084`): the add modal's transport selector is the only place
-// this type is touched, and that arm does not exist in a default build.
-#[cfg(feature = "warp")]
-use neko_domain::warp::WarpTunnelKind;
-
 const GRAPH_FRAME_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,17 +114,136 @@ struct ZapretReads {
     engine: Option<neko_domain::ZapretEngineSnapshot>,
 }
 
+/// A WARP transition — connecting to a profile, or sweeping its variants — running on the Tokio
+/// runtime instead of the render thread.
+///
+/// This is the fix for the reported freeze, and the freeze was not a slow engine: `toggle` reaches
+/// `WarpControl::up`, which **sweeps the attempt table** under `UP_BUDGET` (40 s) with a per-attempt
+/// `PROBE_TIMEOUT` (8 s). Awaiting that inline means no input and no repaint for as long as the sweep
+/// runs — and on a profile whose table is one address × fifty ports it runs the whole budget, which
+/// is the "hung for a minute, dead" the maintainer reported. Nothing here is a *decision*: the caller
+/// has already made it, including which profile is under the cursor, and [`apply_pending_warp`] is
+/// the only place the result lands.
+///
+/// The refusal that guards the second press lives in [`PendingWork::warp_in_flight`], and it is a
+/// correctness requirement rather than a courtesy for the same reason the plane controls refuse:
+/// `toggle` reads the phase rather than counting presses (§7.3), so a second press issued before the
+/// first landed would be applied against the pre-transition phase and cancel it out.
+#[cfg(feature = "warp")]
+struct PendingWarp {
+    handle: tokio::task::JoinHandle<WarpOutcome>,
+}
+
+/// What a WARP transition is for.
+///
+/// The connect arm carries `active` and `up` rather than reading them inside the task, because they
+/// are the two facts the *sequence* branches on and both are read off the interface's own snapshot —
+/// asking the backend again inside the task would be a second source of truth for the same question,
+/// one round trip later.
+#[cfg(feature = "warp")]
+enum WarpIntent {
+    /// `Enter` on a profile: choose it when it is not the chosen one, come down off a different
+    /// profile when the tunnel is up on one, then toggle.
+    Connect {
+        /// The profile the cursor named.
+        id: String,
+        /// Its name, to say the result back with.
+        name: String,
+        /// Whether that profile is already the chosen one.
+        active: bool,
+        /// Whether the tunnel is up **now**, read before the task starts.
+        up: bool,
+    },
+    /// `t` on a profile: sweep the variants the engine would start.
+    Test { id: String, name: String },
+    /// The `a` modal's create row: register a new device, or import a profile from a file.
+    ///
+    /// Both arms are deferred even though the import one only reads a local file, and the reason is
+    /// the one `request_import` already gives for the same shape: one code path, one place the result
+    /// lands, and one notice while it runs. The generate arm is the one that needs it — it posts to
+    /// Cloudflare's registration endpoint, which on a network that blocks it runs to the client's
+    /// timeout — and a modal whose two arms behaved differently under the same key would be a second
+    /// thing for the user to learn for no gain.
+    ///
+    /// `path` arrives **trimmed**, because the trim is part of the decision ("did the user name a
+    /// file?") rather than part of the work.
+    Add {
+        /// 0 generates a profile here, 1 imports a file.
+        source: u8,
+        /// The transport a generated profile registers as; ignored by the import arm.
+        transport: neko_domain::warp::WarpTunnelKind,
+        /// The path the import arm reads.
+        path: String,
+    },
+}
+
+/// What a finished WARP transition hands back to the render thread.
+///
+/// Not a `Result`, unlike [`PlaneOutcome`], and the difference is the point: every way a WARP
+/// transition can end has its own designed words, and two of those endings need a **snapshot as well
+/// as a message**. A refusal that came *after* `profile_use` succeeded leaves the chosen profile
+/// changed, and a snapshot dropped there would have the table name the profile the user moved away
+/// from; a refusal from `up` leaves the sidecar running and the Primary moved (§22.16). So the two
+/// travel together and [`apply_pending_warp`] reads both.
+#[cfg(feature = "warp")]
+struct WarpOutcome {
+    /// The WARP snapshot the transition produced, when it produced one.
+    warp: Option<neko_domain::warp::WarpSnapshot>,
+    message: WarpMessage,
+}
+
+/// What to say once a WARP transition lands.
+#[cfg(feature = "warp")]
+enum WarpMessage {
+    /// The connect sequence ran to the end. The direction is read off the snapshot that landed
+    /// rather than carried here, because "connected" versus "disconnected" is a question about the
+    /// phase the sweep reached, not about which key was pressed.
+    Connect { name: String },
+    /// The connect sequence stopped at a step. The refusal goes through [`warp_notice`], which is the
+    /// one place the four `ErrorCode::Warp*` states are given their four different next steps.
+    ConnectRefused { error: neko_domain::PublicError },
+    /// The variant sweep ran.
+    Sweep {
+        name: String,
+        reports: Vec<neko_domain::warp::WarpProbeReport>,
+    },
+    /// The variant sweep was refused.
+    SweepRefused { error: neko_domain::PublicError },
+    /// The create ran. The new row's id travels with the name because the cursor is placed on it:
+    /// obtaining a tunnel and connecting to one are two actions, and the second is `Enter` on the row
+    /// the user has just been shown.
+    Added { id: String, name: String },
+    /// The create was refused, and the modal comes back with the refusal inside it.
+    ///
+    /// The three ordinary refusals — a blocked registration endpoint (`Timeout`), a file that is not
+    /// a WARP profile, and the terms — are all fixed by changing something *in the modal*, so the
+    /// modal has to be there. The synchronous version got that by never closing; this version closes
+    /// (so the footer can carry the request notice) and rebuilds, which is why the fields travel back
+    /// with the refusal rather than being re-read from a modal that no longer exists.
+    AddRefused {
+        error: neko_domain::PublicError,
+        /// What the user had typed, so the reopened modal is the one they left.
+        source: u8,
+        transport: neko_domain::warp::WarpTunnelKind,
+        path: String,
+    },
+}
+
 /// Work the render thread has handed to the Tokio runtime and not yet collected.
 ///
 /// One struct rather than a second `&mut Option<…>` parameter threaded through every function: the
-/// two slots are the same kind of thing (a handle to poll) and they are consumed in the same place,
-/// so they belong together.
+/// slots are the same kind of thing (a handle to poll) and they are consumed in the same place, so
+/// they belong together.
 #[derive(Default)]
 struct PendingWork {
     import: Option<PendingImport>,
     plane: Option<PendingPlane>,
     router: Option<PendingRouter>,
     zapret: Option<PendingZapret>,
+    /// The WARP transition slot. Gated with the subsystem it drives (`ADR-0084`) — the field is an
+    /// `Option`, so a default build's `Default` is the same `None` either way.
+    #[cfg(feature = "warp")]
+    warp: Option<PendingWarp>,
 }
 
 impl PendingWork {
@@ -141,6 +255,20 @@ impl PendingWork {
     /// cancel it out. The refusal is announced rather than silent.
     fn plane_in_flight(&self) -> bool {
         self.plane.is_some()
+    }
+
+    /// Whether a WARP transition is in flight.
+    ///
+    /// Cfg-free while the slot it reads is not, and that is the shape the `warp_group_shown` flag
+    /// already established: a predicate that every caller goes through must not force a `cfg` on
+    /// those callers. In a build without the feature the slot does not exist, so no transition can
+    /// ever be in flight — which is exactly what this answers.
+    fn warp_in_flight(&self) -> bool {
+        #[cfg(feature = "warp")]
+        let in_flight = self.warp.is_some();
+        #[cfg(not(feature = "warp"))]
+        let in_flight = false;
+        in_flight
     }
 }
 
@@ -320,6 +448,17 @@ fn run_blocking(
     // it here is what makes the first frame honest instead of "off until the user touches something".
     // After this the `ZapretEngineChanged` event keeps it current.
     refresh_zapret_state(&client, &rt, &mut state);
+    // The same once-before-the-first-frame read, for the same reason and one more. The `WARP` group's
+    // presence is **derived from the catalogue** (`ADR-0106`), so the catalogue has to be here before
+    // the first frame or the group is missing until the user presses a key — which is precisely the
+    // "it was on, we restarted, it was off" that was reported. After this the backend's own
+    // `WarpStateChanged` events and the keypress reads keep it current; nothing polls.
+    #[cfg(feature = "warp")]
+    if let Ok(snapshot) = rt.block_on(client.warp_status()) {
+        state.set_warp(snapshot);
+    }
+    #[cfg(feature = "warp")]
+    state.reconcile_warp_presence();
     let mut pending = PendingWork::default();
     let mut dirty = true;
     let mut traffic_dirty = false;
@@ -379,6 +518,20 @@ fn run_blocking(
             apply_pending_zapret(&mut state, rt.block_on(finished.handle));
             dirty = true;
         }
+        // The WARP slot, polled the same way and for the same reason — with the largest constant of
+        // the five. `up` sweeps the attempt table under a 40-second budget, so this is the handle
+        // whose being awaited inline was the reported freeze; it is also the reason a notice can now
+        // appear one frame after the keypress instead of after the sweep.
+        #[cfg(feature = "warp")]
+        if pending
+            .warp
+            .as_ref()
+            .is_some_and(|warp| warp.handle.is_finished())
+        {
+            let finished = pending.warp.take().expect("checked finished above");
+            apply_pending_warp(&mut state, rt.block_on(finished.handle));
+            dirty = true;
+        }
         // Keep the router's availability fresh while the tier is on — or while the strategy list is
         // open, because that view is the one whose rows would look startable on a router that is gone.
         // `request_router_check` is a no-op while one is already in flight, so a wedged daemon cannot
@@ -423,6 +576,14 @@ fn run_blocking(
         // and a snapshot that arrived with an empty catalogue — or with the profile the cursor named
         // removed by another process — has to close the view rather than draw a table of nothing.
         if state.reconcile_warp_view() {
+            dirty = true;
+        }
+        // And the presence half, which the view reconcile above reads but does not compute (`ADR-0106`).
+        // The catalogue arrives from three directions — the startup read, the backend's events, and the
+        // keypress reads — and this is the one place all three converge, which is the same argument
+        // `reconcile_zapret_view` makes one screen up.
+        #[cfg(feature = "warp")]
+        if state.reconcile_warp_presence() {
             dirty = true;
         }
         // And the stale-cursor half, which the presence flag cannot see: the cursor names an id, so a
@@ -1593,9 +1754,19 @@ fn active_zapret_sweep(state: &UiState) -> Option<neko_domain::OperationId> {
 ///
 /// See [`PendingWork::plane_in_flight`] for why the refusal is a correctness requirement rather
 /// than a courtesy. Returns whether the caller should stop.
+///
+/// The WARP half is checked here rather than only at the WARP keys, because the two directions race
+/// the same fact: the emergency channel *is* a plane, `up` is the longest transition in the product,
+/// and its down leg restores the Primary (§22.16) — so a TUN or tier flip issued into that window
+/// would be applied against a Primary that is about to move. The check is cfg-free because
+/// [`PendingWork::warp_in_flight`] is.
 fn refuse_while_switching(state: &mut UiState, pending: &PendingWork) -> bool {
     if pending.plane_in_flight() {
         state.set_notice("a plane switch is already in progress…".to_owned());
+        return true;
+    }
+    if pending.warp_in_flight() {
+        state.set_notice("a WARP transition is already in progress…".to_owned());
         return true;
     }
     false
@@ -1683,15 +1854,15 @@ fn perform_action(
                 return Ok(());
             }
             Action::ToggleAux => {
-                warp_aux_toggle(client, rt, state, None);
+                warp_aux_toggle(client, rt, state, pending, None);
                 return Ok(());
             }
             Action::ToggleAuxPinned(digit) => {
-                warp_aux_toggle(client, rt, state, Some(digit));
+                warp_aux_toggle(client, rt, state, pending, Some(digit));
                 return Ok(());
             }
             Action::Tun => {
-                warp_profile_test(client, rt, state);
+                warp_profile_test(client, rt, state, pending);
                 return Ok(());
             }
             // `i` opens the same modal `a` does, on its **import** arm. A shortcut rather than a
@@ -2032,7 +2203,15 @@ fn perform_action(
             // had, moved from "the channel" to "the view". The channel is `Enter` now (`ADR-0104`),
             // and it is the key that means "connect this row" in every other view, which is why it is
             // the one that carries the meaning rather than a new key being invented for it.
-            set_warp_view(state, !state.warp_view);
+            //
+            // The flag toggled is the **presence**, not the view, and that is a fix: the two come
+            // apart whenever the user leaves the view with `]` while the group stays in the bar
+            // (`switch_group_index` clears `warp_view` and deliberately leaves the presence alone), and
+            // toggling the view from there meant `w` *opened* the table instead of putting the group
+            // away — so the group could not be hidden at all from that state, and no notice about a
+            // state change appeared because no state changed (measured — M6).
+            let target = !state.warp_group_shown;
+            set_warp_view(state, target);
         }
         #[cfg(feature = "warp")]
         Action::WarpWindow => {
@@ -2437,25 +2616,32 @@ fn enter_zapret_view(
     }
 }
 
-/// Reveal or put away the virtual `WARP` group, and open or close its view (`ADR-0104`).
+/// Reveal or put away the virtual `WARP` group, and open or close its view (`ADR-0104`, `ADR-0106`).
 ///
-/// Two facts move here and they are separable on purpose. `warp_group_shown` is the group's presence
-/// in the walk order — what `w` toggles; `warp_view` is which table the cursor is on. They move
-/// together in both directions, so the user never sees a group row they cannot open nor an open group
-/// that the bar does not list.
+/// Two facts move here and they are separable on purpose. The group's **presence** in the walk order
+/// is what `w` toggles, and since `ADR-0106` it is *derived* — the session's own hide plus the
+/// catalogue — so this function records the hide and re-derives; `warp_view` is which table the
+/// cursor is on. They move together in both directions, so the user never sees a group row they
+/// cannot open nor an open group that the bar does not list.
 ///
 /// Deliberately *not* a `set_current_group` call, for the reason [`enter_zapret_view`] gives: the
 /// virtual group has no `GroupId`, must not be written to `groups`, and must not disturb
 /// `status.current_group_id`, so closing it restores the server catalog with no round trip.
 ///
+/// The notice is set **first**, in both directions, and that is a fix rather than a tidy-up: the
+/// early return below used to sit above it, so the one call where the group was already shown and the
+/// view already open left no message at all (measured — M6). Every call now announces the presence it
+/// produced.
+///
 /// Infallible: the snapshot read is the caller's, because that is the part that can fail and its
 /// failure has a notice of its own. This function moves the interface and nothing else.
 #[cfg(feature = "warp")]
 fn set_warp_view(state: &mut UiState, open: bool) {
-    state.warp_group_shown = open;
+    state.set_warp_group_hidden(!open);
+    state.reconcile_warp_presence();
+    state.set_notice(warp_view_notice(state, open));
     if !open {
         state.warp_view = false;
-        state.set_notice("WARP group hidden · w shows it again".to_owned());
         return;
     }
     state.zapret_view = false;
@@ -2465,13 +2651,28 @@ fn set_warp_view(state: &mut UiState, open: bool) {
     }
     state.warp_view = true;
     state.place_warp_cursor();
-    state.set_notice(
-        "WARP profiles · Enter connects · a adds a profile · t tests · ] leaves the group"
-            .to_owned(),
-    );
 }
 
-/// `Enter` on a WARP profile: connect to it, or take the connection down.
+/// What to say after the group's presence was moved.
+///
+/// Three answers rather than two, because "the user asked for it" and "it is there" are different
+/// facts and the catalogue can separate them: asking to show a group that has no profiles would
+/// otherwise say "shown" over an empty bar. That case is the one a fresh install is in, and the user
+/// who pressed `w` and saw nothing happen would conclude the key is broken.
+#[cfg(feature = "warp")]
+fn warp_view_notice(state: &UiState, open: bool) -> String {
+    if !open {
+        return "WARP group hidden · w shows it again".to_owned();
+    }
+    if state.warp_entry_present() {
+        "WARP group shown · Enter connects · a adds a profile · t tests · ] leaves the group"
+            .to_owned()
+    } else {
+        "no WARP profiles yet · a adds one — the group appears with its first profile".to_owned()
+    }
+}
+
+/// `Enter` on a WARP profile: ask for the connection, and return to the frame at once.
 ///
 /// # Why connecting is two calls and not one
 ///
@@ -2484,6 +2685,15 @@ fn set_warp_view(state: &mut UiState, open: bool) {
 ///
 /// The down/up pair is only taken when the tunnel really is up on a *different* profile. In every
 /// other case the single `toggle` is the whole gesture, and its direction is the service's.
+///
+/// # Why the sequence is not run here
+///
+/// It used to be, and that was the reported freeze: the second `toggle` reaches `WarpControl::up`,
+/// whose attempt sweep runs under a 40-second budget. The whole sequence therefore moves into
+/// [`run_warp_intent`] and this function becomes the *decision* — which profile, from which state —
+/// plus the notice that explains the wait. The two facts the sequence branches on (`active`, `up`)
+/// are read here, off the snapshot the interface already holds, so the task needs no read of its own
+/// before it starts working.
 #[cfg(feature = "warp")]
 fn warp_profile_connect(
     client: &Client,
@@ -2502,50 +2712,240 @@ fn warp_profile_connect(
         return;
     };
     let (id, name) = profile;
-    let active = state.warp_profile_is_active(&id);
-    let up = state.warp.phase == neko_domain::warp::WarpPhase::Up;
+    let intent = WarpIntent::Connect {
+        active: state.warp_profile_is_active(&id),
+        up: state.warp.phase == neko_domain::warp::WarpPhase::Up,
+        id,
+        name,
+    };
+    request_warp(client, rt, state, pending, intent);
+}
 
-    // Step one: choose the profile, when the cursor is not already on the chosen one.
-    if !active {
-        match rt.block_on(client.warp_profile_use(&id)) {
-            Ok(snapshot) => state.set_warp(snapshot),
-            Err(error) => {
-                state.set_notice(warp_notice(&error));
-                return;
+/// Hand a WARP transition to the runtime and say so immediately.
+///
+/// The notice is set *before* the transition lands, because the whole point of the arrangement is
+/// that the interface keeps working while it runs: `up` can take the full 40-second budget, and a
+/// user who gets no feedback presses the key again. [`PendingWork::warp_in_flight`] is what actually
+/// stops that second press from racing the first; the notice is what explains the wait.
+///
+/// This is also the answer to the "no notice while a config is being obtained" half of the report:
+/// the request now has a place to speak from one frame after the keypress, rather than after the
+/// sweep — which is where the previous inline version had to stay silent, because there was no frame
+/// in between for a message to be drawn in.
+#[cfg(feature = "warp")]
+fn request_warp(
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+    state: &mut UiState,
+    pending: &mut PendingWork,
+    intent: WarpIntent,
+) {
+    let notice = match &intent {
+        WarpIntent::Connect { name, .. } => format!("connecting to WARP {name}…"),
+        WarpIntent::Test { name, .. } => format!("probing WARP variants of {name}…"),
+        // The request notice item 2 asks for, and it is only possible because the work moved off the
+        // render thread: a notice drawn while the thread is blocked in the request would appear *after*
+        // it, which is not a notice but a report.
+        WarpIntent::Add { source, .. } => {
+            if *source == 0 {
+                "obtaining a WARP profile from Cloudflare…".to_owned()
+            } else {
+                "importing a WARP profile…".to_owned()
             }
         }
-    }
-    // Step two, and only on the one path where `toggle` would read the phase backwards: the sidecar is
-    // running a profile we just stopped choosing, so the honest sequence is down — which restores the
-    // Primary per §22.16 — and then up on the new one.
-    if up && !active {
-        match rt.block_on(client.warp_toggle()) {
-            Ok(snapshot) => state.set_warp(snapshot),
-            Err(error) => {
+    };
+    let client = client.clone();
+    let handle = rt.spawn(async move { run_warp_intent(&client, intent).await });
+    pending.warp = Some(PendingWarp { handle });
+    state.set_notice(notice);
+}
+
+/// Run one WARP transition to completion, on the runtime rather than the render thread.
+///
+/// The two steps are the two calls the inline version made, in the same order and with the same
+/// guards; what changed is *where* they run. The snapshot each step answers with is carried out
+/// rather than applied, because the render thread owns the state and this task must not be a second
+/// writer of it.
+///
+/// Every refusal carries the snapshot it left behind, and that is the one place this differs from a
+/// plain `Result`: `profile_use` succeeding and the following `toggle` failing leaves the chosen
+/// profile **changed**, and the up-leg failing leaves the sidecar running with the Primary moved
+/// (§22.16). A caller that reported the failure without the snapshot would draw the profile the user
+/// moved away from.
+#[cfg(feature = "warp")]
+async fn run_warp_intent(client: &Client, intent: WarpIntent) -> WarpOutcome {
+    match intent {
+        WarpIntent::Connect {
+            id,
+            name,
+            active,
+            up,
+        } => {
+            // Step one: choose the profile, when the cursor is not already on the chosen one.
+            if !active && let Err(error) = client.warp_profile_use(&id).await {
+                // Nothing changed yet, so there is no snapshot to hand back.
+                return WarpOutcome {
+                    warp: None,
+                    message: WarpMessage::ConnectRefused { error },
+                };
+            }
+            // Step two, and only on the one path where `toggle` would read the phase backwards: the
+            // sidecar is running a profile we just stopped choosing, so the honest sequence is down
+            // — which restores the Primary per §22.16 — and then up on the new one.
+            if up
+                && !active
+                && let Err(error) = client.warp_toggle().await
+            {
                 // §22.16: a failed down leaves the sidecar **running**, and the user is still pointed
-                // at a working emergency channel. Reported as "still on", never as a stop that worked.
-                state.set_notice(warp_notice(&error));
-                return;
+                // at a working emergency channel. Reported as "still on", never as a stop that worked
+                // — which is why the snapshot is re-read and handed back with the refusal.
+                return WarpOutcome {
+                    warp: client.warp_status().await.ok(),
+                    message: WarpMessage::ConnectRefused { error },
+                };
+            }
+            match client.warp_toggle().await {
+                Ok(snapshot) => WarpOutcome {
+                    warp: Some(snapshot),
+                    message: WarpMessage::Connect { name },
+                },
+                Err(error) => WarpOutcome {
+                    warp: client.warp_status().await.ok(),
+                    message: WarpMessage::ConnectRefused { error },
+                },
+            }
+        }
+        WarpIntent::Test { id, name } => match client.warp_profile_test(&id).await {
+            Ok(reports) => WarpOutcome {
+                // The verdicts are written by the probe, so the table is re-read rather than patched
+                // from the reports: one source for what a row says, and it is the backend's. Read
+                // *here* so the render thread still does no I/O on this path.
+                warp: client.warp_status().await.ok(),
+                message: WarpMessage::Sweep { name, reports },
+            },
+            Err(error) => WarpOutcome {
+                warp: None,
+                message: WarpMessage::SweepRefused { error },
+            },
+        },
+        WarpIntent::Add {
+            source,
+            transport,
+            path,
+        } => {
+            // The terms are accepted **by the action**, not by a tick: pressing create on the
+            // generate row is the user saying yes, and the modal says in one line what that means.
+            // The backend's gate is unchanged and still refuses a caller that has not accepted —
+            // this passes `true` because the user just did (handbook §11.4 is about defaults).
+            let added = if source == 0 {
+                client
+                    .warp_profile_add_generated(transport, None, true)
+                    .await
+            } else if path.is_empty() {
+                return WarpOutcome {
+                    warp: None,
+                    message: WarpMessage::AddRefused {
+                        error: neko_domain::PublicError::new(
+                            ErrorCode::InvalidArgument,
+                            "a path is required to import a profile",
+                        ),
+                        source,
+                        transport,
+                        path,
+                    },
+                };
+            } else {
+                client.warp_profile_add_import(&path).await
+            };
+            match added {
+                Ok(added) => WarpOutcome {
+                    warp: client.warp_status().await.ok(),
+                    message: WarpMessage::Added {
+                        id: added.id.clone(),
+                        name: added.name,
+                    },
+                },
+                Err(error) => WarpOutcome {
+                    warp: None,
+                    message: WarpMessage::AddRefused {
+                        error,
+                        source,
+                        transport,
+                        path,
+                    },
+                },
             }
         }
     }
-    match rt.block_on(client.warp_toggle()) {
-        Ok(snapshot) => {
-            let now_up = snapshot.phase == neko_domain::warp::WarpPhase::Up;
-            state.set_warp(snapshot);
-            state.set_flash(if now_up {
+}
+
+/// Apply the result of a finished [`PendingWarp`], polled from `run_blocking`.
+///
+/// The one place a WARP transition's result reaches the interface, for the same reason
+/// [`apply_pending_plane`] is the one place a plane transition's does: the snapshot behind the header
+/// marker, the rows the table draws and the footer's flash are three readers of one event, and
+/// updating them at three moments is the disagreement this track exists to remove.
+///
+/// The join error is a panic in the task rather than a refusal from the backend, and it is reported
+/// as such: it has no `ErrorCode` of the subsystem's and it must not be dressed as one.
+#[cfg(feature = "warp")]
+fn apply_pending_warp(state: &mut UiState, joined: Result<WarpOutcome, tokio::task::JoinError>) {
+    let outcome = match joined {
+        Ok(outcome) => outcome,
+        Err(join_error) => {
+            state.set_error_flash(format!("WARP task failed: {join_error}"));
+            return;
+        }
+    };
+    if let Some(warp) = outcome.warp {
+        state.set_warp(warp);
+    }
+    match outcome.message {
+        // "Connected" versus "disconnected" is a question about the phase that landed, not about the
+        // key that was pressed, so it is answered from the snapshot `set_warp` just wrote.
+        WarpMessage::Connect { name } => {
+            state.set_flash(if state.warp_on() {
                 format!("WARP {name} — аварийный канал, не для нагрузки")
             } else {
                 format!("WARP {name} отключён — Primary возвращён")
             });
         }
-        Err(error) => {
-            // A refusal is a notice, never a silent no-op: `WarpNotRegistered`, `WarpTosRequired`,
-            // `WarpEngineUnavailable` and `WarpUnreachable` all have a different next step.
-            state.set_notice(warp_notice(&error));
-            if let Ok(snapshot) = rt.block_on(client.warp_status()) {
-                state.set_warp(snapshot);
-            }
+        // A refusal is red rather than a grey hint, and the two refusals that read the same are one
+        // arm: the message is the refusal's own text, so a connect and a sweep that both failed say
+        // the same thing in the same way.
+        WarpMessage::ConnectRefused { error } | WarpMessage::SweepRefused { error } => {
+            state.set_error_flash(warp_notice(&error));
+        }
+        WarpMessage::Sweep { name, reports } => {
+            state.set_flash(format!("{name} · {}", warp_sweep_summary(&reports)));
+        }
+        WarpMessage::Added { id, name } => {
+            // The cursor lands on the new row, and the profile is **not** made active: obtaining a
+            // tunnel and connecting to one are two actions, and the second is `Enter` on the row.
+            // Switching the active profile here would connect the user to a tunnel they have not
+            // chosen yet — and would silently replace whichever profile was already chosen.
+            state.warp_cursor = Some(id);
+            state.place_warp_cursor();
+            state.set_flash(format!("WARP profile added: {name}"));
+        }
+        WarpMessage::AddRefused {
+            error,
+            source,
+            transport,
+            path,
+        } => {
+            // The modal comes back with the refusal inside it, because every ordinary refusal here is
+            // fixed by changing something in it — the blocked endpoint, a file that is not a WARP
+            // profile, a path that was not given. The cursor is put back on the row that failed, which
+            // is the difference between a form that reopens and a form that reopens *helpfully*: an
+            // import refusal lands on the path row, a generate refusal on the action row.
+            state.modal = Some(ModalState::WarpAdd {
+                source,
+                transport,
+                path,
+                field: if source == 0 { 3 } else { 2 },
+                error: Some(warp_notice(&error)),
+            });
         }
     }
 }
@@ -2556,13 +2956,24 @@ fn warp_profile_connect(
 /// only WARP address the runtime can dial: one sidecar, one port, so a profile that is not up has no
 /// row and no AUX slot to give it. Both refusals below are named rather than worked around, because
 /// the user pressed an AUX key and starting or switching a tunnel is not what an AUX key does.
+///
+/// The call itself stays on the render thread, unlike `Enter` and `t`: it is **one** call with no
+/// sweep behind it — the same `toggle_aux` the server list's `+` makes — and moving it into the
+/// pending machinery while the server list's `+` stayed inline would make the two AUX keys behave
+/// differently for no reason a user could observe. What it *does* take from that machinery is the
+/// refusal: an AUX slot cannot be handed to a row that a WARP transition is about to re-point or
+/// remove.
 #[cfg(feature = "warp")]
 fn warp_aux_toggle(
     client: &Client,
     rt: &tokio::runtime::Handle,
     state: &mut UiState,
+    pending: &PendingWork,
     pinned_slot: Option<u8>,
 ) {
+    if refuse_while_switching(state, pending) {
+        return;
+    }
     let Some(row) = state.warp.server_id else {
         state.set_notice("WARP is not up · Enter connects this profile first".to_owned());
         return;
@@ -2589,8 +3000,28 @@ fn warp_aux_toggle(
         None => None,
     };
     match rt.block_on(client.toggle_aux(row, port)) {
-        Ok(runtime) => state.replace_runtime(runtime),
-        Err(error) => state.set_notice(error.message.clone()),
+        Ok(runtime) => {
+            state.replace_runtime(runtime);
+            // §4 R1: every WARP transition ends with a severity — and the *direction* is read off the
+            // runtime that just landed rather than assumed, because this key is a toggle. Saying
+            // "on AUX slot 3" after a press that took the row **off** slot 3 would be the same class
+            // of lie as a stop reported as a start.
+            let on_aux = state
+                .runtime
+                .applied
+                .connections
+                .iter()
+                .any(|connection| !connection.primary && connection.server_id == row);
+            state.set_flash(if on_aux {
+                match pinned_slot {
+                    Some(slot) => format!("WARP row on AUX slot {slot}"),
+                    None => "WARP row on an AUX slot".to_owned(),
+                }
+            } else {
+                "WARP row removed from AUX".to_owned()
+            });
+        }
+        Err(error) => state.set_error_flash(error.message.clone()),
     }
 }
 
@@ -2600,8 +3031,21 @@ fn warp_aux_toggle(
 /// iter-35 fixed that as the contract. Testing a profile the cursor is on but the engine is not would
 /// report one profile's verdicts under another profile's name, so the backend refuses it by name and
 /// this key passes the cursor's id through so that the refusal is about the row the user chose.
+///
+/// The wait moves off the render thread with the connect sequence, and for the same reason: a sweep
+/// walks every variant in turn — a probe each, `PROBE_TIMEOUT` each — so it is seconds of blocked
+/// frames, which is the shape the maintainer reported. The notice that used to be set here survives
+/// the move, in [`request_warp`], where it is now drawn *before* the sweep rather than instead of it.
 #[cfg(feature = "warp")]
-fn warp_profile_test(client: &Client, rt: &tokio::runtime::Handle, state: &mut UiState) {
+fn warp_profile_test(
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+    state: &mut UiState,
+    pending: &mut PendingWork,
+) {
+    if refuse_while_switching(state, pending) {
+        return;
+    }
     let Some((id, name)) = state
         .warp_selected()
         .map(|profile| (profile.id.clone(), profile.name.clone()))
@@ -2609,20 +3053,7 @@ fn warp_profile_test(client: &Client, rt: &tokio::runtime::Handle, state: &mut U
         state.set_notice("no WARP profile under the cursor · a adds one".to_owned());
         return;
     };
-    // Set before the wait, for the reason `request_plane` gives: a probe walks every variant in turn
-    // and takes seconds, and a user who gets no feedback presses the key again.
-    state.set_notice(format!("probing WARP variants of {name}…"));
-    match rt.block_on(client.warp_profile_test(&id)) {
-        Ok(reports) => {
-            state.set_flash(format!("{name} · {}", warp_sweep_summary(&reports)));
-            // The verdicts are written by the probe, so the table is re-read rather than patched from
-            // the reports here: one source for what a row says, and it is the backend's.
-            if let Ok(snapshot) = rt.block_on(client.warp_status()) {
-                state.set_warp(snapshot);
-            }
-        }
-        Err(error) => state.set_notice(warp_notice(&error)),
-    }
+    request_warp(client, rt, state, pending, WarpIntent::Test { id, name });
 }
 
 /// One line for a variant sweep: `3/4 variants on WARP · best 42 ms`.
@@ -2781,6 +3212,76 @@ fn public_error_text(error: &neko_domain::PublicError) -> String {
     )
 }
 
+/// The other transport, for the `a` modal's transport row.
+///
+/// A named function rather than the inline `if`/`else` it replaces, because the row is now flipped
+/// from **two** places — `Enter` on the row and `Left`/`Right`/`Space` on it — and two inline copies
+/// of a two-arm match is exactly how a third transport would come to be added to one of them.
+#[cfg(feature = "warp")]
+const fn flip_transport(
+    current: neko_domain::warp::WarpTunnelKind,
+) -> neko_domain::warp::WarpTunnelKind {
+    use neko_domain::warp::WarpTunnelKind;
+    match current {
+        WarpTunnelKind::WireGuard => WarpTunnelKind::Masque,
+        WarpTunnelKind::Masque => WarpTunnelKind::WireGuard,
+    }
+}
+
+/// The `a` modal's rows, driven by a key — the whole of the cursor list (`ADR-0109`).
+///
+/// Extracted from the modal's arm so the new navigation is testable without a backend: the arm needs
+/// a `Client` and a runtime to reach the create, and a test that had to build both in order to press
+/// `Down` is a test nobody writes. This function touches no backend, no state and no terminal — it is
+/// the four fields the modal owns and one keystroke.
+///
+/// The shape is two axes, which is the change: `Up`/`Down` (and `Tab`/`Shift+Tab`) move the cursor
+/// between rows, `Left`/`Right`/`Space` change the value **on the row the cursor is on**, and `Enter`
+/// activates that row. The create is *not* here — the caller owns it, because submitting leaves the
+/// modal and enters the pending machinery.
+///
+/// `error` is cleared by every movement and every change, because the refusal it held was about the
+/// value that has just stopped being the value.
+#[cfg(feature = "warp")]
+fn warp_add_row_key(
+    source: &mut u8,
+    transport: &mut neko_domain::warp::WarpTunnelKind,
+    path: &mut String,
+    field: &mut u8,
+    error: &mut Option<String>,
+    key: crossterm::event::KeyEvent,
+) {
+    match key.code {
+        KeyCode::Tab | KeyCode::Down => {
+            *field = (*field + 1) % 4;
+            *error = None;
+        }
+        KeyCode::BackTab | KeyCode::Up => {
+            *field = (*field + 3) % 4;
+            *error = None;
+        }
+        // `Enter` on a setting row flips it, so the cursor list has one "do the thing" key rather
+        // than `Enter` on one row and `Space` on the rest. On the action row the caller has already
+        // taken it, and on the path row there is nothing to activate — the text is edited live.
+        KeyCode::Enter | KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if *field == 0 => {
+            *source = 1 - *source;
+            *error = None;
+        }
+        KeyCode::Enter | KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if *field == 1 => {
+            *transport = flip_transport(*transport);
+            *error = None;
+        }
+        KeyCode::Enter => {}
+        // The path row is a text field, so every remaining key goes to the editor. It is the last
+        // arm for exactly that reason: nothing may fall through it.
+        _ if *field == 2 => {
+            edit_text(path, key, false);
+            *error = None;
+        }
+        _ => {}
+    }
+}
+
 fn handle_modal_key(
     client: &Client,
     rt: &tokio::runtime::Handle,
@@ -2828,9 +3329,15 @@ fn handle_modal_key(
             ));
     // A second binding rather than a fourth alternative in the pattern above: an attribute cannot sit
     // on one alternative of an or-pattern, so a `cfg`-gated variant cannot join that list
-    // (`ADR-0084`). The `WARP` add modal is **not** here — plain `Enter` moves its field, and creating
-    // a profile is `Ctrl+Enter`/`F2`, because the modal has four fields to fill and a stray Enter that
-    // registered a device would be the most expensive mis-key in the interface.
+    // (`ADR-0084`).
+    //
+    // The `WARP` add modal is **not** here, and it is now the modal's own rule rather than an
+    // exclusion: plain `Enter` activates the row under the cursor, which is what the cursor list is
+    // for, and the row that creates is a row the user has to be *on* — it is drawn with its own
+    // marker and its own line. So `Enter` on it is an explicit act with a visible subject, and the
+    // mis-key the old design was guarding against ("a stray Enter that registered a device") cannot
+    // happen while the cursor is on a setting. `Ctrl+Enter`/`F2` still creates from any row, which is
+    // the escape hatch for a user who has learned the old binding.
     #[cfg(feature = "warp")]
     let submit = submit
         || (key.code == KeyCode::Enter && matches!(&modal, ModalState::WarpRemoveConfirm { .. }));
@@ -2983,87 +3490,31 @@ fn handle_modal_key(
             transport,
             path,
             field,
-            accept_tos,
             error,
         } => {
-            if submit {
-                // The terms gate, checked here as well as in `AppService`, and for the same reason the
-                // backend has it: nothing may leave the machine on an unticked box. Checked here so the
-                // refusal lands **inside** the modal, next to the box that fixes it, rather than as a
-                // notice that would have closed the modal and lost the path.
-                if *source == 0 && !*accept_tos {
-                    *error = Some(
-                        "tick the terms first — registering a device accepts Cloudflare's"
-                            .to_owned(),
-                    );
-                    state.modal = Some(modal);
-                    return Ok(true);
-                }
-                let added = if *source == 0 {
-                    rt.block_on(client.warp_profile_add_generated(*transport, None, *accept_tos))
-                } else if path.trim().is_empty() {
-                    *error = Some("a path is required to import a profile".to_owned());
-                    state.modal = Some(modal);
-                    return Ok(true);
-                } else {
-                    rt.block_on(client.warp_profile_add_import(path.trim()))
+            // The create is **deferred**, and that is the second half of the reported freeze: the
+            // generate arm posts to Cloudflare's registration endpoint, which on a network that blocks
+            // it runs until the client's timeout. Awaiting it here froze the interface *and* made the
+            // "requesting a config" notice impossible — there was no frame in between to draw it in.
+            // The decision is made here; `run_warp_intent` does the work; `apply_pending_warp` lands
+            // the result, reopening this modal with the refusal inside it when the create failed.
+            if submit || (key.code == KeyCode::Enter && *field == 3) {
+                let create = WarpIntent::Add {
+                    source: *source,
+                    transport: *transport,
+                    path: path.trim().to_owned(),
                 };
-                match added {
-                    Ok(added) => {
-                        if let Ok(snapshot) = rt.block_on(client.warp_status()) {
-                            state.set_warp(snapshot);
-                        }
-                        // The cursor lands on the new row, and the profile is **not** made active:
-                        // obtaining a tunnel and connecting to one are two actions, and the second is
-                        // `Enter` on the row. Switching the active profile here would connect the user
-                        // to a tunnel they have not chosen yet — and would silently replace whichever
-                        // profile was already chosen.
-                        state.warp_cursor = Some(added.id.clone());
-                        state.set_flash(format!("WARP profile added: {}", added.name));
-                        return Ok(true);
-                    }
-                    Err(err) => {
-                        // A refusal stays in the modal. All three of the ordinary ones are fixed by
-                        // changing a field here — the unticked terms, the blocked registration
-                        // endpoint (`Timeout`), and a file that is not a WARP profile — and a notice
-                        // would have dismissed the modal and lost the path with it.
-                        *error = Some(warp_notice(&err));
-                    }
-                }
-                state.modal = Some(modal);
+                // The modal closes and the notice explains the wait. A refusal reopens it, so the
+                // typed path is not lost — which is the property the synchronous version got by
+                // simply not closing, and the only thing that had to be rebuilt here.
+                request_warp(client, rt, state, pending, create);
                 return Ok(true);
             }
-            match key.code {
-                KeyCode::Tab | KeyCode::Enter => {
-                    *field = (*field + 1) % 4;
-                    *error = None;
-                }
-                KeyCode::BackTab => {
-                    *field = (*field + 3) % 4;
-                    *error = None;
-                }
-                KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if *field == 0 => {
-                    *source = 1 - *source;
-                    *error = None;
-                }
-                KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if *field == 1 => {
-                    *transport = if *transport == WarpTunnelKind::WireGuard {
-                        WarpTunnelKind::Masque
-                    } else {
-                        WarpTunnelKind::WireGuard
-                    };
-                    *error = None;
-                }
-                KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if *field == 3 => {
-                    *accept_tos = !*accept_tos;
-                    *error = None;
-                }
-                _ if *field == 2 => {
-                    edit_text(path, key, false);
-                    *error = None;
-                }
-                _ => {}
-            }
+            // Two axes, and this is the whole of the change (`ADR-0109`): `Up`/`Down` move the cursor
+            // between rows and `Left`/`Right` change the value **on the row it is on**. `Tab`/`Shift+Tab`
+            // keep working as the second way to move, because they are what a user of the old modal
+            // already has in their fingers and nothing about a cursor list makes them wrong.
+            warp_add_row_key(source, transport, path, field, error, key);
             state.modal = Some(modal);
         }
         // `d` on a profile (`ADR-0104`). The confirmation is the last chance before a secrets file is
@@ -3082,7 +3533,7 @@ fn handle_modal_key(
                         state.place_warp_cursor();
                         state.set_flash("WARP profile removed".to_owned());
                     }
-                    Err(err) => state.set_notice(warp_notice(&err)),
+                    Err(err) => state.set_error_flash(warp_notice(&err)),
                 }
                 return Ok(true);
             }
@@ -4742,5 +5193,461 @@ mod dns_gesture_tests {
             on.contains("upstream_blocked"),
             "the diagnosis is the name, because that is what the user acts on: {on}"
         );
+    }
+}
+
+/// The footer notice for the virtual `WARP` group, and the presence rule behind it (`ADR-0104`,
+/// `ADR-0106`), pinned rather than eyeballed.
+///
+/// This module exists because of a maintainer report — "no notice when the group is enabled or
+/// disabled" — and the code already set one. A report and the code disagreeing is a question only a
+/// test can settle, and settling it is what found the real defect: the notice was there, but `w`
+/// toggled the *view* rather than the *presence*, so from the state `]` leaves behind it could not put
+/// the group away at all and no state change happened for a notice to be about (M6).
+#[cfg(all(test, feature = "warp"))]
+mod warp_group_notice_tests {
+    use super::set_warp_view;
+    use crate::state::{FlashSeverity, UiState, test_state, test_warp_snapshot};
+
+    /// A state with a catalogue, which is what a machine that has ever added a profile is in — and the
+    /// only state in which the group can be present at all since `ADR-0106`.
+    fn with_catalogue() -> UiState {
+        let mut state = test_state();
+        state.set_warp(test_warp_snapshot(&[("a", "one")]));
+        state
+    }
+
+    /// Revealing the group says so, and says what the keys inside it do.
+    #[test]
+    fn showing_the_group_leaves_a_notice() {
+        let mut state = with_catalogue();
+        set_warp_view(&mut state, true);
+        assert!(
+            state.warp_group_shown,
+            "the group is present in the walk order"
+        );
+        assert!(state.warp_view, "and the cursor is on its table");
+        let flash = state
+            .flash
+            .as_deref()
+            .expect("revealing the group must leave a notice");
+        assert!(flash.contains("WARP"), "{flash}");
+        assert_eq!(
+            state.flash_severity,
+            FlashSeverity::Neutral,
+            "a view change is information, not success and not an error"
+        );
+    }
+
+    /// Putting it away says so too — the direction the maintainer would have seen second.
+    #[test]
+    fn hiding_the_group_leaves_a_notice() {
+        let mut state = with_catalogue();
+        set_warp_view(&mut state, true);
+        set_warp_view(&mut state, false);
+        assert!(!state.warp_group_shown, "the group left the walk order");
+        assert!(!state.warp_view, "and the view is closed");
+        let flash = state
+            .flash
+            .as_deref()
+            .expect("hiding the group must leave a notice");
+        assert!(flash.contains("hidden"), "{flash}");
+        assert_eq!(state.flash_severity, FlashSeverity::Neutral);
+    }
+
+    /// **The M6 regression test.** The state that used to make the group unhideable: it is in the bar,
+    /// the cursor is somewhere else, and `w` is pressed to put it away.
+    ///
+    /// `switch_group_index` produces exactly this state — leaving the view with `]` clears `warp_view`
+    /// and deliberately leaves the presence alone (`ADR-0104`) — and the old caller toggled on
+    /// `!state.warp_view`, so `w` from here *re-opened the table* and the group stayed in the bar. The
+    /// assertion below is what that fix is worth: with the old line, `warp_group_shown` stays `true`
+    /// and the notice is the key legend rather than "hidden".
+    #[test]
+    fn the_toggle_moves_the_presence_even_when_the_view_is_already_closed() {
+        let mut state = with_catalogue();
+        set_warp_view(&mut state, true);
+        // `]` left the view; the presence was not touched, by design.
+        state.warp_view = false;
+        assert!(state.warp_group_shown);
+
+        let target = !state.warp_group_shown;
+        set_warp_view(&mut state, target);
+
+        assert!(
+            !state.warp_group_shown,
+            "w must put the group away from here, not reopen its table"
+        );
+        assert!(!state.warp_view);
+        let flash = state
+            .flash
+            .as_deref()
+            .expect("a presence change must say so");
+        assert!(flash.contains("hidden"), "{flash}");
+    }
+
+    /// Item 6, as a test: the presence follows the **catalogue**, so a machine that has profiles sees
+    /// the group again after a restart — nothing about the group is persisted, and nothing needs to be.
+    #[test]
+    fn the_presence_comes_back_with_the_catalogue() {
+        let mut state = test_state();
+        assert!(!state.warp_group_shown, "nothing to show yet");
+
+        // What the startup read and the backend's events both do, one field at a time.
+        state.set_warp(test_warp_snapshot(&[("a", "one")]));
+        assert!(
+            state.reconcile_warp_presence(),
+            "a catalogue arriving is a change"
+        );
+        assert!(
+            state.warp_group_shown,
+            "the group is back because it has profiles, not because a bit was saved"
+        );
+        assert!(!state.reconcile_warp_presence(), "and it is idempotent");
+    }
+
+    /// The other half of the derivation: a hide is the session's own, so re-reading the catalogue must
+    /// not undo it. Without this the group would come back on every `warp_status` read, which is the
+    /// "cannot hide it" defect with the sign flipped.
+    #[test]
+    fn a_hide_survives_a_catalogue_refresh() {
+        let mut state = with_catalogue();
+        state.reconcile_warp_presence();
+        set_warp_view(&mut state, false);
+
+        // The catalogue is re-read — same rows, new snapshot, as every mutation does.
+        state.set_warp(test_warp_snapshot(&[("a", "one"), ("b", "two")]));
+        assert!(
+            !state.reconcile_warp_presence(),
+            "a refresh is not a reason to reappear"
+        );
+        assert!(!state.warp_group_shown);
+
+        // And the user's own `w` brings it back.
+        set_warp_view(&mut state, true);
+        assert!(state.warp_group_shown);
+    }
+
+    /// An empty catalogue is the one case where the group is asked for and cannot be shown, and the
+    /// notice has to say that rather than "shown" — a fresh install pressing `w` and reading "shown"
+    /// over an empty bar is the report this would otherwise repeat.
+    #[test]
+    fn asking_for_an_empty_group_says_there_is_nothing_to_show() {
+        let mut state = test_state();
+        set_warp_view(&mut state, true);
+        assert!(
+            !state.warp_group_shown,
+            "there is no group without profiles"
+        );
+        assert!(
+            state.warp_view,
+            "but the view is open, so `a` is one key away"
+        );
+        let flash = state.flash.as_deref().expect("the key must answer");
+        assert!(flash.contains("no WARP profiles"), "{flash}");
+        assert_eq!(state.flash_severity, FlashSeverity::Neutral);
+    }
+}
+
+/// The WARP transition's landing, which is the half of the non-blocking rework that can be tested
+/// without a runtime.
+///
+/// `run_warp_intent` is the half that needs a live `Client`; what is pinned here is
+/// [`apply_pending_warp`], and that is the half where a mistake is invisible: the task runs off the
+/// render thread, so a result applied at the wrong moment, with the wrong severity, or without the
+/// snapshot that came with it, produces an interface that disagrees with the backend and no error
+/// anywhere. The four arms are the four endings `WarpMessage` can have.
+#[cfg(all(test, feature = "warp"))]
+mod warp_transition_tests {
+    use super::{WarpMessage, WarpOutcome, apply_pending_warp};
+    use crate::state::{FlashSeverity, test_state, test_warp_snapshot};
+    use neko_domain::warp::{WarpPhase, WarpProbeReport, WarpVerdict};
+
+    /// The snapshot with the tunnel up, which is what a landed connect answers with.
+    fn up_snapshot() -> neko_domain::warp::WarpSnapshot {
+        let mut snapshot = test_warp_snapshot(&[("a", "one")]);
+        snapshot.phase = WarpPhase::Up;
+        snapshot
+    }
+
+    /// A landed connect writes the snapshot **and** says which way it went, and the direction is
+    /// read off the phase rather than off the intent — which is the property that makes a failed
+    /// connect unable to flash "connected".
+    #[test]
+    fn a_landed_connect_says_which_way_it_went() {
+        let mut state = test_state();
+        apply_pending_warp(
+            &mut state,
+            Ok(WarpOutcome {
+                warp: Some(up_snapshot()),
+                message: WarpMessage::Connect {
+                    name: "one".to_owned(),
+                },
+            }),
+        );
+        assert!(
+            state.warp_on(),
+            "the snapshot landed before the flash was read"
+        );
+        let flash = state
+            .flash
+            .as_deref()
+            .expect("a connect must say something");
+        assert!(flash.contains("one"), "{flash}");
+        assert_eq!(
+            state.flash_severity,
+            FlashSeverity::Success,
+            "a tunnel that came up is the one thing here that is a success"
+        );
+
+        // And the same message with a snapshot that is *not* up must say the other thing.
+        let mut state = test_state();
+        apply_pending_warp(
+            &mut state,
+            Ok(WarpOutcome {
+                warp: Some(test_warp_snapshot(&[("a", "one")])),
+                message: WarpMessage::Connect {
+                    name: "one".to_owned(),
+                },
+            }),
+        );
+        assert!(!state.warp_on());
+        let flash = state
+            .flash
+            .as_deref()
+            .expect("a disconnect must say something");
+        assert!(
+            flash.contains("Primary"),
+            "a stop has to name what came back: {flash}"
+        );
+        assert_eq!(state.flash_severity, FlashSeverity::Success);
+    }
+
+    /// A refusal is an **error**, not a notice — the change §4 R1 makes — and it still carries the
+    /// snapshot, because a refusal that came after `profile_use` succeeded leaves the chosen profile
+    /// moved and a table drawn from the old snapshot would name the profile the user left.
+    #[test]
+    fn a_refusal_is_an_error_and_still_lands_its_snapshot() {
+        let mut state = test_state();
+        let error = neko_domain::PublicError::new(
+            neko_domain::ErrorCode::WarpTosRequired,
+            "the terms were not accepted",
+        );
+        apply_pending_warp(
+            &mut state,
+            Ok(WarpOutcome {
+                warp: Some(test_warp_snapshot(&[("a", "one")])),
+                message: WarpMessage::ConnectRefused { error },
+            }),
+        );
+        assert_eq!(state.warp.active_profile_id.as_deref(), Some("a"));
+        assert_eq!(
+            state.flash_severity,
+            FlashSeverity::Error,
+            "a refusal must be red, or it reads as an ordinary hint"
+        );
+        let flash = state
+            .flash
+            .as_deref()
+            .expect("a refusal must say something");
+        assert!(
+            flash.contains("Cloudflare"),
+            "the TOS refusal names its own next step: {flash}"
+        );
+    }
+
+    /// A sweep reports **this** sweep's tally, not the stored verdict: the flash answers the key the
+    /// user just pressed, and a week-old verdict would be a different answer to a different question.
+    #[test]
+    fn a_landed_sweep_counts_this_sweep() {
+        let mut state = test_state();
+        let reports = vec![
+            WarpProbeReport {
+                variant: "wg-xray".to_owned(),
+                verdict: WarpVerdict::On,
+                latency_ms: Some(41),
+                at_ms: 0,
+                detail: None,
+            },
+            WarpProbeReport {
+                variant: "masque".to_owned(),
+                verdict: WarpVerdict::Unreachable,
+                latency_ms: None,
+                at_ms: 0,
+                detail: None,
+            },
+        ];
+        apply_pending_warp(
+            &mut state,
+            Ok(WarpOutcome {
+                warp: Some(test_warp_snapshot(&[("a", "one")])),
+                message: WarpMessage::Sweep {
+                    name: "one".to_owned(),
+                    reports,
+                },
+            }),
+        );
+        let flash = state.flash.as_deref().expect("a sweep must say something");
+        assert!(flash.starts_with("one · "), "{flash}");
+        assert!(flash.contains("1/2"), "the tally is this sweep's: {flash}");
+        assert_eq!(state.flash_severity, FlashSeverity::Success);
+    }
+
+    /// A refused sweep is red too, and it does not touch the snapshot: nothing ran, so there is
+    /// nothing to land.
+    #[test]
+    fn a_refused_sweep_is_red_and_lands_nothing() {
+        let mut state = test_state();
+        state.set_warp(test_warp_snapshot(&[("a", "one")]));
+        let error =
+            neko_domain::PublicError::new(neko_domain::ErrorCode::WarpNotRegistered, "no account");
+        apply_pending_warp(
+            &mut state,
+            Ok(WarpOutcome {
+                warp: None,
+                message: WarpMessage::SweepRefused { error },
+            }),
+        );
+        assert_eq!(state.warp.active_profile_id.as_deref(), Some("a"));
+        assert_eq!(state.flash_severity, FlashSeverity::Error);
+    }
+}
+
+/// The `a` modal's cursor list (`ADR-0109`), pinned row by row.
+///
+/// The question these answer is H4: *does the new navigation lose any action the old one had?* The old
+/// modal moved with `Tab`/`Shift+Tab`, flipped with `Left`/`Right`/`Space`, and edited the path with
+/// whatever fell through — so every one of those has a test here, beside the new `Up`/`Down`/`Enter`.
+#[cfg(all(test, feature = "warp"))]
+mod warp_add_row_tests {
+    use super::warp_add_row_key;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use neko_domain::warp::WarpTunnelKind;
+
+    /// The modal's four fields, as a fixture: source 0 (generate), `WireGuard`, an empty path, the
+    /// cursor on the first row.
+    fn a_form() -> (u8, WarpTunnelKind, String, u8, Option<String>) {
+        (0, WarpTunnelKind::WireGuard, String::new(), 0, None)
+    }
+
+    fn press(form: &mut (u8, WarpTunnelKind, String, u8, Option<String>), code: KeyCode) {
+        let (source, transport, path, field, error) = form;
+        warp_add_row_key(
+            source,
+            transport,
+            path,
+            field,
+            error,
+            KeyEvent::new(code, KeyModifiers::NONE),
+        );
+    }
+
+    /// The cursor walks the four rows in both directions and wraps, which is what every other list in
+    /// this interface does — the same property the server table's cursor has.
+    #[test]
+    fn the_cursor_walks_the_rows_in_both_directions() {
+        let mut form = a_form();
+        press(&mut form, KeyCode::Down);
+        assert_eq!(form.3, 1, "Down moves to the next row");
+        press(&mut form, KeyCode::Down);
+        assert_eq!(form.3, 2);
+        press(&mut form, KeyCode::Down);
+        assert_eq!(form.3, 3, "the action row is a row");
+        press(&mut form, KeyCode::Down);
+        assert_eq!(form.3, 0, "and it wraps, like the three tables");
+        press(&mut form, KeyCode::Up);
+        assert_eq!(form.3, 3, "Up is the other direction");
+    }
+
+    /// The old binding survives: `Tab` still advances and `Shift+Tab` still goes back, because a user
+    /// who learned the modal as it was must not find their key doing something else.
+    #[test]
+    fn tab_still_moves_the_cursor() {
+        let mut form = a_form();
+        press(&mut form, KeyCode::Tab);
+        assert_eq!(form.3, 1);
+        press(&mut form, KeyCode::BackTab);
+        assert_eq!(form.3, 0);
+    }
+
+    /// `Enter` activates the row under the cursor, and on a setting that is the setting. This is what
+    /// makes the create on the action row unambiguous: `Enter` never reaches the backend from a row
+    /// that is not the action row.
+    #[test]
+    fn enter_activates_the_row_it_is_on() {
+        let mut form = a_form();
+        press(&mut form, KeyCode::Enter);
+        assert_eq!(form.0, 1, "Enter on the source row flips the source");
+        assert_eq!(form.1, WarpTunnelKind::WireGuard, "and nothing else");
+
+        let mut form = a_form();
+        form.3 = 1;
+        press(&mut form, KeyCode::Enter);
+        assert_eq!(form.1, WarpTunnelKind::Masque, "Enter on the transport row");
+        assert_eq!(form.0, 0, "and not the source");
+
+        // On the action row the caller has already taken the key, so this function must leave the
+        // form alone rather than half-activating something on its way out.
+        let mut form = a_form();
+        form.3 = 3;
+        press(&mut form, KeyCode::Enter);
+        assert_eq!((form.0, form.1, form.3), (0, WarpTunnelKind::WireGuard, 3));
+    }
+
+    /// The old `Left`/`Right`/`Space` bindings still change the row they are on, and only that row.
+    #[test]
+    fn the_old_value_keys_still_work() {
+        let mut form = a_form();
+        form.3 = 1;
+        press(&mut form, KeyCode::Right);
+        assert_eq!(form.1, WarpTunnelKind::Masque);
+        press(&mut form, KeyCode::Char(' '));
+        assert_eq!(form.1, WarpTunnelKind::WireGuard, "Space is a second way");
+        press(&mut form, KeyCode::Left);
+        assert_eq!(form.1, WarpTunnelKind::Masque);
+
+        let mut form = a_form();
+        press(&mut form, KeyCode::Right);
+        assert_eq!(form.0, 1, "on the source row the same keys flip the source");
+        assert_eq!(form.1, WarpTunnelKind::WireGuard);
+    }
+
+    /// The path row is a text field: printable keys go into it and nothing else happens. This is the
+    /// arm that must not fall through, so it is tested with a key that would otherwise be a command.
+    #[test]
+    fn the_path_row_edits_text() {
+        let mut form = a_form();
+        form.3 = 2;
+        for ch in "/tmp/wg0.conf".chars() {
+            press(&mut form, KeyCode::Char(ch));
+        }
+        assert_eq!(form.2, "/tmp/wg0.conf");
+        assert_eq!(form.3, 2, "and the cursor did not move");
+        press(&mut form, KeyCode::Backspace);
+        assert_eq!(form.2, "/tmp/wg0.con");
+    }
+
+    /// A refusal is cleared by the movement or the change that answers it, and by nothing else: a
+    /// modal that kept showing "a path is required" after the path was typed would be the same defect
+    /// one layer down.
+    #[test]
+    fn a_refusal_is_cleared_by_the_change_that_answers_it() {
+        let mut form = a_form();
+        form.4 = Some("a path is required to import a profile".to_owned());
+        form.3 = 2;
+        press(&mut form, KeyCode::Char('x'));
+        assert_eq!(form.4, None, "typing in the path answers a path refusal");
+
+        let mut form = a_form();
+        form.4 = Some("something was refused".to_owned());
+        press(&mut form, KeyCode::Down);
+        assert_eq!(form.4, None, "and moving on clears it too");
+
+        // An unrelated key on a row that has nothing to do with it leaves the refusal where it is.
+        let mut form = a_form();
+        form.3 = 3;
+        form.4 = Some("something was refused".to_owned());
+        press(&mut form, KeyCode::Char('q'));
+        assert_eq!(form.4.as_deref(), Some("something was refused"));
     }
 }

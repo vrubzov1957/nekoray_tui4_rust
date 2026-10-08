@@ -590,18 +590,20 @@ pub enum ModalState {
         /// The path the import arm reads. A path on the **service's** host: the daemon reads the file,
         /// not the client.
         path: String,
-        /// The field the cursor is on: 0 = source, 1 = transport, 2 = path, 3 = the terms.
-        field: u8,
-        /// Whether the user has ticked the terms. Starts `false` and is never defaulted to `true`:
-        /// registering a device accepts Cloudflare's terms, and the acceptance is the user's
-        /// (handbook §11.4). `AppService` refuses with [`neko_domain::ErrorCode::WarpTosRequired`] if
-        /// this is false, so an unticked box is a named refusal rather than a silent registration.
+        /// The **row the cursor is on**: 0 = source, 1 = transport, 2 = path, 3 = create.
         ///
-        /// It is on the **generate** arm only — importing a `.conf` registers nothing — and the key
-        /// handler enforces that rather than the render, so the two cannot disagree.
-        accept_tos: bool,
+        /// It used to mean "the field the keys act on" and it now means "the row the cursor is on",
+        /// because those stopped being the same question: `Up`/`Down` move the cursor and
+        /// `Left`/`Right` change the value **on the row it is on**, so the two are separate axes. The
+        /// last row is an *action* rather than a value, which is why it is named here and not a fourth
+        /// setting — a cursor list whose bottom row is what the user came to do is what makes `Enter`
+        /// mean "do it" without a modifier.
+        field: u8,
         /// The last refusal, shown **inside** the modal rather than as a notice: the modal stays open
         /// so the user can correct the thing that was refused, and a notice would have dismissed it.
+        ///
+        /// A refusal from a *deferred* create reopens the modal with this filled in — the render
+        /// thread owns the state and the task that failed must not write it (see `PendingWarp`).
         error: Option<String>,
     },
     /// `d` inside the `WARP` group (`ADR-0104`): remove the profile under the cursor.
@@ -719,17 +721,29 @@ pub struct UiState {
     pub zapret_viewport_start: usize,
     /// Whether the virtual `WARP` group is part of the navigation order (`ADR-0104`).
     ///
-    /// The `w` key is the only writer, and that is the difference from `Zapret`: that entry is
-    /// present while its tier is armed, which is a fact about a process, whereas a WARP catalogue is
-    /// a table that always exists and therefore cannot answer "should this be on screen". So the
-    /// question is the user's, `w` is where they answer it, and the answer is TUI-local and never
-    /// persisted — exactly like [`Self::zapret_view`].
+    /// **Derived, not stored** (`ADR-0106`): it is the answer to "is there a group here", which the
+    /// catalogue and the session's own hide settle between them — see [`Self::warp_presence`]. The
+    /// only reason it is a field rather than a computed call is that four `cfg`-free order functions
+    /// read it ([`Self::group_count`], [`Self::group_ref_at`], [`Self::group_ref_position`] and
+    /// [`Self::current_group_ref`]) and a computed predicate would have forced a `cfg` on every one of
+    /// them. `reconcile_warp_presence` is what keeps the field equal to the derivation, and it runs
+    /// every tick.
     ///
-    /// Deliberately **not** gated with the subsystem: keeping it unconditional is what lets
-    /// [`Self::group_count`], [`Self::group_ref_at`] and [`Self::group_ref_position`] stay free of
-    /// `cfg`, and a build without the feature simply never sets it. `GroupRef::Warp` is unreachable
-    /// there for the same reason, which is why the enum arm needs no gate either.
+    /// Deliberately **not** gated with the subsystem, for the reason above: a build without the feature
+    /// simply never sets it, and `GroupRef::Warp` is unreachable there rather than absent.
     pub warp_group_shown: bool,
+    /// Whether the user put the group away **in this session** (`ADR-0106`).
+    ///
+    /// The other half of the derivation, and the half that has to be remembered rather than computed:
+    /// "there is a catalogue" is a fact about the machine, but "I do not want to see it right now" is
+    /// a fact about this session and nothing else can answer it. It starts `false`, so a restart shows
+    /// the group again — which is the fix for the reported "it was on, we restarted, it was off": the
+    /// group is there after a restart because it **has profiles**, not because a bit was saved.
+    ///
+    /// Gated with the subsystem (`ADR-0084`) and unlike [`Self::warp_group_shown`], because nothing
+    /// `cfg`-free reads it: the derivation is the only reader and it is gated itself.
+    #[cfg(feature = "warp")]
+    pub warp_group_hidden: bool,
     /// Whether the main table is showing the **virtual** `WARP` group instead of a real group.
     ///
     /// TUI-local for the same reason [`Self::zapret_view`] is: the group is a view over the catalogue
@@ -843,9 +857,14 @@ impl UiState {
             zapret_view: false,
             zapret_cursor: None,
             zapret_viewport_start: 0,
-            // The WARP group starts hidden: `w` is what shows it (`ADR-0104`), and a group that was
-            // already in the walk order would make the key look like it did nothing.
+            // The group's presence is **derived** from the catalogue (`ADR-0106`), so it starts absent
+            // and the first `reconcile_warp_presence` — which runs before the first frame — puts it
+            // back the moment the catalogue arrives. A machine that has profiles therefore sees the
+            // group again after a restart, which is the reported defect; a machine that has none sees
+            // nothing, which is right.
             warp_group_shown: false,
+            #[cfg(feature = "warp")]
+            warp_group_hidden: false,
             warp_view: false,
             warp_cursor: None,
             warp_viewport_start: 0,
@@ -1177,6 +1196,50 @@ impl UiState {
             return true;
         }
         false
+    }
+
+    /// Whether the catalogue and the session's own hide agree that the group is present (`ADR-0106`).
+    ///
+    /// Two facts, and both are needed: the group is a view **over a catalogue**, so an empty catalogue
+    /// has nothing to draw and a group row leading to an empty table would be a promise the interface
+    /// cannot keep; and it is a *hideable* group, so a user who put it away must not have it come back
+    /// the next time the catalogue is re-read.
+    ///
+    /// This is the rule that replaced "the group starts hidden and `w` is the only writer". That rule
+    /// made the group's presence a session fact with no relation to its content, which is why it was
+    /// lost on restart; deriving it makes the presence follow the content, and the content survives
+    /// because it is in the database. Nothing is persisted for this — the *reason* it comes back is
+    /// that there are profiles to show.
+    #[cfg(feature = "warp")]
+    #[must_use]
+    pub fn warp_presence(&self) -> bool {
+        !self.warp_group_hidden && !self.warp.profiles.is_empty()
+    }
+
+    /// Re-derive the group's presence, returning whether it changed.
+    ///
+    /// Called every tick beside [`Self::reconcile_warp_view`], which is the point: the catalogue
+    /// arrives from three directions (the startup read, the backend's own events, and the keypress
+    /// reads) and one convergence point is what keeps the field equal to the derivation no matter
+    /// which of them moved.
+    #[cfg(feature = "warp")]
+    pub fn reconcile_warp_presence(&mut self) -> bool {
+        let wanted = self.warp_presence();
+        if self.warp_group_shown == wanted {
+            return false;
+        }
+        self.warp_group_shown = wanted;
+        true
+    }
+
+    /// Record the session's own hide, and re-derive the presence from it (`ADR-0106`).
+    ///
+    /// One setter for the one field `w` owns, so the field cannot be written without the derivation
+    /// following it — which is what `set_warp_view` needs: the frame after the keypress has to show
+    /// the group, not the frame after the next reconcile.
+    #[cfg(feature = "warp")]
+    pub fn set_warp_group_hidden(&mut self, hidden: bool) {
+        self.warp_group_hidden = hidden;
     }
 
     /// Every strategy in the `Zapret` view, in catalog order.
@@ -3670,6 +3733,46 @@ mod warp_group_tests {
             None,
             "a hidden entry has no position, so a stale cursor cannot resolve to one"
         );
+    }
+
+    /// `ADR-0106` from the order's side: a **catalogue** is what puts the entry in the walk order, and
+    /// the inverses hold for a group that arrived that way.
+    ///
+    /// This is the property the `shown()` helper above cannot test, because it writes the very field
+    /// the derivation is supposed to write — it asserts the order functions, not the rule that feeds
+    /// them. What is checked here is the rule: the presence follows the content, in both directions,
+    /// and the order closes up behind it when the last profile goes.
+    #[test]
+    fn a_catalogue_is_what_puts_the_entry_in_the_order() {
+        let mut state = live(with_groups(3));
+        assert!(!state.warp_entry_present(), "no profiles yet");
+
+        catalogue(&mut state, &[("a", "one")]);
+        assert!(state.reconcile_warp_presence());
+        assert!(state.warp_entry_present(), "the catalogue put it there");
+        assert_eq!(
+            state.group_count(),
+            5,
+            "two virtual entries plus three real"
+        );
+        for position in 0..state.group_count() {
+            let reference = state.group_ref_at(position).expect("in range");
+            assert_eq!(
+                state.group_ref_position(reference),
+                Some(position),
+                "the two directions are inverses at {position}"
+            );
+        }
+
+        catalogue(&mut state, &[]);
+        assert!(state.reconcile_warp_presence());
+        assert!(
+            !state.warp_entry_present(),
+            "and the last profile took it away"
+        );
+        assert_eq!(state.group_count(), 4, "zapret plus three real");
+        assert_eq!(state.group_ref_at(0), Some(GroupRef::Zapret));
+        assert_eq!(state.group_ref_at(1), Some(GroupRef::Real(0)));
     }
 
     /// `current_group_ref` reports the view *before* the persisted group, which is what lets the

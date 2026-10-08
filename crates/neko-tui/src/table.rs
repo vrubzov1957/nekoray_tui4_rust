@@ -232,6 +232,9 @@ pub fn warp_table(state: &UiState, area: Rect) -> Option<(Table<'_>, usize)> {
         let visible =
             visible_projection_range(profiles.len(), state.warp_viewport_start, area.height);
         let cursor = state.warp_cursor_pos();
+        // Read once for the whole table rather than per row: it is a fact about the sidecar, not about
+        // a profile, and the marker below is the pair (chosen, carrying traffic).
+        let up = state.warp_on();
         let mut rows = Vec::with_capacity(visible.len());
         for position in visible {
             let Some(profile) = profiles.get(position) else {
@@ -239,6 +242,17 @@ pub fn warp_table(state: &UiState, area: Rect) -> Option<(Table<'_>, usize)> {
             };
             let on_cursor = cursor == Some(position);
             let active = state.warp_profile_is_active(&profile.id);
+            // The same three-value marker the server table uses, from the same pair of facts: `*` is
+            // carrying traffic, `-` is the chosen row that is not, blank is neither. A profile that is
+            // `active` while the tunnel is down is a real state — it is what `up` would start — and
+            // painting it `*` would be the claim §22.18 exists to forbid.
+            let marker = if active && up {
+                "*"
+            } else if active {
+                "-"
+            } else {
+                " "
+            };
             let style = if on_cursor {
                 Style::default().bg(theme::SELECTION).fg(theme::TEXT)
             } else if active {
@@ -246,22 +260,34 @@ pub fn warp_table(state: &UiState, area: Rect) -> Option<(Table<'_>, usize)> {
             } else {
                 Style::default().fg(theme::TEXT)
             };
+            let (result, result_style) = warp_test_result_display(profile);
             rows.push(
                 Row::new(vec![
                     Cell::from(if on_cursor { ">" } else { " " }),
-                    Cell::from(if active { "●" } else { " " }),
+                    Cell::from(marker),
                     Cell::from(format!("{:>4}", position + 1)),
-                    Cell::from(warp_profile_cell(profile)),
                     Cell::from(Line::from(Span::styled(
-                        profile.verdict_cell(),
-                        warp_verdict_style(profile.verdict),
+                        warp_protocol_badge(profile),
+                        warp_badge_style(profile),
                     ))),
+                    Cell::from(profile.endpoint.clone().unwrap_or_else(|| "—".to_owned())),
+                    Cell::from(warp_profile_cell(profile)),
+                    Cell::from(Line::from(Span::styled(result, result_style))),
                 ])
                 .style(style),
             );
         }
         let formatted = rows.len();
-        let header = Row::new(vec!["", "a", "#", "profile", "verdict"]).style(
+        let header = Row::new(vec![
+            "",
+            "c",
+            "#",
+            "proto",
+            "address",
+            "name",
+            "test result",
+        ])
+        .style(
             Style::default()
                 .fg(theme::MUTED)
                 .add_modifier(Modifier::BOLD),
@@ -281,41 +307,109 @@ pub fn warp_table(_state: &UiState, _area: Rect) -> Option<(Table<'_>, usize)> {
     None
 }
 
-/// Column widths for [`warp_table`], responsive the same way [`zapret_widths`] is: the profile column
-/// takes the leftover and the verdict column is dropped when narrow.
+/// Column widths for [`warp_table`], responsive the same way [`responsive_widths`] is: the name
+/// column takes the leftover and the test column is dropped first, then the address.
 ///
-/// Five columns, matching the header: cursor, active, `#`, profile, verdict.
+/// Seven columns, matching the header: cursor, chosen/marker, `#`, `proto`, `address`, `name`,
+/// `test result`.
+///
+/// **Two of the server table's nine are deliberately absent** — `s` and `traffic` — and this is the
+/// one place the two tables differ in shape. Neither can hold a value here: `s` marks the row `Enter`
+/// will connect to, and in this view `Enter` acts on the **cursor**, which is the first column
+/// already; `traffic` is per-server accounting that a WARP profile has no counterpart for
+/// (`WarpProfileSummary` carries no counters). A column that is blank in every row is not a column,
+/// it is a hole — and drawing nine to look like the other table would be the interface claiming a
+/// symmetry it does not have (`ADR-0037`). Every column that *does* carry a fact is the server
+/// table's, with the server table's header names.
 #[cfg(feature = "warp")]
 fn warp_widths(width: u16) -> Vec<Constraint> {
-    if width < 70 {
+    if width < 78 {
         vec![
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(4),
-            Constraint::Min(6),
+            Constraint::Length(4),
+            Constraint::Length(0),
+            Constraint::Min(8),
             Constraint::Length(0),
         ]
-    } else if width < 104 {
+    } else if width < 96 {
         vec![
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(4),
+            Constraint::Length(4),
+            Constraint::Length(17),
+            Constraint::Min(8),
+            Constraint::Length(10),
+        ]
+    } else if width < 120 {
+        vec![
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(4),
+            Constraint::Length(4),
+            Constraint::Length(21),
             Constraint::Min(10),
-            Constraint::Length(12),
+            Constraint::Length(14),
         ]
     } else {
         vec![
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(4),
-            Constraint::Min(18),
-            Constraint::Length(18),
+            Constraint::Length(4),
+            Constraint::Length(24),
+            Constraint::Min(14),
+            Constraint::Length(20),
         ]
     }
 }
 
-/// The profile column's cell: the name, the domain's own `label()`, and the one flag a reader cannot
-/// get from either — that the key was made somewhere else (`third_party_key`).
+/// The protocol badge for a profile: the transport, and `x` when the sidecar is Xray.
+///
+/// The same rule [`protocol_badge`] applies to a server — `vlessx` for a Vless server that needs the
+/// Xray backend — so the two tables spell the same distinction the same way. `WGx` is therefore
+/// "`WireGuard`, through Xray", which is the combination this project measured as the one that tunnels
+/// on this network (`ADR-0106`; MASQUE through `usque` did not).
+#[cfg(feature = "warp")]
+fn warp_protocol_badge(profile: &neko_domain::warp::WarpProfileSummary) -> String {
+    use neko_domain::warp::{WarpEngineKind, WarpTunnelKind};
+    let mut label = match profile.tunnel {
+        WarpTunnelKind::WireGuard => "WG".to_owned(),
+        WarpTunnelKind::Masque => "M".to_owned(),
+    };
+    if profile.engine == WarpEngineKind::Xray {
+        label.push('x');
+    }
+    label
+}
+
+/// The badge's colour: [`theme::BROWN`] for `WGx`, muted for the rest.
+///
+/// The colour carries the *measured* fact rather than decorating the column: `WireGuard` through Xray
+/// is the only combination that produced `warp=on` here, and the other three are either the transport
+/// that did not connect (MASQUE, `ADR-0106`) or a pairing the resolver does not build. Colouring all
+/// four alike would make the one thing the user needs to notice the one thing the table does not say.
+#[cfg(feature = "warp")]
+fn warp_badge_style(profile: &neko_domain::warp::WarpProfileSummary) -> Style {
+    use neko_domain::warp::{WarpEngineKind, WarpTunnelKind};
+    if profile.tunnel == WarpTunnelKind::WireGuard && profile.engine == WarpEngineKind::Xray {
+        Style::default()
+            .fg(theme::BROWN)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme::MUTED)
+    }
+}
+
+/// The name column's cell: the name, the decoy it rides, and the one flag neither carries — that the
+/// key was made somewhere else (`third_party_key`).
+///
+/// It used to hold `label()` — `transport · engine · endpoint · decoy` — and it no longer does, because
+/// the transport, the engine and the endpoint are the `proto` and `address` columns now. What is left
+/// for this cell is the decoy, which is the one fact about *how* the tunnel is disguised and has no
+/// column of its own.
 ///
 /// A named function rather than an inline `format!` for the reason `strategy_name_cell` is one: the
 /// cell is then unit-tested without building twenty `Row`s. The flag is spelled out rather than
@@ -323,11 +417,33 @@ fn warp_widths(width: u16) -> Vec<Constraint> {
 /// carries is the one the user has to weigh before trusting the profile.
 #[cfg(feature = "warp")]
 fn warp_profile_cell(profile: &neko_domain::warp::WarpProfileSummary) -> String {
-    let mut cell = format!("{} · {}", profile.name, profile.label());
+    let mut cell = profile.name.clone();
+    if let Some(decoy) = &profile.decoy {
+        cell.push_str(" · ");
+        cell.push_str(decoy);
+    }
     if profile.third_party_key {
         cell.push_str(" · чужой ключ");
     }
     cell
+}
+
+/// The `test result` column: the last probe's verdict, and which variant produced it.
+///
+/// The verdict text is the **domain's** ([`neko_domain::warp::WarpProfileSummary::verdict_cell`])
+/// rather than a second spelling here, so the table, the `W` window and the CLI cannot describe the
+/// same probe three ways. What the UI adds is the variant, which is the answer to the question the
+/// column exists for in this subsystem: not "how fast" — a WARP profile has no latency counter — but
+/// *which path worked*, and the measurement in `ADR-0106` is exactly that a profile's variants differ
+/// in whether they work at all.
+#[cfg(feature = "warp")]
+fn warp_test_result_display(profile: &neko_domain::warp::WarpProfileSummary) -> (String, Style) {
+    let mut cell = profile.verdict_cell();
+    if let Some(variant) = &profile.last_ok_variant {
+        cell.push_str(" · ");
+        cell.push_str(variant);
+    }
+    (cell, warp_verdict_style(profile.verdict))
 }
 
 /// The verdict cell's colour: green for an answer that came through WARP, red for a refusal, amber
@@ -1069,7 +1185,10 @@ mod zapret_table_tests {
 /// itself is built from those two, and a test that drew it would be asserting ratatui.
 #[cfg(all(test, feature = "warp"))]
 mod warp_table_tests {
-    use super::{warp_profile_cell, warp_verdict_style, warp_widths};
+    use super::{
+        warp_badge_style, warp_profile_cell, warp_protocol_badge, warp_test_result_display,
+        warp_verdict_style, warp_widths,
+    };
     use crate::{state::test_warp_snapshot, theme};
     use neko_domain::warp::WarpVerdict;
     use ratatui::layout::Constraint;
@@ -1082,19 +1201,110 @@ mod warp_table_tests {
             .expect("the fixture built a row")
     }
 
-    /// The profile cell carries the name and the domain's own `label()`, so the table and the CLI
-    /// cannot describe the same row two different ways.
+    /// The profile cell carries the name and the decoy, and the transport, the engine and the
+    /// endpoint are **not** in it any more — they are the `proto` and `address` columns, which is the
+    /// whole of the shape change. Asserted as a negative as well as a positive, because "the cell got
+    /// shorter" is exactly the edit that could silently drop the endpoint from the table entirely.
     #[test]
-    fn the_profile_cell_is_the_name_and_the_domains_label() {
+    fn the_profile_cell_is_the_name_and_the_decoy() {
         let profile = first(&[("a", "WARP (WireGuard)")]);
         let cell = warp_profile_cell(&profile);
-        assert!(cell.starts_with("WARP (WireGuard) · "), "{cell}");
-        assert!(cell.contains("wireguard"), "the transport is named: {cell}");
-        assert!(cell.contains("xray"), "and so is the engine: {cell}");
+        assert!(cell.starts_with("WARP (WireGuard)"), "{cell}");
         assert!(
-            cell.contains("162.159.192.8:2408"),
-            "and the endpoint: {cell}"
+            cell.contains("quic"),
+            "the decoy rides with the name: {cell}"
         );
+        assert!(
+            !cell.contains("162.159.192.8"),
+            "the endpoint has its own column now: {cell}"
+        );
+        assert!(
+            !cell.contains("wireguard"),
+            "and so do the transport and the engine: {cell}"
+        );
+    }
+
+    /// The three facts that left the profile cell are each still reachable — from the two new cells
+    /// and the badge. This is the test that would catch "the column was added but nothing feeds it".
+    #[test]
+    fn the_facts_that_left_the_profile_cell_have_a_column_each() {
+        let profile = first(&[("a", "one")]);
+        assert_eq!(
+            profile.endpoint.as_deref(),
+            Some("162.159.192.8:2408"),
+            "the address column's source"
+        );
+        assert_eq!(
+            warp_protocol_badge(&profile),
+            "WGx",
+            "the transport and the engine are one badge"
+        );
+        assert_eq!(
+            warp_badge_style(&profile).fg,
+            Some(theme::BROWN),
+            "and the working combination is the brown one"
+        );
+    }
+
+    /// The badge rule is [`protocol_badge`]'s: the transport, then `x` for the Xray sidecar. The
+    /// other three combinations are asserted so that a fourth transport cannot be added without this
+    /// test noticing, and so the colour rule is pinned as "only the measured one is brown".
+    #[test]
+    fn the_badge_names_the_transport_and_the_engine() {
+        use neko_domain::warp::{WarpEngineKind, WarpTunnelKind};
+        let mut profile = first(&[("a", "one")]);
+
+        profile.tunnel = WarpTunnelKind::WireGuard;
+        profile.engine = WarpEngineKind::Xray;
+        assert_eq!(warp_protocol_badge(&profile), "WGx");
+        assert_eq!(warp_badge_style(&profile).fg, Some(theme::BROWN));
+
+        profile.engine = WarpEngineKind::Usque;
+        assert_eq!(warp_protocol_badge(&profile), "WG");
+        assert_eq!(
+            warp_badge_style(&profile).fg,
+            Some(theme::MUTED),
+            "a pairing the resolver does not build is not painted as the working one"
+        );
+
+        profile.tunnel = WarpTunnelKind::Masque;
+        assert_eq!(warp_protocol_badge(&profile), "M");
+        profile.engine = WarpEngineKind::Xray;
+        assert_eq!(warp_protocol_badge(&profile), "Mx");
+        assert_eq!(warp_badge_style(&profile).fg, Some(theme::MUTED));
+    }
+
+    /// The `test result` column says *which variant* produced the verdict, which is the question the
+    /// column answers in this subsystem — a WARP profile has no latency counter, and the measurement
+    /// behind `ADR-0106` is that a profile's variants differ in whether they work at all.
+    #[test]
+    fn the_test_column_names_the_variant_that_worked() {
+        let mut profile = first(&[("a", "one")]);
+        assert_eq!(warp_test_result_display(&profile).0, "·", "never probed");
+
+        profile.verdict = Some(WarpVerdict::On);
+        profile.last_ok_variant = Some("wg-xray".to_owned());
+        let (cell, style) = warp_test_result_display(&profile);
+        assert_eq!(cell, "✓ · wg-xray", "the verdict and the path that gave it");
+        assert_eq!(style.fg, Some(theme::GREEN));
+
+        // A refusal is red and names no variant — nothing succeeded, so there is no path to name.
+        profile.verdict = Some(WarpVerdict::Unreachable);
+        profile.last_ok_variant = None;
+        let (cell, style) = warp_test_result_display(&profile);
+        assert_eq!(cell, "✗ нет ответа");
+        assert_eq!(style.fg, Some(theme::RED));
+    }
+
+    /// The header and the width list are the same length, at every breakpoint. This is the assertion
+    /// that catches a column added to one and not the other, which ratatui renders as a row that
+    /// silently loses its last cell rather than as an error.
+    #[test]
+    fn every_breakpoint_has_a_width_for_every_header_cell() {
+        const HEADER: [&str; 7] = ["", "c", "#", "proto", "address", "name", "test result"];
+        for width in [40, 60, 77, 78, 95, 96, 119, 120, 200] {
+            assert_eq!(warp_widths(width).len(), HEADER.len(), "at width {width}");
+        }
     }
 
     /// A key made somewhere else is the one fact neither the name nor the label carries, and the one
@@ -1136,27 +1346,38 @@ mod warp_table_tests {
         );
     }
 
-    /// Five columns, and the verdict is the one that goes first on a narrow terminal — the profile
-    /// itself is what the user came for, and a table that dropped it to keep a tick would be the wrong
-    /// trade at exactly the width where the trade has to be made.
+    /// Seven columns, and on a narrow terminal the **test result** goes first, then the address — the
+    /// name and the badge are what the row is, and a table that dropped the name to keep a verdict
+    /// would be the wrong trade at exactly the width where the trade has to be made.
+    ///
+    /// The name column is the one that keeps the leftover, at every breakpoint, which is the property
+    /// the profile cell depends on: it is the only column whose content has no natural width.
     #[test]
-    fn the_profile_column_survives_a_narrow_terminal() {
+    fn the_name_column_survives_a_narrow_terminal() {
         let narrow = warp_widths(60);
-        assert_eq!(narrow.len(), 5);
-        assert_eq!(narrow[4], Constraint::Length(0), "the verdict goes first");
-        assert!(
-            matches!(narrow[3], Constraint::Min(_)),
-            "the profile column keeps the leftover: {narrow:?}"
+        assert_eq!(narrow.len(), 7);
+        assert_eq!(
+            narrow[6],
+            Constraint::Length(0),
+            "the test result goes first"
         );
+        assert_eq!(narrow[4], Constraint::Length(0), "then the address");
+        assert!(
+            matches!(narrow[5], Constraint::Min(_)),
+            "the name keeps the leftover: {narrow:?}"
+        );
+        assert_eq!(narrow[3], Constraint::Length(4), "the badge never goes");
 
         let middle = warp_widths(90);
-        assert_eq!(middle[4], Constraint::Length(12));
+        assert_eq!(middle[6], Constraint::Length(10));
+        assert_eq!(middle[4], Constraint::Length(17));
 
         let wide = warp_widths(160);
-        assert_eq!(wide[4], Constraint::Length(18));
+        assert_eq!(wide[6], Constraint::Length(20));
+        assert_eq!(wide[4], Constraint::Length(24));
         assert!(
-            matches!(wide[3], Constraint::Min(18)),
-            "and it is the widest of the three: {wide:?}"
+            matches!(wide[5], Constraint::Min(14)),
+            "and it is the widest of the four: {wide:?}"
         );
     }
 }

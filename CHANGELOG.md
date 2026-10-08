@@ -1,5 +1,131 @@
 # Changelog
 
+## Unreleased — iteration 37
+
+- **The `WARP` group survives a restart, and `w` toggles it** (`ADR-0106`, amending `ADR-0104` decision 2).
+  The maintainer reported that the group's enable state was lost after a restart, and — in the same report —
+  that enabling or disabling it left no notice in the footer. The second complaint is what found the first
+  defect's second half: `Action::WarpGroup` toggled `!state.warp_view` rather than the presence, so from the
+  state `]` leaves behind (group in the bar, cursor on a real group) `w` *re-opened the table* instead of
+  putting the group away, and no notice about a state change appeared because no state change happened.
+
+  - **Presence is derived: `!warp_group_hidden && !warp.profiles.is_empty()`.** The group is a view over the
+    catalogue, so it is there when there is something to show, and the session's own hide is the new gated
+    field `warp_group_hidden`. Nothing is persisted for this and nothing needs to be: the group comes back
+    after a restart **because it has profiles**, which is the fix by the right reason rather than by saving a
+    bit. `warp_group_shown` stays a `cfg`-free `bool`, because four navigation functions read it.
+  - **The catalogue is read once before the first frame**, beside the raw tier's own startup read. A presence
+    derived from the catalogue is absent until the catalogue arrives, and a group that appears only after the
+    user presses a key is the reported defect with a shorter fuse. After that the backend's own events and the
+    keypress reads keep it current — nothing polls.
+  - **The notice has three answers, not two.** "Asked for" and "there" are different facts: a fresh install
+    with no profiles presses `w` and gets "no WARP profiles yet · a adds one — the group appears with its
+    first profile" rather than "shown" over an empty bar. `set_warp_view` now sets the notice **before** its
+    early return, which used to sit above it and was the one path with no message at all.
+  - **Regression tests:** `the_toggle_moves_the_presence_even_when_the_view_is_already_closed` fails against
+    the `!state.warp_view` line it replaces, and
+    `a_catalogue_is_what_puts_the_entry_in_the_order` asserts the order inverses hold for a group that arrived
+    by derivation rather than by a test writing the field.
+
+- **Connecting to WARP no longer freezes the interface** (the maintainer: «зависло на минуту весь интерфейс
+  намертво»). The cause was measured rather than guessed: `warp_profile_connect` awaited `warp_toggle` on the
+  render thread, and `toggle → WarpControl::up` sweeps the attempt table under a 40-second budget with an
+  8-second probe timeout. The connect sequence and the variant sweep now run as pending work, like the plane
+  transitions and the import fetch before them.
+
+  - `WarpIntent` / `PendingWarp` / `WarpOutcome` / `WarpMessage`, `request_warp`, `run_warp_intent`,
+    `apply_pending_warp`, a slot in `PendingWork`, and polling in the main loop. The refusal that guards a
+    second press is `PendingWork::warp_in_flight`, which is `cfg`-free so that `refuse_while_switching` can
+    check the WARP half as well as the plane half — the two race the same Primary.
+  - **The result lands in one place.** `apply_pending_warp` is the only writer, so the header marker, the
+    table's rows and the footer's flash cannot disagree about what happened. Every refusal carries the
+    snapshot it left behind: a refusal after `profile_use` succeeded leaves the chosen profile moved, and a
+    refusal from the up leg leaves the sidecar running with the Primary moved (§22.16).
+  - `warp_aux_toggle` stays on the render thread, deliberately: it is **one** call with no sweep behind it —
+    the same `toggle_aux` the server list's `+` makes — and moving only the WARP half would make the two AUX
+    keys behave differently for no reason a user could observe. It does take the in-flight refusal.
+
+- **A WireGuard sweep draws from the endpoint pool, and is bounded** (`ADR-0108`). The sweep was the profile's
+  own address × every port the registration advertised, which is fifty attempts for the account that
+  advertised the whole pool — a sweep that cannot finish inside the budget and therefore spends all of it on
+  one address.
+
+  - `MAX_ATTEMPTS = 4`, and the number is arithmetic: `UP_BUDGET` 40 s ÷ `PROBE_TIMEOUT` 8 s is five attempts
+    wide. Measured on this network with this project's own renderer and the bundled `xray`: a single attempt
+    succeeds about two times in three, a pool address about nine times in ten. One own-address attempt plus
+    three pool draws fails about 3 × 10⁻⁴ of the time.
+  - The rule is the **reference generator's** (`endpoint-pool.ts`): a prefix, a random fourth octet, and now
+    an independently random port (`pool_endpoint_port`). The registration's own address leads once, on `2408`
+    when the device advertises it — the port every successful measurement used, where `500` and `854`
+    produced 0 of 1 each.
+  - **Found by the tests:** reordering alone stopped working. Once the table is mostly random draws, a
+    remembered `wg:addr:port` is almost never in it, so `warp_state.preferred_variant`/`last_ok_variant` —
+    "try what worked last time, first" — was being silently forgotten. `promote_remembered` inserts it and
+    truncates back to `MAX_ATTEMPTS`; it refuses a non-WireGuard label and a label whose address is a name.
+  - **Measured, not assumed:** WARP through WireGuard + Xray **does** work here (`162.159.192.3:2408` 2/3,
+    `162.159.192.6:4500` 2/3, pool addresses 9/10), so the previous "WARP does not work on this network"
+    verdict was a MASQUE-only verdict. MASQUE was re-measured and is still dead (`h3`/`h2` both `Unreachable`
+    after 8002 ms), which is why `WGx` is the badge that matters.
+
+- **The add modal is a cursor list, and the terms are no longer a checkbox** (`ADR-0109`, `ADR-0107`). The
+  maintainer: «Очень неудобно выбирать в модальном окне … навигацию между пунктами делать — надо более удобное
+  с курсором списка сделать как в списке серверов» and «принять tos тут неуместна и неудобна».
+
+  - Four rows — `Source`, `Transport`, `Path`, `Create` — with a `>` marker on the cursor's row. `Up`/`Down`
+    move the cursor, `Left`/`Right`/`Space` change the value **on the row the cursor is on**, `Enter`
+    activates the row. `Tab`/`Shift+Tab` are kept as the second way, because they are what the old modal
+    taught and nothing about a cursor list makes them wrong.
+  - **The last row is the action**, which is what makes plain `Enter` safe: the old modal had to refuse it
+    because it could not say *which* thing `Enter` would do, and a row that reads "Create — obtain the profile
+    now" can. `Ctrl+Enter`/`F2` still creates from any row.
+  - The row logic is extracted into a pure `warp_add_row_key`, so the new navigation is testable without a
+    backend — `app::warp_add_row_tests` asserts every action the old modal had beside the new ones.
+  - **The checkbox is gone**; one line under the rows states that creating a profile registers a new device
+    and accepts Cloudflare's terms, and importing registers nothing. The backend gate is unchanged and the
+    generate action passes `accept_tos: true`, because the press *is* the acceptance — §11.4 is about
+    defaults, and a client that opened with the flag already set would be accepting on the user's behalf.
+  - **The create is deferred too**, so the "obtaining a config…" notice the maintainer asked for is possible
+    at all: a notice drawn while the render thread is blocked in the registration request would appear after
+    it, which is a report rather than a notice. A refusal reopens the modal with the fields intact and the
+    cursor on the row that failed.
+
+- **Notices on every WARP transition, with a severity** (§4 R1). Requesting a config is a `Neutral` notice
+  **before** the work; a landed connect/sweep/AUX is `Success`; a refusal is `Error` rather than a grey hint.
+  The AUX flash reads its direction off the runtime that just landed, because the key is a toggle and "on AUX
+  slot 3" after a press that took the row **off** slot 3 would be the same class of lie as a stop reported as
+  a start.
+
+- **The profile table takes an ordinary node group's shape** (§4 R6). Columns `""`, `c`, `#`, `proto`,
+  `address`, `name`, `test result` — the server table's columns and its header names. `proto` is the new
+  `WGx` badge, in the new `theme::BROWN`, for WireGuard through the Xray sidecar; the other three combinations
+  are muted, because `WGx` is the one this project measured as working. `test result` is the domain's own
+  verdict plus the variant that produced it — in this subsystem the question is not "how fast" but "which path
+  worked".
+
+  - **Two of the server table's nine columns are deliberately absent**, and this is the one place the two
+    tables differ: `s` marks the row `Enter` will connect to, and in this view `Enter` acts on the **cursor**,
+    which is the first column already; `traffic` is per-server accounting a WARP profile has no counterpart
+    for. A column blank in every row is a hole, and drawing nine to look symmetric would be claiming a
+    symmetry that is not there (`ADR-0037`).
+
+- **A test that had stopped running was found while gating, and is running again.** `cargo clippy`'s
+  `dead_code` lint surfaced `warp::profile::tests::a_host_name_endpoint_is_refused_rather_than_resolved`:
+  an earlier edit of this iteration had absorbed its `#[test]` attribute into the end of its doc comment, so
+  the function existed, read as a test, and never ran. A `#[test]` function counts as used and a bare one does
+  not, which is why only the lint could see it. Restored and passing, including its `"6 of 6"` assertion — the
+  measurement `ADR-0108` cites. The same A/B run also closed 13 `doc_markdown` findings in this iteration's new
+  doc comments and two pairs of identical `match` arms, which is what takes the clippy A/B from **+15 against
+  `HEAD`** to **−2**.
+
+- **Measured, recorded, not fixed:** `neko-tui` does not build with `--no-default-features`
+  (`Event::WarpStateChanged` is uncovered), and it does not build that way at `HEAD` either — the `neko-tui`
+  `warp` feature and `neko-domain`'s are not the same switch, and feature unification keeps the domain's on.
+  Confirmed by A/B through `git stash`. Also known and unchanged: the four `warp::engine` tests fail in a
+  sandbox that refuses `/bin/ps`.
+
+- **No new crate, no new dependency, no new migration.** Secrets stay `0600` files (§22.11–22.13). Four ADRs:
+  `0106` (presence derived), `0107` (terms by action), `0108` (bounded pool sweep), `0109` (cursor list).
+
 ## Unreleased — iteration 36
 
 - **The WARP catalogue is reachable from the interface, and the `w` key changed meaning** (`ADR-0104`,

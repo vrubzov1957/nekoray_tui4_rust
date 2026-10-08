@@ -42,6 +42,13 @@ network and never to be dialled.
 4. **The endpoint is an address, never the name.** `register_wg` returns the address from `endpoint.v4`
    (Cloudflare's `endpoint.host` is read only to be *reported* as replaced), and it returns a
    `WgRegistration { account, endpoint, notes }` so the caller can record that replacement.
+
+   > **Amended by `ADR-0108` (iteration 37).** The address this decision returns is *one draw from the same
+   > pool* the sweep draws from, not a privileged endpoint — measured, and the reason the sweep is bounded
+   > rather than exhaustive. The address still comes from `endpoint.v4` and is still never the name; what
+   > `ADR-0108` adds is that the sweep is not `this address × every advertised port`, because the port is
+   > nearly constant across registrations (50 once, 4 twice) and the address is what varies.
+
 5. **The TOS gate is on our registration.** `register_wg` refuses without `--accept-tos`, before any request.
    Adding a profile writes `warp_state.tos_accepted_at`, which is what `prerequisites` reads.
 

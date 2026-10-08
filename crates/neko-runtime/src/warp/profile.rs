@@ -33,7 +33,9 @@ use neko_domain::{ErrorCode, PublicError};
 use super::account::WarpAccount;
 use super::decoy::WarpDecoy;
 use super::variants::{WarpVariant, variants_for};
-use super::wgconf::{REGISTERED_ENDPOINT_PORTS, WgAccount};
+use super::wgconf::{
+    REGISTERED_ENDPOINT_PORTS, WgAccount, own_endpoint_port, pool_endpoint, pool_endpoint_port,
+};
 
 /// A WireGuard profile's materialised secrets: the account, the recipe, and the address it dials.
 ///
@@ -198,13 +200,22 @@ impl WarpAttempt {
 /// [`variants_for`] honours them: a name this build cannot produce is ignored rather than fatal, so
 /// a state row written by another version cannot block a profile.
 ///
+/// # The `WireGuard` table is bounded, and that is the point
+///
+/// It used to be the profile's own address × **every port the registration advertised**, which is 50
+/// attempts for the account that advertised [`ENDPOINT_PORTS`] — a sweep that cannot finish inside
+/// `UP_BUDGET` and therefore spends the whole budget on one address. The measurement behind
+/// [`MAX_ATTEMPTS`] is that the **address** is what varies and the port much less so, and that the
+/// registration's address is one draw from the same pool rather than a privileged one (`ADR-0108`).
+/// So the table is the profile's own address once, then pool draws — the reference implementation's
+/// own rule, which ignores the registered address entirely.
+///
 /// # Errors
 ///
-/// [`ErrorCode::WarpUnreachable`] when nothing can be tried: a MASQUE account with no dialable
-/// endpoint, or a WireGuard profile with no port to try. [`ErrorCode::WarpProfileImportRejected`]
-/// when a WireGuard profile's endpoint is a host name rather than an address — refused here, before
-/// any process is started, because the alternative is a tunnel that hangs for the whole probe budget
-/// and reads like a network fault.
+/// [`ErrorCode::WarpUnreachable`] when a MASQUE account has no dialable endpoint.
+/// [`ErrorCode::WarpProfileImportRejected`] when a `WireGuard` profile's endpoint is a host name rather
+/// than an address — refused here, before any process is started, because the alternative is a tunnel
+/// that hangs for the whole probe budget and reads like a network fault.
 pub fn attempts_for(
     secrets: &WarpSecrets,
     preferred: Option<&str>,
@@ -228,26 +239,109 @@ pub fn attempts_for(
                     material.endpoint
                 )));
             }
-            // The registration's own ports when the profile has them, the generator's pool
-            // otherwise. Never an empty list: a profile with no port has nothing to dial, and
-            // saying so is better than rendering a config that dials port 0.
-            let ports: Vec<u16> = if material.account.endpoint_ports.is_empty() {
+            // The registration's own ports when the profile has them, the generator's pool otherwise.
+            // Either way this is now a **preference**, not the table's length: it decides which port
+            // the own address is tried on, and nothing else (`ADR-0108`).
+            let registered: Vec<u16> = if material.account.endpoint_ports.is_empty() {
                 REGISTERED_ENDPOINT_PORTS.to_vec()
             } else {
                 material.account.endpoint_ports.clone()
             };
-            let mut attempts: Vec<WarpAttempt> = ports
-                .into_iter()
-                .map(|port| WarpAttempt::Endpoint {
-                    address: material.endpoint.clone(),
-                    port,
-                })
-                .collect();
+            let mut attempts = Vec::with_capacity(MAX_ATTEMPTS);
+            // The own address first: it is the one address with a per-device provenance, and when it
+            // is a good draw it succeeds on the first probe. One attempt, because the measurement is
+            // that this address is sometimes a bad draw (1 of 5) and three more attempts spent on it
+            // would be the defect this bound exists to remove.
+            attempts.push(WarpAttempt::Endpoint {
+                address: material.endpoint.clone(),
+                port: own_endpoint_port(&registered),
+            });
+            // Then the generator's own rule: a prefix, a random octet, a random port — drawn
+            // independently, which is what the reference implementation does instead of trusting the
+            // registration's address at all.
+            //
+            // The draw budget is not a target: a repeat is a ~1-in-1000 event over a 13 × 254 pool, and
+            // the budget exists only so a pathological RNG cannot make this loop unbounded. A table
+            // shorter than `MAX_ATTEMPTS` is honest — every entry in it is a distinct thing to try —
+            // and the sweep already treats "nothing tunnelled" as an answer rather than an error.
+            for _ in 0..MAX_ATTEMPTS.saturating_mul(4) {
+                if attempts.len() >= MAX_ATTEMPTS {
+                    break;
+                }
+                let candidate = WarpAttempt::Endpoint {
+                    address: pool_endpoint(),
+                    port: pool_endpoint_port(),
+                };
+                if !attempts.contains(&candidate) {
+                    attempts.push(candidate);
+                }
+            }
+            order_attempts(&mut attempts, preferred, last_ok);
+            // And the remembered endpoints are **added** rather than only reordered, which `ADR-0108`
+            // makes necessary: the table is mostly random draws now, so the endpoint that worked last
+            // time is almost never one of them, and reordering alone would quietly forget it. `last_ok`
+            // goes in first so that `preferred` ends up ahead of it.
+            if let Some(label) = last_ok {
+                promote_remembered(&mut attempts, label);
+            }
+            if let Some(label) = preferred {
+                promote_remembered(&mut attempts, label);
+            }
             order_attempts(&mut attempts, preferred, last_ok);
             Ok(attempts)
         }
     }
 }
+
+/// Put a remembered attempt at the front of the table, adding it when it is not already there.
+///
+/// [`order_attempts`] can only reorder, and since `ADR-0108` the `WireGuard` table is mostly random
+/// draws — so a remembered `wg:addr:port` the pool did not happen to draw would be *dropped*, and the
+/// whole purpose of `warp_state`'s two columns is that the endpoint that worked last time is tried
+/// first this time. Remembering something is a reason to make room for it, not a reason to widen the
+/// sweep, so the table is truncated back to [`MAX_ATTEMPTS`] after the insert.
+///
+/// Two refusals, both deliberate. A label that is not a `WireGuard` endpoint (`h3`, or another
+/// subsystem's spelling) is ignored, because a state row written by another version must not block a
+/// profile. A label whose address is not an address is ignored too, for the reason
+/// [`attempts_for`] refuses a host name: this build cannot dial it, and inserting it would spend an
+/// attempt — and its full `PROBE_TIMEOUT` — on a name that has to be resolved.
+///
+/// Returns whether the table changed.
+fn promote_remembered(attempts: &mut Vec<WarpAttempt>, label: &str) -> bool {
+    let Some(rest) = label.strip_prefix("wg:") else {
+        return false;
+    };
+    let Some((address, port)) = rest.rsplit_once(':') else {
+        return false;
+    };
+    let Ok(port) = port.parse::<u16>() else {
+        return false;
+    };
+    if address.parse::<std::net::IpAddr>().is_err() {
+        return false;
+    }
+    let remembered = WarpAttempt::Endpoint {
+        address: address.to_owned(),
+        port,
+    };
+    if attempts.contains(&remembered) {
+        return false;
+    }
+    attempts.insert(0, remembered);
+    attempts.truncate(MAX_ATTEMPTS);
+    true
+}
+
+/// How many attempts a `WireGuard` sweep may make.
+///
+/// Four, and the number is arithmetic rather than taste. `UP_BUDGET` is 40 s and one probe is
+/// `PROBE_TIMEOUT` 8 s, so the budget is five attempts wide: a longer table cannot be swept, it is
+/// spent. Measured, a single attempt succeeds about two times in three and a pool address about nine
+/// times in ten, so one own-address attempt followed by three pool draws fails about 3 × 10⁻⁴ of the
+/// time — 4 attempts buy 99.97 %, and the 50-attempt table the old rule produced bought nothing more
+/// for 40 seconds of frozen interface (`ADR-0108`).
+pub const MAX_ATTEMPTS: usize = 4;
 
 /// Put `preferred` first, then `last_ok`, then the rest — the same rule as [`variants_for`]'s order.
 ///
@@ -358,38 +452,79 @@ mod tests {
         assert!(attempts.iter().all(|a| a.endpoint_text().is_none()));
     }
 
-    /// One attempt per port the profile has, labelled so the sweep's result is attributable to the
-    /// exact endpoint that produced it (`ADR-0088`'s rule, one layer over).
+    /// The own address is tried **once**, on the port the measurements favour, and the rest of the
+    /// table is pool draws — the shape `ADR-0108` fixes.
+    ///
+    /// The old rule was one attempt per registered port on that one address, which is fifty attempts
+    /// for the account that advertised the whole pool. What is asserted here is the count and the
+    /// first entry; the pool draws are random by design, so what can be asserted about them is that
+    /// they are *distinct* (an attempt spent re-trying a known-bad address is an attempt wasted) and
+    /// that they are not the own address.
     #[test]
-    fn a_wireguard_profile_attempts_every_port_it_has() {
+    fn a_wireguard_profile_tries_its_own_address_once_and_then_the_pool() {
         let attempts =
-            attempts_for(&wg(vec![2408, 500], "162.159.195.1"), None, None).expect("two ports");
-        let labels: Vec<String> = attempts.iter().map(WarpAttempt::label).collect();
+            attempts_for(&wg(vec![2408, 500], "162.159.195.1"), None, None).expect("a table");
+        assert_eq!(attempts.len(), MAX_ATTEMPTS, "the sweep is bounded");
         assert_eq!(
-            labels,
-            vec!["wg:162.159.195.1:2408", "wg:162.159.195.1:500"]
+            attempts[0].label(),
+            "wg:162.159.195.1:2408",
+            "the profile's own address leads, on the port every working measurement used"
         );
         assert_eq!(
             attempts[0].endpoint_text().as_deref(),
             Some("162.159.195.1:2408")
         );
         assert!(attempts.iter().all(|a| a.engine() == WarpEngineKind::Xray));
+
+        let mut seen: Vec<String> = attempts.iter().map(WarpAttempt::label).collect();
+        let drawn = seen.len();
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), drawn, "no attempt is made twice: {seen:?}");
+        assert!(
+            attempts[1..]
+                .iter()
+                .all(|a| a.endpoint_text().as_deref() != Some("162.159.195.1:2408")),
+            "the pool half does not repeat the own address"
+        );
     }
 
-    /// A profile that came from a `.conf` carries no port list — the registration's own ports are
-    /// the right default, and an empty attempt list would be a profile that can never be tried.
+    /// Fifty registered ports no longer produce fifty attempts, and that is the defect this rule
+    /// removes: `UP_BUDGET` is five probes wide, so the extra forty-five were never reachable — they
+    /// were spent, not used (`ADR-0108`, measurements M2/M3).
     #[test]
-    fn a_profile_without_ports_uses_the_registrations_own_list() {
+    fn a_fifty_port_registration_does_not_produce_a_fifty_attempt_sweep() {
+        let many: Vec<u16> = (0..50).map(|index| 1000 + index).collect();
+        let attempts = attempts_for(&wg(many, "8.6.112.0"), None, None).expect("a table");
+        assert_eq!(attempts.len(), MAX_ATTEMPTS);
+        assert_eq!(
+            attempts[0].label(),
+            "wg:8.6.112.0:1000",
+            "a registration that does not advertise 2408 falls back to its own first port"
+        );
+    }
+
+    /// A profile that came from a `.conf` carries no port list, so the registration's own list
+    /// decides which port the own address is tried on — and the table is still bounded, because an
+    /// empty list must not mean "no attempts".
+    #[test]
+    fn a_profile_without_ports_uses_the_registrations_own_list_for_the_first_attempt() {
         let attempts =
             attempts_for(&wg(Vec::new(), "162.159.192.6"), None, None).expect("defaults");
-        assert_eq!(attempts.len(), REGISTERED_ENDPOINT_PORTS.len());
+        assert_eq!(attempts.len(), MAX_ATTEMPTS);
         assert_eq!(attempts[0].label(), "wg:162.159.192.6:2408");
+        assert!(REGISTERED_ENDPOINT_PORTS.contains(&2408));
     }
 
-    /// The preferred port leads, the last-known-good comes next, and the rest keep the
-    /// registration's order — the same rule the MASQUE table follows.
+    /// The preference still leads — that is what `warp_state`'s two columns are for, and it is the
+    /// mechanism by which a working endpoint is tried first next time. What it no longer does is
+    /// reorder a long table, because there is no long table any more.
+    ///
+    /// The pool half is random, so the assertions are about **position**, not about the whole vector:
+    /// the preferred label is first, the last-known-good is second, and a preference this build
+    /// cannot produce changes nothing.
     #[test]
-    fn the_preferred_and_last_ok_endpoints_come_first_without_reordering_the_rest() {
+    fn the_preferred_and_last_ok_endpoints_come_first() {
         let secrets = wg(vec![2408, 500, 1701, 4500], "162.159.195.1");
         let labels = |preferred: Option<&str>, last_ok: Option<&str>| -> Vec<String> {
             attempts_for(&secrets, preferred, last_ok)
@@ -398,30 +533,86 @@ mod tests {
                 .map(WarpAttempt::label)
                 .collect()
         };
+        let with_both = labels(Some("wg:162.159.195.1:1701"), Some("wg:162.159.195.1:4500"));
         assert_eq!(
-            labels(Some("wg:162.159.195.1:1701"), Some("wg:162.159.195.1:4500")),
-            vec![
-                "wg:162.159.195.1:1701",
-                "wg:162.159.195.1:4500",
-                "wg:162.159.195.1:2408",
-                "wg:162.159.195.1:500",
-            ]
+            with_both[0], "wg:162.159.195.1:1701",
+            "the preference leads"
+        );
+        assert_eq!(with_both[1], "wg:162.159.195.1:4500", "then the last good");
+        assert_eq!(with_both.len(), MAX_ATTEMPTS);
+
+        let untouched = labels(None, None);
+        assert_eq!(
+            untouched[0], "wg:162.159.195.1:2408",
+            "with nothing remembered the own address leads on the measured port"
         );
         assert_eq!(
-            labels(None, None),
-            vec![
-                "wg:162.159.195.1:2408",
-                "wg:162.159.195.1:500",
-                "wg:162.159.195.1:1701",
-                "wg:162.159.195.1:4500",
-            ],
-            "with nothing remembered the registration's own order is kept"
-        );
-        assert_eq!(
-            labels(Some("wg:elsewhere:1"), None),
-            labels(None, None),
+            labels(Some("wg:elsewhere:1"), None)[0],
+            untouched[0],
             "a preference this build cannot produce is ignored, not fatal"
         );
+    }
+
+    /// `promote_remembered` on its own, because it is the half of the memory mechanism that a
+    /// reorder-only rule would silently lose once the table became random draws (`ADR-0108`).
+    ///
+    /// The four cases are the four shapes a `warp_state` column can have: a `WireGuard` endpoint that
+    /// is not in the table (inserted, and the table stays bounded), one that is already in it (a
+    /// no-op — no duplicate attempt), a MASQUE variant id (ignored), and a WireGuard-shaped label
+    /// whose address is a name (ignored, for the reason `attempts_for` refuses a name).
+    #[test]
+    fn a_remembered_endpoint_is_added_and_the_table_stays_bounded() {
+        let base = |labels: &[&str]| -> Vec<WarpAttempt> {
+            labels
+                .iter()
+                .map(|label| {
+                    let rest = label.strip_prefix("wg:").expect("a wg label");
+                    let (address, port) = rest.rsplit_once(':').expect("addr:port");
+                    WarpAttempt::Endpoint {
+                        address: address.to_owned(),
+                        port: port.parse().expect("a port"),
+                    }
+                })
+                .collect()
+        };
+
+        let mut attempts = base(&[
+            "wg:162.159.195.1:2408",
+            "wg:8.34.146.1:2408",
+            "wg:8.47.69.1:2408",
+            "wg:188.114.98.1:2408",
+        ]);
+        assert!(promote_remembered(&mut attempts, "wg:162.159.192.6:4500"));
+        assert_eq!(
+            attempts.len(),
+            MAX_ATTEMPTS,
+            "remembering does not widen it"
+        );
+        assert_eq!(attempts[0].label(), "wg:162.159.192.6:4500");
+        assert_eq!(
+            attempts[MAX_ATTEMPTS - 1].label(),
+            "wg:8.47.69.1:2408",
+            "the last pool draw made room"
+        );
+
+        let mut attempts = base(&["wg:162.159.195.1:2408"]);
+        assert!(!promote_remembered(&mut attempts, "wg:162.159.195.1:2408"));
+        assert_eq!(attempts.len(), 1, "already there, so nothing was added");
+
+        let mut attempts = base(&["wg:162.159.195.1:2408"]);
+        assert!(
+            !promote_remembered(&mut attempts, "h3"),
+            "not a WireGuard endpoint"
+        );
+        assert!(
+            !promote_remembered(&mut attempts, "wg:engage.cloudflareclient.com:2408"),
+            "a name cannot be dialled, so it is not remembered"
+        );
+        assert!(!promote_remembered(
+            &mut attempts,
+            "wg:162.159.195.1:notaport"
+        ));
+        assert_eq!(attempts.len(), 1, "and none of the three changed the table");
     }
 
     /// The measured trap: a host name is refused by name, with the pool as the alternative, and the

@@ -46,6 +46,13 @@ Three facts forced the shape of the answer:
    second `w`. This is the one place the WARP group deliberately differs from `Zapret`, whose presence is a
    *derived* predicate over the plane's liveness — a plane is a fact the TUI can read, whereas "the user wants
    this group in the bar" is not.
+
+   > **Amended by `ADR-0106` (iteration 37).** Presence is no longer "the TUI-local `warp_group_shown`, set by
+   > `w`". It is **derived** — `!warp_group_hidden && !warp.profiles.is_empty()` — and `warp_group_shown` is
+   > kept equal to that derivation by `reconcile_warp_presence` rather than written by a key. The field stays a
+   > `bool` and stays ungated, for exactly the reason this decision gives. The user-owned half is a new
+   > `cfg`-gated `warp_group_hidden`, which nothing on a `cfg`-free navigation path reads.
+
 3. **The order is `[Zapret?, Warp?] + groups`.** Each virtual entry is present only when its own predicate
    says so, and both are derived, so `group_ref_at` and `group_ref_position` stay inverses. The WARP entry is
    **second**, so a plane that stops shifts it by one rather than making it jump a place.
@@ -62,6 +69,23 @@ Three facts forced the shape of the answer:
    generate arm, the path for the import arm, and — because §11.4 makes the acceptance the user's — a
    **terms checkbox that starts unticked**. `Ctrl+Enter`/`F2` creates; plain `Enter` moves between the four
    fields, because a modal with four fields is one where `Enter` is the key that moves on.
+
+   > **Amended by `ADR-0107` and `ADR-0109` (iteration 37).** The checkbox is **removed**: it is replaced by a
+   > statement line under the fields, and the acceptance is carried by the **action** — pressing `Enter` on the
+   > create row. The four fields become four **rows under a cursor**, so `Enter` *activates* the row it is on
+   > (create, on the last row) instead of moving on, and `Ctrl+Enter`/`F2` cease to be the create keys. The
+   > distinction the two keys encoded — move vs. commit — is now the difference between the cursor and the
+   > activation, which is the model the server list already uses.
+
+7. **The terms gate is in `AppService`, and nowhere else on that path.** `warp_profile_add_generated` takes
+   `accept_tos` and refuses with `WarpTosRequired` before anything leaves the machine. The CLI keeps its own
+   `require_tos` because it calls `WarpService` directly, one layer below. A client that defaulted the flag to
+   `true` would be this code accepting Cloudflare's terms on the user's behalf.
+
+   > **Amended by `ADR-0107` (iteration 37).** The **location** of the gate is unchanged and stays here — what
+   > changes is who fills the flag in. With the checkbox gone the TUI has no state to read, so the create arm
+   > passes `accept_tos: true` on the strength of the user's keypress, and the statement line is what the
+   > keypress is taken to accept. The refusal path, its error code, and the CLI's own `require_tos` all stand.
 6. **A note at the top of the modal, before the fields.** Cloudflare's registration endpoint is blocked by
    many providers — measured in iteration 35, and the reason `--via` exists on the CLI — so the modal says so
    and names the two things that make it work: an egress that can reach `api.devices.cloudflare.com`, and TUN.

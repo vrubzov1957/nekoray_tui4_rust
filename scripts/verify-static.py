@@ -2196,6 +2196,112 @@ def check_dns_subsystem() -> None:
             and "not observed by this command" in dns_cli
             and "an_unobserved_snapshot_does_not_claim_the_machine_is_not_pointed_at_us" in dns_cli,
         ),
+        (
+            "the WARP group's presence is derived from its catalogue (ADR-0106)",
+            # The defect this pins is a *state* defect that no build gate can see: the group was in the
+            # bar, the process restarted, and it was gone — because `warp_group_shown` was session state
+            # with no relation to the catalogue it describes. Asserted as the derivation plus the two
+            # halves it is derived from, because either half alone is a different (and wrong) rule: the
+            # catalogue alone would make the group un-hideable, and the session flag alone is the bug.
+            # The forward pointer in `ADR-0104` is asserted for the same reason the existing guard asserts
+            # the `ADR-0100` one — an amendment that the amended decision does not mention leaves the old
+            # sentence reading as current.
+            (ROOT / "docs/adr/ADR-0106-the-warp-groups-presence-is-derived-from-its-catalogue.md").is_file()
+            and "**Status:** Accepted"
+            in read("docs/adr/ADR-0106-the-warp-groups-presence-is-derived-from-its-catalogue.md")
+            and "Amended by `ADR-0106`"
+            in read("docs/adr/ADR-0104-the-warp-group-is-revealed-by-w-and-the-emergency-channel-moves-to-enter.md")
+            and "fn warp_presence" in read("crates/neko-tui/src/state.rs")
+            and "!self.warp_group_hidden && !self.warp.profiles.is_empty()" in read("crates/neko-tui/src/state.rs")
+            and "fn reconcile_warp_presence" in read("crates/neko-tui/src/state.rs")
+            and "fn set_warp_group_hidden" in read("crates/neko-tui/src/state.rs")
+            # The reconciliation runs before the first frame **and** on the tick, because the catalogue
+            # changes behind the TUI's back: a profile added from the CLI must put the group in the bar
+            # without a keypress, and a profile removed must take it out.
+            and read("crates/neko-tui/src/app.rs").count("reconcile_warp_presence") >= 2,
+        ),
+        (
+            "the WARP terms are accepted by the action and not by a checkbox (ADR-0107)",
+            # `ADR-0104` decision 5 asked for a checkbox "because §11.4 makes the acceptance the user's".
+            # The rule is about the *user's* act, not about the widget: a checkbox that a person ticks is
+            # not more of an act than a person pressing the key that obtains the profile. So the widget is
+            # gone and the acceptance rides the keypress — asserted as an absence, because a leftover
+            # `accept_tos` on the modal is exactly the field a later edit would read again. The gate
+            # itself is not touched: it stays in `AppService`, one layer down, where `ADR-0104` put it.
+            (ROOT / "docs/adr/ADR-0107-the-terms-are-accepted-by-the-action-not-by-a-checkbox.md").is_file()
+            and "**Status:** Accepted"
+            in read("docs/adr/ADR-0107-the-terms-are-accepted-by-the-action-not-by-a-checkbox.md")
+            and "Amended by `ADR-0107`"
+            in read("docs/adr/ADR-0104-the-warp-group-is-revealed-by-w-and-the-emergency-channel-moves-to-enter.md")
+            and "accept_tos" not in read("crates/neko-tui/src/modal/mod.rs")
+            and "accept_tos" not in read("crates/neko-tui/src/state.rs")
+            and "accept_tos" not in read("crates/neko-tui/src/reducer.rs")
+            # The statement that replaces it has to be *in the modal*, because it is what the keypress is
+            # taken to accept; a decision recorded only in the ADR is not a disclosure to the user.
+            and "accepts Cloudflare's terms of service" in read("crates/neko-tui/src/modal/mod.rs"),
+        ),
+        (
+            "a WireGuard sweep draws from the endpoint pool and is bounded (ADR-0108)",
+            # Measured, not assumed: the registration's `endpoint.v4` is one draw from the same pool the
+            # sweep draws from (so it is not privileged), and the advertised port list is nearly constant
+            # (50 once, 4 twice) — so `own address × every port` was both exhaustive for no reason and, on
+            # a 50-port table, the reason connecting ran the whole 40-second budget. The bound is asserted
+            # with its own constant, and the memory mechanism with its own test, because a remembered
+            # endpoint that is only *reordered* is dropped as soon as the pool stops drawing it.
+            (ROOT / "docs/adr/ADR-0108-a-wireguard-sweep-draws-from-the-endpoint-pool-and-is-bounded.md").is_file()
+            and "**Status:** Accepted"
+            in read("docs/adr/ADR-0108-a-wireguard-sweep-draws-from-the-endpoint-pool-and-is-bounded.md")
+            and "Amended by `ADR-0108`"
+            in read("docs/adr/ADR-0101-a-wireguard-registration-keeps-its-own-x25519-key.md")
+            and "pub const MAX_ATTEMPTS: usize = 4;" in read("crates/neko-runtime/src/warp/profile.rs")
+            and "fn promote_remembered" in read("crates/neko-runtime/src/warp/profile.rs")
+            and "a_remembered_endpoint_is_added_and_the_table_stays_bounded"
+            in read("crates/neko-runtime/src/warp/profile.rs")
+            and "pub fn pool_endpoint_port" in read("crates/neko-runtime/src/warp/wgconf.rs")
+            and "pub const OWN_ENDPOINT_PORT: u16 = 2408;" in read("crates/neko-runtime/src/warp/wgconf.rs"),
+        ),
+        (
+            "the WARP add modal is a cursor list whose last row is the action (ADR-0109)",
+            # The reported defect was navigation, and the shape of the fix is what makes `Enter` honest:
+            # with four fields and a separate create key, `Enter` had to mean "move on" and a second key
+            # meant "commit". Under a cursor, `Enter` *activates the row it is on* — the same model the
+            # server list uses — and the last row is the create action. Asserted as the pure key function
+            # plus its test, because the row indices are the contract: a reordered row that kept the old
+            # index would activate the wrong thing, and only a pure function can be tested for that.
+            (ROOT / "docs/adr/ADR-0109-the-add-modal-is-a-cursor-list-and-its-last-row-is-the-action.md").is_file()
+            and "**Status:** Accepted"
+            in read("docs/adr/ADR-0109-the-add-modal-is-a-cursor-list-and-its-last-row-is-the-action.md")
+            and "Amended by `ADR-0107` and `ADR-0109`"
+            in read("docs/adr/ADR-0104-the-warp-group-is-revealed-by-w-and-the-emergency-channel-moves-to-enter.md")
+            and "fn warp_add_row_key" in read("crates/neko-tui/src/app.rs")
+            and "mod warp_add_row_tests" in read("crates/neko-tui/src/app.rs"),
+        ),
+        (
+            "a WARP transition never blocks the render thread and always leaves a notice (iteration 37)",
+            # The freeze: `warp_profile_connect` awaited `rt.block_on(client.warp_toggle())` on the render
+            # thread, and `toggle` sweeps the attempt table under a 40-second budget with an 8-second
+            # per-attempt probe. With a 50-port table that is a minute of a frozen interface — for an
+            # operation the user is entitled to see as an ordinary connect. The fix is the pending-work
+            # shape the plane switch already used, so the invariant is that all three parts exist: the
+            # intent, the background runner, and the single landing point. A notice in both directions is
+            # asserted with it, because "no notice" and "frozen" were reported as two items and turned out
+            # to share the wrong-flag cause (`ADR-0106`).
+            "struct PendingWarp" in read("crates/neko-tui/src/app.rs")
+            and "enum WarpIntent" in read("crates/neko-tui/src/app.rs")
+            and "fn request_warp" in read("crates/neko-tui/src/app.rs")
+            and "async fn run_warp_intent" in read("crates/neko-tui/src/app.rs")
+            and "fn apply_pending_warp" in read("crates/neko-tui/src/app.rs")
+            and "fn warp_in_flight" in read("crates/neko-tui/src/app.rs")
+            and "fn warp_view_notice" in read("crates/neko-tui/src/app.rs")
+            # The toggle targets the *presence*, not the view — the defect that made `w` unable to hide
+            # the group and produced no notice, because no state changed.
+            and "let target = !state.warp_group_shown;" in read("crates/neko-tui/src/app.rs")
+            # …and the table is an ordinary group's table: the brown `WGx` badge for WireGuard-through-Xray,
+            # and a test column that names the variant that worked rather than a bare verdict.
+            and "pub const BROWN" in read("crates/neko-tui/src/theme.rs")
+            and "fn warp_protocol_badge" in read("crates/neko-tui/src/table.rs")
+            and "fn warp_test_result_display" in read("crates/neko-tui/src/table.rs"),
+        ),
     ]
     for name, condition in checks:
         require(name, condition, "expected invariant marker not found")

@@ -73,10 +73,10 @@ pub const ENDPOINT_PORTS: &[u16] = &[
 
 /// A random address from the generator's pool: a prefix and a random fourth octet.
 ///
-/// Used when an imported profile named an endpoint that is a host name rather than an address. The
-/// fourth octet is randomised the way the generator does it (its own pool has one address per
-/// prefix), and the first and last octets are excluded because they are network and broadcast
-/// addresses.
+/// Used when an imported profile named an endpoint that is a host name rather than an address, and
+/// for every pool draw in a `WireGuard` attempt table (`ADR-0108`). The fourth octet is randomised the
+/// way the generator does it (its own pool has one address per prefix), and the first and last octets
+/// are excluded because they are network and broadcast addresses.
 #[must_use]
 pub fn pool_endpoint() -> String {
     use rand::Rng as _;
@@ -85,6 +85,39 @@ pub fn pool_endpoint() -> String {
     let octet: u8 = rng.random_range(1..=254);
     format!("{prefix}.{octet}")
 }
+
+/// A random port from the generator's pool, the way the generator picks one.
+///
+/// The sibling of [`pool_endpoint`] and drawn from the same upstream list, because the reference
+/// implementation randomises **both** halves of the endpoint and draws them independently
+/// (`warp-config-generator-vercel/lib/endpoint-pool.ts`, `generateRandomWireGuardEndpoint`). Ours
+/// followed it for the address only, which is why a sweep could end up with fifty attempts on one
+/// address and one port (`ADR-0108`).
+#[must_use]
+pub fn pool_endpoint_port() -> u16 {
+    use rand::Rng as _;
+    ENDPOINT_PORTS[rand::rng().random_range(0..ENDPOINT_PORTS.len())]
+}
+
+/// The port a `WireGuard` sweep tries **first** on the profile's own address.
+///
+/// `2408` when the registration advertises it, and the registration's own first port otherwise. Not a
+/// constant, and not the registration's first port either: the registration's ports have a per-device
+/// provenance that [`ENDPOINT_PORTS`] does not, so discarding them for a fixed number would be the
+/// same mistake in the other direction. What `2408` has is a *measurement* — every `WireGuard` attempt
+/// that produced `warp=on` on this network used it, while the two other ports tried on a profile's own
+/// address (`500`, `854`) produced 0 of 1 each (`ADR-0108`, measurement M2).
+#[must_use]
+pub fn own_endpoint_port(registered: &[u16]) -> u16 {
+    if registered.contains(&OWN_ENDPOINT_PORT) {
+        OWN_ENDPOINT_PORT
+    } else {
+        registered.first().copied().unwrap_or(OWN_ENDPOINT_PORT)
+    }
+}
+
+/// The port [`own_endpoint_port`] prefers: the one the measurements came from.
+pub const OWN_ENDPOINT_PORT: u16 = 2408;
 
 /// The ports Cloudflare's registration advertises for a WireGuard device.
 ///

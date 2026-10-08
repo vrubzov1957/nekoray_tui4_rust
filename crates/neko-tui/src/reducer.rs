@@ -156,8 +156,10 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
 /// connect on this network at all. A modal that opened on the arm known not to work would be a
 /// default the user has to undo before anything can succeed.
 ///
-/// The terms start **unticked**, and that is the whole point of the field: the acceptance is the
-/// user's, so the modal cannot open with it already given (handbook §11.4).
+/// The rows start on the **source** row, which is the first question, and the terms are not a field
+/// at all: the acceptance is the *action* — pressing create is what agrees to Cloudflare's rules, and
+/// the modal says so in one line under the rows rather than asking for a tick that the user would
+/// have to be told to give (handbook §11.4 is about *defaults*, and an explicit create is not one).
 #[cfg(feature = "warp")]
 pub(crate) fn open_warp_add(state: &mut UiState, source: u8) {
     state.modal = Some(ModalState::WarpAdd {
@@ -165,7 +167,6 @@ pub(crate) fn open_warp_add(state: &mut UiState, source: u8) {
         transport: neko_domain::warp::WarpTunnelKind::WireGuard,
         path: String::new(),
         field: 0,
-        accept_tos: false,
         error: None,
     });
 }
