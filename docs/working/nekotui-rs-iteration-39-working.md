@@ -211,3 +211,15 @@ WgWarpSpec {                      MasqueWarpSpec {
   Дальше по каскаду (появятся после зелёных store/import/runtime): neko-control (warp.rs, app.rs —
   `ensure_sidecar_for`, актёр), neko-api (wire/client/server), neko-tui (server_details, reducer,
   app), bins/nekotui/src/warp.rs, тесты warp_slice.rs. Полный список правок — §1 A1–A3, B1–B5.
+- **2026-10-08, A2 решено (проектное решение для компилятора):** `neko-import` починен
+  (canonical.rs: дедуп-ключ WARP = `device` + `key_digest` = sha256 приватного ключа, секрет в
+  clear не пишется; normalize.rs: два arm'а, trim только tunnel). **Не закоммичено, дерево красное.**
+  Для `singbox/compiler.rs`: `fn outbound(spec)` → `fn outbound(spec, warp_dial: Option<&Endpoint>)`;
+  в `CompileInput` добавить `pub warp_sidecar: HashMap<ServerId, Endpoint>` — control заполняет его
+  в `ensure_sidecar_for` (порт AUX известен ДО компиляции плана); три вызова `outbound(...)` в
+  compiler.rs (строки ~142, ~168, ~222 — у каждого есть ServerId в области видимости) передают
+  `input.warp_sidecar.get(id)`; WARP-arm строит socks-outbound на переданный dial-адрес, при
+  отсутствии записи — отказ («a WARP node was compiled without its sidecar being started»), не
+  молчаливый loopback. Тесты `outbound(...)` в хвосте файла — второй аргумент `None`.
+  Тест `'"server":v.sidecar.host'`-guard в verify-static (ADR-0113) репоинтится в фазе D3 на
+  наличие `warp_sidecar` в CompileInput.

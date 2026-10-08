@@ -1,3 +1,4 @@
+use crate::warp_node::{MasqueWarpSpec, WgWarpSpec};
 use crate::{GroupId, ServerId};
 use serde::{Deserialize, Serialize};
 use std::{fmt, sync::Arc};
@@ -481,48 +482,6 @@ pub enum SocksVersion {
     V5,
 }
 
-/// A Cloudflare WARP tunnel, as an ordinary node (`ADR-0113`).
-///
-/// The node **is** the tunnel; the sidecar is how it is built. That is the whole of the change this
-/// type carries: before it, the catalogue row was a SOCKS listener on loopback and the tunnel lived
-/// beside it in `warp_profiles`, so the table said `SOCKS 127.0.0.1:2096` about a node whose subject
-/// was a tunnel to `162.159.192.8`, and every tester measured the loopback hop because the loopback
-/// hop was all the spec described.
-///
-/// Two addresses, and both are facts about one node:
-///
-/// * [`Self::sidecar`] — the loopback SOCKS listener the runtime dials. It is *derived* from the
-///   profile's slot in the WARP port block (§22.19) and is healed back to that derivation if it
-///   drifts, which is why it lives in the spec at all: the plan compiler has no database.
-/// * [`Self::tunnel`] — the Cloudflare endpoint the tunnel is built to. It is what
-///   [`ServerSpec::endpoint`] answers, so the table's `address` column, the search key and the geo
-///   lookup are all about the tunnel rather than about the sidecar.
-///
-/// [`Self::profile_id`] is the catalogue id of the profile whose `0600` secrets file the sidecar
-/// reads. It is an **id**, not a secret: the id names the file, and the file is the secret (§22.11).
-/// Nothing in this type can hold a key, which is what lets a node of this kind be exported, listed,
-/// evented and logged like any other row.
-#[derive(Clone, Serialize, Deserialize)]
-pub struct WarpNodeSpec {
-    /// What the runtime dials: the sidecar's loopback SOCKS listener.
-    pub sidecar: Endpoint,
-    /// What the node is: the Cloudflare endpoint the tunnel is built to.
-    pub tunnel: Endpoint,
-    /// The catalogue profile this node publishes. Names a `0600` file; holds no secret itself.
-    pub profile_id: String,
-    pub source: SourceMeta,
-}
-impl fmt::Debug for WarpNodeSpec {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("WarpNodeSpec")
-            .field("sidecar", &self.sidecar)
-            .field("tunnel", &self.tunnel)
-            .field("profile_id", &self.profile_id)
-            .field("source", &self.source)
-            .finish()
-    }
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SocksSpec {
     pub endpoint: Endpoint,
@@ -553,14 +512,16 @@ pub enum ServerSpec {
     Hysteria2(Hysteria2Spec),
     Tuic(TuicSpec),
     Socks(SocksSpec),
-    /// A Cloudflare WARP tunnel over WireGuard (`ADR-0113`).
+    /// A Cloudflare WARP tunnel over WireGuard (`ADR-0117`).
     ///
     /// Two variants rather than one with a transport field, because the transport is what the user
-    /// reads in the `proto` column and what the plan's own vocabulary is keyed on: `Wgx` and `Mu` are
-    /// the two things a node of this kind can be, and neither is a setting of the other.
-    Wgx(WarpNodeSpec),
-    /// A Cloudflare WARP tunnel over MASQUE (`ADR-0113`).
-    Mu(WarpNodeSpec),
+    /// reads in the `proto` column and what the plan's own vocabulary is keyed on: `Wgx` and `Mu`
+    /// are the two things a node of this kind can be, and neither is a setting of the other. The
+    /// spec is **self-contained** — keys in `spec_json` like every ordinary protocol, no profile
+    /// catalogue, no secrets file, no stored sidecar port (`ADR-0117`).
+    Wgx(WgWarpSpec),
+    /// A Cloudflare WARP tunnel over MASQUE (`ADR-0117`).
+    Mu(MasqueWarpSpec),
 }
 
 impl fmt::Debug for ServerSpec {
@@ -573,7 +534,8 @@ impl fmt::Debug for ServerSpec {
             Self::Hysteria2(v) => v.fmt(f),
             Self::Tuic(v) => v.fmt(f),
             Self::Socks(v) => v.fmt(f),
-            Self::Wgx(v) | Self::Mu(v) => v.fmt(f),
+            Self::Wgx(v) => v.fmt(f),
+            Self::Mu(v) => v.fmt(f),
         }
     }
 }
@@ -643,12 +605,12 @@ impl ServerSpec {
             // Tuic and Socks share that answer: the current model preserves no Xray-only feature
             // for either, so they stay on sing-box for the same reason.
             Self::Hysteria2(_) | Self::Tuic(_) | Self::Socks(_) => false,
-            // A WARP node is a SOCKS listener from the plan's point of view (`ADR-0113`): the plan's
-            // outbound dials the sidecar on loopback, and the sidecar — not `xray`'s *plan* builder —
-            // is what speaks WireGuard or MASQUE. So the required backend is sing-box, and the node's
-            // own label says which sidecar it needs. This is also what keeps `protocol_badge` honest
-            // without a special case: it appends `x` for the `Xray` backend only, and `WGx`/`Mu` are
-            // already complete names.
+            // A WARP node is a SOCKS listener from the plan's point of view (`ADR-0117`, as
+            // `ADR-0113` decided): the plan's outbound dials the sidecar on loopback, and the
+            // sidecar — not `xray`'s *plan* builder — is what speaks WireGuard or MASQUE. So the
+            // required backend is sing-box, and the node's own label says which sidecar it needs.
+            // This is also what keeps `protocol_badge` honest without a special case: it appends
+            // `x` for the `Xray` backend only, and `WGx`/`Mu` are already complete names.
             Self::Wgx(_) | Self::Mu(_) => false,
         } {
             RequiredBackend::Xray
@@ -667,17 +629,17 @@ impl ServerSpec {
             Self::Hysteria2(v) => &v.source,
             Self::Tuic(v) => &v.source,
             Self::Socks(v) => &v.source,
-            Self::Wgx(v) | Self::Mu(v) => &v.source,
+            Self::Wgx(v) => &v.source,
+            Self::Mu(v) => &v.source,
         }
     }
 
     /// The address the node is **about**.
     ///
-    /// For a WARP node that is the tunnel's endpoint and not the sidecar's loopback address
-    /// (`ADR-0113`), and this is the one place the choice is made: everything downstream — the
-    /// summary's `address`/`port`, the `search_key`, the geo lookup, the table's `address` column —
-    /// reads this function, so a reader sees `162.159.192.8:2408` for a node whose runtime
-    /// nevertheless dials `127.0.0.1:2096`. The dial address is [`Self::sidecar_endpoint`].
+    /// For a WARP node that is the tunnel's endpoint (`ADR-0113`, kept by `ADR-0117`), and this is
+    /// the one place the choice is made: everything downstream — the summary's `address`/`port`, the
+    /// `search_key`, the geo lookup, the table's `address` column — reads this function, so a reader
+    /// sees `162.159.192.8:2408` for a node whose runtime nevertheless dials a loopback sidecar.
     #[must_use]
     pub fn endpoint(&self) -> &Endpoint {
         match self {
@@ -688,32 +650,8 @@ impl ServerSpec {
             Self::Hysteria2(v) => &v.endpoint,
             Self::Tuic(v) => &v.endpoint,
             Self::Socks(v) => &v.endpoint,
-            Self::Wgx(v) | Self::Mu(v) => &v.tunnel,
-        }
-    }
-
-    /// The loopback address the runtime dials, for a node that is built by a sidecar.
-    ///
-    /// `None` for every other kind, where the dial address and [`Self::endpoint`] are the same thing
-    /// and a second accessor would be a second answer to one question.
-    #[must_use]
-    pub fn sidecar_endpoint(&self) -> Option<&Endpoint> {
-        match self {
-            Self::Wgx(v) | Self::Mu(v) => Some(&v.sidecar),
-            _ => None,
-        }
-    }
-
-    /// The WARP node's spec, whichever transport it is.
-    ///
-    /// One accessor for the two variants, so the callers that care about the *node* — the sidecar
-    /// prerequisite, the store's contract check — do not have to spell the two arms out and cannot
-    /// drift into handling one of them.
-    #[must_use]
-    pub fn warp_node(&self) -> Option<&WarpNodeSpec> {
-        match self {
-            Self::Wgx(v) | Self::Mu(v) => Some(v),
-            _ => None,
+            Self::Wgx(v) => &v.tunnel,
+            Self::Mu(v) => &v.tunnel,
         }
     }
 }
@@ -857,9 +795,11 @@ mod test_status_tests {
 #[cfg(test)]
 mod warp_node_tests {
     use super::{
-        Endpoint, ImportFormat, ProtocolKind, RequiredBackend, ServerSpec, SourceKind, SourceMeta,
-        WarpNodeSpec,
+        Endpoint, ImportFormat, MasqueWarpSpec, ProtocolKind, RequiredBackend, ServerSpec,
+        SourceKind, SourceMeta, WgWarpSpec,
     };
+    use crate::warp_node::{MasqueAccount, WgAccount};
+    use crate::WarpDecoy;
 
     fn source() -> SourceMeta {
         SourceMeta {
@@ -870,56 +810,77 @@ mod warp_node_tests {
         }
     }
 
-    fn node() -> WarpNodeSpec {
-        WarpNodeSpec {
-            sidecar: Endpoint {
-                host: "127.0.0.1".into(),
-                port: 2096,
+    fn tunnel() -> Endpoint {
+        Endpoint {
+            host: "162.159.192.8".into(),
+            port: 2408,
+        }
+    }
+
+    /// The secrets are inside the spec; no field names a profile or a file.
+    fn wg_node() -> WgWarpSpec {
+        WgWarpSpec {
+            tunnel: tunnel(),
+            account: WgAccount {
+                private_key: super::SecretString::new("c2VjcmV0LXdnLWtleQ=="),
+                address_v4: "172.16.0.2".into(),
+                address_v6: String::new(),
+                peer_public_key: "cGVlcC1rZXk=".into(),
+                mtu: 1280,
+                reserved: Some(vec![1, 2, 3]),
+                device_id: "01J8Z0DEVICE".into(),
+                access_token: super::SecretString::new("dG9rZW4="),
+                endpoint_ports: vec![2408],
+                created_at_ms: 0,
             },
-            tunnel: Endpoint {
-                host: "162.159.192.8".into(),
-                port: 2408,
+            decoy: WarpDecoy::default_quic(),
+            source: source(),
+        }
+    }
+
+    fn masque_node() -> MasqueWarpSpec {
+        MasqueWarpSpec {
+            tunnel: tunnel(),
+            account: MasqueAccount {
+                private_key: super::SecretString::new("c2VjcmV0LW1hc3F1ZS1rZXk="),
+                device_id: "01J8Z0DEVICE".into(),
+                access_token: super::SecretString::new("dG9rZW4="),
+                endpoint_pub_key: "cGVlbS1rZXk=".into(),
+                endpoint_v4: "162.159.192.8".into(),
+                endpoint_v6: String::new(),
+                endpoint_h2_v4: "162.159.198.2".into(),
+                endpoint_h2_v6: String::new(),
+                ipv4: "172.16.0.2".into(),
+                ipv6: String::new(),
+                created_at_ms: 0,
             },
-            profile_id: "01J8Z0PROFILE".into(),
+            decoy: WarpDecoy::none(),
             source: source(),
         }
     }
 
     #[test]
     fn the_two_transports_are_two_protocol_labels() {
-        assert_eq!(ServerSpec::Wgx(node()).protocol().to_string(), "WGx");
-        assert_eq!(ServerSpec::Mu(node()).protocol().to_string(), "Mu");
+        assert_eq!(ServerSpec::Wgx(wg_node()).protocol().to_string(), "WGx");
+        assert_eq!(ServerSpec::Mu(masque_node()).protocol().to_string(), "Mu");
         // …and they are two kinds, not one kind with a flag: the badge is the name, and a match on
         // the protocol has to be able to tell them apart.
         assert_ne!(ProtocolKind::Wgx, ProtocolKind::Mu);
     }
 
+    /// The node describes itself as the tunnel, and **no accessor hands out a sidecar address or a
+    /// profile id**: the dial address is a start-time decision over the ordinary AUX pool.
     #[test]
-    fn the_node_describes_itself_as_the_tunnel_and_dials_the_sidecar() {
-        for spec in [ServerSpec::Wgx(node()), ServerSpec::Mu(node())] {
+    fn the_node_describes_itself_as_the_tunnel_and_carries_its_own_secrets() {
+        for spec in [ServerSpec::Wgx(wg_node()), ServerSpec::Mu(masque_node())] {
             assert_eq!(&*spec.endpoint().host, "162.159.192.8");
             assert_eq!(spec.endpoint().port, 2408);
-            let sidecar = spec.sidecar_endpoint().expect("a WARP node has a sidecar");
-            assert_eq!(&*sidecar.host, "127.0.0.1");
-            assert_eq!(sidecar.port, 2096);
-            assert_eq!(
-                spec.warp_node().expect("a WARP node has a spec").profile_id,
-                "01J8Z0PROFILE"
-            );
+            // The Debug of either spec is redacted by the account types' own impls: a struct dump
+            // must never carry a key.
+            let dump = format!("{spec:?}");
+            assert!(!dump.contains("c2VjcmV0"), "{dump}");
+            assert!(!dump.contains("dG9rZW4="), "{dump}");
         }
-        // Every other kind answers `None` rather than a second copy of its own endpoint.
-        let socks = ServerSpec::Socks(super::SocksSpec {
-            endpoint: Endpoint {
-                host: "10.0.0.1".into(),
-                port: 1080,
-            },
-            version: super::SocksVersion::V5,
-            username: None,
-            password: None,
-            source: source(),
-        });
-        assert!(socks.sidecar_endpoint().is_none());
-        assert!(socks.warp_node().is_none());
     }
 
     /// The plan's outbound for a WARP node is a plain SOCKS dial, so the required backend is
@@ -927,7 +888,7 @@ mod warp_node_tests {
     /// reading `WGxx`.
     #[test]
     fn a_warp_node_runs_on_sing_box_and_its_label_is_complete() {
-        for spec in [ServerSpec::Wgx(node()), ServerSpec::Mu(node())] {
+        for spec in [ServerSpec::Wgx(wg_node()), ServerSpec::Mu(masque_node())] {
             assert_eq!(spec.required_backend(), RequiredBackend::SingBox);
         }
     }
@@ -940,18 +901,22 @@ mod warp_node_tests {
     #[test]
     fn the_node_round_trips_through_its_wire_form() {
         for (spec, tag) in [
-            (ServerSpec::Wgx(node()), "wgx"),
-            (ServerSpec::Mu(node()), "mu"),
+            (ServerSpec::Wgx(wg_node()), "wgx"),
+            (ServerSpec::Mu(masque_node()), "mu"),
         ] {
             let json = serde_json::to_string(&spec).expect("a WARP node serializes");
             assert!(json.contains(&format!("\"protocol\":\"{tag}\"")), "{json}");
             let back: ServerSpec = serde_json::from_str(&json).expect("and reads back");
             assert_eq!(back.protocol(), spec.protocol());
             assert_eq!(back.endpoint(), spec.endpoint());
-            assert_eq!(
-                back.sidecar_endpoint().map(|e| e.port),
-                Some(2096),
-                "the dial address survives the round trip: {json}"
+            // The secrets survive: the round-tripped node is launchable without anything else.
+            assert!(
+                match &back {
+                    ServerSpec::Wgx(v) => v.account.is_usable(),
+                    ServerSpec::Mu(v) => v.account.is_usable(),
+                    _ => false,
+                },
+                "the round-tripped node carries a usable account: {json}"
             );
         }
     }

@@ -391,9 +391,11 @@ fn normalize_endpoint(spec: &mut ServerSpec) {
         ServerSpec::Tuic(v) => &mut v.endpoint,
         ServerSpec::Socks(v) => &mut v.endpoint,
         // The endpoint that gets trimmed and validated is the **tunnel**, because that is what
-        // `ServerSpec::endpoint()` answers and what the user reads (`ADR-0113`). The sidecar is
-        // loopback by construction and is never parsed from anything.
-        ServerSpec::Wgx(v) | ServerSpec::Mu(v) => &mut v.tunnel,
+        // `ServerSpec::endpoint()` answers and what the user reads (`ADR-0113`, kept by
+        // `ADR-0117`). There is no stored sidecar address to normalize: it is loopback by
+        // construction, with a port chosen at start time.
+        ServerSpec::Wgx(v) => &mut v.tunnel,
+        ServerSpec::Mu(v) => &mut v.tunnel,
     };
     endpoint.host = endpoint
         .host

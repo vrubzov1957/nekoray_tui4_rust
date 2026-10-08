@@ -60,15 +60,27 @@ pub fn dedupe_key_v1(spec: &ServerSpec) -> String {
             w.field("username", v.username.as_ref().map_or("", |s| s.expose()));
             w.field("password", v.password.as_ref().map_or("", |s| s.expose()));
         }
-        // A WARP node has no share-link form and no auth identity: what makes two of them the same
-        // node is the profile they publish, and the protocol and the tunnel endpoint are already in
-        // the key above (`endpoint()` answers the tunnel). The profile id is what distinguishes two
-        // profiles that were pinned to the same Cloudflare endpoint (`ADR-0113`).
-        ServerSpec::Wgx(v) | ServerSpec::Mu(v) => {
-            w.field("profile", &v.profile_id);
+        // A WARP node has no share-link form. What makes two of them the same node is the device
+        // they carry: the protocol and the tunnel endpoint are already in the key above (`endpoint()`
+        // answers the tunnel), and the device id is what distinguishes two devices pinned to the
+        // same Cloudflare endpoint. An imported node has an empty device id, so its material — the
+        // private key — is the discriminator instead. Secrets never enter the hash: the id is
+        // public, and the key is hashed rather than written.
+        ServerSpec::Wgx(v) => {
+            w.field("device", &v.account.device_id);
+            w.field("key_digest", &digest(&v.account.private_key.expose()));
+        }
+        ServerSpec::Mu(v) => {
+            w.field("device", &v.account.device_id);
+            w.field("key_digest", &digest(&v.account.private_key.expose()));
         }
     }
     hex::encode(Sha256::digest(w.buf))
+}
+
+/// A SHA-256 over one field, for a discriminator that must not appear in the clear.
+fn digest(value: &str) -> String {
+    hex::encode(Sha256::digest(value.as_bytes()))
 }
 
 fn transport(w: &mut CanonicalWriter, value: &Transport) {
