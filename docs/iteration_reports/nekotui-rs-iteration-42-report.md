@@ -67,7 +67,16 @@ maintainer's own condition. Base commit `4fff482` (iteration 41).
   holds a process, memory and a secret-bearing run dir per warmed node — which `retain_warp_sidecars`
   then kills at the next apply/test. Without a live WARP endpoint in this sandbox its benefit is
   unmeasurable, so it was not built. The `probe` itself stays: it is what turns "connected but no
-  internet" into a refusal.
+  internet" into a refusal. The source was then re-read **at the pin** (`v26.3.27`), not at the
+  maintainer's HEAD (`26.9.30`), and the two differ: the pin's `proxy/wireguard/client.go` is the old
+  wireproxy-derived implementation with no `init()` — the virtual TUN, the bind and the handshake are
+  all built lazily in `processWireGuard` on the first `Process`, so there is **no config hook that
+  makes the tunnel handshake at startup**, and the only warm-related knob (`persistent_keepalive`,
+  a `uint32` in the pin) starts *after* the first process — it cannot pre-warm the initial handshake.
+  A literal-IP endpoint is not resolved (`net.ParseAddress`, `LookupIP` only for a domain), so our
+  literal endpoint pays no DNS on handshake. The upstream WireGuard reliability fixes (`#6852` startup
+  races, `#6804` endpoint IP, `#6771` remoteDNS) exist **only** in pre-releases after `v26.3.27`, so
+  `ADR-0102`'s pin stands and they are a recorded reason to raise it when a stable release lands.
 * **Task 5c-rel — the "internet disappears" DNS case.** The enable transaction already restores the
   system resolver on any failure after the apply, and the guard restores it when the container stops
   serving — **but the guard's periodic pass is the five-second `nekotuid` tick, and the embedded mode
@@ -174,7 +183,11 @@ confirmation; `z` is still Zapret; the WARP `e` panel shows the new rows and no 
 
 1. **WARP connect smoothness (task 1):** measure the `keepAlive`/`last_ok` levers against a live WARP
    endpoint, and only if the wait is still visible write the ADR for sidecar pre-warm on
-   focus/selection — the only way to keep the "connected = traffic" invariant while removing it.
+   focus/selection — the only way to keep the "connected = traffic" invariant while removing it. The
+   pin-level source read this iteration settles *why* there is no cheaper path: Xray offers no
+   startup handshake, so any pre-warm is a full `up_spec` (process + probe). Separately, re-check
+   `upstream/xray.toml` against `releases/latest` once `26.9.x` leaves pre-release, since `#6852`
+   addresses WG startup races.
 2. **A shared DNS guard tick (task 5c-rel):** decide the embedded/daemon tick ownership (one function,
    not two loops), so a container that dies mid-session restores the system resolver within seconds.
 3. **The carried-forward items:** `just run-package` on a DB copy, the iteration-39 archive/report,
