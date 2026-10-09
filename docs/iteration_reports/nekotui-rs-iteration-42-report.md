@@ -2,10 +2,12 @@
 
 **Status: PARTIAL.** Four of the five asks are implemented, gated and reported: the DNS control
 (rename, key, confirmation gate), the WARP device-code name, the richer WARP `e` panel, and the
-`sing-box` bump to the current stable with `xray` verified already current. Two parts are **not**
-implemented and are carried forward with their root cause: the WARP/xray connect **latency** (task 1)
-and the embedded-mode **DNS self-heal** (task 5c). The WARP canonical URI (task 4b) is deliberately
-**not** done, on the maintainer's own condition. Base commit `4fff482` (iteration 41).
+`sing-box` bump to the current stable with `xray` verified already current. For the WARP connect
+**latency** (task 1) the two cheap, source-backed levers the maintainer chose were implemented
+(keepalive + a bounded `last_ok` memory); the full sidecar **pre-warm** was studied and deferred as
+not worth it without live measurement. The embedded-mode **DNS self-heal** (task 5c) is root-caused
+and carried forward. The WARP canonical URI (task 4b) is deliberately **not** done, on the
+maintainer's own condition. Base commit `4fff482` (iteration 41).
 
 ## 1. What was done
 
@@ -37,20 +39,35 @@ and the embedded-mode **DNS self-heal** (task 5c). The WARP canonical URI (task 
    was checked by running the fetched `1.14.3` binary over a config in the compiler's shape
    (TUN + DoH server + `route.default_domain_resolver` + per-outbound `domain_resolver`):
    `sing-box check` → exit 0. This is the measurement behind "the API needs no rewrite".
+7. **A bounded `last_ok` memory for WARP nodes** (task 1, lever 1). `attempts_for` tries the node's
+   own registered address first and that draw is sometimes bad, so the probe could burn its budget
+   before the next variant was tried — a plausible cause of the intermittent five seconds. The actor
+   now remembers the variant that last tunnelled (per node, in memory, bounded by the node count) and
+   tries it first; a node whose whole table fails has its entry cleared so a stale preference cannot
+   stick. The ordering rule (`preferred`/`last_ok`) was already covered by
+   `the_preferred_and_last_ok_endpoints_come_first`.
+8. **`keepAlive` on the WireGuard sidecar peer** (task 1, lever 2). Xray's handshake is lazy (the
+   first packet triggers it), so a cold session pays for a fresh handshake on the probe; a keepalive
+   keeps a connected tunnel warm and spares a switch away and back. The spelling was **measured, not
+   remembered**: `"keepAlive": 25` (a number) is accepted on the pinned `26.3.27`, a string `"25s"`
+   is a `uint32` unmarshal error, and snake_case `keep_alive` is silently ignored.
 
 ## 2. What was **not** done, and the exact reason
 
-* **Task 1 — WARP/xray connect latency.** Iteration 41 (`ADR-0121`) already removed the interface
-  *freeze*: the awaited connect left the render thread for a deferred slot. The remaining latency is
-  the **tunnel bring-up** itself (`stop_running` up to `STOP_GRACE` 2 s + `wait_ready` up to
-  `READY_TIMEOUT` 3 s + `probe` up to `PROBE_TIMEOUT` 8 s, returning as soon as it succeeds). The
-  intermittency ("через раз") is exactly the already-live sidecar answering from the actor's map without
-  touching a process (`Ok(None) => return Ok(live.port)`). This is not a regression and not a lock; a
-  sing-box node has nothing to bring up, which is why it looks instant. The `probe` cannot be removed —
-  it is what turns "connected but no internet" into a refusal. The correct next step (pre-warm the
-  sidecar when a `WGx` row is focused, so `Enter` finds it already up) needs an ADR and a measurement on
-  live WARP endpoints; the sandbox has neither `sudo`/TUN nor live endpoints, so it was not measured and
-  not changed.
+* **Task 1 — WARP/xray connect latency: cheap levers done, pre-warm deferred.** Iteration 41
+  (`ADR-0121`) already removed the interface *freeze*: the awaited connect left the render thread for a
+  deferred slot. The remaining latency is the **tunnel bring-up** itself (`stop_running` up to
+  `STOP_GRACE` 2 s + `wait_ready` up to `READY_TIMEOUT` 3 s + `probe` up to `PROBE_TIMEOUT` 8 s,
+  returning as soon as it succeeds), and the Xray source shows the handshake is lazy — paid on the
+  first packet, i.e. the probe. The intermittency ("через раз") is the already-live sidecar answering
+  from the actor's map without touching a process, plus a bad first address draw burning the budget.
+  The two levers above address the second half. **The full pre-warm was studied and deferred:** it
+  would move the whole cost off `Enter`, but it needs a new public API surface (there is no warm call;
+  `ensure_sidecar_for` is private), a deferred TUI slot plus a debounce/one-at-a-time bound, and it
+  holds a process, memory and a secret-bearing run dir per warmed node — which `retain_warp_sidecars`
+  then kills at the next apply/test. Without a live WARP endpoint in this sandbox its benefit is
+  unmeasurable, so it was not built. The `probe` itself stays: it is what turns "connected but no
+  internet" into a refusal.
 * **Task 5c-rel — the "internet disappears" DNS case.** The enable transaction already restores the
   system resolver on any failure after the apply, and the guard restores it when the container stops
   serving — **but the guard's periodic pass is the five-second `nekotuid` tick, and the embedded mode
@@ -77,7 +94,8 @@ and the embedded-mode **DNS self-heal** (task 5c). The WARP canonical URI (task 
 | `crates/neko-tui/src/app.rs` | `Action::Dns` enable path now raises the confirmation; the confirm arm runs the unchanged `DnsEnable` |
 | `crates/neko-tui/src/modal/mod.rs` | the confirmation's body (Docker/setup, outside-tunnel, DNS-may-remain warning) |
 | `crates/neko-tui/src/server_details.rs` | WARP-only rows: Interface/MTU/Reserved/Peer/Decoy/Advertised-ports (WGx), Interface/Decoy/HTTP-2 (Mu); a test that asserts the tunnel shows and the secrets do not |
-| `crates/neko-control/src/warp.rs` | `device_code` + `named_with_device`; applied to the WireGuard and MASQUE generated paths and the legacy `setup`; a test |
+| `crates/neko-control/src/warp.rs` | `device_code` + `named_with_device`; applied to the WireGuard and MASQUE generated paths and the legacy `setup`; bounded in-memory `last_ok` map fed to `attempts_for`; a test |
+| `crates/neko-runtime/src/warp/xray_wg.rs` | `keepAlive: 25` on the WireGuard peer; a test asserting the number |
 | `bins/nekotui/src/dns.rs` | CLI hint names `DoH` / `shift+h` |
 | `upstream/sing-box.toml` | `1.14.3` and every target's fresh literal SHA-256 |
 | `THIRD_PARTY_NOTICES`, `docs/release.md`, `docs/upstream-pinning.md` | the pinned version string and the reported `latest` |
@@ -112,6 +130,7 @@ and the embedded-mode **DNS self-heal** (task 5c). The WARP canonical URI (task 
 | `cargo run -p xtask -- sing-box` | **passed** | fetched `1.14.3`, digest verified |
 | `target/nekotui-tools/bin/sing-box version` | **1.14.3** (go1.26.8, darwin/arm64) | |
 | `target/nekotui-tools/bin/sing-box check -c <compiler-shaped config>` | **exit 0** | TUN + DoH + default/per-outbound `domain_resolver` |
+| `xray run -test -config <wg peer keepAlive>` | **`Configuration OK.` for `"keepAlive": 25`** | and a measured **failure** for `"25s"` (uint32), a silent no-op for `keep_alive` — on the pinned `26.3.27` |
 
 The two `verify-static` failures this iteration first hit were: the resolver-key guard (expected —
 the key moved) and the README `2–3` vs `2–4` caveat. The latter was confirmed **pre-existing** by
@@ -138,8 +157,9 @@ confirmation; `z` is still Zapret; the WARP `e` panel shows the new rows and no 
 
 ## 7. Known limitations
 
-* **T1 is analysed, not fixed.** The remaining WARP connect latency is the tunnel bring-up; the
-  pre-warm fix needs an ADR and live-endpoint measurement.
+* **T1 is improved, not fully fixed.** The bounded `last_ok` memory and the peer keepalive reduce the
+  visible lag, but the tunnel bring-up cost remains and the full pre-warm is deferred pending a live
+  measurement.
 * **T5c-rel is analysed, not fixed.** Embedded mode has no periodic DNS guard pass, so a mid-session
   container death is not repaired until restart.
 * **The 1.14 compatibility check is documentary + `sing-box check`**, not a live connect on a real
@@ -152,9 +172,9 @@ confirmation; `z` is still Zapret; the WARP `e` panel shows the new rows and no 
 
 ## 8. What the next iteration should do
 
-1. **WARP connect smoothness (task 1):** write the ADR for sidecar pre-warm on focus/selection and
-   measure it against a live WARP endpoint — the only way to keep the "connected = traffic" invariant
-   while removing the visible wait.
+1. **WARP connect smoothness (task 1):** measure the `keepAlive`/`last_ok` levers against a live WARP
+   endpoint, and only if the wait is still visible write the ADR for sidecar pre-warm on
+   focus/selection — the only way to keep the "connected = traffic" invariant while removing it.
 2. **A shared DNS guard tick (task 5c-rel):** decide the embedded/daemon tick ownership (one function,
    not two loops), so a container that dies mid-session restores the system resolver within seconds.
 3. **The carried-forward items:** `just run-package` on a DB copy, the iteration-39 archive/report,

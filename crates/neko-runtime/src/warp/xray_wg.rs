@@ -36,6 +36,26 @@ use super::wgconf::WgAccount;
 /// The `finalmask` transport key: the noise is applied to UDP, which is what WireGuard rides on.
 const FINALMASK_KIND: &str = "noise";
 
+/// How often the `WireGuard` peer sends a keepalive, in **seconds**.
+///
+/// **Why this matters for the reported lag.** Xray's `WireGuard` handshake is lazy — the userspace
+/// netstack dials and the handshake is triggered by the first packet (`proxy/wireguard/client.go`),
+/// so a variant that has never carried traffic pays for a fresh handshake on its first request, which
+/// is exactly our `probe`. A session kept alive does not idle out between a connect and the next
+/// packet, so switching away and back does not re-handshake. `25` is the standard `WireGuard` value
+/// (the same number Cloudflare's own client and `wg-quick` use); zero is the engine default and means
+/// no keepalive, i.e. a cold session after any quiet period.
+///
+/// **It is a number, and that was measured, not remembered.** Xray's outbound peer is
+/// `infra/conf/wireguard.go`'s `WireGuardPeerConfig`, whose field is `KeepAlive uint32`
+/// `json:"keepAlive"`; `Build` renders it with `strconv.FormatUint` into the engine's
+/// `persistent_keepalive_interval`. On the pinned `26.3.27`: `"keepAlive": "25s"` fails with
+/// `cannot unmarshal string into Go struct field WireGuardPeerConfig.peers.keepAlive of type uint32`,
+/// while `"keepAlive": 25` gives `Configuration OK.` A `snake_case` `keep_alive` is **silently
+/// ignored** (Xray's conf loader tolerates unknown fields), so it looks like it worked and does
+/// nothing — which is why the number is the only spelling that may be used here.
+const WG_KEEPALIVE_SECS: u32 = 25;
+
 /// Render `account` with `decoy` against `endpoint` on `port`.
 ///
 /// `endpoint` is an `IP:port` — the caller has already chosen it, because choosing is the sweep's job
@@ -145,6 +165,9 @@ fn wireguard_outbound(
             "publicKey": account.peer_public_key,
             "allowedIPs": ["0.0.0.0/0", "::/0"],
             "endpoint": endpoint,
+            // Keeps the session warm so a switch away and back does not pay a fresh handshake; see
+            // [`WG_KEEPALIVE_SECS`]. Seconds as a number, not a duration string — the type is checked.
+            "keepAlive": WG_KEEPALIVE_SECS,
         }],
     });
     if let Some(reserved) = &account.reserved
@@ -288,6 +311,21 @@ mod tests {
         assert_eq!(
             value["outbounds"][0]["settings"]["noKernelTun"], true,
             "the product's own Xray owns table 10230"
+        );
+    }
+
+    /// The peer carries a keepalive, so a warm tunnel does not idle out between uses. The handshake
+    /// is lazy (triggered by the first packet), so without this a switch away and back pays for a
+    /// fresh one — the visible part of the reported connect lag.
+    #[test]
+    fn the_peer_is_kept_alive() {
+        let launch = render_default(&account(), &decoy());
+        let value: Value = serde_json::from_str(&launch.config_json).expect("json"); // A **number** of seconds: a string is `uint32` unmarshal error on the pinned Xray
+        // (`WireGuardPeerConfig.KeepAlive uint32 json:"keepAlive"`), and `keep_alive` is silently
+        // ignored. Both measured with `xray run -test`.
+        assert_eq!(
+            value["outbounds"][0]["settings"]["peers"][0]["keepAlive"], 25,
+            "a zero keepalive is the engine default and lets the session go cold"
         );
     }
 

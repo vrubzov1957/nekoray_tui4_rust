@@ -370,6 +370,20 @@ struct Actor {
     /// connect path every time it was started: a cost on the keystroke, and a blocking call on a
     /// worker thread that is supposed to be running the async runtime.
     xray: Option<XrayInfo>,
+    /// The variant that last tunnelled, per node — `warp_state.last_ok_variant`, brought back as one
+    /// in-memory map instead of the table iteration 39 deleted.
+    ///
+    /// **Why it is worth having again.** `attempts_for` tries the node's own registered address
+    /// first, and that address is sometimes a bad draw; when it is, the probe burns its budget before
+    /// the next variant is tried. That is the reported "sometimes five seconds". Remembering the one
+    /// that worked puts it first, and a variant that has just tunnelled is the best predictor of the
+    /// next connect. A node whose whole table fails has its entry cleared, so a tunnel that stopped
+    /// working is retried from the top rather than from a stale preference.
+    ///
+    /// In-memory, not persisted: the symptom is within a session (switch away from a `WGx` node and
+    /// back), the map is bounded by the number of nodes this process brought up, and a restart simply
+    /// starts cold — the same place the product is today.
+    last_ok: std::collections::HashMap<String, String>,
 }
 
 impl Actor {
@@ -404,6 +418,7 @@ impl Actor {
             running: std::collections::HashMap::new(),
             binary,
             xray,
+            last_ok: std::collections::HashMap::new(),
         }
     }
 
@@ -551,7 +566,11 @@ impl Actor {
         // No remembered preference any more (`ADR-0118`): the variant that worked last was stored in
         // `warp_state`, which is gone. The order is the transport table's own, and the probe below
         // is what decides.
-        let table = attempts_for(secrets, None, None).inspect_err(|_| {
+        // The variant that tunnelled last time is tried first, so a switch away from this node and
+        // back does not re-pay for a bad first draw. Absent for a node this process has never brought
+        // up, which is the current behaviour and the fallback either way.
+        let remembered = self.last_ok.get(key).cloned();
+        let table = attempts_for(secrets, None, remembered.as_deref()).inspect_err(|_| {
             tracing::info!(target: "warp", node = %key, "no variant to try");
         })?;
         // A restart is a replacement, not an addition: the old process holds this node's port, so it
@@ -586,6 +605,7 @@ impl Actor {
                 Ok(running) => {
                     let report = probe(&label, Self::probe_address(port), now_ms()).await;
                     if report.is_success() {
+                        self.last_ok.insert(key.to_owned(), label.clone());
                         self.running.insert(
                             key.to_owned(),
                             Live {
@@ -623,6 +643,9 @@ impl Actor {
             )
             .detail(format!("variants tried — {}", tried.join("; "))),
         };
+        // The whole table failed, so the remembered preference is stale: drop it and start from the
+        // top next time rather than repeating a probe that just proved useless.
+        self.last_ok.remove(key);
         tracing::warn!(target: "warp", node = %key, message = %error.message, "the WARP sidecar did not come up");
         Err(error)
     }

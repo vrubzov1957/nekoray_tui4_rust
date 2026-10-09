@@ -2,6 +2,14 @@
 
 ## Unreleased — iteration 42
 
+- **A WARP node's sidecar is kept warm, and its last working variant is remembered** (task 1's cheap
+  levers). Xray's WireGuard handshake is lazy — paid on the first packet, i.e. our probe — so the
+  generated outbound now carries `keepAlive: 25` (seconds, **a number**: a string is a `uint32`
+  unmarshal error on the pinned 26.3.27 and snake_case `keep_alive` is silently ignored, both
+  measured with `xray run -test`). The actor also remembers, per node, the variant that last
+  tunnelled and tries it first, so a bad first address draw no longer burns the probe budget on a
+  switch-away-and-back; the memory is cleared when the whole table fails. The full sidecar pre-warm
+  was studied and deferred: it needs a new API surface and cannot be measured without a live endpoint.
 - **The DNS resolver control moved to `shift+h` and is renamed `DoH`.** It was `shift+z` beside
   `Zapret`, whose label `DoT/DoH` named the upstream transports rather than the subsystem. The
   maintainer asked for both changes for reachability and compactness; the handler (`input.rs`), the
