@@ -42,6 +42,13 @@
 - **`scripts/verify-static.py`** pins the renamed key and corrects a pre-existing guard drift the
   iteration surfaced: the README cold-start caveat says `2–4` configs while the guard asserted `2–3`.
   The guard now matches the README it checks.
+- **The README is rewritten** — a new tagline, a subsystem table (`What blocks / How it looks / What
+  cures it`), the cold-start caveat shortened from five steps to three, and every section retitled
+  under `## 🧰 Подсистемы`. Because that rewrite dropped the old `## ☁️ Подсистема Cloudflare WARP`
+  and `## 🛰️ …AdGuard Home` headings, the guard `the README explains WARP and its cold-start
+  constraint` — which pinned those headings and their order — no longer describes the document; the
+  maintainer asked for it to be removed rather than retargeted, so `verify-static.py` loses that one
+  check (185 passed / 0 failed) while the other README pins stay.
 
 ## Unreleased — iteration 41
 

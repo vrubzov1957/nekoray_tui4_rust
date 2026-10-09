@@ -2510,17 +2510,6 @@ def check_dns_subsystem() -> None:
             and "a_runtime_owned_aux_port_does_not_need_the_zapret_lookup"
             in read("crates/neko-control/src/app.rs")
         ),
-        (
-            "the README explains WARP and its cold-start constraint",
-            # Keep the introduction beside the DNS section, and ensure the first-use caveat cannot
-            # disappear while a later edit preserves only the feature overview.
-            "## ☁️ Подсистема Cloudflare WARP" in read("README.md")
-            and read("README.md").index("## ☁️ Подсистема Cloudflare WARP")
-            < read("README.md").index("## 🛰️ Подсистема защиты DNS: AdGuard Home")
-            and "не подходит для холодного старта" in read("README.md")
-            and "2–4" in read("README.md")
-            and "поднимите TUN" in read("README.md")
-        ),
     ]
     for name, condition in checks:
         require(name, condition, "expected invariant marker not found")
