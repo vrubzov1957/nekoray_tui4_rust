@@ -1,7 +1,7 @@
 use crate::plan::{RuntimePlan, SlotPlan};
 use neko_domain::{
-    DesiredRuntime, Profile, ProfileMode, RuleAction, RuleKind, RuntimeSlot, ServerId, ServerSpec,
-    SocksVersion, SplitRule, TlsMode, Transport,
+    DesiredRuntime, Endpoint, Profile, ProfileMode, RuleAction, RuleKind, RuntimeSlot, ServerId,
+    ServerSpec, SocksVersion, SplitRule, TlsMode, Transport,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -36,6 +36,23 @@ pub struct CompileInput {
     /// and refuses a configuration that uses them elsewhere, which is why the gate lives in
     /// `bypass::tun_exclude_interfaces` and not here.
     pub tun_exclude_interfaces: Vec<String>,
+    /// Tunnel-transport endpoints whose traffic must not enter the TUN.
+    ///
+    /// A WARP sidecar speaks WireGuard/MASQUE from an ordinary socket, and on macOS nothing binds it
+    /// to the physical interface — `sockopt.interface` is Linux-only in Xray-core, and the generated
+    /// sidecar config sets no `sockopt` at all. With `auto_route` up, the sidecar's packets therefore
+    /// enter the TUN, where `process_path` routes them to `direct` and re-originates the flow. **A
+    /// session re-originated this way does not survive the round trip**: measured on this machine,
+    /// with the endpoint captured the tunnel goes dead — plain traffic times out, the browser fails
+    /// at DNS — while every process in the chain reports healthy and the TUN log shows the sidecar's
+    /// packet correctly matched and sent `direct`. Excluding the endpoint from the route keeps the
+    /// transport out of the TUN altogether, which is the only fix that does not depend on the
+    /// re-origination being transparent.
+    ///
+    /// Filled by the caller from the plan's WARP nodes, because the spec this function receives has
+    /// already been bridged to a loopback SOCKS dial and no longer carries the endpoint
+    /// (`ADR-0117`). Empty is a normal value and reproduces the pre-fix configuration exactly.
+    pub tun_route_exclude_endpoints: Vec<Endpoint>,
 }
 
 pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
@@ -120,8 +137,11 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
                 input.linux_auto_redirect,
                 TUN_BRIDGE_PORT,
                 &input.runtime_process_paths,
-                &input.tun_exclude_interfaces,
-            ),
+                &TunExclusions {
+                    interfaces: &input.tun_exclude_interfaces,
+                    endpoints: &input.tun_route_exclude_endpoints,
+                },
+            )?,
             vec![SocketAddr::new(
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 input.controller_port.saturating_add(TUN_CONTROLLER_OFFSET),
@@ -250,6 +270,20 @@ fn compile_aux(
     )))
 }
 
+/// What the TUN must **not** capture, in the two vocabularies sing-box accepts for it.
+///
+/// One value rather than two arguments because the two lists answer one question — "which traffic
+/// here is not ours to take?" — and because both are resolved by the caller rather than computed
+/// here: the interfaces are Linux-only (`bypass::tun_exclude_interfaces`) and the endpoints are only
+/// known before the spec is bridged (`ADR-0117`). Keeping them together is also what stops the pair
+/// from growing a third member unnoticed.
+struct TunExclusions<'a> {
+    /// Interfaces left alone (`exclude_interface`, Linux only). Empty omits the key entirely.
+    interfaces: &'a [String],
+    /// Tunnel endpoints kept out of the route (`ADR-0120`).
+    endpoints: &'a [Endpoint],
+}
+
 fn tun_config(
     profile: &Profile,
     split_rules: &[SplitRule],
@@ -257,8 +291,8 @@ fn tun_config(
     linux_auto_redirect: bool,
     bridge_port: u16,
     runtime_process_paths: &[String],
-    exclude_interfaces: &[String],
-) -> Value {
+    exclusions: &TunExclusions<'_>,
+) -> Result<Value, String> {
     // Infrastructure rules precede user rules. In particular, sing-box processes must never
     // recursively route their own remote sockets back into the TUN.
     let mut rules = vec![json!({"inbound":["tun-in"],"network":"icmp","outbound":"direct"})];
@@ -278,18 +312,18 @@ fn tun_config(
     let mut tun_inbound = json!({
         "type":"tun","tag":"tun-in","address":["172.19.0.1/30"],"mtu":9000,
         "auto_route":true,"strict_route":true,
-        "route_exclude_address":tun_route_exclusions()
+        "route_exclude_address":tun_route_exclusions(exclusions.endpoints)?
     });
     // The edge container's traffic must not be captured, and a TUN that captures it terminates the
     // connection — which discards the desync the container applied to it (`bypass`'s module docs).
     // An empty list is how a platform that cannot express this says so, and it is why the key is
     // omitted rather than written empty: `sing-box` rejects interface rules off Linux, so the absence
     // of the key is the only shape that starts everywhere.
-    if !exclude_interfaces.is_empty() {
-        tun_inbound["exclude_interface"] = json!(exclude_interfaces);
+    if !exclusions.interfaces.is_empty() {
+        tun_inbound["exclude_interface"] = json!(exclusions.interfaces);
     }
     apply_tun_platform_fields(&mut tun_inbound, std::env::consts::OS, linux_auto_redirect);
-    json!({
+    Ok(json!({
         "log":{"level":"info","timestamp":true},
         "dns":compile_dns(split_rules, profile),
         "experimental":{"clash_api":{"external_controller":format!("127.0.0.1:{controller_port}")}},
@@ -305,7 +339,7 @@ fn tun_config(
             "final":profile_final(profile),
             "default_domain_resolver":domain_resolver("direct")
         }
-    })
+    }))
 }
 
 fn apply_tun_platform_fields(inbound: &mut Value, os: &str, linux_auto_redirect: bool) {
@@ -320,11 +354,23 @@ fn apply_tun_platform_fields(inbound: &mut Value, os: &str, linux_auto_redirect:
     }
 }
 
-fn tun_route_exclusions() -> Vec<&'static str> {
-    // Preserve access to normal LAN/link-local/multicast networks while reserving the configured
-    // 172.19.0.1/30 TUN subnet itself. 172.16/12 is split around 172.19.0.0/30 so the TUN network
-    // is not accidentally excluded from its own route.
-    vec![
+/// The TUN's `route_exclude_address`: the fixed LAN/reserved set, then the plan's tunnel endpoints.
+///
+/// The fixed part preserves access to normal LAN/link-local/multicast networks while reserving the
+/// configured 172.19.0.1/30 TUN subnet itself. 172.16/12 is split around 172.19.0.0/30 so the TUN
+/// network is not accidentally excluded from its own route.
+///
+/// The endpoints go last, sorted, and the fixed list is left in its own order so that a plan with no
+/// WARP node renders byte-for-byte what it rendered before this argument existed.
+///
+/// # Errors
+///
+/// When an endpoint is not an IP address. It has to be a static prefix to become a route, and a host
+/// name would silently leave the transport inside the TUN — which is the failure this list exists to
+/// prevent. `ADR-0102` already fixes an endpoint as `IP:port`, so this only fires on a row that
+/// violates that, and it is better to refuse the plan than to hand the machine a dead tunnel.
+fn tun_route_exclusions(exclude_endpoints: &[Endpoint]) -> Result<Vec<String>, String> {
+    let mut exclusions: Vec<String> = [
         "10.0.0.0/8",
         "172.16.0.0/15",
         "172.18.0.0/16",
@@ -353,6 +399,29 @@ fn tun_route_exclusions() -> Vec<&'static str> {
         "fe80::/10",
         "ff02::/16",
     ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let mut endpoints: Vec<String> = Vec::new();
+    for endpoint in exclude_endpoints {
+        let host = endpoint.host.trim();
+        let address: IpAddr = host.parse().map_err(|_| {
+            format!(
+                "the tunnel endpoint {host:?} must be an IP address to be kept out of the TUN's \
+                 route; a host name cannot be excluded statically"
+            )
+        })?;
+        let prefix = match address {
+            IpAddr::V4(_) => format!("{address}/32"),
+            IpAddr::V6(_) => format!("{address}/128"),
+        };
+        if !exclusions.contains(&prefix) && !endpoints.contains(&prefix) {
+            endpoints.push(prefix);
+        }
+    }
+    endpoints.sort_unstable();
+    exclusions.append(&mut endpoints);
+    Ok(exclusions)
 }
 
 fn profile_final(profile: &Profile) -> &'static str {
@@ -717,6 +786,16 @@ mod tests {
         ShadowsocksSpec, SourceKind, SourceMeta, TlsOptions, VlessSpec,
     };
 
+    /// No exclusions of either kind.
+    ///
+    /// Named because it is the value most of these tests want and because it is the one that carries
+    /// a promise: it must render exactly what the configuration rendered before either argument
+    /// existed. A test that means "the ordinary case" should have to say so.
+    const NOTHING_EXCLUDED: TunExclusions<'static> = TunExclusions {
+        interfaces: &[],
+        endpoints: &[],
+    };
+
     fn source() -> SourceMeta {
         SourceMeta {
             source_kind: SourceKind::Manual,
@@ -991,8 +1070,9 @@ mod tests {
             true,
             TUN_BRIDGE_PORT,
             &["/opt/nekotui/bin/sing-box".into()],
-            &[],
-        );
+            &NOTHING_EXCLUDED,
+        )
+        .expect("tun config");
         let route = cfg["route"]["rules"].as_array().expect("rules");
         assert_eq!(route[0]["network"], "icmp");
         assert_eq!(route[1]["outbound"], "direct");
@@ -1011,11 +1091,18 @@ mod tests {
 
     /// Handbook §13.3, criterion W-3 п.3: the WARP sidecar is in the TUN rule's `process_path`.
     ///
-    /// The failure this prevents is silent and total: with `Primary = WARP` and TUN on, sing-box
-    /// captures the sidecar's own packets, the sidecar's packets are captured again, and the
-    /// emergency channel becomes a loop that carries nothing — while every process in the chain is
-    /// alive and reporting healthy. The rule is one `push` in the coordinator (rule §22.15), and this
-    /// is the test that says where it has to land.
+    /// The failure this guards against is silent and total: with `Primary = WARP` and TUN on,
+    /// sing-box captures the sidecar's own packets, and the tunnel stops carrying traffic while every
+    /// process in the chain is alive and reporting healthy.
+    ///
+    /// **What this rule does *not* do is fix that.** This test originally claimed the sidecar's
+    /// packets would be captured again and the emergency channel would become a loop; measurement
+    /// (`ADR-0120`) showed something narrower and worse — **one** capture is enough. The captured
+    /// packet *is* matched here and *is* sent `direct`, and the re-originated WireGuard/MASQUE
+    /// session still does not come back, so the rule is satisfied while the tunnel is dead. The fix
+    /// is to keep the transport out of the TUN altogether
+    /// ([`the_tun_keeps_the_plans_tunnel_endpoints_out_of_its_route`]); this rule remains as the
+    /// correct destination for any sidecar packet that *does* enter, and this test pins its shape.
     #[test]
     fn the_warp_sidecar_is_excluded_from_the_tun_route_by_process_path() {
         let profile = Profile {
@@ -1038,8 +1125,9 @@ mod tests {
                 "/opt/nekotui/bin/xray".into(),
                 "/opt/nekotui/bin/usque".into(),
             ],
-            &[],
-        );
+            &NOTHING_EXCLUDED,
+        )
+        .expect("tun config");
         let rule = &with_usque["route"]["rules"][1];
         assert_eq!(rule["outbound"], "direct");
         let paths: Vec<&str> = rule["process_path"]
@@ -1071,8 +1159,9 @@ mod tests {
                 "/opt/nekotui/bin/sing-box".into(),
                 "/opt/nekotui/bin/xray".into(),
             ],
-            &[],
-        );
+            &NOTHING_EXCLUDED,
+        )
+        .expect("tun config");
         let before: Vec<String> = without_usque["route"]["rules"][1]["process_path"]
             .as_array()
             .expect("process_path")
@@ -1084,6 +1173,119 @@ mod tests {
             ["/opt/nekotui/bin/sing-box", "/opt/nekotui/bin/xray"],
             "no engine must mean one fewer path, not a different rule"
         );
+    }
+
+    /// `ADR-0120`: the plan's tunnel endpoints land in the TUN's `route_exclude_address`.
+    ///
+    /// This is the fix. The transport a WARP sidecar speaks is a UDP flow the capturing TUN would
+    /// otherwise swallow, and a swallowed flow does not survive being re-originated — measured on
+    /// this machine as a plain-traffic timeout with DNS as the first visible casualty, while the
+    /// sidecar, the plan and the TUN all reported healthy. Keeping the endpoint out of the route is
+    /// the only fix that does not depend on the re-origination being transparent, because it stops
+    /// the transport from entering the TUN in the first place.
+    ///
+    /// The empty case is asserted as **equality with the fixed list**, not merely as "no error". The
+    /// whole reason the endpoints are appended rather than replacing the list is that a plan with no
+    /// WARP node must render byte-for-byte the configuration it rendered before this argument
+    /// existed; asserting the absence of an error would pass even if the fixed set had been dropped.
+    #[test]
+    fn the_tun_keeps_the_plans_tunnel_endpoints_out_of_its_route() {
+        let profile = Profile {
+            id: ProfileId::new(),
+            name: "p".into(),
+            mode: ProfileMode::GlobalProxy,
+            selected_group_id: None,
+            selected_server_id: None,
+            final_outbound: RuleAction::Proxy,
+            active: true,
+        };
+        let routes = |cfg: &Value| -> Vec<String> {
+            cfg["inbounds"][0]["route_exclude_address"]
+                .as_array()
+                .expect("route_exclude_address")
+                .iter()
+                .map(|value| value.as_str().expect("a string").to_owned())
+                .collect()
+        };
+
+        let no_tunnel = tun_config(
+            &profile,
+            &[],
+            9098,
+            true,
+            TUN_BRIDGE_PORT,
+            &[],
+            &NOTHING_EXCLUDED,
+        )
+        .expect("tun config");
+        let fixed = routes(&no_tunnel);
+        assert_eq!(fixed.len(), 27, "the fixed LAN/reserved set: {fixed:?}");
+
+        // The whitespace is deliberate — an endpoint read back from a row can carry it, and the
+        // prefix is built from the parsed address rather than the raw string, so it must not leak
+        // into the route. The repeated address on a *different port* is the other half: a route
+        // excludes an address, not a socket.
+        let endpoints = vec![
+            Endpoint {
+                host: " 162.159.192.8 ".into(),
+                port: 2408,
+            },
+            Endpoint {
+                host: "2606:4700::1".into(),
+                port: 2408,
+            },
+            Endpoint {
+                host: "162.159.192.8".into(),
+                port: 500,
+            },
+        ];
+        let with_tunnel = tun_config(
+            &profile,
+            &[],
+            9098,
+            true,
+            TUN_BRIDGE_PORT,
+            &[],
+            &TunExclusions {
+                interfaces: &[],
+                endpoints: &endpoints,
+            },
+        )
+        .expect("tun config");
+        let with_routes = routes(&with_tunnel);
+        assert_eq!(
+            &with_routes[..fixed.len()],
+            fixed.as_slice(),
+            "the fixed set keeps its own order and is not disturbed"
+        );
+        assert_eq!(
+            &with_routes[fixed.len()..],
+            ["162.159.192.8/32", "2606:4700::1/128"],
+            "v4 is a /32 and v6 a /128, sorted, deduplicated, and appended after the fixed set"
+        );
+
+        // A host name cannot become a route. Refusing the plan is the honest outcome: shipping one
+        // would hand the machine a tunnel that is inside the very TUN carrying it, and the user would
+        // see only "no internet".
+        let named = vec![Endpoint {
+            host: "engage.cloudflareclient.com".into(),
+            port: 2408,
+        }];
+        let err = tun_config(
+            &profile,
+            &[],
+            9098,
+            true,
+            TUN_BRIDGE_PORT,
+            &[],
+            &TunExclusions {
+                interfaces: &[],
+                endpoints: &named,
+            },
+        )
+        .expect_err("a host-name endpoint is refused");
+        assert!(err.contains("engage.cloudflareclient.com"), "{err}");
+        assert!(err.contains("must be an IP address"), "{err}");
     }
 
     /// The edge container's interfaces reach `exclude_interface`, and nothing else does.
@@ -1104,14 +1306,35 @@ mod tests {
             active: true,
         };
         let excluded = vec!["docker0".to_owned(), "br-1a2b3c4d5e6f".to_owned()];
-        let with = tun_config(&profile, &[], 9098, true, TUN_BRIDGE_PORT, &[], &excluded);
+        let with = tun_config(
+            &profile,
+            &[],
+            9098,
+            true,
+            TUN_BRIDGE_PORT,
+            &[],
+            &TunExclusions {
+                interfaces: &excluded,
+                endpoints: &[],
+            },
+        )
+        .expect("tun config");
         assert_eq!(with["inbounds"][0]["exclude_interface"][0], "docker0");
         assert_eq!(
             with["inbounds"][0]["exclude_interface"][1],
             "br-1a2b3c4d5e6f"
         );
 
-        let without = tun_config(&profile, &[], 9098, true, TUN_BRIDGE_PORT, &[], &[]);
+        let without = tun_config(
+            &profile,
+            &[],
+            9098,
+            true,
+            TUN_BRIDGE_PORT,
+            &[],
+            &NOTHING_EXCLUDED,
+        )
+        .expect("tun config");
         assert!(
             without["inbounds"][0].get("exclude_interface").is_none(),
             "an empty exclusion list must omit the key, not write it empty"

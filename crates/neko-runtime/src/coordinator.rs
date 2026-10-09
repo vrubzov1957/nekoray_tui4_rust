@@ -17,9 +17,9 @@ use crate::{
 #[cfg(feature = "warp")]
 use crate::warp::UsqueInfo;
 use neko_domain::{
-    AppliedConnection, AppliedRuntime, DesiredRuntime, ErrorCode, InstanceId, ObservedRuntime,
-    ObservedSlot, Profile, PublicError, RequiredBackend, RuntimeOwner, RuntimeSlot,
-    RuntimeSnapshot, RuntimeStatus, ServerId, ServerSpec, SlotStates, SplitRule,
+    AppliedConnection, AppliedRuntime, DesiredRuntime, Endpoint, ErrorCode, InstanceId,
+    ObservedRuntime, ObservedSlot, Profile, PublicError, RequiredBackend, RuntimeOwner,
+    RuntimeSlot, RuntimeSnapshot, RuntimeStatus, ServerId, ServerSpec, SlotStates, SplitRule,
     ZapretEngineSnapshot, ZapretEngineStatus, ZapretStrategyId,
 };
 use neko_platform::{AppPaths, elevation};
@@ -56,6 +56,9 @@ enum Command {
         specs: HashMap<ServerId, ServerSpec>,
         profile: Profile,
         split_rules: Vec<SplitRule>,
+        /// The plan's tunnel endpoints, which the TUN must not capture. The caller resolves them
+        /// because the spec map has already been bridged to a loopback SOCKS dial (`ADR-0117`).
+        tun_route_exclude_endpoints: Vec<Endpoint>,
         reply: oneshot::Sender<Result<RuntimeSnapshot, PublicError>>,
     },
     Stop {
@@ -166,6 +169,7 @@ impl RuntimeManager {
                                 specs,
                                 profile,
                                 split_rules,
+                                tun_route_exclude_endpoints,
                                 reply,
                             } => {
                                 let result = apply(
@@ -183,6 +187,7 @@ impl RuntimeManager {
                                     specs,
                                     profile,
                                     split_rules,
+                                    tun_route_exclude_endpoints,
                                     socks_port,
                                     controller_port,
                                     linux_auto_redirect,
@@ -518,6 +523,7 @@ impl RuntimeHandle {
         specs: HashMap<ServerId, ServerSpec>,
         profile: Profile,
         split_rules: Vec<SplitRule>,
+        tun_route_exclude_endpoints: Vec<Endpoint>,
     ) -> Result<RuntimeSnapshot, PublicError> {
         let (tx, rx) = oneshot::channel();
         self.tx
@@ -526,6 +532,7 @@ impl RuntimeHandle {
                 specs,
                 profile,
                 split_rules,
+                tun_route_exclude_endpoints,
                 reply: tx,
             })
             .await
@@ -1069,6 +1076,7 @@ async fn apply(
     mut specs: HashMap<ServerId, ServerSpec>,
     profile: Profile,
     split_rules: Vec<SplitRule>,
+    tun_route_exclude_endpoints: Vec<Endpoint>,
     socks_port: u16,
     controller_port: u16,
     linux_auto_redirect: bool,
@@ -1251,6 +1259,7 @@ async fn apply(
             && cfg!(target_os = "linux"),
         runtime_process_paths,
         tun_exclude_interfaces: crate::singbox::bypass::tun_exclude_interfaces(),
+        tun_route_exclude_endpoints,
     }) {
         Ok(plan) => plan,
         Err(message) => {

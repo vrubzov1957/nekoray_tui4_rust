@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased — iteration 40
+
+- **The TUN keeps every tunnel endpoint out of its own route** (`ADR-0120`). Reported: a WARP node
+  works over the SOCKS port but **stops working when TUN is switched on** - the packets are visible
+  in the TUN and the browser fails at DNS. Root cause: the sidecar speaks WireGuard/MASQUE over an
+  ordinary UDP socket, and on macOS nothing binds that socket to the physical interface
+  (`sockopt.interface` is Linux-only in Xray-core and the generated sidecar config sets no `sockopt`
+  at all), so with `auto_route` up the transport enters the TUN; `process_path` then matches it and
+  sends it `direct`, and **a re-originated tunnel session does not survive the round trip**. Measured
+  with `scripts/diag-tun-warp-capture.sh`: with the endpoint captured, plain traffic and SOCKS 2080
+  both time out (`captures = 1`, `matches = 2`, `direct = 1` - the rule is satisfied while the tunnel
+  is dead); with the endpoint in `route_exclude_address`, both pass (`captures = 0`) and the route to
+  the endpoint is the physical interface again.
+
+- **The endpoint is the one thing that cannot be read off the plan's spec.** By the time the compiler
+  sees a WARP node, `ADR-0117` has already replaced its spec with the bridged loopback SOCKS dial, so
+  the endpoint is gone. `AppService::load_runtime_specs` now reads it off the **stored** spec before
+  the bridge and returns it beside the specs (`LoadedRuntimeSpecs`); the compiler's input stays a pure
+  function of what the caller passes.
+
+- **`ServerSpec::warp_tunnel()` is a new accessor, and it is deliberately not `endpoint()`.** Every
+  node answers `endpoint()`, and for an ordinary protocol that address is the remote server which is
+  *supposed* to travel through the TUN - excluding it would silently un-capture exactly the traffic
+  the user turned the TUN on for. Only `Wgx`/`Mu` answer `warp_tunnel()`.
+
+- **A host-name endpoint is refused, not ignored.** `route_exclude_address` needs a static prefix, so
+  a non-IP endpoint fails the plan instead of leaving the transport inside the TUN. `ADR-0102`
+  already fixes an endpoint as `IP:port`.
+
+- **`tun_config` takes `&TunExclusions { interfaces, endpoints }`** - one argument instead of two, and
+  the fixed 27 LAN/reserved prefixes keep their original order so a plan with no WARP node renders
+  byte-for-byte what it rendered before. Two new tests, both proven non-vacuous by mutation.
+
 ## Unreleased — iteration 39
 
 - **WARP nodes are self-contained ordinary rows** (`ADR-0117`, superseding `ADR-0112/0113/0115/0116`).

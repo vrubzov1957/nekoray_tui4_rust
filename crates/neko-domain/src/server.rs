@@ -654,6 +654,27 @@ impl ServerSpec {
             Self::Mu(v) => &v.tunnel,
         }
     }
+
+    /// The tunnel's endpoint, if this node **is** a tunnel of its own (`ADR-0120`).
+    ///
+    /// Distinct from [`Self::endpoint`], which every node answers: that one is the address a node is
+    /// *about*, and for an ordinary protocol it is a remote server the plan reaches over whatever
+    /// interface the kernel picks. This one answers the narrower question the capturing TUN has to
+    /// ask — "does this node own a UDP tunnel whose packets must never enter the TUN?" — and it
+    /// answers it for exactly the two WARP variants and nothing else.
+    ///
+    /// The distinction is load-bearing rather than cosmetic: an ordinary node's endpoint is reached
+    /// *through* the TUN when the plan routes everything, which is the point; a WARP node's endpoint
+    /// is the far side of the very tunnel the sidecar is carrying, and putting it inside the TUN's
+    /// route turns the transport into a loop (measured — see `ADR-0120`).
+    #[must_use]
+    pub fn warp_tunnel(&self) -> Option<&Endpoint> {
+        match self {
+            Self::Wgx(v) => Some(&v.tunnel),
+            Self::Mu(v) => Some(&v.tunnel),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -796,7 +817,7 @@ mod test_status_tests {
 mod warp_node_tests {
     use super::{
         Endpoint, ImportFormat, MasqueWarpSpec, ProtocolKind, RequiredBackend, ServerSpec,
-        SourceKind, SourceMeta, WgWarpSpec,
+        SocksSpec, SocksVersion, SourceKind, SourceMeta, WgWarpSpec,
     };
     use crate::WarpDecoy;
     use crate::warp_node::{MasqueAccount, WgAccount};
@@ -881,6 +902,31 @@ mod warp_node_tests {
             assert!(!dump.contains("c2VjcmV0"), "{dump}");
             assert!(!dump.contains("dG9rZW4="), "{dump}");
         }
+    }
+
+    /// Only a node that **is** a tunnel reports a tunnel (`ADR-0120`).
+    ///
+    /// The negative half is the whole point of the accessor and is why it is not just
+    /// [`ServerSpec::endpoint`]: an ordinary node carries an endpoint too, and it is routinely the
+    /// *same* address in a test like this one. Asking `endpoint()` would put every ordinary node's
+    /// remote server into the TUN's `route_exclude_address` — which would silently un-route exactly
+    /// the traffic the user turned the TUN on to capture.
+    #[test]
+    fn only_a_warp_node_reports_a_tunnel_of_its_own() {
+        for spec in [ServerSpec::Wgx(wg_node()), ServerSpec::Mu(masque_node())] {
+            assert_eq!(spec.warp_tunnel(), Some(&tunnel()));
+        }
+        // Same address, same port — and still `None`, because this node is a *client* of that
+        // address rather than the endpoint of a tunnel it carries itself.
+        let ordinary = ServerSpec::Socks(SocksSpec {
+            endpoint: tunnel(),
+            version: SocksVersion::V5,
+            username: None,
+            password: None,
+            source: source(),
+        });
+        assert_eq!(ordinary.endpoint(), &tunnel());
+        assert_eq!(ordinary.warp_tunnel(), None);
     }
 
     /// The plan's outbound for a WARP node is a plain SOCKS dial, so the required backend is

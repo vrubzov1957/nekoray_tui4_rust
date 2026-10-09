@@ -17,8 +17,8 @@ use crate::{
 use futures_util::{StreamExt, stream};
 use neko_domain::{
     AppliedConnection, BackendMode, BootstrapSnapshot, CatalogReason, CatalogSnapshot,
-    ConfigImportResult, DesiredRuntime, DiagnosticsSnapshot, DnsSnapshot, ErrorCode, Event,
-    GroupId, GroupKind, GroupSummary, ImportWarning, InfoSnapshot, InstanceId, OperationId,
+    ConfigImportResult, DesiredRuntime, DiagnosticsSnapshot, DnsSnapshot, Endpoint, ErrorCode,
+    Event, GroupId, GroupKind, GroupSummary, ImportWarning, InfoSnapshot, InstanceId, OperationId,
     OperationKind, OperationSnapshot, Profile, ProfileId, ProfileMode, PublicError, RuleAction,
     RuntimeCompatibility, RuntimeConnection, RuntimeFlowSummary, RuntimeSlot, RuntimeSnapshot,
     RuntimeStatus, ServerDetails, ServerId, ServerPatch, ServiceAction, ServiceSnapshot,
@@ -202,6 +202,23 @@ impl std::fmt::Debug for AppService {
             .field("instance_id", &self.inner.cfg.instance_id)
             .finish_non_exhaustive()
     }
+}
+
+/// What [`AppService::load_runtime_specs`] produces: the plan's specs, and the tunnel endpoints the
+/// capturing TUN must keep out of its own route (`ADR-0120`).
+///
+/// A named struct rather than a `(map, vec)` pair because the two halves are produced at different
+/// moments and mean different things. The endpoints are read off the **stored** specs, which the
+/// bridging replaces one line later; the specs are what survives that replacement. A tuple would
+/// read as "the same information twice", which is exactly the mistake the ordering exists to avoid.
+struct LoadedRuntimeSpecs {
+    /// The specs the plan is compiled from — a loopback SOCKS dial for every WARP node (`ADR-0117`).
+    specs: HashMap<ServerId, neko_domain::ServerSpec>,
+    /// The far side of each WARP node's own tunnel, in connection order and **possibly repeating**:
+    /// two rows may name one endpoint, and the compiler is where the list is sorted and
+    /// deduplicated. Empty for a plan of ordinary servers, which is what keeps the TUN's config
+    /// byte-identical to before.
+    tun_route_exclude_endpoints: Vec<Endpoint>,
 }
 
 impl AppService {
@@ -3384,7 +3401,7 @@ impl AppService {
         desired: DesiredRuntime,
         profile: Profile,
     ) -> Result<RuntimeSnapshot, PublicError> {
-        let specs = self.load_runtime_specs(&desired).await?;
+        let loaded = self.load_runtime_specs(&desired).await?;
         let split_rules = self.inner.db.list_split_rules(profile.id).await?;
         self.inner
             .db
@@ -3393,7 +3410,13 @@ impl AppService {
         match self
             .inner
             .runtime
-            .apply(desired.clone(), specs, profile, split_rules)
+            .apply(
+                desired.clone(),
+                loaded.specs,
+                profile,
+                split_rules,
+                loaded.tun_route_exclude_endpoints,
+            )
             .await
         {
             Ok(snapshot) => {
@@ -3423,13 +3446,38 @@ impl AppService {
         }
     }
 
+    /// The plan's specs, plus the tunnel endpoints the TUN must keep out of its own route.
+    ///
+    /// The second half of the return is not derivable from the first: the spec handed to the plan
+    /// is the **bridged** loopback SOCKS dial (`ADR-0117`), so the tunnel endpoint is gone by the
+    /// time the compiler sees it. It has to be read here, from the stored spec, before the bridge —
+    /// and it is returned alongside rather than smuggled through a field so the compiler's input
+    /// stays a pure function of what the caller passes.
+    ///
+    /// Why the TUN needs it at all is `ADR-0120`: the sidecar's own WireGuard/MASQUE UDP is a flow
+    /// the capturing TUN would otherwise swallow, and a swallowed flow does not survive being
+    /// re-originated to `direct` — measured as a plain-traffic timeout, with DNS as the first
+    /// visible casualty.
     async fn load_runtime_specs(
         &self,
         desired: &DesiredRuntime,
-    ) -> Result<HashMap<ServerId, neko_domain::ServerSpec>, PublicError> {
+    ) -> Result<LoadedRuntimeSpecs, PublicError> {
         let mut specs = HashMap::with_capacity(desired.connections.len());
+        let mut tun_route_exclude_endpoints: Vec<Endpoint> = Vec::new();
         for connection in &desired.connections {
             let stored = self.load_compatible_server(connection.server_id).await?;
+            // Read the tunnel endpoint off the **stored** spec, before the bridge below replaces it
+            // with a loopback SOCKS dial. `warp_tunnel` is `None` for every ordinary node, so a plan
+            // of ordinary servers produces an empty list and the TUN's config is unchanged — the
+            // exclusion is not "whatever address the plan dials", it is specifically the far side of
+            // a tunnel this process carries.
+            //
+            // Pushed without looking for a repeat: two rows can name one endpoint, and the compiler
+            // sorts and deduplicates the list before it becomes a route (`tun_route_exclusions`).
+            // Doing it here as well would be a second, weaker copy of that guarantee.
+            if let Some(endpoint) = stored.spec.warp_tunnel() {
+                tun_route_exclude_endpoints.push(endpoint.clone());
+            }
             // A WARP node is a SOCKS dial to its own sidecar from the plan's point of view
             // (`ADR-0117`): the sidecar is started first, and the plan receives the **bridged**
             // loopback spec - the compiler itself refuses an unbridged `WGx`/`Mu`.
@@ -3464,7 +3512,10 @@ impl AppService {
                 .collect::<Vec<_>>(),
         )
         .await;
-        Ok(specs)
+        Ok(LoadedRuntimeSpecs {
+            specs,
+            tun_route_exclude_endpoints,
+        })
     }
 
     async fn reload_catalog(
