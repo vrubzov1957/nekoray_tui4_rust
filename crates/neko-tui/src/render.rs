@@ -246,7 +246,7 @@ enum ControlKind {
     /// proxy mode, and it has a third state the others cannot express — on, with the container router
     /// it needs gone. See [`ZapretControl`].
     Zapret(ZapretControl),
-    /// The DNS resolver toggle (`DoT/DoH`). Like [`Self::Zapret`] it carries its own state rather than a
+    /// The DNS resolver toggle (`DoH`). Like [`Self::Zapret`] it carries its own state rather than a
     /// `bool`, and for a sharper reason: the resolver's five states are already computed by the
     /// backend into [`neko_domain::DnsState`], so the view maps them to colours and invents nothing.
     ///
@@ -438,15 +438,13 @@ fn runtime_buttons(
         // `On` predicate — the same one [`UiState::dns_on`] exposes — and the colour comes from the
         // state itself, so a `Degraded` resolver is amber rather than falsely lit.
         //
-        // The label names the *transports*, not the subsystem, because that is the fact a reader
-        // cannot get from the key or the colour: the resolver speaks DoT and DoH upstream. Both, and
-        // not one of them — `presets::CANDIDATES` gives every operator a `tls://` and an `https://`
-        // candidate, `sweep` keeps each one that answers rather than picking per operator, and
-        // `upstream_mode: parallel` asks them all. Naming a single protocol would be a claim the
-        // config does not make.
+        // The label is `DoH`, the maintainer's requested shorthand: the resolver's upstream set is
+        // still DoT **and** DoH (`presets::CANDIDATES` gives every operator both, `sweep` keeps each
+        // that answers rather than picking per operator, and `upstream_mode: parallel` asks them
+        // all), so the caption names the subsystem compactly rather than claiming one protocol.
         (
-            "Z",
-            "DoT/DoH".to_owned(),
+            "H",
+            "DoH".to_owned(),
             matches!(dns, neko_domain::DnsState::On),
             ControlKind::Dns(dns),
         ),
@@ -1165,7 +1163,7 @@ mod tests {
                 "System SOCKS",
                 "TUN",
                 "Zapret",
-                "DoT/DoH",
+                "DoH",
                 "Service: [installed]",
                 "Engine: [background]"
             ]
@@ -1185,7 +1183,7 @@ mod tests {
                 "System SOCKS",
                 "TUN",
                 "Zapret",
-                "DoT/DoH",
+                "DoH",
                 "Service: [installed]",
                 "Engine: [temporary]"
             ]
@@ -1194,9 +1192,9 @@ mod tests {
         assert!(temporary[1].2, "the TUN flag is passed through");
         assert!(temporary[2].2, "an on zapret control is active");
         assert_eq!(temporary[2].0, "z", "the zapret control is bound to z");
-        // The resolver sits immediately after the raw tier, and its key is the *uppercase* one so
-        // the two controls can be shown at once — the pairing the user asked for.
-        assert_eq!(temporary[3].0, "Z", "the DNS control is bound to shift+z");
+        // The resolver sits immediately after the raw tier, and its key is `shift+h` so the two
+        // controls can be shown at once — the pairing the user asked for.
+        assert_eq!(temporary[3].0, "H", "the DNS control is bound to shift+h");
         assert!(temporary[3].2, "an on resolver control is active");
     }
 
@@ -1261,7 +1259,7 @@ mod tests {
                 "System SOCKS",
                 "TUN",
                 "Zapret",
-                "DoT/DoH",
+                "DoH",
                 "Service: [not installed]"
             ]
         );

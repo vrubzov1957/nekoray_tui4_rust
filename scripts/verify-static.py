@@ -185,7 +185,7 @@ def check_upstream_manifest_schema() -> None:
                     "legacy macOS target is not a flat target key; quote target keys containing dots"
                 )
             elif not str(spec.get("url", "")).endswith(
-                "sing-box-1.13.21-darwin-amd64-legacy-macos-10.13.tar.gz"
+                "sing-box-1.14.3-darwin-amd64-legacy-macos-10.13.tar.gz"
             ):
                 malformed.append("legacy macOS target has unexpected URL")
 
@@ -903,8 +903,8 @@ def check_architecture_constants() -> None:
         (
             "sing-box bootstrap selects upstream legacy Darwin amd64 asset on old local macOS",
             '[target."x86_64-apple-darwin-legacy-macos-10.13"]' in singbox_manifest
-            and 'sing-box-1.13.21-darwin-amd64-legacy-macos-10.13.tar.gz' in singbox_manifest
-            and '4475aa81feb19c2090e48fca376bba1fc2df197657f05ce00d2041c78978d9d7' in singbox_manifest
+            and 'sing-box-1.14.3-darwin-amd64-legacy-macos-10.13.tar.gz' in singbox_manifest
+            and '5deb29edfa07ff7a9db7be084ef90f661cc483136e797daa2c14d4479995d112' in singbox_manifest
             and "select_asset_target_for_macos_major" in xtask
             and "host_macos_major" in xtask
             and 'x86_64-apple-darwin-legacy-macos-10.13' in xtask
@@ -2143,9 +2143,9 @@ def check_dns_subsystem() -> None:
             and "udp://" not in dns_presets.split("fn every_candidate_satisfies_the_upstream_policy")[0],
         ),
         (
-            "the two tier keys are case-sensitive and the resolver's is the upper one",
+            "the two tier keys are distinct and the resolver's is on shift+h",
             "KeyCode::Char('z') => Some(Action::Zapret)" in tui_input
-            and "KeyCode::Char('Z') => Some(Action::Dns)" in tui_input
+            and "KeyCode::Char('H') => Some(Action::Dns)" in tui_input
             and 'ControlKind::Dns(' in tui_render
             and "theme::PURPLE" in tui_render,
         ),
@@ -2518,7 +2518,7 @@ def check_dns_subsystem() -> None:
             and read("README.md").index("## ☁️ Подсистема Cloudflare WARP")
             < read("README.md").index("## 🛰️ Подсистема защиты DNS: AdGuard Home")
             and "не подходит для холодного старта" in read("README.md")
-            and "2–3" in read("README.md")
+            and "2–4" in read("README.md")
             and "поднимите TUN" in read("README.md")
         ),
     ]

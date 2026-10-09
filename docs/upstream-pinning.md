@@ -58,8 +58,8 @@ the Flowseal corpus is committed test data, so nothing fetches it and nothing re
 At the time of writing it reports:
 
 ```
-sing-box: pinned=1.13.21 latest=v1.14.2      <- an update exists; out of scope for the zapret track
-xray: pinned=26.3.27 latest=v26.3.27
+sing-box: pinned=1.14.3 latest=v1.14.3
+xray: pinned=26.3.27 latest=v26.3.27      <- 26.9.x is a pre-release; ADR-0102 pins this exact version
 zapret: pinned=72.13 latest=v72.13
 zapret-for-mac: pinned=0.2.0 latest=v0.2.0
 zapret2: pinned=1.0.5.2 lua_compat=6 latest=v1.0.5.2

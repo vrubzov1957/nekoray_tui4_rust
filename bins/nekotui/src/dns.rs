@@ -106,7 +106,7 @@ async fn setup(service: &DnsService) -> Result<()> {
     }
     println!();
     println!(
-        "nothing was started. Turn the resolver on with the `DoT/DoH` control in the TUI (Z)."
+        "nothing was started. Turn the resolver on with the `DoH` control in the TUI (shift+h)."
     );
     Ok(())
 }

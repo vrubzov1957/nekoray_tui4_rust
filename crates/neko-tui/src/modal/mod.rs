@@ -466,6 +466,23 @@ pub fn render(frame: &mut Frame, state: &UiState) {
                 .wrap(Wrap { trim: false }),
             area,
         ),
+        ModalState::DnsEnableConfirm => frame.render_widget(
+            Paragraph::new(
+                "This turns on the local AdGuard Home resolver and points the system resolver at it.\n\n\
+                 Continue only if:\n\
+                 • Docker is installed and the extra-modules subsystem has been initialised \
+                 (`just net-ctr-setup` / `nekotui dns setup`).\n\
+                 • You are working OUTSIDE any active tunnel, and want a little extra system protection.\n\n\
+                 Warning: the program writes the system DNS setting. If NekoTUI terminates unexpectedly, \
+                 that setting can remain in the network configuration, and you will have to remove it \
+                 manually or restore your previous DNS servers.\n\n\
+                 Enter / Ctrl+S  enable\n\
+                 Esc             cancel",
+            )
+            .block(block.title(" Enable DNS resolver? "))
+            .wrap(Wrap { trim: false }),
+            area,
+        ),
         ModalState::QuitRuntime => frame.render_widget(Paragraph::new("Embedded mode owns every running plane: the sing-box processes and, when it is live, the zapret raw tier.\n\nEnter / Ctrl+S  stop runtime and quit safely\nEsc             cancel\n\nLeaving runtime behind is intentionally unavailable without a successful daemon handoff.").block(block.title(" Runtime is active ")).wrap(Wrap { trim: false }), area),
         ModalState::Error { message } => frame.render_widget(Paragraph::new(message.as_str()).block(block.title(" Error ")).wrap(Wrap { trim: false }), area),
     }

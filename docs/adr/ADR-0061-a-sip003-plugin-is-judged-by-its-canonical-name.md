@@ -79,11 +79,15 @@ unreported one. The decode is lossy on invalid UTF-8 (`decode_utf8_lossy`) for t
 the URI parser is: an escape that is not valid UTF-8 is a malformed link, and the replacement character
 keeps the rest of the value usable instead of failing an import over one byte.
 
-## Decision 4 — the pin does not move
+## Decision 4 — the pin does not move *for this defect*
 
-`upstream/sing-box.toml` stays at `1.13.21`. The two supported plugin values are the same in 1.14, so a
+`upstream/sing-box.toml` stayed at `1.13.21`. The two supported plugin values are the same in 1.14, so a
 bump would have been a large, unrelated change — new archive hashes for six targets, a re-verification of
 every compiler output against a new upstream — purchased to fix a defect that was not there.
+
+> **Note:** iteration 42 moved the pin to `1.14.3` for a different reason — the maintainer asked for the
+> latest stable upstream (`ADR-0123`). This decision's conclusion is unaffected: the SIP003 plugin values
+> are the same in 1.14, so the bump neither fixes nor breaks anything recorded here.
 
 This is recorded rather than left implicit because the user explicitly permitted a bump, and a later
 reader who sees the version unchanged should be able to find out that it was considered and refused for a

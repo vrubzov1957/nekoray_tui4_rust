@@ -187,23 +187,67 @@ fn append_protocol_fields(rows: &mut Vec<(&'static str, String)>, spec: &ServerS
         // node is about — the same value the `address` column and the summary carry) and the device
         // it dials as. The sidecar's dial address is a start-time decision and is deliberately not
         // a field here.
+        // A `WGx`/`Mu` node is self-contained (`ADR-0117`): everything below is public to the row
+        // that owns it — the **secrets** (`private_key`, `access_token`) are deliberately absent, as
+        // on every other protocol. The extra rows are WARP-only and change no other arm.
         ServerSpec::Wgx(node) => {
-            append_warp_node(rows, &node.tunnel, &node.account.device_id, "WireGuard/UDP")
+            rows.push(("Network", "WireGuard/UDP".to_owned()));
+            append_warp_tunnel(rows, &node.tunnel, &node.account.device_id);
+            rows.push((
+                "Interface",
+                joined_interfaces(&node.account.address_v4, &node.account.address_v6),
+            ));
+            rows.push(("MTU", node.account.mtu.to_string()));
+            rows.push((
+                "Reserved",
+                node.account.reserved.as_deref().map_or_else(
+                    || "none".to_owned(),
+                    |bytes| {
+                        // A `fold` with `write!`, not `map(format!).collect()`: the latter allocates
+                        // a `String` per byte (`clippy::format_collect`).
+                        use std::fmt::Write as _;
+                        bytes.iter().fold(String::new(), |mut out, byte| {
+                            let _ = write!(out, "{byte:02x}");
+                            out
+                        })
+                    },
+                ),
+            ));
+            rows.push(("Peer", short_key(&node.account.peer_public_key)));
+            append_decoy(rows, &node.decoy);
+            if !node.account.endpoint_ports.is_empty() {
+                rows.push((
+                    "Advertised ports",
+                    node.account
+                        .endpoint_ports
+                        .iter()
+                        .map(u16::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ));
+            }
         }
         ServerSpec::Mu(node) => {
-            append_warp_node(rows, &node.tunnel, &node.account.device_id, "MASQUE/QUIC")
+            rows.push(("Network", "MASQUE/QUIC".to_owned()));
+            append_warp_tunnel(rows, &node.tunnel, &node.account.device_id);
+            rows.push((
+                "Interface",
+                joined_interfaces(&node.account.ipv4, &node.account.ipv6),
+            ));
+            append_decoy(rows, &node.decoy);
+            if !node.account.endpoint_h2_v4.is_empty() {
+                rows.push(("HTTP/2 endpoint", node.account.endpoint_h2_v4.clone()));
+            }
         }
     }
 }
 
 /// The tunnel a `WGx`/`Mu` node is about, plus the device it was registered for.
-fn append_warp_node(
+fn append_warp_tunnel(
     rows: &mut Vec<(&'static str, String)>,
     tunnel: &neko_domain::Endpoint,
     device_id: &str,
-    network: &str,
 ) {
-    rows.push(("Network", network.to_owned()));
     rows.push(("Endpoint", format!("{}:{}", tunnel.host, tunnel.port)));
     rows.push((
         "Device",
@@ -213,6 +257,39 @@ fn append_warp_node(
             device_id.to_owned()
         },
     ));
+}
+
+/// The one or two interface addresses of a tunnel, comma-separated, with an empty family dropped.
+fn joined_interfaces(v4: &str, v6: &str) -> String {
+    match (v4.trim(), v6.trim()) {
+        ("", "") => "-".to_owned(),
+        ("", only) | (only, "") => only.to_owned(),
+        (v4, v6) => format!("{v4}, {v6}"),
+    }
+}
+
+/// The measured `finalmask` recipe, as its name and its part count — present on a working tunnel and
+/// the first thing `doctor` would ask about on one that hangs (iteration 35).
+fn append_decoy(rows: &mut Vec<(&'static str, String)>, decoy: &neko_domain::WarpDecoy) {
+    rows.push((
+        "Decoy",
+        if decoy.is_effectively_empty() {
+            "none".to_owned()
+        } else {
+            format!("{} · {} part(s)", decoy.label(), decoy.chain_len())
+        },
+    ));
+}
+
+/// A public key shortened for one row: full while it fits, otherwise the first twelve characters and
+/// an ellipsis. A key is public and safe to show, but a 44-character base64 blob is not readable.
+fn short_key(key: &str) -> String {
+    if key.chars().count() <= 16 {
+        key.to_owned()
+    } else {
+        let head: String = key.chars().take(12).collect();
+        format!("{head}…")
+    }
 }
 
 fn append_tls(rows: &mut Vec<(&'static str, String)>, tls: &TlsOptions) {
@@ -409,5 +486,84 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(!separators.is_empty());
         assert!(separators.iter().all(|offset| *offset == separators[0]));
+    }
+
+    /// A WARP node's details carry the tunnel and its public device fields, and never a secret —
+    /// `ADR-0117` decision 4 makes the credentials self-contained in the row, which is exactly why
+    /// the panel must not be the place they leak from.
+    #[test]
+    fn a_warp_node_shows_its_tunnel_but_not_its_keys() {
+        let details = ServerDetails {
+            summary: ServerSummary {
+                id: ServerId::new(),
+                group_id: GroupId::new(),
+                protocol: neko_domain::ProtocolKind::Wgx,
+                required_backend: neko_domain::RequiredBackend::Xray,
+                address: Arc::from("162.159.192.1"),
+                port: 2408,
+                name: Arc::from("WARP 8f3d (WireGuard)"),
+                geo_country_code: None,
+                geo_city: None,
+                test_status: TestStatus::Unknown,
+                latency_ms: None,
+                speed_down_mbps: None,
+                speed_up_mbps: None,
+                traffic_up_total: 0,
+                traffic_down_total: 0,
+                sort_order: 0,
+                search_key: Arc::from("warp"),
+                update_rev: 1,
+            },
+            spec: ServerSpec::Wgx(neko_domain::WgWarpSpec {
+                tunnel: Endpoint {
+                    host: "162.159.192.1".into(),
+                    port: 2408,
+                },
+                account: neko_domain::WgAccount {
+                    private_key: neko_domain::SecretString::new("SUPER-SECRET-PRIVATE-KEY"),
+                    address_v4: "172.16.0.2".into(),
+                    address_v6: String::new(),
+                    peer_public_key: "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=".into(),
+                    mtu: 1280,
+                    reserved: Some(vec![1, 2, 3]),
+                    device_id: "8f3d0b12-0000-4000-8000-000000000001".into(),
+                    access_token: neko_domain::SecretString::new("SUPER-SECRET-TOKEN"),
+                    endpoint_ports: vec![2408, 500],
+                    created_at_ms: 0,
+                },
+                decoy: neko_domain::WarpDecoy::default_quic(),
+                source: SourceMeta {
+                    source_kind: SourceKind::Manual,
+                    source_name: None,
+                    imported_at_ms: 0,
+                    original_format: ImportFormat::Uri,
+                },
+            }),
+            compatibility: RuntimeCompatibility::Supported,
+            canonical_uri: None,
+        };
+        let text = format(&details);
+        for needle in [
+            "WireGuard/UDP",
+            "162.159.192.1:2408",
+            "172.16.0.2",
+            "MTU",
+            "010203",
+            "Decoy",
+            "Advertised ports",
+        ] {
+            assert!(
+                text.contains(needle),
+                "details should mention {needle}:\n{text}"
+            );
+        }
+        assert!(
+            !text.contains("SUPER-SECRET-PRIVATE-KEY"),
+            "the private key must never be displayed"
+        );
+        assert!(
+            !text.contains("SUPER-SECRET-TOKEN"),
+            "the device token must never be displayed"
+        );
     }
 }

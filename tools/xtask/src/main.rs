@@ -1416,7 +1416,7 @@ mod tests {
         assert!(
             legacy
                 .url
-                .ends_with("sing-box-1.13.21-darwin-amd64-legacy-macos-10.13.tar.gz")
+                .ends_with("sing-box-1.14.3-darwin-amd64-legacy-macos-10.13.tar.gz")
         );
 
         let xray: Manifest = toml::from_str(include_str!("../../../upstream/xray.toml"))

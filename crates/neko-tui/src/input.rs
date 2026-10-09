@@ -101,10 +101,12 @@ pub fn map_key(mut k: KeyEvent, modal_active: bool) -> Option<Action> {
         KeyCode::Char('o') => Some(Action::SystemProxy),
         KeyCode::Char('t') => Some(Action::Tun),
         KeyCode::Char('z') => Some(Action::Zapret),
-        // Uppercase `Z`, deliberately distinct from the `z` above: the resolver and the raw tier are
-        // two subsystems the header shows at once, so one key cannot mean both. The Russian layout's
-        // `'Я'` maps to `'Z'` in `normalize_russian_layout`, so the key survives a layout switch.
-        KeyCode::Char('Z') => Some(Action::Dns),
+        // Uppercase `H` (`shift+h`), deliberately distinct from the `z` above: the resolver and the
+        // raw tier are two subsystems the header shows at once, so one key cannot mean both. It
+        // moved off `shift+z` for reach: the resolver is the rarer toggle, so it takes the less
+        // crowded neighbourhood, and `h` had no binding at all. The Russian layout's `'Р'` maps to
+        // `'H'` in `normalize_russian_layout`, so the key survives a layout switch.
+        KeyCode::Char('H') => Some(Action::Dns),
         // `w` shows or hides the WARP group beside `z`/`Z`, the other subsystem controls. The Russian
         // layout's `ц` reaches it through `normalize_russian_layout`; uppercase `W` has no WARP UI.
         //
@@ -362,27 +364,27 @@ mod tests {
     }
 
     #[test]
-    fn the_two_tier_keys_are_case_sensitive_and_distinct() {
-        // `z` and `Z` are two subsystems the header draws side by side — the zapret raw tier and the
-        // DNS resolver — so a mapping that collapsed the case would make one of them unreachable
-        // while the header still advertised it. Checked together so that "one of them works" cannot
-        // pass as "both work".
+    fn the_two_subsystem_keys_are_distinct() {
+        // `z` and `shift+h` are two subsystems the header draws side by side — the zapret raw tier
+        // and the DNS resolver — so a mapping that collapsed either would make one of them
+        // unreachable while the header still advertised it. Checked together so that "one of them
+        // works" cannot pass as "both work".
         let lower = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE);
         assert_eq!(map_key(lower, false), Some(Action::Zapret));
-        let upper = KeyEvent::new(KeyCode::Char('Z'), KeyModifiers::SHIFT);
+        let upper = KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT);
         assert_eq!(map_key(upper, false), Some(Action::Dns));
 
-        // The Russian layout's uppercase `Я` is the same physical key as `Z`, and
+        // The Russian layout's uppercase `Р` is the same physical key as `H`, and
         // `normalize_russian_layout` is what keeps the DNS toggle reachable when the user has that
         // layout active — the same courtesy the other hotkeys get.
-        let russian = KeyEvent::new(KeyCode::Char('Я'), KeyModifiers::SHIFT);
+        let russian = KeyEvent::new(KeyCode::Char('Р'), KeyModifiers::SHIFT);
         assert_eq!(map_key(russian, false), Some(Action::Dns));
 
         // And the binding registry has it, so the footer and the help screen can name it.
         let binding = crate::action::bindings()
             .find(|binding| binding.action == Action::Dns)
             .expect("Action::Dns is not in the binding registry");
-        assert_eq!(binding.key, "Z");
+        assert_eq!(binding.key, "shift+h");
         assert!(binding.footer, "the DNS toggle is hidden from the footer");
     }
 }

@@ -15,7 +15,7 @@ is done wrong.
 
 Shipped in the release bundle:
 
-- sing-box `1.13.21` from `SagerNet/sing-box`; every supported target has a literal SHA-256 in
+- sing-box `1.14.3` from `SagerNet/sing-box`; every supported target has a literal SHA-256 in
   `upstream/sing-box.toml`;
 - Xray `26.3.27` from `XTLS/Xray-core`; target asset names match the Go reference. During the current
   pre-stable integration, `xtask` checks the downloaded archive against the SHA-256 `digest` from the

@@ -43,9 +43,9 @@ pub enum Action {
     ResetRuntime,
     /// Toggle the zapret raw tier (the `z` control, §4 of `zapret-open-work.md`).
     Zapret,
-    /// Toggle the DNS resolver (the `DoT/DoH` control, `dns-subsystem-decision-v1.md` §D7).
+    /// Toggle the DNS resolver (the `DoH` control, `dns-subsystem-decision-v1.md` §D7).
     ///
-    /// Its own key (`shift+z`, not `z`) rather than a modifier on [`Self::Zapret`], because the two
+    /// Its own key (`shift+h`, not `z`) rather than a modifier on [`Self::Zapret`], because the two
     /// are different subsystems with different lifetimes: zapret is a second packet plane, the
     /// resolver is a local service the system resolver is pointed at. Sharing a key would mean the
     /// header could not show both at once, which is exactly what it has to do.
@@ -331,13 +331,13 @@ pub const BINDINGS: &[Binding] = &[
         true
     ),
     bind!(
-        "Z",
+        "shift+h",
         "dns resolver",
         Action::Dns,
         HotkeyContext::Runtime,
         true
     ),
-    // `w` sits beside `z`/`Z` because it is the WARP group control alongside the DNS and Zapret
+    // `w` sits beside `z`/`H` because it is the WARP group control alongside the DNS and Zapret
     // controls. The Russian layout's `ц` maps to it in `normalize_russian_layout`; uppercase `W` is
     // deliberately unbound because the obsolete profile catalogue window was removed (`ADR-0116`).
     //

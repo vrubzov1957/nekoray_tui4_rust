@@ -822,7 +822,7 @@ impl WarpAcquire {
             .write_node(
                 "setup",
                 &account.device_id.clone(),
-                WARP_LEGACY_PROFILE_NAME,
+                &named_with_device(WARP_LEGACY_PROFILE_NAME, &device_id),
                 &WarpSecrets::Masque(account),
             )
             .await?;
@@ -861,6 +861,7 @@ impl WarpAcquire {
                     tracing::info!(target: "warp", note = %note, "WARP registration note");
                 }
                 let key = account.device_id.clone();
+                let name = named_with_device("WARP (WireGuard)", &key);
                 let material = WireGuardMaterial {
                     account,
                     // A registered WireGuard device carries no obfuscation of its own, and a node
@@ -870,20 +871,13 @@ impl WarpAcquire {
                     decoy: WarpDecoy::default_quic(),
                     endpoint: address,
                 };
-                (
-                    WarpSecrets::WireGuard(material),
-                    "WARP (WireGuard)".to_owned(),
-                    key,
-                )
+                (WarpSecrets::WireGuard(material), name, key)
             }
             WarpTunnelKind::Masque => {
                 let account = register(&options).await?;
                 let key = account.device_id.clone();
-                (
-                    WarpSecrets::Masque(account),
-                    WARP_LEGACY_PROFILE_NAME.to_owned(),
-                    key,
-                )
+                let name = named_with_device(WARP_LEGACY_PROFILE_NAME, &key);
+                (WarpSecrets::Masque(account), name, key)
             }
         };
         let server_id = self.write_node("wg", &key, &name, &secrets).await?;
@@ -1115,6 +1109,39 @@ fn key_digest(private_key: &str) -> String {
     hex.chars().take(16).collect()
 }
 
+/// The four-character code that tells two generated WARP devices of one transport apart.
+///
+/// Every generated `WGx` row used to be called `WARP (WireGuard)` and every `Mu` row `WARP (MASQUE)`,
+/// so a user with several obtained configs saw a list of identical names. Cloudflare's device id is
+/// a UUID (a `wg-quick` import carries none), and the first four alphanumeric characters are a
+/// stable, human-sized fragment of it — lowercased so the same device reads the same whatever case
+/// the API answered with. An empty id yields an empty code, and the caller then writes the plain
+/// name rather than a name with a dangling suffix.
+fn device_code(device_id: &str) -> String {
+    device_id
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(4)
+        .collect::<String>()
+        .to_lowercase()
+}
+
+/// `WARP 8f3d (WireGuard)` when the device id names a code, else `base` unchanged.
+///
+/// The code goes **before** the parenthesised transport, which keeps the transport the last word of
+/// the name and the device the sortable fragment: `${prefix} ${code} (${rest})`. A `base` that does
+/// not carry a parenthesised transport simply gets ` <code>` appended.
+fn named_with_device(base: &str, device_id: &str) -> String {
+    let code = device_code(device_id);
+    if code.is_empty() {
+        return base.to_owned();
+    }
+    match base.split_once(" (") {
+        Some((prefix, rest)) => format!("{prefix} {code} ({rest}"),
+        None => format!("{base} {code}"),
+    }
+}
+
 /// A free function that reads a literal address out of an endpoint that may carry a port.
 ///
 /// `"162.159.195.1:3581"` and `"162.159.195.1"` and `"[2606:4700::1]:2408"` are all addresses; a
@@ -1281,5 +1308,26 @@ mod tests {
         std::fs::write(paths.owner_file(), b"not json").expect("write");
         assert_eq!(startup_reconcile(&paths), StartupReconcile::Sweep);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A generated node's name carries a four-character device code, so several obtained configs are
+    /// distinguishable; an import with no device id keeps the plain name (`ADR-0117`).
+    #[test]
+    fn a_generated_name_carries_the_device_code() {
+        assert_eq!(
+            named_with_device("WARP (WireGuard)", "8f3d0b12-0000-4000-8000-000000000001"),
+            "WARP 8f3d (WireGuard)"
+        );
+        assert_eq!(
+            named_with_device("WARP (MASQUE)", "dev-0001"),
+            "WARP dev0 (MASQUE)"
+        );
+        // Case is normalised, so the same device reads the same however the API spelled it.
+        assert_eq!(device_code("A1B2C3"), "a1b2");
+        // A `wg-quick` import carries no device id, so the plain name survives untouched.
+        assert_eq!(
+            named_with_device("WARP (WireGuard)", ""),
+            "WARP (WireGuard)"
+        );
     }
 }

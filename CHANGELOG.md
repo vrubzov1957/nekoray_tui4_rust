@@ -1,5 +1,40 @@
 # Changelog
 
+## Unreleased — iteration 42
+
+- **The DNS resolver control moved to `shift+h` and is renamed `DoH`.** It was `shift+z` beside
+  `Zapret`, whose label `DoT/DoH` named the upstream transports rather than the subsystem. The
+  maintainer asked for both changes for reachability and compactness; the handler (`input.rs`), the
+  header button (`render.rs`), the binding registry (footer/help) and the CLI hint moved together.
+- **Turning the resolver on now asks first.** `shift+h` opens a confirmation (`ModalState::DnsEnableConfirm`)
+  naming the two preconditions — Docker plus the initialised extra-modules subsystem — and the one
+  consequence that outlives the process: the system DNS setting the app writes is **not** removed if
+  NekoTUI terminates unexpectedly, so it may have to be cleared or its old value restored by hand.
+  Only `Enter` runs the unchanged enable transaction; `Esc` changes nothing. Disabling is not gated:
+  it only puts the machine back.
+- **A generated WARP node's name carries a four-character device code.** Every generated WireGuard row
+  used to be `WARP (WireGuard)` and every MASQUE row `WARP (MASQUE)`, so several obtained configs were
+  indistinguishable. The first four alphanumeric characters of the Cloudflare device id are appended —
+  `WARP 8f3d (WireGuard)` — lowercased and stable; a `wg-quick` import with no device id keeps its
+  plain name.
+- **The `e` panel shows more for a WARP node** — interface addresses, MTU, `reserved`, a shortened peer
+  key, the decoy recipe with its part count, and the advertised ports (WireGuard) or the HTTP/2 endpoint
+  (MASQUE). Secrets (`private_key`, `access_token`) are still never displayed, and no other protocol's
+  panel changed.
+- **The `sing-box` pin moved to the current stable `1.14.3`** (`ADR-0123`), with fresh literal SHA-256
+  per target; the bootstrap `sing-box`/`xray` review found `xray` already at `releases/latest`
+  (`26.3.27`) and left it unchanged. The generated configs were checked against `1.14`'s only relevant
+  removal (legacy DNS server formats) and need no rewrite. `ADR-0005` is amended; the pin half of
+  `ADR-0061`'s decision 4 is superseded, its SIP003 conclusion untouched.
+- **The WARP canonical share link remains not offered.** The maintainer asked for a portable
+  `wireguard://` link so other clients could import the node. No standard `wireguard://` URI exists
+  (the de-facto portable form is a `wg-quick` `.conf`), so per that instruction nothing was added:
+  `canonical_uri` still answers `None` for `Wgx`/`Mu` and `y` copies nothing, which is `ADR-0037`'s
+  "do not draw a capability that is not there".
+- **`scripts/verify-static.py`** pins the renamed key and corrects a pre-existing guard drift the
+  iteration surfaced: the README cold-start caveat says `2–4` configs while the guard asserted `2–3`.
+  The guard now matches the README it checks.
+
 ## Unreleased — iteration 41
 
 - **A runtime move is handed to the runtime instead of being awaited on the render thread**

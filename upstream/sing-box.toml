@@ -1,44 +1,44 @@
-version = "1.13.21"
+version = "1.14.3"
 source_repository = "https://github.com/SagerNet/sing-box"
 github_repository = "SagerNet/sing-box"
 license = "GPL-3.0-or-later"
 
 [target.x86_64-unknown-linux-gnu]
-url = "https://github.com/SagerNet/sing-box/releases/download/v1.13.21/sing-box-1.13.21-linux-amd64-glibc.tar.gz"
-sha256 = "ab8c8b38665612a62856ac52f2393098c4b78ba8c91a055a722e849c681c745a"
+url = "https://github.com/SagerNet/sing-box/releases/download/v1.14.3/sing-box-1.14.3-linux-amd64-glibc.tar.gz"
+sha256 = "cadbaded70a635d0c37bf52614d8e3116542243247211e0b441328595c62acb6"
 archive = "tar.gz"
 member = "/sing-box"
 
 [target.aarch64-unknown-linux-gnu]
-url = "https://github.com/SagerNet/sing-box/releases/download/v1.13.21/sing-box-1.13.21-linux-arm64-glibc.tar.gz"
-sha256 = "a27cbfa37a5644ac430a5b00c0c5fa49e7a42cc4e4832ebc6d8ef1a695b83b88"
+url = "https://github.com/SagerNet/sing-box/releases/download/v1.14.3/sing-box-1.14.3-linux-arm64-glibc.tar.gz"
+sha256 = "1612ea46765912efda931a817cf31d830a6e94065a80e3fde9094fa49ab7cd54"
 archive = "tar.gz"
 member = "/sing-box"
 
 [target.x86_64-apple-darwin]
-url = "https://github.com/SagerNet/sing-box/releases/download/v1.13.21/sing-box-1.13.21-darwin-amd64.tar.gz"
-sha256 = "61093d79211a6ae7b707d30f07be35b1167ca8366bf0dbc06ee5fb35c90dc9e8"
+url = "https://github.com/SagerNet/sing-box/releases/download/v1.14.3/sing-box-1.14.3-darwin-amd64.tar.gz"
+sha256 = "6d002b74d03b478547349cc10af89e007868596e5aa931816d45da9f544715a9"
 archive = "tar.gz"
 member = "/sing-box"
 
-# The normal 1.13.21 Darwin amd64 build is produced with Go 1.25 and therefore is not
+# The normal 1.14.3 Darwin amd64 build is produced with Go 1.25 and therefore is not
 # compatible with macOS 10.15/11. xtask selects this upstream-provided compatibility build
 # automatically for local runs on Intel macOS < 12. Explicit cross-target packaging keeps using
 # the normal x86_64-apple-darwin asset so release artifacts retain the full standard build tags.
 [target."x86_64-apple-darwin-legacy-macos-10.13"]
-url = "https://github.com/SagerNet/sing-box/releases/download/v1.13.21/sing-box-1.13.21-darwin-amd64-legacy-macos-10.13.tar.gz"
-sha256 = "4475aa81feb19c2090e48fca376bba1fc2df197657f05ce00d2041c78978d9d7"
+url = "https://github.com/SagerNet/sing-box/releases/download/v1.14.3/sing-box-1.14.3-darwin-amd64-legacy-macos-10.13.tar.gz"
+sha256 = "5deb29edfa07ff7a9db7be084ef90f661cc483136e797daa2c14d4479995d112"
 archive = "tar.gz"
 member = "/sing-box"
 
 [target.aarch64-apple-darwin]
-url = "https://github.com/SagerNet/sing-box/releases/download/v1.13.21/sing-box-1.13.21-darwin-arm64.tar.gz"
-sha256 = "62bca85bf08b9145288729cf010c98ea9877b8086f7369cde9e127012d509424"
+url = "https://github.com/SagerNet/sing-box/releases/download/v1.14.3/sing-box-1.14.3-darwin-arm64.tar.gz"
+sha256 = "0360ce634a04c26a6b4fd957517987bb4f6c8950f63435ce3c5af2fcae5860c5"
 archive = "tar.gz"
 member = "/sing-box"
 
 [target.x86_64-pc-windows-msvc]
-url = "https://github.com/SagerNet/sing-box/releases/download/v1.13.21/sing-box-1.13.21-windows-amd64.zip"
-sha256 = "a03291793d3a3c6e266447a58140657ac099ff278abf3b8ff678932356a62ced"
+url = "https://github.com/SagerNet/sing-box/releases/download/v1.14.3/sing-box-1.14.3-windows-amd64.zip"
+sha256 = "d8b86ef58936dba9230ec6a57ffa4243933f3c14ef4809828b6c553440ed1518"
 archive = "zip"
 member = "/sing-box.exe"

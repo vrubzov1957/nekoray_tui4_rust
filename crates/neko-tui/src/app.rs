@@ -2279,7 +2279,12 @@ fn perform_action(
             if dns_toggle_disables(state) {
                 request_plane(client, rt, state, pending, PlaneIntent::DnsDisable);
             } else {
-                request_plane(client, rt, state, pending, PlaneIntent::DnsEnable);
+                // Enabling is gated: the system resolver is pointed at a local container, and the
+                // write is the one effect this product cannot undo after an unexpected exit. The
+                // transaction itself is unchanged — it still canaries before the write and restores
+                // on any failure — but the user confirms the preconditions and that consequence
+                // first. Disabling needs no gate: it only puts the machine back.
+                state.modal = Some(ModalState::DnsEnableConfirm);
             }
         }
         // Gated with the `Action` variants they handle and the client methods they call
@@ -3642,6 +3647,14 @@ fn handle_modal_key(
             state.set_flash("runtime reset · every plane stopped".into());
             return Ok(true);
         }
+        ModalState::DnsEnableConfirm if submit || key.code == KeyCode::Enter => {
+            // Confirmed. This is deliberately the same call the key made directly before the gate
+            // existed: the modal adds an acknowledgement, not a second transaction path. Cancelling
+            // (Esc, handled above) leaves the machine exactly as it was — nothing was touched when
+            // the modal was raised.
+            request_plane(client, rt, state, pending, PlaneIntent::DnsEnable);
+            return Ok(true);
+        }
         ModalState::QuitRuntime if submit || key.code == KeyCode::Enter => {
             let runtime = rt.block_on(client.stop_runtime())?;
             state.replace_runtime(runtime);
@@ -4238,7 +4251,7 @@ fn apply_backend_event(
             // The resolver's own report, pushed rather than polled, for the same reason as the
             // engine's above: the guard rolls the system resolver back on its own when Docker stops
             // or the canary starts failing, and a TUI that only learned of a change it had itself
-            // caused would keep painting a lilac `DoT/DoH` button over a machine whose names had already
+            // caused would keep painting a lilac `DoH` button over a machine whose names had already
             // gone back to the provider. Every value the button paints comes from here.
             state.set_dns(snapshot);
             UiInvalidation::Full
