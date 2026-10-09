@@ -5,7 +5,7 @@ use crate::{
     theme, traffic,
 };
 #[cfg(feature = "warp")]
-use neko_domain::warp::WarpTunnelKind;
+use neko_domain::WarpTunnelKind;
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Margin},
@@ -782,6 +782,7 @@ mod tests {
             traffic_down_total: 0,
             last_update_at_ms: None,
             last_error: None,
+            warp_label: false,
         }];
         state.catalog.summaries = vec![
             summary(primary, group, "edge.example.com", "PL", Some("Warsaw")),
@@ -1106,6 +1107,7 @@ mod tests {
             traffic_down_total: 0,
             last_update_at_ms: None,
             last_error: None,
+            warp_label: false,
         }];
         state.status.current_group_id = state.groups.first().map(|group| group.id);
         state
@@ -1166,6 +1168,7 @@ mod tests {
             traffic_down_total: 0,
             last_update_at_ms: None,
             last_error: None,
+            warp_label: false,
         }
     }
 
@@ -1184,6 +1187,7 @@ mod tests {
             traffic_down_total: 0,
             last_update_at_ms: None,
             last_error: None,
+            warp_label: false,
         }
     }
 
@@ -1249,13 +1253,19 @@ mod tests {
         assert!(rows[1].starts_with('>'), "{}", rows[1]);
     }
 
-    /// `G` lists the same numbered walk the bar and `[`/`]` use (`ADR-0114`): Zapret, WARP,
-    /// Default, then the remaining sorted groups. With the tier off, only Zapret disappears and the
-    /// WARP numerator and denominator both move back by one.
+    /// `G` lists the same numbered walk the bar and `[`/`]` use (`ADR-0114`): Zapret, the WARP
+    /// group, Default, then the remaining sorted groups. With the tier off, only Zapret disappears
+    /// and the WARP numerator and denominator both move back by one.
+    ///
+    /// The WARP row is **labelled**, not named (`ADR-0117`): it is still called `WARP` here because
+    /// the assertion reads better that way, but the pin comes from the label — a fixture that set
+    /// only the name would now fail, which is exactly the identity change this iteration made.
     #[test]
     fn the_group_modal_numbers_zapret_warp_and_default_as_one_walk() {
         let mut state = armed(with_group());
-        state.groups = vec![named("Sub", 0), named("Default", 0), named("WARP", 3)];
+        let mut warp = named("WARP", 3);
+        warp.warp_label = true;
+        state.groups = vec![named("Sub", 0), named("Default", 0), warp];
         state.group_sort = crate::state::GroupSort::NameAsc;
         let rows = group_manager_rows(&state, 0);
         assert!(rows[0].contains("1. Zapret"), "{}", rows[0]);

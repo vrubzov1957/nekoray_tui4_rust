@@ -15,7 +15,8 @@ use crate::{
 // `use`-tree item is not accepted by rustc — the whole statement has to carry the `cfg` (`ADR-0084`).
 #[cfg(feature = "warp")]
 use crate::wire::{
-    WARP_PROFILES_PATH, WARP_SETUP_PATH, WARP_STATUS_PATH, WarpProfileAddRequest, WarpSetupRequest,
+    WARP_ACQUIRE_PATH, WARP_FORGET_PATH, WARP_SETUP_PATH, WARP_STATUS_PATH, WarpProfileAddRequest,
+    WarpSetupRequest,
 };
 use axum::{
     Json, Router,
@@ -165,21 +166,21 @@ impl ApiServer {
             .route(ZAPRET_TEST_PATH, post(zapret_test))
             .route("/v1/events", get(events))
             .layer(DefaultBodyLimit::max(1024 * 1024));
-        // WARP (handbook §13.5). Appended as one `cfg`-gated statement rather than eight `cfg`-gated
+        // WARP (`ADR-0117`). Appended as one `cfg`-gated statement rather than several `cfg`-gated
         // chain links, because an attribute on a method-call expression is not something rustc
         // accepts — the `cfg` has to sit on a statement (`ADR-0084`). Route order carries no meaning
         // in axum, so appending here is the same router as registering them in place.
+        //
+        // Three routes and no more. A WARP node is an ordinary server row, so reading it, connecting
+        // it, testing it and deleting it are `/v1/servers` and `/v1/runtime` operations that already
+        // exist; what is left here is the part that is genuinely WARP's — what the machine can
+        // acquire, registering a device, and adding or importing one node.
         #[cfg(feature = "warp")]
         let normal = normal
             .route(WARP_STATUS_PATH, get(warp_status))
             .route(WARP_SETUP_PATH, post(warp_setup))
-            // The catalogue surface, trimmed by `ADR-0117`: reads and the two add arms remain; the
-            // operation routes (up/down/toggle/test/doctor/forget/ensure/use/remove) died with the
-            // catalogue flow they drove - nodes are ordinary rows, driven by the ordinary APIs.
-            .route(
-                WARP_PROFILES_PATH,
-                get(warp_profiles).post(warp_profile_add),
-            );
+            .route(WARP_ACQUIRE_PATH, post(warp_acquire))
+            .route(WARP_FORGET_PATH, post(warp_forget));
         let import = Router::new()
             .route("/v1/import/preview", post(import_preview))
             .route("/v1/import/apply", post(import_apply))
@@ -519,21 +520,25 @@ async fn dns_doctor(State(s): State<ApiState>) -> Json<neko_control::DnsDoctor> 
     Json(s.app.dns_doctor().await)
 }
 
-// ── WARP (handbook §13.5) ────────────────────────────────────────────────────────────────────────
+// ── WARP (`ADR-0117`) ────────────────────────────────────────────────────────────────────────────
 //
-// The setup handler is the one that reads a body, and it is where the TOS gate lives: the service
-// always registers with the terms accepted, so the **only** place an unaccepted `setup` can be
-// stopped is here, before the service is called. `warp status`, `up`, `down`, `toggle`, `test`,
-// `doctor` and `forget` answer snapshots that cannot carry a secret (rule §22.11).
+// Four handlers, and none of them can carry a secret: the status is four booleans and a count, and
+// the acquire replies name a device and a row. The credentials the acquire produced are inside the
+// row's `spec_json`, where they never reach a response (rule §22.11).
+//
+// The setup and generate handlers are where the TOS gate lives: the acquire surface always registers
+// with the terms accepted, so the **only** place an unaccepted registration can be stopped is here,
+// before anything leaves the machine.
 //
 // Each handler carries its own `cfg` (`ADR-0084`): the router that names them is gated, the wire
 // names they read are gated, and a handler left behind would be a `dead_code` warning in the very
 // configuration the feature exists to produce.
 
 #[cfg(feature = "warp")]
-async fn warp_status(State(s): State<ApiState>) -> Json<neko_domain::warp::WarpSnapshot> {
-    Json(s.app.warp_status())
+async fn warp_status(State(s): State<ApiState>) -> Result<Json<neko_control::WarpStatus>, ApiErr> {
+    Ok(Json(s.app.warp_status().await?))
 }
+
 #[cfg(feature = "warp")]
 async fn warp_setup(
     State(s): State<ApiState>,
@@ -551,34 +556,19 @@ async fn warp_setup(
     Ok(Json(s.app.warp_setup(v.via.as_deref()).await?))
 }
 
-/// `POST /v1/warp/ensure` — the row a profile publishes as (`ADR-0112`).
+/// `POST /v1/warp/acquire` — add one node, generated or imported (`ADR-0117`).
 ///
-/// The one route the pivot adds. `all` is the modal's case (a group with every node in it);
-/// otherwise one profile, named or active.
-
+/// The two arms differ in one thing that matters: `Generate` contacts Cloudflare, `Import` reads a
+/// local file and never leaves the host. The TOS gate is **not** duplicated here — it lives in
+/// [`neko_control::AppService::warp_profile_add_generated`], which both this handler and the embedded
+/// client go through. A second copy of the rule at this layer would be a second thing to keep in
+/// step, and the one that drifted would be the one that let a request out; so the flag is carried,
+/// not re-judged. The import arm needs no consent at all: it registers nothing with Cloudflare.
 #[cfg(feature = "warp")]
-async fn warp_profiles(
-    State(s): State<ApiState>,
-) -> Result<Json<Vec<neko_domain::warp::WarpProfileSummary>>, ApiErr> {
-    Ok(Json(s.app.warp_profile_list().await?))
-}
-
-/// `POST /v1/warp/profiles` — the TOS gate lives here for the same reason it lives in `warp_setup`.
-///
-/// The service always registers with the terms accepted, so this is the only place an unaccepted add
-/// can be stopped **before anything leaves the machine**. The two arms then differ in one thing that
-/// matters: `Generate` contacts Cloudflare, `Import` reads a local file and never leaves the host.
-#[cfg(feature = "warp")]
-async fn warp_profile_add(
+async fn warp_acquire(
     State(s): State<ApiState>,
     Json(v): Json<WarpProfileAddRequest>,
 ) -> Result<Json<neko_control::WarpProfileAdded>, ApiErr> {
-    // No consent check here: the gate is [`neko_control::AppService::warp_profile_add_generated`],
-    // which both this handler and the embedded client go through. A second copy of the rule at this
-    // layer would be a second thing to keep in step, and the one that drifted would be the one that
-    // let a request out — so the flag is carried, not re-judged.
-    //
-    // The import arm needs no consent at all: it registers nothing with Cloudflare.
     match v {
         WarpProfileAddRequest::Generate {
             transport,
@@ -595,6 +585,16 @@ async fn warp_profile_add(
                 .await?,
         )),
     }
+}
+
+/// `POST /v1/warp/forget` — drop the labelled group, its nodes, and the previous model's files.
+///
+/// The one destructive WARP operation, and it is deliberately all-or-nothing: the group **is** the
+/// WARP surface (`ADR-0117`), so forgetting the material means forgetting the group. Removing one
+/// node is the ordinary `DELETE /v1/servers/{id}`.
+#[cfg(feature = "warp")]
+async fn warp_forget(State(s): State<ApiState>) -> Result<Json<usize>, ApiErr> {
+    Ok(Json(s.app.warp_forget().await?))
 }
 
 async fn runtime_flows(

@@ -50,8 +50,10 @@ pub mod wgconf;
 pub mod xray_wg;
 
 pub use account::{AccountStore, WarpAccount};
-pub use decoy::{DecoyPart, NoiseEntry, WarpDecoy};
-pub use engine::{LOG_NAME, RunningWarp, WarpRuntimePaths, sweep_all, sweep_orphans};
+pub use decoy::{DecoyPart, NoiseEntry, WarpDecoy, noise_entries};
+pub use engine::{
+    LOG_NAME, RunningWarp, WarpRuntimePaths, ephemeral_loopback_port, sweep_all, sweep_orphans,
+};
 pub use probe::{parse_trace, probe};
 pub use profile::{
     MASQUE_DIAL_PORT, WarpAttempt, WarpSecrets, WireGuardMaterial, attempts_for, dial_endpoint,

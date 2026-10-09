@@ -29,7 +29,9 @@ pub use groups::user_groups;
 // out cannot be reached by path either, which is the point: an interface that still has a
 // `neko_control::warp` to import would be an interface that still offers WARP.
 #[cfg(feature = "warp")]
-pub use warp::{WarpDoctor, WarpEngineHandle, WarpProfileAdded, WarpService, WarpSetup};
+pub use warp::{
+    WarpAcquire, WarpEngineHandle, WarpProfileAdded, WarpSetup, WarpStatus, secrets_from_spec,
+};
 
 // The runtime facts the interface has to be able to state for itself. A TUN that captures the
 // container's traffic makes an exit a tunnel path rather than a strategy path, and the surface that

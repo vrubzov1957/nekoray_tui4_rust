@@ -21,11 +21,16 @@ use neko_domain::{
     GroupId, GroupKind, GroupSummary, ImportWarning, InfoSnapshot, InstanceId, OperationId,
     OperationKind, OperationSnapshot, Profile, ProfileId, ProfileMode, PublicError, RuleAction,
     RuntimeCompatibility, RuntimeConnection, RuntimeFlowSummary, RuntimeSlot, RuntimeSnapshot,
-    RuntimeStatus, ServerDetails, ServerId, ServerPatch, ServerSpec, ServiceAction,
-    ServiceSnapshot, SourceKind, SourceMeta, SplitRule, StatusSnapshot, SystemProxySnapshot,
-    SystemProxyStatus, TestOrder, TestProgressSummary, TestStatus, TrafficPoint, TrafficScope,
-    ZapretEngineSnapshot, ZapretStrategyId, ZapretStrategySummary,
+    RuntimeStatus, ServerDetails, ServerId, ServerPatch, ServiceAction, ServiceSnapshot,
+    SourceKind, SourceMeta, SplitRule, StatusSnapshot, SystemProxySnapshot, SystemProxyStatus,
+    TestOrder, TestProgressSummary, TestStatus, TrafficPoint, TrafficScope, ZapretEngineSnapshot,
+    ZapretStrategyId, ZapretStrategySummary,
 };
+// `ServerSpec` is named by `ensure_sidecar_for`'s signature and nowhere else, so a build without the
+// feature has nothing to import (`ADR-0084`). Gated here rather than written as a fully-qualified
+// path at the one use: the path would be the only place in this file naming the type twice.
+#[cfg(feature = "warp")]
+use neko_domain::ServerSpec;
 use neko_import::{preview_text, source::SourceLimits};
 use neko_platform::{AppConfig, AppPaths, NativeSystemProxy, ProxySnapshot, SystemProxyBackend};
 use neko_runtime::{RuntimeHandle, ServerTestMode, ports};
@@ -37,14 +42,9 @@ use neko_store::{DbHandle, StoredServer, SystemProxyPersistedState};
 // is `cfg`-gated, so this block, the `Inner` field that owns the actor, and the two `impl` blocks at
 // the bottom of this file come and go together.
 #[cfg(feature = "warp")]
-use crate::warp::{
-    BoxFuture as WarpBoxFuture, PrimarySwitch, WarpDoctor, WarpEngineContext, WarpEngineHandle,
-    WarpEnsured, WarpProfileAdded, WarpService, WarpSetup,
-};
+use crate::warp::{WarpAcquire, WarpEngineContext, WarpEngineHandle, WarpProfileAdded, WarpSetup};
 #[cfg(feature = "warp")]
-use neko_domain::warp::{WarpProbeReport, WarpProfileSummary, WarpSnapshot, WarpTunnelKind};
-#[cfg(feature = "warp")]
-use neko_runtime::warp::account::AccountStore;
+use neko_domain::WarpTunnelKind;
 #[cfg(feature = "warp")]
 use neko_runtime::warp::resolver::UsqueResolver;
 use sha2::{Digest, Sha256};
@@ -181,9 +181,9 @@ struct Inner {
     db: DbHandle,
     catalog: CatalogHandle,
     runtime: RuntimeHandle,
-    /// The WARP sidecar's owner (handbook §12.1). One per process, spawned in [`AppService::new`]:
-    /// an actor built per call would be two actors on one port. It is a handle, not the service —
-    /// [`WarpService`] is built per call the way every other service here is.
+    /// The WARP sidecar's owner. One per process, spawned in [`AppService::new`]: an actor built per
+    /// call would be two actors on one runtime directory. It is a handle, not the service —
+    /// [`WarpAcquire`] is built per call the way every other service here is.
     ///
     /// Gated with the subsystem it owns (`ADR-0084`). Note the asymmetry with [`Inner::cfg`]'s
     /// `warp_resolver`: that one is a *fact the binary resolved*, this one is the *process*.
@@ -221,12 +221,7 @@ impl AppService {
         // `usque` at all.
         #[cfg(feature = "warp")]
         let warp = WarpEngineHandle::spawn(WarpEngineContext {
-            accounts: AccountStore::new(cfg.paths.warp_account_file()),
-            profiles: neko_runtime::warp::ProfileStore::new(cfg.paths.warp_profiles_dir()),
             paths: cfg.paths.clone(),
-            port: neko_domain::ports::warp_port(cfg.app_config.socks_port),
-            db: db.clone(),
-            runtime: Some(runtime.clone()),
             resolver: cfg.warp_resolver.clone(),
             xray: cfg.warp_xray_resolver.clone(),
             cfg: cfg.app_config.clone(),
@@ -250,8 +245,6 @@ impl AppService {
         // lost between process spawn and the TUI event subscription.
         this.spawn_runtime_log_bridge();
         this.spawn_runtime_journal_bridge();
-        #[cfg(feature = "warp")]
-        this.spawn_warp_event_bridge();
         if let Some(group) = this.inner.db.current_group().await? {
             this.reload_catalog(group, CatalogReason::GroupSwitch)
                 .await?;
@@ -278,10 +271,10 @@ impl AppService {
                         .await;
         }
         // The iteration-39 fold (`ADR-0117`): an old installation's profiles become self-contained
-        // nodes before anything else reads the WARP subsystem. Idempotent; failure defers to the
-        // next start rather than blocking startup.
+        // nodes before anything else reads the WARP group. Idempotent; failure defers to the next
+        // start rather than blocking startup.
         #[cfg(feature = "warp")]
-        match this.warp_service().fold_profiles().await {
+        match this.warp_acquire().fold().await {
             Ok(0) => {}
             Ok(count) => {
                 this.inner
@@ -2225,6 +2218,11 @@ impl AppService {
             })
             .await;
         self.inner.events.log("info", "runtime stopped").await;
+        // Nothing is in the plan any more, so nothing needs a sidecar (`ADR-0118`). This is the other
+        // half of the per-node lifecycle, and it is what makes `stop` mean "no WARP process is left
+        // running" rather than "the plan is gone but its tunnels are still up".
+        #[cfg(feature = "warp")]
+        self.retain_warp_sidecars(&[]).await;
         Ok(snapshot)
     }
 
@@ -2396,6 +2394,11 @@ impl AppService {
                     .emit(Event::OperationFinished { snapshot: finished })
                     .await;
             }
+            // A sweep over a group can start one sidecar per WARP row. They were needed for the
+            // measurement and for nothing else, so they go now (`ADR-0118`) — and the plan's own
+            // nodes are kept, because `keep` names them.
+            #[cfg(feature = "warp")]
+            this.retain_warp_sidecars(&this.plan_sidecar_keys()).await;
         });
         Ok(snapshot)
     }
@@ -2435,11 +2438,10 @@ impl AppService {
         self.patch_latency_result(row.id, TestStatus::Running, None)
             .await;
         // The node's sidecar has to be running before the plan that measures it can dial it
-        // (`ADR-0113`). This is the prerequisite the second pass was missing on the test paths, and
-        // its absence is exactly what the maintainer saw: a latency of 1 ms against loopback and a
-        // speed test that could never pass, because the SOCKS port had nothing behind it.
+        // (`ADR-0117`). Keyed by the row's id, the same key `load_runtime_specs` uses, so a node that
+        // is both connected and being measured shares one process instead of starting a second one.
         #[cfg(feature = "warp")]
-        let warp_port = match self.ensure_sidecar_for(None, &stored.spec).await {
+        let warp_port = match self.ensure_sidecar_for(Some(row.id), &stored.spec).await {
             Ok(port) => port,
             Err(error) => {
                 self.inner
@@ -2964,11 +2966,11 @@ impl AppService {
         }
         self.patch_speed_result(server_id, TestStatus::Running, None, None, None, None, None)
             .await?;
-        // The same prerequisite as the latency path's, for the same reason and with the same history:
-        // a speed test against a WARP node measures the **tunnel**, so the sidecar has to be up before
-        // the measuring plan is compiled (`ADR-0113`).
+        // The same prerequisite as the latency path's, for the same reason: a speed test against a
+        // WARP node measures the **tunnel**, so the sidecar has to be up before the measuring plan is
+        // compiled (`ADR-0117`), and keyed by the row's id so it is the same process a connect uses.
         #[cfg(feature = "warp")]
-        let warp_port = match self.ensure_sidecar_for(None, &stored.spec).await {
+        let warp_port = match self.ensure_sidecar_for(Some(server_id), &stored.spec).await {
             Ok(port) => port,
             Err(error) => {
                 self.inner
@@ -3048,6 +3050,10 @@ impl AppService {
             result.geo_city,
         )
         .await?;
+        // The sidecar this measurement needed goes with it (`ADR-0118`), unless the node is in the
+        // plan — in which case `keep` names it and the connect's own tunnel survives the test.
+        #[cfg(feature = "warp")]
+        self.retain_warp_sidecars(&self.plan_sidecar_keys()).await;
         Ok(Some(result_status))
     }
 
@@ -3427,6 +3433,13 @@ impl AppService {
             // A WARP node is a SOCKS dial to its own sidecar from the plan's point of view
             // (`ADR-0117`): the sidecar is started first, and the plan receives the **bridged**
             // loopback spec - the compiler itself refuses an unbridged `WGx`/`Mu`.
+            //
+            // `cfg`-paired rather than an `if` (`ADR-0084`): with the feature off there is no
+            // `ensure_sidecar_for` and no `WGx`/`Mu` a build could carry, so the honest statement is
+            // "the spec goes to the plan unchanged" rather than a branch that cannot be taken. An
+            // attribute on an `if`/`else` alternative is not something rustc accepts, which is why
+            // this is two `let`s rather than one expression.
+            #[cfg(feature = "warp")]
             let spec = match self
                 .ensure_sidecar_for(Some(connection.server_id), &stored.spec)
                 .await?
@@ -3434,8 +3447,23 @@ impl AppService {
                 Some(port) => neko_runtime::synthetic_socks_spec(&stored.spec, port),
                 None => stored.spec,
             };
+            #[cfg(not(feature = "warp"))]
+            let spec = stored.spec;
             specs.insert(connection.server_id, spec);
         }
+        // Every sidecar outside this plan is released (`ADR-0118`). This is where a node's process
+        // stops being needed: the user connected something else, dropped a connection, or ran a test
+        // that started one of its own. Doing it here rather than per-operation is what makes the
+        // lifetime a property of the **plan** — the one thing that knows what is still in use.
+        #[cfg(feature = "warp")]
+        self.retain_warp_sidecars(
+            &desired
+                .connections
+                .iter()
+                .map(|connection| connection.server_id.to_string())
+                .collect::<Vec<_>>(),
+        )
+        .await;
         Ok(specs)
     }
 
@@ -3754,29 +3782,6 @@ impl AppService {
                 if rx.changed().await.is_err() {
                     break;
                 }
-            }
-        });
-    }
-
-    /// Push every published WARP snapshot into the event hub (handbook §12.2).
-    ///
-    /// Best-effort by design: a dropped event is compensated by `GET /v1/warp` (W-4), which reads the
-    /// same `watch` channel. The alternative — a broadcast with a backlog — would let a stalled
-    /// interface grow an unbounded queue of snapshots nobody asked for.
-    ///
-    /// Gated because both ends are: the `warp` handle it subscribes to, and the
-    /// [`Event::WarpStateChanged`] it emits (`ADR-0084`).
-    #[cfg(feature = "warp")]
-    fn spawn_warp_event_bridge(&self) {
-        let mut rx = self.inner.warp.subscribe();
-        let this = self.clone();
-        tokio::spawn(async move {
-            while rx.changed().await.is_ok() {
-                let snapshot = rx.borrow_and_update().clone();
-                this.inner
-                    .events
-                    .emit(Event::WarpStateChanged { snapshot })
-                    .await;
             }
         });
     }
@@ -4275,70 +4280,53 @@ impl AppService {
     }
 }
 
-/// The WARP surface — handbook §11.1, §11.2 and §13.5.
+/// The WARP surface: the acquire path, and the sidecar prerequisite.
 ///
-/// Every method builds a [`WarpService`] over the same handles the rest of `AppService` uses. The
-/// actor that owns the process is **not** rebuilt: [`WarpEngineHandle`] lives in [`Inner`] for the
-/// life of the process (`ADR-0080` decision 2), and the service is a thin set of operations over it.
+/// Two things live here, and between them they are the whole of what the control layer knows about
+/// WARP (`ADR-0117`): the **acquire** operations the `a` modal, the CLI and the API call, and the
+/// single hook that makes a `WGx`/`Mu` node connectable. Everything else — connect, test, delete,
+/// reorder, pin — is the ordinary server path, because a WARP node **is** an ordinary server.
 ///
-/// The eight methods below are the product's WARP vocabulary — the ones the CLI, the API (W-4) and
-/// the `W` window will call. None of them reaches past this boundary: the row is written by
-/// `neko_store::warp::ensure_row`, the account by the actor's store, and Primary by the two public
-/// methods behind [`PrimarySwitch`] (rule §22.14).
-///
-/// The whole block is behind the `warp` feature (`ADR-0084`), which is why the attribute sits on the
-/// `impl` rather than on each method: there is no build in which some of these eight exist and others
-/// do not, and a `warp_status` that answered "unavailable" would be a ninth state the interface has to
-/// render for a subsystem that is not in the binary.
+/// The block is behind the `warp` feature (`ADR-0084`), which is why the attribute sits on the `impl`
+/// rather than on each method: there is no build in which some of these exist and others do not.
 #[cfg(feature = "warp")]
 impl AppService {
-    /// Build the WARP service over this instance's handles.
+    /// Build the acquire surface over this instance's handles.
+    ///
+    /// The actor that owns the sidecars is **not** rebuilt: [`WarpEngineHandle`] lives in [`Inner`]
+    /// for the life of the process (`ADR-0080` decision 2), and this is a thin set of file-and-database
+    /// operations beside it.
     #[must_use]
-    fn warp_service(&self) -> WarpService {
-        WarpService::new(
+    fn warp_acquire(&self) -> WarpAcquire {
+        WarpAcquire::new(
             self.inner.cfg.paths.clone(),
             self.inner.db.clone(),
-            Arc::new(self.inner.warp.clone()),
-            Some(self.inner.warp.clone()),
-            &self.inner.cfg.app_config,
+            self.inner.cfg.warp_resolver.clone(),
+            self.inner.cfg.warp_xray_resolver.clone(),
+            self.inner.cfg.app_config.clone(),
         )
-    }
-
-    /// The WARP subsystem's state, as the interface reports it.
-    ///
-    /// Never fails: the header reads it on every frame, and a status line that can fail is a status
-    /// line every caller has to handle. A snapshot the engine cannot compose reads as `Absent` with
-    /// the reason in the message.
-    #[must_use]
-    pub fn warp_status(&self) -> WarpSnapshot {
-        self.warp_service().status()
     }
 
     /// Bring the sidecar a **node** is built by up, if it is built by one.
     ///
-    /// The pivot's **transparent prerequisite** (`ADR-0112`/`ADR-0113`, handbook §7.3): a `WGx`/`Mu`
-    /// node's peer is a local sidecar this product owns, so reaching that node means making sure the
-    /// sidecar is running. Doing it here rather than in the interface is what lets the WARP group be an
-    /// ordinary group: `Enter`, `+`, `shift+<n>` and `l`/`s` need no WARP branch anywhere, because the
-    /// only thing they call is this, `connect_primary` or `toggle_aux`.
+    /// The pivot's **transparent prerequisite** (`ADR-0117`): a `WGx`/`Mu` node's peer is a local
+    /// sidecar this product owns, so reaching that node means making sure the sidecar is running.
+    /// Doing it here rather than in the interface is what lets the WARP group be an ordinary group:
+    /// `Enter`, `+`, `shift+<n>` and `l`/`s` need no WARP branch anywhere, because the only thing they
+    /// call is this, `connect_primary` or `toggle_aux`.
     ///
-    /// # It takes a **spec**, not a row id, and that is the fix of the third pass
+    /// It takes a **spec**, not a row id, because the spec is the authoritative statement of "this
+    /// node is built by that sidecar": it is written when the row is created, it survives the row not
+    /// having been read yet, and it is what every data path already has in hand.
     ///
-    /// The second pass resolved the profile from the `warp_profiles.server_id` column and was called
-    /// only from the two connect paths — so the testers dialled a loopback SOCKS port with nothing
-    /// behind it and measured a closed socket (the maintainer's "speed tests do not work because the
-    /// tunnel does not work and is not tested"). The spec is the authoritative statement of "this node
-    /// is built by that profile": it is written when the row is created, it survives the column not
-    /// having been written yet, and it is what every data path already has in hand.
-    ///
-    /// A no-op for every ordinary row: `ServerSpec::warp_node` answers `None` and nothing is read,
-    /// started or waited for. That is the whole cost of the hook on a VLESS connect.
+    /// A no-op for every ordinary row: `secrets_from_spec` answers `None` and nothing is read, started
+    /// or waited for. That is the whole cost of the hook on a VLESS connect.
     ///
     /// # Errors
     ///
-    /// Whatever [`WarpService::ensure`] and [`WarpEngineHandle::up`] report — including
-    /// [`ErrorCode::WarpEngineUnavailable`] when the profile's engine is not installed, which is the
-    /// answer a connect to a `WGx`/`Mu` node on a machine without `xray` or `usque` should give.
+    /// Whatever the actor reports — including [`ErrorCode::WarpEngineUnavailable`] when the node's
+    /// engine is not installed, which is the answer a connect to a `WGx`/`Mu` node on a machine
+    /// without `xray` or `usque` should give.
     #[cfg(feature = "warp")]
     async fn ensure_sidecar_for(
         &self,
@@ -4348,17 +4336,18 @@ impl AppService {
         let Some(secrets) = crate::warp::secrets_from_spec(spec) else {
             return Ok(None);
         };
-        // The key is the node's id when the caller has one and the tunnel's address otherwise:
-        // both are 1:1 with "which node this sidecar is for", and the actor is idempotent per key.
+        // The key is the node's id when the caller has one and the tunnel's address otherwise: both
+        // are 1:1 with "which node this sidecar is for", and the actor is idempotent per key.
         let key = server_id
             .map(|id| id.to_string())
             .unwrap_or_else(|| format!("spec:{}:{}", spec.endpoint().host, spec.endpoint().port));
-        // Interim port: the context's WARP port. One live sidecar at a time; the per-node AUX
-        // allocation lands with the label phase (working doc §1, C).
-        let port = neko_domain::ports::warp_port(self.inner.cfg.app_config.socks_port);
-        self.inner
+        // The **port comes back** (`ADR-0118`): a node's sidecar listens on an OS-chosen loopback
+        // port, so there is nothing to pass down and nothing to collide on. A node that is already up
+        // answers with the port it is already listening on.
+        let port = self
+            .inner
             .warp
-            .up_spec(&key, port, secrets)
+            .up_spec(&key, secrets)
             .await
             .map_err(|error| {
                 error.detail(format!(
@@ -4389,188 +4378,126 @@ impl AppService {
             .map(|_| ())
     }
 
-    /// Register a device and write `account.json` (handbook §11.2 `setup`).
-    ///
-    /// # Errors
-    ///
-    /// [`ErrorCode::WarpTosRequired`] when the terms were not accepted — **before any request leaves
-    /// the machine**; [`ErrorCode::Conflict`] when an account already exists; whatever the
-    /// registration reports otherwise.
-    pub async fn warp_setup(&self, via: Option<&str>) -> Result<WarpSetup, PublicError> {
-        self.warp_service().setup(via).await
+    /// The node ids the **current** plan carries, in the spelling the sidecar registry uses.
+    #[cfg(feature = "warp")]
+    fn plan_sidecar_keys(&self) -> Vec<String> {
+        self.inner
+            .runtime
+            .snapshot()
+            .desired
+            .map_or_else(Vec::new, |desired| {
+                desired
+                    .connections
+                    .iter()
+                    .map(|connection| connection.server_id.to_string())
+                    .collect()
+            })
     }
 
-    /// Bring one profile's tunnel up, creating its row first (handbook §11.2 `up`).
+    /// Stop every WARP sidecar the plan is **not** using (`ADR-0118`).
     ///
-    /// `profile` is `None` for the active profile, which is what the CLI's bare `warp up` means.
+    /// The lifecycle half of the ephemeral-port model: a sidecar exists for a node the plan carries
+    /// (or a node a test is measuring right now) and nothing else. Called after every plan apply and
+    /// after every test operation, so a latency sweep over twenty rows cannot leave twenty processes
+    /// behind — which is what a one-shot `retain` at start-up could never fix.
     ///
-    /// # Errors
-    ///
-    /// [`ErrorCode::WarpNotRegistered`], [`ErrorCode::WarpTosRequired`] and
-    /// [`ErrorCode::WarpEngineUnavailable`] in that order, each before anything is created; plus
-    /// [`ErrorCode::WarpUnreachable`] when no variant tunnelled, [`ErrorCode::PortBusy`] when the
-    /// profile's computed port is taken, [`ErrorCode::ConnectionLimit`] when every WARP slot is used,
-    /// and [`ErrorCode::RuntimeOwnedElsewhere`] when another runtime owns the sidecar.
-    pub async fn warp_up(
-        &self,
-        profile: Option<&str>,
-        variant: Option<&str>,
-    ) -> Result<WarpSnapshot, PublicError> {
-        self.warp_service().up(profile, variant).await
+    /// Best-effort: a sidecar that refuses to stop is logged, not raised. It holds no port anybody
+    /// else can want (the ports are OS-chosen), so the honest answer is a warning rather than a failed
+    /// connect.
+    #[cfg(feature = "warp")]
+    async fn retain_warp_sidecars(&self, keep: &[String]) {
+        if let Err(error) = self.inner.warp.retain(keep.to_vec()).await {
+            self.inner
+                .events
+                .log(
+                    "debug",
+                    format!(
+                        "a WARP sidecar outside the plan did not stop: {}",
+                        error.message
+                    ),
+                )
+                .await;
+        }
     }
 
-    /// Bring one profile's `servers` row to its contract, and answer it (`ADR-0112`).
+    /// Re-read the labelled group's catalogue after a row write, and tell the interface.
     ///
-    /// The pivot's own operation: a WARP profile is an ordinary node, and this is what gives it an
-    /// ordinary row in an ordinary group. Idempotent, so it is safe on every connect.
+    /// `add_generated`/`add_import` write a `servers` row straight through `neko-store`, and what the
+    /// interface reads is the service's **catalogue cache** — a cache [`Self::catalog`] only refills
+    /// when the *active* group changes or when a mutating operation asks for it. A row write from the
+    /// `a` modal is neither. So the node the modal had just created stayed out of the table until the
+    /// user switched groups and back.
     ///
-    /// # Errors
-    ///
-    /// [`ErrorCode::WarpNotRegistered`] when the machine has no profile,
-    /// [`ErrorCode::WarpProfileNotFound`] for an id that is not in the catalogue, and
-    /// [`ErrorCode::ConnectionLimit`] when all sixteen slots are taken.
-    pub async fn warp_ensure(&self, profile: Option<&str>) -> Result<WarpEnsured, PublicError> {
-        let ensured = self.warp_service().ensure(profile).await?;
-        self.reload_warp_group().await;
-        Ok(ensured)
-    }
-
-    /// Ensure the row of every profile, and answer how many now have one (`ADR-0112`).
-    ///
-    /// # Errors
-    ///
-    /// Whatever the first failing profile reports.
-    pub async fn warp_ensure_rows(&self) -> Result<usize, PublicError> {
-        let ensured = self.warp_service().ensure_rows().await?;
-        self.reload_warp_group().await;
-        Ok(ensured)
-    }
-
-    /// Re-read the `WARP` group's catalogue after a row write, and tell the interface.
-    ///
-    /// # Why this is here and not in `WarpService`
-    ///
-    /// `ensure` writes a `servers` row straight through `neko-store`, and what the interface reads is
-    /// the service's **catalogue cache** — a cache [`Self::catalog`] only refills when the *active*
-    /// group changes or when a mutating operation asks for it. A WARP row write is neither. So the
-    /// node the `a` modal had just created stayed out of the table until the user switched groups and
-    /// back: `catalog(current)` saw `active_group == current`, answered the snapshot it already had,
-    /// and the group looked empty of the row the modal had just reported creating.
-    ///
-    /// Reloading here also emits [`neko_domain::Event::CatalogInvalidated`], which is the ordinary
-    /// way the interface learns a group's contents moved — so a remote client is told without another
+    /// Reloading here also emits [`neko_domain::Event::CatalogInvalidated`], which is the ordinary way
+    /// the interface learns a group's contents moved — so a remote client is told without another
     /// round trip, and an embedded one before the next frame.
     ///
-    /// # Why it is silent
-    ///
-    /// The row is written either way. Failing the `ensure` because a *cache* could not be refilled
-    /// would report a write that succeeded as one that did not, and the next group switch reads the
-    /// row regardless. Best-effort is the honest shape: the failure is invisible to the user and
-    /// harmless to the data.
+    /// Silent on failure: the row is written either way, and failing an acquire because a *cache*
+    /// could not be refilled would report a write that succeeded as one that did not.
     #[cfg(feature = "warp")]
     async fn reload_warp_group(&self) {
         let Ok(groups) = self.inner.db.list_groups().await else {
             return;
         };
-        let Some(group) = groups
-            .iter()
-            .find(|group| group.name == neko_domain::warp::WARP_GROUP_NAME)
-        else {
+        let Some(group) = groups.iter().find(|group| group.warp_label) else {
             return;
         };
         let _ = self.reload_catalog(group.id, CatalogReason::Mutation).await;
     }
 
-    /// Take the tunnel down, putting the Primary back first (handbook §11.2 `down`).
+    /// What this machine can acquire, and what it already has (`GET /v1/warp`).
     ///
     /// # Errors
     ///
-    /// [`ErrorCode::Conflict`] when the previous Primary could not be restored — **and the sidecar
-    /// keeps running**, which is the point (rule §22.16).
-    pub async fn warp_down(&self) -> Result<WarpSnapshot, PublicError> {
-        self.warp_service().down(self).await
+    /// Whatever the database reports. An engine that does not resolve is not an error — "xray is not
+    /// installed" is the answer the caller asked for.
+    pub async fn warp_status(&self) -> Result<crate::warp::WarpStatus, PublicError> {
+        self.warp_acquire().status().await
     }
 
-    /// The `w` key: on when the phase is not `Up`, off when it is (handbook §7.3).
+    /// Register a device and write it as an ordinary MASQUE node.
+    ///
+    /// The terms gate is the **caller's**: `POST /v1/warp/setup` refuses before this runs and the CLI
+    /// checks its own `--accept-tos`, so there is no flag to thread here. Registering a device accepts
+    /// Cloudflare's terms and the acceptance is the user's (handbook §11.4).
     ///
     /// # Errors
     ///
-    /// The union of [`Self::warp_up`] and [`Self::warp_down`].
-    pub async fn warp_toggle(&self) -> Result<WarpSnapshot, PublicError> {
-        self.warp_service().toggle(self).await
+    /// Whatever the registration or the row write reports.
+    pub async fn warp_setup(&self, via: Option<&str>) -> Result<WarpSetup, PublicError> {
+        let setup = self.warp_acquire().setup(via).await?;
+        self.reload_warp_group().await;
+        Ok(setup)
     }
 
-    /// Probe every variant of one profile and remember the best (handbook §11.2 `test`).
+    /// Register a fresh Cloudflare device and write it as a self-contained node (`ADR-0101`).
     ///
     /// # Errors
     ///
-    /// [`ErrorCode::WarpNotRegistered`], [`ErrorCode::WarpEngineUnavailable`] and the empty-table
-    /// [`ErrorCode::WarpUnreachable`], which says that nothing was tried.
-    pub async fn warp_test(
-        &self,
-        profile: Option<&str>,
-    ) -> Result<Vec<WarpProbeReport>, PublicError> {
-        self.warp_service().test(profile).await
-    }
-
-    /// What `nekotui doctor` says about WARP (handbook §15.3).
-    pub async fn warp_doctor(&self) -> WarpDoctor {
-        self.warp_service().doctor().await
-    }
-
-    /// Forget this machine's WARP device (handbook §11.2 `forget`).
-    ///
-    /// # Errors
-    ///
-    /// [`ErrorCode::Conflict`] when the Primary could not be restored, in which case **nothing** is
-    /// deleted and the sidecar keeps running.
-    pub async fn warp_forget(&self) -> Result<WarpSnapshot, PublicError> {
-        self.warp_service().forget(self).await
-    }
-
-    /// The profile catalogue, oldest first (`ADR-0100`).
-    ///
-    /// The interface's only read of the catalogue that is not the snapshot: `WarpSnapshot::profiles`
-    /// carries the same rows, but it is published on a transition, and a list that only moved when the
-    /// tunnel did would leave a freshly added profile invisible until something else happened.
-    ///
-    /// # Errors
-    ///
-    /// Whatever the database reports.
-    pub async fn warp_profile_list(&self) -> Result<Vec<WarpProfileSummary>, PublicError> {
-        self.warp_service().profile_list().await
-    }
-
-    /// Register a fresh Cloudflare device and add it to the catalogue (`ADR-0101`).
-    ///
-    /// # Errors
-    ///
-    /// [`ErrorCode::WarpTosRequired`] before any request, plus whatever the registration reports.
+    /// [`ErrorCode::WarpTosRequired`] before any request leaves the machine, plus whatever the
+    /// registration or the row write reports.
     pub async fn warp_profile_add_generated(
         &self,
         transport: WarpTunnelKind,
         via: Option<&str>,
         accept_tos: bool,
     ) -> Result<WarpProfileAdded, PublicError> {
-        // The gate, and the only copy of it on this path. The TUI's add modal, the HTTP handler and any
-        // future caller all arrive here, so a second check anywhere else would be a second rule to keep
-        // in step — and the one that drifted would be the one that let a request out. Registering a
-        // device accepts Cloudflare's terms, and the acceptance is the user's (handbook §11.4): a
+        // The gate, and the only copy of it on this path. The TUI's add modal, the HTTP handler and
+        // any future caller all arrive here, so a second check anywhere else would be a second rule to
+        // keep in step — and the one that drifted would be the one that let a request out. Registering
+        // a device accepts Cloudflare's terms, and the acceptance is the user's (handbook §11.4): a
         // default of `true` anywhere would be this code accepting on their behalf, so nothing leaves
         // the machine until the flag is set. The CLI keeps its own `require_tos` because it calls the
-        // service directly, one layer below this.
+        // acquire surface directly, one layer below this.
         require_warp_tos(accept_tos)?;
-        let added = self
-            .warp_service()
-            .profile_add_generated(transport, via)
-            .await?;
-        // The row was written through the ordinary insert; the group's readers hear it the
-        // ordinary way.
+        let added = self.warp_acquire().add_generated(transport, via).await?;
+        // The row was written through the ordinary insert; the group's readers hear it the ordinary
+        // way.
         self.reload_warp_group().await;
         Ok(added)
     }
 
-    /// Add a profile from a `wg-quick`/`AmneziaWG` `.conf` on this machine (`ADR-0100`).
+    /// Add a node from a `wg-quick`/`AmneziaWG` `.conf` on this machine (`ADR-0100`).
     ///
     /// # Errors
     ///
@@ -4579,43 +4506,25 @@ impl AppService {
     /// [`ErrorCode::NotFound`] when the path does not exist.
     pub async fn warp_profile_add_import(
         &self,
-        path: &std::path::Path,
+        path: &Path,
     ) -> Result<WarpProfileAdded, PublicError> {
-        let added = self.warp_service().profile_add_import(path).await?;
+        let added = self.warp_acquire().add_import(path).await?;
         self.reload_warp_group().await;
         Ok(added)
     }
 
-    /// Choose the profile `warp_up` will start (`ADR-0100`).
+    /// Forget this machine's WARP material: the labelled group, its nodes, and the legacy files.
+    ///
+    /// Answers how many nodes went with it, so the caller can report something more useful than
+    /// "done".
     ///
     /// # Errors
     ///
-    /// [`ErrorCode::WarpProfileNotFound`] when the id is not in the catalogue.
-    pub async fn warp_profile_use(&self, id: &str) -> Result<WarpSnapshot, PublicError> {
-        self.warp_service().profile_use(id).await
-    }
-
-    /// Remove a profile and its `0600` secrets file (`ADR-0100`).
-    ///
-    /// # Errors
-    ///
-    /// [`ErrorCode::Conflict`] for the legacy profile or for the active one, and
-    /// [`ErrorCode::WarpProfileNotFound`] for an id that is not there.
-    pub async fn warp_profile_remove(&self, id: &str) -> Result<WarpSnapshot, PublicError> {
-        self.warp_service().profile_remove(id).await
-    }
-
-    /// Sweep the active profile's variants (`ADR-0100`, supplement D6).
-    ///
-    /// # Errors
-    ///
-    /// [`ErrorCode::InvalidArgument`] when `id` names a profile that is not the active one, plus the
-    /// prerequisite and engine errors the sweep reports.
-    pub async fn warp_profile_test(
-        &self,
-        id: Option<&str>,
-    ) -> Result<Vec<WarpProbeReport>, PublicError> {
-        self.warp_service().profile_test(id).await
+    /// Whatever the database reports.
+    pub async fn warp_forget(&self) -> Result<usize, PublicError> {
+        let removed = self.warp_acquire().forget().await?;
+        self.reload_warp_group().await;
+        Ok(removed)
     }
 }
 
@@ -4625,7 +4534,7 @@ impl AppService {
 /// thing standing between a mis-keyed `Ctrl+Enter` and a device registered under the user's name, and
 /// a rule that exists only as a branch inside a method is a rule nothing can assert.
 ///
-/// The refusal is [`ErrorCode::WarpTosRequired`], the same code `setup` raises, so a client that
+/// The refusal is [`ErrorCode::WarpTosRequired`], the same code `warp setup` raises, so a client that
 /// handles one handles both. Its `detail` names where the flag comes from, because the two callers
 /// ask for it in different places: the CLI's `--accept-tos` and the add modal's checkbox.
 ///
@@ -4642,35 +4551,6 @@ fn require_warp_tos(accept_tos: bool) -> Result<(), PublicError> {
         )
         .detail("registering a device accepts them; `--accept-tos` on the CLI, the checkbox in the add modal"),
     )
-}
-
-/// The one place WARP is allowed to move the Primary role (rule §22.14).
-///
-/// Three methods, each of which is a thin delegation to a **public** `AppService` method. The impl
-/// exists so [`WarpService::toggle`] can be tested without a runtime — and so that "Primary is
-/// touched only through the public surface" is a property of this file rather than a promise in a
-/// review comment.
-///
-/// Gated with the trait it implements (`ADR-0084`). The two public methods it delegates to —
-/// [`AppService::connect_primary`] and [`AppService::disconnect_primary`] — stay unconditional: they
-/// are the Primary role's, not WARP's, and the interface drives them directly.
-#[cfg(feature = "warp")]
-impl PrimarySwitch for AppService {
-    fn current_primary(&self) -> Option<ServerId> {
-        AppService::current_primary(self)
-    }
-
-    fn connect_primary(&self, server_id: ServerId) -> WarpBoxFuture<'_, Result<(), PublicError>> {
-        Box::pin(async move {
-            AppService::connect_primary(self, server_id)
-                .await
-                .map(|_| ())
-        })
-    }
-
-    fn disconnect_primary(&self) -> WarpBoxFuture<'_, Result<(), PublicError>> {
-        Box::pin(async move { AppService::disconnect_primary(self).await })
-    }
 }
 
 impl AppService {

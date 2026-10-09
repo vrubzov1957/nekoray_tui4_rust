@@ -302,14 +302,14 @@ impl HeaderMode {
             },
             // The WARP control decides its own colour for the reason the zapret one does: the group
             // being shown is a fact about the view, not a way of serving the current proxy mode.
-            // `Shown` is blue like an armed tier — the catalogue is on screen and waiting — and `Up`
-            // is the lit purple, which is only ever reached once the probe has said `on|plus`
-            // (rule §22.18), so a tunnel that carries nothing cannot paint itself as working.
+            // `Shown` is blue like an armed tier — the group is on screen and waiting. There is no
+            // lit state any more (`ADR-0117`): a WARP node's liveness is the ordinary connection
+            // state the table paints, and a control that lit up on a *different* signal would be a
+            // second opinion about whether the tunnel works.
             #[cfg(feature = "warp")]
             ControlKind::Warp(control) => match control {
                 WarpControl::Hidden => (theme::HEADER_MUTED, theme::HEADER_TEXT),
                 WarpControl::Shown => (theme::BLUE, theme::BLUE),
-                WarpControl::Up => (theme::PURPLE, theme::PURPLE),
             },
             ControlKind::Toggle | ControlKind::Status if active => {
                 let accent = self.active_accent(kind);
@@ -525,26 +525,11 @@ fn header_line(width: u16, state: &UiState) -> (Line<'static>, Color) {
         " 🐱 NekoTUI — {subject}  {} {}{detail} | {visible_start}/{total} {unit}  [{:?}]",
         mode.marker, mode.label, state.mode,
     );
-    // The WARP indicator (handbook §14.2): the phase's marker, the transport while one is known, and
-    // `PRIMARY` when the emergency channel holds the Primary. It never claims `Up` unless the last
-    // probe was `On|Plus` — `warp_on`/`warp_marker` read the processed snapshot, not the process.
-    //
-    // Gated with the subsystem (`ADR-0084`): `warp_marker` and the `warp` field do not exist without
-    // the feature, and an indicator drawn from an absent field would be a header segment claiming a
-    // state the build cannot observe.
-    #[cfg(feature = "warp")]
-    {
-        left.push_str(" | ");
-        left.push('w');
-        left.push(state.warp_marker());
-        if let Some(variant) = &state.warp.variant {
-            left.push(' ');
-            left.push_str(variant);
-        }
-        if state.warp.primary_held {
-            left.push_str(" PRIMARY");
-        }
-    }
+    // The WARP indicator is gone (`ADR-0117`). It used to draw the phase's marker, the transport
+    // while one was known, and `PRIMARY` when the emergency channel held the Primary — all three read
+    // from a subsystem snapshot. There is no snapshot any more: a WARP node is an ordinary row, so
+    // "which node is up" and "which node is Primary" are what the table and the group bar already
+    // say, and a header segment repeating them was a second place for the same fact to be wrong.
     let runtime_buttons = runtime_buttons(
         state.system_proxy_active(),
         state.tun_active(),
@@ -1491,6 +1476,7 @@ mod zapret_group_bar_tests {
             traffic_down_total: 0,
             last_update_at_ms: None,
             last_error: None,
+            warp_label: false,
         }];
         with_groups.status.current_group_id = with_groups.groups.first().map(|group| group.id);
         with_groups.zapret_view = true;
@@ -1544,28 +1530,27 @@ mod zapret_group_bar_tests {
     }
 }
 
-/// The `WARP` control in the header (`ADR-0104`).
+/// The WARP control in the header (`ADR-0104`).
 ///
 /// The bar text and the header counter the module beside this one used to hold are gone with the
 /// second table (`ADR-0112`): the group's nodes are counted by the ordinary projection, and the bar
 /// names the group from `groups` like any other. What is left is the **control**, which is the one
-/// surface that answers about the session rather than about the table — and its three states still
-/// have to take three different colours, or a one-letter control says nothing.
+/// surface that answers about the session rather than about the table — and it has **two** states
+/// since `ADR-0117`, because the third one reported a tunnel phase the header no longer observes.
 #[cfg(all(test, feature = "warp"))]
 mod warp_control_render_tests {
     use super::{ControlKind, HeaderMode};
     use crate::state::WarpControl;
     use crate::theme;
 
-    /// The button has three states and each takes a different colour, because the colour is the whole
-    /// of what a one-letter control can say: put away, present-but-idle, and carrying traffic.
+    /// The button has two states and they take different colours, because the colour is the whole of
+    /// what a one-letter control can say: put away, or present.
     ///
     /// `Hidden` keeps the **ordinary inactive pair**, the same one an off zapret tier and an off
-    /// resolver use — so what is asserted is that it is not the lit pair and not either of the two
-    /// live ones. Since `ADR-0112` the state is reachable in a way it was not before: `w` sets it, and
-    /// the group's row stays in `groups` while it does.
+    /// resolver use — so what is asserted is that it is not the shown pair. The state is reachable
+    /// because `w` sets it and the group's row stays in `groups` while it does.
     #[test]
-    fn the_button_is_muted_while_hidden_blue_while_shown_and_purple_while_up() {
+    fn the_button_is_muted_while_hidden_and_blue_while_shown() {
         // The neutral mode is the one where the controls fall back to their own defaults, which is
         // where a per-kind colour is observable at all: an owned mode paints its accent over the top.
         let mode = HeaderMode {
@@ -1578,22 +1563,15 @@ mod warp_control_render_tests {
         let style = |control| mode.control_style(ControlKind::Warp(control), false);
         let hidden = style(WarpControl::Hidden);
         let shown = style(WarpControl::Shown);
-        let up = style(WarpControl::Up);
         assert_eq!(hidden, (theme::HEADER_MUTED, theme::HEADER_TEXT));
         assert_ne!(
             hidden, shown,
             "a hidden group must not look like a shown one"
         );
-        assert_ne!(
-            shown, up,
-            "and a running tunnel must not look like an idle one"
-        );
-        assert_ne!(hidden, up);
         assert_eq!(
             shown,
             (theme::BLUE, theme::BLUE),
-            "the catalogue is on screen"
+            "the group is on screen and waiting"
         );
-        assert_eq!(up, (theme::PURPLE, theme::PURPLE), "and the tunnel carries");
     }
 }

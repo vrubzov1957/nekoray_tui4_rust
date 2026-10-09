@@ -164,30 +164,23 @@ enum WarpIntent {
         /// 0 generates a profile here, 1 imports a file.
         source: u8,
         /// The transport a generated profile registers as; ignored by the import arm.
-        transport: neko_domain::warp::WarpTunnelKind,
+        transport: neko_domain::WarpTunnelKind,
         /// The path the import arm reads.
         path: String,
     },
 }
 
-/// What a finished WARP transition hands back to the render thread.
+/// What a finished WARP acquire hands back to the render thread.
 ///
-/// Not a `Result`, unlike [`PlaneOutcome`], and the difference is the point: every way a WARP
-/// What a finished WARP transition hands back to the render thread.
+/// Not a `Result`, unlike [`PlaneOutcome`], and the difference is the point: every way an acquire can
+/// end has its own designed words, and the refusal one needs the modal's fields as well as a message
+/// — the modal has to come back with the refusal inside it.
 ///
-/// Not a `Result`, unlike [`PlaneOutcome`], and the difference is the point: every way a WARP
-/// transition can end has its own designed words, and one of those endings needs a **snapshot as well
-/// as a message** — the create ends with a new profile, a new node and a group whose count grew, and
-/// none of that is in the snapshot the task carried.
-///
-/// There was a third field, `runtime`, and it went with `WarpIntent::Connect` (`ADR-0112`): the
-/// connect was the only WARP transition that moved the Primary, and moving the Primary is now the
-/// ordinary `Enter`'s job, which lands its own plan. A field no arm fills is a mechanism the code
-/// does not have, and this struct is small enough that its absence is visible.
+/// There was a second field, `warp`, holding the subsystem snapshot the transition produced. It went
+/// with the snapshot itself (`ADR-0117`): the acquire writes a `servers` row and the ordinary
+/// `CatalogInvalidated` is what tells the interface, so there was nothing left for the field to carry.
 #[cfg(feature = "warp")]
 struct WarpOutcome {
-    /// The WARP snapshot the transition produced, when it produced one.
-    warp: Option<neko_domain::warp::WarpSnapshot>,
     /// What to say.
     message: Option<WarpMessage>,
 }
@@ -220,7 +213,7 @@ enum WarpMessage {
         error: neko_domain::PublicError,
         /// What the user had typed, so the reopened modal is the one they left.
         source: u8,
-        transport: neko_domain::warp::WarpTunnelKind,
+        transport: neko_domain::WarpTunnelKind,
         path: String,
     },
 }
@@ -444,15 +437,11 @@ fn run_blocking(
     // it here is what makes the first frame honest instead of "off until the user touches something".
     // After this the `ZapretEngineChanged` event keeps it current.
     refresh_zapret_state(&client, &rt, &mut state);
-    // The same once-before-the-first-frame read, for the same reason and one more. The `WARP` group's
-    // **nodes** are ordinary `servers` rows, so the group has to be in `groups` and its rows in the
-    // catalogue before the first frame or the group is missing until the user presses a key — which is
-    // precisely the "it was on, we restarted, it was off" that was reported. After this the backend's
-    // own `WarpStateChanged` events and the keypress reads keep it current; nothing polls.
-    #[cfg(feature = "warp")]
-    if let Ok(snapshot) = rt.block_on(client.warp_status()) {
-        state.set_warp(snapshot);
-    }
+    // The bootstrap no longer reads anything WARP-specific (`ADR-0117`). The labelled group's
+    // **nodes** are ordinary `servers` rows, so `groups` and the catalogue carry them like any other
+    // group's — and the group itself is just a row. There was a `warp_status` read here, and it went
+    // with the snapshot it filled: nothing on screen needed a second opinion about a group the
+    // catalogue already describes.
     let mut pending = PendingWork::default();
     let mut dirty = true;
     let mut traffic_dirty = false;
@@ -2105,14 +2094,10 @@ fn perform_action(
         // compiler says so — which is why the `cfg` belongs on the arm rather than on the body.
         #[cfg(feature = "warp")]
         Action::WarpGroup => {
-            // `w` shows or puts away the group (`ADR-0104`, `ADR-0112`). The catalogue is read first,
-            // because the group's **nodes** are `servers` rows built from it: a group opened on a
-            // catalogue the backend has since dropped would be a table of nodes none of which can be
-            // selected. Best-effort, like `W`: an unreachable daemon answers the key and says so
-            // rather than swallowing it.
-            if let Ok(snapshot) = rt.block_on(client.warp_status()) {
-                state.set_warp(snapshot);
-            }
+            // `w` shows or puts away the group (`ADR-0104`, `ADR-0117`). Nothing is read first any
+            // more: the group's **nodes** are ordinary `servers` rows the catalogue already carries,
+            // and the group itself is a row in `groups`. The read that used to be here existed to
+            // refresh a subsystem snapshot, and the snapshot is gone.
             toggle_warp_group(client, rt, state, pending)?;
         }
         Action::Service => {
@@ -2560,12 +2545,12 @@ const fn warp_empty_notice() -> &'static str {
     "no WARP profiles yet · `a` adds one — the group appears with its first profile"
 }
 
-/// Reveal the `WARP` group and put the cursor on it (`ADR-0112`).
+/// Reveal the labelled group and put the cursor on it (`ADR-0117`).
 ///
-/// The notice is set **before** the selection, so a group the user asked for that turns out to have no
-/// profiles still says why: asking to show a group with an empty catalogue would otherwise say
-/// "shown" over an empty bar, which is the state a fresh install is in and the one a user who pressed
-/// `w` and saw nothing would read as a broken key.
+/// The notice is set **before** the selection, so a machine that has never acquired anything still
+/// says why: asking to show a group that does not exist yet would otherwise say "shown" over an
+/// unchanged bar, which is the state a fresh install is in and the one a user who pressed `w` and saw
+/// nothing would read as a broken key.
 #[cfg(feature = "warp")]
 fn reveal_warp_group(
     client: &Client,
@@ -2577,15 +2562,11 @@ fn reveal_warp_group(
     // no catalogue to "ensure" behind it any more.
     let groups = rt.block_on(client.groups())?;
     state.set_groups(groups);
-    let Some(index) = state
-        .groups
-        .iter()
-        .position(|group| group.name == neko_domain::warp::WARP_GROUP_NAME)
-    else {
+    let Some(index) = state.groups.iter().position(|group| group.warp_label) else {
         state.set_notice(warp_empty_notice().to_owned());
         return Ok(());
     };
-    state.set_notice(warp_shown_notice(0));
+    state.set_notice(warp_shown_notice(state.groups[index].server_count as usize));
     switch_group_index(client, rt, state, index)
 }
 
@@ -2681,7 +2662,6 @@ async fn run_warp_intent(client: &Client, intent: WarpIntent) -> WarpOutcome {
                     .await
             } else if path.is_empty() {
                 return WarpOutcome {
-                    warp: None,
                     message: Some(WarpMessage::AddRefused {
                         error: neko_domain::PublicError::new(
                             ErrorCode::InvalidArgument,
@@ -2701,7 +2681,6 @@ async fn run_warp_intent(client: &Client, intent: WarpIntent) -> WarpOutcome {
                     // no catalogue to ensure behind it. The row's id is the added id.
                     let row = added.id.parse::<neko_domain::ServerId>().ok();
                     WarpOutcome {
-                        warp: None,
                         message: Some(WarpMessage::Added {
                             name: added.name,
                             server_id: row,
@@ -2709,7 +2688,6 @@ async fn run_warp_intent(client: &Client, intent: WarpIntent) -> WarpOutcome {
                     }
                 }
                 Err(error) => WarpOutcome {
-                    warp: None,
                     message: Some(WarpMessage::AddRefused {
                         error,
                         source,
@@ -2724,19 +2702,18 @@ async fn run_warp_intent(client: &Client, intent: WarpIntent) -> WarpOutcome {
 
 /// Apply the result of a finished [`PendingWarp`], polled from `run_blocking`.
 ///
-/// The one place a WARP transition's result reaches the interface, for the same reason
-/// [`apply_pending_plane`] is the one place a plane transition's does: the snapshot behind the header
-/// marker, the rows the table draws and the footer's flash are three readers of one event, and
-/// updating them at three moments is the disagreement this track exists to remove.
+/// The one place an acquire's result reaches the interface, for the same reason
+/// [`apply_pending_plane`] is the one place a plane transition's does: the rows the table draws and
+/// the footer's flash are two readers of one event, and updating them at two moments is the
+/// disagreement this track exists to remove.
 ///
 /// The join error is a panic in the task rather than a refusal from the backend, and it is reported
 /// as such: it has no `ErrorCode` of the subsystem's and it must not be dressed as one.
 ///
-/// Answers whether the **catalogue** moved. Only the create does: it ends with a new profile, a new
-/// node and a group whose count grew, and none of that is in the snapshot the task carried. The
-/// caller re-reads the catalogue when this is `true`, because the re-read needs a `Client` — and
-/// keeping it out of here is what keeps this function testable without a backend, which is the same
-/// trade `apply_pending_zapret` makes.
+/// Answers whether the **catalogue** moved. The acquire always does: it ends with a new node row and
+/// a group whose count grew. The caller re-reads the catalogue when this is `true`, because the
+/// re-read needs a `Client` — and keeping it out of here is what keeps this function testable
+/// without a backend, which is the same trade `apply_pending_zapret` makes.
 #[cfg(feature = "warp")]
 fn apply_pending_warp(
     state: &mut UiState,
@@ -2749,14 +2726,9 @@ fn apply_pending_warp(
             return false;
         }
     };
-    if let Some(warp) = outcome.warp {
-        state.set_warp(warp);
-    }
-    // A transition that ends with nothing to say says nothing. The connect used to be the member of
-    // this set — a landed connect was silent (`ADR-0111` decision 2) — and it is gone with
-    // `WarpIntent::Connect` (`ADR-0112`); the rule is kept because it is the shape the next quiet
-    // transition will want, and because the alternative (`message: Option<…>` with a fallback string)
-    // would have made silence a special case of speech.
+    // A transition that ends with nothing to say says nothing — the shape the next quiet transition
+    // will want, and the alternative (`message: Option<…>` with a fallback string) would have made
+    // silence a special case of speech.
     let Some(message) = outcome.message else {
         return false;
     };
@@ -2940,10 +2912,8 @@ fn public_error_text(error: &neko_domain::PublicError) -> String {
 /// from **two** places — `Enter` on the row and `Left`/`Right`/`Space` on it — and two inline copies
 /// of a two-arm match is exactly how a third transport would come to be added to one of them.
 #[cfg(feature = "warp")]
-const fn flip_transport(
-    current: neko_domain::warp::WarpTunnelKind,
-) -> neko_domain::warp::WarpTunnelKind {
-    use neko_domain::warp::WarpTunnelKind;
+const fn flip_transport(current: neko_domain::WarpTunnelKind) -> neko_domain::WarpTunnelKind {
+    use neko_domain::WarpTunnelKind;
     match current {
         WarpTunnelKind::WireGuard => WarpTunnelKind::Masque,
         WarpTunnelKind::Masque => WarpTunnelKind::WireGuard,
@@ -2967,7 +2937,7 @@ const fn flip_transport(
 #[cfg(feature = "warp")]
 fn warp_add_row_key(
     source: &mut u8,
-    transport: &mut neko_domain::warp::WarpTunnelKind,
+    transport: &mut neko_domain::WarpTunnelKind,
     path: &mut String,
     field: &mut u8,
     error: &mut Option<String>,
@@ -4080,18 +4050,6 @@ fn apply_backend_event(
             state.set_dns(snapshot);
             UiInvalidation::Full
         }
-        // Gated with the `Event` variant it matches and the field it fills (`ADR-0084`). The
-        // `Event` enum's variant is `cfg`-gated in `neko-domain`, so this arm cannot be written
-        // without the feature — and this is the one place the header's indicator is fed.
-        #[cfg(feature = "warp")]
-        Event::WarpStateChanged { snapshot } => {
-            // The sidecar's status is pushed rather than polled, exactly like the resolver's and the
-            // engine's above: a sidecar that died, or a probe that started succeeding, is a change the
-            // header must paint without the user pressing a key. Every value the indicator draws comes
-            // from here (handbook §14.2); no second catalogue view is maintained in the TUI.
-            state.set_warp(snapshot);
-            UiInvalidation::Full
-        }
         Event::OperationProgress { snapshot } => {
             upsert_operation(state, snapshot);
             UiInvalidation::Full
@@ -4968,7 +4926,7 @@ mod warp_notice_tests {
 #[cfg(all(test, feature = "warp"))]
 mod warp_transition_tests {
     use super::{WarpMessage, WarpOutcome, apply_pending_warp};
-    use crate::state::{FlashSeverity, test_state, test_warp_snapshot};
+    use crate::state::{FlashSeverity, test_state};
 
     /// The create is the **only** ending that asks the caller for a re-read, and it lands the cursor
     /// on the node it made before it does.
@@ -4984,7 +4942,6 @@ mod warp_transition_tests {
         let reload = apply_pending_warp(
             &mut state,
             Ok(WarpOutcome {
-                warp: Some(test_warp_snapshot(&[("a", "one")])),
                 message: Some(WarpMessage::Added {
                     name: "one".to_owned(),
                     server_id: Some(row),
@@ -5011,7 +4968,6 @@ mod warp_transition_tests {
         let reload = apply_pending_warp(
             &mut state,
             Ok(WarpOutcome {
-                warp: Some(test_warp_snapshot(&[("a", "one")])),
                 message: Some(WarpMessage::Added {
                     name: "one".to_owned(),
                     server_id: None,
@@ -5027,7 +4983,7 @@ mod warp_transition_tests {
     #[test]
     fn a_refused_create_reopens_the_modal_on_the_row_that_failed() {
         use crate::state::ModalState;
-        use neko_domain::warp::WarpTunnelKind;
+        use neko_domain::WarpTunnelKind;
 
         let mut state = test_state();
         let error = neko_domain::PublicError::new(
@@ -5037,7 +4993,6 @@ mod warp_transition_tests {
         let reload = apply_pending_warp(
             &mut state,
             Ok(WarpOutcome {
-                warp: None,
                 message: Some(WarpMessage::AddRefused {
                     error,
                     source: 1,
@@ -5072,7 +5027,7 @@ mod warp_transition_tests {
 mod warp_add_row_tests {
     use super::warp_add_row_key;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use neko_domain::warp::WarpTunnelKind;
+    use neko_domain::WarpTunnelKind;
 
     /// The modal's four fields, as a fixture: source 0 (generate), `WireGuard`, an empty path, the
     /// cursor on the first row.

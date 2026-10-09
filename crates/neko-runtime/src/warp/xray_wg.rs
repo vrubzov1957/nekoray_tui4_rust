@@ -29,7 +29,7 @@ use neko_domain::warp::WarpEngineKind;
 use neko_domain::{ErrorCode, PublicError};
 use serde_json::{Value, json};
 
-use super::decoy::WarpDecoy;
+use super::decoy::{WarpDecoy, noise_entries};
 use super::spec::WarpLaunch;
 use super::wgconf::WgAccount;
 
@@ -162,7 +162,7 @@ fn wireguard_outbound(
     // An empty `noise` array is *not* the same as no masking in the config — measured, both tunnel
     // no better than a plain WireGuard handshake (0 of 8 each). So an empty decoy omits
     // `streamSettings` entirely, which makes the rendered config say what it means: no masking.
-    let entries: Vec<Value> = decoy.noise_entries().iter().map(|e| e.to_xray()).collect();
+    let entries: Vec<Value> = noise_entries(decoy).iter().map(|e| e.to_xray()).collect();
     if !entries.is_empty() {
         outbound["streamSettings"] = json!({
             "finalmask": { "udp": [{ "type": FINALMASK_KIND, "settings": { "noise": entries } }] },

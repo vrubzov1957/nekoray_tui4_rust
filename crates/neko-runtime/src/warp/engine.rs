@@ -50,6 +50,44 @@ pub const STOP_GRACE: Duration = Duration::from_secs(2);
 /// The sidecar's log file name. Engine-neutral — see [`WarpRuntimePaths::under`].
 pub const LOG_NAME: &str = "engine.log";
 
+/// A free loopback TCP port, chosen by the operating system (`ADR-0118`).
+///
+/// The sidecar's SOCKS port is an **internal** address: the plan that dials it is recompiled from
+/// whatever port the process actually bound, and nothing a user types ever names it. That is exactly
+/// the xhttp sidecar's situation, and it takes exactly the xhttp sidecar's answer — bind
+/// `127.0.0.1:0`, read the port back, release it, and let the child take it (`RunningXray::start`).
+///
+/// A fixed block of sidecar ports was the previous design and it was wrong twice: the port was a
+/// *storage* fact derived from a per-profile slot, so one installation could hold only one live
+/// sidecar, and the second node's start collided with the first's on the same number. The
+/// reservation is dropped before the caller renders the config, so the port is free for the child;
+/// the remaining race is the ordinary one the engine's own `start` re-checks.
+///
+/// # Errors
+///
+/// [`ErrorCode::IoError`] when the loopback interface refuses a listener — a machine that cannot bind
+/// loopback cannot run a sidecar at all, and saying so here is better than a spawn that fails later.
+pub fn ephemeral_loopback_port() -> Result<u16, PublicError> {
+    let reservation =
+        std::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).map_err(
+            |error| {
+                PublicError::new(
+                    ErrorCode::IoError,
+                    "cannot reserve a loopback port for the WARP sidecar",
+                )
+                .detail(error.to_string())
+            },
+        )?;
+    let port = reservation.local_addr().map_err(|error| {
+        PublicError::new(
+            ErrorCode::IoError,
+            "cannot read the reserved loopback port for the WARP sidecar",
+        )
+        .detail(error.to_string())
+    })?;
+    Ok(port.port())
+}
+
 /// Everything on disk the sidecar owns while it runs.
 ///
 /// A struct rather than three loose paths because the three files have one lifecycle: they are all

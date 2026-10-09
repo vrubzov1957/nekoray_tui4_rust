@@ -241,37 +241,35 @@ pub const DNS_ENABLE_PATH: &str = "/v1/dns/enable";
 pub const DNS_DISABLE_PATH: &str = "/v1/dns/disable";
 pub const DNS_DOCTOR_PATH: &str = "/v1/dns/doctor";
 
-/// The WARP routes (handbook §13.5), named once for the same reason the others are.
+/// The WARP routes (`ADR-0117`), named once for the same reason the others are.
 ///
-/// `WARP_STATUS_PATH` **is** registered, unlike the DNS status path: a WARP snapshot is a live
-/// process fact rather than a field of `StatusSnapshot`, and a client that needs the phase wants the
-/// moment it asked for it. Secrets never ride these responses — [`neko_domain::warp::WarpSnapshot`]
-/// cannot hold one (rule §22.11).
+/// Three routes, and between them they are the whole WARP surface of this API: read what the machine
+/// can acquire, register a device, and add or import a node. Everything else a WARP node needs —
+/// connect, test, delete, reorder — is the ordinary `/v1/servers` and `/v1/runtime` surface, because
+/// a WARP node **is** an ordinary server row.
 ///
-/// Each of the eight carries its own `cfg` (`ADR-0084`) rather than the group living in a gated
-/// module: a route name is part of this crate's published wire surface, and a default build that
-/// still exported `/v1/warp/up` would be a build that still advertises the subsystem. The `cfg` on
-/// the router in `server.rs` and the `cfg` here are the same decision written twice, on purpose —
-/// the alternative is a constant nobody registers, which is how a route name survives a removal.
+/// Secrets never ride these responses: the node's credentials live inside its `spec_json`, and the
+/// acquire replies carry only public identifiers (rule §22.11).
+///
+/// Each constant carries its own `cfg` (`ADR-0084`) rather than the group living in a gated module: a
+/// route name is part of this crate's published wire surface, and a default build that still exported
+/// `/v1/warp/up` would be a build that still advertises a route no server registers.
 #[cfg(feature = "warp")]
 pub const WARP_STATUS_PATH: &str = "/v1/warp";
 #[cfg(feature = "warp")]
 pub const WARP_SETUP_PATH: &str = "/v1/warp/setup";
-/// The pivot's own route (`ADR-0112`): bring a profile's `servers` row to its contract.
 
-/// The profile catalogue's routes (`ADR-0100` decision 7, supplement §5).
+/// `POST /v1/warp/acquire` — add or import one node (`ADR-0117`).
 ///
-/// The catalogue is a collection, so it is addressed as one: `WARP_PROFILES_PATH` is the collection
-/// (`GET` to list, `POST` to add) and `WARP_PROFILE_PATH` is one member, with the two verbs that are
-/// not `DELETE` hanging off it. The id is a path segment rather than a body field because it *is* the
-/// identity — the same shape `/v1/profiles/{id}` already uses for the other catalogue in this API.
-///
-/// `WARP_PROFILE_PATH` is registered only for `DELETE`: axum carries no method in the path, and the
-/// two `POST`s below are separate constants so a typo in one cannot silently point at the other.
+/// One route with a tagged body rather than two paths: the two ways a node comes into existence
+/// differ in a field, not in the resource they address.
 #[cfg(feature = "warp")]
-pub const WARP_PROFILES_PATH: &str = "/v1/warp/profiles";
+pub const WARP_ACQUIRE_PATH: &str = "/v1/warp/acquire";
+/// `POST /v1/warp/forget` — drop the labelled group, its nodes and the previous model's files.
+#[cfg(feature = "warp")]
+pub const WARP_FORGET_PATH: &str = "/v1/warp/forget";
 
-/// `POST /v1/warp/profiles` — the two ways a profile comes into existence (`ADR-0100`, supplement D5).
+/// `POST /v1/warp/profiles` — the two ways a node comes into existence (`ADR-0117`).
 ///
 /// An **internally tagged** enum with **struct** variants, which is the only shape this codebase's
 /// serde rule permits for a tagged enum: a newtype over a primitive would serialize but not
@@ -279,7 +277,7 @@ pub const WARP_PROFILES_PATH: &str = "/v1/warp/profiles";
 /// transport and an optional egress; `Import` carries a path. `accept_tos` is on the **generate** arm
 /// only, for the reason `WarpSetupRequest` requires it: registering a device accepts Cloudflare's
 /// terms, and a default of `true` would be this code accepting on the user's behalf. Importing a
-/// `.conf` registers nothing and has no terms to accept — the CLI's `warp profile import` has no
+/// `.conf` registers nothing and has no terms to accept — the CLI's `warp import` has no
 /// `--accept-tos` for the same reason, and a wire field that is required but ignored would be a lie
 /// about what the request means.
 #[cfg(feature = "warp")]
@@ -287,7 +285,7 @@ pub const WARP_PROFILES_PATH: &str = "/v1/warp/profiles";
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WarpProfileAddRequest {
     Generate {
-        transport: neko_domain::warp::WarpTunnelKind,
+        transport: neko_domain::WarpTunnelKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         via: Option<String>,
         accept_tos: bool,
@@ -342,7 +340,12 @@ mod tests {
     #[cfg(feature = "warp")]
     #[test]
     fn the_warp_routes_are_distinct_and_namespaced() {
-        let paths = [WARP_STATUS_PATH, WARP_SETUP_PATH, WARP_PROFILES_PATH];
+        let paths = [
+            WARP_STATUS_PATH,
+            WARP_SETUP_PATH,
+            WARP_ACQUIRE_PATH,
+            WARP_FORGET_PATH,
+        ];
         for path in paths {
             assert!(path.starts_with("/v1/warp"), "{path}");
         }
@@ -362,7 +365,7 @@ mod tests {
     #[test]
     fn the_profile_add_request_round_trips() {
         let generate = WarpProfileAddRequest::Generate {
-            transport: neko_domain::warp::WarpTunnelKind::WireGuard,
+            transport: neko_domain::WarpTunnelKind::WireGuard,
             via: None,
             accept_tos: true,
         };

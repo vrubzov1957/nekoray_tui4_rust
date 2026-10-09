@@ -573,9 +573,9 @@ Endpoint = 162.159.195.1:500
         assert_eq!(import.account.peer_public_key, WARP_PEER_PUBLIC_KEY);
         assert_eq!(import.endpoint.as_deref(), Some("162.159.195.1:500"));
         assert_eq!(import.decoy.jc, 4);
-        assert_eq!(import.decoy.noise_entries().len(), 5);
+        assert_eq!(crate::warp::decoy::noise_entries(&import.decoy).len(), 5);
         assert!(matches!(
-            import.decoy.noise_entries()[0],
+            crate::warp::decoy::noise_entries(&import.decoy)[0],
             NoiseEntry::Packet(_)
         ));
         assert!(

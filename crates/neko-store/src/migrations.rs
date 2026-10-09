@@ -20,10 +20,11 @@ const MIGRATION_13: &str = include_str!("../migrations/0013_zapret_partial_group
 const MIGRATION_14: &str = include_str!("../migrations/0014_zapret_outcome_vocabulary.sql");
 const MIGRATION_15: &str = include_str!("../migrations/0015_warp_profiles.sql");
 const MIGRATION_16: &str = include_str!("../migrations/0016_warp_profile_rows.sql");
+const MIGRATION_17: &str = include_str!("../migrations/0017_warp_label.sql");
 /// A **repair**, not a schema step — see the block in [`migrate`] and the file's own header for why
 /// it lives outside `migrations/`.
 const REPAIR_9: &str = include_str!("../repairs/0009_zapret_last_strategy_restored.sql");
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 16;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 17;
 
 pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
@@ -345,6 +346,24 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         tx.execute_batch(MIGRATION_16)?;
         tx.execute(
             "INSERT INTO schema_migrations(version, applied_at) VALUES(16, ?1)",
+            [now_ms()],
+        )?;
+        tx.commit()?;
+    }
+    if current < 17 {
+        // `0017` — the WARP group's label (`ADR-0117`). One `ALTER TABLE … ADD COLUMN` with a
+        // default: the additive shape, like `0006`/`0007`, `0011` and `0013`, so nothing is dropped,
+        // nothing is rebuilt and no existing row changes shape. `warp_label=0` is exactly the old
+        // behaviour for every group that is not the WARP group.
+        //
+        // The **tables** the old model used (`warp_profiles`, `warp_state`) are not dropped here.
+        // They are dropped by the fold, in code, because the fold has to read them first and because
+        // it must be able to stop half-way on a machine whose secrets files cannot be read — a
+        // migration that dropped them would take the credentials with it. See `fold_profiles`.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_17)?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(17, ?1)",
             [now_ms()],
         )?;
         tx.commit()?;

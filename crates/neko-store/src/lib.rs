@@ -26,5 +26,12 @@ pub use runtime_journal::{
 // can hold a secret (rule §22.11) — `0012`'s column list is the proof, and a test asserts it. Both
 // are behind the `warp` feature (`ADR-0084`); the **migration** that creates the table is not, so a
 // database's schema never depends on which features a build was made with.
+// The WARP module's writers are `pub(crate)` and reached through `DbHandle`; nothing of it is part of
+// this crate's public surface. What it owns now is the node's row shape, not a subsystem's state.
+//
+// One exception, and it is a **read**: [`WarpLegacyProfile`] is the retired catalogue's row as the
+// iteration-39 fold consumes it. The control layer drives the fold (it is the only layer that can
+// read the old secrets files), so the shape has to cross the crate boundary — and it is public only
+// for as long as the table it reads still exists.
 #[cfg(feature = "warp")]
-pub use warp::{WarpPersistedState, WarpProfileDraft, WarpProfileRow};
+pub use warp::WarpLegacyProfile;

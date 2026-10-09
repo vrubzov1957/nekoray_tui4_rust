@@ -43,6 +43,17 @@ pub struct GroupSummary {
     /// Number of strategies in a [`GroupKind::Zapret`] group; always `0` for the other kinds.
     #[serde(default)]
     pub zapret_strategy_count: u32,
+    /// Whether this group is the one WARP nodes are acquired into (`ADR-0117`).
+    ///
+    /// A **label on an ordinary group**, not a kind: the group is a `manual` row that a user may
+    /// rename, reorder, fill with ordinary servers and delete like any other. The flag does exactly
+    /// two things — `a` inside the group opens the acquire modal, and the group is pinned to the
+    /// front of the `[`/`]` walk — and neither of them is a property of the group's storage.
+    ///
+    /// It defaults to `false` on the wire so a client built before the column existed still decodes a
+    /// group it is sent.
+    #[serde(default)]
+    pub warp_label: bool,
     pub traffic_up_total: u64,
     pub traffic_down_total: u64,
     pub last_update_at_ms: Option<i64>,

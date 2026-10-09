@@ -1,28 +1,23 @@
-//! The WARP subsystem's `w` algorithm, driven the way the interface will drive it (handbook §5 W-3,
-//! §7.3; `ADR-0080`).
+//! The WARP slice after `ADR-0117`: acquire, fold, forget, and the sidecar registry's refusals.
 //!
-//! # Why this file exists at all
+//! # What this file is, and what it deliberately is not any more
 //!
-//! §5 W-3's pass criterion is a *sequence*: "Primary A → `w` → Primary WARP → `w` → Primary A". It
-//! needs an engine that **succeeds**, which no environmental engine can be made to do on demand, so
-//! the algorithm is written against two seams — [`TunnelEngine`] and [`PrimarySwitch`] — and this
-//! file drives it with a scripted engine and a recording Primary.
+//! The subsystem used to have an algorithm — a `w` key that moved the Primary role onto a WARP
+//! tunnel and back — and this file drove it with a scripted engine and a recording Primary. That
+//! algorithm is gone: `w` now reveals the labelled group, and connecting a node is the ordinary
+//! `connect_primary` every other server uses. What remains that is genuinely WARP's is **acquire**
+//! (register or import, and write one self-contained node row), the **fold** that retires the old
+//! catalogue, and the **sidecar registry** that starts and stops a node's loopback process.
 //!
-//! That is the same move iteration 24 made, and it does not soften anything:
-//! [`a_sidecar_that_cannot_tunnel_refuses`] asserts that the **production** path still refuses, and
-//! [`a_failed_up_leaves_the_node_but_moves_no_primary`] that it moves no Primary. What `ADR-0112`
-//! changed is *where the row comes from*: a WARP profile is an ordinary node, so its row exists
-//! whether or not it is connected, and §7.3's "engine first, row second" is replaced by §11.3's "the
-//! next connect heals a row the user deleted".
+//! Those three are what this file asserts.
 //!
-//! # What this never does
+//! # What it never does
 //!
-//! It never spawns a real engine and never applies a real runtime: `PrimarySwitch` here is a
-//! recorder. The actor's own process handling is W-2's, and the runtime's plan is `neko-runtime`'s —
-//! both have their own tests, and a hermetic test that reached either would be reaching the one thing
-//! it must not (see `zapret_slice`'s header for the same argument about the raw tier).
-//!
-//! No network: the scripted engine answers probes without one.
+//! It never spawns a real engine, never reaches the network and never applies a runtime. The two
+//! engine-facing tests point their resolvers at an empty install root, so "the engine is not
+//! installed" is the answer under test rather than an accident of the machine. The `wg-quick`
+//! fixtures are placeholder keys — the parser checks a key's *presence*, not its curve — so no real
+//! secret is committed.
 //!
 //! Compiled only with the subsystem it exercises: `ADR-0084` puts `neko_control::warp` behind the
 //! `warp` feature, which `ADR-0105` turned **on** by default — so an ordinary `cargo test` compiles
@@ -30,227 +25,17 @@
 
 #![cfg(feature = "warp")]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-
-use neko_control::warp::{
-    BoxFuture, PrimarySwitch, TunnelEngine, WarpEngineContext, WarpEngineHandle, WarpService,
-};
-use neko_domain::warp::{WarpPhase, WarpProbeReport, WarpSnapshot, WarpVerdict};
-use neko_domain::{ErrorCode, ServerId};
+use neko_control::warp::{WarpAcquire, WarpEngineContext, WarpEngineHandle};
+use neko_domain::{ErrorCode, GroupId};
 use neko_platform::{AppConfig, AppPaths};
 use neko_runtime::XrayResolver;
+use neko_runtime::warp::account::WarpAccount;
 use neko_runtime::warp::resolver::UsqueResolver;
 use neko_store::DbHandle;
-use std::time::Duration;
-
-// ── the doubles ──────────────────────────────────────────────────────────────────────────────────
-
-/// A `TunnelEngine` that succeeds (or refuses) on demand and counts what it was asked.
-struct ScriptedEngine {
-    snapshot: Mutex<WarpSnapshot>,
-    up_result: Mutex<Option<Result<(), neko_domain::PublicError>>>,
-    down_calls: AtomicUsize,
-    up_calls: AtomicUsize,
-    /// The §7.3 п.1 case: nothing is installed, so `up` must refuse before it is asked to try.
-    unavailable: bool,
-    /// How often the service asked the engine to republish before reading its snapshot.
-    refresh_calls: AtomicUsize,
-    /// The account file `refresh` recomposes from, so this fake answers like the real actor:
-    /// `registered` tracks the file rather than a field the test set once.
-    account_file: Option<std::path::PathBuf>,
-}
-
-impl ScriptedEngine {
-    fn up_ok() -> Arc<Self> {
-        Arc::new(Self {
-            snapshot: Mutex::new(WarpSnapshot::default()),
-            up_result: Mutex::new(Some(Ok(()))),
-            down_calls: AtomicUsize::new(0),
-            up_calls: AtomicUsize::new(0),
-            refresh_calls: AtomicUsize::new(0),
-            account_file: None,
-            unavailable: false,
-        })
-    }
-
-    fn with_snapshot(snapshot: WarpSnapshot) -> Arc<Self> {
-        Arc::new(Self {
-            snapshot: Mutex::new(snapshot),
-            up_result: Mutex::new(Some(Ok(()))),
-            down_calls: AtomicUsize::new(0),
-            up_calls: AtomicUsize::new(0),
-            refresh_calls: AtomicUsize::new(0),
-            account_file: None,
-            unavailable: false,
-        })
-    }
-
-    /// An engine that reports itself **not** installed — the §7.3 п.1 precondition case.
-    fn unavailable() -> Arc<Self> {
-        Arc::new(Self {
-            snapshot: Mutex::new(WarpSnapshot::default()),
-            up_result: Mutex::new(Some(Ok(()))),
-            down_calls: AtomicUsize::new(0),
-            up_calls: AtomicUsize::new(0),
-            refresh_calls: AtomicUsize::new(0),
-            account_file: None,
-            unavailable: true,
-        })
-    }
-
-    /// An engine that answers `refresh` from a real account file, the way the actor does.
-    fn composing(account_file: std::path::PathBuf) -> Arc<Self> {
-        Arc::new(Self {
-            snapshot: Mutex::new(WarpSnapshot::default()),
-            up_result: Mutex::new(Some(Ok(()))),
-            down_calls: AtomicUsize::new(0),
-            up_calls: AtomicUsize::new(0),
-            refresh_calls: AtomicUsize::new(0),
-            account_file: Some(account_file),
-            unavailable: false,
-        })
-    }
-
-    fn publish(&self, snapshot: WarpSnapshot) {
-        *self.snapshot.lock().expect("the snapshot lock") = snapshot;
-    }
-}
-
-impl TunnelEngine for ScriptedEngine {
-    fn snapshot(&self) -> WarpSnapshot {
-        self.snapshot.lock().expect("the snapshot lock").clone()
-    }
-
-    fn engine_available(&self) -> bool {
-        !self.unavailable
-    }
-
-    fn up<'a>(
-        &'a self,
-        _profile: &'a str,
-        _port: u16,
-        _wanted: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<(), neko_domain::PublicError>> {
-        Box::pin(async move {
-            self.up_calls.fetch_add(1, Ordering::SeqCst);
-            let outcome = self
-                .up_result
-                .lock()
-                .expect("the result lock")
-                .clone()
-                .unwrap_or(Ok(()));
-            if outcome.is_ok() {
-                let mut next = self.snapshot.lock().expect("the snapshot lock").clone();
-                next.phase = WarpPhase::Up;
-                next.variant = Some("h3".to_owned());
-                next.last_probe = Some(WarpProbeReport {
-                    variant: "h3".to_owned(),
-                    at_ms: 1,
-                    verdict: WarpVerdict::On,
-                    latency_ms: Some(12),
-                    detail: None,
-                });
-                *self.snapshot.lock().expect("the snapshot lock") = next;
-            }
-            outcome
-        })
-    }
-
-    fn down(&self, _profile: Option<&str>) -> BoxFuture<'_, Result<(), neko_domain::PublicError>> {
-        Box::pin(async move {
-            self.down_calls.fetch_add(1, Ordering::SeqCst);
-            let mut next = self.snapshot.lock().expect("the snapshot lock").clone();
-            next.phase = WarpPhase::Idle;
-            next.variant = None;
-            *self.snapshot.lock().expect("the snapshot lock") = next;
-            Ok(())
-        })
-    }
-
-    fn test<'a>(
-        &'a self,
-        _profile: &'a str,
-        _port: u16,
-    ) -> BoxFuture<'a, Result<Vec<WarpProbeReport>, neko_domain::PublicError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    /// Recompose the way `WarpActor::compose` does: `registered` is the **file**, and the phase
-    /// follows it. A fake that kept a fixed snapshot would have passed while the product printed
-    /// `registered: true` beside an `account.json` it had just deleted.
-    fn refresh(&self) -> BoxFuture<'_, Result<(), neko_domain::PublicError>> {
-        Box::pin(async move {
-            self.refresh_calls.fetch_add(1, Ordering::SeqCst);
-            if let Some(path) = self.account_file.as_ref() {
-                let mut next = self.snapshot.lock().expect("the snapshot lock").clone();
-                next.registered = path.is_file();
-                if !next.registered {
-                    next.phase = WarpPhase::Absent;
-                    next.variant = None;
-                    next.last_probe = None;
-                }
-                *self.snapshot.lock().expect("the snapshot lock") = next;
-            }
-            Ok(())
-        })
-    }
-}
-
-/// A `PrimarySwitch` that records every move instead of applying one.
-#[derive(Default)]
-struct RecordingPrimary {
-    current: Mutex<Option<ServerId>>,
-    connects: Mutex<Vec<ServerId>>,
-    disconnects: AtomicUsize,
-    /// When set, `connect_primary` fails with this — the "the user changed something at the same
-    /// moment" case that rule §22.16 is written for.
-    fail_with: Mutex<Option<neko_domain::PublicError>>,
-}
-
-impl RecordingPrimary {
-    fn empty() -> Arc<Self> {
-        Arc::new(Self::default())
-    }
-}
-
-impl PrimarySwitch for RecordingPrimary {
-    fn current_primary(&self) -> Option<ServerId> {
-        *self.current.lock().expect("the current lock")
-    }
-
-    fn connect_primary(
-        &self,
-        server_id: ServerId,
-    ) -> BoxFuture<'_, Result<(), neko_domain::PublicError>> {
-        Box::pin(async move {
-            if let Some(error) = self.fail_with.lock().expect("the failure lock").clone() {
-                return Err(error);
-            }
-            self.connects
-                .lock()
-                .expect("the connect log")
-                .push(server_id);
-            *self.current.lock().expect("the current lock") = Some(server_id);
-            Ok(())
-        })
-    }
-
-    fn disconnect_primary(&self) -> BoxFuture<'_, Result<(), neko_domain::PublicError>> {
-        Box::pin(async move {
-            if let Some(error) = self.fail_with.lock().expect("the failure lock").clone() {
-                return Err(error);
-            }
-            self.disconnects.fetch_add(1, Ordering::SeqCst);
-            *self.current.lock().expect("the current lock") = None;
-            Ok(())
-        })
-    }
-}
 
 // ── the fixture ──────────────────────────────────────────────────────────────────────────────────
 
-/// A private application root plus the two services the slice drives.
+/// A private application root, the database inside it, and the two resolver roots.
 struct TempRoot {
     root: std::path::PathBuf,
     paths: AppPaths,
@@ -274,141 +59,67 @@ impl TempRoot {
         Self { root, paths, db }
     }
 
-    /// A service over this root, with the engine and the snapshot the caller wants it to see.
-    fn service(&self, engine: Arc<dyn TunnelEngine>) -> WarpService {
-        WarpService::new(
+    /// The acquire surface over this root, with **no engine installed**.
+    ///
+    /// Both resolvers point at an empty install root on purpose: nothing in this file starts a
+    /// sidecar, and a resolver that *could* find a binary would make "the engine is not installed"
+    /// untestable.
+    fn acquire(&self) -> WarpAcquire {
+        let cfg = base_config();
+        WarpAcquire::new(
             self.paths.clone(),
             self.db.clone(),
-            engine,
-            None,
-            &base_config(),
-        )
-    }
-
-    /// A service whose engine **is** the real actor, with no engine installed on disk.
-    ///
-    /// Used only where the actor itself is the thing under test: its snapshot composition, and its
-    /// refusal when nothing is installed. The sidecar is never started, because there is nothing to
-    /// start it with.
-    fn service_with_actor(&self) -> (WarpService, WarpEngineHandle) {
-        let cfg = base_config();
-        let handle = WarpEngineHandle::spawn(WarpEngineContext {
-            accounts: neko_runtime::warp::account::AccountStore::new(
-                self.paths.warp_account_file(),
-            ),
-            profiles: neko_runtime::warp::ProfileStore::new(self.paths.warp_profiles_dir()),
-            paths: self.paths.clone(),
-            port: neko_domain::ports::warp_port(cfg.socks_port),
-            db: self.db.clone(),
-            runtime: None,
-            resolver: UsqueResolver {
+            UsqueResolver {
                 install_root: self.root.join("install"),
                 release_mode: false,
             },
-            // Pointed at the same empty install root as the MASQUE one: this test never starts a
-            // sidecar, and a resolver that *could* find a binary would make "the engine is not
-            // installed" untestable.
-            xray: XrayResolver {
+            XrayResolver {
                 install_root: self.root.join("install"),
                 release_mode: false,
             },
             cfg,
-        });
-        let service = WarpService::new(
-            self.paths.clone(),
-            self.db.clone(),
-            Arc::new(handle.clone()),
-            Some(handle.clone()),
-            &base_config(),
-        );
-        (service, handle)
+        )
     }
 
-    /// Install a stub `usque` beside the app, so the real actor resolves an engine.
-    ///
-    /// The stub prints the pinned banner shape and nothing else: the two tests that use the real
-    /// actor are about what happens **after** the engine is found (a silent engine refuses, the
-    /// snapshot says `Absent`/`Idle`), and without a binary on disk the first failure would be
-    /// `WarpEngineUnavailable`, which is a different question.
-    fn install_stub_engine(&self) {
-        let dir = self.root.join("install/bin");
-        std::fs::create_dir_all(&dir).expect("create bin/");
-        let path = dir.join(if cfg!(windows) { "usque.cmd" } else { "usque" });
-        let script = if cfg!(windows) {
-            "@echo off\r\nusque version: v4.2.1\r\n"
-        } else {
-            "#!/bin/sh\necho 'usque version: v4.2.1'\n"
-        };
-        std::fs::write(&path, script).expect("write the stub");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-                .expect("make the stub executable");
-        }
+    /// The real sidecar actor, with no engine installed on disk.
+    fn actor(&self) -> WarpEngineHandle {
+        WarpEngineHandle::spawn(WarpEngineContext {
+            paths: self.paths.clone(),
+            resolver: UsqueResolver {
+                install_root: self.root.join("install"),
+                release_mode: false,
+            },
+            xray: XrayResolver {
+                install_root: self.root.join("install"),
+                release_mode: false,
+            },
+            cfg: base_config(),
+        })
     }
 
-    /// Write an account file **and the catalogue row that goes with it**.
-    ///
-    /// Both, because since `ADR-0112` a profile is what `up` starts: the file alone is a machine that
-    /// is registered by one definition (`accounts.exists()`) and unregistered by the other (the
-    /// catalogue is empty), and `resolve_profile` asks the second one. The real product never sees
-    /// that state — the actor's first `compose` materialises the legacy row
-    /// (`Actor::ensure_legacy_profile`) — but a scripted engine cannot run the actor's `refresh`, so
-    /// the fixture writes what the actor would have written.
-    async fn write_account(&self) {
-        let store = neko_runtime::warp::account::AccountStore::new(self.paths.warp_account_file());
-        store
-            .store(&fixture_account())
-            .expect("write the account file");
-        self.db
-            .warp_add_profile(legacy_profile_draft())
-            .await
-            .expect("materialise the legacy profile, as the actor's first compose does");
-    }
-
-    /// Insert an ordinary SOCKS row and return its id — "Primary A" in the `w` sequence.
-    ///
-    /// A real row rather than a bare `ServerId`, because §7.3 OFF п.1 restores `previous_primary` only
-    /// if it **still exists**, and `warp_state.previous_primary` is deliberately not a foreign key
-    /// (§8.2). A test that invented an id would be testing the disconnect branch.
-
-    /// Wait until `predicate` holds, or give up with the last snapshot in the panic.
-    async fn wait_for_snapshot(
-        &self,
-        handle: &WarpEngineHandle,
-        predicate: impl Fn(&WarpSnapshot) -> bool,
-    ) -> WarpSnapshot {
-        for _ in 0..40 {
-            let snapshot = handle.snapshot();
-            if predicate(&snapshot) {
-                return snapshot;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!(
-            "the actor never published the expected snapshot; last = {:?}",
-            handle.snapshot()
-        );
-    }
-
-    /// Accept the terms in the stored row, which is what `setup` does and what `up` checks.
-    async fn accept_tos(&self) {
-        let mut state = self.db.load_warp_state().await.expect("read the state row");
-        state.tos_accepted_at = Some(1);
-        self.db
-            .save_warp_state(state)
-            .await
-            .expect("write the state row");
-    }
-
-    async fn group_named(&self, name: &str) -> Option<neko_domain::GroupSummary> {
+    /// The labelled group, if one exists.
+    async fn warp_group(&self) -> Option<neko_domain::GroupSummary> {
         self.db
             .list_groups()
             .await
             .expect("list groups")
             .into_iter()
-            .find(|group| group.name == name)
+            .find(|group| group.warp_label)
+    }
+
+    /// The rows of a group.
+    async fn rows(&self, group: GroupId) -> Vec<neko_domain::ServerSummary> {
+        self.db
+            .list_summaries(group)
+            .await
+            .expect("list summaries")
+            .1
+    }
+
+    fn write(&self, name: &str, body: &str) -> std::path::PathBuf {
+        let path = self.root.join(name);
+        std::fs::write(&path, body).expect("write the fixture");
+        path
     }
 }
 
@@ -418,9 +129,7 @@ impl Drop for TempRoot {
     }
 }
 
-/// The configuration every service in this file is built with: one base port, everything else the
-/// product's own default. A function rather than a method because nothing about it is per-root, and
-/// a method that reads nothing of `self` is a lie about what it depends on.
+/// The configuration every service in this file is built with: the product's own defaults.
 fn base_config() -> AppConfig {
     AppConfig {
         socks_port: neko_domain::ports::DEFAULT_BASE_PORT,
@@ -428,14 +137,27 @@ fn base_config() -> AppConfig {
     }
 }
 
-/// A ten-field account shaped like `usque` v4.2.1's `config.Config`, with no live device.
+/// A WARP `wg-quick` file: the WARP peer key, the WARP tunnel address, an endpoint, no obfuscation
+/// parameters (the defaults `S=0`, `H=1..4` are what a WARP server accepts).
+const WARP_CONF: &str = "[Interface]\nPrivateKey = <placeholder>\nAddress = 172.16.0.2/32\nMTU = 1280\n\n[Peer]\nPublicKey = bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=\nAllowedIPs = 0.0.0.0/0\nEndpoint = 162.159.195.1:2408\n";
+
+/// The same WARP peer and endpoint, but a **different interface key** — a second device.
 ///
-/// The secrets are syntactically valid base64 and nothing else: this file is never used for a
-/// registration and never reaches the network. It exists so the "registered" precondition has a real
-/// file behind it (rule §22.11 is about where secrets may live, not about whether a test may write
-/// one).
-fn fixture_account() -> neko_runtime::warp::account::WarpAccount {
-    neko_runtime::warp::account::WarpAccount {
+/// Every WARP `wg-quick` file carries the same peer key, so the peer is not what tells two devices
+/// apart; the interface's private key is. This fixture exists to assert exactly that.
+const WARP_CONF_SECOND_DEVICE: &str = "[Interface]\nPrivateKey = <placeholder-two>\nAddress = 172.16.0.3/32\nMTU = 1280\n\n[Peer]\nPublicKey = bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=\nAllowedIPs = 0.0.0.0/0\nEndpoint = 162.159.195.1:2408\n";
+
+/// A file whose peer is **not** WARP's: it must be refused by name, not imported as a node that can
+/// never connect.
+const NOT_WARP_CONF: &str = "[Interface]\nPrivateKey = <placeholder>\nAddress = 172.16.0.2/32\n\n[Peer]\nPublicKey = aGVsbG8td29ybGQtcGxhY2Vob2xkZXItbm90LWtleQ=\nAllowedIPs = 0.0.0.0/0\nEndpoint = 1.2.3.4:51820\n";
+
+/// A MASQUE account shaped like `usque` v4.2.1's `config.Config`, with no live device.
+///
+/// The secrets are syntactically valid base64 and nothing else: this file never registers anything
+/// and never reaches the network. It exists so the fold has a real account file to read (rule §22.11
+/// is about where secrets may live, not about whether a test may write one).
+fn fixture_account() -> WarpAccount {
+    WarpAccount {
         private_key: neko_domain::SecretString::new(
             "MHcCAQEEIB2x0m2qgIUlB8b3lZ1o0eJ7F2gH5kL8nP0qR3sT6uV9wXYzAgMBAAECggEBAK1l0m2q",
         ),
@@ -453,308 +175,31 @@ fn fixture_account() -> neko_runtime::warp::account::WarpAccount {
     }
 }
 
-/// The catalogue row the actor materialises for a machine whose only WARP state is `account.json`.
-///
-/// Written here rather than read back from the actor, because the tests that use it drive a
-/// **scripted** engine: the row is a fixture, and a fixture that asked the production code to make
-/// itself would be testing the production code's materialisation inside every unrelated test.
-fn legacy_profile_draft() -> neko_store::WarpProfileDraft {
-    neko_store::WarpProfileDraft {
-        id: neko_domain::warp::WARP_LEGACY_PROFILE_ID.to_owned(),
-        name: neko_domain::warp::WARP_LEGACY_PROFILE_NAME.to_owned(),
-        source: neko_domain::warp::WarpProfileSource::Generated,
-        tunnel: neko_domain::warp::WarpTunnelKind::Masque,
-        endpoint: Some("192.0.2.10".to_owned()),
-        decoy: None,
-        has_client_id: false,
-        third_party_key: false,
-        created_at_ms: 1_700_000_000_000,
-    }
-}
+// ── acquire ──────────────────────────────────────────────────────────────────────────────────────
 
-// ── the criteria ─────────────────────────────────────────────────────────────────────────────────
-
-/// §5 W-3 п.1: `up` creates the `WARP` group and its **node** row, idempotently, and a row the user
-/// deleted is healed by the next `up` (§11.3).
-///
-/// The row's shape is the pivot's own assertion (`ADR-0113`): it is an ordinary node whose address is
-/// the tunnel's and whose sidecar lives in the spec, not a SOCKS row that *is* the sidecar.
-/// `ADR-0112`: one profile, one row, one port — and **two** profiles at once.
-///
-/// The pivot's own acceptance criterion, in one place. Before it, a WARP installation had exactly one
-/// SOCKS row and exactly one sidecar port, and "connect to WARP" meant "the WARP thing", not "this
-/// node". Here two catalogue profiles each get their own row in the same group, on their own port,
-/// and each row reaches back to the profile it belongs to — which is the link
-/// `AppService::connect_primary` walks before it dials.
-/// §5 W-3 п.2: the whole `w` sequence — Primary A → WARP → A — with `previous_primary` never holding
-/// the WARP row.
-/// Rule §22.16 / §7.3 OFF п.3: when the Primary cannot be restored, the sidecar **keeps running**.
-/// §7.3's last paragraph: if the user moved Primary by hand, `w` OFF must **not** drag them back.
-/// The gate that must survive everything else: a sidecar that starts and does not tunnel makes `up`
-/// **refuse**, and nothing is recorded as connected (handbook §7.2, rule §22.18, gate G-8).
-///
-/// Since `ADR-0083` the variant table is no longer empty, so the refusal comes from the engine rather
-/// than from the table. The property `up` must keep is identical either way: a `w` that cannot tunnel
-/// must not leave the machine believing it has a working channel.
-///
-/// The node's row exists before the engine is asked (see
-/// [`a_failed_up_leaves_the_node_but_moves_no_primary`]), and that is the only difference from the
-/// pre-`ADR-0112` shape of this test.
-/// The actor composes its own snapshot, and the phase comes from the **file** (handbook §8.3).
-#[tokio::test]
-async fn the_actor_reports_absent_from_the_file_and_idle_once_the_account_is_there() {
-    let root = TempRoot::new("actor-snapshot");
-    root.install_stub_engine();
-    let (service, handle) = root.service_with_actor();
-
-    let absent = handle.snapshot();
-    assert_eq!(absent.phase, WarpPhase::Absent);
-    assert!(!absent.registered);
-    assert_eq!(
-        absent.port,
-        neko_domain::ports::warp_port(base_config().socks_port)
-    );
-    assert_eq!(
-        service.status().phase,
-        WarpPhase::Absent,
-        "the service reports the actor's snapshot, not a second opinion"
-    );
-
-    root.write_account().await;
-    // The account file now exists and parses. The actor learns this from its own periodic compose —
-    // a `forget` or a `setup` in another process must reach the snapshot too — so the test waits for
-    // the publish rather than assuming a duration.
-    let idle = root
-        .wait_for_snapshot(&handle, |snapshot| snapshot.registered)
-        .await;
-    assert!(idle.registered);
-    assert_eq!(
-        idle.phase,
-        WarpPhase::Idle,
-        "`Idle` is registered-and-stopped; it is not `Up` and it is not `Absent`"
-    );
-}
-
-/// `forget` deletes nothing when the Primary could not be restored (§11.2).
-/// `forget` on the happy path: restore, stop, delete the account, clear the row's record — and leave
-/// the SOCKS row itself in place (§11.2's last clause).
-/// The snapshot `forget` hands back must describe the machine **after** the deletion.
-///
-/// The defect this pins: `forget` deleted `account.json`, then read the snapshot the engine actor
-/// had published earlier and returned it — so `nekotui warp forget --yes` printed `registered:
-/// true` and `phase: Idle` for a machine that had just lost its account, and a header drawing the
-/// same snapshot would have shown a WARP that no longer existed. The engine composes that snapshot
-/// from the file, so the fix is to ask it to republish before reading (`TunnelEngine::refresh`), not
-/// to wait for the health tick.
-#[tokio::test]
-async fn forget_publishes_the_deletion_before_reading_its_own_snapshot() {
-    let root = TempRoot::new("forget-fresh");
-    root.write_account().await;
-    root.accept_tos().await;
-    let engine = ScriptedEngine::composing(root.paths.warp_account_file());
-    let service = root.service(Arc::clone(&engine) as Arc<dyn TunnelEngine>);
-
-    // Published while the account is still there, exactly as the actor would have it.
-    engine.publish(WarpSnapshot {
-        registered: true,
-        phase: WarpPhase::Idle,
-        ..WarpSnapshot::default()
-    });
-
-    let snapshot = service
-        .forget(&*RecordingPrimary::empty())
-        .await
-        .expect("forget");
-
-    assert!(!root.paths.warp_account_file().exists(), "the file is gone");
-    assert!(
-        engine.refresh_calls.load(Ordering::SeqCst) >= 1,
-        "the service must ask the engine to republish before it reads the snapshot it invalidated"
-    );
-    assert!(
-        !snapshot.registered,
-        "and the snapshot it returns must agree with the disk, not with the stale published one"
-    );
-    assert_eq!(snapshot.phase, WarpPhase::Absent, "§8.3: the file decides");
-}
-
-/// A machine with no engine reports `WarpEngineUnavailable` **before** anything is created (§7.3 п.1).
-#[tokio::test]
-async fn a_missing_engine_is_named_before_anything_is_written() {
-    let root = TempRoot::new("no-engine");
-    root.write_account().await;
-    root.accept_tos().await;
-    let engine = ScriptedEngine::unavailable();
-    let service = root.service(Arc::clone(&engine) as Arc<dyn TunnelEngine>);
-
-    let error = service.up(None, None).await.expect_err("no engine, no up");
-    assert_eq!(error.code, ErrorCode::WarpEngineUnavailable);
-    assert_eq!(
-        engine.up_calls.load(Ordering::SeqCst),
-        0,
-        "the precondition is checked before the engine is asked to do anything"
-    );
-    assert!(root.group_named("WARP").await.is_none());
-}
-
-/// The doctor line is the one the handbook asks for (§15.3): available, or unavailable and why.
-#[tokio::test]
-async fn doctor_names_the_first_missing_thing() {
-    // No stub engine here on purpose: the line under test is the "no binary" one, and installing a
-    // stub would make the honest next reason "no successful probe" instead.
-    let root = TempRoot::new("doctor");
-    let (service, _handle) = root.service_with_actor();
-    assert_eq!(
-        service.doctor().await.summary,
-        "аварийный канал недоступен: нет аккаунта (warp setup)"
-    );
-    assert_eq!(
-        service.doctor().await.variants_known,
-        2,
-        "ADR-0083: the two transports the engine documents are always known"
-    );
-
-    root.write_account().await;
-    root.accept_tos().await;
-    let doctor = service.doctor().await;
-    assert!(
-        doctor.registered && doctor.tos_accepted,
-        "both facts are read from the file and the row"
-    );
-    assert!(
-        doctor.summary.contains("нет бинарника usque"),
-        "with no engine installed, that is the next thing to fix: {}",
-        doctor.summary
-    );
-    assert!(
-        !doctor.row_present && !doctor.row_port_matches,
-        "no `w` has run, so there is no row to point at a port"
-    );
-    assert!(
-        doctor.secret_file_mode.contains("0600") || doctor.secret_file_mode.contains("ACL"),
-        "§13.4: the mode is reported for the platform, never assumed"
-    );
-}
-
-/// §7.3 ON п.2: when the engine cannot tunnel, `up` refuses and the Primary is not touched.
-///
-/// # What `ADR-0112` changed here, and what it did not
-///
-/// The node's row **is** created before the engine is asked to start — a WARP profile is an ordinary
-/// node, and a node exists whether or not it is connected. §7.3's "engine first, row second" was a
-/// rule about a model where the row existed *only* to represent a live tunnel; the rule that replaces
-/// it is §11.3 ("the next connect heals a row the user deleted"). What must not happen is unchanged
-/// and is what this test asserts: **nothing connects**, and the Primary the user chose stays theirs.
-/// §7.3 OFF п.1 with nothing to go back to: a first `w` on a machine that had no Primary at all.
-///
-/// The plan WARP-only is legal (ADR-0064), so OFF disconnects rather than inventing a previous
-/// server. Asserted because the alternative — restoring some remembered id — is the failure a user
-/// would notice immediately, by being moved onto a server they never chose.
-/// Rule §22.17 (`Failed` never moves Primary) and §7.3 п.4 on a restart: the failure is visible, the
-/// Primary stays where it was, and pressing `w` afterwards still knows where to put the user back.
-/// Handbook §15.3: the doctor's one line for a `Failed` channel is the "no successful probe" one.
-///
-/// The snapshot here is built by hand rather than reached through the actor, because the question is
-/// the doctor's: given a snapshot that says `Failed` with a failed probe in it, does the summary
-/// still call the emergency channel available? A variant being named is not evidence, and evidence
-/// that is not a successful probe must not read as one.
-#[tokio::test]
-async fn the_doctor_does_not_call_a_failed_channel_available() {
-    let root = TempRoot::new("doctor-failed");
-    root.write_account().await;
-    root.accept_tos().await;
-    let failed = WarpSnapshot {
-        generation: 4,
-        phase: WarpPhase::Failed,
-        registered: true,
-        tos_accepted: true,
-        engine_available: true,
-        variant: Some("h3".to_owned()),
-        last_probe: Some(WarpProbeReport {
-            variant: "h3".to_owned(),
-            at_ms: 1_700_000_000_000,
-            verdict: WarpVerdict::Off,
-            latency_ms: Some(180),
-            detail: Some("the edge answered, and it is not WARP".to_owned()),
-        }),
-        incident: Some(neko_domain::warp::WarpIncident {
-            code: ErrorCode::WarpUnreachable,
-            message: "ни один вариант не ответил".to_owned(),
-            per_variant: Vec::new(),
-        }),
-        ..WarpSnapshot::default()
-    };
-    let engine = ScriptedEngine::with_snapshot(failed);
-    let service = root.service(Arc::clone(&engine) as Arc<dyn TunnelEngine>);
-
-    let doctor = service.doctor().await;
-    assert!(
-        doctor.summary.contains("нет ни одной успешной пробы"),
-        "an `Off` verdict is a reachable Cloudflare edge that is not us, which is not a working \
-         channel ({})",
-        doctor.summary
-    );
-    assert!(
-        !doctor.summary.contains("доступен (вариант"),
-        "the `Up` sentence must not be reachable from a `Failed` snapshot: {}",
-        doctor.summary
-    );
-    assert_eq!(
-        doctor.probes.len(),
-        1,
-        "the evidence is reported with the verdict, so the user can tell a blocked network from a \
-         wrong variant"
-    );
-    assert_eq!(doctor.probes[0].verdict, WarpVerdict::Off);
-}
-
-// ── the catalogue (`ADR-0100`) ──────────────────────────────────────────────────────────────────
-
-/// A WARP `wg-quick` file: the WARP peer key, the WARP tunnel address, an endpoint, no obfuscation
-/// parameters (the defaults `S=0`, `H=1..4` are what a WARP server accepts). The private key is a
-/// placeholder — the parser checks its *presence*, not its curve — so no real secret is committed.
-const WARP_CONF: &str = "[Interface]\nPrivateKey = <placeholder>\nAddress = 172.16.0.2/32\nMTU = 1280\n\n[Peer]\nPublicKey = bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=\nAllowedIPs = 0.0.0.0/0\nEndpoint = 162.159.195.1:2408\n";
-
-/// A file whose peer is **not** WARP's: it must be refused by name, not imported as a profile that
-/// can never connect.
-const NOT_WARP_CONF: &str = "[Interface]\nPrivateKey = <placeholder>\nAddress = 172.16.0.2/32\n\n[Peer]\nPublicKey = aGVsbG8td29ybGQtcGxhY2Vob2xkZXItbm90LWtleQ=\nAllowedIPs = 0.0.0.0/0\nEndpoint = 1.2.3.4:51820\n";
-
-/// An imported `.conf` becomes a **self-contained node row** in the WARP group (`ADR-0117`): the
-/// credentials ride in the spec, two imports are two nodes, and no catalogue row is written.
+/// An imported `.conf` becomes a **self-contained node row** in the labelled group (`ADR-0117`): the
+/// credentials ride in the spec, two different devices are two nodes, and no catalogue row is written.
 #[tokio::test]
 async fn an_imported_file_becomes_a_self_contained_node_row() {
-    let root = TempRoot::new("profile-crud");
-    let engine = ScriptedEngine::up_ok();
-    let service = root.service(Arc::clone(&engine) as Arc<dyn TunnelEngine>);
+    let root = TempRoot::new("import");
+    let acquire = root.acquire();
+    let first_file = root.write("first.conf", WARP_CONF);
+    let second_file = root.write("second.conf", WARP_CONF_SECOND_DEVICE);
 
-    let first_file = root.root.join("first.conf");
-    std::fs::write(&first_file, WARP_CONF).expect("write");
-    let second_file = root.root.join("second.conf");
-    std::fs::write(&second_file, WARP_CONF).expect("write");
+    let first = acquire.add_import(&first_file).await.expect("import 1");
+    let second = acquire.add_import(&second_file).await.expect("import 2");
 
-    let first = service
-        .profile_add_import(&first_file)
-        .await
-        .expect("import 1");
-    let second = service
-        .profile_add_import(&second_file)
-        .await
-        .expect("import 2");
-
-    let groups = root.db.list_groups().await.expect("groups");
-    let group = groups
-        .iter()
-        .find(|group| group.name == neko_domain::warp::WARP_GROUP_NAME)
-        .expect("the WARP group exists");
-    let (_, rows) = root.db.list_summaries(group.id).await.expect("rows");
+    let group = root.warp_group().await.expect("the labelled group exists");
+    let rows = root.rows(group.id).await;
     assert_eq!(rows.len(), 2, "two imports, two node rows");
     assert!(
         rows.iter().any(|row| row.id.to_string() == first.id),
         "the added id is the node row's id"
     );
     assert!(rows.iter().any(|row| row.id.to_string() == second.id));
-    // The row is self-contained: its spec reads back as a WgWarpSpec with a usable account, and
-    // the tunnel is the file's own endpoint.
+
+    // The row is self-contained: its spec reads back as a `WgWarpSpec` with a usable account, and the
+    // tunnel is the file's own endpoint — the node **is** the tunnel, not the sidecar (`ADR-0113`).
     let stored = root
         .db
         .get_server(
@@ -776,43 +221,183 @@ async fn an_imported_file_becomes_a_self_contained_node_row() {
     }
 }
 
+/// Importing the **same** file twice updates one row instead of creating a second.
+///
+/// The dedupe key is a digest of the device's own private key, so the identity that decides "this is
+/// the same node" is the device's — not the file's name, not the moment of import, and not the peer
+/// key every WARP file shares. Without it, a user who re-imports after editing a comment in the file
+/// would accumulate rows they never asked for.
+#[tokio::test]
+async fn importing_the_same_file_twice_updates_one_row() {
+    let root = TempRoot::new("import-idempotent");
+    let acquire = root.acquire();
+    let file = root.write("warp.conf", WARP_CONF);
+
+    let first = acquire.add_import(&file).await.expect("import 1");
+    let second = acquire.add_import(&file).await.expect("import 2");
+    assert_eq!(first.id, second.id, "the same node, the same row");
+
+    let group = root.warp_group().await.expect("the labelled group exists");
+    assert_eq!(root.rows(group.id).await.len(), 1);
+}
+
 /// A non-WARP file is refused with the classification error, and nothing is written.
 #[tokio::test]
 async fn an_import_that_is_not_warp_creates_nothing() {
-    let root = TempRoot::new("profile-reject");
-    let engine = ScriptedEngine::up_ok();
-    let service = root.service(Arc::clone(&engine) as Arc<dyn TunnelEngine>);
-    let file = root.root.join("other.conf");
-    std::fs::write(&file, NOT_WARP_CONF).expect("write");
+    let root = TempRoot::new("import-reject");
+    let acquire = root.acquire();
+    let file = root.write("other.conf", NOT_WARP_CONF);
 
-    let error = service
-        .profile_add_import(&file)
-        .await
-        .expect_err("refused");
+    let error = acquire.add_import(&file).await.expect_err("refused");
     assert_eq!(error.code, ErrorCode::WarpProfileImportRejected);
     assert!(
-        service.profile_list().await.expect("list").is_empty(),
-        "a refused import leaves the catalogue untouched"
+        root.warp_group().await.is_none(),
+        "a refused import must not even create the group"
     );
 }
 
-/// A machine carrying the legacy `account.json` sees it as a catalogue row, so `up` and `profile`
-/// agree about what can run (`ADR-0100`).
+/// The status reports what the machine can do, and an engine that is not installed is **not** an
+/// error — it is the answer.
 #[tokio::test]
-async fn the_legacy_account_is_materialised_into_the_catalogue() {
-    let root = TempRoot::new("profile-legacy");
-    root.write_account().await;
-    let (service, _handle) = root.service_with_actor();
-    let listed = service.profile_list().await.expect("list");
+async fn the_status_names_the_engines_and_counts_the_nodes() {
+    let root = TempRoot::new("status");
+    let acquire = root.acquire();
+
+    let empty = acquire.status().await.expect("status");
+    assert_eq!(empty.group_id, None, "nothing has been acquired yet");
+    assert_eq!(empty.nodes, 0);
     assert!(
-        listed
-            .iter()
-            .any(|profile| profile.id == neko_domain::warp::WARP_LEGACY_PROFILE_ID),
-        "account.json becomes a profile: {listed:?}"
+        !empty.wireguard_engine && !empty.masque_engine,
+        "no binary is installed beside this test root"
     );
-    assert_eq!(
-        listed[0].tunnel,
-        neko_domain::warp::WarpTunnelKind::Masque,
-        "the legacy registration was MASQUE"
+
+    let file = root.write("warp.conf", WARP_CONF);
+    acquire.add_import(&file).await.expect("import");
+
+    let after = acquire.status().await.expect("status");
+    assert!(after.group_id.is_some());
+    assert_eq!(after.nodes, 1);
+}
+
+/// `forget` takes the whole labelled group, its nodes, and the previous model's secret files.
+#[tokio::test]
+async fn forget_removes_the_group_and_the_legacy_files() {
+    let root = TempRoot::new("forget");
+    let acquire = root.acquire();
+    let file = root.write("warp.conf", WARP_CONF);
+    acquire.add_import(&file).await.expect("import");
+
+    // A machine that carried the old model: an account file and a per-profile secrets directory.
+    let accounts = neko_runtime::warp::account::AccountStore::new(root.paths.warp_account_file());
+    accounts.store(&fixture_account()).expect("write account");
+    let profiles = neko_runtime::warp::ProfileStore::new(root.paths.warp_profiles_dir());
+    std::fs::create_dir_all(profiles.dir()).expect("create the profiles dir");
+    std::fs::write(profiles.dir().join("old.json"), "{}").expect("write a leftover secret file");
+
+    let removed = acquire.forget().await.expect("forget");
+    assert_eq!(removed, 1, "one node went with the group");
+    assert!(root.warp_group().await.is_none(), "the group is gone");
+    assert!(
+        !root.paths.warp_account_file().exists(),
+        "the account file is gone"
     );
+    assert!(!profiles.dir().exists(), "the profile directory is gone");
+}
+
+// ── the fold ─────────────────────────────────────────────────────────────────────────────────────
+
+/// The fold is idempotent, and it creates the labelled group even when there is nothing to fold.
+///
+/// The group is created **first**, before any profile is read, because every folded row has to land
+/// somewhere: a fold that read the catalogue and then discovered it had no group would have to hold
+/// every spec in memory or write half of them.
+#[tokio::test]
+async fn the_fold_creates_the_labelled_group_and_is_idempotent() {
+    let root = TempRoot::new("fold-empty");
+    let acquire = root.acquire();
+
+    assert_eq!(acquire.fold().await.expect("fold"), 0);
+    let group = root.warp_group().await.expect("the group is created");
+    assert_eq!(group.kind, neko_domain::GroupKind::Manual);
+
+    // A second run: the catalogue table is gone, so there is nothing to read and nothing to write.
+    assert_eq!(acquire.fold().await.expect("fold again"), 0);
+    let again = root.warp_group().await.expect("still exactly one group");
+    assert_eq!(again.id, group.id, "the fold never creates a second group");
+}
+
+/// A machine whose only WARP state is the legacy `account.json` gets one ordinary node out of the
+/// fold, and the file is consumed.
+#[tokio::test]
+async fn the_fold_turns_the_legacy_account_into_a_node() {
+    let root = TempRoot::new("fold-account");
+    let acquire = root.acquire();
+    let accounts = neko_runtime::warp::account::AccountStore::new(root.paths.warp_account_file());
+    accounts.store(&fixture_account()).expect("write account");
+
+    assert_eq!(acquire.fold().await.expect("fold"), 1);
+
+    let group = root.warp_group().await.expect("the group exists");
+    let rows = root.rows(group.id).await;
+    assert_eq!(rows.len(), 1, "the account became one node");
+    let stored = root
+        .db
+        .get_server(rows[0].id)
+        .await
+        .expect("read")
+        .expect("exists");
+    match &stored.spec {
+        neko_domain::ServerSpec::Mu(node) => {
+            assert!(node.account.is_usable(), "the credentials are in the spec");
+            assert_eq!(&*node.tunnel.host, "192.0.2.10");
+        }
+        other => panic!("a MASQUE registration is a `Mu` node, got {other:?}"),
+    }
+    assert!(
+        !root.paths.warp_account_file().exists(),
+        "the file was consumed by the fold, not copied"
+    );
+}
+
+// ── the sidecar registry ─────────────────────────────────────────────────────────────────────────
+
+/// A node whose engine is not installed is refused **by name**, before any process is started.
+///
+/// The error code is the contract: [`ErrorCode::WarpEngineUnavailable`] is what a connect to a `WGx`
+/// or `Mu` node on a machine without `xray`/`usque` has to report, and it has to be distinguishable
+/// from "the tunnel did not come up" — the first is a missing file the user can fix, the second is a
+/// network the user cannot.
+#[tokio::test]
+async fn a_node_whose_engine_is_missing_is_refused_by_name() {
+    let root = TempRoot::new("actor-no-engine");
+    let actor = root.actor();
+    let error = actor
+        .up_spec(
+            "node-1",
+            neko_runtime::warp::WarpSecrets::Masque(fixture_account()),
+        )
+        .await
+        .expect_err("no usque, no sidecar");
+    assert_eq!(error.code, ErrorCode::WarpEngineUnavailable);
+    assert!(
+        error.message.contains("usque"),
+        "the refusal names the engine that is missing: {}",
+        error.message
+    );
+}
+
+/// Releasing a registry that holds nothing is a success, not an error.
+///
+/// The sweep runs on every plan apply and after every test operation, so "there was nothing to stop"
+/// is its **ordinary** answer rather than an edge case — an error there would put a failure on
+/// screen every time a user connected an ordinary server.
+#[tokio::test]
+async fn retaining_nothing_is_a_success() {
+    let root = TempRoot::new("actor-retain-empty");
+    let actor = root.actor();
+    actor.retain(Vec::new()).await.expect("an empty sweep");
+    actor
+        .retain(vec!["node-1".to_owned()])
+        .await
+        .expect("a sweep that names a node nothing is running for");
 }

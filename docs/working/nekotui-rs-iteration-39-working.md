@@ -299,3 +299,108 @@ WgWarpSpec {                      MasqueWarpSpec {
   wire.rs-пути, CLI-субкоманды (bins/nekotui/src/warp.rs); оставить setup/status/add_*/fold.
   Затем A5 (WARP_SLOTS — нужен AUX-аллокатор для сайдкаров), C (groups.warp_label), B1 (схлоп
   дубликатов типов), E (run-package на копии БД, архив).
+
+---
+
+## 4. Сессия 2 (2026-10-09): «порт 2096 занят» + доделка фаз B3–E
+
+### 4.1 Наблюдаемый дефект (мейнтейнер, дословно)
+При нажатии `shift+=` / `shift+<цифра>` / `Enter` в WARP-группе:
+```
+the WARP sidecar port 2096 is already in use
+the WARP node 01a11c2f-… could not be started; the node was not reached
+```
+Ни 2096, ни 208N никто не занимает. Отдельного «WARP sidecar» быть не должно: WARP-профили —
+обычные wireguard-узлы, идущие через наш xray-сайдкар (тот же, что уже используется для xhttp).
+Тестер скорости запускался перед этим — он и «заблокировал» порт.
+
+### 4.2 Root cause (измерено в коде, не гипотеза)
+1. `AppService::ensure_sidecar_for` (`crates/neko-control/src/app.rs:4358`) всегда передаёт
+   **фиксированный** порт `ports::warp_port(base)` = 2096.
+2. `Actor::up_spec`/`up_inner` (`crates/neko-control/src/warp.rs:1095/1109`) ключуются по id узла;
+   `stop_running` вызывается только для **того же** ключа (`:1145`). Другой узел стартует второй
+   сайдкар на **тот же** 2096.
+3. Тестовые пути (latency `app.rs:2442`, speed `app.rs:2971`) вызывают `ensure_sidecar_for` и
+   **никогда** не останавливают сайдкар → он жив и держит 2096. Отсюда «тестер скорости подвесил».
+4. `RunningWarp::start` (`crates/neko-runtime/src/warp/engine.rs:170`) делает
+   `TcpListener::bind(127.0.0.1:2096)` → `AddrInUse` → `PortBusy` «already in use» (`:176`).
+5. Сироты прошлых запусков: `xray` на 2100–2102, cwd `/var/folders/…/T/NekoTUI-501/warp/sidecars/<id>`
+   (замерено `lsof`). Sweep (`engine.rs:557`) идёт только от текущего `warp_runtime_dir` и только
+   на старте процесса — сироту из другого `$TMPDIR` не видит.
+
+Вывод: **не «порт занят», а «порт один на все узлы».**
+
+### 4.3 Решение — ADR-0118 (порт эфемерный, по узлу)
+Порт SOCKS-сайдкара выбирает ОС (`bind 127.0.0.1:0`), ровно как у `RunningXray`
+(`crates/neko-runtime/src/xray/mod.rs:134`). Блок `WARP_SLOTS`/`warp_port`/`warp_port_at`/
+`warp_range` удаляется; `MAX_BASE_PORT = u16::MAX - AUX_SLOTS`. Реестр сайдкаров ключуется по id
+узла и помнит живой порт: `ensure(key, secrets) -> u16` идемпотентен, смена спека = перезапуск,
+сайдкары вне текущего плана останавливаются (`retain`). Снимок подсистемы не публикуется —
+состояние это таблица `servers` и обычная группа.
+
+### 4.4 Карта кодовой базы (точные координаты, HEAD `ec8e119`)
+| Что | Где |
+|---|---|
+| Порты блока | `crates/neko-domain/src/ports.rs` (`WARP_SLOTS` 77, `warp_port` 141, `warp_port_at` 157, `warp_range` 166, `MAX_BASE_PORT` 177) |
+| Тест на блок в exit.rs | `crates/neko-runtime/src/zapret/exit.rs:1176-1189` |
+| Старт сайдкара | `crates/neko-runtime/src/warp/engine.rs` (`RunningWarp::start` 160, sweep 499/557) |
+| Актёр | `crates/neko-control/src/warp.rs` (`Command` 275, `WarpEngineHandle` 307, `spawn` 328, `up_spec` 179/1095, `up_inner` 1109, `Actor` 556) |
+| Мост в app | `crates/neko-control/src/app.rs` (`ensure_sidecar_for` 4343, `ensure_warp_sidecar` 4379, callers 1542/1617/2442/2971/3431, `load_runtime_specs` 3420) |
+| Тестер | `crates/neko-runtime/src/tester.rs:164-215` (`warp_socks_port` 169/185, мост 191-194); coordinator `test_server` 504 |
+| Домен (старый словарь) | `crates/neko-domain/src/warp.rs` (898 строк, весь — snapshot/verdict/probe/incident/phase/profile) |
+| Новые спеки | `crates/neko-domain/src/warp_node.rs` (`WgWarpSpec` 495, `MasqueWarpSpec` 519) |
+| Store | `crates/neko-store/src/warp.rs` (NEW: `insert_warp_node` 93, `fold_warp_node` 620, `drop_warp_profiles_table` 678; OLD: каталог + `warp_state`) |
+| Миграции | `crates/neko-store/migrations/` — последняя `0016`; `CURRENT_SCHEMA_VERSION=16` (`src/migrations.rs:26`) |
+| Группы | `GroupSummary` `crates/neko-domain/src/group.rs:37`; `GROUP_SELECT` `crates/neko-store/src/actor.rs:2066`; сборка `:2049`; `create_group` `:2114` |
+| API | `crates/neko-api/src/{wire,client,server}.rs` (пути 256-272, методы 842-983, хендлеры 533-598) |
+| TUI | `crates/neko-tui/src/{state,app,reducer,render,modal/mod,input,action,server_details}.rs` |
+| CLI | `bins/nekotui/src/warp.rs` |
+| Верификатор | `scripts/verify-static.py` (warp-чеки 1638-2442) |
+| Тесты | `crates/neko-control/tests/warp_slice.rs` (8 тестов) |
+
+### 4.5 Фазы (каждая = зелёное дерево)
+
+**Фаза P — порт (P0, чинит наблюдаемый дефект)**
+- [ ] P1. `ports.rs`: удалить WARP-блок; `MAX_BASE_PORT = u16::MAX - AUX_SLOTS`; тесты.
+- [ ] P2. `exit.rs:1176-1189`: тест без `WARP_SLOTS`.
+- [ ] P3. `engine.rs`: `pub fn ephemeral_loopback_port() -> Result<u16, PublicError>`.
+- [ ] P4. `control/warp.rs`: `Command::UpSpec` без порта, ответ = `u16`; `up_spec(key, secrets)`:
+      живой → его порт, иначе эфемерный; `retain(keep)`; `stop_all`.
+- [ ] P5. `app.rs`: `ensure_sidecar_for` возвращает порт актёра; `load_runtime_specs` зовёт
+      `retain(ids плана)`; `stop_runtime` зовёт `stop_all`.
+- [ ] P6. Гейты: fmt / check×2 / test.
+
+**Фаза Q — вырезание мёртвой обвязки (B3/B4/B1/A5/C)**
+- [ ] Q1. Миграция `0017_warp_label.sql` + `CURRENT_SCHEMA_VERSION=17`; `groups.warp_label`
+      в `GroupSummary`/`GROUP_SELECT`/`create_group`; store: `ensure_warp_group` (метка),
+      `drop_warp_state_table`; фолд ставит метку.
+- [ ] Q2. TUI: `is_warp_group` → предикат метки; `WARP_GROUP_NAME` уходит; пин/`w` по метке.
+- [ ] Q3. Удалить снимок-словарь: `neko-domain/src/warp.rs` (кроме `WarpTunnelKind` → в
+      `warp_node.rs`), `Event::WarpStateChanged`, watch/health/probe/refresh у актёра,
+      `WarpService`-словарь, `/v1/warp/profiles`, CLI-каталог, TUI-маркер/контрол/`set_warp`.
+- [ ] Q4. Оставить acquire-поверхность: `GET /v1/warp` (краткий статус), `POST /v1/warp/setup`,
+      `POST /v1/warp/acquire`, `forget`.
+- [ ] Q5. Store: удалить каталог (`warp_profiles` CRUD) и `warp_state`.
+- [ ] Q6. `verify-static.py`: репоинт guard'ов (ADR-0112/0113/0115/0116/0117 + 1828/1897/1978/2015/
+      2027/2049/2303).
+- [ ] Q7. `ADR-0118` + supersede-указатели; README; CHANGELOG.
+
+**Фаза R — ворота**
+- [ ] R1. fmt / check×2 / test (обе конфигурации) / verify-static — зелёные.
+- [ ] R2. `just run-package` на копии прод-БД: connect WGx/Mu, тестер, повторный connect другого
+      узла — 2096 больше не возникает; сироты не накапливаются.
+- [ ] R3. Отчёт `docs/iteration_reports/nekotui-rs-iteration-39-report.md` (новый раздел) + архив
+      (hygiene `check_archive_hygiene`).
+
+### 4.6 Гипотезы/риски
+| Риск | Решение |
+|---|---|
+| Эфемерный порт «поедет» между ensure и компиляцией плана | Реестр помнит порт по ключу; ensure возвращает его; план компилируется из того же значения |
+| Сайдкары копятся (тест + connect разных узлов) | `retain(ids плана)` в `load_runtime_specs` + `stop_all` в `stop_runtime` |
+| Сироты прошлых запусков | sweep остаётся на старте; эфемерные порты делают их безвредными; ручная зачистка в R2 |
+| `WarpSnapshot` читается на каждом кадре (header) | Удаляется вместе с контролом; группа сама показывает узлы |
+| verify-static guard'ы держат удаляемые символы | Репоинт, не удаление (конвенция репозитория) |
+| Clippy RED (386 на HEAD) | Не ухудшать; A/B по изменённым файлам |
+
+### 4.7 Прогресс (дописывается)
+- **2026-10-09:** разведка завершена (карта §4.4, root cause §4.2); фаза P начата.

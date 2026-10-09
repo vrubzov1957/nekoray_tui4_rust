@@ -1825,24 +1825,38 @@ def check_dns_subsystem() -> None:
             and "name: spec.name.clone()" in read("crates/neko-import/src/zapret/pack.rs"),
         ),
         (
-            "WARP is reachable from the shell and the keys (handbook §5 W-4, §13.5)",
-            # The surface the handbook names: a `nekotui warp` subcommand, the API routes, the
-            # lowercase `w` group key, and the `Event` that repaints it. Asserted as text because a
-            # route that exists only in the client is a `404` that reads like a missing feature rather
-            # than a bug. Profile routes remain for CLI/service workflows; the TUI no longer exposes
-            # the obsolete second profile catalogue (`ADR-0116`).
+            "WARP is reachable from the shell and the keys (ADR-0117)",
+            # The surface after the pivot: four routes, five CLI verbs, the lowercase `w` group key,
+            # and no second catalogue anywhere. Asserted as text because a route that exists only in
+            # the client is a `404` that reads like a missing feature rather than a bug.
+            #
+            # **Repointed by `ADR-0117`/`ADR-0118` (iteration 39).** The toggle/ensure/profile-use
+            # routes and the `Event::WarpStateChanged` arm died with the subsystem they drove: a WARP
+            # node is an ordinary `servers` row, so connecting, testing and deleting it are the
+            # ordinary API. The deleted names are asserted **absent**, because a revert that put
+            # `/v1/warp/up` or the snapshot event back would otherwise pass silently.
             (ROOT / "bins/nekotui/src/warp.rs").exists()
             and "WARP_STATUS_PATH" in read("crates/neko-api/src/wire.rs")
-            and "WARP_PROFILES_PATH" in read("crates/neko-api/src/wire.rs")
+            and "WARP_ACQUIRE_PATH" in read("crates/neko-api/src/wire.rs")
+            and "WARP_FORGET_PATH" in read("crates/neko-api/src/wire.rs")
             and "pub async fn warp_profile_add_generated"
             in read("crates/neko-control/src/app.rs")
             and "KeyCode::Char('w') => Some(Action::WarpGroup)" in read("crates/neko-tui/src/input.rs")
             and "Action::WarpWindow" not in read("crates/neko-tui/src/input.rs")
-            and "Event::WarpStateChanged { snapshot }" in read("crates/neko-tui/src/app.rs")
+            and "WARP_PROFILES_PATH" not in read("crates/neko-api/src/wire.rs")
+            # The route *constants* are counted rather than one name being looked for, because a
+            # doc comment may legitimately mention a retired path (this file's own does) while a
+            # registered route may not. Four is the whole surface: read, register, acquire, forget.
+            and len(
+                re.findall(
+                    r"pub const WARP_\w+_PATH",
+                    read("crates/neko-api/src/wire.rs"),
+                )
+            )
+            == 4
+            and "Event::WarpStateChanged" not in read("crates/neko-tui/src/app.rs")
+            and "WarpSnapshot" not in read("crates/neko-api/src/wire.rs")
             and "EMBEDDED_PACK" in read("crates/neko-control/src/zapret.rs"),
-            # **Repointed by `ADR-0117` (iteration 39):** the toggle/ensure/profile-use routes and
-            # client methods were deleted with the catalogue flow they drove; the shell reaches WARP
-            # through `warp status/setup/profile add` and the ordinary node APIs.
         ),
         (
             "the WARP group is revealed by `w` and the two ADRs say so (ADR-0104, ADR-0100)",
@@ -1951,12 +1965,22 @@ def check_dns_subsystem() -> None:
             )
             and '#[cfg(feature = "warp")]\nmod warp;' in read("crates/neko-store/src/lib.rs")
             # The plumbing the unconditional code is written against stays unconditional, and this
-            # is the half that is easy to get wrong: `ports::warp_port` reserves the slot above the
-            # AUX block, so gating it would make the *size of a port block* depend on a build feature
-            # — an AUX pool that shifts between two builds of the same product. The same argument
-            # keeps migration `0012` unconditional (asserted above, by its registration).
+            # is the half that is easy to get wrong: the **size of the shared AUX pool** is what a
+            # build must not change, so nothing here is gated.
+            #
+            # **Repointed by `ADR-0118` (iteration 39).** The guard used to assert that
+            # `ports::warp_port` existed and was ungated. It is the other way round now: the WARP port
+            # block is gone entirely, because a sidecar's port is chosen by the operating system per
+            # node. What must stay true is the fact the old clause existed for — the AUX pool did not
+            # shrink to make room for a subsystem, and its ceiling is still derived from the pool's
+            # own size rather than from a feature — plus the replacement mechanism, so that "the
+            # block is gone" cannot silently become "nothing chooses a port".
             and '#[cfg(feature = "warp")]' not in read("crates/neko-domain/src/ports.rs")
-            and "pub const fn warp_port(" in read("crates/neko-domain/src/ports.rs"),
+            and "pub const fn warp_port(" not in read("crates/neko-domain/src/ports.rs")
+            and "WARP_SLOTS" not in read("crates/neko-domain/src/ports.rs")
+            and "pub const fn aux_port(" in read("crates/neko-domain/src/ports.rs")
+            and "MAX_BASE_PORT" in read("crates/neko-domain/src/ports.rs")
+            and "pub fn ephemeral_loopback_port(" in read("crates/neko-runtime/src/warp/engine.rs"),
         ),
         (
             "a zapret2 strategy's blobs and per-profile filters reach the exported bundle",
@@ -1975,19 +1999,32 @@ def check_dns_subsystem() -> None:
             and "19 of 19" in _z2_export_findings.read_text(encoding="utf-8"),
         ),
         (
-            "`forget` republishes before it reads the snapshot it invalidated",
-            # §8.3: the account *file* decides `registered`. A service that deletes the file and
-            # then reads the actor's previously published snapshot shows the user `registered: true`
-            # for a machine that has just lost its account. The seam is `refresh`, and the test's
-            # fake recomposes from the file the way the actor does.
-            "fn refresh(&self) -> BoxFuture" in warp_control
-            and "self.engine.refresh().await?" in warp_control
-            and "forget_publishes_the_deletion_before_reading_its_own_snapshot" in warp_slice,
+            "`forget` takes the group, its nodes and the previous model's files (ADR-0117)",
+            # §22.11 in the shape the new model gives it: the credentials live **inside the node
+            # rows**, so forgetting the material means deleting the rows — and the two places the
+            # previous model kept them in (`account.json` and `warp/profiles/`) go with them.
+            #
+            # **Repointed by `ADR-0117` (iteration 39).** The old guard pinned an ordering: `forget`
+            # had to ask the engine to republish before reading the snapshot it had just invalidated,
+            # because `registered` was composed from the file. There is no snapshot to read and no
+            # file to compose from, so what replaces it is the stronger statement that a `forget`
+            # which reports success has nothing left behind — asserted on the text **and** on the
+            # test that proves it, because the text can be satisfied by a comment.
+            "pub async fn forget(&self) -> Result<usize, PublicError>" in warp_control
+            and "self.accounts.remove()" in warp_control
+            and "std::fs::remove_dir_all(self.profiles.dir())" in warp_control
+            and "delete_group(group.id, group.revision)" in warp_control
+            and "forget_removes_the_group_and_the_legacy_files" in warp_slice,
         ),
         (
-            "the WARP state row can hold no secret, and its migration is registered (rule §22.11)",
+            "the WARP state row can hold no secret, and the fold retires it (rule §22.11)",
             # Asserted against the SQL rather than against the code that writes it: a later migration
             # that added a `token` column would otherwise ship into every backup silently.
+            #
+            # **Repointed by `ADR-0117` (iteration 39).** The table is now read by **nobody** — the
+            # fold drops it, because every fact it carried is either derived (the phase) or gone with
+            # the model (the slot, the previous Primary, the last probe). The guard keeps its SQL half
+            # unchanged and gains the half that says the table is retired rather than left behind.
             "CREATE TABLE IF NOT EXISTS warp_state" in warp_migration
             and "CHECK(id = 1)" in warp_migration
             and "MIGRATION_12" in migrations
@@ -1996,45 +2033,56 @@ def check_dns_subsystem() -> None:
                 secret not in warp_migration.lower()
                 for secret in ("access_token", "private_key", "license", "password")
             )
-            and "upgrading_a_v11_database_creates_the_warp_state_row_without_a_secret" in migrations,
+            and "upgrading_a_v11_database_creates_the_warp_state_row_without_a_secret" in migrations
+            and "pub(crate) fn drop_warp_state_table(" in warp_store
+            and "warp_drop_state_table" in warp_control,
         ),
         (
             "the WARP node is written in one place, self-contained (ADR-0117)",
             # **Repointed by `ADR-0117` (iteration 39).** The contract machinery is gone; the one
-            # writer is `insert_warp_node`, reached through the actor message and the modal's
-            # `insert_node`, and the fold writes the same shape for old installations.
+            # writer is `insert_warp_node`, reached through the actor message and the acquire
+            # surface's `write_node`, and the fold writes the same shape for old installations — from
+            # a table this module is also the only reader of.
             "pub(crate) fn insert_warp_node(" in read("crates/neko-store/src/warp.rs")
             and "WarpInsertNode" in read("crates/neko-store/src/actor.rs")
             and "pub async fn warp_insert_node(" in read("crates/neko-store/src/actor.rs")
-            and "fn insert_node(" in read("crates/neko-control/src/warp.rs")
+            and "async fn write_node(" in read("crates/neko-control/src/warp.rs")
             and "fn spec_from_secrets(" in read("crates/neko-control/src/warp.rs")
             and "fn fold_warp_node(" in read("crates/neko-store/src/warp.rs")
-            and "fold_profiles" in read("crates/neko-control/src/warp.rs"),
+            and "pub async fn fold(" in read("crates/neko-control/src/warp.rs")
+            and "fn read_legacy_warp_profiles(" in read("crates/neko-store/src/warp.rs"),
         ),
         (
-            "OFF restores the Primary before the sidecar stops (rule §22.16)",
-            # The ordering is the rule, and a compiler cannot see an ordering: a `down` that stopped the
-            # engine first would still type-check. Asserted on the text **and** on the test that
-            # proves the behaviour, because the text can be satisfied by a comment.
-            warp_control.index("async fn restore_previous") > warp_control.index("async fn down")
-            and "if holding {" in warp_control
-            and "self.restore_previous(primary, state.previous_primary)" in warp_control,
-            # **Repointed by `ADR-0117` (iteration 39):** the two tests that proved the ordering on
-            # the catalogue flow (`service.up`/`forget`) are gone with that flow; the ordering
-            # itself is still asserted on the actor's text.
+            "the sidecar layer cannot move the Primary at all (rule §22.16, strengthened by ADR-0117)",
+            # **Repointed by `ADR-0117` (iteration 39).** The rule was an *ordering* — restore the
+            # Primary before stopping the sidecar — and it needed asserting because a `down` that
+            # stopped the engine first would still type-check. There is no `down` any more: the
+            # sidecar layer starts and stops loopback processes and knows nothing about the plan, so
+            # the ordering cannot be got wrong. The invariant is kept in its **stronger** form — the
+            # control file must not name either Primary verb — because "cannot be got wrong" is what
+            # the old guard was buying, and a later edit that reached for `connect_primary` from here
+            # would put the hazard straight back.
+            #
+            # Asserted as the absence of a **definition**, not of the word: `up_spec`'s own doc names
+            # `AppService::connect_primary` to explain why it is idempotent, and a guard that forbade
+            # the word would forbid the explanation.
+            "fn connect_primary(" not in warp_control
+            and "fn disconnect_primary(" not in warp_control
+            and "impl PrimarySwitch" not in warp_control
+            and "async fn retain(" in warp_control
+            and "async fn stop_running(" in warp_control,
         ),
         (
-            "the `w` algorithm is written against two seams, not against the runtime",
-            # `ADR-0080` decision 1. The empty `VARIANTS` table is what makes this necessary, and a
-            # future edit that reaches for `RuntimeHandle` inside `WarpService` would make the
-            # sequence untestable again — so the seam is checked as text.
-            "pub trait TunnelEngine" in warp_control
-            and "pub trait PrimarySwitch" in warp_control
-            and "impl PrimarySwitch for AppService" in app_service
-            # The service reads the Primary only through the handle it is given, which the actor owns
-            # for reads and the trait owns for writes.
-            and "runtime: Option<RuntimeHandle>" in warp_control
-            and "fn current_primary(&self) -> Option<ServerId>;" in warp_control,
+            "the acquire surface is written against handles, not against the runtime",
+            # `ADR-0080` decision 1, kept in the shape the pivot left it. The two seams existed so
+            # the `w` sequence could be driven without a runtime; the sequence is gone, and what
+            # replaced it is an acquire path that takes a database, two resolvers and a config — no
+            # `RuntimeHandle` anywhere — which is why `warp_slice` drives the whole of it
+            # hermetically, and why the sidecar actor's own refusals are asserted there too.
+            "pub struct WarpAcquire" in warp_control
+            and "RuntimeHandle" not in warp_control
+            and "fn warp_acquire(&self) -> WarpAcquire" in app_service
+            and "WarpAcquire::new(" in warp_slice,
         ),
         (
             "the coordinator carries exactly one line of WARP (rule §22.15)",
@@ -2046,31 +2094,34 @@ def check_dns_subsystem() -> None:
             and coordinator.count("UsqueInfo") <= 4,
         ),
         (
-            "the warp_slice suite pins the self-contained node flow (ADR-0117)",
+            "the warp_slice suite pins the acquire surface (ADR-0117)",
             # **Repointed by `ADR-0117` (iteration 39).** The suite's catalogue tests (`w` primary
-            # walk, `up`/healing, active-profile removal) died with the flow they drove; what must
-            # survive is the import-into-a-row proof and the refusals that still exist. The old
+            # walk, `up`/healing, active-profile removal, doctor) died with the flow they drove; what
+            # must survive is the acquire-and-fold proof and the refusals that still exist. The old
             # names are asserted **absent**: a revert that re-created the catalogue flow would fail
             # here rather than pass silently.
             "an_imported_file_becomes_a_self_contained_node_row" in warp_slice
             and "an_import_that_is_not_warp_creates_nothing" in warp_slice
-            and "the_doctor_does_not_call_a_failed_channel_available" in warp_slice
+            and "importing_the_same_file_twice_updates_one_row" in warp_slice
+            and "the_fold_turns_the_legacy_account_into_a_node" in warp_slice
+            and "a_node_whose_engine_is_missing_is_refused_by_name" in warp_slice
             and "up_creates_the_row_once_and_heals_a_deleted_one" not in warp_slice
             and "two_profiles_get_two_rows_on_two_ports" not in warp_slice
             and "the_w_key_walks_primary_a_to_warp_and_back" not in warp_slice
-            and "failed_does_not_move_the_primary_and_a_restart_still_remembers_a" not in warp_slice,
+            and "forget_publishes_the_deletion_before_reading_its_own_snapshot" not in warp_slice
+            and "doctor_names_the_first_missing_thing" not in warp_slice,
         ),
         (
-            "`Failed` is never a reason to move the Primary, and a restart does not forget (rule §22.17)",
-            # The failure is the one state where the fallback is already carrying the user, so anything
-            # that treats it as an event to react to would move them off it. The second half is the
-            # subtle one: §7.3 п.4 skips the write-ahead when the Primary is already the WARP row, and
-            # "skips" has to mean "leaves the remembered server alone" rather than "erases it" —
-            # otherwise a `w` after a failure would forget where the user came from.
-            "matches!(current, Some(id) if id == row)" in warp_control,
-            # **Repointed by `ADR-0117` (iteration 39).** The regression test lived in the catalogue
-            # flow (`service.up`), which the fold removed; the invariant now rides on the code
-            # marker alone until the ordinary connect paths grow their own test.
+            "no sidecar failure can move the Primary (rule §22.17, strengthened by ADR-0117)",
+            # The rule was that `Failed` never moves the Primary. The subsystem that had a `Failed`
+            # state is gone, and what is left is the same stronger statement as the §22.16 guard
+            # above: the code that owns a sidecar has no way to touch the plan at all, so a probe
+            # that does not tunnel cannot reach the user's connection even in principle. The failure
+            # it *can* produce is named, because a refusal nobody can read is the other half of the
+            # same rule.
+            "fn connect_primary(" not in warp_control
+            and "fn up_spec<'a>" in warp_control
+            and "ErrorCode::WarpUnreachable" in warp_control,
         ),
         (
             "the upstream table is a linted table and not a free list",
@@ -2235,13 +2286,21 @@ def check_dns_subsystem() -> None:
             and "fn set_warp_hidden" in read("crates/neko-tui/src/state.rs")
             # The filter is on the walk order, applied before the sort, and it reads the flag — the three
             # facts together are what keeps `group_ref_at` and `group_ref_position` inverses.
-            and "self.warp_hidden && is_warp_group(&self.groups[index].name)"
+            #
+            # **Repointed by `ADR-0117` (iteration 39).** The predicate takes the whole group now
+            # rather than its name: the label is the identity, so a user who renames the group keeps
+            # the hide, the pin and the `a` key.
+            and "self.warp_hidden && is_warp_group(&self.groups[index])"
             in read("crates/neko-tui/src/state.rs")
+            and "group.warp_label" in read("crates/neko-tui/src/state.rs")
             and "fn group_order" in read("crates/neko-tui/src/state.rs")
             # The hide is the session's and survives a catalogue refresh, which is the property the old
             # derivation needed a reconcile for and the filter gets for free. Asserted as its own test
             # name, because a regression here would be silent: the group would simply reappear.
-            and "the_hide_survives_a_catalogue_refresh" in read("crates/neko-tui/src/state.rs"),
+            and "the_hide_survives_a_catalogue_refresh" in read("crates/neko-tui/src/state.rs")
+            # …and the label, not the name, is what the predicate answers on. Asserted together with
+            # its own test name, because either half alone is satisfiable by accident.
+            and "the_label_is_the_identity_and_the_name_is_not" in read("crates/neko-tui/src/state.rs"),
         ),
         (
             "the WARP terms are accepted by the action and not by a checkbox (ADR-0107)",
@@ -2409,7 +2468,7 @@ def check_dns_subsystem() -> None:
             and "Superseded by `ADR-0117`" in read("docs/adr/ADR-0115-a-row-under-the-warp-key-is-healed-not-refused.md")
             and "fn fold_warp_node(" in read("crates/neko-store/src/warp.rs")
             and "drop_warp_profiles_table" in read("crates/neko-store/src/warp.rs")
-            and "pub async fn fold_profiles(" in read("crates/neko-control/src/warp.rs")
+            and "pub async fn fold(" in read("crates/neko-control/src/warp.rs")
             and "a WARP row is not a WARP node" not in read("crates/neko-store/src/warp.rs")
             and "upgrade_tests" not in read("crates/neko-store/src/warp.rs"),
         ),

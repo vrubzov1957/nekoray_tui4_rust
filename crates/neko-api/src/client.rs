@@ -17,10 +17,7 @@ use neko_domain::{
 // a nested `use`-tree item is not accepted by rustc — the whole statement has to carry the `cfg`
 // (`ADR-0084`).
 #[cfg(feature = "warp")]
-#[cfg(feature = "warp")]
-use neko_control::{WarpProfileAdded, WarpSetup};
-#[cfg(feature = "warp")]
-use neko_domain::warp::WarpSnapshot;
+use neko_control::{WarpProfileAdded, WarpSetup, WarpStatus};
 use reqwest::Method;
 use serde::{Serialize, de::DeserializeOwned};
 use std::time::Duration;
@@ -827,22 +824,30 @@ impl Client {
         }
     }
 
-    // ── WARP (handbook §13.5) ────────────────────────────────────────────────────────────────────
+    // ── WARP (`ADR-0117`) ────────────────────────────────────────────────────────────────────────
     //
-    // The same shape the resolver's four use, and for the same reason: a deployment where the daemon
-    // owns the runtime must be able to ask the daemon. The embedded arm is `AppService` directly, so
-    // the CLI and a test take the same path as the TUI.
+    // The same shape the resolver's methods use, and for the same reason: a deployment where the
+    // daemon owns the database and the acquire surface must be able to ask the daemon. The embedded
+    // arm is `AppService` directly, so the CLI and a test take the same path as the TUI.
+    //
+    // Five methods, and between them they are the whole WARP surface of the client. Everything else a
+    // WARP node needs is the ordinary server surface — it **is** an ordinary row — which is why
+    // there is no `warp_up`, no `warp_test` and no catalogue to list: `connect_primary`,
+    // `start_latency_*` and `delete_server` already do all three, and a second spelling of each was
+    // the subsystem the pivot removed.
     //
     // Every method carries its own `cfg` (`ADR-0084`). The embedded arm is what forces it: with the
     // feature off, `AppService` has no `warp_status` to call, so there is no arm to write and no
-    // remote arm worth keeping — a client that could still `POST /v1/warp/up` would be talking to a
-    // route the server no longer registers.
+    // remote arm worth keeping.
 
-    /// The WARP snapshot (handbook §6.2). A live process fact, so it has its own route.
+    /// What this machine can acquire, and what it already has (`ADR-0117`).
+    ///
+    /// Four facts and no subsystem state: there is no phase, no variant and no port, because a WARP
+    /// node's phase is the plan's and its port is chosen per start (`ADR-0118`).
     #[cfg(feature = "warp")]
-    pub async fn warp_status(&self) -> Result<WarpSnapshot, PublicError> {
+    pub async fn warp_status(&self) -> Result<WarpStatus, PublicError> {
         match self {
-            Self::Embedded(a) => Ok(a.warp_status()),
+            Self::Embedded(a) => a.warp_status().await,
             Self::Remote(r) => {
                 r.request(Method::GET, crate::wire::WARP_STATUS_PATH, None)
                     .await
@@ -850,8 +855,12 @@ impl Client {
         }
     }
 
-    /// Register a device and write `account.json`. `accept_tos` is the caller's confirmation and is
-    /// always set on the wire; the CLI and the modal are where it is asked for (§11.4).
+    /// Register a device and write it as an ordinary MASQUE node.
+    ///
+    /// `accept_tos` is always set on the wire here, and that is not a defaulted consent: this method
+    /// **is** the caller's confirmation. The CLI checks its own `--accept-tos` before calling, the
+    /// add modal asks for it explicitly, and the server refuses a body that does not carry it — so a
+    /// caller that has not asked the user cannot reach this without lying about it.
     #[cfg(feature = "warp")]
     pub async fn warp_setup(&self, via: Option<&str>) -> Result<WarpSetup, PublicError> {
         match self {
@@ -867,68 +876,17 @@ impl Client {
         }
     }
 
-    /// Bring one node's tunnel up, optionally naming a transport.
-    ///
-    /// `profile` is `None` for the active profile (`ADR-0112`): the wire field is absent, which is
-    /// what a caller that predates the pivot sends, so the meaning of a bare `warp up` is unchanged.
-    #[cfg(feature = "warp")]
-
-    /// Bring one profile's `servers` row to its contract, and answer it (`ADR-0112`).
-    ///
-    /// `all` ensures every profile's row instead, which is the interface's case: a node was just
-    /// added and the whole group should be listed.
-    ///
-    /// # Errors
-    ///
-    /// [`neko_domain::ErrorCode::WarpNotRegistered`] when the machine has no profile,
-    /// [`neko_domain::ErrorCode::WarpProfileNotFound`] for an id that is not in the catalogue, and
-    /// [`neko_domain::ErrorCode::ConnectionLimit`] when every WARP slot is taken.
-    #[cfg(feature = "warp")]
-
-    /// Take the tunnel down, restoring the Primary first (§7.3 OFF).
-    #[cfg(feature = "warp")]
-
-    /// The `w` key (§7.3): the union of `warp_up` and `warp_down`.
-    #[cfg(feature = "warp")]
-
-    /// Probe every variant of one profile (`warp test`).
-    #[cfg(feature = "warp")]
-
-    /// What `nekotui warp doctor` reports: availability, or the first reason it is unavailable.
-    #[cfg(feature = "warp")]
-
-    /// Forget the account. Does nothing when the Primary could not be restored (§11.2).
-    #[cfg(feature = "warp")]
-
-    /// The profile catalogue (`ADR-0100`).
-    ///
-    /// A separate read from [`Self::warp_status`] even though the snapshot carries the same rows: the
-    /// snapshot is published on a transition, so a list that only moved with the tunnel would hide a
-    /// profile the moment it was added.
-    #[cfg(feature = "warp")]
-    pub async fn warp_profiles(
-        &self,
-    ) -> Result<Vec<neko_domain::warp::WarpProfileSummary>, PublicError> {
-        match self {
-            Self::Embedded(a) => a.warp_profile_list().await,
-            Self::Remote(r) => {
-                r.request(Method::GET, crate::wire::WARP_PROFILES_PATH, None)
-                    .await
-            }
-        }
-    }
-
-    /// Register a fresh Cloudflare device and add it to the catalogue (`ADR-0101`).
+    /// Register a fresh Cloudflare device and write it as a self-contained node (`ADR-0101`).
     ///
     /// `accept_tos` is carried, never defaulted: the acceptance is the user's, asked for by the caller
     /// — the CLI's `--accept-tos`, the add modal's explicit confirmation — and a client that quietly
     /// sent `true` would be accepting Cloudflare's terms on their behalf (handbook §11.4). The gate
-    /// itself is [`neko_control::AppService::warp_profile_add_generated`], which both arms below reach,
-    /// so a caller that passes `false` gets a named refusal rather than a silent registration.
+    /// itself is [`neko_control::AppService::warp_profile_add_generated`], which both arms below
+    /// reach, so a caller that passes `false` gets a named refusal rather than a silent registration.
     #[cfg(feature = "warp")]
     pub async fn warp_profile_add_generated(
         &self,
-        transport: neko_domain::warp::WarpTunnelKind,
+        transport: neko_domain::WarpTunnelKind,
         via: Option<&str>,
         accept_tos: bool,
     ) -> Result<WarpProfileAdded, PublicError> {
@@ -940,7 +898,7 @@ impl Client {
             Self::Remote(r) => {
                 r.request(
                     Method::POST,
-                    crate::wire::WARP_PROFILES_PATH,
+                    crate::wire::WARP_ACQUIRE_PATH,
                     Some(serde_json::json!({
                         "kind": "generate",
                         "transport": transport,
@@ -953,14 +911,14 @@ impl Client {
         }
     }
 
-    /// Add a profile from a `wg-quick`/`AmneziaWG` `.conf` **on the machine running the service**.
+    /// Add a node from a `wg-quick`/`AmneziaWG` `.conf` **on the machine running the service**.
     ///
     /// The path is a path on the *service's* host, not the client's: the daemon reads the file. A
     /// remote client would be importing a file it cannot see, which is why the modal that uses this
     /// is only offered against a local backend.
     ///
     /// No `accept_tos`: importing registers nothing with Cloudflare, so there are no terms to accept —
-    /// the same reason the CLI's `warp profile import` has no flag.
+    /// the same reason the CLI's `warp import` has no flag.
     #[cfg(feature = "warp")]
     pub async fn warp_profile_add_import(
         &self,
@@ -971,7 +929,7 @@ impl Client {
             Self::Remote(r) => {
                 r.request(
                     Method::POST,
-                    crate::wire::WARP_PROFILES_PATH,
+                    crate::wire::WARP_ACQUIRE_PATH,
                     Some(serde_json::json!({
                         "kind": "import",
                         "path": path,
@@ -982,15 +940,20 @@ impl Client {
         }
     }
 
-    /// Choose the profile the next `warp up` will start.
+    /// Forget this machine's WARP material: the labelled group, its nodes and the legacy files.
+    ///
+    /// Answers how many nodes went with it. All-or-nothing by design — the group **is** the WARP
+    /// surface (`ADR-0117`), so removing one node is the ordinary `delete_server`.
     #[cfg(feature = "warp")]
-
-    /// Remove a profile and its secrets file.
-    #[cfg(feature = "warp")]
-
-    /// Sweep a profile's variants. The service answers only for the **active** profile, so a
-    /// non-active id comes back as `InvalidArgument` rather than as someone else's results.
-    #[cfg(feature = "warp")]
+    pub async fn warp_forget(&self) -> Result<usize, PublicError> {
+        match self {
+            Self::Embedded(a) => a.warp_forget().await,
+            Self::Remote(r) => {
+                r.request(Method::POST, crate::wire::WARP_FORGET_PATH, None)
+                    .await
+            }
+        }
+    }
 
     pub async fn start_latency_current(&self) -> Result<OperationSnapshot, PublicError> {
         self.start_latency_current_from(None, TestOrder::Original)

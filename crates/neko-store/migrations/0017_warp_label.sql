@@ -1,0 +1,18 @@
+-- The WARP group becomes a **label on an ordinary group** (`ADR-0117`).
+--
+-- Before this column, "which group is the WARP group" was answered by its **name** — a string
+-- comparison in the interface (`WARP_GROUP_NAME`) and in the fold. That made the behaviour a
+-- property of a display name: renaming the group silently turned the `a` key back into an ordinary
+-- "add servers" key, and a user who happened to name an unrelated group `WARP` got the modal.
+--
+-- The label is the flag instead. It is additive (`ALTER TABLE ... ADD COLUMN` with a default, so no
+-- table is rebuilt and no existing row changes shape), and it defaults to `0`, which is exactly the
+-- old behaviour for every group that is not the WARP group.
+--
+-- Two behaviours hang off it and nothing else:
+--   * `a` inside the group opens the WARP acquire modal rather than the import picker;
+--   * the group is pinned to the front of the `[`/`]` walk.
+--
+-- Neither is a property of storage, so the group stays `kind='manual'` and is renamed, reordered,
+-- filled and deleted like any other.
+ALTER TABLE groups ADD COLUMN warp_label INTEGER NOT NULL DEFAULT 0;

@@ -154,7 +154,7 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
 pub(crate) fn open_warp_add(state: &mut UiState, source: u8) {
     state.modal = Some(ModalState::WarpAdd {
         source,
-        transport: neko_domain::warp::WarpTunnelKind::WireGuard,
+        transport: neko_domain::WarpTunnelKind::WireGuard,
         path: String::new(),
         field: 0,
         error: None,
@@ -366,21 +366,24 @@ mod zapret_view_cursor_tests {
     }
 }
 
-/// The two keys the `WARP` group still answers differently (`ADR-0112`).
+/// The keys the labelled group answers differently (`ADR-0117`).
 ///
 /// The module that used to live here held the group's *own* cursor, its own viewport and its own row
 /// count to three properties, because the group was a second table. Since the pivot there is no second
 /// table: the group's nodes are `servers` rows and the ordinary cursor machinery drives them, so those
 /// three properties are the ordinary ones and are asserted by the `Zapret` tests above plus
-/// `server_table`'s own. What is left to assert is the **routing** — which of the two remaining
+/// `server_table`'s own. What is left to assert is the **routing** — which of the remaining
 /// differences a key reaches — because that is the part no other test would catch.
 #[cfg(all(test, feature = "warp"))]
 mod warp_group_key_tests {
     use super::*;
-    use crate::state::{test_state, test_warp_snapshot};
+    use crate::state::test_state;
     use neko_domain::{GroupId, GroupKind, GroupSummary};
 
-    fn group(name: &str) -> GroupSummary {
+    /// A group with a name and a **label**. The label is what makes a group the WARP one, so the
+    /// fixtures set it rather than writing the product's name into the row: a test that matched on
+    /// the name would pass here and fail on a machine whose user renamed the group.
+    fn group(name: &str, warp_label: bool) -> GroupSummary {
         GroupSummary {
             id: GroupId::new(),
             name: name.to_owned(),
@@ -392,17 +395,18 @@ mod warp_group_key_tests {
             traffic_down_total: 0,
             last_update_at_ms: None,
             last_error: None,
+            warp_label,
         }
     }
 
-    /// A state standing on `name`, with a cursor on a row so the delete arm has a subject.
-    fn standing_on(name: &str) -> UiState {
+    /// A state standing on the group named `name`, with a cursor on a row so the delete arm has a
+    /// subject.
+    fn standing_on(name: &str, warp_label: bool) -> UiState {
         let mut state = test_state();
-        let rows = vec![group(name), group("Other")];
+        let rows = vec![group(name, warp_label), group("Other", false)];
         let id = rows[0].id;
         state.set_groups(rows);
         state.status.current_group_id = Some(id);
-        state.set_warp(test_warp_snapshot(&[("a", "one")]));
         state.cursor_id = Some(neko_domain::ServerId::new());
         state
     }
@@ -412,14 +416,14 @@ mod warp_group_key_tests {
     /// opening it everywhere — and that would break every ordinary group.
     #[test]
     fn the_add_key_asks_for_a_tunnel_only_inside_the_group() {
-        let mut inside = standing_on(neko_domain::warp::WARP_GROUP_NAME);
+        let mut inside = standing_on("Anything at all", true);
         reduce_local(&mut inside, Action::AddServers, ROWS);
         assert!(
             matches!(inside.modal, Some(ModalState::WarpAdd { .. })),
-            "inside the group `a` is the tunnel modal"
+            "inside the labelled group `a` is the tunnel modal"
         );
 
-        let mut outside = standing_on("Other");
+        let mut outside = standing_on("Other", false);
         reduce_local(&mut outside, Action::AddServers, ROWS);
         assert!(
             matches!(outside.modal, Some(ModalState::AddServers { .. })),
@@ -427,12 +431,12 @@ mod warp_group_key_tests {
         );
     }
 
-    /// `d` is the **ordinary** delete in the `WARP` group too. A node there is a `servers` row, so it
-    /// opens the ordinary server confirmation and never reaches through the row to delete its source
-    /// credentials. Credentials remain separately manageable through the supported WARP CLI.
+    /// `d` is the **ordinary** delete in the labelled group too. A node there is a `servers` row, so
+    /// it opens the ordinary server confirmation and never reaches through the row to delete its
+    /// source credentials.
     #[test]
     fn the_delete_key_is_the_ordinary_one_inside_the_group() {
-        let mut state = standing_on(neko_domain::warp::WARP_GROUP_NAME);
+        let mut state = standing_on("Anything at all", true);
         reduce_local(&mut state, Action::Delete, ROWS);
         assert!(
             matches!(state.modal, Some(ModalState::ConfirmDelete)),
@@ -440,12 +444,31 @@ mod warp_group_key_tests {
         );
     }
 
-    /// The WARP modal is deliberately unavailable outside its group; only the ordinary `a` handler
-    /// selection rule matters, not whether profiles exist in the backend catalogue.
+    /// The acquire modal is deliberately unavailable outside the labelled group; only the ordinary `a`
+    /// handler selection rule matters, not whether anything has been acquired yet.
     #[test]
     fn tunnel_creation_is_scoped_by_the_selected_group() {
-        let state = standing_on("Other");
+        let state = standing_on("Other", false);
         assert!(!state.in_warp_group());
+    }
+
+    /// A group merely **called** `WARP` is an ordinary group (`ADR-0117`).
+    ///
+    /// The name was the identity until this iteration, and a user who typed that word got the
+    /// acquire modal without asking for it. The two halves are asserted together because either one
+    /// alone is satisfiable by accident.
+    #[test]
+    fn a_group_merely_called_warp_is_ordinary() {
+        let mut named_warp = standing_on("WARP", false);
+        assert!(!named_warp.in_warp_group());
+        reduce_local(&mut named_warp, Action::AddServers, ROWS);
+        assert!(
+            matches!(named_warp.modal, Some(ModalState::AddServers { .. })),
+            "`a` is the ordinary add in a group that merely shares the name"
+        );
+
+        let labelled = standing_on("Custom", true);
+        assert!(labelled.in_warp_group());
     }
 
     const ROWS: NavigationRows = NavigationRows { servers: 5, log: 5 };

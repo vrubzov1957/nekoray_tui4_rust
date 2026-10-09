@@ -135,6 +135,7 @@ mod tests {
             traffic_down_total: 0,
             last_update_at_ms: None,
             last_error: None,
+            warp_label: false,
         }
     }
 

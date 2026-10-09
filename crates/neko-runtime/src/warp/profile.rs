@@ -27,7 +27,8 @@
 //! answered 0 of 1 while the same profile with the address form answered 6 of 6. So
 //! [`attempts_for`] refuses a name instead of resolving it, and names the pool.
 
-use neko_domain::warp::{WarpEngineKind, WarpTunnelKind};
+use neko_domain::WarpTunnelKind;
+use neko_domain::warp::WarpEngineKind;
 use neko_domain::{Endpoint, ErrorCode, PublicError};
 
 use super::account::WarpAccount;
@@ -67,9 +68,16 @@ pub enum WarpSecrets {
 
 impl WarpSecrets {
     /// Which engine can run these secrets. Derived, never stored (see the module docs).
+    ///
+    /// The mapping lives here rather than on `WarpTunnelKind` because "which program renders a
+    /// transport" is this layer's fact: the domain names the transport, and the runtime is the only
+    /// thing that knows `xray` speaks WireGuard and `usque` speaks MASQUE.
     #[must_use]
     pub const fn engine(&self) -> WarpEngineKind {
-        self.tunnel().engine()
+        match self.tunnel() {
+            WarpTunnelKind::WireGuard => WarpEngineKind::Xray,
+            WarpTunnelKind::Masque => WarpEngineKind::Usque,
+        }
     }
 
     /// The transport these secrets speak.

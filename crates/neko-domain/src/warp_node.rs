@@ -15,6 +15,47 @@ use crate::server::{Endpoint, SecretString, SourceMeta};
 use crate::{ErrorCode, PublicError};
 use serde::{Deserialize, Serialize};
 
+/// The name the group a WARP node is acquired into is created with.
+///
+/// A **default**, not an identity: since `ADR-0117` a WARP group is an ordinary `groups` row carrying
+/// the `warp_label` flag, and the flag — never the name — is what makes `a` open the acquire modal
+/// and what pins the group to the front of the walk. The name is what the user sees, and it is only
+/// used when this product creates the group itself; a user who renames it keeps the behaviour.
+pub const WARP_GROUP_NAME: &str = "WARP";
+
+/// The protocol a WARP node's tunnel speaks.
+///
+/// The transport is a property of the **registration** (Cloudflare stores one key type per device),
+/// and it decides which engine renders the tunnel: WireGuard rides the xray sidecar that already
+/// carries xhttp, MASQUE rides `usque` (`ADR-0099`).
+///
+/// It is a *request* type as well as a stored one: the acquire modal's second row picks it, and
+/// `WarpAcquireRequest::Generate` carries it to the registrar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WarpTunnelKind {
+    /// WireGuard, with the node's decoy chain rendered as Xray `finalmask` noise.
+    ///
+    /// Spelled out rather than derived: `rename_all = "snake_case"` renders `WireGuard` as
+    /// `wire_guard`, and the wire name is a value stored on the node — it is not a display string to
+    /// be prettified.
+    #[serde(rename = "wireguard")]
+    WireGuard,
+    /// MASQUE (HTTP/3 or HTTP/2), `usque`'s protocol.
+    Masque,
+}
+
+impl WarpTunnelKind {
+    /// The stable string this transport is stored and rendered as.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WireGuard => "wireguard",
+            Self::Masque => "masque",
+        }
+    }
+}
+
 /// A MASQUE device, as `usque` v4.2.1's `config.Config` names the fields (`ADR-0078` decision 1).
 ///
 /// Two fields are secrets ([`SecretString`]); the other eight are what a diagnostic may show. The
