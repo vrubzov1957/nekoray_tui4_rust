@@ -465,6 +465,17 @@ impl UiCatalog {
         let idx = *self.projection.get(p)?;
         self.summaries.get(idx)
     }
+    /// The summary for `id`, if the catalogue holds one.
+    ///
+    /// The read half of [`Self::row_mut`], and it exists for the same reason that one does: a caller
+    /// that has an id and no projection position. The first such caller is the key handler's
+    /// "does this connect carry a sidecar prerequisite" question — it is asked *before* the key is
+    /// dispatched, and the cursor's id is all the handler has.
+    #[must_use]
+    pub fn row(&self, id: ServerId) -> Option<&ServerSummary> {
+        let idx = *self.by_id.get(&id)?;
+        self.summaries.get(idx)
+    }
     pub fn row_mut(&mut self, id: ServerId) -> Option<&mut ServerSummary> {
         let idx = *self.by_id.get(&id)?;
         self.summaries.get_mut(idx)

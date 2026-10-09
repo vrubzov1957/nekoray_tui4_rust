@@ -1,5 +1,50 @@
 # Changelog
 
+## Unreleased — iteration 41
+
+- **A runtime move is handed to the runtime instead of being awaited on the render thread**
+  (`ADR-0121`). Reported: enabling a `WGx` node as an ordinary SOCKS Primary or AUX **freezes the
+  whole interface on switching, roughly every other time**, while plain sing-box groups respond almost
+  instantly. The render thread is a `spawn_blocking` thread whose own loop documents that it "holds no
+  lock, no `await` and no privileged call while one is in flight" — and `perform_action` broke that for
+  four keys, doing `rt.block_on(client.connect_primary(id))` (and `toggle_aux`/`toggle_lan`) inline.
+  For a `WGx`/`Mu` node that call carries a sidecar prerequisite (`ADR-0117`): stopping the previous
+  process under `STOP_GRACE` (2 s), waiting for the bind under `READY_TIMEOUT` (3 s) and proving the
+  tunnel under `PROBE_TIMEOUT` (8 s), per variant, under a 40-second budget — with no input and no
+  repaint for all of it. **Measured, so the fix is not a guess:** the only blocking *spawn* on that
+  path (`xray version`) is 10-60 ms, so the wait is the tunnel coming up, not a syscall. The move is
+  now a sixth deferred slot (`PendingConnect` + `ConnectIntent`, polled like the other five), and the
+  notice distinguishes the two cases from `ProtocolKind`.
+- **Nothing about the move itself changes** — the same call runs, in the same order, against the same
+  state, and the backend still decides what replaces what and which port is released. Only *where the
+  wait happens* moves. A failed connect still reaches `show_error` exactly as before, so the text a
+  user sees does not depend on which side of the deferral it was produced on.
+- **A refusal is now required, not merely polite** (`ADR-0121`). Deferring opens a window that did not
+  exist — the move used to hold the render thread for its whole duration. Since a move ends by
+  *replacing* the runtime snapshot, a second one issued before the first lands would be applied against
+  the state the first is about to replace. `request_connect` self-refuses (one function, because three
+  match arms reach it), and `refuse_while_switching` checks the slot too, so a plane flip cannot
+  interleave with a connection change.
+- **The `xray` engine binary is now cached like `usque`** (`ADR-0121`). `Actor::binary()` cached only
+  the `Usque` branch; the `Xray` branch re-ran the resolver — a `canonicalize` and a blocking
+  `xray version` spawn — on *every* `up_spec`, i.e. on every WireGuard connect. Both are resolved once,
+  when the actor is built.
+- **The WARP start-up sweep defers to a live runtime owner** (`ADR-0122`). Reported: the first connect
+  after a restart (or with another process holding the same port) leaves **no internet even over
+  SOCKS**, and switching to another WARP config fixes it. The sweep's test for "is this ours?" is a
+  full `ProcessIdentity` match on a pid file, and a pid file cannot tell an orphan from the sidecar of
+  a **live sibling** — a daemon, or the TUI this one started beside. Whoever starts a sidecar writes
+  that record, so the second process to start matches the first one's and kills a working tunnel; the
+  config that "fixes it" is simply one whose node the sweep did not recognise. Confirmed on the live
+  tree: `run.pid` recorded a live sidecar while `runtime-owner.json` named the owning process. The
+  sweep now reads the owner first (`live_owner_excluding`, one definition, now shared with
+  `OwnerLock::acquire`), and **skips entirely** when a live owner holds the installation — including
+  when the platform refuses to answer, because "the question was not answered" is not proof.
+- **The sweep no longer runs on the caller's thread** (`ADR-0122`). `terminate` escalates with a
+  *blocking* `std::thread::sleep(STOP_GRACE)` — up to two seconds per orphan — and it ran inline in
+  `WarpEngineHandle::spawn`, which `AppService::new` awaits before the interface exists. `Actor::new`
+  is now built inside the actor's task; no command is taken until it exists, so nothing races it.
+
 ## Unreleased — iteration 40
 
 - **The TUN keeps every tunnel endpoint out of its own route** (`ADR-0120`). Reported: a WARP node

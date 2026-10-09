@@ -65,6 +65,26 @@ struct PendingPlane {
     handle: tokio::task::JoinHandle<Result<PlaneOutcome, neko_domain::PublicError>>,
 }
 
+/// A runtime move — a Primary connect, an AUX toggle, or a LAN share — running on the Tokio runtime
+/// instead of the render thread.
+///
+/// The same reason as [`PendingPlane`], and the constant is why it was not obvious that this one
+/// needed it. For an ordinary server the whole call is a compile and an apply, which is
+/// milliseconds, so awaiting it inline was never noticed. A `WGx`/`Mu` node is different: the plan
+/// dials a loopback SOCKS port that a sidecar process of ours has to be listening on (`ADR-0117`), so
+/// `connect_primary` starts that process first — stop the previous one under `STOP_GRACE`, wait for
+/// the new one to bind under `READY_TIMEOUT`, then prove it tunnels under `PROBE_TIMEOUT`, once per
+/// variant, under a 40-second budget.
+///
+/// Awaiting that on the render thread is the reported freeze: no input and no frame for as long as
+/// the tunnel takes to come up. It was **intermittent** for a reason worth writing down, because it
+/// is the whole shape of the bug report — a sidecar that is *already up* is answered out of the
+/// actor's own map without touching a process, so the second connect to a node is instant and the
+/// first one is not.
+struct PendingConnect {
+    handle: tokio::task::JoinHandle<Result<neko_domain::RuntimeSnapshot, neko_domain::PublicError>>,
+}
+
 /// A container-router availability check running on the Tokio runtime.
 ///
 /// The same reason as [`PendingPlane`], with a strict time budget: the check shells out to the
@@ -227,6 +247,10 @@ enum WarpMessage {
 struct PendingWork {
     import: Option<PendingImport>,
     plane: Option<PendingPlane>,
+    /// The runtime-move slot. Not gated, unlike [`Self::warp`]: the keys that fill it exist on every
+    /// build, and a `WGx`/`Mu` node is an ordinary catalogue row rather than a subsystem's private
+    /// state.
+    connect: Option<PendingConnect>,
     router: Option<PendingRouter>,
     zapret: Option<PendingZapret>,
     /// The WARP transition slot. Gated with the subsystem it drives (`ADR-0084`) — the field is an
@@ -244,6 +268,18 @@ impl PendingWork {
     /// cancel it out. The refusal is announced rather than silent.
     fn plane_in_flight(&self) -> bool {
         self.plane.is_some()
+    }
+
+    /// Whether a runtime move is in flight.
+    ///
+    /// A correctness requirement rather than a courtesy, and sharper here than for the planes: a
+    /// move ends by **replacing** the runtime snapshot, so a second one issued before the first lands
+    /// would be applied against the state the first is about to replace — and the loser of the race
+    /// would leave the screen showing a runtime that is not the one running. Before this slot existed
+    /// the race could not happen, because the first move held the render thread for its whole
+    /// duration; deferring it is what makes the refusal necessary rather than merely polite.
+    fn connect_in_flight(&self) -> bool {
+        self.connect.is_some()
     }
 
     /// Whether a WARP transition is in flight.
@@ -481,6 +517,19 @@ fn run_blocking(
         if plane_finished {
             let finished = pending.plane.take().expect("checked finished above");
             apply_pending_plane(&mut state, rt.block_on(finished.handle));
+            dirty = true;
+        }
+        // The runtime move, polled the same way and for the same reason. Its constant is not fixed:
+        // it is milliseconds for an ordinary server and up to the WARP sidecar's own budget for a
+        // `WGx`/`Mu` node, which is why it cannot be awaited inline and why the notice it sets
+        // distinguishes the two cases.
+        let connect_finished = pending
+            .connect
+            .as_ref()
+            .is_some_and(|connect| connect.handle.is_finished());
+        if connect_finished {
+            let finished = pending.connect.take().expect("checked finished above");
+            apply_pending_connect(&mut state, rt.block_on(finished.handle));
             dirty = true;
         }
         let router_finished = pending
@@ -929,6 +978,130 @@ fn paste_refusal(state: &UiState) -> Option<String> {
     state
         .in_warp_group()
         .then(|| "the WARP group takes no pasted servers · `a` creates a tunnel".to_owned())
+}
+
+/// What a runtime move is for.
+///
+/// The four keys that move the runtime are one shape — resolve the row, call the backend, land the
+/// snapshot — and they differ only in which call that is. Naming the call rather than passing a
+/// closure keeps the arm list exhaustively checkable, and it lets the notice say which of them is
+/// running.
+enum ConnectIntent {
+    /// `Enter`: move the Primary role to this row.
+    Primary(neko_domain::ServerId),
+    /// `+` / `shift+<n>`: add or remove an AUX channel. `port` is `None` for the next free slot.
+    Aux {
+        id: neko_domain::ServerId,
+        port: Option<u16>,
+    },
+    /// `=`: toggle LAN sharing on a connection that is already held.
+    Lan(neko_domain::ServerId),
+}
+
+impl ConnectIntent {
+    /// The row this move acts on.
+    ///
+    /// All three arms name one, which is what lets the notice's "is this a WARP node" question be a
+    /// single lookup instead of one per arm — and it is the arm-independent half of the intent, so it
+    /// belongs to the intent rather than to the caller.
+    fn server(&self) -> neko_domain::ServerId {
+        match self {
+            Self::Primary(id) | Self::Lan(id) | Self::Aux { id, .. } => *id,
+        }
+    }
+}
+
+/// Whether the row `id` names is a WARP node.
+///
+/// The question the notice has to ask, and the reason the freeze looked intermittent. A `WGx`/`Mu`
+/// node carries a **sidecar prerequisite** (`ADR-0117`): the plan dials a loopback SOCKS port that a
+/// process this product owns has to be listening on, so the connect starts that process first. An
+/// ordinary server has no such step — its connect is a compile and an apply — which is why the same
+/// key is instant on a VLESS row and not on a WARP one, and why the wait is worth naming rather than
+/// leaving the user to guess from a slow screen.
+///
+/// The `cfg`-free predicate is deliberate, like [`paste_refusal`]'s: `ProtocolKind` names the node
+/// kind on every build, so this answers on every build.
+fn is_warp_node(state: &UiState, id: neko_domain::ServerId) -> bool {
+    state.catalog.row(id).is_some_and(|row| {
+        matches!(
+            row.protocol,
+            neko_domain::ProtocolKind::Wgx | neko_domain::ProtocolKind::Mu
+        )
+    })
+}
+
+/// Hand a runtime move to the backend and say so immediately.
+///
+/// The same arrangement as [`request_plane`], and the constant is the whole reason it exists. The
+/// call used to be awaited inline on the render thread, which is the reported freeze: no input and
+/// no repaint for as long as the tunnel took to come up.
+///
+/// **Nothing about the move itself changes.** The same call runs, in the same order, against the
+/// same state, and it is still the backend that decides what replaces what and which port is
+/// released; the only thing that moves is *where the wait happens*. The refusal for a second press
+/// lives here rather than at the keys, unlike [`request_plane`]'s, because the four keys that reach
+/// this function are dispatched from three separate match arms and a guard that has to be repeated
+/// three times is a guard that will eventually be repeated twice.
+fn request_connect(
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+    state: &mut UiState,
+    pending: &mut PendingWork,
+    intent: ConnectIntent,
+) {
+    if pending.connect_in_flight() {
+        state.set_notice("a connection change is already in progress…".to_owned());
+        return;
+    }
+    let warp = is_warp_node(state, intent.server());
+    let notice = match (&intent, warp) {
+        (ConnectIntent::Primary(_), true) => "starting the WARP sidecar, then connecting…",
+        (ConnectIntent::Primary(_), false) => "connecting…",
+        (ConnectIntent::Aux { .. }, true) => "starting the WARP sidecar, then the AUX channel…",
+        (ConnectIntent::Aux { .. }, false) => "switching the AUX channel…",
+        (ConnectIntent::Lan(_), true) => "starting the WARP sidecar, then LAN sharing…",
+        (ConnectIntent::Lan(_), false) => "switching LAN sharing…",
+    };
+    let client = client.clone();
+    let handle = rt.spawn(async move { run_connect(&client, intent).await });
+    pending.connect = Some(PendingConnect { handle });
+    state.set_notice(notice.to_owned());
+}
+
+/// Run one runtime move to completion, on the runtime rather than the render thread.
+async fn run_connect(
+    client: &Client,
+    intent: ConnectIntent,
+) -> Result<neko_domain::RuntimeSnapshot, neko_domain::PublicError> {
+    match intent {
+        ConnectIntent::Primary(id) => client.connect_primary(id).await,
+        ConnectIntent::Aux { id, port } => client.toggle_aux(id, port).await,
+        ConnectIntent::Lan(id) => client.toggle_lan(id).await,
+    }
+}
+
+/// Land a finished runtime move.
+///
+/// A failure is reported exactly as the inline version reported it — the caller of
+/// [`perform_action`] hands an `Err` to `show_error`, and so does this — so what a user sees when a
+/// connect fails does not depend on which side of the deferral the error was produced on.
+fn apply_pending_connect(
+    state: &mut UiState,
+    joined: Result<
+        Result<neko_domain::RuntimeSnapshot, neko_domain::PublicError>,
+        tokio::task::JoinError,
+    >,
+) {
+    match joined {
+        Ok(Ok(runtime)) => state.replace_runtime(runtime),
+        Ok(Err(error)) => show_error(state, error),
+        Err(join_error) => show_error(
+            state,
+            neko_domain::PublicError::new(ErrorCode::Internal, "connect task failed")
+                .detail(join_error.to_string()),
+        ),
+    }
 }
 
 /// Hand a plane transition to the runtime and say so immediately.
@@ -1701,6 +1874,15 @@ fn refuse_while_switching(state: &mut UiState, pending: &PendingWork) -> bool {
         state.set_notice("a WARP transition is already in progress…".to_owned());
         return true;
     }
+    // A runtime move is checked here for the same reason the WARP one is, and it is the mirror of
+    // the refusal [`request_connect`] makes on its own side: a plane flip applied while a connect is
+    // in flight would be applied against a snapshot the connect is about to replace. The window is
+    // new — before the move was deferred it held the render thread, so nothing could interleave with
+    // it — which is why closing it belongs with the deferral rather than with the plane keys.
+    if pending.connect_in_flight() {
+        state.set_notice("a connection change is already in progress…".to_owned());
+        return true;
+    }
     false
 }
 
@@ -1813,8 +1995,7 @@ fn perform_action(
                     );
                     return Ok(());
                 }
-                let runtime = rt.block_on(client.connect_primary(id))?;
-                state.replace_runtime(runtime);
+                request_connect(client, rt, state, pending, ConnectIntent::Primary(id));
             } else {
                 rt.block_on(client.select_server(id))?;
                 state.selected_id = Some(id);
@@ -1830,8 +2011,13 @@ fn perform_action(
                 return Ok(());
             }
             if let Some(id) = state.cursor_id {
-                let runtime = rt.block_on(client.toggle_aux(id, None))?;
-                state.replace_runtime(runtime);
+                request_connect(
+                    client,
+                    rt,
+                    state,
+                    pending,
+                    ConnectIntent::Aux { id, port: None },
+                );
             }
         }
         Action::ToggleAuxPinned(digit) => {
@@ -1849,8 +2035,16 @@ fn perform_action(
                     state.set_notice(format!("shift+{digit} is not an AUX slot"));
                     return Ok(());
                 };
-                let runtime = rt.block_on(client.toggle_aux(id, Some(port)))?;
-                state.replace_runtime(runtime);
+                request_connect(
+                    client,
+                    rt,
+                    state,
+                    pending,
+                    ConnectIntent::Aux {
+                        id,
+                        port: Some(port),
+                    },
+                );
             }
         }
         Action::ToggleLan => {
@@ -1863,8 +2057,7 @@ fn perform_action(
                 return Ok(());
             }
             if let Some(id) = state.cursor_id {
-                let runtime = rt.block_on(client.toggle_lan(id))?;
-                state.replace_runtime(runtime);
+                request_connect(client, rt, state, pending, ConnectIntent::Lan(id));
             }
         }
         Action::Paste => {
@@ -5154,5 +5347,85 @@ mod warp_add_row_tests {
         form.4 = Some("something was refused".to_owned());
         press(&mut form, KeyCode::Char('q'));
         assert_eq!(form.4.as_deref(), Some("something was refused"));
+    }
+}
+
+#[cfg(test)]
+mod connect_intent_tests {
+    use super::{ConnectIntent, is_warp_node};
+    use crate::state::{ServerSort, test_state};
+    use neko_domain::{
+        GroupId, ProtocolKind, RequiredBackend, ServerId, ServerSummary, TestStatus,
+    };
+    use std::sync::Arc;
+
+    fn row(id: ServerId, protocol: ProtocolKind) -> ServerSummary {
+        ServerSummary {
+            id,
+            group_id: GroupId::new(),
+            protocol,
+            required_backend: RequiredBackend::SingBox,
+            address: Arc::from("127.0.0.1"),
+            port: 2408,
+            name: Arc::from("node"),
+            geo_country_code: None,
+            geo_city: None,
+            test_status: TestStatus::Unknown,
+            latency_ms: None,
+            speed_down_mbps: None,
+            speed_up_mbps: None,
+            traffic_up_total: 0,
+            traffic_down_total: 0,
+            sort_order: 0,
+            search_key: Arc::from("node"),
+            update_rev: 1,
+        }
+    }
+
+    /// The predicate the notice is built from answers for the two WARP kinds and for nothing else —
+    /// and the "nothing else" half is the load-bearing one, because a false positive would name a
+    /// sidecar on every ordinary connect, and the notice is the only thing that explains the wait.
+    #[test]
+    fn only_the_two_warp_kinds_are_warp_nodes() {
+        let mut state = test_state();
+        let wireguard = ServerId::new();
+        let masque = ServerId::new();
+        let ordinary = ServerId::new();
+        let absent = ServerId::new();
+        state.catalog.replace(
+            1,
+            vec![
+                row(wireguard, ProtocolKind::Wgx),
+                row(masque, ProtocolKind::Mu),
+                row(ordinary, ProtocolKind::Vless),
+            ],
+            ServerSort::Original,
+            None,
+        );
+        assert!(is_warp_node(&state, wireguard));
+        assert!(is_warp_node(&state, masque));
+        assert!(!is_warp_node(&state, ordinary));
+        assert!(
+            !is_warp_node(&state, absent),
+            "an id the catalogue does not hold is not a WARP node"
+        );
+    }
+
+    /// Every arm of a runtime move names the row it acts on, which is what lets the notice be
+    /// written once rather than once per arm.
+    #[test]
+    fn every_intent_names_its_row() {
+        let id = ServerId::new();
+        assert_eq!(ConnectIntent::Primary(id).server(), id);
+        assert_eq!(ConnectIntent::Aux { id, port: None }.server(), id);
+        assert_eq!(
+            ConnectIntent::Aux {
+                id,
+                port: Some(2081)
+            }
+            .server(),
+            id
+        );
+        assert_eq!(ConnectIntent::Lan(id).server(), id);
     }
 }

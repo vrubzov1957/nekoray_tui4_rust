@@ -146,18 +146,25 @@ impl std::fmt::Debug for WarpEngineHandle {
 impl WarpEngineHandle {
     /// Start the actor: **one per process**, spawned once (`ADR-0080` decision 2).
     ///
-    /// It sweeps orphans before it takes its first command, so a sidecar left behind by a crash is
-    /// gone before anything else happens — and the sweep kills a recorded process **only** when its
-    /// `ProcessIdentity` still matches, because a recycled pid belongs to somebody else.
+    /// The actor is built **inside** the task, not before it, and that placement is the fix for the
+    /// other half of the reported freeze. [`Actor::new`] reconciles: for every sidecar directory it
+    /// reads a pid, and for each recorded process that is still alive with a matching identity it
+    /// asks it to stop and then waits out `STOP_GRACE` — a **blocking** two-second sleep, because the
+    /// escalation it implements is synchronous. That is up to two seconds per orphan, and it used to
+    /// run on the caller's thread: `AppService::new` is awaited before the interface exists, so the
+    /// whole product waited for a sweep nobody had asked for.
     ///
-    /// The actor is built before the channel exists, so the sweep and the binary resolution happen
-    /// exactly once and no caller races them.
+    /// Nothing is racy about the move. The task takes no command until the actor exists, so a command
+    /// sent into the channel meanwhile is buffered and answered afterwards — which preserves exactly
+    /// what the old placement was protecting ("the sweep happens once and no caller races it") and
+    /// changes only the thread it happens on.
     #[must_use]
     pub fn spawn(ctx: WarpEngineContext) -> Self {
         let (tx, mut rx) = mpsc::channel(COMMAND_QUEUE);
         let shared = Arc::new(ctx);
-        let mut actor = Actor::new(Arc::clone(&shared));
+        let actor_ctx = Arc::clone(&shared);
         tokio::spawn(async move {
+            let mut actor = Actor::new(actor_ctx);
             while let Some(command) = rx.recv().await {
                 match command {
                     Command::UpSpec {
@@ -300,6 +307,43 @@ struct Live {
     port: u16,
 }
 
+/// What [`Actor::new`] does about the WARP runtime directory before it takes its first command.
+///
+/// The sweep it guards is **destructive**: it kills a recorded process and removes the private key
+/// beside it. Its own test for "is this ours?" is a `ProcessIdentity` match on a pid file, and a pid
+/// file cannot tell an orphan from the sidecar of a *live sibling* — a daemon, or the TUI this one
+/// was started beside. Whoever starts a sidecar writes that record, so the second process to start
+/// matches the first one's record and kills a working tunnel. That is the reported "the first connect
+/// after a restart leaves no internet even over SOCKS, and switching to another config fixes it":
+/// the config that "fixes it" is simply one whose node the sweep did not recognise.
+///
+/// The owner record is the one fact that separates the two cases, so it is read first — and it is
+/// read here, as a value, rather than inline, because "the sweep is skipped when somebody else owns
+/// the installation" is the property worth asserting and a `match` buried in a constructor is not
+/// something a test can reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupReconcile {
+    /// Nothing else holds this installation: reconcile the tree with what is running.
+    Sweep,
+    /// A live process holds it, so the sidecars under the root are **its** and are left alone.
+    DeferToLiveOwner {
+        /// Named so the log line can say who, which is the first thing a user would ask.
+        pid: u32,
+    },
+    /// The ownership question was not answered — the platform refused to inspect the recorded pid.
+    /// A caller about to kill something reads "not answered" as a reason not to.
+    DeferUnanswered,
+}
+
+/// Ask whether this process may reconcile the WARP runtime directory.
+fn startup_reconcile(paths: &AppPaths) -> StartupReconcile {
+    match neko_platform::live_owner_excluding(paths, std::process::id()) {
+        Ok(None) => StartupReconcile::Sweep,
+        Ok(Some(owner)) => StartupReconcile::DeferToLiveOwner { pid: owner.pid },
+        Err(_) => StartupReconcile::DeferUnanswered,
+    }
+}
+
 /// The actor's own state.
 struct Actor {
     ctx: Arc<WarpEngineContext>,
@@ -314,23 +358,52 @@ struct Actor {
     /// through" the same statement (rule §22.18).
     running: std::collections::HashMap<String, Live>,
     /// Resolved once at start-up: the version probe is a process spawn, and no connect may pay for
-    /// one. Re-resolved when a start fails, because a binary that appeared later is a real state.
+    /// one. An entry that is absent is re-resolved on demand, because a binary that appeared after
+    /// start-up is a real state and refusing to look again would make an installation the user just
+    /// completed require a restart.
     binary: Option<UsqueInfo>,
+    /// The `WireGuard` engine, cached the same way and for the same reason as [`Self::binary`].
+    ///
+    /// It was **not** cached, and the asymmetry was the defect: the `Xray` arm re-ran the resolver —
+    /// a `canonicalize` and a blocking `xray version` spawn — on *every* `up_spec`, while the `Usque`
+    /// arm paid for its probe once. So a WARP node registered as `WireGuard` spawned a process on the
+    /// connect path every time it was started: a cost on the keystroke, and a blocking call on a
+    /// worker thread that is supposed to be running the async runtime.
+    xray: Option<XrayInfo>,
 }
 
 impl Actor {
     fn new(ctx: Arc<WarpEngineContext>) -> Self {
-        // Before anything else: an orphan from a crash is a process holding this installation's
-        // ports and a `config.json` carrying a private key on disk. The sweep walks the whole tree,
-        // because the actor cannot name the nodes before it has read the database.
-        if let Err(error) = sweep_all(ctx.paths.warp_runtime_dir()) {
-            tracing::warn!(target: "warp", message = %error.message, "the WARP orphan sweep failed");
+        match startup_reconcile(&ctx.paths) {
+            StartupReconcile::Sweep => {
+                if let Err(error) = sweep_all(ctx.paths.warp_runtime_dir()) {
+                    tracing::warn!(target: "warp", message = %error.message, "the WARP orphan sweep failed");
+                }
+            }
+            StartupReconcile::DeferToLiveOwner { pid } => tracing::info!(
+                target: "warp",
+                owner_pid = pid,
+                "another live runtime owns this installation; its WARP sidecars were left alone and \
+                 no orphan sweep ran"
+            ),
+            // The question was not answered, so the destructive answer is not available either. The
+            // sweep's whole purpose is to kill a process it can prove is ours, and "we could not ask"
+            // is not that proof.
+            StartupReconcile::DeferUnanswered => tracing::warn!(
+                target: "warp",
+                "the runtime owner could not be read; the WARP orphan sweep was skipped"
+            ),
         }
         let binary = ctx.resolver.resolve_optional(&ctx.cfg).ok().flatten();
+        // The second engine is resolved here too, and not lazily on the first WireGuard connect: the
+        // whole point of the cache is that no connect pays for a process spawn, and a lazy first fill
+        // would move that cost onto exactly the keystroke this exists to keep free.
+        let xray = ctx.xray.resolve_optional(&ctx.cfg).ok().flatten();
         Self {
             ctx,
             running: std::collections::HashMap::new(),
             binary,
+            xray,
         }
     }
 
@@ -376,14 +449,11 @@ impl Actor {
                     )
                 })
             }
-            neko_domain::WarpEngineKind::Xray => self
-                .ctx
-                .xray
-                .resolve_optional(&self.ctx.cfg)
-                .ok()
-                .flatten()
-                .map(BinaryInfo::Xray)
-                .ok_or_else(|| {
+            neko_domain::WarpEngineKind::Xray => {
+                if self.xray.is_none() {
+                    self.xray = self.ctx.xray.resolve_optional(&self.ctx.cfg).ok().flatten();
+                }
+                self.xray.clone().map(BinaryInfo::Xray).ok_or_else(|| {
                     PublicError::new(
                         ErrorCode::WarpEngineUnavailable,
                         "the WireGuard engine (xray) is not installed",
@@ -392,7 +462,8 @@ impl Actor {
                         "a WARP node registered as WireGuard runs through bin/xray; install the \
                          release bundle, or point `xray_path` at the binary in the configuration",
                     )
-                }),
+                })
+            }
         }
     }
 
@@ -1143,3 +1214,72 @@ fn spec_from_secrets(
 
 const WARP_GROUP_NAME: &str = neko_domain::WARP_GROUP_NAME;
 const WARP_LEGACY_PROFILE_NAME: &str = neko_domain::WARP_LEGACY_PROFILE_NAME;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neko_platform::owner_lock::OwnerKind;
+
+    /// A scratch installation whose runtime directory exists, so `owner_file()` has somewhere to go.
+    fn scratch_paths(label: &str) -> (AppPaths, std::path::PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("nekotui-warp-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            state_dir: root.join("state"),
+            runtime_dir: root.join("runtime"),
+            log_dir: root.join("logs"),
+        };
+        std::fs::create_dir_all(&paths.runtime_dir).expect("create the runtime directory");
+        (paths, root)
+    }
+
+    fn write_owner(paths: &AppPaths, pid: u32, start_id: &str) {
+        let record = neko_platform::OwnerRecord {
+            schema: 1,
+            instance_id: neko_domain::InstanceId::new(),
+            pid,
+            process_start_id: start_id.to_owned(),
+            owner: OwnerKind::EmbeddedTui,
+            started_at_ms: 0,
+        };
+        std::fs::write(
+            paths.owner_file(),
+            serde_json::to_vec(&record).expect("serialize the owner record"),
+        )
+        .expect("write the owner record");
+    }
+
+    /// **The invariant this guard must not break.** With nothing else holding the installation the
+    /// sweep still runs — an orphan from a crash is a process holding this installation's ports and a
+    /// private key on disk, and the common case for a start-up sweep is exactly this one.
+    #[test]
+    fn a_free_installation_is_reconciled() {
+        let (paths, root) = scratch_paths("free");
+        assert_eq!(startup_reconcile(&paths), StartupReconcile::Sweep);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The caller's **own** record is not somebody else's, so it must not stop the sweep. This is the
+    /// arm that would turn a correct guard into a leak: a process that defers to its own owner record
+    /// never cleans up after its own crash.
+    #[test]
+    fn the_callers_own_record_does_not_stop_the_sweep() {
+        let (paths, root) = scratch_paths("own");
+        write_owner(&paths, std::process::id(), "a start id nobody can match");
+        assert_eq!(startup_reconcile(&paths), StartupReconcile::Sweep);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A record this build cannot read is treated as absent — the same reading `OwnerLock::acquire`
+    /// already gives the same bytes, and for the same reason: it is a stale file, not a refusal.
+    #[test]
+    fn an_unreadable_record_does_not_stop_the_sweep() {
+        let (paths, root) = scratch_paths("unreadable");
+        std::fs::write(paths.owner_file(), b"not json").expect("write");
+        assert_eq!(startup_reconcile(&paths), StartupReconcile::Sweep);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

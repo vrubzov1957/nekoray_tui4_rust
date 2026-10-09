@@ -26,7 +26,7 @@ pub mod tun_helper_ipc;
 pub use config::{AppConfig, EffectsMode, FileLogMode, UpdateChannel};
 pub use identity::{ProcessIdentity, ProcessInstance};
 pub use logging::{LogComponent, LogPaths, LoggingGuards, init_logging};
-pub use owner_lock::{OwnerLock, OwnerRecord};
+pub use owner_lock::{OwnerLock, OwnerRecord, live_owner_excluding};
 pub use paths::AppPaths;
 pub use system_dns::{
     DnsOsSnapshot, MacDnsSnapshot, MacServiceDns, NativeSystemDns, ResolvedDnsSnapshot,
