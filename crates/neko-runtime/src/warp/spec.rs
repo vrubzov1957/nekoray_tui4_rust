@@ -12,10 +12,10 @@
 //!
 //! # The config is the account, and the argv is the variant
 //!
-//! `usque` reads one JSON file whose ten fields are exactly [`WarpAccount`]'s ten
+//! `usque` reads one JSON file whose ten fields are exactly [`MasqueAccount`]'s ten
 //! (`warp-w0-findings.md` §2). So `config.json` is a **re-serialisation of the account**, not a
 //! hand-written document: there is no second place where an endpoint or a key can be typed, and
-//! `WarpAccount` cannot gain a field that upstream does not persist without this function showing it
+//! `MasqueAccount` cannot gain a field that upstream does not persist without this function showing it
 //! in the golden.
 //!
 //! The flags are `socks -b 127.0.0.1 -p <port> -c <path>`, plus `--http2` for the H2 transport.
@@ -42,9 +42,9 @@
 use neko_domain::warp::WarpEngineKind;
 use neko_domain::{ErrorCode, PublicError};
 
-use super::account::WarpAccount;
 use super::profile::{WarpAttempt, WarpSecrets};
 use super::variants::{WarpTransport, WarpVariant};
+use neko_domain::MasqueAccount;
 
 /// The file name `usque` defaults to, and therefore the one we pass explicitly.
 ///
@@ -96,7 +96,7 @@ pub struct WarpLaunch {
 /// family short is **not** a refusal — it is `-F` or `-S`, because the engine can run without a
 /// family and cannot run without a parse.
 pub fn render(
-    account: &WarpAccount,
+    account: &MasqueAccount,
     variant: &WarpVariant,
     port: u16,
     config_path: &std::path::Path,
@@ -255,13 +255,13 @@ pub fn render_for(
 
 /// Serialise the account into the ten-field document `usque` reads.
 ///
-/// Field names are the **wire** names (`id`, not `device_id`), because `WarpAccount`'s serde
+/// Field names are the **wire** names (`id`, not `device_id`), because `MasqueAccount`'s serde
 /// renames already carry them and the golden test compares the resulting JSON key-for-key. Key order
 /// is alphabetical, as `serde_json` emits it — and unlike the redaction path, where key order is part
 /// of what a diagnostic is for (ADR-0078 decision 6), here nothing human reads this file. The engine
 /// does.
-fn render_config(account: &WarpAccount) -> Result<String, PublicError> {
-    // `WarpAccount` round-trips, which is what makes "the config is the account" a checked claim
+fn render_config(account: &MasqueAccount) -> Result<String, PublicError> {
+    // `MasqueAccount` round-trips, which is what makes "the config is the account" a checked claim
     // rather than a naming convention: a field whose rename or type cannot survive this trip fails
     // the golden test below instead of producing a file the engine misreads.
     let mut text = serde_json::to_string_pretty(account).map_err(|error| {
@@ -342,8 +342,8 @@ mod tests {
     use neko_domain::warp::WarpVerdict;
     use std::path::{Path, PathBuf};
 
-    fn account() -> WarpAccount {
-        WarpAccount {
+    fn account() -> MasqueAccount {
+        MasqueAccount {
             private_key: secret(
                 "MHcCAQEEIGfKblN7t6C4qefkqp95GPs3eCnOEUK/0BAisbp6/ltfoAoGCCqGSM49AwEHoUQDQgAE",
             ),

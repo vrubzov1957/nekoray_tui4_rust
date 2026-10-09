@@ -18,8 +18,7 @@
 //! The peer key test is the same idea: a `.conf` whose peer is not
 //! [`WARP_PEER_PUBLIC_KEY`] is not a WARP profile, whatever else it looks like.
 
-use neko_domain::{ErrorCode, PublicError, SecretString};
-use serde::{Deserialize, Serialize};
+use neko_domain::{DEFAULT_WG_MTU, ErrorCode, PublicError, SecretString};
 
 use super::decoy::{DecoyPart, WarpDecoy};
 
@@ -27,7 +26,11 @@ use super::decoy::{DecoyPart, WarpDecoy};
 ///
 /// Every WARP profile has it, and no non-WARP profile does. It is the one field that decides whether
 /// an imported file is a WARP profile at all (supplement D3).
-pub const WARP_PEER_PUBLIC_KEY: &str = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=";
+///
+/// Defined in `neko_domain` because it is part of the node's stored vocabulary (`ADR-0117`); the
+/// re-export keeps this module the importer's one import surface — as it is for [`WgAccount`], whose
+/// definition moved to the domain with the same argument.
+pub use neko_domain::{WARP_PEER_PUBLIC_KEY, WgAccount};
 
 /// The WireGuard endpoint host names that are **not** dialable and must be replaced by an address.
 ///
@@ -125,126 +128,6 @@ pub const OWN_ENDPOINT_PORT: u16 = 2408;
 /// API answered for this specific device, so it is the only port set with a per-device provenance.
 pub const REGISTERED_ENDPOINT_PORTS: &[u16] = &[2408, 500, 1701, 4500];
 
-/// A WireGuard account: everything the Xray renderer needs and nothing it does not.
-///
-/// Field names follow the *WireGuard* vocabulary rather than Xray's, because this type is written by
-/// the parser and the registrar and only read by the renderer — one translation, in one place.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WgAccount {
-    /// The device's private key, standard base64 of 32 raw bytes. A secret.
-    pub private_key: SecretString,
-    /// The IPv4 address assigned inside the tunnel, without a prefix length.
-    #[serde(default)]
-    pub address_v4: String,
-    /// The IPv6 address inside the tunnel, without a prefix length. May be empty.
-    #[serde(default)]
-    pub address_v6: String,
-    /// The peer's public key. Public by definition; equals [`WARP_PEER_PUBLIC_KEY`] for WARP.
-    pub peer_public_key: String,
-    /// The tunnel MTU. 1280 in every profile in the corpus.
-    #[serde(default = "default_mtu")]
-    pub mtu: u16,
-    /// The WireGuard `client_id` — Xray's `reserved`. Three bytes when present.
-    ///
-    /// Present only on a profile this product registered (`config.client_id` in the API answer) or on
-    /// one whose `.conf` carries a `Reserved` line. Its absence is ordinary, and Xray's own
-    /// documentation says the field is needed for only some of Cloudflare's addresses.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reserved: Option<Vec<u8>>,
-    /// The Cloudflare device id. Empty for an imported profile — an import has no device here.
-    #[serde(default)]
-    pub device_id: String,
-    /// The device token. A secret. Empty for an imported profile.
-    #[serde(default = "empty_secret")]
-    pub access_token: SecretString,
-    /// The ports the registration advertised, in its order. Empty for an imported profile.
-    #[serde(default)]
-    pub endpoint_ports: Vec<u16>,
-    /// When this product wrote the record, in Unix milliseconds.
-    #[serde(default)]
-    pub created_at_ms: i64,
-}
-
-/// The MTU every profile in the corpus uses; also Xray's own default for the WireGuard outbound.
-fn default_mtu() -> u16 {
-    1280
-}
-
-/// An absent secret, for a field an imported profile legitimately does not carry.
-///
-/// A named function rather than `SecretString::default()` because `SecretString` deliberately has no
-/// `Default`: an empty secret should be written out where it is meant, not conjured by a derive that
-/// somebody added to the type for an unrelated reason.
-fn empty_secret() -> SecretString {
-    SecretString::new("")
-}
-
-impl WgAccount {
-    /// A redacted `Debug`: the private key and the token never print.
-    ///
-    /// Written by hand for the reason `ADR-0078` decision 5 gives for [`super::account::WarpAccount`]:
-    /// a derived impl is safe until somebody adds a field to it.
-    #[must_use]
-    pub fn describe(&self) -> String {
-        format!(
-            "wireguard device {} ({}{})",
-            if self.device_id.is_empty() {
-                "imported"
-            } else {
-                &self.device_id
-            },
-            self.address_v4,
-            if self.address_v6.is_empty() {
-                String::new()
-            } else {
-                format!(", {}", self.address_v6)
-            }
-        )
-    }
-
-    /// Whether the renderer has what it needs: a key, a peer key, and at least one address family.
-    ///
-    /// The same shape as `WarpAccount::is_usable` and for the same reason — a half-written record
-    /// must not become a started sidecar — but the fields are different, because a WireGuard profile
-    /// has no endpoints in its file (the endpoint is chosen per attempt).
-    #[must_use]
-    pub fn is_usable(&self) -> bool {
-        self.unusable_because().is_none()
-    }
-
-    /// Why this account cannot be launched, in a sentence, or `None`.
-    #[must_use]
-    pub fn unusable_because(&self) -> Option<&'static str> {
-        if self.private_key.expose().is_empty() {
-            return Some("the profile has no private key");
-        }
-        if self.peer_public_key.trim().is_empty() {
-            return Some("the profile has no peer public key");
-        }
-        if self.address_v4.trim().is_empty() && self.address_v6.trim().is_empty() {
-            return Some("the profile has no tunnel address");
-        }
-        None
-    }
-}
-
-impl std::fmt::Debug for WgAccount {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WgAccount")
-            .field("private_key", &"<redacted>")
-            .field("address_v4", &self.address_v4)
-            .field("address_v6", &self.address_v6)
-            .field("peer_public_key", &self.peer_public_key)
-            .field("mtu", &self.mtu)
-            .field("reserved", &self.reserved.as_ref().map(Vec::len))
-            .field("device_id", &self.device_id)
-            .field("access_token", &"<redacted>")
-            .field("endpoint_ports", &self.endpoint_ports)
-            .field("created_at_ms", &self.created_at_ms)
-            .finish()
-    }
-}
-
 /// What a registration produced: the account, plus the endpoint address to dial (`ADR-0101`).
 ///
 /// The address is beside the account rather than on it because it is not a fact the API stores: the
@@ -319,7 +202,7 @@ pub fn parse(text: &str) -> Result<WgImport, PublicError> {
             )
             .detail(format!("MTU = {text}"))
         })?,
-        None => default_mtu(),
+        None => DEFAULT_WG_MTU,
     };
 
     let mut chain: Vec<DecoyPart> = Vec::new();

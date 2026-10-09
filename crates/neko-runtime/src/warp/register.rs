@@ -29,9 +29,10 @@
 //! was never told the terms is a side effect on a third party's service that the product should not be
 //! able to perform by accident (handbook §11.4 п.6).
 
-use crate::warp::account::{WarpAccount, base64_decode, base64_encode};
+use crate::warp::account::{base64_decode, base64_encode};
 use crate::warp::redact;
 use crate::warp::wgconf::{WARP_PEER_PUBLIC_KEY, WgAccount, WgRegistration};
+use neko_domain::MasqueAccount;
 use neko_domain::{ErrorCode, PublicError, SecretString};
 use p256::elliptic_curve::sec1::ToEncodedPoint as _;
 use p256::{SecretKey, pkcs8::EncodePublicKey as _};
@@ -149,7 +150,7 @@ impl RegisterOptions {
 /// [`ErrorCode::ExternalProcessFailed`] when every host failed, with a per-host detail saying what
 /// each one answered; there is no partial success to report, because a registration without its
 /// second step is a device that exists and cannot connect.
-pub async fn register(options: &RegisterOptions) -> Result<WarpAccount, PublicError> {
+pub async fn register(options: &RegisterOptions) -> Result<MasqueAccount, PublicError> {
     if !options.accept_tos {
         return Err(PublicError::new(
             ErrorCode::WarpTosRequired,
@@ -326,7 +327,7 @@ async fn attempt(
     base: &str,
     options: &RegisterOptions,
     keys: &RegistrationKeys,
-) -> Result<WarpAccount, String> {
+) -> Result<MasqueAccount, String> {
     let registered = post_registration(client, base, options, keys).await?;
     let enrolled = enroll_masque_key(client, base, options, keys, &registered).await?;
     build_account(&registered, &enrolled, keys)
@@ -698,7 +699,7 @@ fn build_account(
     registered: &RegisteredDevice,
     enrolled: &EnrolledDevice,
     keys: &RegistrationKeys,
-) -> Result<WarpAccount, String> {
+) -> Result<MasqueAccount, String> {
     let peer = enrolled
         .config
         .peers
@@ -717,7 +718,7 @@ fn build_account(
         Some(address) => address.to_string(),
         None => String::new(),
     };
-    Ok(WarpAccount {
+    Ok(MasqueAccount {
         private_key: SecretString::new(keys.private_sec1()?),
         // Step 2 echoes the id; falling back to step 1's covers an answer that omits it, which is the
         // one case where writing an empty id would produce an account that can never be refreshed.
@@ -1011,7 +1012,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 }
 
 /// Decode the base64 SEC1 key an account file holds, for the caller that has to hand it to `usque`.
-pub fn decode_private_key(account: &WarpAccount) -> Result<Vec<u8>, PublicError> {
+pub fn decode_private_key(account: &MasqueAccount) -> Result<Vec<u8>, PublicError> {
     base64_decode(account.private_key.expose())
 }
 

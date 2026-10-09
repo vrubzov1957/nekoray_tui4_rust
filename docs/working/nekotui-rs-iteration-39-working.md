@@ -404,3 +404,49 @@ the WARP node 01a11c2f-… could not be started; the node was not reached
 
 ### 4.7 Прогресс (дописывается)
 - **2026-10-09:** разведка завершена (карта §4.4, root cause §4.2); фаза P начата.
+- **2026-10-09, коммит `d00fd8a`:** фазы P + Q + R(частично) — «один порт на узел» (ADR-0118) и снос
+  мёртвой обвязки; 33 файла, +2253/−6236, новая `0017_warp_label.sql`. Гейты: fmt ✓, check×2 ✓,
+  тесты 1127/5средовых/2, verify-static 186/0.
+- **2026-10-09, B1 закрыт — схлопывание дубликатов типов.** Одно определение на каждый тип:
+  - `neko-runtime` удалил `WarpAccount` (== `neko_domain::MasqueAccount`), `WgAccount`
+    (== `neko_domain::WgAccount`) и константу `WARP_PEER_PUBLIC_KEY`; `mod.rs`/`wgconf.rs`
+    ре-экспортируют доменные. Потребители (`spec.rs`, `variants.rs`, `register.rs`, `engine.rs`,
+    `xray_wg.rs`, `profile_store.rs`, `profile.rs`) импортируют из `neko_domain`.
+  - Доменные тесты типа переехали к типу: `each_missing_masque_requirement_is_named_on_its_own`,
+    `a_masque_account_prints_no_secret_in_any_formatting`, `the_wireguard_account_defaults_are_the_corpus_ones`
+    (+ `pub const DEFAULT_WG_MTU` — один дефолт MTU на импортёр и на serde).
+  - Удалена **мёртвая** пара `neko_domain::{WarpSecretsFile, WgMaterialFile}` — дубликат
+    `neko_runtime::warp::profile::{WarpSecrets, WireGuardMaterial}`, на который не ссылался никто;
+    единственный читатель формы файла — `ProfileStore`+`WarpSecrets` (транзитный, уходит после фолда).
+  - `neko-control::warp::{secrets_from_spec, spec_from_secrets}` — из поле-в-поле копий стали
+    перемещениями (≈50 строк удалено). Нормализация `endpoint_ports` оказалась избыточной:
+    `attempts_for` и так падает на `REGISTERED_ENDPOINT_PORTS`, а `tunnel.port` при пустом
+    `endpoint_ports` уже равен 2408 — поведение сохранено.
+  - verify-static: guard «account file is the engine's own wire format» перепоинтен — формат
+    проверяется там, где тип живёт (`warp_node_domain`), режим файла — где живёт файл
+    (`warp_account`), плюс новое утверждение, что **второго определения нет**.
+  - Гейты: fmt ✓, check×2 ✓ (0/0), тесты 1129/5средовых/2, verify-static 186/0.
+- **2026-10-09, найден и починен реальный дефект после ADR-0118:** `RunningWarp::start` отдавал
+  `PortBusy` с текстом «separate from the shared AUX range; … move the whole distribution block with
+  NEKOTUI_BASE_PORT» — советы к блоку, которого больше нет, и тест на него ждал третью формулировку
+  (`not configurable`). Сообщение переписано на правду (порт выбирает ОС, по узлу, не конфигурируется;
+  держатель — тот, кто успел между пробой и bind; retry берёт другой порт), тест утверждает
+  механизм и **отсутствие** `NEKOTUI_BASE_PORT`. Это убрало 1 из 3 падений в `warp::engine`.
+- **2026-10-09, `ADR-0118` и `ADR-0119` написаны** (на них ссылался код, файлов не было).
+  `0018_warp_group_label_backfill.sql` + `MIGRATION_18`, `CURRENT_SCHEMA_VERSION = 18`.
+- **2026-10-09, дефект дубликата WARP-группы (наблюдение мейнтейнера) — замерен и починен.**
+  `0017` добавила `warp_label` с дефолтом 0 и ничего не досыпала; предыдущая модель создавала группу
+  **по имени**, поэтому на её БД оказалось две строки: `01a119cb…` (`warp_label=0`, 4 узла) и
+  `01a11e1c…` (`warp_label=1`, 0 узлов — создана фолдом). Фолд ищет по метке ⇒ дубликат.
+  - `0018` — шаг **данных**: (1) если метки нет ни у кого, пометить группу `name='WARP'`; (2) иначе
+    перенести узлы ненепомеченной `WARP` на помеченную и удалить дубликат. Порядок обязателен:
+    `servers.group_id` — `ON DELETE CASCADE`. У `DELETE` своя защита «группа пуста».
+  - Замер на **копии** прод-БД: 2 строки → 1 (`warp_label=1`, 4 узла), `COUNT(*) FROM servers`
+    не изменился (142 708). Повторное применение — no-op. Пустая БД — no-op (требование конвенции
+    `migrations/`, проверяется реплеем в verify-static).
+  - Тест `upgrading_a_v17_database_merges_the_duplicate_warp_group_into_the_labelled_one` (4
+    утверждения + no-op на пустой БД + идемпотентность) — зелёный.
+  - Прод-БД мейнтейнера на 2026-10-09 уже починена: одна группа `warp_label=1` с 4 узлами, schema 18.
+- **Остаток итерации 39:** R2 (`just run-package` на копии прод-БД, сироты 2100–2102), R3 (отчёт
+  `docs/iteration_reports/nekotui-rs-iteration-39-report.md` + архив с `check_archive_hygiene`),
+  D4 (README WARP-раздел). Вторая вертикаль задания (движок zapret2) — не начата.

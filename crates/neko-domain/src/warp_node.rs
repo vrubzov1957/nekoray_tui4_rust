@@ -5,11 +5,12 @@
 //! uuid. Nothing points at a profile catalogue, nothing points at a `0600` file; a row copied to
 //! another machine through `ConfigBackupV1` tunnels when it gets there.
 //!
-//! The three data types this module owns were written by the registrar and the importer (which stay
-//! in `neko-runtime`); they moved here because `neko-domain` cannot depend on `neko-runtime` and the
-//! spec embeds them. Their serde shapes are unchanged — `account.json` and `profiles/<id>.json`
-//! written by an earlier build still round-trip through [`MasqueAccount`] and [`WarpSecretsFile`],
-//! which is what the one-shot data fold reads.
+//! The credential types this module owns were written by the registrar and the importer (which stay
+//! in `neko-runtime`); they live here because `neko-domain` cannot depend on `neko-runtime` and the
+//! spec embeds them. This is the **single** definition of each shape — the runtime re-uses these
+//! types rather than keeping a field-for-field copy of its own, which is what iteration 39's cleanup
+//! removed. Their serde names are unchanged, so an `account.json` or `profiles/<id>.json` written by
+//! an earlier build still round-trips; the one-shot data fold is what reads them.
 
 use crate::server::{Endpoint, SecretString, SourceMeta};
 use crate::{ErrorCode, PublicError};
@@ -199,8 +200,13 @@ pub struct WgAccount {
 }
 
 /// The MTU every profile in the corpus uses; also Xray's own default for the WireGuard outbound.
+///
+/// Public because the importer defaults a `.conf` that carries no `MTU` line to the same number: one
+/// definition, so a change here cannot leave the two paths quietly disagreeing about the tunnel.
+pub const DEFAULT_WG_MTU: u16 = 1280;
+
 fn default_mtu() -> u16 {
-    1280
+    DEFAULT_WG_MTU
 }
 
 /// An absent secret, for a field an imported profile legitimately does not carry.
@@ -578,27 +584,118 @@ impl std::fmt::Debug for MasqueWarpSpec {
     }
 }
 
-/// The serde shape of the **file** a pre-39 build kept its secrets in (`profiles/<id>.json`).
-///
-/// The fold (iteration 39's one-shot migration) reads it; nothing else may. The variants' serde
-/// names — `masque`, `wire_guard` — are the old `WarpSecrets` enum's `rename_all = "snake_case"`
-/// spellings, and the fold depends on them byte-for-byte.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WarpSecretsFile {
-    /// A MASQUE profile — `usque`'s ten-field account.
-    Masque(MasqueAccount),
-    /// A WireGuard profile — an Xray `wireguard` outbound plus a decoy.
-    WireGuard(WgMaterialFile),
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// The old `WireGuardMaterial`'s shape: account, decoy, and the chosen dial host.
-///
-/// The endpoint host moved into the node's `tunnel` endpoint; the fold carries it across.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WgMaterialFile {
-    pub account: WgAccount,
-    pub decoy: WarpDecoy,
-    /// The address the profile dialled, **without** a port. Always a literal IPv4 from the pool.
-    pub endpoint: String,
+    /// A usable MASQUE account, from which each requirement is then removed one at a time.
+    fn masque_account() -> MasqueAccount {
+        MasqueAccount {
+            private_key: SecretString::new("c2VjMS1kZXItaWFsLWJ5dGVz"),
+            device_id: "8f3d0b12-0000-4000-8000-000000000001".to_owned(),
+            access_token: SecretString::new("dG9rZW4tdmFsdWUtdGhhdC1pcy1zZWNyZXQ"),
+            endpoint_pub_key:
+                "-----BEGIN PUBLIC KEY-----\nMIIBIjANBg...\n-----END PUBLIC KEY-----\n".to_owned(),
+            endpoint_v4: "162.159.192.1".to_owned(),
+            endpoint_v6: String::new(),
+            endpoint_h2_v4: "162.159.198.2".to_owned(),
+            endpoint_h2_v6: String::new(),
+            ipv4: "172.16.0.2".to_owned(),
+            ipv6: "2606:4700:110:8a1b:c0f8:1c2d:3e4f:5a6b".to_owned(),
+            created_at_ms: 1_700_000_000_000,
+        }
+    }
+
+    #[test]
+    fn each_missing_masque_requirement_is_named_on_its_own() {
+        // `doctor` reports the first thing wrong, so the reasons have to be distinguishable — one
+        // "the account is invalid" for six different repairs would send the user looking in the wrong
+        // place every time.
+        type Broken = (&'static str, fn(&mut MasqueAccount), &'static str);
+
+        let cases: [Broken; 6] = [
+            (
+                "device id",
+                |a| a.device_id.clear(),
+                "the account has no device id",
+            ),
+            (
+                "access token",
+                |a| a.access_token = SecretString::new(""),
+                "the account has no access token",
+            ),
+            (
+                "private key",
+                |a| a.private_key = SecretString::new(""),
+                "the account has no private key",
+            ),
+            (
+                "endpoint key",
+                |a| a.endpoint_pub_key.clear(),
+                "the account has no endpoint public key",
+            ),
+            (
+                "endpoint_v4",
+                |a| a.endpoint_v4 = "not-an-address".to_owned(),
+                "the account's endpoint_v4 is not an IP address",
+            ),
+            (
+                "endpoint_h2_v4",
+                |a| a.endpoint_h2_v4 = String::new(),
+                "the account's endpoint_h2_v4 is not an IP address",
+            ),
+        ];
+        for (label, break_it, expected) in cases {
+            let mut account = masque_account();
+            assert!(
+                account.is_usable(),
+                "{label}: the sample itself must be usable"
+            );
+            break_it(&mut account);
+            assert!(
+                !account.is_usable(),
+                "{label}: a broken account must not be usable"
+            );
+            assert_eq!(
+                account.unusable_because(),
+                Some(expected),
+                "{label}: the reason must name the field to fix"
+            );
+        }
+    }
+
+    #[test]
+    fn a_masque_account_prints_no_secret_in_any_formatting() {
+        // Rule §22.12 and handbook §15.2: a `Debug` that could print a token is one
+        // `tracing::debug!("{account:?}")` away from a support bundle containing it.
+        let account = masque_account();
+        for rendered in [format!("{account:?}"), format!("{account:#?}")] {
+            for secret in [account.private_key.expose(), account.access_token.expose()] {
+                assert!(
+                    !rendered.contains(secret),
+                    "{secret} survived formatting:\n{rendered}"
+                );
+            }
+            // Both secrets are named and blanked, so a reader can tell the account loaded rather than
+            // seeing two suspiciously absent fields.
+            assert!(rendered.contains("<redacted>"));
+            // The non-secret half is still there, because a redactor that prints nothing is useless in
+            // a diagnostic: knowing *which* device is loaded is the point.
+            assert!(rendered.contains(&account.device_id));
+            assert!(rendered.contains(&account.ipv4));
+        }
+        // `Display` is a one-line summary, so it names neither the secrets nor their placeholders.
+        assert_eq!(
+            format!("{account}"),
+            format!("warp device {} ({})", account.device_id, account.ipv4)
+        );
+    }
+
+    #[test]
+    fn the_wireguard_account_defaults_are_the_corpus_ones() {
+        // The two defaults an imported `.conf` legitimately omits. Asserted as literals because both
+        // are written into the spec a tunnel is rendered from.
+        assert_eq!(DEFAULT_WG_MTU, 1280);
+        assert_eq!(empty_secret().expose(), "");
+    }
 }

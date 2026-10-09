@@ -10,9 +10,10 @@
 //!
 //! # The four rules this module exists to hold
 //!
-//! **Secrets live in one file.** [`account::WarpAccount`] is written to exactly one path, at mode
-//! `0600`, and is not in `SQLite`, a backup, an export, an event or an API response (rule §22.11). Its
-//! `Debug` and `Display` are written by hand and print `<redacted>` for both secrets (rule §22.12).
+//! **Secrets live in one file.** [`account::AccountStore`] writes the legacy `account.json` to exactly
+//! one path, at mode `0600`; it is not in `SQLite`, a backup, an export, an event or an API response
+//! (rule §22.11). The credential *type* is [`neko_domain::MasqueAccount`], whose `Debug` and `Display`
+//! are written by hand and print `<redacted>` for both secrets (rule §22.12).
 //!
 //! **Everything that could carry a secret passes through [`redact::redact`].** One function, four
 //! fixtures, one boundary — handbook §15.2 asks for a rule that is *testable*, and a rule that lives in
@@ -49,7 +50,7 @@ pub mod variants;
 pub mod wgconf;
 pub mod xray_wg;
 
-pub use account::{AccountStore, WarpAccount};
+pub use account::AccountStore;
 pub use decoy::{DecoyPart, NoiseEntry, WarpDecoy, noise_entries};
 pub use engine::{
     LOG_NAME, RunningWarp, WarpRuntimePaths, ephemeral_loopback_port, sweep_all, sweep_orphans,
@@ -64,7 +65,7 @@ pub use register::{RegisterOptions, register, register_wg};
 pub use resolver::{UsqueInfo, UsqueResolver};
 pub use spec::{WarpLaunch, render, render_for};
 pub use variants::{VARIANTS, WarpTransport, WarpVariant, variants_for};
-pub use wgconf::{WgAccount, WgImport, WgRegistration};
+pub use wgconf::{WgImport, WgRegistration};
 
 /// Test-only: build a `SecretString` for a fixture account.
 ///

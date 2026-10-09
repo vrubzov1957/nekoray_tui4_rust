@@ -29,13 +29,12 @@
 
 use neko_domain::WarpTunnelKind;
 use neko_domain::warp::WarpEngineKind;
-use neko_domain::{Endpoint, ErrorCode, PublicError};
+use neko_domain::{Endpoint, ErrorCode, MasqueAccount, PublicError, WgAccount};
 
-use super::account::WarpAccount;
 use super::decoy::WarpDecoy;
 use super::variants::{WarpVariant, variants_for};
 use super::wgconf::{
-    REGISTERED_ENDPOINT_PORTS, WgAccount, own_endpoint_port, pool_endpoint, pool_endpoint_port,
+    REGISTERED_ENDPOINT_PORTS, own_endpoint_port, pool_endpoint, pool_endpoint_port,
 };
 
 /// A WireGuard profile's materialised secrets: the account, the recipe, and the address it dials.
@@ -61,7 +60,7 @@ pub struct WireGuardMaterial {
 #[serde(rename_all = "snake_case")]
 pub enum WarpSecrets {
     /// A MASQUE profile — `usque`'s ten-field account.
-    Masque(WarpAccount),
+    Masque(MasqueAccount),
     /// A WireGuard profile — an Xray `wireguard` outbound plus a decoy.
     WireGuard(WireGuardMaterial),
 }
@@ -91,7 +90,7 @@ impl WarpSecrets {
 
     /// A one-line description for `doctor`, with no secret in it.
     ///
-    /// Written here rather than reusing `WarpAccount`'s own `Debug`, which is a struct dump: this is
+    /// Written here rather than reusing `MasqueAccount`'s own `Debug`, which is a struct dump: this is
     /// the sentence a status line shows, and it has to read like one.
     #[must_use]
     pub fn describe(&self) -> String {
@@ -462,11 +461,11 @@ mod tests {
     use neko_domain::SecretString;
     use neko_domain::warp::WARP_LEGACY_PROFILE_NAME;
 
-    /// A MASQUE account. `WarpAccount` deliberately has no `Default` — every field is something the
+    /// A MASQUE account. `MasqueAccount` deliberately has no `Default` — every field is something the
     /// registration answered — so the fixture is written out, which is also what makes a field added
     /// to the account a compile error here rather than a silently empty value.
-    fn masque_account() -> WarpAccount {
-        WarpAccount {
+    fn masque_account() -> MasqueAccount {
+        MasqueAccount {
             private_key: SecretString::new("masque-private-key"),
             device_id: "device-1".to_owned(),
             access_token: SecretString::new("masque-token"),
@@ -531,7 +530,7 @@ mod tests {
     /// written by the previous implementation keeps meaning what it meant.
     #[test]
     fn a_masque_attempt_is_labelled_with_the_variant_it_always_was() {
-        let account = WarpAccount {
+        let account = MasqueAccount {
             private_key: SecretString::new("key"),
             access_token: SecretString::new("token"),
             endpoint_v4: "162.159.192.1".to_owned(),
@@ -725,7 +724,7 @@ mod tests {
     /// The description carries no secret, for either half.
     #[test]
     fn neither_half_of_the_materialisation_prints_a_secret() {
-        let masque = WarpSecrets::Masque(WarpAccount {
+        let masque = WarpSecrets::Masque(MasqueAccount {
             private_key: SecretString::new("SECRET-KEY-MATERIAL"),
             access_token: SecretString::new("SECRET-TOKEN-MATERIAL"),
             ..masque_account()
@@ -771,7 +770,7 @@ mod tests {
     fn the_secrets_survive_a_round_trip_with_their_recipe() {
         for secrets in [
             wg(vec![2408, 500], "162.159.195.1"),
-            WarpSecrets::Masque(WarpAccount {
+            WarpSecrets::Masque(MasqueAccount {
                 private_key: SecretString::new("key"),
                 ipv4: "172.16.0.2".to_owned(),
                 ..masque_account()

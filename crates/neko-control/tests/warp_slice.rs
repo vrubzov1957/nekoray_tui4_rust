@@ -26,10 +26,9 @@
 #![cfg(feature = "warp")]
 
 use neko_control::warp::{WarpAcquire, WarpEngineContext, WarpEngineHandle};
-use neko_domain::{ErrorCode, GroupId};
+use neko_domain::{ErrorCode, GroupId, MasqueAccount};
 use neko_platform::{AppConfig, AppPaths};
 use neko_runtime::XrayResolver;
-use neko_runtime::warp::account::WarpAccount;
 use neko_runtime::warp::resolver::UsqueResolver;
 use neko_store::DbHandle;
 
@@ -156,8 +155,8 @@ const NOT_WARP_CONF: &str = "[Interface]\nPrivateKey = <placeholder>\nAddress = 
 /// The secrets are syntactically valid base64 and nothing else: this file never registers anything
 /// and never reaches the network. It exists so the fold has a real account file to read (rule §22.11
 /// is about where secrets may live, not about whether a test may write one).
-fn fixture_account() -> WarpAccount {
-    WarpAccount {
+fn fixture_account() -> MasqueAccount {
+    MasqueAccount {
         private_key: neko_domain::SecretString::new(
             "MHcCAQEEIB2x0m2qgIUlB8b3lZ1o0eJ7F2gH5kL8nP0qR3sT6uV9wXYzAgMBAAECggEBAK1l0m2q",
         ),

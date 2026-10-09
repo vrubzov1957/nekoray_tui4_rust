@@ -223,8 +223,7 @@ mod tests {
     use super::*;
     use crate::warp::decoy::WarpDecoy;
     use crate::warp::wgconf;
-    use crate::warp::wgconf::WgAccount;
-    use neko_domain::SecretString;
+    use neko_domain::{SecretString, WgAccount};
     use std::path::Path;
 
     fn account() -> WgAccount {

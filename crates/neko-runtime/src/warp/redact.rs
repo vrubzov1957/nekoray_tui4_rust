@@ -42,7 +42,7 @@
 /// The text a removed secret is replaced with.
 ///
 /// `<redacted>` rather than `***` so that it is the same word [`SecretString`](neko_domain::SecretString)
-/// and [`WarpAccount`](crate::warp::account::WarpAccount) print, and a reader comparing a log line with
+/// and [`MasqueAccount`](neko_domain::MasqueAccount) print, and a reader comparing a log line with
 /// a debug dump sees one token, not two.
 const REDACTED: &str = "<redacted>";
 

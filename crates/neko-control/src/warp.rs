@@ -1064,51 +1064,21 @@ fn endpoint_address(raw: &str) -> Option<String> {
 
 /// The self-contained spec's secrets, in the engine-facing runtime shape (`ADR-0117`).
 ///
-/// The domain owns the node's credential vocabulary and the runtime owns the engine's input; until
-/// the two copies merge (working doc §3, B1), this is the one field-by-field bridge. A WireGuard
-/// node whose registration advertised no ports dials the tunnel's own port, so the attempt table
-/// has exactly one entry per node.
+/// A **move**, not a translation: both sides speak the same credential types, because `neko_domain`
+/// owns them (the spec embeds them) and iteration 39's cleanup deleted the field-for-field copies
+/// this function used to carry. The one thing worth knowing is what is *not* filled in — a WireGuard
+/// node whose registration advertised no ports leaves `endpoint_ports` empty, and
+/// [`neko_runtime::warp::profile::attempts_for`] falls back to `REGISTERED_ENDPOINT_PORTS`, which is
+/// where that default lives now instead of being written into the account on the way past.
 #[must_use]
 pub fn secrets_from_spec(spec: &neko_domain::ServerSpec) -> Option<WarpSecrets> {
     match spec {
-        neko_domain::ServerSpec::Wgx(v) => {
-            let account = neko_runtime::warp::wgconf::WgAccount {
-                private_key: v.account.private_key.clone(),
-                address_v4: v.account.address_v4.clone(),
-                address_v6: v.account.address_v6.clone(),
-                peer_public_key: v.account.peer_public_key.clone(),
-                mtu: v.account.mtu,
-                reserved: v.account.reserved.clone(),
-                device_id: v.account.device_id.clone(),
-                access_token: v.account.access_token.clone(),
-                endpoint_ports: if v.account.endpoint_ports.is_empty() {
-                    vec![v.tunnel.port]
-                } else {
-                    v.account.endpoint_ports.clone()
-                },
-                created_at_ms: v.account.created_at_ms,
-            };
-            Some(WarpSecrets::WireGuard(WireGuardMaterial {
-                account,
-                decoy: v.decoy.clone(),
-                endpoint: v.tunnel.host.to_string(),
-            }))
-        }
-        neko_domain::ServerSpec::Mu(v) => Some(WarpSecrets::Masque(
-            neko_runtime::warp::account::WarpAccount {
-                private_key: v.account.private_key.clone(),
-                device_id: v.account.device_id.clone(),
-                access_token: v.account.access_token.clone(),
-                endpoint_pub_key: v.account.endpoint_pub_key.clone(),
-                endpoint_v4: v.account.endpoint_v4.clone(),
-                endpoint_v6: v.account.endpoint_v6.clone(),
-                endpoint_h2_v4: v.account.endpoint_h2_v4.clone(),
-                endpoint_h2_v6: v.account.endpoint_h2_v6.clone(),
-                ipv4: v.account.ipv4.clone(),
-                ipv6: v.account.ipv6.clone(),
-                created_at_ms: v.account.created_at_ms,
-            },
-        )),
+        neko_domain::ServerSpec::Wgx(v) => Some(WarpSecrets::WireGuard(WireGuardMaterial {
+            account: v.account.clone(),
+            decoy: v.decoy.clone(),
+            endpoint: v.tunnel.host.to_string(),
+        })),
+        neko_domain::ServerSpec::Mu(v) => Some(WarpSecrets::Masque(v.account.clone())),
         _ => None,
     }
 }
@@ -1139,24 +1109,13 @@ fn spec_from_secrets(
                 .endpoint_ports
                 .first()
                 .copied()
-                .unwrap_or(neko_runtime::warp::wgconf::own_endpoint_port(&[]));
+                .unwrap_or_else(|| neko_runtime::warp::wgconf::own_endpoint_port(&[]));
             let spec = neko_domain::ServerSpec::Wgx(neko_domain::WgWarpSpec {
                 tunnel: neko_domain::Endpoint {
                     host: material.endpoint.clone().into(),
                     port,
                 },
-                account: neko_domain::WgAccount {
-                    private_key: material.account.private_key.clone(),
-                    address_v4: material.account.address_v4.clone(),
-                    address_v6: material.account.address_v6.clone(),
-                    peer_public_key: material.account.peer_public_key.clone(),
-                    mtu: material.account.mtu,
-                    reserved: material.account.reserved.clone(),
-                    device_id: material.account.device_id.clone(),
-                    access_token: material.account.access_token.clone(),
-                    endpoint_ports: material.account.endpoint_ports.clone(),
-                    created_at_ms: material.account.created_at_ms,
-                },
+                account: material.account.clone(),
                 decoy: material.decoy.clone(),
                 source,
             });
@@ -1173,19 +1132,7 @@ fn spec_from_secrets(
                     host: host.into(),
                     port: neko_runtime::warp::profile::MASQUE_DIAL_PORT,
                 },
-                account: neko_domain::MasqueAccount {
-                    private_key: account.private_key.clone(),
-                    device_id: account.device_id.clone(),
-                    access_token: account.access_token.clone(),
-                    endpoint_pub_key: account.endpoint_pub_key.clone(),
-                    endpoint_v4: account.endpoint_v4.clone(),
-                    endpoint_v6: account.endpoint_v6.clone(),
-                    endpoint_h2_v4: account.endpoint_h2_v4.clone(),
-                    endpoint_h2_v6: account.endpoint_h2_v6.clone(),
-                    ipv4: account.ipv4.clone(),
-                    ipv6: account.ipv6.clone(),
-                    created_at_ms: account.created_at_ms,
-                },
+                account: account.clone(),
                 decoy: neko_domain::WarpDecoy::none(),
                 source,
             });

@@ -214,9 +214,10 @@ impl RunningWarp {
                             format!("the WARP sidecar port {port} is already in use"),
                         )
                         .detail(
-                            "this is a WARP sidecar port, separate from the shared AUX range; \
-                             stop its existing owner, or move the whole distribution block with \
-                             NEKOTUI_BASE_PORT",
+                            "the sidecar's port is chosen by the operating system, one per node, \
+                             and is not configurable (`ADR-0118`): the holder is whatever took it \
+                             between the probe and this bind. Retry takes a fresh port; stopping \
+                             the holder is the only way to use this one",
                         )
                     } else {
                         PublicError::new(
@@ -721,13 +722,13 @@ fn tail(path: &Path, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::warp::account::WarpAccount;
     use crate::warp::decoy::WarpDecoy;
     use crate::warp::profile::{WarpAttempt, WarpSecrets, WireGuardMaterial};
     use crate::warp::spec::{WarpLaunch, render_for};
     use crate::warp::variants::{WarpTransport, WarpVariant};
     use crate::warp::wgconf::{WARP_PEER_PUBLIC_KEY, WgAccount};
     use crate::warp::{fake_usque, secret};
+    use neko_domain::MasqueAccount;
     use neko_domain::warp::WarpEngineKind;
     use std::time::Instant as StdInstant;
 
@@ -742,8 +743,8 @@ mod tests {
         dir
     }
 
-    fn account() -> WarpAccount {
-        WarpAccount {
+    fn account() -> MasqueAccount {
+        MasqueAccount {
             private_key: secret("cHJpdmF0ZS1rZXktYnl0ZXM"),
             device_id: "8f3d0b12-0000-4000-8000-000000000001".to_owned(),
             access_token: secret("dG9rZW4tdmFsdWUtdGhhdC1pcy1zZWNyZXQ"),
@@ -1114,14 +1115,27 @@ mod tests {
             ErrorCode::PortBusy,
             "a busy port is its own diagnosis; the WARP port is derived, so the message must say so"
         );
+        // The wording is asserted because the *remedy* is in it, and the remedy changed with
+        // `ADR-0118`: the old text sent the user to `NEKOTUI_BASE_PORT`, which moves a distribution
+        // block the sidecar no longer has. What is true now is that the port is the operating
+        // system's choice, so the holder is whatever took it in the window between the probe and the
+        // bind — and a retry is what picks a different one.
         assert!(
             error
                 .detail
                 .as_deref()
                 .unwrap_or_default()
-                .contains("not configurable"),
+                .contains("chosen by the operating system"),
             "{}",
             error.detail.as_deref().unwrap_or_default()
+        );
+        assert!(
+            !error
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("NEKOTUI_BASE_PORT"),
+            "the port is not in a movable block any more, so the remedy must not name one"
         );
         assert!(
             !paths.config.exists(),

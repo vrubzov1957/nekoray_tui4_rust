@@ -21,10 +21,11 @@ const MIGRATION_14: &str = include_str!("../migrations/0014_zapret_outcome_vocab
 const MIGRATION_15: &str = include_str!("../migrations/0015_warp_profiles.sql");
 const MIGRATION_16: &str = include_str!("../migrations/0016_warp_profile_rows.sql");
 const MIGRATION_17: &str = include_str!("../migrations/0017_warp_label.sql");
+const MIGRATION_18: &str = include_str!("../migrations/0018_warp_group_label_backfill.sql");
 /// A **repair**, not a schema step — see the block in [`migrate`] and the file's own header for why
 /// it lives outside `migrations/`.
 const REPAIR_9: &str = include_str!("../repairs/0009_zapret_last_strategy_restored.sql");
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 17;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 18;
 
 pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
@@ -364,6 +365,29 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         tx.execute_batch(MIGRATION_17)?;
         tx.execute(
             "INSERT INTO schema_migrations(version, applied_at) VALUES(17, ?1)",
+            [now_ms()],
+        )?;
+        tx.commit()?;
+    }
+    if current < 18 {
+        // `0018` — the label `0017` added was never backfilled, and the fold looks the WARP group up
+        // **by label** (`ADR-0119`). On a machine that predates the column the previous model's
+        // `WARP` group is still sitting there unlabelled with the nodes in it, so the fold created a
+        // second `WARP` beside it: an empty one pinned to the front of the walk, and the one holding
+        // the servers at its old position.
+        //
+        // A **data** step rather than a schema one, and it belongs here rather than in `repairs/`
+        // because `0017` shipped in this iteration: every database that can hold the duplicate is
+        // below version 18, so the version gate is exactly the right guard. (A repair in `repairs/`
+        // exists for the other case — a database that already ran the broken step and is therefore
+        // *at* or *above* the version that would carry the fix.)
+        //
+        // Both statements are guarded, so a correct database is untouched and an empty one is a
+        // no-op — the property the fresh-database replay in `scripts/verify-static.py` depends on.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_18)?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(18, ?1)",
             [now_ms()],
         )?;
         tx.commit()?;
@@ -1704,6 +1728,142 @@ mod tests {
             table_shape(&conn, "zapret_strategies"),
             table_shape(&fresh, "zapret_strategies"),
             "an upgraded strategies table must be indistinguishable from a freshly created one"
+        );
+        migrate(&conn).expect("a second migrate is idempotent");
+
+        drop(fresh);
+        drop(conn);
+        let _ = std::fs::remove_file(fresh_path);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Build a database that is exactly at schema version 17 — the shape the fold left behind — so
+    /// the v17 -> v18 backfill is exercised against a database that already holds the duplicate.
+    fn open_v17(path: &Path) -> Connection {
+        let conn = open_v13(path);
+        for (version, sql) in [
+            (14, MIGRATION_14),
+            (15, MIGRATION_15),
+            (16, MIGRATION_16),
+            (17, MIGRATION_17),
+        ] {
+            conn.execute_batch(sql)
+                .unwrap_or_else(|error| panic!("migration {version}: {error}"));
+        }
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at) \
+             VALUES(14, ?1), (15, ?1), (16, ?1), (17, ?1)",
+            [now_ms()],
+        )
+        .expect("record applied versions 14-17");
+        conn
+    }
+
+    /// One `manual` group called `WARP`, with the given label, and `nodes` servers in it.
+    fn seed_warp_group(conn: &Connection, label: i64, sort_order: i64, nodes: usize) -> GroupId {
+        let now = now_ms();
+        let group = GroupId::new();
+        conn.execute(
+            "INSERT INTO groups(id,name,kind,revision,traffic_up_total,traffic_down_total,\
+             created_at,updated_at,sort_order,warp_label) \
+             VALUES(?1,'WARP','manual',1,0,0,?2,?2,?3,?4)",
+            params![group.to_string(), now, sort_order, label],
+        )
+        .expect("seed a WARP group");
+        for index in 0..nodes {
+            conn.execute(
+                "INSERT INTO servers(id,group_id,protocol,address,port,name,dedupe_key,sort_order,\
+                 search_key,spec_schema_version,spec_json,created_at,updated_at) \
+                 VALUES(?1,?2,'wgx','162.159.192.10',2408,?3,?4,0,?3,1,'{\"protocol\":\"wgx\"}',?5,?5)",
+                params![
+                    ServerId::new().to_string(),
+                    group.to_string(),
+                    format!("WARP (WireGuard) {index}"),
+                    format!("warp:wgx:{index}"),
+                    now
+                ],
+            )
+            .expect("seed a WARP node");
+        }
+        group
+    }
+
+    /// `0018` merges the second `WARP` group the fold created beside the previous model's one.
+    ///
+    /// The defect it exists for, measured on the maintainer's own installation: `0017` added
+    /// `groups.warp_label` defaulting to `0` and nothing backfilled it, so the previous model's
+    /// `WARP` group — the one created **by name**, holding the nodes — stayed unlabelled, and the
+    /// fold, which looks the group up *by label*, created an empty `WARP` beside it. The user saw two
+    /// groups: an empty one pinned to the front of the walk, and the one with the servers at its old
+    /// position near the end of the list.
+    ///
+    /// Four assertions, one per way the repair can go wrong:
+    ///
+    /// * **exactly one label.** Two would be the same defect with the sign flipped: `group_order`
+    ///   pins *every* labelled group, so two would pin two.
+    /// * **the nodes moved.** They are the reason the group exists, and a repair that labelled the
+    ///   right group but left them behind would be worse than the duplicate.
+    /// * **no node was lost.** `servers.group_id` is `ON DELETE CASCADE`, so deleting the duplicate
+    ///   before the move takes every node with it — the reason the two statements are in this order,
+    ///   and the reason the delete carries its own "the group is empty" guard. The count is taken
+    ///   over the whole `servers` table rather than over the surviving group, because a cascade is
+    ///   invisible in a per-group count of the group that remains.
+    /// * **the duplicate is gone**, which is the half the user can see.
+    #[test]
+    fn upgrading_a_v17_database_merges_the_duplicate_warp_group_into_the_labelled_one() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-migrate-v17-warp-label-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let conn = open_v17(&path);
+        let _ = seed_v3_catalog(&conn);
+        // The previous model's group first, so it is the *older* of the two and the one the repair
+        // picks up — the order the fold leaves behind, and the order the SQL's `ORDER BY` assumes.
+        let legacy = seed_warp_group(&conn, 0, 2730, 4);
+        let labelled = seed_warp_group(&conn, 1, 2740, 0);
+        let before = count(&conn, "SELECT COUNT(1) FROM servers");
+
+        migrate(&conn).expect("upgrade to the current schema");
+
+        assert_eq!(
+            count(&conn, "SELECT COUNT(1) FROM groups WHERE warp_label=1"),
+            1,
+            "exactly one group carries the label, or `group_order` pins two"
+        );
+        assert_eq!(
+            count(
+                &conn,
+                &format!("SELECT COUNT(1) FROM servers WHERE group_id='{labelled}'")
+            ),
+            4,
+            "the nodes must have moved onto the labelled group"
+        );
+        assert_eq!(
+            count(&conn, "SELECT COUNT(1) FROM servers"),
+            before,
+            "`servers.group_id` is ON DELETE CASCADE: a delete before the move takes every node"
+        );
+        assert_eq!(
+            count(
+                &conn,
+                &format!("SELECT COUNT(1) FROM groups WHERE id='{legacy}'")
+            ),
+            0,
+            "the duplicate is gone, which is the half the user can see"
+        );
+
+        // The two properties the fresh-database replay in `scripts/verify-static.py` depends on: the
+        // file is a no-op on a database with nothing to repair, and `migrate` is idempotent.
+        let fresh_path = std::env::temp_dir().join(format!(
+            "nekotui-migrate-v18-fresh-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let fresh = Connection::open(&fresh_path).expect("open a fresh database");
+        migrate(&fresh).expect("build the current schema from empty");
+        assert_eq!(
+            count(&fresh, "SELECT COUNT(1) FROM groups WHERE warp_label=1"),
+            0,
+            "an empty database has no WARP group to repair, and none may be invented"
         );
         migrate(&conn).expect("a second migrate is idempotent");
 

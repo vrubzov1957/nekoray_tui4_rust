@@ -34,7 +34,7 @@
 
 use neko_domain::{ErrorCode, PublicError, warp::WarpProbeReport};
 
-use super::account::WarpAccount;
+use neko_domain::MasqueAccount;
 
 /// Which of the two transports a variant uses.
 ///
@@ -80,7 +80,7 @@ impl WarpTransport {
     /// `None` is not a reason to substitute a default; it is a reason to skip the variant and say
     /// why.
     #[must_use]
-    pub fn endpoint_of<'a>(&self, account: &'a WarpAccount) -> Option<&'a str> {
+    pub fn endpoint_of<'a>(&self, account: &'a MasqueAccount) -> Option<&'a str> {
         let value = match self {
             Self::H3 => &account.endpoint_v4,
             Self::H2 => &account.endpoint_h2_v4,
@@ -93,7 +93,7 @@ impl WarpTransport {
     /// An address check rather than a string check because an unparseable endpoint would be dialed
     /// and fail with an error that reads like a network problem, when it is a corrupt file.
     #[must_use]
-    pub fn endpoint_is_dialable(&self, account: &WarpAccount) -> bool {
+    pub fn endpoint_is_dialable(&self, account: &MasqueAccount) -> bool {
         self.endpoint_of(account)
             .is_some_and(|value| value.parse::<std::net::IpAddr>().is_ok())
     }
@@ -112,7 +112,7 @@ pub struct WarpVariant {
 impl WarpVariant {
     /// The endpoint this variant dials for `account` (see [`WarpTransport::endpoint_of`]).
     #[must_use]
-    pub fn endpoint_of<'a>(&self, account: &'a WarpAccount) -> Option<&'a str> {
+    pub fn endpoint_of<'a>(&self, account: &'a MasqueAccount) -> Option<&'a str> {
         self.transport.endpoint_of(account)
     }
 }
@@ -161,7 +161,7 @@ pub fn table_is_empty() -> bool {
 /// and "you are registered but this build has nothing to try" are different states with different
 /// fixes, and the interface shows the difference (handbook §14.5).
 pub fn variants_for(
-    account: &WarpAccount,
+    account: &MasqueAccount,
     preferred: Option<&str>,
     last_ok: Option<&str>,
 ) -> Result<Vec<WarpVariant>, PublicError> {
@@ -259,8 +259,8 @@ mod tests {
     use crate::warp::account::DEFAULT_ENDPOINT_H2_V4;
     use crate::warp::secret;
 
-    fn account() -> WarpAccount {
-        WarpAccount {
+    fn account() -> MasqueAccount {
+        MasqueAccount {
             private_key: secret("c2VjMS1kZXItaWFsLWJ5dGVz"),
             device_id: "8f3d0b12-0000-4000-8000-000000000001".to_owned(),
             access_token: secret("dG9rZW4tdmFsdWUtdGhhdC1pcy1zZWNyZXQ"),

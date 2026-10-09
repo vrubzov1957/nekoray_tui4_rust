@@ -23,6 +23,30 @@
   and the catalogue CRUD tests that pinned it. The `W` catalogue stays removed (`ADR-0116`); TOS and the
   Cloudflare pipeline are unchanged.
 
+- **The sidecar's SOCKS port is chosen by the operating system, per node** (`ADR-0118`). The reported
+  `the WARP sidecar port 2096 is already in use` was never a busy port: it was *one* port for every node.
+  `WARP_SLOTS`/`warp_port`/`warp_port_at`/`warp_range` are gone and the sidecar binds `127.0.0.1:0`,
+  exactly as `RunningXray` does. The registry is keyed by node id and remembers the live port, so
+  `up_spec` is idempotent; `retain(keep)` stops every sidecar outside the current plan, which is what
+  releases the one a latency or speed test started.
+
+- **One definition per credential type.** The runtime's `WarpAccount`/`WgAccount`/`WARP_PEER_PUBLIC_KEY`
+  were field-for-field copies of `neko_domain`'s `MasqueAccount`/`WgAccount`/`WARP_PEER_PUBLIC_KEY`, kept
+  only so the two layers could compile. They are deleted: the domain owns the vocabulary the node's
+  `spec_json` embeds, the runtime re-uses it, and the two field-by-field bridges in
+  `neko-control::warp::{secrets_from_spec, spec_from_secrets}` became moves. The unused
+  `WarpSecretsFile`/`WgMaterialFile` pair in the domain went the same way. `verify-static.py`'s account
+  guard now asserts the wire format where the type lives **and** that no second definition exists.
+
+- **The WARP group's label is backfilled, and the duplicate group the fold created is merged**
+  (`ADR-0119`, migration `0018`). `0017` added `groups.warp_label` defaulting to `0` and nothing
+  backfilled it, so on a database older than the column the previous model's `WARP` group — created
+  **by name**, holding the nodes — stayed unlabelled, and the fold, which looks the group up *by label*,
+  created an empty `WARP` beside it. The user saw two groups: an empty one pinned to the front of the
+  walk and the one with the servers at its old position. `0018` labels it, or moves the nodes onto the
+  labelled group and drops the duplicate — move before delete, because `servers.group_id` is
+  `ON DELETE CASCADE`.
+
 
 ## Unreleased — iteration 38
 

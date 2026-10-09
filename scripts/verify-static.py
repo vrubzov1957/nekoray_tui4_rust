@@ -1203,6 +1203,9 @@ def check_dns_subsystem() -> None:
     net = read("crates/neko-platform/src/net.rs")
     zapret_exit = read("crates/neko-runtime/src/zapret/exit.rs")
     warp_account = read("crates/neko-runtime/src/warp/account.rs")
+    # The node's stored vocabulary — the credential types `spec_json` embeds. Read here because the
+    # account guard below asserts the wire format where the type lives rather than where it is used.
+    warp_node_domain = read("crates/neko-domain/src/warp_node.rs")
     warp_register = read("crates/neko-runtime/src/warp/register.rs")
     warp_redact = read("crates/neko-runtime/src/warp/redact.rs")
     # W-2 (handbook §18.2): the sidecar half of the subsystem, read for the same reason as the
@@ -1642,15 +1645,25 @@ def check_dns_subsystem() -> None:
         ),
         (
             "the account file is the engine's own wire format, secrets wrapped and Debug written by hand",
-            "impl std::fmt::Debug for WarpAccount" in warp_account
-            and "REDACTED_ACCOUNT_FIELD" in warp_account
+            # The **type** is the domain's since iteration 39's cleanup (`ADR-0117`): a node's
+            # `spec_json` embeds it, and the field-for-field copy the runtime used to keep was deleted
+            # rather than maintained twice. So the wire-format half of this guard is asserted where
+            # the type now lives, and the file half where the file still does.
+            "impl std::fmt::Debug for MasqueAccount" in warp_node_domain
+            and "private_key" in warp_node_domain
+            and "access_token" in warp_node_domain
+            and "endpoint_h2_v4" in warp_node_domain
+            # A field this product invented would be a field the engine's Go decoder has to survive.
+            and "license" not in warp_node_domain
+            # `0o600` on the file and `0o700` on the directory: the mode is set through the open
+            # options rather than by a follow-up `chmod`, which is a window the file spends at the
+            # process umask.
             and "0o600" in warp_account
-            # The two secrets, and the two names upstream spells for the device identity. A field this
-            # product invented would be a field the engine's Go decoder has to survive.
-            and "private_key" in warp_account
-            and "access_token" in warp_account
-            and "endpoint_h2_v4" in warp_account
-            and "license:" not in warp_account,
+            and "0o700" in warp_account
+            # And the credential types are defined **once**. The duplicate this guard used to be
+            # satisfied by is exactly what the cleanup removed.
+            and "pub struct MasqueAccount" not in warp_account
+            and "pub struct WgAccount" not in warp_account,
         ),
         (
             "every WARP secret passes one redaction rule",

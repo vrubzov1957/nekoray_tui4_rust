@@ -203,8 +203,8 @@ mod tests {
     use super::*;
     use crate::warp::decoy::WarpDecoy;
     use crate::warp::profile::WireGuardMaterial;
-    use crate::warp::wgconf::{WARP_PEER_PUBLIC_KEY, WgAccount};
-    use neko_domain::SecretString;
+    use crate::warp::wgconf::WARP_PEER_PUBLIC_KEY;
+    use neko_domain::{SecretString, WgAccount};
 
     fn secrets() -> WarpSecrets {
         WarpSecrets::WireGuard(WireGuardMaterial {

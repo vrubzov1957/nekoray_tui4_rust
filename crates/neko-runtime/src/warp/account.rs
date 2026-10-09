@@ -1,12 +1,12 @@
-//! The WARP account file: the one place a WARP secret is ever stored (handbook W4, §8.3, §13.4,
-//! rules §22.11–§22.12; `ADR-0078` decisions 1, 5, 7).
+//! The WARP account **file**: the one place a WARP secret is ever stored on disk (handbook W4, §8.3,
+//! §13.4, rules §22.11–§22.12; `ADR-0078` decisions 1, 5, 7).
 //!
 //! # The file is usque's, not ours
 //!
-//! [`WarpAccount`] exists here so that this product can *write* the file; `usque socks -c` is the
-//! reader. The field names, their order of meaning and — crucially — their encodings are therefore
-//! `usque`'s wire format, measured from the pinned v4.2.1 source (`config/config.go`), and not a
-//! model of it. Two consequences are load-bearing:
+//! [`AccountStore`] exists so that this product can *write* the file; `usque socks -c` is the reader.
+//! The field names, their order of meaning and — crucially — their encodings are therefore `usque`'s
+//! wire format, measured from the pinned v4.2.1 source (`config/config.go`), and not a model of it.
+//! Two consequences are load-bearing:
 //!
 //! * The private key is **SEC1** DER in standard base64, because that is what
 //!   `x509.MarshalECPrivateKey` produces. A PKCS#8 encoding of the same scalar parses as a different
@@ -15,25 +15,24 @@
 //!   `--jwt` argument of a single request, is never persisted by the client, and the handbook keeps it
 //!   out of the UI; persisting it here would invent a storage location for a secret nothing reads.
 //!
+//! # The type is the domain's; this module is the file around it
+//!
+//! [`MasqueAccount`] lives in `neko_domain` because a node's `spec_json` embeds it (`ADR-0117`), and
+//! iteration 39's cleanup deleted the field-for-field copy this module used to keep — the two drifted
+//! the moment either gained a field, and a secret type is the worst place to discover that. What
+//! remains here is what is genuinely this layer's: the path, the mode, the atomic write, and the two
+//! endpoint constants `usque` falls back to.
+//!
 //! # Where it is, and what backs it up
 //!
 //! Under [`neko_platform::AppPaths::warp_data_dir`], mode `0600`, written atomically. It is **not** in
-//! `SQLite`, **not** in a backup and **not** in an export — which is why
-//! [`WarpPhase::Absent`](neko_domain::WarpPhase::Absent) is derived from the file's existence and never
-//! from a stored flag. A machine restored from a backup has a `registered_at` row and no account, and
-//! saying "registered" there would be a lie the user discovers when nothing connects.
-//!
-//! # Why `Debug` is written by hand
-//!
-//! [`SecretString`] redacts its own contents, so a derived `Debug` would technically be safe — until
-//! someone adds a field to this struct and the derived impl starts printing it. Writing the impl out
-//! means the safe shape has to be maintained deliberately, and a new field cannot leak by being added
-//! to a `#[derive]`. The two secrets print as [`REDACTED_ACCOUNT_FIELD`] and the eight non-secret
-//! fields print under their names, so a reader can still tell *which* account is loaded.
+//! `SQLite`, **not** in a backup and **not** in an export. It is read by exactly one thing now: the
+//! iteration-39 fold, which turns the registration into a self-contained node row and then deletes the
+//! file. A machine restored from a backup has the rows and no account file — which is the truth, since
+//! the credentials are inside `spec_json` by then.
 
 use base64::Engine as _;
-use neko_domain::{ErrorCode, PublicError, SecretString};
-use serde::{Deserialize, Serialize};
+use neko_domain::{ErrorCode, MasqueAccount, PublicError};
 use std::path::{Path, PathBuf};
 
 /// The HTTP/2 endpoint `usque` falls back to when `endpoint_h2_v4` is absent.
@@ -46,128 +45,6 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_ENDPOINT_H2_V4: &str = "162.159.198.2";
 /// See [`DEFAULT_ENDPOINT_H2_V4`]; upstream's `DefaultEndpointH2V6`.
 pub const DEFAULT_ENDPOINT_H2_V6: &str = "";
-
-/// What a removed secret prints as, in this module's own output.
-const REDACTED_ACCOUNT_FIELD: &str = "<redacted>";
-
-/// A registered Cloudflare WARP device.
-///
-/// Ten fields, matching `config.Config` in `usque` v4.2.1 exactly (`ADR-0078` decision 1). Two of
-/// them are secrets and are wrapped in [`SecretString`]; the other eight are what a diagnostic may
-/// show.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WarpAccount {
-    /// `private_key` — the MASQUE signing key, SEC1 DER in standard base64. A secret.
-    #[serde(rename = "private_key")]
-    pub private_key: SecretString,
-    /// `id` — the device identifier. Not a secret: it is a name the API and `doctor` both display.
-    #[serde(rename = "id")]
-    pub device_id: String,
-    /// `access_token` — the device token. A secret.
-    #[serde(rename = "access_token")]
-    pub access_token: SecretString,
-    /// `endpoint_pub_key` — the PEM the endpoint is pinned against. Public by definition.
-    #[serde(rename = "endpoint_pub_key")]
-    pub endpoint_pub_key: String,
-    /// `endpoint_v4` — the address used for the HTTP/3 (QUIC) transport.
-    #[serde(rename = "endpoint_v4")]
-    pub endpoint_v4: String,
-    /// `endpoint_v6` — the `IPv6` counterpart of `endpoint_v4`; empty on a host that cannot use it.
-    #[serde(rename = "endpoint_v6")]
-    pub endpoint_v6: String,
-    /// `endpoint_h2_v4` — the address used for the HTTP/2 (TCP) transport.
-    #[serde(rename = "endpoint_h2_v4")]
-    pub endpoint_h2_v4: String,
-    /// `endpoint_h2_v6` — the `IPv6` counterpart of `endpoint_h2_v4`.
-    #[serde(rename = "endpoint_h2_v6")]
-    pub endpoint_h2_v6: String,
-    /// `ipv4` — the address assigned to this device inside the tunnel.
-    #[serde(rename = "ipv4")]
-    pub ipv4: String,
-    /// `ipv6` — the `IPv6` address assigned inside the tunnel.
-    #[serde(rename = "ipv6")]
-    pub ipv6: String,
-    /// When this product wrote the file, in Unix milliseconds.
-    ///
-    /// Not part of usque's file: Go's decoder ignores unknown fields, and `private_key` etc. are what
-    /// it reads. The field earns its place because the *product* has to answer "when was this
-    /// registered" without a database round trip and without inferring it from a file's mtime, which a
-    /// restore rewrites.
-    #[serde(default)]
-    pub created_at_ms: i64,
-}
-
-impl std::fmt::Debug for WarpAccount {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WarpAccount")
-            .field("device_id", &self.device_id)
-            .field("access_token", &REDACTED_ACCOUNT_FIELD)
-            .field("private_key", &REDACTED_ACCOUNT_FIELD)
-            .field("endpoint_pub_key", &self.endpoint_pub_key)
-            .field("endpoint_v4", &self.endpoint_v4)
-            .field("endpoint_v6", &self.endpoint_v6)
-            .field("endpoint_h2_v4", &self.endpoint_h2_v4)
-            .field("endpoint_h2_v6", &self.endpoint_h2_v6)
-            .field("ipv4", &self.ipv4)
-            .field("ipv6", &self.ipv6)
-            .field("created_at_ms", &self.created_at_ms)
-            .finish()
-    }
-}
-
-impl std::fmt::Display for WarpAccount {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // `Display` is what a `{}` in a log statement reaches for, so it is the second half of the same
-        // guarantee: a summary, never a value.
-        write!(f, "warp device {} ({})", self.device_id, self.ipv4)
-    }
-}
-
-impl WarpAccount {
-    /// Whether this account is usable: the identifiers the engine needs are present and the endpoint
-    /// it will dial is an address.
-    ///
-    /// A separate method rather than a check inside `load`, because the two callers want different
-    /// things from a bad file. `load` **refuses** to return an account it cannot vouch for — a
-    /// half-written file must not become `Idle` — while `doctor` wants to *report* it as corrupt
-    /// without the refusal erasing the file, per handbook §11.3.
-    #[must_use]
-    pub fn is_usable(&self) -> bool {
-        !self.device_id.trim().is_empty()
-            && !self.access_token.expose().is_empty()
-            && !self.private_key.expose().is_empty()
-            && !self.endpoint_pub_key.trim().is_empty()
-            && self.endpoint_v4.parse::<std::net::IpAddr>().is_ok()
-            && self.endpoint_h2_v4.parse::<std::net::IpAddr>().is_ok()
-    }
-
-    /// Why the account is unusable, in a sentence, or `None` when it is fine.
-    ///
-    /// Reported one problem at a time and in the order the engine would hit them, so the message is
-    /// about the first thing that is actually wrong rather than a list.
-    #[must_use]
-    pub fn unusable_because(&self) -> Option<&'static str> {
-        if self.device_id.trim().is_empty() {
-            return Some("the account has no device id");
-        }
-        if self.access_token.expose().is_empty() {
-            return Some("the account has no access token");
-        }
-        if self.private_key.expose().is_empty() {
-            return Some("the account has no private key");
-        }
-        if self.endpoint_pub_key.trim().is_empty() {
-            return Some("the account has no endpoint public key");
-        }
-        if self.endpoint_v4.parse::<std::net::IpAddr>().is_err() {
-            return Some("the account's endpoint_v4 is not an IP address");
-        }
-        if self.endpoint_h2_v4.parse::<std::net::IpAddr>().is_err() {
-            return Some("the account's endpoint_h2_v4 is not an IP address");
-        }
-        None
-    }
-}
 
 /// Where the account lives, as a pair of paths the rest of the subsystem can reason about.
 ///
@@ -211,7 +88,7 @@ impl AccountStore {
     /// both of the latter two the file is **left exactly as it is**: overwriting a corrupt account
     /// would destroy the only copy of a registration that took a round trip to a third party to make
     /// (handbook §11.3).
-    pub fn load(&self) -> Result<WarpAccount, PublicError> {
+    pub fn load(&self) -> Result<MasqueAccount, PublicError> {
         let text = match std::fs::read_to_string(&self.path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -228,7 +105,7 @@ impl AccountStore {
                 .detail(format!("{}: {error}", self.path.display())));
             }
         };
-        let account: WarpAccount = serde_json::from_str(&text).map_err(|error| {
+        let account: MasqueAccount = serde_json::from_str(&text).map_err(|error| {
             PublicError::new(
                 ErrorCode::ParseFailed,
                 "the WARP account file is not readable",
@@ -260,7 +137,7 @@ impl AccountStore {
     ///
     /// [`ErrorCode::IoError`] with the failing path, so the message names the directory that needs to
     /// exist rather than the file the user cannot see.
-    pub fn store(&self, account: &WarpAccount) -> Result<(), PublicError> {
+    pub fn store(&self, account: &MasqueAccount) -> Result<(), PublicError> {
         let parent = self.path.parent().ok_or_else(|| {
             PublicError::new(
                 ErrorCode::InvalidArgument,
@@ -393,10 +270,11 @@ pub fn base64_decode(text: &str) -> Result<Vec<u8>, PublicError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use neko_domain::SecretString;
     use std::path::PathBuf;
 
-    fn sample() -> WarpAccount {
-        WarpAccount {
+    fn sample() -> MasqueAccount {
+        MasqueAccount {
             private_key: SecretString::new("c2VjMS1kZXItaWFsLWJ5dGVz"),
             device_id: "8f3d0b12-0000-4000-8000-000000000001".to_owned(),
             access_token: SecretString::new("dG9rZW4tdmFsdWUtdGhhdC1pcy1zZWNyZXQ"),
@@ -528,37 +406,6 @@ mod tests {
     }
 
     #[test]
-    fn neither_debug_nor_display_can_print_a_secret() {
-        // The test handbook §22.12 and §15.2 both call mandatory: a `Debug` that could print a token is
-        // one `tracing::debug!("{account:?}")` away from a support bundle containing it.
-        let account = sample();
-        for rendered in [format!("{account:?}"), format!("{account:#?}")] {
-            for secret in [account.private_key.expose(), account.access_token.expose()] {
-                assert!(
-                    !rendered.contains(secret),
-                    "{secret} survived formatting:\n{rendered}"
-                );
-            }
-            // Both secrets are named and blanked, so a reader can tell the account loaded rather than
-            // seeing two suspiciously absent fields.
-            assert!(rendered.contains(REDACTED_ACCOUNT_FIELD));
-            // The non-secret half is still there, because a redactor that prints nothing is useless in
-            // a diagnostic: knowing *which* device is loaded is the point.
-            assert!(rendered.contains(&account.device_id));
-            assert!(rendered.contains(&account.ipv4));
-        }
-        // `Display` is a one-line summary, so it names neither the secrets nor their placeholders — it
-        // is what a bare `{}` in a log statement reaches for.
-        assert_eq!(
-            format!("{account}"),
-            format!("warp device {} ({})", account.device_id, account.ipv4)
-        );
-        for secret in [account.private_key.expose(), account.access_token.expose()] {
-            assert!(!format!("{account}").contains(secret));
-        }
-    }
-
-    #[test]
     fn a_corrupt_file_is_reported_and_left_alone() {
         let dir = scratch("corrupt");
         let path = dir.join("warp").join("account.json");
@@ -594,65 +441,6 @@ mod tests {
             "there was nothing to remove"
         );
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn each_missing_requirement_is_named_on_its_own() {
-        // `doctor` reports the first thing wrong, so the reasons have to be distinguishable — one
-        // "the account is invalid" for six different repairs would send the user looking in the wrong
-        // place every time.
-        /// One requirement a usable account has, and the mutation that removes it.
-        type Broken = (&'static str, fn(&mut WarpAccount), &'static str);
-
-        let cases: [Broken; 6] = [
-            (
-                "device id",
-                |a| a.device_id.clear(),
-                "the account has no device id",
-            ),
-            (
-                "access token",
-                |a| a.access_token = SecretString::new(""),
-                "the account has no access token",
-            ),
-            (
-                "private key",
-                |a| a.private_key = SecretString::new(""),
-                "the account has no private key",
-            ),
-            (
-                "endpoint key",
-                |a| a.endpoint_pub_key.clear(),
-                "the account has no endpoint public key",
-            ),
-            (
-                "endpoint_v4",
-                |a| a.endpoint_v4 = "not-an-address".to_owned(),
-                "the account's endpoint_v4 is not an IP address",
-            ),
-            (
-                "endpoint_h2_v4",
-                |a| a.endpoint_h2_v4 = String::new(),
-                "the account's endpoint_h2_v4 is not an IP address",
-            ),
-        ];
-        for (label, break_it, expected) in cases {
-            let mut account = sample();
-            assert!(
-                account.is_usable(),
-                "{label}: the sample itself must be usable"
-            );
-            break_it(&mut account);
-            assert!(
-                !account.is_usable(),
-                "{label}: a broken account must not be usable"
-            );
-            assert_eq!(
-                account.unusable_because(),
-                Some(expected),
-                "{label}: the reason must name the field to fix"
-            );
-        }
     }
 
     #[test]
