@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+// Chain mode's configuration builders (handbook §4.4). Pure JSON: no process, no file, no clock, so
+// the field names and merge rules are tested without a binary. Not yet called by the runtime — the
+// call sites arrive with the chain session in PR A.
+pub mod chain;
 pub mod coordinator;
 // The DNS subsystem's runtime half. Its own module rather than a corner of `zapret`, because it is a
 // separate subsystem with a separate container and no dependency on the raw tier in either

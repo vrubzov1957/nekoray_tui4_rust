@@ -874,6 +874,10 @@ impl IntoResponse for ApiErr {
             | ErrorCode::RuntimeConflict
             | ErrorCode::RuntimeBusy
             | ErrorCode::PortBusy
+            // `CD-12`: the request is well formed and the runtime is in a state that cannot serve
+            // it — chain mode is on and no chain is applied. A conflict with the current state, not
+            // a malformed request and not a server fault, so it is not the `_` arm's 500.
+            | ErrorCode::ChainRequiresPrimary
             | ErrorCode::TestBusy => StatusCode::CONFLICT,
             ErrorCode::ImportExpired => StatusCode::GONE,
             ErrorCode::UnsupportedProtocol

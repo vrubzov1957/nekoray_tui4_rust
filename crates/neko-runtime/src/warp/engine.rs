@@ -676,28 +676,14 @@ fn terminate(pid: u32) {
 }
 
 /// Write `text` to `path` at `0600`, atomically.
+///
+/// The mode itself is [`neko_platform::fs_private`]'s; what is local here is the **atomic
+/// replacement** — a reader either sees the old pid file or the new one, never a half-written one.
 fn write_private(path: &Path, text: &str) -> Result<(), PublicError> {
-    use std::io::Write as _;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    super::account::set_private_dir(parent)?;
+    neko_platform::fs_private::set_private_dir(parent, "the WARP runtime directory")?;
     let temporary = path.with_extension("pid.tmp");
-    {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary).map_err(|error| {
-            PublicError::new(ErrorCode::IoError, "cannot write the WARP pid file")
-                .detail(format!("{}: {error}", temporary.display()))
-        })?;
-        file.write_all(text.as_bytes()).map_err(|error| {
-            PublicError::new(ErrorCode::IoError, "cannot write the WARP pid file")
-                .detail(format!("{}: {error}", temporary.display()))
-        })?;
-    }
+    neko_platform::fs_private::write_private(&temporary, text.as_bytes(), "the WARP pid file")?;
     std::fs::rename(&temporary, path).map_err(|error| {
         let _ = std::fs::remove_file(&temporary);
         PublicError::new(ErrorCode::IoError, "cannot install the WARP pid file")

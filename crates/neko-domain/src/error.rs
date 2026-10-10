@@ -51,6 +51,14 @@ pub enum ErrorCode {
     /// A `nfqws2` strategy names a Lua function that is not in the pinned zapret2 index (handbook
     /// §6.3 X3, §9.2 rule 4). Without the index the engine would start and silently do nothing.
     ZapretLuaUnknownFunction,
+    /// An AUX connection or a measurement was asked for while chain mode needs an applied chain and
+    /// there is none (`CD-12`, chain handbook §8.2).
+    ///
+    /// This is the **fail-closed** refusal, and it is the reason it is an error rather than a
+    /// warning: the alternative to refusing is running the node directly, which is the one outcome
+    /// the user switched chain mode on to prevent. The message says "connect the primary first"
+    /// rather than naming any of the machinery (`R15`).
+    ChainRequiresPrimary,
     /// There is no WARP account file, so there is nothing to bring the emergency channel up with
     /// (handbook §6.3 X3). The remedy is `nekotui warp setup`, which needs a working connection or an
     /// explicit `--via` proxy.
@@ -75,7 +83,7 @@ pub enum ErrorCode {
     /// gone" rather than "this machine has no WARP".
     #[cfg(feature = "warp")]
     WarpProfileNotFound,
-    /// A file the user offered as a WARP profile is a valid WireGuard configuration for something
+    /// A file the user offered as a WARP profile is a valid `WireGuard` configuration for something
     /// else, or is malformed in a way the import cannot repair (supplement v2 `ADR-0100`).
     ///
     /// Distinct from [`ErrorCode::ParseFailed`], which means "this is not a configuration file at

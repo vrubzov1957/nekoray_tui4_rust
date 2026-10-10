@@ -8,7 +8,7 @@ use reqwest::{Body, Client, Proxy};
 use std::{
     collections::VecDeque,
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::Stdio,
     sync::{
         Arc, Mutex,
@@ -227,7 +227,10 @@ impl ServerTester {
             ));
         }
         std::fs::create_dir_all(self.root.as_ref()).map_err(io_error)?;
-        set_private_dir(self.root.as_ref())?;
+        neko_platform::fs_private::set_private_dir(
+            self.root.as_ref(),
+            "the server-test directory",
+        )?;
 
         let (process, proxy_port, test_dir) =
             self.start_test_proxy(spec, cancellation.clone()).await?;
@@ -345,7 +348,7 @@ impl ServerTester {
         let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let test_dir = self.root.join(format!("{}-{sequence}", std::process::id()));
         std::fs::create_dir_all(&test_dir).map_err(io_error)?;
-        set_private_dir(&test_dir)?;
+        neko_platform::fs_private::set_private_dir(&test_dir, "the server-test directory")?;
 
         let mut last_error = None;
         for attempt in 0..PROCESS_ATTEMPTS {
@@ -363,7 +366,15 @@ impl ServerTester {
             let config = compile_test_config(spec, port)
                 .map_err(|message| PublicError::new(ErrorCode::SingBoxIncompatible, message))?;
             let config_path = test_dir.join(format!("config-{attempt}.json"));
-            write_private_json(&config_path, &config)?;
+            let bytes = serde_json::to_vec_pretty(&config).map_err(|error| {
+                PublicError::new(ErrorCode::Internal, "failed to encode sing-box test config")
+                    .detail(error.to_string())
+            })?;
+            neko_platform::fs_private::write_private(
+                &config_path,
+                &bytes,
+                "the sing-box test config",
+            )?;
             validate_config(&self.sing_box.path, &config_path).await?;
 
             // Keep the ephemeral reservation until the candidate has been validated. sing-box
@@ -1245,35 +1256,6 @@ impl UploadMeasurement {
         }
         (self.total, Duration::from_nanos(1))
     }
-}
-
-fn write_private_json(path: &Path, value: &serde_json::Value) -> Result<(), PublicError> {
-    let bytes = serde_json::to_vec_pretty(value).map_err(|error| {
-        PublicError::new(ErrorCode::Internal, "failed to encode sing-box test config")
-            .detail(error.to_string())
-    })?;
-    std::fs::write(path, bytes).map_err(io_error)?;
-    set_private_file(path)
-}
-
-#[cfg(unix)]
-fn set_private_file(path: &Path) -> Result<(), PublicError> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(io_error)
-}
-#[cfg(not(unix))]
-fn set_private_file(_path: &Path) -> Result<(), PublicError> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn set_private_dir(path: &Path) -> Result<(), PublicError> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(io_error)
-}
-#[cfg(not(unix))]
-fn set_private_dir(_path: &Path) -> Result<(), PublicError> {
-    Ok(())
 }
 
 fn http_error(error: reqwest::Error) -> PublicError {

@@ -1,5 +1,96 @@
 # Changelog
 
+## Unreleased — iteration 44
+
+### Fixes
+
+- **A WARP sidecar whose specification changed is stopped, not abandoned.** `up_spec` removed the
+  record of a live process when the spec no longer matched and let `RunningWarp`'s `Drop` run — which
+  deliberately does not kill a child. The abandoned sidecar kept running and kept its port, and the
+  sweep could not find it again because the drop removes the pid file with the rest. It now goes
+  through the ordinary stop path, so a changed secret, decoy or endpoint replaces the process instead
+  of leaking one.
+
+### Chain gates (chain handbook §3.1) — run on the pinned engines
+
+- **S-CFG, S1, S3 and S5 passed** against `sing-box 1.14.3` and `Xray 26.3.27`, each with a control
+  that shows the run was not vacuous: S-CFG's decoder rejects a misspelled key, S1 checks both
+  configs (key present and key removed), S3 checks the plain sidecar before the merged one, and S5's
+  control leg proves the credentials and the route rule work before its subject leg shows the
+  request fails. Results and the halves that remain `not-run` are in
+  `docs/architecture/chain-spike-results-v1.md`.
+- `tests/chain_live.rs` is the harness, and `just chain-spikes` / `just chain-check` run it. Both
+  fail loudly when a pinned binary is missing rather than skipping the gate.
+
+### Chain groundwork (no user-visible chain mode yet)
+
+- `ErrorCode::ChainRequiresPrimary` and its `409 Conflict` mapping: the fail-closed refusal for an
+  AUX or a measurement that needs an applied chain (`ADR-0130`). Nothing produces it yet.
+- The chain session password is a secret by name, not by length: the redactor treats `password` and
+  `pass` as secret keys, and `verify-static.py` refuses a `tracing` call that names a password
+  (`ADR-0129`).
+- `CHAIN_PORT_FIRST` / `CHAIN_PORT_LAST` (`20000…32767`) and `is_chain_port`, the one predicate that
+  keeps `chain-in` out of the installation's AUX block (`ADR-0129`).
+- `chain_hop_xray`, the Xray spelling of the hop, so a `chain-in` can serve both kinds of AUX.
+- **One private-file helper instead of five.** `neko_platform::fs_private::{write_private,
+  set_private_dir}` replaces the three `0600` writers and the three `0700` directory helpers that had
+  grown in `warp/account.rs`, `warp/engine.rs`, `tester.rs` and `xray/mod.rs` (`CD-21`). The
+  consolidation is not cosmetic: the `tester.rs` copy wrote the file first and set the mode
+  afterwards, which is the window between "created" and "chmod" that the other copies were written to
+  avoid. The shared helper sets the mode as part of the creation **and** re-applies it, so a file
+  left behind by an older version with wider permissions is corrected too.
+- `verify-static.py` gains two more chain invariants: the chain builders never write
+  `domain_resolver` (`ADR-0131`), and no `tracing` call names a password. Both were shown to fail
+  when a violation is planted.
+
+### Not yet done
+
+- **PR A and PR B are not implemented.** The chain session, the pre-flight in `neko-control`, the
+  `chain-in`/`chain-hop` wiring in the compiler, the port reservation, migration `0019` and the
+  whole TUI and API surface remain. The pieces above are groundwork: nothing calls them yet.
+- The live halves of `S1` (zero `udp/53` queries) and `S3` (a curl through a real WGx AUX), and the
+  gates that need a live peer or a lossy link (`S4`, `S8`, `S-R12`, `S6`, `S10`), are `not-run`.
+- Why a WGx connect can take more than ten seconds before the TUN password prompt is not fixed: the
+  sidecar's bring-up runs before the apply that asks for the password. A fix changes the order of
+  authorisation and needs its own decision.
+
+## Unreleased — iteration 43
+
+### Fixes (chain handbook P0, release 0.2.0)
+
+- **A WARP sidecar that exits while the plan uses it is restarted within seconds.** Before this, the
+  process was checked only on the next connect, so a sidecar that died after hours of use left its
+  node's traffic dead while the plan still showed as applied, and only restarting the application
+  helped. An application supervisor now asks the WARP actor every two seconds which sidecars of the
+  applied plan have exited and re-applies the plan once, with a 15-second cooldown per node
+  (`ADR-0134`). It does not revive a runtime that has already failed.
+- **Connecting a Primary no longer drops an AUX channel when the plan has no Primary** (`P0.1`). The
+  old Primary was removed by position, so an AUX-only plan lost its first AUX. It is now removed by
+  its role.
+- **A WARP sidecar is reused only for the spec it was started from** (`P0.3`, `ADR-0128`). A changed
+  secret, decoy or endpoint restarts the process. The port still does not take part in the identity.
+- **The TUN bridge port no longer collides with an AUX channel** (`P0.2`, `ADR-0132`). For a block
+  base in `2193…2208` the bridge moves to the first port above the block. Every other base keeps
+  `2208`, so an ordinary configuration does not change.
+
+### Chain groundwork (no user-visible chain mode yet)
+
+- `ChainSupport`: one table that decides which AUX protocols may run through a chain, derived from the
+  backend each node already requires (`ADR-0127`). Mu and Xray-required nodes are refused, Hysteria2
+  and TUIC are warned, everything else is allowed.
+- Pure builders for the chain's configuration fragments (`chain-in`, `chain-hop`, the removal of
+  `domain_resolver`, and the `dialerProxy` merge that keeps the WireGuard `finalmask`).
+- `verify-static.py` checks that the literal `2208` appears only in the port module and that the chain
+  policy is defined once.
+
+### Not yet done
+
+- The chain session, its pre-flight, the API route and the TUI are not implemented. The live spikes
+  `S-CFG`, `S1`, `S3`, `S5` have not been run (`docs/architecture/chain-spike-results-v1.md`).
+- Why a WGx connect can take more than ten seconds before the TUN password prompt is not fixed: the
+  sidecar's bring-up runs before the apply that asks for the password. A fix changes the order of
+  authorisation and needs its own decision.
+
 ## Unreleased — iteration 42
 
 - **A WARP node's sidecar is kept warm, and its last working variant is remembered** (task 1's cheap

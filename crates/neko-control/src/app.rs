@@ -385,6 +385,8 @@ impl AppService {
         this.spawn_runtime_event_bridge();
         this.spawn_zapret_event_bridge();
         this.spawn_connection_observer();
+        #[cfg(feature = "warp")]
+        this.spawn_sidecar_supervisor();
         this.spawn_traffic_collector();
         Ok(this)
     }
@@ -3921,6 +3923,93 @@ impl AppService {
         });
     }
 
+    /// Re-applies the plan when a WARP sidecar that the applied plan runs on has exited (ADR-0134).
+    ///
+    /// A sidecar is the peer of a `WGx`/`Mu` node, and the plan dials it. Before this, an exit was
+    /// noticed only by the next connect, so a sidecar that died mid-session left every connection
+    /// through its node dead while the snapshot still said the plan was applied. The check is one
+    /// `try_wait` per applied sidecar per tick. A dead sidecar is restarted by the apply itself,
+    /// because `load_runtime_specs` calls `ensure_sidecar_for` for every connection, and the plan is
+    /// recompiled with the port the new sidecar binds.
+    #[cfg(feature = "warp")]
+    fn spawn_sidecar_supervisor(&self) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(SIDECAR_SUPERVISOR_TICK);
+            let mut last_heal: HashMap<String, Instant> = HashMap::new();
+            loop {
+                interval.tick().await;
+                this.supervise_sidecars(&mut last_heal).await;
+            }
+        });
+    }
+
+    /// One supervision pass: find the applied sidecars that have exited, and re-apply once.
+    #[cfg(feature = "warp")]
+    async fn supervise_sidecars(&self, last_heal: &mut HashMap<String, Instant>) {
+        let applied_keys: Vec<String> = self
+            .inner
+            .runtime
+            .snapshot()
+            .applied
+            .connections
+            .iter()
+            .map(|conn| conn.server_id.to_string())
+            .collect();
+        if applied_keys.is_empty() {
+            return;
+        }
+        // A busy actor (`RuntimeBusy`) is not a dead sidecar: the question is asked again next tick.
+        let Ok(dead) = self.inner.warp.exited(applied_keys).await else {
+            return;
+        };
+        if dead.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let cooling = dead.iter().all(|key| {
+            last_heal
+                .get(key)
+                .is_some_and(|at| now.duration_since(*at) < SIDECAR_HEAL_COOLDOWN)
+        });
+        if cooling {
+            return;
+        }
+        for key in &dead {
+            last_heal.insert(key.clone(), now);
+        }
+        // The plan is read again after the question above: the generation must come from the
+        // snapshot the apply is compared against, not from one taken before the round trip.
+        let snapshot = self.inner.runtime.snapshot();
+        let Some(mut desired) = snapshot.desired.clone() else {
+            return;
+        };
+        self.inner
+            .events
+            .log(
+                "warn",
+                "a WARP sidecar exited; restarting the connections that use it",
+            )
+            .await;
+        let profile = match self.active_profile().await {
+            Ok(profile) => profile,
+            Err(error) => {
+                self.inner.events.log("error", error.message).await;
+                return;
+            }
+        };
+        desired.generation = snapshot.applied.generation.saturating_add(1);
+        if let Err(error) = self.apply_runtime(desired, profile).await {
+            self.inner
+                .events
+                .log(
+                    "error",
+                    format!("restarting the WARP sidecar failed: {}", error.message),
+                )
+                .await;
+        }
+    }
+
     fn spawn_connection_observer(&self) {
         let this = self.clone();
         tokio::spawn(async move {
@@ -5930,6 +6019,14 @@ fn runtime_owns_applied_port(conns: &[AppliedConnection], port: u16) -> bool {
     conns.iter().any(|conn| conn.socks_addr.port() == port)
 }
 
+/// How often the sidecar supervisor asks whether a sidecar of the applied plan has exited (ADR-0134).
+#[cfg(feature = "warp")]
+const SIDECAR_SUPERVISOR_TICK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The least time between two heal passes for the same sidecars (ADR-0134).
+#[cfg(feature = "warp")]
+const SIDECAR_HEAL_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// Pure, and that is the point: "Enter changes the Primary role and nothing else" is an invariant
 /// over a set, and an invariant that can only be exercised through a store, a coordinator and a
 /// process spawn is an invariant nobody exercises. The three cases it encodes are the three the user
@@ -5962,15 +6059,11 @@ fn with_primary(
     {
         return conns;
     }
-    if let Some(pos) = conns
-        .iter()
-        .position(|conn| conn.server_id == incoming.server_id)
-    {
-        conns.remove(pos);
-    }
-    if !conns.is_empty() {
-        conns.remove(0);
-    }
+    // The incoming server may already hold an AUX slot: it leaves that slot to become the Primary.
+    conns.retain(|conn| conn.server_id != incoming.server_id);
+    // The old Primary leaves the plan. It is found by its role flag and never by its position: an
+    // AUX-only plan has no Primary, and `remove(0)` there silently dropped a live AUX channel (P0.1).
+    conns.retain(|conn| !conn.primary);
     conns.insert(0, incoming);
     for (index, conn) in conns.iter_mut().enumerate() {
         conn.primary = index == 0;
@@ -5981,6 +6074,47 @@ fn with_primary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn runtime_conn(server_id: ServerId, primary: bool) -> RuntimeConnection {
+        RuntimeConnection {
+            group_id: GroupId::new(),
+            server_id,
+            profile_id: ProfileId::new(),
+            socks_port: None,
+            primary,
+            share_lan: false,
+        }
+    }
+
+    /// P0.1: a plan with no Primary keeps every AUX channel when a Primary is connected.
+    #[test]
+    fn with_primary_keeps_every_aux_when_the_plan_has_no_primary() {
+        let (a, b, c) = (ServerId::new(), ServerId::new(), ServerId::new());
+        let conns = with_primary(
+            vec![runtime_conn(a, false), runtime_conn(b, false)],
+            runtime_conn(c, true),
+        );
+        let ids: Vec<ServerId> = conns.iter().map(|conn| conn.server_id).collect();
+        assert_eq!(ids, vec![c, a, b]);
+        assert!(conns[0].primary && !conns[1].primary && !conns[2].primary);
+    }
+
+    /// The old Primary is replaced, and an AUX that becomes the Primary leaves its AUX slot.
+    #[test]
+    fn with_primary_replaces_the_primary_and_promotes_an_aux_in_place() {
+        let (p, a, c) = (ServerId::new(), ServerId::new(), ServerId::new());
+        let conns = with_primary(
+            vec![
+                runtime_conn(p, true),
+                runtime_conn(a, false),
+                runtime_conn(c, false),
+            ],
+            runtime_conn(c, true),
+        );
+        let ids: Vec<ServerId> = conns.iter().map(|conn| conn.server_id).collect();
+        assert_eq!(ids, vec![c, a]);
+        assert!(conns[0].primary && !conns[1].primary);
+    }
 
     fn test_summary(
         group_id: GroupId,

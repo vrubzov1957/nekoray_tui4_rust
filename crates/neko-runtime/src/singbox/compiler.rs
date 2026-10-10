@@ -10,7 +10,6 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
 };
 
-pub const TUN_BRIDGE_PORT: u16 = 2208;
 pub const TUN_CONTROLLER_OFFSET: u16 = 1;
 pub const AUX_CONTROLLER_OFFSET: u16 = 2;
 
@@ -64,6 +63,9 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
         });
     }
     validate_split_rule_capabilities(&input.split_rules)?;
+    // The TUN bridge is a function of the block base, never a constant (`P0.2`, `ADR-0132`). The
+    // base is `primary_preferred_port`, the configured `socks_port` the caller passes in.
+    let tun_bridge = neko_domain::tun_bridge_port(input.primary_preferred_port);
     // TUN's bridge inbound is built into the Primary's config, so a tunnel with no Primary would be
     // a capture whose exit has no listener. Refuse rather than emit that plan.
     if desired.tun_enabled && !desired.has_primary() {
@@ -90,7 +92,7 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
             primary_port,
         );
         let bridge_port = if desired.tun_enabled {
-            Some(TUN_BRIDGE_PORT)
+            Some(tun_bridge)
         } else {
             None
         };
@@ -135,7 +137,7 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
                 &input.split_rules,
                 input.controller_port.saturating_add(TUN_CONTROLLER_OFFSET),
                 input.linux_auto_redirect,
-                TUN_BRIDGE_PORT,
+                tun_bridge,
                 &input.runtime_process_paths,
                 &TunExclusions {
                     interfaces: &input.tun_exclude_interfaces,
@@ -1068,7 +1070,7 @@ mod tests {
             &rules,
             9098,
             true,
-            TUN_BRIDGE_PORT,
+            neko_domain::ports::TUN_BRIDGE_DEFAULT_PORT,
             &["/opt/nekotui/bin/sing-box".into()],
             &NOTHING_EXCLUDED,
         )
@@ -1119,7 +1121,7 @@ mod tests {
             &[],
             9098,
             true,
-            TUN_BRIDGE_PORT,
+            neko_domain::ports::TUN_BRIDGE_DEFAULT_PORT,
             &[
                 "/opt/nekotui/bin/sing-box".into(),
                 "/opt/nekotui/bin/xray".into(),
@@ -1154,7 +1156,7 @@ mod tests {
             &[],
             9098,
             true,
-            TUN_BRIDGE_PORT,
+            neko_domain::ports::TUN_BRIDGE_DEFAULT_PORT,
             &[
                 "/opt/nekotui/bin/sing-box".into(),
                 "/opt/nekotui/bin/xray".into(),
@@ -1213,7 +1215,7 @@ mod tests {
             &[],
             9098,
             true,
-            TUN_BRIDGE_PORT,
+            neko_domain::ports::TUN_BRIDGE_DEFAULT_PORT,
             &[],
             &NOTHING_EXCLUDED,
         )
@@ -1244,7 +1246,7 @@ mod tests {
             &[],
             9098,
             true,
-            TUN_BRIDGE_PORT,
+            neko_domain::ports::TUN_BRIDGE_DEFAULT_PORT,
             &[],
             &TunExclusions {
                 interfaces: &[],
@@ -1276,7 +1278,7 @@ mod tests {
             &[],
             9098,
             true,
-            TUN_BRIDGE_PORT,
+            neko_domain::ports::TUN_BRIDGE_DEFAULT_PORT,
             &[],
             &TunExclusions {
                 interfaces: &[],
@@ -1311,7 +1313,7 @@ mod tests {
             &[],
             9098,
             true,
-            TUN_BRIDGE_PORT,
+            neko_domain::ports::TUN_BRIDGE_DEFAULT_PORT,
             &[],
             &TunExclusions {
                 interfaces: &excluded,
@@ -1330,7 +1332,7 @@ mod tests {
             &[],
             9098,
             true,
-            TUN_BRIDGE_PORT,
+            neko_domain::ports::TUN_BRIDGE_DEFAULT_PORT,
             &[],
             &NOTHING_EXCLUDED,
         )

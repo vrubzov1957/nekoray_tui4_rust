@@ -5,6 +5,7 @@ pub mod config;
 pub mod dns_host_port;
 pub mod dns_probe;
 pub mod elevation;
+pub mod fs_private;
 pub mod identity;
 pub mod logging;
 pub mod net;

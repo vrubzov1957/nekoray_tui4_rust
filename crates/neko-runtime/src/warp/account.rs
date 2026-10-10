@@ -33,6 +33,7 @@
 
 use base64::Engine as _;
 use neko_domain::{ErrorCode, MasqueAccount, PublicError};
+use neko_platform::fs_private;
 use std::path::{Path, PathBuf};
 
 /// The HTTP/2 endpoint `usque` falls back to when `endpoint_h2_v4` is absent.
@@ -152,7 +153,7 @@ impl AccountStore {
             )
             .detail(format!("{}: {error}", parent.display()))
         })?;
-        set_private_dir(parent)?;
+        fs_private::set_private_dir(parent, "the WARP account directory")?;
         let body = serde_json::to_string_pretty(account).map_err(|error| {
             PublicError::new(ErrorCode::Internal, "cannot serialise the WARP account")
                 .detail(error.to_string())
@@ -160,7 +161,7 @@ impl AccountStore {
         let temporary = self
             .path
             .with_extension(format!("tmp.{}", std::process::id()));
-        write_private(&temporary, body.as_bytes())?;
+        fs_private::write_private(&temporary, body.as_bytes(), "the WARP account file")?;
         match std::fs::rename(&temporary, &self.path) {
             Ok(()) => Ok(()),
             Err(error) => {
@@ -191,60 +192,6 @@ impl AccountStore {
             .detail(format!("{}: {error}", self.path.display()))),
         }
     }
-}
-
-/// Write `body` to `path` with mode `0600`, creating the file if needed.
-///
-/// The mode is set through the open options rather than by a follow-up `set_permissions`, because the
-/// window between "created" and "chmod" is a window in which the file exists at the process umask —
-/// which is `0644` on most systems, and readable by every account on the machine for as long as it
-/// takes.
-pub(super) fn write_private(path: &Path, body: &[u8]) -> Result<(), PublicError> {
-    use std::io::Write as _;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path).map_err(|error| {
-        PublicError::new(ErrorCode::IoError, "cannot write the WARP account file")
-            .detail(format!("{}: {error}", path.display()))
-    })?;
-    file.write_all(body).map_err(|error| {
-        PublicError::new(ErrorCode::IoError, "cannot write the WARP account file")
-            .detail(format!("{}: {error}", path.display()))
-    })?;
-    file.sync_all().map_err(|error| {
-        PublicError::new(ErrorCode::IoError, "cannot flush the WARP account file")
-            .detail(format!("{}: {error}", path.display()))
-    })
-}
-
-/// Make `dir` owner-only on unix, and a no-op elsewhere.
-///
-/// Windows has no `0700`, and the handbook says so rather than pretending: `std::fs::Permissions` on
-/// Windows carries only a read-only bit, so the file lands in the user profile with the profile's own
-/// ACL and `doctor` reports that sentence instead of `0600` (§13.4).
-///
-/// `pub(super)` because the sidecar's runtime directory needs the same treatment: `config.json`,
-/// `run.pid` and `usque.log` live beside it and all three hold or describe a secret.
-pub(super) fn set_private_dir(dir: &Path) -> Result<(), PublicError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|error| {
-            PublicError::new(
-                ErrorCode::IoError,
-                "cannot restrict the WARP account directory",
-            )
-            .detail(format!("{}: {error}", dir.display()))
-        })?;
-    }
-    #[cfg(not(unix))]
-    let _ = dir;
-    Ok(())
 }
 
 /// Standard base64 of `bytes`, which is the encoding every field of the account file uses.

@@ -296,7 +296,7 @@ pub fn write_config(path: &std::path::Path, launch: &WarpLaunch) -> Result<(), P
         )
         .detail(format!("{}: {error}", dir.display()))
     })?;
-    super::account::set_private_dir(dir)?;
+    neko_platform::fs_private::set_private_dir(dir, "the WARP runtime directory")?;
     let temporary = path.with_extension("json.tmp");
     {
         let mut options = std::fs::OpenOptions::new();

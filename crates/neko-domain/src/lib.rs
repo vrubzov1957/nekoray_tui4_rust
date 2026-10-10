@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod build_meta;
+pub mod chain;
 pub mod dns;
 pub mod dto;
 pub mod error;
@@ -18,6 +19,7 @@ pub mod warp_node;
 pub mod zapret;
 
 pub use build_meta::*;
+pub use chain::*;
 pub use dns::*;
 pub use dto::*;
 pub use error::*;
