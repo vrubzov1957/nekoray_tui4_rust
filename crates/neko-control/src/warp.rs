@@ -44,7 +44,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use neko_domain::{ErrorCode, GroupId, PublicError, ServerId, WarpDecoy, WarpTunnelKind};
+use neko_domain::{ChainHop, ErrorCode, GroupId, PublicError, ServerId, WarpDecoy, WarpTunnelKind};
 use neko_platform::{AppConfig, AppPaths};
 use neko_runtime::warp::account::AccountStore;
 use neko_runtime::warp::engine::{RunningWarp, WarpRuntimePaths, sweep_all};
@@ -117,12 +117,21 @@ enum Command {
     UpSpec {
         key: String,
         secrets: WarpSecrets,
+        /// The chain hop the sidecar must carry, when a chain is applied (`CD-04`). `None` is the
+        /// ordinary mode, and the sidecar's config is then byte-for-byte what it is without chain
+        /// mode (`R3`).
+        hop: Option<ChainHop>,
         reply: oneshot::Sender<Result<u16, PublicError>>,
     },
     /// Stop every sidecar whose key is not in `keep`.
     Retain {
         keep: Vec<String>,
         reply: oneshot::Sender<Result<(), PublicError>>,
+    },
+    /// Which of `keys` have a sidecar that has exited (ADR-0134).
+    Exited {
+        keys: Vec<String>,
+        reply: oneshot::Sender<Result<Vec<String>, PublicError>>,
     },
 }
 
@@ -170,14 +179,19 @@ impl WarpEngineHandle {
                     Command::UpSpec {
                         key,
                         secrets,
+                        hop,
                         reply,
                     } => {
-                        let result = actor.up_spec(&key, secrets).await;
+                        let result = actor.up_spec(&key, secrets, hop.as_ref()).await;
                         let _ = reply.send(result);
                     }
                     Command::Retain { keep, reply } => {
                         let result = actor.retain(&keep).await;
                         let _ = reply.send(result);
+                    }
+                    Command::Exited { keys, reply } => {
+                        let result = actor.exited(&keys);
+                        let _ = reply.send(Ok(result));
                     }
                 }
             }
@@ -217,14 +231,31 @@ impl WarpEngineHandle {
         &'a self,
         key: &'a str,
         secrets: WarpSecrets,
+        hop: Option<ChainHop>,
     ) -> BoxFuture<'a, Result<u16, PublicError>> {
         Box::pin(async move {
             let (reply, answer) = oneshot::channel();
             self.send(Command::UpSpec {
                 key: key.to_owned(),
                 secrets,
+                hop,
                 reply,
             })?;
+            answer.await.map_err(|_| actor_gone())?
+        })
+    }
+
+    /// The node ids, among `keys`, whose sidecar has exited (ADR-0134).
+    ///
+    /// Answered from the actor's own table. A busy actor answers `RuntimeBusy`, which the caller
+    /// reads as "not known yet" rather than as a dead sidecar.
+    pub fn exited<'a>(
+        &'a self,
+        keys: Vec<String>,
+    ) -> BoxFuture<'a, Result<Vec<String>, PublicError>> {
+        Box::pin(async move {
+            let (reply, answer) = oneshot::channel();
+            self.send(Command::Exited { keys, reply })?;
             answer.await.map_err(|_| actor_gone())?
         })
     }
@@ -305,6 +336,12 @@ struct Live {
     process: RunningWarp,
     variant: String,
     port: u16,
+    /// The digest of the spec the process was started from (P0.3). A changed spec restarts it.
+    /// Since `CD-24` the digest also covers the chain hop, so a changed `epoch` restarts it too.
+    spec: String,
+    /// The chain `epoch` this sidecar was started for, when it carries a hop (`CD-09`). `None` is the
+    /// ordinary, un-chained mode. Kept so the restart's **reason** can be named in diagnostics.
+    epoch: Option<u64>,
 }
 
 /// What [`Actor::new`] does about the WARP runtime directory before it takes its first command.
@@ -493,23 +530,88 @@ impl Actor {
     ///
     /// A recorded process that has since died is replaced rather than reported: the entry exists to
     /// answer "where do I dial", and a port nobody listens on is the one answer that must never be
-    /// given. This is why there is no health tick — the check costs one `try_wait` on the path that
-    /// was going to use the answer anyway.
-    async fn up_spec(&mut self, key: &str, secrets: WarpSecrets) -> Result<u16, PublicError> {
-        if let Some(live) = self.running.get_mut(key) {
-            match live.process.poll_exit() {
-                Ok(None) => return Ok(live.port),
+    /// given. The check on this path is one `try_wait`. The periodic check for a sidecar that the
+    /// applied plan still uses is the application's supervisor (ADR-0134), which asks through
+    /// [`WarpEngineHandle::exited`].
+    ///
+    /// A recorded process started from a **different** spec is stopped, not merely forgotten. The
+    /// record is the only handle on that child, and [`RunningWarp`]'s `Drop` deliberately does not
+    /// kill it, so dropping the record would leave a live sidecar holding its port with no way to
+    /// find it again (`ADR-0118`).
+    async fn up_spec(
+        &mut self,
+        key: &str,
+        secrets: WarpSecrets,
+        hop: Option<&ChainHop>,
+    ) -> Result<u16, PublicError> {
+        /// What to do with the record `up_spec` found for this node.
+        enum Disposition {
+            /// Alive, and started from the spec in hand: the port is the answer.
+            Reuse(u16),
+            /// The process has already exited, so the record is dropped.
+            Gone,
+            /// Alive, but started from a different spec: the process must be stopped.
+            Stop,
+        }
+
+        // The port the node is **holding**, if it is holding one, and the `epoch` its process was
+        // started for. A restart tries the held port first (`CD-10`): the sidecar is stopped before
+        // the new one binds, so the port it held is normally free, and the AUX plan that dials it
+        // does not have to be rebuilt.
+        let held = self.running.get(key).map(|live| live.port);
+        let previous_epoch = self.running.get(key).and_then(|live| live.epoch);
+        let wanted = spec_digest(&secrets, hop);
+        let disposition = match self.running.get_mut(key) {
+            None => Disposition::Gone,
+            Some(live) if !reusable(&live.spec, &wanted) => {
+                tracing::info!(target: "warp", node = %key, "the WARP sidecar's spec changed; it will be restarted");
+                Disposition::Stop
+            }
+            Some(live) => match live.process.poll_exit() {
+                Ok(None) => Disposition::Reuse(live.port),
                 Ok(Some(how)) => {
                     tracing::warn!(target: "warp", node = %key, message = %how, "the WARP sidecar exited; it will be restarted");
+                    Disposition::Gone
                 }
                 Err(error) => {
                     tracing::warn!(target: "warp", node = %key, message = %error.message, "the WARP sidecar cannot be polled; it will be restarted");
+                    Disposition::Gone
                 }
+            },
+        };
+        match disposition {
+            Disposition::Reuse(port) => return Ok(port),
+            // Nothing is left to stop: the child is already reaped, and `stop()` on it would only
+            // report the same exit through a second path.
+            Disposition::Gone => {
+                self.running.remove(key);
             }
-            self.running.remove(key);
+            Disposition::Stop => self.stop_running(Some(key)).await?,
         }
-        let port = neko_runtime::warp::ephemeral_loopback_port()?;
-        self.up_inner(key, port, &secrets).await?;
+        let port = match held {
+            Some(port) if neko_runtime::ports::is_free(port) => port,
+            _ => neko_runtime::warp::ephemeral_loopback_port()?,
+        };
+        // Handbook §9's event. Only a **restart** is reported: a first start (`held` is `None`) is
+        // not a sidecar that was moved. The reason is `epoch` when the chain `epoch` moved and
+        // `spec_hash` otherwise, which is the distinction a reader of the log needs.
+        if let (Some(hop), true) = (hop, held.is_some()) {
+            let reason = if previous_epoch == Some(hop.epoch) {
+                "spec_hash"
+            } else {
+                "epoch"
+            };
+            tracing::info!(
+                target: "chain",
+                node = %key,
+                epoch = hop.epoch,
+                port,
+                port_changed = held != Some(port),
+                reason,
+                "chain.sidecar_restarted"
+            );
+        }
+        self.up_inner(key, port, &secrets, hop).await?;
         Ok(port)
     }
 
@@ -551,6 +653,7 @@ impl Actor {
         key: &str,
         port: u16,
         secrets: &WarpSecrets,
+        hop: Option<&ChainHop>,
     ) -> Result<(), PublicError> {
         let binary = self.binary(secrets.engine())?;
         // Which binary this is decides what the sidecar's own errors mean, so it is recorded next to
@@ -587,7 +690,7 @@ impl Actor {
                 break;
             }
             let label = attempt.label();
-            let launch = match render_for(secrets, &attempt, port, &paths.config) {
+            let launch = match render_for(secrets, &attempt, port, &paths.config, hop) {
                 Ok(launch) => launch,
                 Err(error) => {
                     // The same shape as a start that failed: a launch that cannot be rendered is an
@@ -612,6 +715,8 @@ impl Actor {
                                 process: running,
                                 variant: label,
                                 port,
+                                spec: spec_digest(secrets, hop),
+                                epoch: hop.map(|hop| hop.epoch),
                             },
                         );
                         tracing::info!(target: "warp", node = %key, variant = %self.running[key].variant, port, "the WARP sidecar is up");
@@ -648,6 +753,23 @@ impl Actor {
         self.last_ok.remove(key);
         tracing::warn!(target: "warp", node = %key, message = %error.message, "the WARP sidecar did not come up");
         Err(error)
+    }
+
+    /// The node ids among `keys` whose sidecar has exited (ADR-0134).
+    ///
+    /// A process that is still running is left alone. Its entry stays, so the next `up_spec`
+    /// replaces it through the normal path rather than through a second restart route.
+    fn exited(&mut self, keys: &[String]) -> Vec<String> {
+        let mut dead = Vec::new();
+        for key in keys {
+            if let Some(live) = self.running.get_mut(key) {
+                match live.process.poll_exit() {
+                    Ok(None) => {}
+                    Ok(Some(_)) | Err(_) => dead.push(key.clone()),
+                }
+            }
+        }
+        dead
     }
 
     /// Stop the named sidecar, or all of them when `key` is `None`.
@@ -1106,6 +1228,38 @@ impl WarpAcquire {
     }
 }
 
+/// The digest of one sidecar's spec: every secret and recipe it is started with, plus the chain hop
+/// it carries (P0.3, `CD-24`).
+///
+/// The **sidecar's own** port is not part of it, because the port is chosen by the OS on every start
+/// (ADR-0118). The hole the hop fills is different from the plumbing: the hop's port, password and
+/// `epoch` are what the `WireGuard` outbound dials, and a changed `epoch` is exactly what the
+/// handbook says must restart the sidecar (`CD-09`). The spec is serialised rather than hashed field
+/// by field, so a field added to `WarpSecrets` joins the digest without a second list to keep in
+/// step. The digest lives in memory only.
+fn spec_digest<T: serde::Serialize + ?Sized>(spec: &T, hop: Option<&ChainHop>) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut hasher = Sha256::new();
+    match serde_json::to_vec(spec) {
+        Ok(bytes) => hasher.update(&bytes),
+        // Serialising these types does not fail. An empty digest matches nothing (`reusable`), so a
+        // failure can only restart a sidecar, never keep a stale one.
+        Err(_) => return String::new(),
+    }
+    if let Some(hop) = hop {
+        // Hashing the secret is not a leak: the digest lives in memory only and is never shown.
+        hasher.update(hop.port.to_be_bytes());
+        hasher.update(hop.epoch.to_be_bytes());
+        hasher.update(hop.password.expose().as_bytes());
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+/// Whether a running sidecar recorded under `recorded` may serve a spec whose digest is `wanted`.
+fn reusable(recorded: &str, wanted: &str) -> bool {
+    !wanted.is_empty() && recorded == wanted
+}
+
 /// Unix milliseconds, from the one clock the rest of the subsystem uses.
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -1352,5 +1506,63 @@ mod tests {
             named_with_device("WARP (WireGuard)", ""),
             "WARP (WireGuard)"
         );
+    }
+}
+
+#[cfg(test)]
+mod spec_key_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn hop(port: u16, password: &str, epoch: u64) -> ChainHop {
+        ChainHop {
+            port,
+            password: neko_domain::SecretString::new(password),
+            epoch,
+        }
+    }
+
+    /// P0.3: the digest follows the spec, and only the spec.
+    #[test]
+    fn the_spec_digest_follows_the_spec_and_nothing_else() {
+        let a = spec_digest(&json!({"private_key": "k1", "decoy": "d"}), None);
+        assert_eq!(
+            a,
+            spec_digest(&json!({"private_key": "k1", "decoy": "d"}), None)
+        );
+        assert_ne!(
+            a,
+            spec_digest(&json!({"private_key": "k2", "decoy": "d"}), None)
+        );
+        assert_ne!(
+            a,
+            spec_digest(&json!({"private_key": "k1", "decoy": "e"}), None)
+        );
+    }
+
+    /// `CD-24`/`CD-09`: the hop joins the digest, so a changed hop or a moved `epoch` is a restart,
+    /// and the same spec with the same hop is a reuse. The sidecar's own port is still not part of
+    /// the spec half — only the **hop's** port is, and it is the hop's, which is fixed per session.
+    #[test]
+    fn the_spec_digest_follows_the_chain_hop() {
+        let spec = json!({"private_key": "k1", "decoy": "d"});
+        let hop_a = hop(20_417, "secret", 1);
+        let base = spec_digest(&spec, Some(&hop_a));
+        assert_eq!(base, spec_digest(&spec, Some(&hop(20_417, "secret", 1))));
+        // No hop is not the same as a hop.
+        assert_ne!(base, spec_digest(&spec, None));
+        // A moved epoch restarts the sidecar; so does a changed port or password.
+        assert_ne!(base, spec_digest(&spec, Some(&hop(20_417, "secret", 2))));
+        assert_ne!(base, spec_digest(&spec, Some(&hop(20_418, "secret", 1))));
+        assert_ne!(base, spec_digest(&spec, Some(&hop(20_417, "other", 1))));
+    }
+
+    /// A running sidecar serves only the spec it was started from, and an empty digest matches
+    /// nothing, not even another empty digest.
+    #[test]
+    fn a_running_sidecar_is_reused_only_for_its_own_spec() {
+        assert!(reusable("abc", "abc"));
+        assert!(!reusable("abc", "abd"));
+        assert!(!reusable("", ""));
     }
 }

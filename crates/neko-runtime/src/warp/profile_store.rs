@@ -36,8 +36,8 @@ use std::path::{Path, PathBuf};
 
 use neko_domain::{ErrorCode, PublicError};
 
-use super::account::{set_private_dir, write_private};
 use super::profile::WarpSecrets;
+use neko_platform::fs_private;
 
 /// The secrets files of the WARP catalogue, rooted at `<data_dir>/warp/profiles`.
 #[derive(Debug, Clone)]
@@ -125,7 +125,7 @@ impl ProfileStore {
             )
             .detail(format!("{}: {error}", self.dir.display()))
         })?;
-        set_private_dir(&self.dir)?;
+        fs_private::set_private_dir(&self.dir, "the WARP profiles directory")?;
         let body = serde_json::to_string_pretty(secrets).map_err(|error| {
             PublicError::new(
                 ErrorCode::Internal,
@@ -141,7 +141,7 @@ impl ProfileStore {
             std::process::id(),
             id.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
         ));
-        write_private(&temporary, body.as_bytes())?;
+        fs_private::write_private(&temporary, body.as_bytes(), "the WARP profile's secrets")?;
         match std::fs::rename(&temporary, &path) {
             Ok(()) => Ok(()),
             Err(error) => {

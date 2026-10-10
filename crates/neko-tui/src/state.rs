@@ -1,3 +1,4 @@
+use crate::chain_view::{ChainIntercept, ChainPrompt};
 use neko_domain::{
     AppliedConnection, BackendMode, GroupId, GroupSummary, Profile, ProfileId, ProfileMode,
     PublicLogEntry, RuleAction, RuleId, RuleKind, RuntimeFlowSummary, RuntimeSlot, RuntimeSnapshot,
@@ -7,7 +8,7 @@ use neko_domain::{
 };
 use std::{
     cmp::Ordering,
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -662,6 +663,25 @@ pub enum ModalState {
     /// one consequence that outlives the program — the system DNS setting the app writes is not
     /// removed if the process dies unexpectedly. Nothing is enabled until `Enter` is pressed.
     DnsEnableConfirm,
+    /// The confirmation shown before chain intent changes (`Shift+C`, handbook §7.5 M-1…M-3).
+    ///
+    /// The body is composed when the key is pressed, from the snapshot the press was made against —
+    /// `crate::chain_view::ChainPrompt::for_press` — because the three cases M-1/M-2/M-3 differ by
+    /// facts (is a Primary connected? is the chain applied?) that the modal itself must not re-read:
+    /// a prompt that recomputed them at render time would change its text under the user's cursor.
+    ///
+    /// The whole prompt travels in the variant, not just a `bool`: the title and the body are what
+    /// the renderer prints, and the `enable` flag is what the confirm handler sends.
+    Chain(ChainPrompt),
+    /// A flow chain mode must interrupt (handbook §7.5, M-4…M-10).
+    ///
+    /// One variant for the six intercepts, because they are one shape: a sentence composed when the
+    /// key was pressed, from the facts the press was made against
+    /// (`crate::chain_view::ChainIntercept`), and — for four of them — the action the confirmation
+    /// releases. The action is **not** stored here: it is re-derived from the intercept's own data at
+    /// confirm time, so a modal left open while the plan moved cannot release a stale command
+    /// (`§5.4`: the modal remembers the intent, not the command).
+    ChainIntercept(ChainIntercept),
     QuitRuntime,
     Error {
         message: String,
@@ -745,6 +765,13 @@ pub struct UiState {
     /// and [`is_warp_group`] answers `false` there, so the filter this drives is inert rather than
     /// absent.
     pub warp_hidden: bool,
+    /// The QUIC rows the chain warning has already been shown for **in this session** (`§7.5` M-10).
+    ///
+    /// A set of rows rather than one `bool`: the handbook says *first per session*, and a user who
+    /// connects a second QUIC node has not been warned about that one — a single flag would silence
+    /// every warning after the first. Not persisted, like every other field here: `R1` keeps chain out
+    /// of storage, and a restart re-asks a question the user answered in a different session.
+    pub chain_quic_warned: HashSet<ServerId>,
     pub sort: ServerSort,
     /// The order the group list is shown in. A view order — see [`GroupSort`].
     pub group_sort: GroupSort,
@@ -838,6 +865,7 @@ impl UiState {
             // walk order reads directly. A machine that has nodes therefore sees the group again after
             // a restart, which is the reported defect; a machine that has none has no row to hide.
             warp_hidden: false,
+            chain_quic_warned: HashSet::new(),
             sort: ServerSort::Original,
             group_sort: GroupSort::Original,
             selected_id: b.status.selected_primary_server_id,

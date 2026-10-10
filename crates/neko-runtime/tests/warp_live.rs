@@ -169,6 +169,7 @@ async fn register_a_device_and_measure_every_transport() {
             &WarpAttempt::Transport(variant),
             port,
             &paths.config,
+            None,
         ) {
             Ok(launch) => launch,
             Err(error) => {

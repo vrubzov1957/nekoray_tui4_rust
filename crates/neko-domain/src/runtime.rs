@@ -1,3 +1,4 @@
+use crate::chain::{AppliedChain, ChainSession, ChainSnapshot};
 use crate::{GroupId, ProfileId, ServerId};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -39,6 +40,15 @@ pub struct DesiredRuntime {
     pub socks_enabled: bool,
     pub tun_enabled: bool,
     pub connections: Vec<RuntimeConnection>,
+    /// Chain intent (`CD-01`). `Some` means the user asked for chain mode; the session's port and
+    /// password are fixed for as long as it holds (`CD-05`).
+    ///
+    /// `#[serde(skip)]` for two reasons: the session carries the password, which must not reach the
+    /// snapshot or the `runtime_state.desired_json` row (`R11`), and intent is deliberately not
+    /// persisted at all (`CD-01`) — on the next launch the field deserialises to `None` and chain is
+    /// off (`S-K`).
+    #[serde(default, skip)]
+    pub chain: Option<ChainSession>,
 }
 
 impl DesiredRuntime {
@@ -115,6 +125,65 @@ impl DesiredRuntime {
     pub fn has_primary(&self) -> bool {
         self.connections.iter().any(|conn| conn.primary)
     }
+
+    /// What the AUX key (`+` / `shift+<n>`) means for `server_id`, given the roles this plan holds
+    /// (chain handbook §7.5 M-9).
+    ///
+    /// # Why this is a method and not an expression at the key's call site
+    ///
+    /// The predicate used to be inlined in `AppService::toggle_aux` as
+    /// `!connections.iter().any(|c| c.server_id == id)` — "is this server anywhere in the plan". That
+    /// asks the wrong question, and the wrong answer was a **defect**: a server in the plan as the
+    /// **Primary** was read as "already an AUX", so `+` on the Primary row *removed* the Primary, and
+    /// when the Primary was the only connection it stopped the runtime. The right question is about
+    /// the **role**, and putting it here makes it a pure function of the plan — testable without a
+    /// runtime, which is what the defect deserved and did not have.
+    ///
+    /// The three answers are mutually exclusive and total: a server holds at most one AUX entry
+    /// ([`Self::normalize`] keeps the role zero-or-once), so `Remove` names the one entry there is.
+    #[must_use]
+    pub fn aux_key_intent(&self, server_id: ServerId) -> AuxKeyIntent {
+        if let Some(index) = self
+            .connections
+            .iter()
+            .position(|conn| conn.server_id == server_id && !conn.primary)
+        {
+            return AuxKeyIntent::Remove { index };
+        }
+        if self
+            .connections
+            .iter()
+            .any(|conn| conn.server_id == server_id && conn.primary)
+        {
+            return AuxKeyIntent::RefusePrimaryRole;
+        }
+        AuxKeyIntent::Add
+    }
+}
+
+/// What the AUX key means for one server (chain handbook §7.5 M-9).
+///
+/// The three states the key can be in, and the reason the question is about the **role** rather than
+/// about membership: a server may hold the Primary role, and it is not therefore an AUX.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuxKeyIntent {
+    /// The server holds no AUX entry: the key adds one.
+    Add,
+    /// The server already holds an AUX entry, at this position in the plan: the key removes it.
+    ///
+    /// The position rather than a bare flag, because removal is what the caller does with it and
+    /// re-deriving it at the call site would be a second copy of this predicate. It is valid for the
+    /// plan this was asked of — the caller holds that plan for the duration.
+    Remove {
+        /// The index of the AUX entry, in [`DesiredRuntime::connections`].
+        index: usize,
+    },
+    /// The server holds the Primary role and no AUX entry: the key is refused.
+    ///
+    /// A server cannot hold both roles at once: the compiled plan is keyed by `ServerId` and the WARP
+    /// sidecar is keyed by the node id, so one server cannot carry two configurations. The refusal
+    /// names that rule instead of performing the removal the old predicate produced.
+    RefusePrimaryRole,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,6 +212,9 @@ pub struct AppliedRuntime {
     pub connections: Vec<AppliedConnection>,
     pub slots: SlotStates,
     pub last_error: Option<crate::PublicError>,
+    /// The chain fact (`CD-02`). Set only when the applied Primary carries `chain-in`.
+    #[serde(default)]
+    pub chain: Option<AppliedChain>,
 }
 
 impl Default for AppliedRuntime {
@@ -154,6 +226,7 @@ impl Default for AppliedRuntime {
             connections: Vec::new(),
             slots: SlotStates::default(),
             last_error: None,
+            chain: None,
         }
     }
 }
@@ -205,6 +278,9 @@ pub struct RuntimeSnapshot {
     pub desired: Option<DesiredRuntime>,
     pub applied: AppliedRuntime,
     pub observed: ObservedRuntime,
+    /// The chain state the UI and the API read (`§4.2`). Secret-free by construction.
+    #[serde(default)]
+    pub chain: ChainSnapshot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,6 +333,7 @@ mod tests {
             socks_enabled: true,
             tun_enabled: false,
             connections,
+            chain: None,
         }
     }
 
@@ -305,6 +382,32 @@ mod tests {
         assert!(plan(aux_only).normalize().is_err());
     }
 
+    /// `CD-01`/`R11`: the chain session is not persisted and its password is not serialised. The
+    /// store writes the whole `DesiredRuntime` to `runtime_state.desired_json`, so this is the
+    /// guarantee that the session stays in memory only and that a restart starts chain off (`S-K`).
+    #[test]
+    fn a_chain_session_is_not_serialised_and_does_not_survive_a_round_trip() {
+        use crate::chain::ChainSession;
+        use crate::server::SecretString;
+        let mut desired = plan(vec![connection(true)]);
+        desired.chain = Some(ChainSession {
+            port: 20_417,
+            password: SecretString::new("session-secret"),
+            generation: 4,
+        });
+        let json = serde_json::to_string(&desired).expect("serialise");
+        assert!(
+            !json.contains("session-secret"),
+            "the password leaked: {json}"
+        );
+        assert!(!json.contains("20417"), "the port leaked: {json}");
+        let restored: DesiredRuntime = serde_json::from_str(&json).expect("deserialise");
+        assert!(
+            restored.chain.is_none(),
+            "intent must not survive a round trip (`CD-01`)"
+        );
+    }
+
     /// A plan that turns SOCKS off keeps nothing: the role is not a way to survive a shutdown.
     #[test]
     fn disabling_socks_clears_every_connection() {
@@ -313,5 +416,82 @@ mod tests {
         let normalized = desired.normalize().expect("a stopped plan is valid");
         assert!(normalized.connections.is_empty());
         assert!(!normalized.tun_enabled);
+    }
+
+    // ── the AUX key's intent (§7.5 M-9) ──────────────────────────────────────────────────────────
+
+    /// A connection for a **named** server, so the predicate can be asked about a row rather than
+    /// about "a row".
+    fn connection_for(server_id: ServerId, primary: bool) -> RuntimeConnection {
+        RuntimeConnection {
+            group_id: GroupId::new(),
+            server_id,
+            profile_id: ProfileId::new(),
+            socks_port: None,
+            primary,
+            share_lan: false,
+        }
+    }
+
+    /// A server that holds the **Primary** role is **refused**, and — the whole point — is **not** read
+    /// as an AUX that can be removed.
+    ///
+    /// This is the defect, pinned at its root. The old predicate asked "is this server in the plan",
+    /// answered `true` for the Primary, and the caller therefore *removed* it: `+` on the Primary row
+    /// tore the Primary down, and when it was the only connection it stopped the runtime. The
+    /// assertion that matters is `RefusePrimaryRole` and not `Remove` — a regression to the old
+    /// behaviour fails here rather than in a hand-driven session.
+    #[test]
+    fn the_aux_key_refuses_a_server_that_holds_the_primary_role() {
+        let primary = ServerId::new();
+        let desired = plan(vec![connection_for(primary, true)]);
+        assert_eq!(
+            desired.aux_key_intent(primary),
+            AuxKeyIntent::RefusePrimaryRole,
+            "the Primary is not an AUX, so the key cannot be a removal"
+        );
+    }
+
+    /// A server that is not in the plan at all is an add, which is the ordinary case and the one the
+    /// refusal above must not swallow.
+    #[test]
+    fn the_aux_key_adds_a_server_the_plan_does_not_hold() {
+        let desired = plan(vec![connection_for(ServerId::new(), true)]);
+        assert_eq!(desired.aux_key_intent(ServerId::new()), AuxKeyIntent::Add);
+    }
+
+    /// A server that holds an AUX entry is a removal, and the answer names **which** entry — the one
+    /// the caller has to take out of the plan.
+    #[test]
+    fn the_aux_key_removes_an_existing_aux_and_names_its_position() {
+        let primary = ServerId::new();
+        let member = ServerId::new();
+        let desired = plan(vec![
+            connection_for(primary, true),
+            connection_for(member, false),
+        ]);
+        assert_eq!(
+            desired.aux_key_intent(member),
+            AuxKeyIntent::Remove { index: 1 }
+        );
+        // And the Primary is still refused on the very same plan, so the two answers do not depend on
+        // each other's absence.
+        assert_eq!(
+            desired.aux_key_intent(primary),
+            AuxKeyIntent::RefusePrimaryRole
+        );
+    }
+
+    /// An AUX-only plan: the key removes the member it names and adds any other. This is the plan
+    /// `normalize` could not represent before iteration 43, and the predicate has to work on it.
+    #[test]
+    fn the_aux_key_works_on_a_plan_with_no_primary() {
+        let member = ServerId::new();
+        let desired = plan(vec![connection_for(member, false)]);
+        assert_eq!(
+            desired.aux_key_intent(member),
+            AuxKeyIntent::Remove { index: 0 }
+        );
+        assert_eq!(desired.aux_key_intent(ServerId::new()), AuxKeyIntent::Add);
     }
 }

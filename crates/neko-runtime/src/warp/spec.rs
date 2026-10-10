@@ -40,7 +40,7 @@
 //! registered against, and passing it explicitly would put a second copy of the SNI in the code.
 
 use neko_domain::warp::WarpEngineKind;
-use neko_domain::{ErrorCode, PublicError};
+use neko_domain::{ChainHop, ErrorCode, PublicError};
 
 use super::profile::{WarpAttempt, WarpSecrets};
 use super::variants::{WarpTransport, WarpVariant};
@@ -189,6 +189,10 @@ pub fn render(
 
 /// Render `attempt` for `secrets` — the one place that decides which renderer runs.
 ///
+/// `hop` is chain mode's (`CD-04`) and is handed to the `WireGuard` renderer only: a hop is a property
+/// of the Xray sidecar's own dial, and `Mu` cannot run through a chain at all (`CD-25`), so a hop
+/// beside a MASQUE attempt is not a case this function has to represent.
+///
 /// # Errors
 ///
 /// Whatever the chosen renderer returns, plus [`ErrorCode::InvalidArgument`] when the attempt and
@@ -201,6 +205,7 @@ pub fn render_for(
     attempt: &WarpAttempt,
     port: u16,
     config_path: &std::path::Path,
+    hop: Option<&ChainHop>,
 ) -> Result<WarpLaunch, PublicError> {
     if attempt.engine() != secrets.engine() {
         return Err(PublicError::new(
@@ -234,6 +239,7 @@ pub fn render_for(
                 &endpoint,
                 port,
                 config_path,
+                hop,
             )
             .map(|mut launch| {
                 // The renderer's own label is `wg:<address>:<port>`; the attempt's is the same
@@ -296,7 +302,7 @@ pub fn write_config(path: &std::path::Path, launch: &WarpLaunch) -> Result<(), P
         )
         .detail(format!("{}: {error}", dir.display()))
     })?;
-    super::account::set_private_dir(dir)?;
+    neko_platform::fs_private::set_private_dir(dir, "the WARP runtime directory")?;
     let temporary = path.with_extension("json.tmp");
     {
         let mut options = std::fs::OpenOptions::new();

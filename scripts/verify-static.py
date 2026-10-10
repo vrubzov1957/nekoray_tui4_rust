@@ -2698,6 +2698,90 @@ def check_archive_hygiene() -> None:
         ok("repository has no generated build caches")
 
 
+def check_chain_invariants() -> None:
+    """Chain-mode invariants from the implementation handbook (iteration 43).
+
+    R14: the TUN bridge port is a function of the block base, and the literal 2208 is defined once,
+    in `neko-domain/src/ports.rs`. R12: the chain protocol policy is one function. The check is
+    textual and deliberately coarse; the unit tests in those files are the real evidence.
+    """
+    offenders: list[str] = []
+    for path in sorted((ROOT / "crates").rglob("*.rs")):
+        rel = path.relative_to(ROOT).as_posix()
+        if rel == "crates/neko-domain/src/ports.rs":
+            continue
+        text = path.read_text(encoding="utf-8")
+        if re.search(r"\b2208\b", text) or "TUN_BRIDGE_PORT" in text:
+            offenders.append(rel)
+    require(
+        "chain: the TUN bridge literal 2208 lives only in neko-domain ports (R14)",
+        not offenders,
+        f"literal or old constant outside ports.rs: {offenders}",
+    )
+
+    chain_user = [
+        p.relative_to(ROOT).as_posix()
+        for p in sorted((ROOT / "crates").rglob("*.rs"))
+        if "pub const CHAIN_USER" in p.read_text(encoding="utf-8")
+    ]
+    require(
+        "chain: CHAIN_USER is defined exactly once",
+        chain_user == ["crates/neko-domain/src/chain.rs"],
+        f"found in {chain_user}",
+    )
+
+    policies = [
+        p.relative_to(ROOT).as_posix()
+        for p in sorted((ROOT / "crates").rglob("*.rs"))
+        if re.search(r"^pub fn chain_support\(", p.read_text(encoding="utf-8"), re.M)
+    ]
+    require(
+        "chain: the protocol policy is one function (R12)",
+        policies == ["crates/neko-domain/src/chain.rs"],
+        f"defined in {policies}",
+    )
+
+    # `CD-08`: a chain config never carries `domain_resolver` on a proxy outbound. The key is
+    # legitimate elsewhere — the sing-box compiler sets it on ordinary outbounds, and `R5` keeps
+    # that leak until after the release — so the check is scoped to the chain builder module, where
+    # the only thing allowed to mention the key is the function that removes it. The second
+    # assertion keeps the first from passing on a module that stopped mentioning the key at all.
+    builder = ROOT / "crates/neko-runtime/src/chain.rs"
+    producers = builder.read_text(encoding="utf-8").split("#[cfg(test)]", 1)[0]
+    # The **quoted** key, not the identifier: the function that removes it is named after it, and a
+    # check that could not tell a name from a key would forbid the function it exists to require.
+    producers_only = [
+        line.strip() for line in producers.splitlines() if '"domain_resolver"' in line
+    ]
+    removals = [line for line in producers_only if ".remove(" in line]
+    offenders = [line for line in producers_only if ".remove(" not in line]
+    require(
+        "chain: the builders never write `domain_resolver` (CD-08)",
+        not offenders,
+        f"a chain builder mentions the key outside a removal: {offenders}",
+    )
+    require(
+        "chain: the removal itself is still there (CD-08)",
+        len(removals) == 1,
+        f"expected exactly one `.remove(\"domain_resolver\")`, found {len(removals)}",
+    )
+
+    # `R11`/`CD-21`: the chain session password reaches a config and nothing else. A `tracing` call
+    # that names it is how it would leave the machine, and a redactor downstream is not a reason to
+    # write it in the first place.
+    leaky = [
+        f"{path.relative_to(ROOT).as_posix()}:{number}"
+        for path in sorted((ROOT / "crates").rglob("*.rs"))
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1)
+        if "tracing::" in line and re.search(r"\bpassword\b", line, re.I)
+    ]
+    require(
+        "chain: no tracing call mentions a password (R11)",
+        not leaky,
+        f"tracing calls naming a password: {leaky}",
+    )
+
+
 def main() -> int:
     print(f"nekotui-rs bootstrap static verifier: {ROOT}")
     check_toml()
@@ -2705,6 +2789,7 @@ def main() -> int:
     check_yaml()
     check_no_placeholders_or_shell()
     check_architecture_constants()
+    check_chain_invariants()
     check_dns_subsystem()
     check_rust_delimiters()
     check_sqlite_100k()

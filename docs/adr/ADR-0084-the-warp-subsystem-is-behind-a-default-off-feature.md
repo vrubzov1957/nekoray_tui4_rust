@@ -2,6 +2,9 @@
 
 **Status:** Accepted
 **Date:** 2026-10-06
+
+> **Superseded by [`ADR-0135`](ADR-0135-warp-is-an-ordinary-group-a-config-modal-and-a-visibility-toggle.md) (consolidation, iteration 46).** The "subsystem behind a build feature" framing is the one the product abandoned: WARP is an ordinary group, not a subsystem, and needs no build-time switch. The `warp` Cargo feature still exists in eight manifests as a leftover (`ADR-0135`, "Остатки"); its removal is a code pass, not this record. The file is kept as dated history.
+
 **Amends:** nothing in the handbook's §22 list; it is the ADR §22.23 requires for a new architectural
 axis (a build-time switch). It **defers to** §22.19 (the WARP port is computed, not configured) and
 §22.11 (the secrets rule) rather than relaxing either.

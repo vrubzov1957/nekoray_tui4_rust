@@ -1,5 +1,6 @@
 use crate::{
     action::Action,
+    chain_view::ChainIntercept,
     input::map_key,
     reducer::reduce_local,
     render, server_details,
@@ -996,17 +997,26 @@ enum ConnectIntent {
     },
     /// `=`: toggle LAN sharing on a connection that is already held.
     Lan(neko_domain::ServerId),
+    /// `Enter` on the row that already holds the role: drop the Primary and keep everything else
+    /// (`§7.3` `OFF` п.1, `§7.5` M-8).
+    ///
+    /// It carries the row even though the call does not take one, because the notice names it and
+    /// because "the row this move acts on" is what makes the intent one shape rather than two.
+    DisconnectPrimary(neko_domain::ServerId),
 }
 
 impl ConnectIntent {
     /// The row this move acts on.
     ///
-    /// All three arms name one, which is what lets the notice's "is this a WARP node" question be a
+    /// Every arm names one, which is what lets the notice's "is this a WARP node" question be a
     /// single lookup instead of one per arm — and it is the arm-independent half of the intent, so it
     /// belongs to the intent rather than to the caller.
     fn server(&self) -> neko_domain::ServerId {
         match self {
-            Self::Primary(id) | Self::Lan(id) | Self::Aux { id, .. } => *id,
+            Self::Primary(id)
+            | Self::Lan(id)
+            | Self::Aux { id, .. }
+            | Self::DisconnectPrimary(id) => *id,
         }
     }
 }
@@ -1029,6 +1039,102 @@ fn is_warp_node(state: &UiState, id: neko_domain::ServerId) -> bool {
             neko_domain::ProtocolKind::Wgx | neko_domain::ProtocolKind::Mu
         )
     })
+}
+
+/// The confirmation a request to **promote `id` to Primary** must pass (`§7.5` M-4).
+///
+/// `None` when the row already holds the role: a rebuild of the same plan is not a plan change, and
+/// asking about it would train the user to confirm without reading.
+///
+/// The Primary is read from the **chain's own record** (`ChainSnapshot::primary`), not from the
+/// runtime's applied connections. The two agree whenever a chain is applied — the snapshot field is
+/// set exactly then, and `None` otherwise — but the chain's answer is the one this modal is about, and
+/// it does not depend on the runtime slot's liveness the way `primary_connection` does.
+///
+/// The two names come from the catalogue, which holds the **current group's** rows, so a Primary in
+/// another group is legitimately unnamed and falls back to a phrase rather than to an empty string.
+fn primary_switch_intercept(state: &UiState, id: neko_domain::ServerId) -> Option<ChainIntercept> {
+    let current = state.runtime.chain.primary?;
+    if current == id {
+        return None;
+    }
+    // The conditional QUIC line (`§7.5`'s last paragraph). The pairing that matters is the **new**
+    // primary and the AUX members the chain will carry, and the predicate is the view-model's
+    // (`crate::chain_view::quic_over_quic`), which is the same one M-2 uses — so the two modals cannot
+    // disagree about what "QUIC over QUIC" means.
+    let quic_over_quic = crate::chain_view::quic_over_quic(
+        protocol_of(state, id),
+        state
+            .runtime
+            .desired
+            .as_ref()
+            .into_iter()
+            .flat_map(neko_domain::DesiredRuntime::aux)
+            .filter_map(|connection| protocol_of(state, connection.server_id)),
+    );
+    Some(ChainIntercept::SwitchPrimary {
+        id,
+        from: server_name_or(state, current, "the primary"),
+        to: server_name_or(state, id, "this server"),
+        quic_over_quic,
+    })
+}
+
+/// The protocol a catalogue row runs, for the one conditional line that needs it.
+///
+/// `None` for a row the catalogue does not hold — the current group's rows are all it has — and the
+/// QUIC verdict then reads as "not known to be QUIC", which is the safe direction for a warning.
+fn protocol_of(state: &UiState, id: neko_domain::ServerId) -> Option<neko_domain::ProtocolKind> {
+    state.catalog.row(id).map(|row| row.protocol)
+}
+
+/// The confirmation a request to **add `id` as an AUX** must pass (`§7.5` M-10).
+///
+/// Only while the intent is on, and only when the row is genuinely being **added**: the same key
+/// removes a member, and warning about a removal would be the interface answering a question nobody
+/// asked. The "is this QUIC" question is [`neko_domain::is_quic_protocol`]'s — the policy table's own
+/// predicate (`R12`) — and the per-session memory is [`UiState::chain_quic_warned`], because the
+/// handbook asks for the warning **once per session per node** (`§7.5` M-10).
+fn aux_intercept(
+    state: &UiState,
+    id: neko_domain::ServerId,
+    port: Option<u16>,
+) -> Option<ChainIntercept> {
+    if !state.runtime.chain.intent {
+        return None;
+    }
+    // "Is this row genuinely being **added**" is the plan model's own question, asked with the plan
+    // model's own function (`R12`: one predicate, two callers). It is not `plan.aux().any(…)` written
+    // out again, because the two answers differ on the case that matters — a row holding the
+    // **Primary** role is not an add, and warning about it here would raise M-10 for a connect the
+    // daemon refuses with M-9. Asking the daemon's question is what makes the interface's own warning
+    // land on the right presses.
+    let intent = state
+        .runtime
+        .desired
+        .as_ref()
+        .map_or(neko_domain::AuxKeyIntent::Add, |plan| {
+            plan.aux_key_intent(id)
+        });
+    if intent != neko_domain::AuxKeyIntent::Add {
+        return None;
+    }
+    let quic = state
+        .catalog
+        .row(id)
+        .is_some_and(|row| neko_domain::is_quic_protocol(row.protocol));
+    if quic && !state.chain_quic_warned.contains(&id) {
+        return Some(ChainIntercept::QuicInChain { id, port });
+    }
+    None
+}
+
+/// A row's name, or `fallback` when the catalogue does not hold it.
+fn server_name_or(state: &UiState, id: neko_domain::ServerId, fallback: &str) -> String {
+    state
+        .catalog
+        .row(id)
+        .map_or_else(|| fallback.to_owned(), |row| row.name.to_string())
 }
 
 /// Hand a runtime move to the backend and say so immediately.
@@ -1056,6 +1162,9 @@ fn request_connect(
     }
     let warp = is_warp_node(state, intent.server());
     let notice = match (&intent, warp) {
+        // No sidecar step: a disconnect starts nothing, whatever the row's protocol is. The `_` on
+        // the WARP half says so rather than repeating the arm twice.
+        (ConnectIntent::DisconnectPrimary(_), _) => "disconnecting the primary…",
         (ConnectIntent::Primary(_), true) => "starting the WARP sidecar, then connecting…",
         (ConnectIntent::Primary(_), false) => "connecting…",
         (ConnectIntent::Aux { .. }, true) => "starting the WARP sidecar, then the AUX channel…",
@@ -1078,6 +1187,7 @@ async fn run_connect(
         ConnectIntent::Primary(id) => client.connect_primary(id).await,
         ConnectIntent::Aux { id, port } => client.toggle_aux(id, port).await,
         ConnectIntent::Lan(id) => client.toggle_lan(id).await,
+        ConnectIntent::DisconnectPrimary(_) => client.disconnect_primary().await,
     }
 }
 
@@ -1983,16 +2093,45 @@ fn perform_action(
                 // Enter changes the Primary role and nothing else. It used to fall through to
                 // `stop_runtime` when the cursor server was the sole active Primary — which made the
                 // most-pressed key in the interface the one that tore down TUN, the zapret plane and
-                // every AUX connection. Resetting is now its own confirmed key (`shift+enter` / `\`,
-                // see `Action::ResetRuntime`), and pressing Enter on a server that is already Primary
-                // is a no-op with a notice rather than a silent rebuild of the same plan.
+                // every AUX connection. Resetting is its own confirmed key (`shift+enter` / `\`, see
+                // `Action::ResetRuntime`).
+                //
+                // On the row that already holds the role it is now the **inverse** — the disconnect
+                // (`§7.3` `OFF` п.1) — rather than the no-op-with-a-notice it used to be. A no-op
+                // left the product with no way to disconnect only the Primary, which is the action
+                // `§7.5` M-8 and `§8.3`'s delete route both need; and the key that set the role is
+                // the key a user reaches for to unset it, exactly as `+` already toggles an AUX.
                 if state
                     .primary_connection()
                     .is_some_and(|connection| connection.server_id == id)
                 {
-                    state.set_notice(
-                        "already the Primary connection · shift+enter resets everything".to_owned(),
+                    // `M-8`: with the chain intent on, the AUX servers that run through this row go
+                    // down with it — not discoverable afterwards, so it is confirmed. With no chain
+                    // there is nothing to warn about: the disconnect is cheap and the key can be
+                    // pressed again.
+                    if state.runtime.chain.intent {
+                        state.modal = Some(ModalState::ChainIntercept(
+                            ChainIntercept::DisconnectPrimary {
+                                id,
+                                name: server_name_or(state, id, "the primary"),
+                                and_delete: false,
+                            },
+                        ));
+                        return Ok(());
+                    }
+                    request_connect(
+                        client,
+                        rt,
+                        state,
+                        pending,
+                        ConnectIntent::DisconnectPrimary(id),
                     );
+                    return Ok(());
+                }
+                // `M-4`: while the chain is applied, moving the Primary re-points every AUX and
+                // restarts the chain, so it is confirmed rather than immediate (`§7.5`).
+                if let Some(intercept) = primary_switch_intercept(state, id) {
+                    state.modal = Some(ModalState::ChainIntercept(intercept));
                     return Ok(());
                 }
                 request_connect(client, rt, state, pending, ConnectIntent::Primary(id));
@@ -2011,6 +2150,11 @@ fn perform_action(
                 return Ok(());
             }
             if let Some(id) = state.cursor_id {
+                // `M-10`: a QUIC AUX inside a chain is warned about once per session (`§7.5`).
+                if let Some(intercept) = aux_intercept(state, id, None) {
+                    state.modal = Some(ModalState::ChainIntercept(intercept));
+                    return Ok(());
+                }
                 request_connect(
                     client,
                     rt,
@@ -2035,6 +2179,12 @@ fn perform_action(
                     state.set_notice(format!("shift+{digit} is not an AUX slot"));
                     return Ok(());
                 };
+                // The same warning as the unpinned key's: the slot a QUIC member lands in does not
+                // change what may go wrong with it.
+                if let Some(intercept) = aux_intercept(state, id, Some(port)) {
+                    state.modal = Some(ModalState::ChainIntercept(intercept));
+                    return Ok(());
+                }
                 request_connect(
                     client,
                     rt,
@@ -2256,6 +2406,14 @@ fn perform_action(
             if zapret_toggle_stops(state) {
                 request_plane(client, rt, state, pending, PlaneIntent::ZapretOff);
             } else {
+                // `M-6` (`R7`, `CD-13`): zapret never goes through the chain. Confirming connects it
+                // **directly**, which is the fact the user has to have before it starts — the tier is
+                // unaffected by the mode, and a user who turned chain on to keep an address out of the
+                // path would otherwise get exactly the traffic they were avoiding, silently.
+                if state.runtime.chain.intent {
+                    state.modal = Some(ModalState::ChainIntercept(ChainIntercept::ZapretBypasses));
+                    return Ok(());
+                }
                 // Arming asks nothing about TUN, and that is now true of the whole gesture rather
                 // than only of this arm: an exit steers inside its own namespace, so the tier and
                 // the host's TUN route never contend (ADR-0048). The only refusal left on the arming
@@ -3598,6 +3756,27 @@ fn handle_modal_key(
             else {
                 return Ok(true);
             };
+            // `§8.3`: deleting the **Primary** while the chain intent is on goes through M-8 first.
+            // The reason is the one M-8 states — the AUX servers that run through the row go down with
+            // it — and the modal remembers the delete as its **intent** (`§5.4`), so the confirm
+            // performs both acts rather than leaving the user to press `D` again on a row that is no
+            // longer there. The group is not carried in the modal: the delete that was interrupted
+            // read it from the same place this arm would, and a row cannot change group while the
+            // modal is open.
+            if state.runtime.chain.intent
+                && state
+                    .primary_connection()
+                    .is_some_and(|connection| connection.server_id == server)
+            {
+                state.modal = Some(ModalState::ChainIntercept(
+                    ChainIntercept::DisconnectPrimary {
+                        id: server,
+                        name: server_name_or(state, server, "the primary"),
+                        and_delete: true,
+                    },
+                ));
+                return Ok(true);
+            }
             rt.block_on(client.delete_server(group, server, state.catalog.revision))?;
             reload_current(client, rt, state)?;
             state.set_flash("server deleted".into());
@@ -3653,6 +3832,89 @@ fn handle_modal_key(
             // (Esc, handled above) leaves the machine exactly as it was — nothing was touched when
             // the modal was raised.
             request_plane(client, rt, state, pending, PlaneIntent::DnsEnable);
+            return Ok(true);
+        }
+        ModalState::Chain(prompt) if submit || key.code == KeyCode::Enter => {
+            // The transaction the confirmation gates (handbook §5.4, `§8.1` ChainOn/ChainOff). The
+            // generation quoted is the one the snapshot held when the modal was raised — read here
+            // from the same snapshot the body was composed from — so a plan that moved while the
+            // modal was open is refused with `StaleRevision` rather than applied to a different plan
+            // than the one the user read. A plane switch already in flight is refused the same way
+            // every other runtime move is: the apply would land against a snapshot the in-flight move
+            // is about to replace.
+            if refuse_while_switching(state, pending) {
+                state.modal = Some(ModalState::Chain(prompt.clone()));
+                return Ok(true);
+            }
+            let generation = crate::chain_view::plan_generation(&state.runtime);
+            let enable = prompt.enable;
+            let runtime = rt.block_on(client.set_chain(enable, Some(generation)))?;
+            state.replace_runtime(runtime);
+            state.set_flash(if enable {
+                "chain mode on · the primary is the entry point for every aux".to_owned()
+            } else {
+                "chain mode off".to_owned()
+            });
+            return Ok(true);
+        }
+        ModalState::ChainIntercept(intercept) if submit || key.code == KeyCode::Enter => {
+            // The action is re-derived from the intercept's own data (`§5.4`: the modal remembers the
+            // **intent**, not the command), so a modal left open while the plan moved releases the
+            // user's choice rather than a snapshot of the world that has since changed.
+            let intercept = intercept.clone();
+            match intercept {
+                // The three refusals have nothing to release: the daemon already refused, and `Enter`
+                // closing them is what stops the modal trapping the user in the one interaction where
+                // the obvious key does nothing. Same rule as `ZapretAuxOnly`.
+                ChainIntercept::AuxNeedsPrimary
+                | ChainIntercept::Unsupported { .. }
+                | ChainIntercept::AuxIsPrimary { .. } => {}
+                ChainIntercept::SwitchPrimary { id, .. } => {
+                    request_connect(client, rt, state, pending, ConnectIntent::Primary(id));
+                }
+                ChainIntercept::DisconnectPrimary {
+                    id,
+                    and_delete: false,
+                    ..
+                } => {
+                    request_connect(
+                        client,
+                        rt,
+                        state,
+                        pending,
+                        ConnectIntent::DisconnectPrimary(id),
+                    );
+                }
+                ChainIntercept::DisconnectPrimary {
+                    id,
+                    and_delete: true,
+                    ..
+                } => {
+                    // `§8.3`: the delete the user set out to do happens **after** the disconnect, and
+                    // it blocks here rather than deferring for the reason `ConfirmDelete` does — the
+                    // two calls are one transaction from the user's point of view, and the second must
+                    // not race the first. A failed disconnect aborts the delete: the row is still the
+                    // Primary, and deleting it would leave the plan naming a server that is gone.
+                    let runtime = rt.block_on(client.disconnect_primary())?;
+                    state.replace_runtime(runtime);
+                    if let Some(group) = state.status.current_group_id {
+                        rt.block_on(client.delete_server(group, id, state.catalog.revision))?;
+                    }
+                    state.set_flash("the primary was disconnected and deleted".into());
+                    return Ok(true);
+                }
+                ChainIntercept::ZapretBypasses => {
+                    request_plane(client, rt, state, pending, PlaneIntent::ZapretArm);
+                }
+                ChainIntercept::QuicInChain { id, port } => {
+                    // M-10 is asked **once per session per node** (`§7.5`). Remembering it here rather
+                    // than where the modal was raised is what makes that true: a modal the user
+                    // cancelled has still been read, and re-asking on the next press would be the
+                    // warning that never goes away.
+                    state.chain_quic_warned.insert(id);
+                    request_connect(client, rt, state, pending, ConnectIntent::Aux { id, port });
+                }
+            }
             return Ok(true);
         }
         ModalState::QuitRuntime if submit || key.code == KeyCode::Enter => {
@@ -4475,6 +4737,25 @@ fn show_error(state: &mut UiState, err: neko_domain::PublicError) {
         state.modal = Some(ModalState::TunAuthorization {
             message: err.message,
         });
+    } else if err.code == ErrorCode::ChainRequiresPrimary {
+        // `M-5`: the daemon's fail-closed refusal, presented rather than paraphrased (`R8`). The
+        // interface does **not** pre-check the state — the daemon owns that answer, and a TUI that
+        // guessed would disagree with a remote client's answer to the same request.
+        state.modal = Some(ModalState::ChainIntercept(ChainIntercept::AuxNeedsPrimary));
+    } else if err.code == ErrorCode::ChainUnsupportedProtocol {
+        // `M-7`, and the reason travels with it: the block's sentence is the actionable half and the
+        // daemon built it (`neko_control::chain::refusal_text`), so the modal cannot describe the
+        // block differently from the refusal that produced it.
+        state.modal = Some(ModalState::ChainIntercept(ChainIntercept::Unsupported {
+            reason: err.detail.unwrap_or(err.message),
+        }));
+    } else if err.code == ErrorCode::AuxMatchesPrimary {
+        // `M-9`, the third refusal the daemon owns (`§7.5`, `R8`). The sentence is the daemon's —
+        // `neko_control::chain::aux_matches_primary_text` — and it picks the reason from the chain's
+        // own state, so the interface cannot tell a user about a chain of one they did not turn on.
+        state.modal = Some(ModalState::ChainIntercept(ChainIntercept::AuxIsPrimary {
+            reason: err.detail.unwrap_or(err.message),
+        }));
     } else {
         state.modal = Some(ModalState::Error {
             message: if let Some(detail) = err.detail {
@@ -4566,6 +4847,7 @@ mod reset_tests {
                 socks_enabled: true,
                 tun_enabled: false,
                 connections: desired,
+                chain: None,
             }),
             applied: AppliedRuntime {
                 generation: 1,
@@ -4582,7 +4864,9 @@ mod reset_tests {
                     ..SlotStates::default()
                 },
                 last_error: None,
+                chain: None,
             },
+            chain: neko_domain::ChainSnapshot::default(),
             // A ready slot needs both halves: the applied status *and* a ready observation. Setting
             // only the first is the state the "the UI must not claim a state it is not in" rule is
             // about, so the fixture sets both.
@@ -5392,6 +5676,7 @@ mod connect_intent_tests {
             sort_order: 0,
             search_key: Arc::from("node"),
             update_rev: 1,
+            measured_via_chain: false,
         }
     }
 
@@ -5440,5 +5725,370 @@ mod connect_intent_tests {
             id
         );
         assert_eq!(ConnectIntent::Lan(id).server(), id);
+        assert_eq!(ConnectIntent::DisconnectPrimary(id).server(), id);
+    }
+}
+
+/// The intercepts the key handler raises before a connect (`§7.5` M-4, M-6, M-10).
+///
+/// Pure functions over `UiState`, so they are asked here the way the keys ask them — without a
+/// client, a service or a terminal. What the *daemon* refuses (M-5, M-7) is not here at all: it
+/// arrives as an error and is presented by `show_error`, which is the `R8` split these tests share.
+#[cfg(test)]
+mod chain_intercept_tests {
+    use super::{aux_intercept, primary_switch_intercept, server_name_or, show_error};
+    use crate::chain_view::ChainIntercept;
+    use crate::state::{ServerSort, test_state};
+    use neko_domain::{
+        ChainSnapshot, ErrorCode, GroupId, ProtocolKind, PublicError, RequiredBackend, ServerId,
+        ServerSummary, TestStatus,
+    };
+    use std::sync::Arc;
+
+    /// A row for the catalogue, so the intercepts can name it.
+    fn row(id: ServerId, group: GroupId, name: &str, protocol: ProtocolKind) -> ServerSummary {
+        ServerSummary {
+            id,
+            group_id: group,
+            protocol,
+            required_backend: RequiredBackend::SingBox,
+            address: Arc::from("edge.example.com"),
+            port: 443,
+            name: Arc::from(name),
+            geo_country_code: None,
+            geo_city: None,
+            test_status: TestStatus::Unknown,
+            latency_ms: None,
+            speed_down_mbps: None,
+            speed_up_mbps: None,
+            traffic_up_total: 0,
+            traffic_down_total: 0,
+            sort_order: 0,
+            search_key: Arc::from("key"),
+            update_rev: 1,
+            measured_via_chain: false,
+        }
+    }
+
+    /// A state whose catalogue holds `rows` and whose chain is `chain`.
+    ///
+    /// The chain snapshot is the whole fixture: M-4 reads who carries the chain from
+    /// `ChainSnapshot::primary`, which is set exactly when the chain is applied, so there is no
+    /// second fact to keep in step.
+    fn state_with(
+        rows: &[(ServerId, &str, ProtocolKind)],
+        chain: ChainSnapshot,
+    ) -> crate::state::UiState {
+        let group = GroupId::new();
+        let mut state = test_state();
+        state.catalog.replace(
+            1,
+            rows.iter()
+                .map(|(id, name, protocol)| row(*id, group, name, *protocol))
+                .collect(),
+            ServerSort::Original,
+            None,
+        );
+        state.runtime.chain = chain;
+        state
+    }
+
+    /// A plan whose connections are `(id, holds_the_primary_role)` pairs.
+    ///
+    /// The conditional QUIC line reads the **plan** rather than the chain's applied members, so a test
+    /// for it has to hold one.
+    fn plan(connections: &[(ServerId, bool)]) -> neko_domain::DesiredRuntime {
+        neko_domain::DesiredRuntime {
+            generation: 2,
+            profile_id: neko_domain::ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: false,
+            connections: connections
+                .iter()
+                .map(|(server_id, primary)| neko_domain::RuntimeConnection {
+                    group_id: GroupId::new(),
+                    server_id: *server_id,
+                    profile_id: neko_domain::ProfileId::new(),
+                    socks_port: None,
+                    primary: *primary,
+                    share_lan: false,
+                })
+                .collect(),
+            chain: None,
+        }
+    }
+
+    /// M-4 fires only while the chain is **applied**, names both ends, and does not fire for the row
+    /// that already holds the role.
+    #[test]
+    fn the_switch_prompt_fires_only_on_a_real_switch() {
+        let current = ServerId::new();
+        let other = ServerId::new();
+        let rows = vec![
+            (current, "Tokyo", ProtocolKind::Vless),
+            (other, "Oslo", ProtocolKind::Vless),
+        ];
+        let applied = ChainSnapshot {
+            intent: true,
+            applied: true,
+            primary: Some(current),
+            members: Vec::new(),
+        };
+
+        let state = state_with(&rows, applied.clone());
+        assert!(
+            primary_switch_intercept(&state, current).is_none(),
+            "the row that already holds the role is not a switch"
+        );
+        match primary_switch_intercept(&state, other) {
+            Some(ChainIntercept::SwitchPrimary { id, from, to, .. }) => {
+                assert_eq!(id, other);
+                assert_eq!(from, "Tokyo");
+                assert_eq!(to, "Oslo");
+            }
+            other => panic!("expected a switch prompt, got {other:?}"),
+        }
+
+        // The intent alone is not enough: with nothing applied there is no chain to re-point.
+        let planned = state_with(
+            &rows,
+            ChainSnapshot {
+                intent: true,
+                ..ChainSnapshot::default()
+            },
+        );
+        assert!(primary_switch_intercept(&planned, other).is_none());
+    }
+
+    /// M-10 fires on a QUIC row, once per session, and only when the row is being **added** — the
+    /// same key removes a member, and a warning about a removal is a warning about nothing.
+    #[test]
+    fn the_quic_warning_fires_once_and_only_when_adding() {
+        let id = ServerId::new();
+        let rows = vec![(id, "Hy2", ProtocolKind::Hysteria2)];
+        let intent = ChainSnapshot {
+            intent: true,
+            ..ChainSnapshot::default()
+        };
+
+        let state = state_with(&rows, intent.clone());
+        assert_eq!(
+            aux_intercept(&state, id, None),
+            Some(ChainIntercept::QuicInChain { id, port: None }),
+            "the first QUIC connect of the session warns"
+        );
+
+        // Answered — either way — the question is not asked again this session.
+        let mut answered = state.clone();
+        answered.chain_quic_warned.insert(id);
+        assert_eq!(aux_intercept(&answered, id, None), None);
+
+        // A row that is already a member is being **removed** by this key, not added.
+        let mut member = state;
+        member.runtime.desired = Some(neko_domain::DesiredRuntime {
+            generation: 2,
+            profile_id: neko_domain::ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: false,
+            connections: vec![neko_domain::RuntimeConnection {
+                group_id: GroupId::new(),
+                server_id: id,
+                profile_id: neko_domain::ProfileId::new(),
+                socks_port: Some(2081),
+                primary: false,
+                share_lan: false,
+            }],
+            chain: None,
+        });
+        assert_eq!(aux_intercept(&member, id, None), None);
+    }
+
+    /// An ordinary node is not warned about: the modal is about QUIC, and a warning on every connect
+    /// is a warning nobody reads.
+    #[test]
+    fn an_ordinary_node_is_not_intercepted() {
+        let id = ServerId::new();
+        let state = state_with(
+            &[(id, "VLESS", ProtocolKind::Vless)],
+            ChainSnapshot {
+                intent: true,
+                ..ChainSnapshot::default()
+            },
+        );
+        assert_eq!(aux_intercept(&state, id, Some(2081)), None);
+    }
+
+    /// With no chain intent at all, nothing is intercepted: chain's rules are chain's.
+    #[test]
+    fn without_an_intent_no_intercept_fires() {
+        let id = ServerId::new();
+        let state = state_with(
+            &[(id, "Hy2", ProtocolKind::Hysteria2)],
+            ChainSnapshot::default(),
+        );
+        assert_eq!(aux_intercept(&state, id, None), None);
+        assert!(primary_switch_intercept(&state, id).is_none());
+    }
+
+    /// A name the catalogue does not hold falls back to a phrase rather than to an empty string: the
+    /// catalogue lists the **current group**, so a Primary in another group is a real state.
+    #[test]
+    fn an_unnamed_row_falls_back_to_a_phrase() {
+        let state = state_with(&[], ChainSnapshot::default());
+        assert_eq!(
+            server_name_or(&state, ServerId::new(), "the primary"),
+            "the primary"
+        );
+    }
+
+    /// A row that holds the **Primary** role is not an add, so M-10 does not fire for it.
+    ///
+    /// The daemon refuses that connect with M-9, and warning about the QUIC pairing first would be two
+    /// modals for one press. The predicate is the plan model's own (`aux_key_intent`), which is the
+    /// one the daemon asks (`R12`) — a hand-written `plan.aux().any(…)` would answer `false` here for
+    /// the wrong reason and go on answering `false` when the two disagreed.
+    #[test]
+    fn a_row_holding_the_primary_role_is_not_warned_about_as_an_add() {
+        let id = ServerId::new();
+        let mut state = state_with(
+            &[(id, "Hy2", ProtocolKind::Hysteria2)],
+            ChainSnapshot {
+                intent: true,
+                ..ChainSnapshot::default()
+            },
+        );
+        state.runtime.desired = Some(plan(&[(id, true)]));
+        assert_eq!(
+            aux_intercept(&state, id, None),
+            None,
+            "the daemon refuses this connect, so there is nothing to warn about first"
+        );
+    }
+
+    /// M-4's conditional line: the pairing is the **new** primary and the AUX members the chain will
+    /// carry, so the verdict follows the row under the cursor rather than the row being replaced.
+    #[test]
+    fn the_switch_prompt_carries_the_quic_verdict_for_the_new_primary() {
+        let current = ServerId::new();
+        let other = ServerId::new();
+        let aux = ServerId::new();
+        let rows = vec![
+            (current, "Tokyo", ProtocolKind::Vless),
+            (other, "Oslo", ProtocolKind::Hysteria2),
+            (aux, "Lima", ProtocolKind::Tuic),
+        ];
+        let applied = ChainSnapshot {
+            intent: true,
+            applied: true,
+            primary: Some(current),
+            members: vec![aux],
+        };
+        let mut state = state_with(&rows, applied);
+        state.runtime.desired = Some(plan(&[(current, true), (aux, false)]));
+
+        match primary_switch_intercept(&state, other) {
+            Some(ChainIntercept::SwitchPrimary { quic_over_quic, .. }) => assert!(
+                quic_over_quic,
+                "a Hysteria2 primary over a TUIC AUX is the pairing"
+            ),
+            other => panic!("expected a switch prompt, got {other:?}"),
+        }
+
+        // A QUIC row with no AUX behind it is not the pairing, so the line stays away — the same
+        // verdict M-2 would reach for the same plan.
+        let mut state = state_with(&rows, applied_for(current, Vec::new()));
+        state.runtime.desired = Some(plan(&[(current, true)]));
+        match primary_switch_intercept(&state, other) {
+            Some(ChainIntercept::SwitchPrimary { quic_over_quic, .. }) => assert!(
+                !quic_over_quic,
+                "a QUIC primary with no AUX is not QUIC over QUIC"
+            ),
+            other => panic!("expected a switch prompt, got {other:?}"),
+        }
+    }
+
+    /// An applied chain snapshot carried by `primary`.
+    fn applied_for(primary: ServerId, members: Vec<ServerId>) -> ChainSnapshot {
+        ChainSnapshot {
+            intent: true,
+            applied: true,
+            primary: Some(primary),
+            members,
+        }
+    }
+
+    /// The daemon's two chain refusals become the two modals the handbook names, and every other
+    /// error keeps the ordinary error modal (`R8`: the daemon decides, the interface presents).
+    #[test]
+    fn the_daemons_chain_refusals_become_their_modals() {
+        let mut state = test_state();
+        show_error(
+            &mut state,
+            PublicError::new(ErrorCode::ChainRequiresPrimary, "connect the primary first"),
+        );
+        assert!(
+            matches!(
+                state.modal,
+                Some(crate::state::ModalState::ChainIntercept(
+                    ChainIntercept::AuxNeedsPrimary
+                ))
+            ),
+            "the fail-closed refusal becomes M-5: {:?}",
+            state.modal
+        );
+
+        let mut state = test_state();
+        show_error(
+            &mut state,
+            PublicError::new(
+                ErrorCode::ChainUnsupportedProtocol,
+                "VLESS cannot be used through a chain",
+            )
+            .detail("this node needs a backend the chain does not carry"),
+        );
+        match state.modal {
+            Some(crate::state::ModalState::ChainIntercept(ChainIntercept::Unsupported {
+                reason,
+            })) => assert_eq!(
+                reason, "this node needs a backend the chain does not carry",
+                "the block's own sentence travels into the modal"
+            ),
+            other => panic!("expected M-7, got {other:?}"),
+        }
+
+        // `M-9`: the third refusal the daemon owns, and the same rule — its sentence is the body.
+        let mut state = test_state();
+        show_error(
+            &mut state,
+            PublicError::new(
+                ErrorCode::AuxMatchesPrimary,
+                "this server is the primary connection",
+            )
+            .detail("A chain of one server gives no benefit."),
+        );
+        match state.modal {
+            Some(crate::state::ModalState::ChainIntercept(ChainIntercept::AuxIsPrimary {
+                reason,
+            })) => assert_eq!(
+                reason, "A chain of one server gives no benefit.",
+                "the daemon's own sentence travels into the modal"
+            ),
+            other => panic!("expected M-9, got {other:?}"),
+        }
+
+        // Anything else is still an ordinary error, with the detail appended.
+        let mut state = test_state();
+        show_error(
+            &mut state,
+            PublicError::new(ErrorCode::PortBusy, "port 2081 is busy")
+                .detail("held by a container"),
+        );
+        match state.modal {
+            Some(crate::state::ModalState::Error { message }) => {
+                assert!(message.contains("port 2081 is busy"), "{message}");
+                assert!(message.contains("held by a container"), "{message}");
+            }
+            other => panic!("expected an ordinary error modal, got {other:?}"),
+        }
     }
 }

@@ -1,5 +1,308 @@
 # Changelog
 
+## Unreleased — iteration 49
+
+### Chain mode — PR B completed: M-8, M-9, the QUIC line, and the CI that gates a release
+
+- **`+` on the Primary row no longer removes the Primary** — a defect fixed at its root. The AUX key's
+  meaning was `!conns.iter().any(|c| c.server_id == server_id)` — "is this server anywhere in the plan"
+  — which asked about **membership** where the key's question is about the **role**. It is now
+  `DesiredRuntime::aux_key_intent`, a pure function of the plan with three total answers
+  (`Add`, `Remove { index }`, `RefusePrimaryRole`), so the regression is pinned by a test that needs no
+  runtime. The defect was reachable with chain mode entirely off, and it stopped the whole runtime when
+  the Primary was the only connection (`ADR-0138`).
+- **A server holds one role, and the overlap is refused by name.** New `ErrorCode::AuxMatchesPrimary`,
+  raised before the missing-Primary guard so a user who pressed `+` on the Primary row while chain is a
+  plan is answered about their own mistake. The reason comes from
+  `neko_control::chain::aux_matches_primary_text`, which picks the chain-of-one sentence when the intent
+  is on and the plain one-role sentence when it is not.
+- **M-9 is built as a notice, not a question** (`§7.5`). `ChainIntercept::AuxIsPrimary` is a
+  single-button acknowledgement, the shape M-5 and M-7 already use, because the daemon is *refusing*: a
+  `[Да]` button that could not perform the connect would be the interface promising what it cannot do.
+  The deviation from §7.5's `[Да]/[Нет]` is recorded in `ADR-0138` together with the exact shape of the
+  migration that would lift it.
+- **`Enter` on the row that holds the Primary disconnects it** (`§7.3` `OFF` п.1). The key that set the
+  role is the key that unsets it, as `+` already does for an AUX channel; it replaces a no-op notice that
+  left the product with no way to disconnect only the Primary. `AppService::disconnect_primary` gets its
+  own body, returns the new snapshot, and stops the runtime when the Primary was the only connection.
+- **M-8 exists, with two routes into it** (`§7.5`, `§8.3`). The plain disconnect confirms while the chain
+  intent is on — the AUX servers that run through the row go down with it — and **deleting** the Primary
+  raises the same modal with the deletion remembered as its intent, so the confirm disconnects and then
+  deletes. The modal's title and verb follow the route: `Disconnect`/`Delete`.
+- **`POST /v1/runtime/disconnect`**, with no body: the row acted on is whichever holds the role, so a
+  body naming a server would be a second and worse answer to a question that has one. `Client` gains
+  `disconnect_primary` for both arms; the new code maps to `409`.
+- **The QUIC-over-QUIC line in M-2 and M-4** (`§7.5`'s last paragraph, `R2`, `Q-08`). It fires when the
+  Primary **and** at least one AUX member are QUIC protocols — `R2`'s «в обеих ролях» — because a single
+  QUIC end is M-10's warning and a line that also fired for it would be noise. Both modals carry it from
+  one constant, and the predicate is the policy table's own `neko_domain::is_quic_protocol` (`R12`).
+- **The §13 CI wiring.** `extended.yml` gains a `chain-live` job that installs `just`, caches
+  `dist/linux-amd64/bin` under `hashFiles('upstream/*.toml')`, fetches the pinned engines and runs
+  `just chain-check`; `native.yml` gains the two named chain steps on the macOS arm64 and Windows x86_64
+  legs. `docs/release.md` records that a release does not run unless `chain-live` was green on the same
+  commit, and `docs/upstream-pinning.md` records §14.6's paragraph as a rule of the runbook.
+
+## Unreleased — iteration 48
+
+### Chain mode — PR B, second half: the measurement through chain, and the flows it interrupts
+
+- **A measurement now goes through the chain, and says so** (`CD-14`, `S-I`, `ADR-0137`).
+  `compile_test_config(spec, port, chain)` attaches the hop with **the same three calls an AUX makes**
+  (`strip_domain_resolver`, `set_detour`, `chain_hop_socks`), so `S1`'s live half validates one shape
+  rather than two. With no route the test config renders byte-for-byte what it rendered before, which
+  `chain_golden.rs` proves by re-compiling with the route present and absent.
+- **`measured_via_chain` is one additive column, and migration `0019` adds it** (`ADR-0133`,
+  `0019_chain_measured.sql`). A database that predates it reads every row as `0`, which is the correct
+  answer for one that never ran chain mode. The column is carried by `ServerSummary` and `ServerPatch`,
+  so the marker survives a restart.
+- **The write is tri-state.** `patch_latency`/`patch_speed` take `Option<bool>`: `None` means "this
+  write is not a measurement, leave the column alone". Three call sites pass `None` — the `Running`
+  status, a cancelled probe restoring the previous verdict, and the compatibility pre-check that never
+  ran a probe. A `bool` would make those erase the mark a real measurement left.
+- **The result cell carries a `· chain` suffix** (`§7.4`'s last line). A suffix rather than a colour:
+  a reader comparing two rows for one node needs to see *why* they differ, and a colour would say
+  "different" without saying "chained". Applied to a non-empty result only.
+- **Where the hop goes depends on where the dial is** (`ADR-0137`). A **sidecar-backed** test gets no hop
+  in its own config, because the hop is in the sidecar: `WGx`'s sidecar already carries it (`CD-04`), and
+  an Xray-required node's sidecar carries none — so **that measurement is refused** with
+  `ChainUnsupportedProtocol` rather than run direct while the chain is on (`R2`).
+- **The Primary's own measurement is not chained** (`CD-15`): its dial is the chain's entry, not a hop
+  through it, so its result is not marked. The decision is the pure
+  `neko_control::chain::measurement_route`, so all three answers are testable without an engine.
+- **`S-I′`: a measurement with the intent on and nothing applied is refused** with
+  `ChainRequiresPrimary`, at the **operation** rather than per row — the condition is a property of the
+  plan, and reporting it as N node failures would be a lie about what failed. `S-I″` (a measurement whose
+  generation moved is `Cancelled`, not `Error`) is met by the cancellation the runtime already has.
+- **The flow intercepts exist** (`§7.5` M-4…M-10). One view-model
+  (`neko_tui::chain_view::ChainIntercept`), one `ModalState` variant, one render arm, one confirm arm:
+  - **M-4** — moving the Primary while the chain is applied, naming both ends.
+  - **M-5** — an AUX connect with no applied chain, presented from the daemon's own
+    `ChainRequiresPrimary`.
+  - **M-6** — zapret while the intent is on, saying plainly that it runs **directly**.
+  - **M-7** — a node that cannot be chained, presented from the daemon's own
+    `ChainUnsupportedProtocol` with the block's sentence.
+  - **M-10** — the first QUIC AUX of the session, once per session per node.
+  The daemon decides and the interface presents (`R8`, `§7.6`): M-5 and M-7 are **not** pre-checks, so a
+  remote client and the TUI get the same answer to the same request. `neko_domain::is_quic_protocol` is
+  the policy table's own predicate, made public so the interface does not grow a second copy (`R12`).
+- **`ChainUnsupportedProtocol` is one code for one fact** (`§4.5`, `§8.1`). `check_members` — the enable
+  pre-flight — adopts it too, so the pre-flight and the per-AUX connect say the same thing about the same
+  block. `UnsupportedProtocol` keeps its own meaning, and M-7's text is never put in front of a node the
+  user may legitimately use as the Primary.
+- **`toggle_aux` consults `chain_support` on the add path**: a node that cannot chain is refused at the
+  `+` key with the sentence the enable pre-flight uses, rather than starting a listener whose traffic
+  would leave directly.
+- **Enabling chain stops an engaged zapret tier** (`§5.2` step 5, `§15.1`, `R7`). The read is
+  best-effort — a machine with no container router must still be able to turn chain on — while the stop
+  is strict. `ZapretEngineStatus::is_engaged` is the predicate.
+- New document: `ADR-0137` (the measurement's context and the tri-state write, the intercepts as one
+  view-model, the unified error code, the zapret stop, and why M-9 and M-8 are deferred).
+
+### Chain mode — PR B, first half: the chain becomes reachable from the API and the TUI
+
+- **`POST /v1/runtime/chain` exists** (`§4.2`). `ChainAction { enabled, expected_generation }` is the
+  body; the reply is the ordinary `RuntimeSnapshot`, and there is no read route because the chain state
+  rides in `RuntimeSnapshot.chain`. `Client::set_chain` is on **both** arms of the client enum, so an
+  embedded TUI and a remote one take the same path.
+- **The generation token is optional and is checked first** (`§4.2`, `§8.3`, `ADR-0136`). `None` means
+  "apply to whatever the plan is"; `Some(g)` is refused with `StaleRevision` when the plan has moved, and
+  the refusal carries the current generation in `current_revision`. The check runs **before** the no-op
+  shortcut, so a command that asks for the state already in effect is still refused on a stale token.
+- **`Shift+C` turns chain intent on or off** (`§7.1`, `CD-17`). The uppercase `С` of the Russian layout
+  reaches it through the existing `normalize_russian_layout`; plain `c` stays unbound.
+- **The chain surface is one pure view-model** (`crates/neko-tui/src/chain_view.rs`, `ADR-0136`). The
+  footer state (`§7.3`), the header button (`§7.2`), the map (`§7.4`) and the three confirmation bodies
+  (M-1/M-2/M-3) are derived from a `RuntimeSnapshot` plus a name lookup — no client, no process, no clock
+  — so every state is testable without a terminal. The handbook's UI texts are rendered in the product's
+  language; no implementation term reaches the screen (`R15`).
+- **The footer is repainted while chain intent is on** (`CD-18`, `§7.2`). `theme::CHAIN_FOOTER_SURFACE`
+  is a deliberate step darker than `PEACH`, applied to every branch of `render_footer` — the key hints, the
+  flash and the active-test strip — and the state is always named in words (`ADR-0037`). The chain line
+  rides on the right beside the version, so it never pushes the key hints off the edge, and it yields to
+  the version when both cannot fit.
+- **A `Chain` button in the header** (`§7.2`), lit by the **intent** rather than by the applied fact: the
+  button is the control the user pressed, and `applied` is the footer's business.
+- **The `m` window draws the chain map** (`§7.4`), built from `ChainSnapshot.members` rather than from the
+  live flow list (`ADR-0136`), with the `R-18` disclosure whenever the chain is applied.
+- **`S-A` is implementable again.** `set_chain` always went through `apply_runtime`, and
+  `DesiredRuntime::normalize` refuses `socks_enabled` with an empty connection list — so turning chain on
+  an **idle** machine failed with `InvalidArgument`, which is exactly the state M-1 describes.
+  `set_chain` now derives `socks_enabled` from the plan. Found by `chain_slice.rs`, the harness PR A's exit
+  criterion asked for.
+- **`chain_slice.rs` exists** (`§3.4`): a real `AppService` over a private root and a real coordinator,
+  with no engine installed. Ten tests: the plan, the fixed session, the secret-free snapshot, the stale
+  token (both orderings), and the fail-closed `ChainRequiresPrimary` refusal on an AUX connect.
+- **`just chain-check` now runs `neko-control` too.** `chain_slice.rs` is PR A's own exit criterion and no
+  recipe ran it; the TUI and API halves were already covered and now have chain tests to find.
+- New document: `ADR-0136` (the view-model, the English texts, the snapshot-derived map, the token checked
+  first, and the `S-A` fix).
+
+### Chain mode — PR A completed: the WGx sidecar hop, the sidecar key, and the post-apply restart
+
+- **The WGx hop lives inside the sidecar's own config** (`CD-04`). With a hop,
+  `xray_wg::render` adds a `chain-hop` SOCKS outbound to the sidecar's own `outbounds` list and points
+  the `wireguard` outbound at it through `streamSettings.sockopt.dialerProxy`, **keeping the existing
+  `finalmask`** the decoy wrote (`P0.4`). With no hop the config is byte-for-byte what it was without
+  chain mode (`R3`). An AUX whose bridge is a loopback dial to a sidecar this process owns carries **no**
+  `detour` — the hop is the sidecar's (`CompileInput.sidecar_nodes`).
+- **The sidecar key is `(node, epoch, spec_hash)`** (`CD-24`, `CD-09`). `spec_digest(secrets, hop)` in
+  `neko-control/src/warp.rs` hashes the `WarpSecrets` **and** the hop's port, password and epoch together;
+  a changed hop or a changed epoch restarts the sidecar, and the password stays a `SecretString` so no
+  `Debug` or `tracing` call can print it (`R11`). The digest lives in the actor, not in the runtime's
+  `engine.rs`, because the actor does not own the specification.
+- **The hop is a domain value that carries the epoch.** `ChainHop { port, password: SecretString, epoch }`
+  in `neko-domain/src/chain.rs`, built from the session route and the epoch (`ChainHop::from_route`). It
+  does **not** go into `DesiredRuntime.chain`, `AppliedRuntime.chain` or `RuntimeSnapshot.chain` — the
+  restart is driven by the post-apply reconcile, and the port is preserved by the actor, not by the
+  snapshot.
+- **The epoch moves on every Primary (re)start in chain** (`CD-09`). The coordinator increments
+  `chain_epoch` once per successful Primary start while the route is present, and publishes the applied
+  epoch in `AppliedChain.epoch`.
+- **The restart is reconciled after apply** (`CD-09`, `CD-10`). `load_runtime_specs` runs before the
+  apply, and the epoch is decided during it, so the sidecar is started at load with the current epoch and
+  `AppService` reconciles the sidecars after a successful apply whose applied epoch moved
+  (`reconcile_chain_sidecars`). The second call passes the new epoch, the digest differs, and the actor
+  restarts the sidecar on the port it was holding.
+- **The previous port is tried first** (`CD-10`). A restart tries the held port; only when it is taken does
+  the sidecar take a fresh ephemeral one. In the normal path the sidecar is stopped before it restarts, so
+  the port is free and the AUX plan keeps dialling the same port.
+- **The diagnostic names the cause** (handbook §9). `chain.sidecar_restarted` logs the node id, the epoch,
+  the port, whether the port moved, and the reason — `epoch` when the chain epoch moved and `spec_hash`
+  otherwise. A first start is not reported as a restart.
+- **The compiler's sidecar exemption** (`CD-04`). `CompileInput.sidecar_nodes: Vec<ServerId>` lists the AUX
+  entries that are bridges to a sidecar this process owns, and `compile_aux` skips the hop for those nodes
+  instead of adding a `detour` that would route the loopback dial back through the Primary.
+- **The control seam.** `ensure_sidecar_for(server_id, spec, hop)` starts a sidecar with the hop when a
+  chain is applied; `chain_hop_for(desired)` builds the hop from the intent and the current applied epoch;
+  `current_chain_hop` is the epoch the control layer currently believes; `reconcile_chain_sidecars` re-runs
+  the sidecar starts after an apply whose epoch advanced.
+- New documents: `ADR-0126` (the WGx hop, the sidecar key, the post-apply restart), `ADR-0133` (the
+  `measured_via_chain` flag decision, with the tester write path deferred to iteration 47).
+- New and extended tests: `chain_golden.rs`'s sidecar cases (`chain_on_skips_an_aux_that_is_a_sidecar_bridge`,
+  `chain_on_adds_only_the_entry_and_the_first_rule_to_the_primary`), the `chain_hop` domain test, the
+  `spec_digest` tests in `warp.rs`, and the `xray_wg` hop tests (`a_hop_goes_into_the_sidecar_beside_the_finalmask`,
+  `no_hop_adds_nothing_to_the_sidecar_config`).
+
+### Chain mode — PR A, the sing-box seam (no UI yet)
+
+- **The compiler can build a chain, and building none changes nothing.** `CompileInput.chain:
+  Option<ChainRoute>` is the switch. With a route the Primary's config gains a loopback `chain-in`
+  inbound and its route rule **first**, and each AUX's proxy outbound gains `detour: "chain-hop"`,
+  the shared `chain-hop` SOCKS outbound, and loses its `domain_resolver` (`ADR-0125`, `CD-03`,
+  `CD-06`, `CD-08`). With no route every config is byte-for-byte what it was; `chain_golden.rs`
+  proves the additions are the whole change.
+- **Intent and fact are separate, and the session is not persisted.** `DesiredRuntime.chain`
+  (intent), `AppliedRuntime.chain` (fact) and a secret-free `RuntimeSnapshot.chain` (`ADR-0124`,
+  `CD-01`, `CD-02`). The `DesiredRuntime` field is `#[serde(skip)]`, so the session's port and
+  password never reach `runtime_state.desired_json` and a restart starts with chain off (`S-K`); a
+  round-trip test pins it.
+- **A `chain-in` port is chosen from `20000…32767`** by a bind probe that skips the installation's
+  AUX block and the ports the plan already owns, and a session password is 32 bytes of the
+  OS-seeded CSPRNG in standard base64 (`CD-05`). `ChainRoute` keeps the password a `SecretString`, so
+  no derived `Debug` can print it.
+- **The coordinator consumes the route** and publishes `AppliedChain`/`ChainSnapshot`; `epoch` is
+  incremented when the Primary slot that carries `chain-in` is (re)started (`CD-09`), and an applied
+  chain is cleared when the Primary exits (`S-G`).
+- **The control seam.** `AppService::set_chain` toggles intent through the existing `apply` path
+  (`CD-16`) with the enable pre-flight, and `toggle_aux` refuses a **new** AUX while intent is on but
+  no chain is applied (`CD-12`, `R2`). `neko_control::chain` is the pure policy over
+  `chain_support`.
+- New tests: `crates/neko-runtime/tests/chain_golden.rs`, the `neko_control::chain` pre-flight unit
+  tests, and the domain/wire unit tests for the session, the route and the snapshot.
+- Deferred to a later iteration: the `WGx` sidecar hop (`CD-04`), the sidecar spec-hash key
+  (`CD-24`), `measured_via_chain` with migration `0019` (`CD-14`), and the API/TUI surface (PR B).
+
+## Unreleased — iteration 44
+
+### Fixes
+
+- **A WARP sidecar whose specification changed is stopped, not abandoned.** `up_spec` removed the
+  record of a live process when the spec no longer matched and let `RunningWarp`'s `Drop` run — which
+  deliberately does not kill a child. The abandoned sidecar kept running and kept its port, and the
+  sweep could not find it again because the drop removes the pid file with the rest. It now goes
+  through the ordinary stop path, so a changed secret, decoy or endpoint replaces the process instead
+  of leaking one.
+
+### Chain gates (chain handbook §3.1) — run on the pinned engines
+
+- **S-CFG, S1, S3 and S5 passed** against `sing-box 1.14.3` and `Xray 26.3.27`, each with a control
+  that shows the run was not vacuous: S-CFG's decoder rejects a misspelled key, S1 checks both
+  configs (key present and key removed), S3 checks the plain sidecar before the merged one, and S5's
+  control leg proves the credentials and the route rule work before its subject leg shows the
+  request fails. Results and the halves that remain `not-run` are in
+  `docs/architecture/chain-spike-results-v1.md`.
+- `tests/chain_live.rs` is the harness, and `just chain-spikes` / `just chain-check` run it. Both
+  fail loudly when a pinned binary is missing rather than skipping the gate.
+
+### Chain groundwork (no user-visible chain mode yet)
+
+- `ErrorCode::ChainRequiresPrimary` and its `409 Conflict` mapping: the fail-closed refusal for an
+  AUX or a measurement that needs an applied chain (`ADR-0130`). Nothing produces it yet.
+- The chain session password is a secret by name, not by length: the redactor treats `password` and
+  `pass` as secret keys, and `verify-static.py` refuses a `tracing` call that names a password
+  (`ADR-0129`).
+- `CHAIN_PORT_FIRST` / `CHAIN_PORT_LAST` (`20000…32767`) and `is_chain_port`, the one predicate that
+  keeps `chain-in` out of the installation's AUX block (`ADR-0129`).
+- `chain_hop_xray`, the Xray spelling of the hop, so a `chain-in` can serve both kinds of AUX.
+- **One private-file helper instead of five.** `neko_platform::fs_private::{write_private,
+  set_private_dir}` replaces the three `0600` writers and the three `0700` directory helpers that had
+  grown in `warp/account.rs`, `warp/engine.rs`, `tester.rs` and `xray/mod.rs` (`CD-21`). The
+  consolidation is not cosmetic: the `tester.rs` copy wrote the file first and set the mode
+  afterwards, which is the window between "created" and "chmod" that the other copies were written to
+  avoid. The shared helper sets the mode as part of the creation **and** re-applies it, so a file
+  left behind by an older version with wider permissions is corrected too.
+- `verify-static.py` gains two more chain invariants: the chain builders never write
+  `domain_resolver` (`ADR-0131`), and no `tracing` call names a password. Both were shown to fail
+  when a violation is planted.
+
+### Not yet done
+
+- **PR A and PR B are not implemented.** The chain session, the pre-flight in `neko-control`, the
+  `chain-in`/`chain-hop` wiring in the compiler, the port reservation, migration `0019` and the
+  whole TUI and API surface remain. The pieces above are groundwork: nothing calls them yet.
+- The live halves of `S1` (zero `udp/53` queries) and `S3` (a curl through a real WGx AUX), and the
+  gates that need a live peer or a lossy link (`S4`, `S8`, `S-R12`, `S6`, `S10`), are `not-run`.
+- Why a WGx connect can take more than ten seconds before the TUN password prompt is not fixed: the
+  sidecar's bring-up runs before the apply that asks for the password. A fix changes the order of
+  authorisation and needs its own decision.
+
+## Unreleased — iteration 43
+
+### Fixes (chain handbook P0, release 0.2.0)
+
+- **A WARP sidecar that exits while the plan uses it is restarted within seconds.** Before this, the
+  process was checked only on the next connect, so a sidecar that died after hours of use left its
+  node's traffic dead while the plan still showed as applied, and only restarting the application
+  helped. An application supervisor now asks the WARP actor every two seconds which sidecars of the
+  applied plan have exited and re-applies the plan once, with a 15-second cooldown per node
+  (`ADR-0134`). It does not revive a runtime that has already failed.
+- **Connecting a Primary no longer drops an AUX channel when the plan has no Primary** (`P0.1`). The
+  old Primary was removed by position, so an AUX-only plan lost its first AUX. It is now removed by
+  its role.
+- **A WARP sidecar is reused only for the spec it was started from** (`P0.3`, `ADR-0128`). A changed
+  secret, decoy or endpoint restarts the process. The port still does not take part in the identity.
+- **The TUN bridge port no longer collides with an AUX channel** (`P0.2`, `ADR-0132`). For a block
+  base in `2193…2208` the bridge moves to the first port above the block. Every other base keeps
+  `2208`, so an ordinary configuration does not change.
+
+### Chain groundwork (no user-visible chain mode yet)
+
+- `ChainSupport`: one table that decides which AUX protocols may run through a chain, derived from the
+  backend each node already requires (`ADR-0127`). Mu and Xray-required nodes are refused, Hysteria2
+  and TUIC are warned, everything else is allowed.
+- Pure builders for the chain's configuration fragments (`chain-in`, `chain-hop`, the removal of
+  `domain_resolver`, and the `dialerProxy` merge that keeps the WireGuard `finalmask`).
+- `verify-static.py` checks that the literal `2208` appears only in the port module and that the chain
+  policy is defined once.
+
+### Not yet done
+
+- The chain session, its pre-flight, the API route and the TUI are not implemented. The live spikes
+  `S-CFG`, `S1`, `S3`, `S5` have not been run (`docs/architecture/chain-spike-results-v1.md`).
+- Why a WGx connect can take more than ten seconds before the TUN password prompt is not fixed: the
+  sidecar's bring-up runs before the apply that asks for the password. A fix changes the order of
+  authorisation and needs its own decision.
+
 ## Unreleased — iteration 42
 
 - **A WARP node's sidecar is kept warm, and its last working variant is remembered** (task 1's cheap

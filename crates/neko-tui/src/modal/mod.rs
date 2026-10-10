@@ -301,6 +301,17 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             // What the probe has to say about itself, which is the part the rows cannot express.
             let router_note = router_note(state);
             let exit_block = format!("{exit_block}{router_note}");
+            // The chain map (`§7.4`), when there is a chain. Built from the snapshot's own
+            // `ChainSnapshot.members` rather than from the live flow list below it: the map describes
+            // the **plan**, so a member whose sockets happen to be idle right now is still a member,
+            // and one that is configured but not yet dialled must not vanish from its own map. The
+            // name is the one the catalogue prints, so a row here and a row in the table agree.
+            let chain_block = crate::chain_view::ChainMap::of(&state.runtime, &|id| {
+                state.catalog.row(id).map(|row| row.name.to_string())
+            })
+            .map_or(String::new(), |map| {
+                format!("\nChain map:\n{}\n", map.lines().join("\n"))
+            });
             let live = flows.iter().take(80).map(|flow| {
                 let target = flow.host.as_deref().or(flow.destination.as_deref()).unwrap_or("-");
                 let process = flow.process.as_deref().map_or(String::new(), |value| format!(" · {value}"));
@@ -309,8 +320,8 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             }).collect::<Vec<_>>().join("\n");
             let error_line = error.as_deref().map_or(String::new(), |value| format!("\nController: {value}\n"));
             let body = format!(
-                "{lan_line}\n\nRuntime slots / AUX channels:\n{}{}\n{}\nLive sing-box flows (refresh 1s):\n{}\n\nr refresh · Esc close",
-                if slots.is_empty() { "(none)" } else { &slots }, exit_block, error_line, if live.is_empty() { "(none)" } else { &live }
+                "{lan_line}\n\nRuntime slots / AUX channels:\n{}{}{}\n{}\nLive sing-box flows (refresh 1s):\n{}\n\nr refresh · Esc close",
+                if slots.is_empty() { "(none)" } else { &slots }, exit_block, chain_block, error_line, if live.is_empty() { "(none)" } else { &live }
             );
             frame.render_widget(Paragraph::new(body).block(block.title(" Active connections / live flows ")).wrap(Wrap { trim: false }), area);
         }
@@ -464,6 +475,37 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             Paragraph::new(body.as_str())
                 .block(block.title(" Reset the whole runtime "))
                 .wrap(Wrap { trim: false }),
+            area,
+        ),
+        // The chain confirmation (handbook §7.5 M-1…M-3). The body was composed when the key was
+        // pressed, from the snapshot the press was made against, and it is printed verbatim: this arm
+        // decides nothing about chain, which is what `R8` asks of the interface. The title carries the
+        // verb because the same key means enable in one state and disable in the other, and a modal
+        // whose title did not say which would leave the user to infer it from the body's tense.
+        ModalState::Chain(prompt) => frame.render_widget(
+            Paragraph::new(format!(
+                "{}\n\nEnter / Ctrl+S  {}\nEsc             cancel",
+                prompt.body,
+                if prompt.enable { "enable" } else { "disable" }
+            ))
+            .block(block.title(prompt.title))
+            .wrap(Wrap { trim: false }),
+            area,
+        ),
+        // The six intercepts (`§7.5` M-4…M-10). The last line is the one thing a value-level test
+        // cannot see: which of the two shapes this modal is. A confirmation names the verb `Enter`
+        // will perform; a refusal has no verb, because the daemon already refused and a button that
+        // looked like a retry would promise something the interface cannot do.
+        ModalState::ChainIntercept(intercept) => frame.render_widget(
+            Paragraph::new(match intercept.confirm_label() {
+                Some(verb) => format!(
+                    "{}\n\nEnter / Ctrl+S  {verb}\nEsc             cancel",
+                    intercept.body()
+                ),
+                None => format!("{}\n\nEnter / Esc  close", intercept.body()),
+            })
+            .block(block.title(intercept.title()))
+            .wrap(Wrap { trim: false }),
             area,
         ),
         ModalState::DnsEnableConfirm => frame.render_widget(
@@ -770,6 +812,7 @@ mod tests {
             sort_order: 0,
             search_key: Arc::from("key"),
             update_rev: 1,
+            measured_via_chain: false,
         }
     }
 
@@ -1318,5 +1361,347 @@ mod tests {
         assert!(rows[0].starts_with('>'), "{}", rows[0]);
         assert!(rows[0].contains("1. Zapret"), "{}", rows[0]);
         assert!(!rows[0].contains('*'), "{}", rows[0]);
+    }
+}
+
+/// The chain confirmation's render arm (handbook §7.5 M-1…M-3), asserted on a rendered buffer.
+///
+/// The view-model's own tests pin what a prompt *says*; this pins that the modal **draws** it — the
+/// title, the body, and the verb the confirm key will perform. That verb is the one thing a
+/// value-level test cannot see, and it is the only place the interface tells the user which way the
+/// key is about to go: the same key enables in one state and disables in the other.
+#[cfg(test)]
+mod chain_modal_render_tests {
+    use super::render;
+    use crate::state::{ModalState, test_state};
+    use ratatui::{Terminal, backend::TestBackend};
+
+    const WIDTH: u16 = 120;
+    const HEIGHT: u16 = 40;
+
+    fn drawn(prompt: crate::chain_view::ChainPrompt) -> String {
+        let mut state = test_state();
+        state.modal = Some(ModalState::Chain(prompt));
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).expect("a test terminal");
+        terminal
+            .draw(|frame| render(frame, &state))
+            .expect("draw the modal");
+        let buffer = terminal.backend().buffer();
+        (0..HEIGHT)
+            .map(|y| {
+                (0..WIDTH)
+                    .filter_map(|x| buffer.cell((x, y)).map(|cell| cell.symbol().to_owned()))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// An enable prompt draws its title, its body and the word `enable`.
+    #[test]
+    fn the_enable_prompt_draws_its_title_body_and_verb() {
+        let mut state = test_state();
+        state.runtime.chain.intent = true;
+        let screen = drawn(crate::chain_view::ChainPrompt::for_press(
+            &state.runtime,
+            &|_id: neko_domain::ServerId| None,
+        ));
+        // `intent` on with no plan is the plan case, so this is M-1's text.
+        assert!(screen.contains("Enable chain mode?"), "{screen}");
+        assert!(screen.contains("turns on as a plan"), "{screen}");
+        assert!(screen.contains("enable"), "{screen}");
+        assert!(
+            !screen.contains("disable"),
+            "M-1 is not a disable: {screen}"
+        );
+    }
+
+    /// The disable prompt draws the other title and the other verb, so the two directions cannot be
+    /// confused by a user who only reads the last line.
+    #[test]
+    fn the_disable_prompt_draws_the_other_verb() {
+        let mut state = test_state();
+        state.runtime.chain = neko_domain::ChainSnapshot {
+            intent: true,
+            applied: true,
+            primary: Some(neko_domain::ServerId::new()),
+            members: Vec::new(),
+        };
+        let screen = drawn(crate::chain_view::ChainPrompt::for_press(
+            &state.runtime,
+            &|_id: neko_domain::ServerId| None,
+        ));
+        assert!(screen.contains("Disable chain mode?"), "{screen}");
+        assert!(screen.contains("keeps working as usual"), "{screen}");
+        assert!(screen.contains("disable"), "{screen}");
+    }
+}
+
+/// The `m` window's chain map (handbook §7.4), asserted on a rendered buffer.
+///
+/// The map is drawn inside the connections window rather than in a window of its own, so the thing to
+/// pin is that the block appears **there**, beside the flows, when a chain is applied — and that it
+/// does not appear at all when there is none.
+#[cfg(test)]
+mod chain_map_render_tests {
+    use super::render;
+    use crate::state::{ModalState, ServerSort, UiState, test_state};
+    use neko_domain::{AppliedConnection, ChainSnapshot, GroupId, ServerId};
+    use ratatui::{Terminal, backend::TestBackend};
+
+    const WIDTH: u16 = 140;
+    const HEIGHT: u16 = 44;
+
+    /// A state whose catalogue resolves names, which is what the map needs.
+    ///
+    /// `UiCatalog::row` reads the id index, and only `replace` builds it — the other fixture in this
+    /// file assigns `summaries` directly, so a test built on it would silently render
+    /// `an unnamed server`. The names are distinct so the route line is checkable.
+    fn state_with_chain(chain: Option<ChainSnapshot>) -> UiState {
+        use std::sync::Arc;
+        let group = GroupId::new();
+        let primary = ServerId::new();
+        let aux = ServerId::new();
+        let row = |id: ServerId, name: &str| neko_domain::ServerSummary {
+            id,
+            group_id: group,
+            protocol: neko_domain::ProtocolKind::Vless,
+            required_backend: neko_domain::RequiredBackend::SingBox,
+            address: Arc::from("edge.example.com"),
+            port: 443,
+            name: Arc::from(name),
+            geo_country_code: None,
+            geo_city: None,
+            test_status: neko_domain::TestStatus::Unknown,
+            latency_ms: None,
+            speed_down_mbps: None,
+            speed_up_mbps: None,
+            traffic_up_total: 0,
+            traffic_down_total: 0,
+            sort_order: 0,
+            search_key: Arc::from("key"),
+            update_rev: 1,
+            measured_via_chain: false,
+        };
+        let mut state = test_state();
+        state.catalog.replace(
+            1,
+            vec![row(primary, "Tokyo"), row(aux, "Oslo")],
+            ServerSort::Original,
+            None,
+        );
+        state.runtime.applied.connections = vec![
+            AppliedConnection {
+                server_id: primary,
+                socks_addr: "127.0.0.1:2080".parse().expect("a literal address"),
+                primary: true,
+                share_lan: false,
+            },
+            AppliedConnection {
+                server_id: aux,
+                socks_addr: "127.0.0.1:2081".parse().expect("a literal address"),
+                primary: false,
+                share_lan: false,
+            },
+        ];
+        state.runtime.chain = chain.unwrap_or_else(|| ChainSnapshot {
+            intent: true,
+            applied: true,
+            primary: Some(primary),
+            members: vec![aux],
+        });
+        state
+    }
+
+    fn drawn(state: &UiState) -> String {
+        let mut state = state.clone();
+        state.modal = Some(ModalState::Connections {
+            flows: Vec::new(),
+            error: None,
+        });
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).expect("a test terminal");
+        terminal
+            .draw(|frame| render(frame, &state))
+            .expect("draw the connections window");
+        let buffer = terminal.backend().buffer();
+        (0..HEIGHT)
+            .map(|y| {
+                (0..WIDTH)
+                    .filter_map(|x| buffer.cell((x, y)).map(|cell| cell.symbol().to_owned()))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// An applied chain draws its routes and the address disclosure (`R-18`).
+    #[test]
+    fn an_applied_chain_draws_its_routes_and_the_disclosure() {
+        let screen = drawn(&state_with_chain(None));
+        assert!(screen.contains("Chain map:"), "{screen}");
+        assert!(screen.contains("Chain: active"), "{screen}");
+        assert!(
+            screen.contains("\"Tokyo\" → \"Oslo\" → destination"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("The remote server sees the primary's IP, not yours."),
+            "{screen}"
+        );
+    }
+
+    /// No chain, no map: the window must not show an empty box claiming a mode the user has not
+    /// asked for (`ADR-0037`).
+    #[test]
+    fn no_chain_draws_no_map() {
+        let screen = drawn(&state_with_chain(Some(ChainSnapshot::default())));
+        assert!(!screen.contains("Chain map:"), "{screen}");
+        assert!(!screen.contains("Chain:"), "{screen}");
+    }
+
+    /// A plan with no Primary yet says so, and does not draw a route it does not have.
+    #[test]
+    fn a_waiting_chain_says_so() {
+        let screen = drawn(&state_with_chain(Some(ChainSnapshot {
+            intent: true,
+            ..ChainSnapshot::default()
+        })));
+        assert!(screen.contains("Chain: waiting for a primary"), "{screen}");
+        assert!(!screen.contains("destination"), "{screen}");
+    }
+}
+
+/// The chain intercepts' render arm (handbook §7.5 M-4…M-10), asserted on a rendered buffer.
+///
+/// The view-model's own tests pin what an intercept *says*; this pins that the modal **draws** it,
+/// and — the part no value-level test can see — that the two shapes are drawn differently. A
+/// confirmation names the verb `Enter` will perform; a refusal offers no verb at all, because a button
+/// that looked like a retry would promise something the interface cannot do.
+#[cfg(test)]
+mod chain_intercept_render_tests {
+    use super::render;
+    use crate::chain_view::ChainIntercept;
+    use crate::state::{ModalState, test_state};
+    use ratatui::{Terminal, backend::TestBackend};
+
+    const WIDTH: u16 = 120;
+    const HEIGHT: u16 = 40;
+
+    fn drawn(intercept: ChainIntercept) -> String {
+        let mut state = test_state();
+        state.modal = Some(ModalState::ChainIntercept(intercept));
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).expect("a test terminal");
+        terminal
+            .draw(|frame| render(frame, &state))
+            .expect("draw the modal");
+        let buffer = terminal.backend().buffer();
+        (0..HEIGHT)
+            .map(|y| {
+                (0..WIDTH)
+                    .filter_map(|x| buffer.cell((x, y)).map(|cell| cell.symbol().to_owned()))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// M-4 draws both names and the verb its confirmation performs.
+    #[test]
+    fn the_switch_prompt_draws_both_names_and_its_verb() {
+        let screen = drawn(ChainIntercept::SwitchPrimary {
+            id: neko_domain::ServerId::new(),
+            from: "Tokyo".to_owned(),
+            to: "Oslo".to_owned(),
+            quic_over_quic: false,
+        });
+        assert!(screen.contains("Switch the primary?"), "{screen}");
+        assert!(screen.contains("\"Tokyo\""), "{screen}");
+        assert!(screen.contains("\"Oslo\""), "{screen}");
+        assert!(screen.contains("switch"), "{screen}");
+    }
+
+    /// M-5 and M-7 are refusals: they draw no verb and offer no confirmation, only the way out. The
+    /// distinction is the `R8` split made visible.
+    #[test]
+    fn the_refusals_draw_no_verb() {
+        let needs_primary = drawn(ChainIntercept::AuxNeedsPrimary);
+        assert!(
+            needs_primary.contains("Connect a primary first"),
+            "{needs_primary}"
+        );
+        assert!(needs_primary.contains("close"), "{needs_primary}");
+        assert!(!needs_primary.contains("Ctrl+S"), "{needs_primary}");
+
+        let unsupported = drawn(ChainIntercept::Unsupported {
+            reason: "this node cannot run through a chain".to_owned(),
+        });
+        assert!(
+            unsupported.contains("This node cannot go through a chain"),
+            "{unsupported}"
+        );
+        assert!(
+            unsupported.contains("this node cannot run through a chain"),
+            "the daemon's own sentence is drawn: {unsupported}"
+        );
+        assert!(!unsupported.contains("Ctrl+S"), "{unsupported}");
+    }
+
+    /// M-6 and M-10 are warnings: each draws its verb, and M-6 says plainly that zapret bypasses the
+    /// chain, which is the fact the user has to have before the tier comes up.
+    #[test]
+    fn the_warnings_draw_their_verbs() {
+        let zapret = drawn(ChainIntercept::ZapretBypasses);
+        assert!(zapret.contains("Zapret runs directly"), "{zapret}");
+        assert!(zapret.contains("bypassing the chain"), "{zapret}");
+        assert!(zapret.contains("connect directly"), "{zapret}");
+
+        let quic = drawn(ChainIntercept::QuicInChain {
+            id: neko_domain::ServerId::new(),
+            port: Some(2081),
+        });
+        assert!(quic.contains("QUIC through a chain"), "{quic}");
+        assert!(quic.contains("Connect it anyway?"), "{quic}");
+        assert!(quic.contains("connect"), "{quic}");
+    }
+
+    /// M-8 draws the row it will disconnect and the verb its confirmation performs — and the delete
+    /// route draws the other title and the other verb, so the two acts cannot be confused by a user
+    /// who only reads the last line.
+    #[test]
+    fn the_disconnect_prompt_draws_the_row_and_its_verb() {
+        let screen = drawn(ChainIntercept::DisconnectPrimary {
+            id: neko_domain::ServerId::new(),
+            name: "Tokyo".to_owned(),
+            and_delete: false,
+        });
+        assert!(screen.contains("Disconnect the primary?"), "{screen}");
+        assert!(screen.contains("\"Tokyo\""), "{screen}");
+        assert!(screen.contains("disconnect"), "{screen}");
+        assert!(!screen.contains("Delete"), "M-8 is not a delete: {screen}");
+
+        let screen = drawn(ChainIntercept::DisconnectPrimary {
+            id: neko_domain::ServerId::new(),
+            name: "Tokyo".to_owned(),
+            and_delete: true,
+        });
+        assert!(screen.contains("Delete the primary?"), "{screen}");
+        assert!(screen.contains("delete"), "{screen}");
+    }
+
+    /// M-9 is a refusal, so it draws the daemon's sentence and **no** verb: a button that looked like
+    /// a retry would promise a connect the daemon has just refused. The same shape M-5 and M-7 have.
+    #[test]
+    fn m9_draws_the_daemons_sentence_and_no_verb() {
+        let reason = "A chain of one server gives no benefit.";
+        let screen = drawn(ChainIntercept::AuxIsPrimary {
+            reason: reason.to_owned(),
+        });
+        assert!(screen.contains("This server is the primary"), "{screen}");
+        assert!(
+            screen.contains(reason),
+            "the daemon's sentence is drawn: {screen}"
+        );
+        assert!(screen.contains("close"), "{screen}");
+        assert!(!screen.contains("Ctrl+S"), "{screen}");
     }
 }

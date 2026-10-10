@@ -1,14 +1,14 @@
 use crate::{
     auth::require_local_auth,
     wire::{
-        ApplyImport, AuxAction, BulkGroupAction, BulkResult, CreateGroup, DNS_DISABLE_PATH,
-        DNS_DOCTOR_PATH, DNS_ENABLE_PATH, DeleteGroup, GroupUris, PreviewImport, ProfileAction,
-        ProfileDraft, RenameGroup, ReorderAction, ReorderGroups, ReplaceRules, ServerAction,
-        SetGroup, StartTest, SystemProxyAction, TestModeWire, TestScopeWire, UpdateGroup,
-        UpdateServerText, ZAPRET_ARM_PATH, ZAPRET_CATALOG_PATH, ZAPRET_DISABLE_PATH,
-        ZAPRET_ENABLE_PATH, ZAPRET_ENGINE_PATH, ZAPRET_EXIT_DOWN_PATH, ZAPRET_EXIT_LAN_PATH,
-        ZAPRET_EXIT_PATH, ZAPRET_TEST_PATH, ZapretEnable, ZapretExitDown, ZapretExitLan,
-        ZapretTestRequest,
+        ApplyImport, AuxAction, BulkGroupAction, BulkResult, CHAIN_PATH, ChainAction, CreateGroup,
+        DISCONNECT_PATH, DNS_DISABLE_PATH, DNS_DOCTOR_PATH, DNS_ENABLE_PATH, DeleteGroup,
+        GroupUris, PreviewImport, ProfileAction, ProfileDraft, RenameGroup, ReorderAction,
+        ReorderGroups, ReplaceRules, ServerAction, SetGroup, StartTest, SystemProxyAction,
+        TestModeWire, TestScopeWire, UpdateGroup, UpdateServerText, ZAPRET_ARM_PATH,
+        ZAPRET_CATALOG_PATH, ZAPRET_DISABLE_PATH, ZAPRET_ENABLE_PATH, ZAPRET_ENGINE_PATH,
+        ZAPRET_EXIT_DOWN_PATH, ZAPRET_EXIT_LAN_PATH, ZAPRET_EXIT_PATH, ZAPRET_TEST_PATH,
+        ZapretEnable, ZapretExitDown, ZapretExitLan, ZapretTestRequest,
     },
 };
 // The WARP wire names, imported separately from the tree above because an attribute on a nested
@@ -131,6 +131,8 @@ impl ApiServer {
             .route("/v1/runtime/lan", post(toggle_lan))
             .route("/v1/runtime/tun", post(toggle_tun))
             .route("/v1/runtime/stop", post(stop_runtime))
+            .route(CHAIN_PATH, post(set_chain))
+            .route(DISCONNECT_PATH, post(disconnect_primary))
             .route("/v1/runtime/flows", get(runtime_flows))
             .route("/v1/system-proxy", post(system_proxy))
             // The resolver. The state is read through `StatusSnapshot`, so what is here is the two
@@ -504,6 +506,33 @@ async fn toggle_tun(
 ) -> Result<Json<neko_domain::RuntimeSnapshot>, ApiErr> {
     Ok(Json(s.app.toggle_tun().await?))
 }
+
+/// Turn chain intent on or off (handbook §4.2, `CD-01`, `CD-16`).
+///
+/// The body is a statement of intent rather than a toggle, and it may carry an `expected_generation`
+/// (`§8.3`). The handler adds nothing to that: the pre-flight, the port reservation, the session and
+/// the `StaleRevision` refusal are all the service's, because a remote client and the TUI have to get
+/// the same answers and `CD-19` puts the invariants in the daemon.
+async fn set_chain(
+    State(s): State<ApiState>,
+    Json(v): Json<ChainAction>,
+) -> Result<Json<neko_domain::RuntimeSnapshot>, ApiErr> {
+    Ok(Json(
+        s.app.set_chain(v.enabled, v.expected_generation).await?,
+    ))
+}
+
+/// Drop the Primary role and keep everything else (handbook §7.3 `OFF` п.1, §7.5 M-8).
+///
+/// No body, and that is the design rather than a shortcut: the row acted on is whichever one holds
+/// the role, so a body naming a server would be a second source of truth for the same fact — and the
+/// wrong one to trust, since the caller cannot see the role the way the daemon can. The answer is the
+/// new snapshot, the same shape `/v1/runtime/stop` and `/v1/runtime/tun` return.
+async fn disconnect_primary(
+    State(s): State<ApiState>,
+) -> Result<Json<neko_domain::RuntimeSnapshot>, ApiErr> {
+    Ok(Json(s.app.disconnect_primary().await?))
+}
 async fn system_proxy(
     State(s): State<ApiState>,
     Json(v): Json<SystemProxyAction>,
@@ -874,12 +903,24 @@ impl IntoResponse for ApiErr {
             | ErrorCode::RuntimeConflict
             | ErrorCode::RuntimeBusy
             | ErrorCode::PortBusy
+            // `CD-12`: the request is well formed and the runtime is in a state that cannot serve
+            // it — chain mode is on and no chain is applied. A conflict with the current state, not
+            // a malformed request and not a server fault, so it is not the `_` arm's 500.
+            | ErrorCode::ChainRequiresPrimary
+            // `§7.5` M-9: the request is well formed and the runtime is in a state that cannot serve
+            // it — the server named already holds the Primary role. A conflict with the current state,
+            // the same shape as the two above.
+            | ErrorCode::AuxMatchesPrimary
             | ErrorCode::TestBusy => StatusCode::CONFLICT,
             ErrorCode::ImportExpired => StatusCode::GONE,
             ErrorCode::UnsupportedProtocol
             | ErrorCode::UnsupportedEnvironment
             | ErrorCode::SingBoxIncompatible
             | ErrorCode::SingBoxCheckFailed
+            // `§4.5`, `§8.1` `ConnectAux`: the request is well formed and the node is a real node, but
+            // it cannot be put behind a chain. The same class as the ordinary protocol refusal beside
+            // it — the request is understood and cannot be served — so the same status.
+            | ErrorCode::ChainUnsupportedProtocol
             | ErrorCode::ZapretIncompatibleField => StatusCode::UNPROCESSABLE_ENTITY,
             ErrorCode::Timeout => StatusCode::REQUEST_TIMEOUT,
             _ => StatusCode::INTERNAL_SERVER_ERROR,

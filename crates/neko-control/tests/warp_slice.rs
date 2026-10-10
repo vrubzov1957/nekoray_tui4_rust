@@ -374,6 +374,7 @@ async fn a_node_whose_engine_is_missing_is_refused_by_name() {
         .up_spec(
             "node-1",
             neko_runtime::warp::WarpSecrets::Masque(fixture_account()),
+            None,
         )
         .await
         .expect_err("no usque, no sidecar");

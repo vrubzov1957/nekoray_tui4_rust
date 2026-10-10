@@ -240,6 +240,7 @@ enum DbMsg {
         server_id: ServerId,
         status: TestStatus,
         latency_ms: Option<u32>,
+        measured_via_chain: Option<bool>,
         reply: Reply<u64>,
     },
     PatchSpeed {
@@ -250,6 +251,7 @@ enum DbMsg {
         up_mbps: Option<f32>,
         geo_country_code: Option<String>,
         geo_city: Option<String>,
+        measured_via_chain: Option<bool>,
         reply: Reply<u64>,
     },
     AddTraffic {
@@ -927,12 +929,14 @@ impl DbHandle {
         server_id: ServerId,
         status: TestStatus,
         latency_ms: Option<u32>,
+        measured_via_chain: Option<bool>,
     ) -> Result<u64, PublicError> {
         let (tx, rx) = oneshot::channel();
         self.send(DbMsg::PatchLatency {
             server_id,
             status,
             latency_ms,
+            measured_via_chain,
             reply: tx,
         })
         .await?;
@@ -948,6 +952,7 @@ impl DbHandle {
         up_mbps: Option<f32>,
         geo_country_code: Option<String>,
         geo_city: Option<String>,
+        measured_via_chain: Option<bool>,
     ) -> Result<u64, PublicError> {
         let (tx, rx) = oneshot::channel();
         self.send(DbMsg::PatchSpeed {
@@ -958,6 +963,7 @@ impl DbHandle {
             up_mbps,
             geo_country_code,
             geo_city,
+            measured_via_chain,
             reply: tx,
         })
         .await?;
@@ -1528,8 +1534,12 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
             server_id,
             status,
             latency_ms,
+            measured_via_chain,
             reply,
-        } => send_reply(reply, patch_latency(conn, server_id, status, latency_ms)),
+        } => send_reply(
+            reply,
+            patch_latency(conn, server_id, status, latency_ms, measured_via_chain),
+        ),
         DbMsg::PatchSpeed {
             server_id,
             status,
@@ -1538,6 +1548,7 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
             up_mbps,
             geo_country_code,
             geo_city,
+            measured_via_chain,
             reply,
         } => send_reply(
             reply,
@@ -1550,6 +1561,7 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
                 up_mbps,
                 geo_country_code,
                 geo_city,
+                measured_via_chain,
             ),
         ),
         DbMsg::AddTraffic {
@@ -2262,10 +2274,11 @@ fn row_summary(row: &Row<'_>) -> rusqlite::Result<ServerSummary> {
         sort_order: row.get(15)?,
         search_key: row.get::<_, String>(16)?.into(),
         update_rev: u64::try_from(row.get::<_, i64>(17)?).unwrap_or_default(),
+        measured_via_chain: row.get::<_, i64>(18)? != 0,
     })
 }
 
-const SUMMARY_COLUMNS: &str = "id,group_id,protocol,port,runtime_backend,address,name,geo_country_code,geo_city,test_status,latency_ms,speed_down_mbps,speed_up_mbps,traffic_up_total,traffic_down_total,sort_order,search_key,update_rev";
+const SUMMARY_COLUMNS: &str = "id,group_id,protocol,port,runtime_backend,address,name,geo_country_code,geo_city,test_status,latency_ms,speed_down_mbps,speed_up_mbps,traffic_up_total,traffic_down_total,sort_order,search_key,update_rev,measured_via_chain";
 
 fn list_summaries(
     conn: &Connection,
@@ -2292,13 +2305,15 @@ fn get_server(conn: &Connection, server_id: ServerId) -> Result<Option<StoredSer
     );
     conn.query_row(&sql, [server_id.to_string()], |row| {
         let summary = row_summary(row)?;
-        let spec_json: String = row.get(18)?;
+        // `SUMMARY_COLUMNS` now ends at `measured_via_chain` (index 18), so the spec and the four
+        // trailing columns start one past where they used to.
+        let spec_json: String = row.get(19)?;
         let spec: ServerSpec = serde_json::from_str(&spec_json).map_err(|err| {
-            rusqlite::Error::FromSqlConversionFailure(18, Type::Text, Box::new(err))
+            rusqlite::Error::FromSqlConversionFailure(19, Type::Text, Box::new(err))
         })?;
-        let canonical_uri: Option<String> = row.get(19)?;
-        let dedupe_key: String = row.get(20)?;
-        let meta: Option<String> = row.get(21)?;
+        let canonical_uri: Option<String> = row.get(20)?;
+        let dedupe_key: String = row.get(21)?;
+        let meta: Option<String> = row.get(22)?;
         let compatibility = meta
             .as_deref()
             .and_then(read_compatibility)
@@ -3521,8 +3536,13 @@ fn patch_latency(
     server_id: ServerId,
     status: TestStatus,
     latency_ms: Option<u32>,
+    measured_via_chain: Option<bool>,
 ) -> Result<u64, PublicError> {
-    let changed = conn.execute("UPDATE servers SET test_status=?1,latency_ms=?2,last_test_at=?3,update_rev=update_rev+1,updated_at=?3 WHERE id=?4", params![test_status_to_db(status),latency_ms.map(i64::from),now_ms(),server_id.to_string()]).map_err(db_error)?;
+    // `measured_via_chain` is tri-state on purpose (`ADR-0133`, `neko-domain::ServerPatch`): `NULL`
+    // means this write is not a measurement — a `Running` status, or a cancelled probe restoring the
+    // previous verdict — and must not erase the mark a real measurement left. The same `CASE WHEN ?
+    // IS NULL` shape `patch_speed` already uses for `latency_ms`.
+    let changed = conn.execute("UPDATE servers SET test_status=?1,latency_ms=?2,last_test_at=?3,update_rev=update_rev+1,updated_at=?3,measured_via_chain=CASE WHEN ?5 IS NULL THEN measured_via_chain ELSE ?5 END WHERE id=?4", params![test_status_to_db(status),latency_ms.map(i64::from),now_ms(),server_id.to_string(),measured_via_chain.map(i64::from)]).map_err(db_error)?;
     if changed == 0 {
         return Err(PublicError::new(ErrorCode::NotFound, "server not found"));
     }
@@ -3545,14 +3565,17 @@ fn patch_speed(
     up_mbps: Option<f32>,
     geo_country_code: Option<String>,
     geo_city: Option<String>,
+    measured_via_chain: Option<bool>,
 ) -> Result<u64, PublicError> {
     // Speed is the current availability verdict and therefore always replaces test_status and
     // speed metrics. Latency is best-effort metadata: a speed test that cannot measure it must
     // not erase a prior latency value. GeoIP is even more conservative: only a successful lookup
     // supplies geo_country_code; failures pass None and preserve both existing geo fields.
+    // `measured_via_chain` follows the same rule as latency: `None` is not a measurement, so it
+    // preserves the mark rather than clearing it (`ADR-0133`).
     let changed = conn
         .execute(
-            "UPDATE servers SET test_status=?1,latency_ms=CASE WHEN ?2 IS NULL THEN latency_ms ELSE ?2 END,speed_down_mbps=?3,speed_up_mbps=?4,geo_country_code=CASE WHEN ?5 IS NULL THEN geo_country_code ELSE ?5 END,geo_city=CASE WHEN ?5 IS NULL THEN geo_city ELSE ?6 END,last_test_at=?7,update_rev=update_rev+1,updated_at=?7 WHERE id=?8",
+            "UPDATE servers SET test_status=?1,latency_ms=CASE WHEN ?2 IS NULL THEN latency_ms ELSE ?2 END,speed_down_mbps=?3,speed_up_mbps=?4,geo_country_code=CASE WHEN ?5 IS NULL THEN geo_country_code ELSE ?5 END,geo_city=CASE WHEN ?5 IS NULL THEN geo_city ELSE ?6 END,last_test_at=?7,update_rev=update_rev+1,updated_at=?7,measured_via_chain=CASE WHEN ?9 IS NULL THEN measured_via_chain ELSE ?9 END WHERE id=?8",
             params![
                 test_status_to_db(status),
                 latency_ms.map(i64::from),
@@ -3561,7 +3584,8 @@ fn patch_speed(
                 geo_country_code,
                 geo_city,
                 now_ms(),
-                server_id.to_string()
+                server_id.to_string(),
+                measured_via_chain.map(i64::from)
             ],
         )
         .map_err(db_error)?;
@@ -4454,7 +4478,7 @@ mod tests {
 
         let (_, rows) = db.list_summaries(first.group_id).await.expect("summaries");
         let first_server = rows.first().expect("first imported server").clone();
-        db.patch_latency(first_server.id, TestStatus::Available, Some(42))
+        db.patch_latency(first_server.id, TestStatus::Available, Some(42), None)
             .await
             .expect("patch latency before re-import");
         let mut reimported = test_stored_server(default_group.id, 1080);
@@ -4753,6 +4777,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("failed speed verdict");
@@ -4765,7 +4790,7 @@ mod tests {
         assert_eq!(row.geo_country_code.as_deref(), Some("DE"));
         assert_eq!(row.geo_city.as_deref(), Some("Frankfurt"));
 
-        db.patch_latency(server_id, TestStatus::Error, None)
+        db.patch_latency(server_id, TestStatus::Error, None, None)
             .await
             .expect("failed latency verdict");
         let (_, rows) = db.list_summaries(group.id).await.expect("summaries");
@@ -4782,6 +4807,7 @@ mod tests {
             Some(7.0),
             Some("JP".into()),
             Some("Tokyo".into()),
+            None,
         )
         .await
         .expect("successful speed geo refresh");
@@ -4791,6 +4817,102 @@ mod tests {
         assert_eq!(row.latency_ms, Some(33));
         assert_eq!(row.geo_country_code.as_deref(), Some("JP"));
         assert_eq!(row.geo_city.as_deref(), Some("Tokyo"));
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// The `measured_via_chain` mark is tri-state at the write, and the third state is the point
+    /// (`CD-14`, `ADR-0133`).
+    ///
+    /// The tester's verdict is `Some(bool)`; every other write on this path — the `Running` status,
+    /// a cancelled probe restoring the previous verdict, the compatibility pre-check that never ran a
+    /// probe — passes `None`. If `None` wrote `false` instead of leaving the column alone, a status
+    /// flip would silently erase the mark a real measurement left, which is the one thing the column
+    /// exists to prevent. So the test walks the whole cycle: unset, set, preserved across a
+    /// non-measurement write, cleared by a genuine direct measurement, and set again by speed.
+    #[tokio::test]
+    async fn a_non_measurement_write_preserves_the_chain_mark() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-store-chain-mark-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let db = DbHandle::open(path.clone()).expect("open db");
+        let group = db.list_groups().await.expect("groups").remove(0);
+        let server = test_stored_server(group.id, 1084);
+        let server_id = server.summary.id;
+        db.apply_import(group.id, group.revision, vec![server])
+            .await
+            .expect("seed server");
+
+        let marked = |rows: &[ServerSummary], id: ServerId| {
+            rows.iter()
+                .find(|row| row.id == id)
+                .expect("the row exists")
+                .measured_via_chain
+        };
+        let (_, rows) = db.list_summaries(group.id).await.expect("summaries");
+        assert!(!marked(&rows, server_id), "a fresh row has never chained");
+
+        // A real measurement through a chain sets it.
+        db.patch_latency(server_id, TestStatus::Available, Some(12), Some(true))
+            .await
+            .expect("a chained latency verdict");
+        let (_, rows) = db.list_summaries(group.id).await.expect("summaries");
+        assert!(
+            marked(&rows, server_id),
+            "a chained measurement marks the row"
+        );
+
+        // `Running` is not a measurement: it must not clear the mark.
+        db.patch_latency(server_id, TestStatus::Running, None, None)
+            .await
+            .expect("the running status");
+        let (_, rows) = db.list_summaries(group.id).await.expect("summaries");
+        assert!(
+            marked(&rows, server_id),
+            "a `Running` write is not a measurement and must preserve the mark"
+        );
+
+        // A direct measurement is: it clears the mark, because the row now describes a direct run.
+        db.patch_latency(server_id, TestStatus::Available, Some(9), Some(false))
+            .await
+            .expect("a direct latency verdict");
+        let (_, rows) = db.list_summaries(group.id).await.expect("summaries");
+        assert!(!marked(&rows, server_id), "a direct measurement clears it");
+
+        // The speed path carries the same tri-state, through its own SQL.
+        db.patch_speed(
+            server_id,
+            TestStatus::Available,
+            Some(8),
+            Some(50.0),
+            Some(5.0),
+            None,
+            None,
+            Some(true),
+        )
+        .await
+        .expect("a chained speed verdict");
+        let (_, rows) = db.list_summaries(group.id).await.expect("summaries");
+        assert!(marked(&rows, server_id), "speed sets it too");
+        db.patch_speed(
+            server_id,
+            TestStatus::Available,
+            Some(8),
+            Some(50.0),
+            Some(5.0),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("a speed write that is not a measurement");
+        let (_, rows) = db.list_summaries(group.id).await.expect("summaries");
+        assert!(
+            marked(&rows, server_id),
+            "a speed write with `None` preserves the mark as well"
+        );
 
         drop(db);
         let _ = std::fs::remove_file(path);

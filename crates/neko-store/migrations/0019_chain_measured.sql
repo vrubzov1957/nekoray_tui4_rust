@@ -1,0 +1,18 @@
+-- A measurement taken through a chain is marked by one bit on the result row (`CD-14`, `ADR-0133`).
+--
+-- The `servers` summary row already holds the verdict and the numbers a measurement produces, and a
+-- chained measurement produces the same kind of verdict and the same kind of numbers as a direct one.
+-- Without this column the two are indistinguishable after a restart, so a user who chose chain mode to
+-- keep their own address out of the path reads a row that does not say whether chain was in it — the
+-- class of defect `ADR-0052` names.
+--
+-- Additive and side-by-side (`foundation handbook 7.1`, `7.7`): one `ALTER TABLE ... ADD COLUMN` with a
+-- default, so no table is rebuilt, no existing row changes shape, and a database that predates the
+-- column reads every row as `0`. That is the correct answer rather than a fallback: before chain mode
+-- existed no measurement could have run through a chain, and the older version ignores the column
+-- entirely.
+--
+-- The flag is a **constant** on the row (`ADR-0133` decision 2): `0` or `1`, set only by the tester's
+-- write path, never a chain id, a topology or a timestamp. A row that needs more than "was chain in
+-- the path" gets a second column rather than a wider meaning for this one.
+ALTER TABLE servers ADD COLUMN measured_via_chain INTEGER NOT NULL DEFAULT 0;

@@ -100,6 +100,15 @@ pub struct ServerSummary {
     pub sort_order: i64,
     pub search_key: Arc<str>,
     pub update_rev: u64,
+    /// Whether the row's **last** measurement ran through an applied chain (`CD-14`, `ADR-0133`).
+    ///
+    /// One bit and nothing more: not a chain id, not a topology, not a timestamp. It is `true` only
+    /// when a probe actually ran with a chain hop in its config, so a row that has never been measured
+    /// — or whose last write was a status-only update — reads `false`, which is what a user who has
+    /// never used chain mode should see. `serde(default)` keeps every snapshot written before the
+    /// column existed readable, and the migration's `DEFAULT 0` is the same answer on the SQL side.
+    #[serde(default)]
+    pub measured_via_chain: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

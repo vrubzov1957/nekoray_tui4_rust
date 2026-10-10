@@ -2,6 +2,9 @@
 
 **Status:** Accepted
 **Date:** 2026-10-08
+
+> **Superseded by [`ADR-0135`](ADR-0135-warp-is-an-ordinary-group-a-config-modal-and-a-visibility-toggle.md) (consolidation, iteration 46).** The catalogue (`warp_profiles`), the per-profile secret files and the virtual `GroupRef::Warp` are all gone; a profile is now an ordinary self-contained `servers` row in an ordinary `Manual` group (`ADR-0117`). The current model is in `ADR-0135`; the file is kept as dated history.
+
 **Introduced by:** iteration 35. The user asked for a dedicated virtual group for WARP configs, «по аналогии
 с zapret группой», with a modal that adds a profile (choose the protocol) and separates the verdict of the
 *config* from the verdict of the *tunnel*.

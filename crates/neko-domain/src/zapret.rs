@@ -1645,6 +1645,22 @@ pub enum ZapretEngineStatus {
     Failed,
 }
 
+impl ZapretEngineStatus {
+    /// Whether the tier is holding, or on its way to holding, the packet path.
+    ///
+    /// `Idle` and `Failed` are not: nothing is steering in either. `Stopping` is, for the same reason
+    /// `Starting` is — the packet filter is loaded for part of the window — and a caller that wants the
+    /// tier down has to be allowed to ask while it is already on its way down, because the question
+    /// "is it still in the path?" has no other answer.
+    #[must_use]
+    pub const fn is_engaged(self) -> bool {
+        matches!(
+            self,
+            Self::Armed | Self::Starting | Self::Running | Self::Stopping
+        )
+    }
+}
+
 /// Snapshot of the raw-tier engine slot, carried by [`crate::Event::ZapretEngineChanged`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZapretEngineSnapshot {
@@ -2459,5 +2475,22 @@ mod tests {
         assert!(!is_hex_bytes("0x"));
         assert!(!is_hex_bytes("00"));
         assert!(!is_hex_bytes(&format!("0x{}", "a".repeat(130))));
+    }
+
+    /// The tier is engaged in four of the six states, and the two it is not are the two in which
+    /// nothing is steering. `Stopping` counts, because the packet filter is loaded for part of that
+    /// window and a caller asking "is it still in the path?" has to be allowed to say yes.
+    #[test]
+    fn the_tier_is_engaged_in_every_state_but_idle_and_failed() {
+        assert!(!ZapretEngineStatus::Idle.is_engaged());
+        assert!(!ZapretEngineStatus::Failed.is_engaged());
+        for status in [
+            ZapretEngineStatus::Armed,
+            ZapretEngineStatus::Starting,
+            ZapretEngineStatus::Running,
+            ZapretEngineStatus::Stopping,
+        ] {
+            assert!(status.is_engaged(), "{status:?} holds the path");
+        }
     }
 }

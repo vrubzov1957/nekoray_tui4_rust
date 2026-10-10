@@ -28,6 +28,13 @@ pub struct ServerPatch {
     pub geo_city: Option<Option<String>>,
     pub traffic_up_total: Option<u64>,
     pub traffic_down_total: Option<u64>,
+    /// Whether the last measurement ran through an applied chain (`CD-14`, `ADR-0133`).
+    ///
+    /// `None` means "this write is not a measurement, leave the mark alone" — the shape the other
+    /// optional fields here use, and the reason it is not a `bool`: a `Running` status or a cancelled
+    /// probe restoring a previous verdict must not erase the mark a real measurement left.
+    #[serde(default)]
+    pub measured_via_chain: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

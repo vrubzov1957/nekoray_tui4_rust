@@ -16,21 +16,21 @@ use crate::{
 };
 use futures_util::{StreamExt, stream};
 use neko_domain::{
-    AppliedConnection, BackendMode, BootstrapSnapshot, CatalogReason, CatalogSnapshot,
-    ConfigImportResult, DesiredRuntime, DiagnosticsSnapshot, DnsSnapshot, Endpoint, ErrorCode,
-    Event, GroupId, GroupKind, GroupSummary, ImportWarning, InfoSnapshot, InstanceId, OperationId,
-    OperationKind, OperationSnapshot, Profile, ProfileId, ProfileMode, PublicError, RuleAction,
-    RuntimeCompatibility, RuntimeConnection, RuntimeFlowSummary, RuntimeSlot, RuntimeSnapshot,
-    RuntimeStatus, ServerDetails, ServerId, ServerPatch, ServiceAction, ServiceSnapshot,
-    SourceKind, SourceMeta, SplitRule, StatusSnapshot, SystemProxySnapshot, SystemProxyStatus,
-    TestOrder, TestProgressSummary, TestStatus, TrafficPoint, TrafficScope, ZapretEngineSnapshot,
-    ZapretStrategyId, ZapretStrategySummary,
+    AppliedConnection, AuxKeyIntent, BackendMode, BootstrapSnapshot, CatalogReason,
+    CatalogSnapshot, ConfigImportResult, DesiredRuntime, DiagnosticsSnapshot, DnsSnapshot,
+    Endpoint, ErrorCode, Event, GroupId, GroupKind, GroupSummary, ImportWarning, InfoSnapshot,
+    InstanceId, OperationId, OperationKind, OperationSnapshot, Profile, ProfileId, ProfileMode,
+    PublicError, RuleAction, RuntimeCompatibility, RuntimeConnection, RuntimeFlowSummary,
+    RuntimeSlot, RuntimeSnapshot, RuntimeStatus, ServerDetails, ServerId, ServerPatch,
+    ServiceAction, ServiceSnapshot, SourceKind, SourceMeta, SplitRule, StatusSnapshot,
+    SystemProxySnapshot, SystemProxyStatus, TestOrder, TestProgressSummary, TestStatus,
+    TrafficPoint, TrafficScope, ZapretEngineSnapshot, ZapretStrategyId, ZapretStrategySummary,
 };
 // `ServerSpec` is named by `ensure_sidecar_for`'s signature and nowhere else, so a build without the
 // feature has nothing to import (`ADR-0084`). Gated here rather than written as a fully-qualified
 // path at the one use: the path would be the only place in this file naming the type twice.
 #[cfg(feature = "warp")]
-use neko_domain::ServerSpec;
+use neko_domain::{ChainHop, ChainRoute, ServerSpec};
 use neko_import::{preview_text, source::SourceLimits};
 use neko_platform::{AppConfig, AppPaths, NativeSystemProxy, ProxySnapshot, SystemProxyBackend};
 use neko_runtime::{RuntimeHandle, ServerTestMode, ports};
@@ -214,6 +214,9 @@ impl std::fmt::Debug for AppService {
 struct LoadedRuntimeSpecs {
     /// The specs the plan is compiled from — a loopback SOCKS dial for every WARP node (`ADR-0117`).
     specs: HashMap<ServerId, neko_domain::ServerSpec>,
+    /// The plan entries that are bridges to a sidecar this process owns (`CD-04`). Empty in a build
+    /// without the `warp` feature, where no such bridge can exist, and for a plan of ordinary nodes.
+    sidecar_nodes: Vec<ServerId>,
     /// The far side of each WARP node's own tunnel, in connection order and **possibly repeating**:
     /// two rows may name one endpoint, and the compiler is where the list is sorted and
     /// deduplicated. Empty for a plan of ordinary servers, which is what keeps the TUN's config
@@ -385,6 +388,8 @@ impl AppService {
         this.spawn_runtime_event_bridge();
         this.spawn_zapret_event_bridge();
         this.spawn_connection_observer();
+        #[cfg(feature = "warp")]
+        this.spawn_sidecar_supervisor();
         this.spawn_traffic_collector();
         Ok(this)
     }
@@ -1549,7 +1554,7 @@ impl AppService {
         // running before the runtime can dial the row. One call, one place — which is why the TUI's
         // key paths contain no mention of WARP at all.
         #[cfg(feature = "warp")]
-        self.ensure_warp_sidecar(server_id).await?;
+        self.ensure_warp_sidecar(server_id, None).await?;
         let current = self.inner.runtime.snapshot();
         let conns = current
             .desired
@@ -1589,6 +1594,13 @@ impl AppService {
             socks_enabled: true,
             tun_enabled: current.desired.as_ref().is_some_and(|d| d.tun_enabled),
             connections: conns,
+            // Chain intent survives an ordinary connection change (`CD-16`): the session's port and
+            // password are fixed, so the same `ChainSession` is carried into the new plan rather than
+            // rebuilt. `None` when intent is off, which is the whole of the field.
+            chain: current
+                .desired
+                .as_ref()
+                .and_then(|desired| desired.chain.clone()),
         };
         self.apply_runtime(desired, profile).await
     }
@@ -1624,13 +1636,70 @@ impl AppService {
         // The same prerequisite as `connect_primary`'s, for the same reason: an AUX listener dials the
         // row, and a WARP row's peer is a local process this product owns.
         #[cfg(feature = "warp")]
-        self.ensure_warp_sidecar(server_id).await?;
+        self.ensure_warp_sidecar(server_id, self.current_chain_hop())
+            .await?;
         let current = self.inner.runtime.snapshot();
         let mut conns = current
             .desired
             .clone()
             .map_or_else(Vec::new, |d| d.connections);
         let has_primary = conns.iter().any(|c| c.primary);
+        // What the key means is the **plan model's** answer, not an expression written here. The
+        // predicate used to be inlined as `!conns.iter().any(|c| c.server_id == server_id)` — "is this
+        // server anywhere in the plan" — which conflated the two roles and made `+` on the **Primary**
+        // row a *removal*: the key tore the Primary down, and when the Primary was the only connection
+        // it stopped the runtime. `aux_key_intent` asks about the **role**, and it is a pure function
+        // of the plan so the defect is pinned by a test rather than by a session (`§7.5` M-9).
+        let key_intent = current
+            .desired
+            .as_ref()
+            .map_or(AuxKeyIntent::Add, |plan| plan.aux_key_intent(server_id));
+        let aux_pos = match key_intent {
+            AuxKeyIntent::Remove { index } => Some(index),
+            AuxKeyIntent::Add | AuxKeyIntent::RefusePrimaryRole => None,
+        };
+        let adding = matches!(key_intent, AuxKeyIntent::Add);
+        // A server that already holds the Primary role cannot also hold the AUX role. The rule is the
+        // plan model's, not a preference: the compiled plan is keyed by `ServerId` in four places and
+        // the WARP sidecar is keyed by the node id, so one server cannot carry two configurations at
+        // once. Refusing states that; the removal it replaces performed a *different* action than the
+        // key asked for, which is the defect.
+        if matches!(key_intent, AuxKeyIntent::RefusePrimaryRole) {
+            return Err(PublicError::new(
+                ErrorCode::AuxMatchesPrimary,
+                "this server is the primary connection",
+            )
+            .detail(crate::chain::aux_matches_primary_text(
+                current
+                    .desired
+                    .as_ref()
+                    .is_some_and(|desired| desired.chain.is_some()),
+            )));
+        }
+        // Fail-closed (`CD-12`, `R2`): while intent is on but no chain is applied, a new AUX must not
+        // start. Its config would carry no hop and its traffic would leave directly through the local
+        // interface — the one outcome chain mode exists to prevent. Removing or repositioning an
+        // existing member is unaffected, and an applied chain admits the node normally (`S-C`).
+        if adding
+            && current
+                .desired
+                .as_ref()
+                .is_some_and(|desired| desired.chain.is_some())
+            && current.applied.chain.is_none()
+        {
+            return Err(PublicError::new(
+                ErrorCode::ChainRequiresPrimary,
+                "connect the primary first: chain mode runs an AUX only through it",
+            ));
+        }
+        // `§8.1` `ConnectAux` (`applied = on`): a node that cannot go through a chain at all is
+        // refused **before** a process is touched. The same table and the same sentence as the enable
+        // pre-flight — one function, two callers — because a node refused at the `+` key must say what
+        // the same node says at the enable modal (`R12`).
+        if adding && current.applied.chain.is_some() {
+            let primary_spec = self.applied_primary_spec().await?;
+            crate::chain::check_members([&server.spec], primary_spec.as_ref())?;
+        }
         let primary_port = conns.iter().find(|c| c.primary).and_then(|c| c.socks_port);
         if let Some(target) = pinned_port {
             // Snapshot this before removing any occupant below. A port already assigned to one of our
@@ -1644,14 +1713,13 @@ impl AppService {
                     "pinned AUX port cannot be the active Primary role port",
                 ));
             }
-            let cursor_pos = conns.iter().position(|c| c.server_id == server_id);
+            // The **non-primary** entry, for the reason the predicate above gives. The old
+            // `position(|c| c.server_id == server_id)` could land on the Primary; the guard that caught
+            // that ("the Primary cannot be removed through a pinned AUX slot") is unreachable now,
+            // because a server holding the Primary role and no AUX entry was refused before this
+            // branch was reached.
+            let cursor_pos = aux_pos;
             if let Some(pos) = cursor_pos.filter(|pos| conns[*pos].socks_port == Some(target)) {
-                if conns[pos].primary {
-                    return Err(PublicError::new(
-                        ErrorCode::InvalidArgument,
-                        "the Primary cannot be removed through a pinned AUX slot",
-                    ));
-                }
                 conns.remove(pos);
             } else {
                 if let Some(pos) = cursor_pos {
@@ -1679,7 +1747,7 @@ impl AppService {
                     share_lan: false,
                 });
             }
-        } else if let Some(pos) = conns.iter().position(|c| c.server_id == server_id) {
+        } else if let Some(pos) = aux_pos {
             conns.remove(pos);
             if conns.is_empty() {
                 return self.stop_runtime().await;
@@ -1712,6 +1780,13 @@ impl AppService {
             socks_enabled: true,
             tun_enabled: current.desired.as_ref().is_some_and(|d| d.tun_enabled),
             connections: conns,
+            // Chain intent survives an ordinary connection change (`CD-16`): the session's port and
+            // password are fixed, so the same `ChainSession` is carried into the new plan rather than
+            // rebuilt. `None` when intent is off, which is the whole of the field.
+            chain: current
+                .desired
+                .as_ref()
+                .and_then(|desired| desired.chain.clone()),
         };
         self.apply_runtime(desired, profile).await
     }
@@ -1863,6 +1938,7 @@ impl AppService {
             socks_enabled: true,
             tun_enabled: false,
             connections: Vec::new(),
+            chain: None,
         });
         desired.generation = current.applied.generation.saturating_add(1);
         desired.tun_enabled = !desired.tun_enabled;
@@ -1960,6 +2036,7 @@ impl AppService {
                     socks_enabled: true,
                     tun_enabled: false,
                     connections: Vec::new(),
+                    chain: None,
                 });
                 desired.generation = runtime.applied.generation.saturating_add(1);
                 desired.socks_enabled = true;
@@ -2303,6 +2380,7 @@ impl AppService {
         scope_key: impl Into<String>,
         label: impl Into<String>,
     ) -> Result<OperationSnapshot, PublicError> {
+        self.chain_measurement_guard()?;
         let total = u64::try_from(rows.len()).unwrap_or(u64::MAX);
         let (snapshot, cancellation) = self
             .inner
@@ -2448,17 +2526,42 @@ impl AppService {
             &stored.compatibility,
             RuntimeCompatibility::Unsupported { .. }
         ) {
-            self.patch_latency_result(row.id, TestStatus::Error, None)
+            self.patch_latency_result(row.id, TestStatus::Error, None, None)
                 .await;
             return Some(TestStatus::Error);
         }
-        self.patch_latency_result(row.id, TestStatus::Running, None)
+        // `S-I`/`S-I′`: how this measurement reaches its node, decided before any process is touched.
+        // A refusal here is the policy table's, and it leaves the row's mark alone (`None`): no probe
+        // ran, so the row still describes whatever measurement last did.
+        let chain = match self.measurement_chain(row.id, &stored.spec).await {
+            Ok(route) => route,
+            Err(error) => {
+                self.inner
+                    .events
+                    .log(
+                        "debug",
+                        format!("latency probe refused for {}: {}", row.id, error.message),
+                    )
+                    .await;
+                self.patch_latency_result(row.id, TestStatus::Error, None, None)
+                    .await;
+                return Some(TestStatus::Error);
+            }
+        };
+        self.patch_latency_result(row.id, TestStatus::Running, None, None)
             .await;
         // The node's sidecar has to be running before the plan that measures it can dial it
         // (`ADR-0117`). Keyed by the row's id, the same key `load_runtime_specs` uses, so a node that
         // is both connected and being measured shares one process instead of starting a second one.
         #[cfg(feature = "warp")]
-        let warp_port = match self.ensure_sidecar_for(Some(row.id), &stored.spec).await {
+        let warp_port = match self
+            .ensure_sidecar_for(
+                Some(row.id),
+                &stored.spec,
+                self.sidecar_hop_for_node(row.id),
+            )
+            .await
+        {
             Ok(port) => port,
             Err(error) => {
                 self.inner
@@ -2471,7 +2574,7 @@ impl AppService {
                         ),
                     )
                     .await;
-                self.patch_latency_result(row.id, TestStatus::Error, None)
+                self.patch_latency_result(row.id, TestStatus::Error, None, None)
                     .await;
                 return Some(TestStatus::Error);
             }
@@ -2486,10 +2589,11 @@ impl AppService {
                 ServerTestMode::Latency,
                 cancellation.clone(),
                 warp_port,
+                chain.as_ref(),
             )
             .await;
         if cancellation.is_cancelled() {
-            self.patch_latency_result(row.id, previous_status, previous_latency)
+            self.patch_latency_result(row.id, previous_status, previous_latency, None)
                 .await;
             return None;
         }
@@ -2509,8 +2613,13 @@ impl AppService {
         } else {
             TestStatus::Unavailable
         };
-        self.patch_latency_result(row.id, status, result.latency_ms)
-            .await;
+        self.patch_latency_result(
+            row.id,
+            status,
+            result.latency_ms,
+            Some(result.measured_via_chain),
+        )
+        .await;
         Some(status)
     }
 
@@ -2533,16 +2642,87 @@ impl AppService {
         }
     }
 
+    /// `S-I′`: a measurement with the intent on and no chain applied is **refused**, not run direct.
+    ///
+    /// A measurement is traffic, and chain mode is a promise about where traffic goes (`R2`). With the
+    /// intent on and no Primary carrying `chain-in`, there is no chain to measure through, so the only
+    /// alternatives are to refuse or to answer a question the user did not ask. One refusal for the
+    /// whole operation rather than one per row: the condition is a property of the **plan**, not of any
+    /// node, and reporting it as N node failures would be a lie about what failed.
+    fn chain_measurement_guard(&self) -> Result<(), PublicError> {
+        let snapshot = self.inner.runtime.snapshot();
+        let intent = snapshot
+            .desired
+            .as_ref()
+            .is_some_and(|desired| desired.chain.is_some());
+        if intent && snapshot.applied.chain.is_none() {
+            return Err(PublicError::new(
+                ErrorCode::ChainRequiresPrimary,
+                "connect the primary first: chain mode measures through it",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The spec of the node that currently holds the Primary role, when a chain is **applied**.
+    ///
+    /// `None` in three cases, and all three mean the same thing to both callers — there is no chain
+    /// whose prerequisite could be asked about: no chain is applied, the plan names no Primary, or the
+    /// row has vanished between the snapshot and this read. A vanished row is not worth an error at a
+    /// refusal site: the caller is deciding whether to refuse, and "the Primary is gone" is already the
+    /// stronger answer.
+    async fn applied_primary_spec(&self) -> Result<Option<ServerSpec>, PublicError> {
+        let snapshot = self.inner.runtime.snapshot();
+        if snapshot.applied.chain.is_none() {
+            return Ok(None);
+        }
+        let Some(primary) = snapshot
+            .desired
+            .as_ref()
+            .and_then(|desired| desired.primary())
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .inner
+            .db
+            .get_server(primary.server_id)
+            .await?
+            .map(|stored| stored.spec))
+    }
+
+    /// How a measurement of `server_id` reaches its node: directly, or through an applied chain.
+    ///
+    /// The decision itself is [`crate::chain::measurement_route`]'s — a pure function over the
+    /// snapshot and the two specs, so the three answers are pinned without an engine. This method is
+    /// the thin part: it reads the Primary's spec from the database, and only when a chain is actually
+    /// applied, so an ordinary measurement pays no extra query.
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`crate::chain::measurement_route`] refuses with: [`ErrorCode::ChainUnsupportedProtocol`]
+    /// for a node that cannot go through a chain while one is applied.
+    async fn measurement_chain(
+        &self,
+        server_id: ServerId,
+        spec: &ServerSpec,
+    ) -> Result<Option<ChainRoute>, PublicError> {
+        let snapshot = self.inner.runtime.snapshot();
+        let primary_spec = self.applied_primary_spec().await?;
+        crate::chain::measurement_route(&snapshot, server_id, spec, primary_spec.as_ref())
+    }
+
     async fn patch_latency_result(
         &self,
         server_id: ServerId,
         status: TestStatus,
         latency_ms: Option<u32>,
+        measured_via_chain: Option<bool>,
     ) {
         let Ok(rev) = self
             .inner
             .db
-            .patch_latency(server_id, status, latency_ms)
+            .patch_latency(server_id, status, latency_ms, measured_via_chain)
             .await
         else {
             return;
@@ -2550,6 +2730,7 @@ impl AppService {
         let patch = ServerPatch {
             test_status: Some(status),
             latency_ms: Some(latency_ms),
+            measured_via_chain,
             ..ServerPatch::default()
         };
         self.inner
@@ -2772,6 +2953,7 @@ impl AppService {
         scope_key: impl Into<String>,
         label: impl Into<String>,
     ) -> Result<OperationSnapshot, PublicError> {
+        self.chain_measurement_guard()?;
         let total = u64::try_from(ids.len()).unwrap_or(u64::MAX);
         let (snapshot, cancellation) = self
             .inner
@@ -2977,17 +3159,68 @@ impl AppService {
             &stored.compatibility,
             RuntimeCompatibility::Unsupported { .. }
         ) {
-            self.patch_speed_result(server_id, TestStatus::Error, None, None, None, None, None)
-                .await?;
+            self.patch_speed_result(
+                server_id,
+                TestStatus::Error,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await?;
             return Ok(Some(TestStatus::Error));
         }
-        self.patch_speed_result(server_id, TestStatus::Running, None, None, None, None, None)
-            .await?;
+        // The same `S-I`/`S-I′` decision the latency path makes, for the same reason and with the same
+        // sentence: a speed measurement is traffic too, and the policy table answers for both.
+        let chain = match self.measurement_chain(server_id, &stored.spec).await {
+            Ok(route) => route,
+            Err(error) => {
+                self.inner
+                    .events
+                    .log(
+                        "debug",
+                        format!("speed probe refused for {server_id}: {}", error.message),
+                    )
+                    .await;
+                self.patch_speed_result(
+                    server_id,
+                    TestStatus::Error,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await?;
+                return Ok(Some(TestStatus::Error));
+            }
+        };
+        self.patch_speed_result(
+            server_id,
+            TestStatus::Running,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
         // The same prerequisite as the latency path's, for the same reason: a speed test against a
         // WARP node measures the **tunnel**, so the sidecar has to be up before the measuring plan is
         // compiled (`ADR-0117`), and keyed by the row's id so it is the same process a connect uses.
         #[cfg(feature = "warp")]
-        let warp_port = match self.ensure_sidecar_for(Some(server_id), &stored.spec).await {
+        let warp_port = match self
+            .ensure_sidecar_for(
+                Some(server_id),
+                &stored.spec,
+                self.sidecar_hop_for_node(server_id),
+            )
+            .await
+        {
             Ok(port) => port,
             Err(error) => {
                 self.inner
@@ -3000,8 +3233,17 @@ impl AppService {
                         ),
                     )
                     .await;
-                self.patch_speed_result(server_id, TestStatus::Error, None, None, None, None, None)
-                    .await?;
+                self.patch_speed_result(
+                    server_id,
+                    TestStatus::Error,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await?;
                 return Ok(Some(TestStatus::Error));
             }
         };
@@ -3015,6 +3257,7 @@ impl AppService {
                 ServerTestMode::Speed,
                 cancellation.clone(),
                 warp_port,
+                chain.as_ref(),
             )
             .await;
         if cancellation.is_cancelled() {
@@ -3024,6 +3267,7 @@ impl AppService {
                 None,
                 previous_down,
                 previous_up,
+                None,
                 None,
                 None,
             )
@@ -3065,6 +3309,7 @@ impl AppService {
             result.speed_up_mbps,
             result.geo_country_code,
             result.geo_city,
+            Some(result.measured_via_chain),
         )
         .await?;
         // The sidecar this measurement needed goes with it (`ADR-0118`), unless the node is in the
@@ -3083,6 +3328,7 @@ impl AppService {
         up_mbps: Option<f32>,
         geo_country_code: Option<String>,
         geo_city: Option<String>,
+        measured_via_chain: Option<bool>,
     ) -> Result<(), PublicError> {
         let geo_observed = geo_country_code.is_some();
         let patch = ServerPatch {
@@ -3092,6 +3338,7 @@ impl AppService {
             speed_up_mbps: Some(up_mbps),
             geo_country_code: geo_country_code.clone().map(Some),
             geo_city: geo_observed.then_some(geo_city.clone()),
+            measured_via_chain,
             ..ServerPatch::default()
         };
         let rev = self
@@ -3105,6 +3352,7 @@ impl AppService {
                 up_mbps,
                 geo_country_code,
                 geo_city,
+                measured_via_chain,
             )
             .await?;
         self.inner
@@ -3416,6 +3664,7 @@ impl AppService {
                 profile,
                 split_rules,
                 loaded.tun_route_exclude_endpoints,
+                loaded.sidecar_nodes,
             )
             .await
         {
@@ -3426,6 +3675,13 @@ impl AppService {
                         .save_runtime_desired(applied_desired, None)
                         .await?;
                 }
+                // `CD-09`: an apply that advanced the chain `epoch` restarts the sidecars. The
+                // start during `load_runtime_specs` ran **before** the apply and could not know the
+                // new `epoch`, so this second call is what moves them — onto the port each held
+                // (`CD-10`). A no-op when no chain is applied, and the whole call is skipped without
+                // the feature, where no sidecar exists.
+                #[cfg(feature = "warp")]
+                self.reconcile_chain_sidecars(&snapshot).await;
                 self.inner
                     .events
                     .emit(Event::RuntimeChanged {
@@ -3446,6 +3702,119 @@ impl AppService {
         }
     }
 
+    /// Turn chain intent on or off (`CD-01`, `CD-16`).
+    ///
+    /// # The pre-flight, and why it refuses
+    ///
+    /// Before the plan reaches the actor, every AUX that would sit behind the chain is checked
+    /// against [`neko_domain::chain_support`] (`CD-11`). An `Unsupported` member refuses the enable
+    /// with the node's protocol named, and no process is touched (`§5.2` step 1, `CD-12`). This is
+    /// the enable-side half of fail-closed; the connect-side half is the guard in [`Self::toggle_aux`].
+    ///
+    /// # The session
+    ///
+    /// Enabling materialises a [`neko_domain::ChainSession`] once — a port from `20000…32767` and a
+    /// 32-byte password — and stores it in the plan. Every later apply carries the same session, so
+    /// the port and password are fixed for the life of the intent (`CD-05`). Disabling drops it.
+    /// Nothing is written to disk either way: the field is `#[serde(skip)]` (`CD-01`, `R11`).
+    ///
+    /// # Errors
+    ///
+    /// `StaleRevision` when `expected_generation` names a plan the runtime has already left behind,
+    /// `UnsupportedProtocol` from the pre-flight, `PortBusy` when the window is full, and whatever
+    /// [`Self::apply_runtime`] returns.
+    pub async fn set_chain(
+        &self,
+        enabled: bool,
+        expected_generation: Option<u64>,
+    ) -> Result<RuntimeSnapshot, PublicError> {
+        let profile = self.active_profile().await?;
+        let current = self.inner.runtime.snapshot();
+        // `§4.2`/`§8.3`: the token is checked **first** — before the no-op shortcut below and before
+        // the pre-flight — because the promise it makes is that a stale command changes nothing at
+        // all. A caller that quoted a generation has already read a snapshot, and answering it from a
+        // newer plan is exactly the silent inversion the token exists to prevent. `None` is legal: the
+        // daemon is a trusted local channel (`CD-19`), so an unqualified command applies to whatever
+        // the plan currently is.
+        if let Some(expected) = expected_generation {
+            let plan_generation = current
+                .desired
+                .as_ref()
+                .map_or(current.applied.generation, |plan| plan.generation);
+            if expected != plan_generation {
+                return Err(PublicError::new(
+                    ErrorCode::StaleRevision,
+                    "the runtime plan changed while the confirmation was open",
+                )
+                .detail("re-read the snapshot and try again")
+                .with_revision(plan_generation));
+            }
+        }
+        let mut desired = current.desired.clone().unwrap_or(DesiredRuntime {
+            generation: current.applied.generation,
+            profile_id: profile.id,
+            socks_enabled: true,
+            tun_enabled: false,
+            connections: Vec::new(),
+            chain: None,
+        });
+        // A toggle that asks for the state already in effect applies nothing: a generation bump would
+        // restart the Primary to arrive at the same place.
+        if enabled == desired.chain.is_some() {
+            return Ok(current);
+        }
+        // `S-A`/M-1: chain may be turned on with **nothing connected**, and that is the case the
+        // handbook's first modal exists for. `DesiredRuntime::normalize` refuses `socks_enabled`
+        // together with an empty connection list, so the flag is derived from the plan instead of
+        // carried over: with nothing connected there is no local listener to enable, and the intent
+        // is the only thing this apply has to publish. Without this the enable fails with
+        // `InvalidArgument` on an idle machine — the one state M-1 describes.
+        //
+        // With a connection present the flag is unchanged, so this is not a second rule about
+        // `socks_enabled`: it is the empty case, which the model already says cannot have SOCKS on.
+        desired.socks_enabled = !desired.connections.is_empty();
+        desired.generation = current.applied.generation.saturating_add(1);
+        if enabled {
+            self.chain_preflight(&desired).await?;
+            // `§5.2` step 5, `§15.1`, `R7`: zapret never runs through a chain, so enabling the mode
+            // stops the raw tier rather than leaving it steering beside a mode that promised a
+            // different path. The **read** is best-effort — a machine with no container router must
+            // still be able to turn chain on, and the tier cannot be engaged there — while the
+            // **stop** is strict, because the alternative to stopping it is enabling a mode whose own
+            // rule says it must not be running.
+            let zapret_engaged = self
+                .zapret_engine()
+                .await
+                .is_ok_and(|snapshot| snapshot.status.is_engaged());
+            if zapret_engaged {
+                self.zapret_disable().await?;
+            }
+            let base = self.inner.cfg.app_config.socks_port;
+            let reserved = chain_reserved_ports(&desired, base);
+            desired.chain = Some(neko_runtime::chain::create_chain_session(
+                base,
+                &reserved,
+                desired.generation,
+            )?);
+        } else {
+            desired.chain = None;
+        }
+        self.apply_runtime(desired, profile).await
+    }
+
+    /// The enable-side pre-flight (`§5.2` step 1): load each member's spec and ask the one table.
+    async fn chain_preflight(&self, desired: &DesiredRuntime) -> Result<(), PublicError> {
+        let primary_spec = match desired.primary() {
+            Some(conn) => Some(self.load_compatible_server(conn.server_id).await?.spec),
+            None => None,
+        };
+        let mut members = Vec::new();
+        for conn in desired.aux() {
+            members.push(self.load_compatible_server(conn.server_id).await?.spec);
+        }
+        crate::chain::check_members(&members, primary_spec.as_ref())
+    }
+
     /// The plan's specs, plus the tunnel endpoints the TUN must keep out of its own route.
     ///
     /// The second half of the return is not derivable from the first: the spec handed to the plan
@@ -3464,6 +3833,18 @@ impl AppService {
     ) -> Result<LoadedRuntimeSpecs, PublicError> {
         let mut specs = HashMap::with_capacity(desired.connections.len());
         let mut tun_route_exclude_endpoints: Vec<Endpoint> = Vec::new();
+        // `cfg`-paired (`ADR-0084`): with the feature on this is filled below, with it off no bridge
+        // can exist and the list is empty. The pair, rather than one `let mut` the off-build never
+        // mutates, is what keeps the off-build warning-free.
+        #[cfg(feature = "warp")]
+        let mut sidecar_nodes: Vec<ServerId> = Vec::new();
+        #[cfg(not(feature = "warp"))]
+        let sidecar_nodes: Vec<ServerId> = Vec::new();
+        // `CD-04`/`CD-09`: the hop a **sidecar** carries. Only an AUX sidecar carries one — the
+        // Primary's own sidecar dials its node directly, because chaining it through its own
+        // `chain-in` would be a loop — and only while a chain is applied (`I2`).
+        #[cfg(feature = "warp")]
+        let aux_hop = self.chain_hop_for(desired);
         for connection in &desired.connections {
             let stored = self.load_compatible_server(connection.server_id).await?;
             // Read the tunnel endpoint off the **stored** spec, before the bridge below replaces it
@@ -3489,10 +3870,21 @@ impl AppService {
             // this is two `let`s rather than one expression.
             #[cfg(feature = "warp")]
             let spec = match self
-                .ensure_sidecar_for(Some(connection.server_id), &stored.spec)
+                .ensure_sidecar_for(
+                    Some(connection.server_id),
+                    &stored.spec,
+                    if connection.primary {
+                        None
+                    } else {
+                        aux_hop.clone()
+                    },
+                )
                 .await?
             {
-                Some(port) => neko_runtime::synthetic_socks_spec(&stored.spec, port),
+                Some(port) => {
+                    sidecar_nodes.push(connection.server_id);
+                    neko_runtime::synthetic_socks_spec(&stored.spec, port)
+                }
                 None => stored.spec,
             };
             #[cfg(not(feature = "warp"))]
@@ -3515,6 +3907,7 @@ impl AppService {
         Ok(LoadedRuntimeSpecs {
             specs,
             tun_route_exclude_endpoints,
+            sidecar_nodes,
         })
     }
 
@@ -3919,6 +4312,93 @@ impl AppService {
                     .await;
             }
         });
+    }
+
+    /// Re-applies the plan when a WARP sidecar that the applied plan runs on has exited (ADR-0134).
+    ///
+    /// A sidecar is the peer of a `WGx`/`Mu` node, and the plan dials it. Before this, an exit was
+    /// noticed only by the next connect, so a sidecar that died mid-session left every connection
+    /// through its node dead while the snapshot still said the plan was applied. The check is one
+    /// `try_wait` per applied sidecar per tick. A dead sidecar is restarted by the apply itself,
+    /// because `load_runtime_specs` calls `ensure_sidecar_for` for every connection, and the plan is
+    /// recompiled with the port the new sidecar binds.
+    #[cfg(feature = "warp")]
+    fn spawn_sidecar_supervisor(&self) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(SIDECAR_SUPERVISOR_TICK);
+            let mut last_heal: HashMap<String, Instant> = HashMap::new();
+            loop {
+                interval.tick().await;
+                this.supervise_sidecars(&mut last_heal).await;
+            }
+        });
+    }
+
+    /// One supervision pass: find the applied sidecars that have exited, and re-apply once.
+    #[cfg(feature = "warp")]
+    async fn supervise_sidecars(&self, last_heal: &mut HashMap<String, Instant>) {
+        let applied_keys: Vec<String> = self
+            .inner
+            .runtime
+            .snapshot()
+            .applied
+            .connections
+            .iter()
+            .map(|conn| conn.server_id.to_string())
+            .collect();
+        if applied_keys.is_empty() {
+            return;
+        }
+        // A busy actor (`RuntimeBusy`) is not a dead sidecar: the question is asked again next tick.
+        let Ok(dead) = self.inner.warp.exited(applied_keys).await else {
+            return;
+        };
+        if dead.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let cooling = dead.iter().all(|key| {
+            last_heal
+                .get(key)
+                .is_some_and(|at| now.duration_since(*at) < SIDECAR_HEAL_COOLDOWN)
+        });
+        if cooling {
+            return;
+        }
+        for key in &dead {
+            last_heal.insert(key.clone(), now);
+        }
+        // The plan is read again after the question above: the generation must come from the
+        // snapshot the apply is compared against, not from one taken before the round trip.
+        let snapshot = self.inner.runtime.snapshot();
+        let Some(mut desired) = snapshot.desired.clone() else {
+            return;
+        };
+        self.inner
+            .events
+            .log(
+                "warn",
+                "a WARP sidecar exited; restarting the connections that use it",
+            )
+            .await;
+        let profile = match self.active_profile().await {
+            Ok(profile) => profile,
+            Err(error) => {
+                self.inner.events.log("error", error.message).await;
+                return;
+            }
+        };
+        desired.generation = snapshot.applied.generation.saturating_add(1);
+        if let Err(error) = self.apply_runtime(desired, profile).await {
+            self.inner
+                .events
+                .log(
+                    "error",
+                    format!("restarting the WARP sidecar failed: {}", error.message),
+                )
+                .await;
+        }
     }
 
     fn spawn_connection_observer(&self) {
@@ -4383,6 +4863,7 @@ impl AppService {
         &self,
         server_id: Option<ServerId>,
         spec: &ServerSpec,
+        hop: Option<ChainHop>,
     ) -> Result<Option<u16>, PublicError> {
         let Some(secrets) = crate::warp::secrets_from_spec(spec) else {
             return Ok(None);
@@ -4398,7 +4879,7 @@ impl AppService {
         let port = self
             .inner
             .warp
-            .up_spec(&key, secrets)
+            .up_spec(&key, secrets, hop)
             .await
             .map_err(|error| {
                 error.detail(format!(
@@ -4416,7 +4897,11 @@ impl AppService {
     /// As [`Self::ensure_sidecar_for`], plus [`ErrorCode::NotFound`] when the row has vanished between
     /// the caller's compatibility check and this read.
     #[cfg(feature = "warp")]
-    async fn ensure_warp_sidecar(&self, server_id: ServerId) -> Result<(), PublicError> {
+    async fn ensure_warp_sidecar(
+        &self,
+        server_id: ServerId,
+        hop: Option<ChainHop>,
+    ) -> Result<(), PublicError> {
         let spec = self
             .inner
             .db
@@ -4424,9 +4909,107 @@ impl AppService {
             .await?
             .map(|stored| stored.spec)
             .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "server not found"))?;
-        self.ensure_sidecar_for(Some(server_id), &spec)
+        self.ensure_sidecar_for(Some(server_id), &spec, hop)
             .await
             .map(|_| ())
+    }
+
+    /// The hop a sidecar carries while a chain is **applied** (`CD-04`).
+    ///
+    /// Read from the runtime's own snapshot: intent lives in `desired.chain` and the `epoch` in
+    /// `applied.chain`. `None` when no chain is applied, which is what keeps `chain = off` — and
+    /// `S-A`, intent on with no Primary — starting a sidecar identical to the ordinary one (`R3`).
+    #[cfg(feature = "warp")]
+    fn current_chain_hop(&self) -> Option<ChainHop> {
+        let snapshot = self.inner.runtime.snapshot();
+        let epoch = snapshot.applied.chain.as_ref()?.epoch;
+        let desired = snapshot.desired.as_ref()?;
+        let session = desired.chain.as_ref()?;
+        // A `chain-in` exists only when a Primary is in the plan (`CD-15`).
+        desired.primary()?;
+        Some(ChainHop::from_route(
+            &ChainRoute::from_session(session),
+            epoch,
+        ))
+    }
+
+    /// The hop a node's sidecar carries under the **applied** plan (`CD-04`).
+    ///
+    /// `None` for the Primary's own sidecar — it dials its node directly, and chaining it through its
+    /// own `chain-in` would be a loop — and for every node when no chain is applied. The connect and
+    /// test paths know a node's id but not its role in the plan, so the role is read here;
+    /// `load_runtime_specs` reads it from the plan it is compiling instead.
+    #[cfg(feature = "warp")]
+    fn sidecar_hop_for_node(&self, server_id: ServerId) -> Option<ChainHop> {
+        let snapshot = self.inner.runtime.snapshot();
+        let is_primary = snapshot
+            .desired
+            .as_ref()
+            .and_then(|desired| desired.primary())
+            .is_some_and(|primary| primary.server_id == server_id);
+        if is_primary {
+            return None;
+        }
+        self.current_chain_hop()
+    }
+
+    /// The hop a plan **being applied** attaches, computed from the plan itself rather than from the
+    /// snapshot, because the snapshot still describes the previous apply.
+    ///
+    /// The `epoch` here is the one currently applied (or `0` when none is). The apply decides the new
+    /// one, so a moved `epoch` is reconciled **after** the apply by [`Self::reconcile_chain_sidecars`].
+    #[cfg(feature = "warp")]
+    fn chain_hop_for(&self, desired: &DesiredRuntime) -> Option<ChainHop> {
+        let session = desired.chain.as_ref()?;
+        desired.primary()?;
+        let epoch = self
+            .inner
+            .runtime
+            .snapshot()
+            .applied
+            .chain
+            .map_or(0, |chain| chain.epoch);
+        Some(ChainHop::from_route(
+            &ChainRoute::from_session(session),
+            epoch,
+        ))
+    }
+
+    /// Restart the chained sidecars after an apply whose `epoch` advanced (`CD-09`).
+    ///
+    /// `up_spec`'s digest covers the `epoch` (`CD-24`), so re-running the start with the new one is
+    /// what moves a sidecar the Primary restart left pointing at a listener that is gone. Only the
+    /// **AUX** sidecars are reconciled: the Primary's is deliberate and un-chained. Best-effort — a
+    /// sidecar that will not restart is logged, not raised — because the apply it belongs to has
+    /// already succeeded.
+    #[cfg(feature = "warp")]
+    async fn reconcile_chain_sidecars(&self, snapshot: &RuntimeSnapshot) {
+        if snapshot.applied.chain.is_none() {
+            return;
+        }
+        let Some(hop) = self.current_chain_hop() else {
+            return;
+        };
+        let Some(desired) = snapshot.desired.clone() else {
+            return;
+        };
+        for connection in desired.aux() {
+            if let Err(error) = self
+                .ensure_warp_sidecar(connection.server_id, Some(hop.clone()))
+                .await
+            {
+                self.inner
+                    .events
+                    .log(
+                        "debug",
+                        format!(
+                            "a chained WARP sidecar was not re-started: {}",
+                            error.message
+                        ),
+                    )
+                    .await;
+            }
+        }
     }
 
     /// The node ids the **current** plan carries, in the spelling the sidecar registry uses.
@@ -4613,21 +5196,64 @@ impl AppService {
     /// down, AUX listeners included, which is a coarser operation than "stop pointing the user at
     /// this one server".
     ///
-    /// Implemented as [`Self::toggle_aux`] with no slot for the current Primary, because that is
-    /// exactly what that method already does to a connection: it leaves the member out of the set
-    /// and — by `DesiredRuntime::normalize` — a plan with no Primary is an admissible state.
-    /// Auxiliary listeners pointed at other servers survive, which is what the handbook's `OFF`
-    /// wants: `w` is about the Primary, not about the user's other channels.
+    /// It used to be written as [`Self::toggle_aux`] called on the Primary's own id, because that
+    /// method's removal branch was role-blind and therefore did the right thing by accident. It no
+    /// longer is: `toggle_aux` now reads the **non-primary** entry, so handing it the Primary's id is
+    /// an *add* — and an add of a server that holds the Primary role is `M-9`'s refusal. Dropping the
+    /// role is its own operation with its own body.
+    ///
+    /// Auxiliary listeners pointed at other servers survive, which is what the handbook's `OFF` wants:
+    /// this is about the Primary, not about the user's other channels. The chain **intent** survives
+    /// too (`CD-16`), because the session's port and password are fixed and a disconnect is not a
+    /// decision to leave chain mode — which is exactly what `M-8` tells the user.
+    ///
+    /// # The Primary may be the only connection
+    ///
+    /// A plan whose only member is the Primary cannot become an empty plan: `DesiredRuntime::normalize`
+    /// refuses `socks_enabled` with no connections. So the runtime is **stopped** rather than handed a
+    /// plan the coordinator must reject, which is also what the user means by disconnecting the last
+    /// thing they had connected.
     ///
     /// # Errors
     ///
-    /// As [`Self::toggle_aux`]. A machine that has no Primary is not a failure: it answers with the
-    /// current snapshot.
-    pub async fn disconnect_primary(&self) -> Result<(), PublicError> {
-        let Some(current) = self.current_primary() else {
-            return Ok(());
+    /// Whatever [`Self::apply_runtime`] returns, and [`Self::stop_runtime`]'s when the Primary was the
+    /// only connection. A machine that has no Primary is not a failure: it answers with the current
+    /// snapshot.
+    pub async fn disconnect_primary(&self) -> Result<RuntimeSnapshot, PublicError> {
+        let current = self.inner.runtime.snapshot();
+        let Some(primary) = current
+            .desired
+            .as_ref()
+            .and_then(|desired| desired.primary())
+            .map(|connection| connection.server_id)
+        else {
+            return Ok(current);
         };
-        self.toggle_aux(current, None).await.map(|_| ())
+        let profile = self.active_profile().await?;
+        let conns: Vec<RuntimeConnection> = current
+            .desired
+            .as_ref()
+            .map(|desired| desired.connections.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .filter(|connection| !(connection.primary && connection.server_id == primary))
+            .cloned()
+            .collect();
+        if conns.is_empty() {
+            return self.stop_runtime().await;
+        }
+        let desired = DesiredRuntime {
+            generation: current.applied.generation.saturating_add(1),
+            profile_id: profile.id,
+            socks_enabled: true,
+            tun_enabled: current.desired.as_ref().is_some_and(|d| d.tun_enabled),
+            connections: conns,
+            chain: current
+                .desired
+                .as_ref()
+                .and_then(|desired| desired.chain.clone()),
+        };
+        self.apply_runtime(desired, profile).await
     }
 
     /// The server holding the Primary role, if any — the one place this answer is produced.
@@ -5930,6 +6556,14 @@ fn runtime_owns_applied_port(conns: &[AppliedConnection], port: u16) -> bool {
     conns.iter().any(|conn| conn.socks_addr.port() == port)
 }
 
+/// How often the sidecar supervisor asks whether a sidecar of the applied plan has exited (ADR-0134).
+#[cfg(feature = "warp")]
+const SIDECAR_SUPERVISOR_TICK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The least time between two heal passes for the same sidecars (ADR-0134).
+#[cfg(feature = "warp")]
+const SIDECAR_HEAL_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// Pure, and that is the point: "Enter changes the Primary role and nothing else" is an invariant
 /// over a set, and an invariant that can only be exercised through a store, a coordinator and a
 /// process spawn is an invariant nobody exercises. The three cases it encodes are the three the user
@@ -5952,6 +6586,24 @@ fn runtime_owns_applied_port(conns: &[AppliedConnection], port: u16) -> bool {
 /// The final loop restores the invariant [`DesiredRuntime::normalize`] enforces — index 0 is the
 /// Primary and nothing else is — so the set this returns is valid on its own rather than only after
 /// the coordinator has had a look at it.
+/// The ports a fresh `chain-in` must not take: every connection port the plan already owns, plus the
+/// TUN bridge when a tunnel is enabled (`CD-05`, `§4.6`).
+///
+/// The AUX block itself is excluded by [`neko_domain::is_chain_port`] rather than listed here, so a
+/// base inside the window cannot hand `chain-in` a port the block owns even though this helper never
+/// saw the base.
+fn chain_reserved_ports(desired: &DesiredRuntime, base: u16) -> Vec<u16> {
+    let mut reserved: Vec<u16> = desired
+        .connections
+        .iter()
+        .filter_map(|conn| conn.socks_port)
+        .collect();
+    if desired.tun_enabled {
+        reserved.push(neko_domain::tun_bridge_port(base));
+    }
+    reserved
+}
+
 fn with_primary(
     mut conns: Vec<RuntimeConnection>,
     incoming: RuntimeConnection,
@@ -5962,15 +6614,11 @@ fn with_primary(
     {
         return conns;
     }
-    if let Some(pos) = conns
-        .iter()
-        .position(|conn| conn.server_id == incoming.server_id)
-    {
-        conns.remove(pos);
-    }
-    if !conns.is_empty() {
-        conns.remove(0);
-    }
+    // The incoming server may already hold an AUX slot: it leaves that slot to become the Primary.
+    conns.retain(|conn| conn.server_id != incoming.server_id);
+    // The old Primary leaves the plan. It is found by its role flag and never by its position: an
+    // AUX-only plan has no Primary, and `remove(0)` there silently dropped a live AUX channel (P0.1).
+    conns.retain(|conn| !conn.primary);
     conns.insert(0, incoming);
     for (index, conn) in conns.iter_mut().enumerate() {
         conn.primary = index == 0;
@@ -5981,6 +6629,47 @@ fn with_primary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn runtime_conn(server_id: ServerId, primary: bool) -> RuntimeConnection {
+        RuntimeConnection {
+            group_id: GroupId::new(),
+            server_id,
+            profile_id: ProfileId::new(),
+            socks_port: None,
+            primary,
+            share_lan: false,
+        }
+    }
+
+    /// P0.1: a plan with no Primary keeps every AUX channel when a Primary is connected.
+    #[test]
+    fn with_primary_keeps_every_aux_when_the_plan_has_no_primary() {
+        let (a, b, c) = (ServerId::new(), ServerId::new(), ServerId::new());
+        let conns = with_primary(
+            vec![runtime_conn(a, false), runtime_conn(b, false)],
+            runtime_conn(c, true),
+        );
+        let ids: Vec<ServerId> = conns.iter().map(|conn| conn.server_id).collect();
+        assert_eq!(ids, vec![c, a, b]);
+        assert!(conns[0].primary && !conns[1].primary && !conns[2].primary);
+    }
+
+    /// The old Primary is replaced, and an AUX that becomes the Primary leaves its AUX slot.
+    #[test]
+    fn with_primary_replaces_the_primary_and_promotes_an_aux_in_place() {
+        let (p, a, c) = (ServerId::new(), ServerId::new(), ServerId::new());
+        let conns = with_primary(
+            vec![
+                runtime_conn(p, true),
+                runtime_conn(a, false),
+                runtime_conn(c, false),
+            ],
+            runtime_conn(c, true),
+        );
+        let ids: Vec<ServerId> = conns.iter().map(|conn| conn.server_id).collect();
+        assert_eq!(ids, vec![c, a]);
+        assert!(conns[0].primary && !conns[1].primary);
+    }
 
     fn test_summary(
         group_id: GroupId,
@@ -6007,6 +6696,7 @@ mod tests {
             sort_order,
             search_key: name.to_ascii_lowercase().into(),
             update_rev: 0,
+            measured_via_chain: false,
         }
     }
 

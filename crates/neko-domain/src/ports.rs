@@ -36,7 +36,7 @@
 //! # What is *not* in the block: the WARP sidecar
 //!
 //! A WARP node is an ordinary `servers` row whose peer is a loopback process this product owns — the
-//! xray sidecar for WireGuard, `usque` for MASQUE (`ADR-0099`). That process's SOCKS port is an
+//! xray sidecar for `WireGuard`, `usque` for MASQUE (`ADR-0099`). That process's SOCKS port is an
 //! **internal** address: nothing a user types ever names it, and the plan that dials it is recompiled
 //! with whatever port the process actually bound. It is therefore chosen the way
 //! [`crate::ports`]'s neighbour `neko-runtime::xray` chooses the xhttp sidecar's port — by the
@@ -130,6 +130,79 @@ pub fn is_aux_port(base: u16, port: u16) -> bool {
 /// a block that is refused: the ports would silently become low numbers another service owns. The
 /// ceiling is therefore the base whose **last AUX port** is `u16::MAX`.
 pub const MAX_BASE_PORT: u16 = u16::MAX - AUX_SLOTS;
+
+/// The TUN bridge's loopback port when the base leaves it free (`CD-22`, `ADR-0132`).
+///
+/// This was a literal in `neko-runtime`. At every base in `2193..=2208` the block
+/// `base..=base + AUX_SLOTS` contains it, so the bridge and an AUX channel bound the same port
+/// (`P0.2`). The number is kept as the answer for every other base, so an ordinary configuration
+/// does not change.
+pub const TUN_BRIDGE_DEFAULT_PORT: u16 = 2208;
+
+/// The TUN bridge's loopback port for `base`.
+///
+/// [`TUN_BRIDGE_DEFAULT_PORT`] unless the Primary-and-AUX block `base..=base + AUX_SLOTS` contains
+/// it. Then the bridge takes the first port above that block, which no port of the block can be.
+/// The rule cannot wrap: it fires only for bases up to `2208`, so its answer is at most `2224`.
+#[must_use]
+pub const fn tun_bridge_port(base: u16) -> u16 {
+    let block_end = base.saturating_add(AUX_SLOTS);
+    if base <= TUN_BRIDGE_DEFAULT_PORT && TUN_BRIDGE_DEFAULT_PORT <= block_end {
+        block_end.saturating_add(1)
+    } else {
+        TUN_BRIDGE_DEFAULT_PORT
+    }
+}
+
+/// The first port `chain-in` may be given (`CD-05`, chain handbook §4.6).
+pub const CHAIN_PORT_FIRST: u16 = 20_000;
+
+/// The last port `chain-in` may be given.
+///
+/// The window sits below every desktop platform's ephemeral range — `32768…60999` on Linux,
+/// `49152…65535` on macOS and Windows — because a port the OS hands to an outgoing connection is a
+/// port a bind probe can win and then lose. Handbook §6 records the limit: a machine with a
+/// widened ephemeral range can still collide, and the answer there is the retry and `PortBusy`,
+/// not reading the platform's setting.
+///
+/// That bound is asserted **at compile time**, so widening the window is a build failure rather
+/// than a test somebody has to remember to run.
+pub const CHAIN_PORT_LAST: u16 = 32_767;
+
+const _: () = assert!(
+    CHAIN_PORT_LAST < 32_768,
+    "Linux starts its ephemeral range at 32768"
+);
+const _: () = assert!(
+    CHAIN_PORT_LAST < 49_152,
+    "macOS and Windows start theirs at 49152"
+);
+
+/// Whether `port` may be taken by `chain-in` for an installation whose block starts at `base`.
+///
+/// Two owners share this namespace and neither may be handed out: the Primary-and-AUX block
+/// `base..=base + AUX_SLOTS`, and the TUN bridge. The bridge is always **below** [`CHAIN_PORT_FIRST`]
+/// — [`tun_bridge_port`] answers `2208` or at most `2224` — so it cannot collide with this window,
+/// and the property test below is what keeps that from becoming an assumption the day the default
+/// moves.
+///
+/// The port is *chosen* by a bind probe in `neko-runtime`; this is only the predicate that says
+/// which answers are admissible, so the range and the two exclusions live in one place (`R14`).
+///
+/// # Why the bounds are written out
+///
+/// `clippy::manual_range_contains` would rather see `(FIRST..=LAST).contains(&port)`, and that
+/// method is not `const` (`E0658`). This predicate is a function of two compile-time constants and
+/// is `const` on purpose, so dropping `const` to satisfy a lint is the trade the lint is asking
+/// for — and it is the wrong one. Allowed here, once, with the reason.
+#[must_use]
+#[allow(clippy::manual_range_contains)]
+pub const fn is_chain_port(base: u16, port: u16) -> bool {
+    if port < CHAIN_PORT_FIRST || port > CHAIN_PORT_LAST {
+        return false;
+    }
+    !(port >= base && port <= base.saturating_add(AUX_SLOTS))
+}
 
 /// Parse a base port as a launcher writes it.
 ///
@@ -227,5 +300,139 @@ mod tests {
     fn the_derivations_saturate_rather_than_wrap() {
         assert_eq!(last_aux_port(u16::MAX), u16::MAX);
         assert_eq!(aux_port(u16::MAX, AUX_SLOTS), Some(u16::MAX));
+    }
+}
+
+#[cfg(test)]
+mod tun_bridge_tests {
+    use super::*;
+
+    /// The ordinary base keeps the default bridge port, so an installation that never moved its
+    /// block sees no change in its TUN configuration.
+    #[test]
+    fn an_ordinary_base_keeps_the_default_bridge_port() {
+        assert_eq!(tun_bridge_port(DEFAULT_BASE_PORT), TUN_BRIDGE_DEFAULT_PORT);
+        assert_eq!(tun_bridge_port(3055), 2208);
+    }
+
+    /// `P0.2`: every base whose block holds the default port moves the bridge to the first port
+    /// above the block. The example is the one the defect report used: base 2200 has AUX slot 8 at
+    /// 2208, and the bridge is now 2216.
+    #[test]
+    fn a_block_holding_the_default_port_moves_the_bridge_above_it() {
+        for base in 2193..=2208 {
+            assert_eq!(tun_bridge_port(base), base + 16, "base {base}");
+        }
+        assert_eq!(tun_bridge_port(2200), 2216);
+    }
+
+    /// The edges of the rule: a block that ends just below 2208 or starts just above it does not
+    /// contain the default port, so it keeps it.
+    #[test]
+    fn the_rule_does_not_fire_just_outside_the_range() {
+        assert_eq!(
+            tun_bridge_port(2192),
+            TUN_BRIDGE_DEFAULT_PORT,
+            "block 2192..=2207"
+        );
+        assert_eq!(
+            tun_bridge_port(2209),
+            TUN_BRIDGE_DEFAULT_PORT,
+            "block 2209..=2224"
+        );
+    }
+
+    /// The property the fix exists for, checked for every base the product accepts: the bridge is
+    /// never a port of its own block, so it can never be bound twice.
+    #[test]
+    fn the_bridge_is_never_inside_its_own_block_for_any_usable_base() {
+        for base in 1..=MAX_BASE_PORT {
+            let bridge = tun_bridge_port(base);
+            assert!(
+                !(base..=base + AUX_SLOTS).contains(&bridge),
+                "base {base} gives bridge {bridge} inside its block"
+            );
+        }
+    }
+
+    /// The largest base has no room above its block, and must not wrap: it keeps the default.
+    #[test]
+    fn the_largest_usable_base_does_not_overflow() {
+        assert_eq!(tun_bridge_port(MAX_BASE_PORT), TUN_BRIDGE_DEFAULT_PORT);
+    }
+}
+
+#[cfg(test)]
+mod chain_port_tests {
+    use super::*;
+
+    /// The window is closed at both ends and open inside it, for an installation whose block is
+    /// nowhere near it.
+    #[test]
+    fn the_window_has_the_ends_it_says_it_has() {
+        let base = DEFAULT_BASE_PORT;
+        assert!(!is_chain_port(base, CHAIN_PORT_FIRST - 1));
+        assert!(is_chain_port(base, CHAIN_PORT_FIRST));
+        assert!(is_chain_port(base, CHAIN_PORT_LAST));
+        assert!(!is_chain_port(base, CHAIN_PORT_LAST + 1));
+    }
+
+    /// A base inside the window takes its own block out of it, and nothing else. The example is the
+    /// one the handbook's §4.6 sentence describes: a base of `20000` is admissible, and its block
+    /// `20000..=20015` belongs to the Primary and its AUX channels.
+    #[test]
+    fn a_block_inside_the_window_is_excluded_from_it() {
+        let base = CHAIN_PORT_FIRST;
+        for port in base..=base + AUX_SLOTS {
+            assert!(!is_chain_port(base, port), "port {port} is in the block");
+        }
+        // The port just above the block is in the window and outside the block, so it is the first
+        // admissible answer — the retry the chooser is expected to take. A port below the window is
+        // not admissible at all, which the ends test above covers.
+        assert!(is_chain_port(base, base + AUX_SLOTS + 1));
+    }
+
+    /// The property the two owners of the namespace need: for **every** usable base, no port
+    /// `chain-in` may take is a port the AUX block owns.
+    ///
+    /// The sweep is over the bases whose block can reach into the window, not over the whole space:
+    /// every base times every port would be eight hundred million assertions, which is a benchmark,
+    /// not a test. The last assertion in the loop is the control that keeps the rest from passing
+    /// because the predicate is simply always false.
+    #[test]
+    fn no_admissible_chain_port_is_an_aux_port() {
+        let first_relevant = CHAIN_PORT_FIRST.saturating_sub(AUX_SLOTS);
+        for base in first_relevant..=CHAIN_PORT_LAST {
+            for port in base..=base + AUX_SLOTS {
+                if !(CHAIN_PORT_FIRST..=CHAIN_PORT_LAST).contains(&port) {
+                    continue;
+                }
+                assert!(
+                    !is_chain_port(base, port),
+                    "base {base} would give chain-in the AUX port {port}"
+                );
+            }
+            if base + AUX_SLOTS < CHAIN_PORT_LAST {
+                assert!(
+                    is_chain_port(base, CHAIN_PORT_LAST),
+                    "base {base} refuses a port no block of its own owns, so the predicate is not \
+                     measuring the block"
+                );
+            }
+        }
+    }
+
+    /// The TUN bridge is always below the window, which is why [`is_chain_port`] does not exclude it
+    /// and why the day the bridge's default moves is the day this test fails instead of the day a
+    /// bridge port is handed to `chain-in`.
+    #[test]
+    fn the_tun_bridge_is_always_below_the_chain_window() {
+        for base in 1..=MAX_BASE_PORT {
+            let bridge = tun_bridge_port(base);
+            assert!(
+                bridge < CHAIN_PORT_FIRST,
+                "base {base} puts the TUN bridge at {bridge}, inside the chain window"
+            );
+        }
     }
 }

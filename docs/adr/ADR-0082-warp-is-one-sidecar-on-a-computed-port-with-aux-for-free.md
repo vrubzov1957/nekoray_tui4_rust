@@ -2,6 +2,9 @@
 
 **Status:** Accepted
 **Date:** 2026-10-06
+
+> **Superseded by [`ADR-0135`](ADR-0135-warp-is-an-ordinary-group-a-config-modal-and-a-visibility-toggle.md) (consolidation, iteration 46).** The computed `warp_port(base)` this record confirms is gone: the sidecar binds `127.0.0.1:0` and the OS chooses the port, per node (`ADR-0118`). The current model is in `ADR-0135`; the file is kept as dated history.
+
 **Supersedes:** nothing. **Amends:** nothing — it **confirms** handbook §2.2 W2/W9 and §7.3 against the
 primary source, which the handbook itself had not done.
 **Introduced by:** iteration 26, answering the maintainer's WARP question

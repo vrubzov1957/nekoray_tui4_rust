@@ -51,7 +51,14 @@ const REDACTED: &str = "<redacted>";
 /// `license` is in the list although the account has no such field: handbook §3.3 keeps WARP+ keys out
 /// of the product, and a response that mentions one must not be quoted verbatim into an error simply
 /// because this crate has nowhere to put it.
-const SECRET_KEYS: &[&str] = &["private_key", "access_token", "license"];
+///
+/// `password` and `pass` are here for chain mode (`CD-21`, chain handbook §9). The chain session
+/// password is a 32-byte secret that is written into a sing-box inbound (`users[].password`) and an
+/// Xray outbound (`servers[].users[].pass`) — two names, one secret. Its length would usually save
+/// it, since the run-length rule below catches anything base64-shaped over forty characters, but
+/// "usually" is not a control: a diagnostic is exactly where a short test fixture or a truncated
+/// value would end up, and a config dump is the most likely thing to be quoted into one.
+const SECRET_KEYS: &[&str] = &["private_key", "access_token", "license", "password", "pass"];
 
 /// The shortest run treated as a secret. See the module docs.
 const MIN_SECRET_RUN: usize = 40;
@@ -392,5 +399,34 @@ mod tests {
             let once = redact(&source);
             assert_eq!(redact(&once), once, "a second pass changed the text");
         }
+    }
+
+    /// Chain mode writes one session password into two configs under two different names —
+    /// `users[].password` for a sing-box inbound, `users[].pass` for an Xray outbound — so both names
+    /// are secrets (`CD-21`, chain handbook §9).
+    ///
+    /// The fixtures use a **short** value on purpose. A real session key is 44 base64 characters and
+    /// the run-length rule above would blank it whether or not the key list knew its name; a test
+    /// written with one would pass while the list this test exists for was never consulted.
+    #[test]
+    fn the_chain_session_password_is_blanked_under_both_of_its_names() {
+        let inbound = r#"{"type":"socks","tag":"chain-in","listen":"127.0.0.1","listen_port":20417,"users":[{"username":"chain","password":"s3cret"}]}"#;
+        let redacted = redact(inbound);
+        assert!(
+            !redacted.contains("s3cret"),
+            "the sing-box name leaked: {redacted}"
+        );
+        assert!(redacted.contains("\"password\":\"<redacted>\""));
+
+        let hop = r#"{"tag":"chain-hop","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":20417,"users":[{"user":"chain","pass":"s3cret"}]}]}}"#;
+        let redacted = redact(hop);
+        assert!(
+            !redacted.contains("s3cret"),
+            "the Xray name leaked: {redacted}"
+        );
+        assert!(redacted.contains("\"pass\":\"<redacted>\""));
+        // The user name is not a secret and survives, so the diagnostic still says which entry the
+        // password belonged to.
+        assert!(redacted.contains("\"user\":\"chain\""));
     }
 }

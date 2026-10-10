@@ -22,10 +22,11 @@ const MIGRATION_15: &str = include_str!("../migrations/0015_warp_profiles.sql");
 const MIGRATION_16: &str = include_str!("../migrations/0016_warp_profile_rows.sql");
 const MIGRATION_17: &str = include_str!("../migrations/0017_warp_label.sql");
 const MIGRATION_18: &str = include_str!("../migrations/0018_warp_group_label_backfill.sql");
+const MIGRATION_19: &str = include_str!("../migrations/0019_chain_measured.sql");
 /// A **repair**, not a schema step — see the block in [`migrate`] and the file's own header for why
 /// it lives outside `migrations/`.
 const REPAIR_9: &str = include_str!("../repairs/0009_zapret_last_strategy_restored.sql");
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 18;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 19;
 
 pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
@@ -388,6 +389,23 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         tx.execute_batch(MIGRATION_18)?;
         tx.execute(
             "INSERT INTO schema_migrations(version, applied_at) VALUES(18, ?1)",
+            [now_ms()],
+        )?;
+        tx.commit()?;
+    }
+    if current < 19 {
+        // `0019` — a measurement taken through a chain is marked on its own result row (`CD-14`,
+        // `ADR-0133`). A pure schema step: one additive column with a default, so a database that
+        // predates it reads every row as `0`, which is the correct answer for a database that never
+        // ran chain mode.
+        //
+        // Unlike `0018` this needs no guard beyond the version gate: `ALTER TABLE ... ADD COLUMN` is
+        // already a no-op on a database that has the column, and the version gate is what keeps it
+        // from running twice.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_19)?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(19, ?1)",
             [now_ms()],
         )?;
         tx.commit()?;
@@ -1866,6 +1884,125 @@ mod tests {
             "an empty database has no WARP group to repair, and none may be invented"
         );
         migrate(&conn).expect("a second migrate is idempotent");
+
+        drop(fresh);
+        drop(conn);
+        let _ = std::fs::remove_file(fresh_path);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Build a database that is exactly at schema version 18 — the shape that predates chain mode's
+    /// result mark — so the v18 -> v19 step is exercised against a database that already holds
+    /// measured rows.
+    fn open_v18(path: &Path) -> Connection {
+        let conn = open_v17(path);
+        conn.execute_batch(MIGRATION_18)
+            .expect("migration 18 is guarded and a no-op on a database with no duplicate");
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(18, ?1)",
+            [now_ms()],
+        )
+        .expect("record applied version 18");
+        conn
+    }
+
+    /// `0019` adds one additive column, and every row a pre-chain database holds reads `0`.
+    ///
+    /// The claim is the migration's whole justification (`ADR-0133`): a database that never ran chain
+    /// mode must read every measurement as "not through chain", and it must do so **without a
+    /// backfill** — the column default is the answer, not a repair. The test therefore measures a
+    /// populated database rather than an empty one: an empty database would pass a test that a
+    /// forgotten `DEFAULT` also passes.
+    ///
+    /// The last two assertions are the properties the fresh-database replay in
+    /// `scripts/verify-static.py` depends on: `migrate` is idempotent, and it builds the current
+    /// schema from empty.
+    #[test]
+    fn upgrading_a_v18_database_marks_every_existing_measurement_as_not_through_chain() {
+        let path = std::env::temp_dir().join(format!(
+            "nekotui-migrate-v18-chain-measured-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let conn = open_v18(&path);
+        let group = seed_v3_catalog(&conn);
+        let now = now_ms();
+        // A row with a **complete** result, which is the shape a pre-migration measurement leaves:
+        // if the column were added without its default, or backfilled wrongly, this is the row that
+        // would show it. The count is taken over the whole table rather than over this row alone,
+        // because `seed_v3_catalog` puts rows there too and a cascade would be invisible in a
+        // per-row check.
+        let measured_id = ServerId::new();
+        conn.execute(
+            "INSERT INTO servers(id,group_id,protocol,address,port,name,dedupe_key,sort_order,\
+             search_key,spec_schema_version,spec_json,created_at,updated_at,test_status,latency_ms,\
+             speed_down_mbps,speed_up_mbps,last_test_at) \
+             VALUES(?1,?2,'vless','example.com',443,'measured','vless:1',0,'measured',1,\
+             '{\"protocol\":\"vless\"}',?3,?3,'available',42,88.0,7.0,?3)",
+            params![measured_id.to_string(), group.to_string(), now],
+        )
+        .expect("seed a measured server");
+        let before = count(&conn, "SELECT COUNT(1) FROM servers");
+        assert!(
+            !column_exists(&conn, "servers", "measured_via_chain").expect("read the table shape"),
+            "the fixture must predate the column, or the test proves nothing"
+        );
+
+        migrate(&conn).expect("upgrade to the current schema");
+
+        assert!(
+            column_exists(&conn, "servers", "measured_via_chain").expect("read the table shape"),
+            "0019 must add the column"
+        );
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(1) FROM servers WHERE measured_via_chain <> 0"
+            ),
+            0,
+            "a database that never ran chain mode reads every measurement as direct"
+        );
+        assert_eq!(
+            count(&conn, "SELECT COUNT(1) FROM servers"),
+            before,
+            "the migration is additive: no row is rebuilt, moved or dropped"
+        );
+        assert_eq!(
+            count(
+                &conn,
+                &format!("SELECT COUNT(1) FROM servers WHERE id='{measured_id}' AND latency_ms=42")
+            ),
+            1,
+            "the measured row kept its numbers, not just its place in the table"
+        );
+        // The column is writable, which is the other half of an additive step: a migration that
+        // added a read-only projection would pass every assertion above and still be useless.
+        conn.execute(
+            "UPDATE servers SET measured_via_chain=1 WHERE id=?1",
+            [measured_id.to_string()],
+        )
+        .expect("the column takes a write");
+        assert_eq!(
+            count(
+                &conn,
+                &format!(
+                    "SELECT COUNT(1) FROM servers WHERE id='{measured_id}' AND measured_via_chain=1"
+                )
+            ),
+            1
+        );
+
+        // Idempotent, and the schema builds from empty — the two properties `verify-static.py`'s
+        // fresh-database replay relies on.
+        migrate(&conn).expect("a second migrate is idempotent");
+        let fresh_path = std::env::temp_dir().join(format!(
+            "nekotui-migrate-v19-fresh-{}.sqlite3",
+            uuid::Uuid::now_v7()
+        ));
+        let fresh = Connection::open(&fresh_path).expect("open a fresh database");
+        migrate(&fresh).expect("build the current schema from empty");
+        assert!(
+            column_exists(&fresh, "servers", "measured_via_chain").expect("read the table shape")
+        );
 
         drop(fresh);
         drop(conn);

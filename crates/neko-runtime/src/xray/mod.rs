@@ -130,7 +130,7 @@ impl RunningXray {
             ));
         }
         std::fs::create_dir_all(runtime_dir).map_err(io_error)?;
-        set_private_dir(runtime_dir)?;
+        neko_platform::fs_private::set_private_dir(runtime_dir, "the Xray runtime directory")?;
         let reservation = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .map_err(io_error)?;
         let socks_port = reservation.local_addr().map_err(io_error)?.port();
@@ -138,7 +138,11 @@ impl RunningXray {
         let config = generate_config(spec, socks_port)?;
         let config_path =
             runtime_dir.join(format!("xray-{}-{socks_port}.json", std::process::id()));
-        write_private_json(&config_path, &config)?;
+        let bytes = serde_json::to_vec_pretty(&config).map_err(|error| {
+            PublicError::new(ErrorCode::Internal, "failed to serialize Xray config")
+                .detail(error.to_string())
+        })?;
+        neko_platform::fs_private::write_private(&config_path, &bytes, "the Xray config")?;
         if let Err(error) = validate_config(&info.path, &config_path).await {
             let _ = std::fs::remove_file(&config_path);
             return Err(error);
@@ -581,36 +585,6 @@ fn semantic_hash(spec: &ServerSpec) -> Result<String, PublicError> {
         .detail(error.to_string())
     })?;
     Ok(hex::encode(Sha256::digest(bytes)))
-}
-
-fn write_private_json(path: &Path, value: &Value) -> Result<(), PublicError> {
-    use std::io::Write;
-    let bytes = serde_json::to_vec_pretty(value).map_err(|error| {
-        PublicError::new(ErrorCode::Internal, "failed to serialize Xray config")
-            .detail(error.to_string())
-    })?;
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).truncate(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path).map_err(io_error)?;
-    file.write_all(&bytes).map_err(io_error)?;
-    file.sync_all().map_err(io_error)
-}
-
-/// Restrict a freshly created state directory to the owner. Unix sets the mode; Windows has the
-/// caller's ACL already, so the argument is what the call site passes and unused here.
-#[cfg_attr(not(unix), allow(unused_variables))]
-fn set_private_dir(path: &Path) -> Result<(), PublicError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(io_error)?;
-    }
-    Ok(())
 }
 
 fn unsupported(message: impl Into<String>) -> PublicError {

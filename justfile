@@ -544,6 +544,30 @@ warp-check:
 warp-live:
     cargo test -p neko-runtime --locked --features warp --test warp_live -- --ignored --nocapture
 
+# The chain gates (chain handbook §3.1, §10): `chain_live.rs` against the **pinned** engines. `upstreams`
+# first, because every gate is a claim about what sing-box 1.14.3 or Xray 26.3.27 accepts and a claim
+# measured against another build is not evidence. The test itself refuses to run quietly without a
+# pinned binary: it panics naming every path it tried and the variable that overrides them, which is
+# the handbook's own rule that a missing pin fails the recipe instead of skipping the gate.
+#
+# `--features warp` for the same reason `warp-check` carries it: S3 renders a real WireGuard sidecar
+# through `neko_runtime::warp`, which `ADR-0084` puts behind the feature. `ADR-0105` turned it on by
+# default, so today the flag is a no-op — but if the default is ever flipped back, a run without it
+# would compile S3 to nothing and this recipe would report a pass for a gate it never ran.
+chain-spikes: upstreams
+    cargo test -p neko-runtime --locked --features warp --test chain_live -- --ignored --test-threads=1
+
+# `chain-spikes` plus the three suites the handbook requires before a pin is upgraded (§14.3): the TUI,
+# the API and the control slice. Run over the **whole** of each package rather than through a `chain`
+# name filter, because a filter that matches nothing reports success after running zero tests, which is
+# the failure mode the comment on `warp-check` already warns about. `neko-control` is here because
+# `chain_slice.rs` — PR A's own exit criterion (§3.4) — lives in it; until iteration 47 it lived
+# nowhere, which is why this recipe had only two lines.
+chain-check: chain-spikes
+    cargo test -p neko-tui --locked
+    cargo test -p neko-api --locked
+    cargo test -p neko-control --locked
+
 # The release-side smokes, network-free: five fabricated platform bundles through the real archivist
 # and metadata script (which is where `bin/usque` is required), then the generated installer
 # unpacking one of them and launching the stub. Runs in a temp directory, so a real `dist/` produced

@@ -50,6 +50,21 @@ pub enum Action {
     /// resolver is a local service the system resolver is pointed at. Sharing a key would mean the
     /// header could not show both at once, which is exactly what it has to do.
     Dns,
+    /// The `Shift+C` key: turn chain intent on or off (handbook §7.1, `CD-01`, `CD-16`).
+    ///
+    /// A key of its own rather than a modifier on [`Self::SelectConnect`], because chain is a **plan
+    /// over** the runtime rather than a way of serving the current mode: the key has to work with no
+    /// Primary connected (the mode then turns on as a plan, `S-A`), which is exactly the state in
+    /// which `Enter` has nothing to connect.
+    ///
+    /// It raises a confirmation and nothing else — the transaction is the confirm handler's, and the
+    /// body is composed from the snapshot by [`crate::chain_view::ChainPrompt`] — so it is a **local**
+    /// action: it neither reads nor writes the backend, and it belongs in `reduce_local` beside the
+    /// other modal-raising keys.
+    ///
+    /// There is no Cargo feature for chain (`CD-20`): the emergency switch is the `ChainSupport`
+    /// table, and a key that disappeared with a build flag would be a second, undocumented switch.
+    Chain,
     /// The `w` key: show or hide the `WARP` group (`ADR-0104`, `ADR-0112`).
     ///
     /// It used to be `WarpToggle` — the emergency channel's on/off — and the meaning moved rather than
@@ -334,6 +349,17 @@ pub const BINDINGS: &[Binding] = &[
         "shift+h",
         "dns resolver",
         Action::Dns,
+        HotkeyContext::Runtime,
+        true
+    ),
+    // Chain sits beside the other two mode controls (`z`/`H`) and is registered here rather than in a
+    // gated slice because chain has no Cargo feature (`CD-20`). `shift+c` is the label the handbook
+    // §7.1 fixes; the Russian layout's `С` reaches the same action through
+    // `normalize_russian_layout`, exactly as `shift+h` reaches it through `Р`.
+    bind!(
+        "shift+c",
+        "chain",
+        Action::Chain,
         HotkeyContext::Runtime,
         true
     ),

@@ -3,6 +3,9 @@
 pub mod app;
 mod backup;
 pub mod catalog;
+// Chain mode's control-side pre-flight (handbook §5.1). Behind no feature: the policy table it reads
+// is unconditional, and the connect paths it guards exist in every build.
+pub mod chain;
 pub mod diagnostics;
 pub mod dns;
 pub mod event_hub;

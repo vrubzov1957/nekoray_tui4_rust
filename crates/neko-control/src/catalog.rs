@@ -163,6 +163,14 @@ fn apply_patch(row: &mut ServerSummary, update_rev: u64, patch: ServerPatch) {
     if let Some(value) = patch.geo_city {
         row.geo_city = value.map(Into::into);
     }
+    // `CD-14`: the chain mark rides the same patch as the number it qualifies, and **absent means
+    // leave it alone** — the same tri-state the store's `patch_latency`/`patch_speed` use. A `Running`
+    // row, a cancelled probe restoring the previous verdict and a compatibility pre-check that never
+    // ran a probe all write a status with no mark, and overwriting with `false` would silently
+    // un-chain a row the user is looking at.
+    if let Some(value) = patch.measured_via_chain {
+        row.measured_via_chain = value;
+    }
     if let Some(value) = patch.traffic_up_total {
         row.traffic_up_total = value;
     }
@@ -198,7 +206,58 @@ mod tests {
             sort_order: 0,
             search_key: Arc::from("node 127.0.0.1"),
             update_rev,
+            measured_via_chain: false,
         }
+    }
+
+    /// `CD-14`: the chain mark rides the same patch as the number it qualifies, and the interface has
+    /// to show it — a row whose last measurement ran through a chain but whose cell says nothing is the
+    /// user's "it feels like the tests are not going through the primary", and it was a real defect: the
+    /// store kept the flag and this patch dropped it.
+    ///
+    /// The tri-state is the other half: `None` means "not a measurement", and a patch that carried no
+    /// mark must not clear one a real measurement left.
+    #[test]
+    fn the_chain_mark_rides_the_patch_and_none_leaves_it_alone() {
+        let mut row = row(ServerId::new(), GroupId::new(), 5);
+        assert!(!row.measured_via_chain);
+
+        apply_patch(
+            &mut row,
+            6,
+            ServerPatch {
+                test_status: Some(TestStatus::Available),
+                measured_via_chain: Some(true),
+                ..ServerPatch::default()
+            },
+        );
+        assert!(row.measured_via_chain, "a chained measurement is marked");
+        assert_eq!(row.test_status, TestStatus::Available);
+
+        // A status write with no mark — the `Running` case — must not clear it.
+        apply_patch(
+            &mut row,
+            7,
+            ServerPatch {
+                test_status: Some(TestStatus::Running),
+                ..ServerPatch::default()
+            },
+        );
+        assert!(
+            row.measured_via_chain,
+            "an unmarked patch leaves the mark alone"
+        );
+
+        // And an explicit `false` is the only thing that clears it: the cancelled-probe restore.
+        apply_patch(
+            &mut row,
+            8,
+            ServerPatch {
+                measured_via_chain: Some(false),
+                ..ServerPatch::default()
+            },
+        );
+        assert!(!row.measured_via_chain);
     }
 
     #[tokio::test]

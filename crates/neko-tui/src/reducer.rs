@@ -1,5 +1,6 @@
 use crate::{
     action::Action,
+    chain_view::ChainPrompt,
     layout::NavigationRows,
     state::{FocusPanel, GraphMode, ModalState, ServerSort, UiState},
 };
@@ -14,6 +15,23 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
     }
     match action {
         Action::Help => state.modal = Some(ModalState::Help),
+        // `Shift+C` opens a confirmation and touches nothing (`§5.4`: the modal remembers the
+        // *intent*, not a prepared command). The body is composed here, from the snapshot the press
+        // was made against, so the text cannot change under the cursor while the modal is open; the
+        // generation the confirmation will quote is read from the same snapshot by the confirm
+        // handler. Routed here rather than in `perform_action` because nothing here reads or writes
+        // the backend — the transaction belongs to the confirm.
+        Action::Chain => {
+            // The protocol lookup is the catalogue's, and it is read here because this is the caller
+            // that has the catalogue. The view-model takes **facts** (`R8`) and which row runs which
+            // protocol is one; only M-2's conditional QUIC line reads it.
+            let prompt = {
+                let protocols =
+                    |id: neko_domain::ServerId| state.catalog.row(id).map(|row| row.protocol);
+                ChainPrompt::for_press(&state.runtime, &protocols)
+            };
+            state.modal = Some(ModalState::Chain(prompt));
+        }
         Action::SwitchPanel => {
             state.focus = if state.focus == FocusPanel::Servers {
                 FocusPanel::Log
@@ -472,4 +490,64 @@ mod warp_group_key_tests {
     }
 
     const ROWS: NavigationRows = NavigationRows { servers: 5, log: 5 };
+}
+
+/// `Shift+C` raises the chain confirmation, from the snapshot it was pressed against (handbook §5.4).
+///
+/// The press is a **local** action: it reads the snapshot and opens a modal, and it neither calls the
+/// backend nor prepares a command — the modal remembers the intent and the confirm handler sends it.
+/// These three tests are the whole of that contract.
+#[cfg(test)]
+mod chain_key_tests {
+    use super::*;
+    use crate::state::test_state;
+    use neko_domain::{ChainSnapshot, ServerId};
+
+    const ROWS: NavigationRows = NavigationRows { servers: 5, log: 5 };
+
+    #[test]
+    fn the_chain_key_raises_a_prompt_built_from_the_snapshot() {
+        let mut state = test_state();
+        reduce_local(&mut state, Action::Chain, ROWS);
+        match state.modal {
+            Some(ModalState::Chain(prompt)) => {
+                assert!(prompt.enable, "chain is off, so the press asks to enable");
+                assert_eq!(prompt.title, " Enable chain mode? ");
+            }
+            other => panic!("expected a chain prompt, got {other:?}"),
+        }
+    }
+
+    /// The prompt follows the state it was pressed against, so the same key asks the other way once
+    /// the chain is applied — and the text cannot change under the cursor afterwards, because it was
+    /// composed here rather than at render time.
+    #[test]
+    fn the_prompt_follows_the_state_it_was_pressed_against() {
+        let mut state = test_state();
+        state.runtime.chain = ChainSnapshot {
+            intent: true,
+            applied: true,
+            primary: Some(ServerId::new()),
+            members: Vec::new(),
+        };
+        reduce_local(&mut state, Action::Chain, ROWS);
+        match state.modal {
+            Some(ModalState::Chain(prompt)) => assert!(!prompt.enable, "an applied chain disables"),
+            other => panic!("expected a chain prompt, got {other:?}"),
+        }
+    }
+
+    /// A modal already open swallows the key, like every other local action (`reduce_local`'s first
+    /// guard): `Shift+C` must not replace the modal the user is reading.
+    #[test]
+    fn the_key_does_not_replace_an_open_modal() {
+        let mut state = test_state();
+        state.modal = Some(ModalState::Help);
+        reduce_local(&mut state, Action::Chain, ROWS);
+        assert!(
+            matches!(state.modal, Some(ModalState::Help)),
+            "the help screen survived: {:?}",
+            state.modal
+        );
+    }
 }
