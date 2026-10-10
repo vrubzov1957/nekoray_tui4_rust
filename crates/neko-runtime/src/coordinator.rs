@@ -17,10 +17,10 @@ use crate::{
 #[cfg(feature = "warp")]
 use crate::warp::UsqueInfo;
 use neko_domain::{
-    AppliedConnection, AppliedRuntime, DesiredRuntime, Endpoint, ErrorCode, InstanceId,
-    ObservedRuntime, ObservedSlot, Profile, PublicError, RequiredBackend, RuntimeOwner,
-    RuntimeSlot, RuntimeSnapshot, RuntimeStatus, ServerId, ServerSpec, SlotStates, SplitRule,
-    ZapretEngineSnapshot, ZapretEngineStatus, ZapretStrategyId,
+    AppliedChain, AppliedConnection, AppliedRuntime, ChainRoute, ChainSnapshot, DesiredRuntime,
+    Endpoint, ErrorCode, InstanceId, ObservedRuntime, ObservedSlot, Profile, PublicError,
+    RequiredBackend, RuntimeOwner, RuntimeSlot, RuntimeSnapshot, RuntimeStatus, ServerId,
+    ServerSpec, SlotStates, SplitRule, ZapretEngineSnapshot, ZapretEngineStatus, ZapretStrategyId,
 };
 use neko_platform::{AppPaths, elevation};
 use std::{
@@ -59,6 +59,9 @@ enum Command {
         /// The plan's tunnel endpoints, which the TUN must not capture. The caller resolves them
         /// because the spec map has already been bridged to a loopback SOCKS dial (`ADR-0117`).
         tun_route_exclude_endpoints: Vec<Endpoint>,
+        /// The AUX nodes whose plan entry is a sidecar bridge (`CD-04`). The caller resolves them for
+        /// the same reason as the endpoints above.
+        sidecar_nodes: Vec<ServerId>,
         reply: oneshot::Sender<Result<RuntimeSnapshot, PublicError>>,
     },
     Stop {
@@ -154,6 +157,10 @@ impl RuntimeManager {
             let mut primary_xray: Option<RunningXray> = None;
             let mut tun: Option<RunningSlot> = None;
             let mut aux: Option<RunningSlot> = None;
+            // Counts `chain-in` (re)starts for the life of the actor (`CD-09`). It survives applies
+            // that do not restart the Primary, because `apply_slot` reuses a slot whose semantic
+            // hash is unchanged.
+            let mut chain_epoch: u64 = 0;
             let mut zapret: Option<ZapretEngineSlot<HostEngine>> = None;
             let mut plane = ZapretPlane::idle();
             let mut current = initial;
@@ -170,6 +177,7 @@ impl RuntimeManager {
                                 profile,
                                 split_rules,
                                 tun_route_exclude_endpoints,
+                                sidecar_nodes,
                                 reply,
                             } => {
                                 let result = apply(
@@ -182,12 +190,14 @@ impl RuntimeManager {
                                     &mut primary_xray,
                                     &mut tun,
                                     &mut aux,
+                                    &mut chain_epoch,
                                     &current,
                                     desired,
                                     specs,
                                     profile,
                                     split_rules,
                                     tun_route_exclude_endpoints,
+                                    sidecar_nodes,
                                     socks_port,
                                     controller_port,
                                     linux_auto_redirect,
@@ -524,6 +534,7 @@ impl RuntimeHandle {
         profile: Profile,
         split_rules: Vec<SplitRule>,
         tun_route_exclude_endpoints: Vec<Endpoint>,
+        sidecar_nodes: Vec<ServerId>,
     ) -> Result<RuntimeSnapshot, PublicError> {
         let (tx, rx) = oneshot::channel();
         self.tx
@@ -533,6 +544,7 @@ impl RuntimeHandle {
                 profile,
                 split_rules,
                 tun_route_exclude_endpoints,
+                sidecar_nodes,
                 reply: tx,
             })
             .await
@@ -1042,6 +1054,9 @@ fn apply_failure(
     plane: &ZapretPlane,
 ) -> ApplyFailure {
     let mut snapshot = current.clone();
+    // Intent follows the plan the caller asked for even when the apply failed; `applied` keeps
+    // describing what is really running (`CD-02`, §5.2's failure rule).
+    snapshot.chain.intent = desired.chain.is_some();
     snapshot.desired = Some(desired);
     snapshot.applied.status = if snapshot.applied.connections.is_empty() {
         RuntimeStatus::Failed
@@ -1071,12 +1086,14 @@ async fn apply(
     primary_xray: &mut Option<RunningXray>,
     tun: &mut Option<RunningSlot>,
     aux: &mut Option<RunningSlot>,
+    chain_epoch: &mut u64,
     current: &RuntimeSnapshot,
     desired: DesiredRuntime,
     mut specs: HashMap<ServerId, ServerSpec>,
     profile: Profile,
     split_rules: Vec<SplitRule>,
     tun_route_exclude_endpoints: Vec<Endpoint>,
+    sidecar_nodes: Vec<ServerId>,
     socks_port: u16,
     controller_port: u16,
     linux_auto_redirect: bool,
@@ -1247,6 +1264,9 @@ async fn apply(
     if let Ok(current_exe) = std::env::current_exe() {
         runtime_process_paths.push(current_exe.to_string_lossy().into_owned());
     }
+    // The chain route is the intent, materialised for the compiler (`CD-01`). `None` is the ordinary
+    // mode and renders byte-for-byte what it rendered before chain existed (`R3`).
+    let chain_route = desired.chain.as_ref().map(ChainRoute::from_session);
     let plan = match compile_plan(&CompileInput {
         desired: desired.clone(),
         specs,
@@ -1260,6 +1280,8 @@ async fn apply(
         runtime_process_paths,
         tun_exclude_interfaces: crate::singbox::bypass::tun_exclude_interfaces(),
         tun_route_exclude_endpoints,
+        chain: chain_route,
+        sidecar_nodes,
     }) {
         Ok(plan) => plan,
         Err(message) => {
@@ -1324,6 +1346,10 @@ async fn apply(
 
     // Validate/start dependency order: Primary -> AUX -> TUN. Each supervisor validates candidate
     // config before replacing its old slot. TUN always bridges through Primary.
+    //
+    // The hash before the Primary apply is what tells a (re)start from a reuse, and only a (re)start
+    // advances `chain-in`'s `epoch` (`CD-09`).
+    let primary_hash_before = primary.as_ref().map(|slot| slot.hash.clone());
     if let Err(error) = apply_slot(
         primary,
         plan.primary.as_ref(),
@@ -1340,6 +1366,27 @@ async fn apply(
             current, desired, error, primary, tun, aux, plane,
         ));
     }
+
+    // The chain is applied exactly when a route was compiled **and** the Primary that carries it is
+    // running (`CD-02`). `applied` is a fact about the slot, not the intent: an AUX-only plan with
+    // intent on has no `chain-in` anywhere and reports `applied = false` (`S-A`).
+    let applied_chain = match (
+        desired.chain.as_ref(),
+        desired.primary(),
+        plan.primary.as_ref(),
+    ) {
+        (Some(session), Some(primary_conn), Some(candidate)) => {
+            if primary_hash_before.as_deref() != Some(candidate.semantic_hash.as_str()) {
+                *chain_epoch = chain_epoch.saturating_add(1);
+            }
+            Some(AppliedChain {
+                session_generation: session.generation,
+                epoch: *chain_epoch,
+                primary: primary_conn.server_id,
+            })
+        }
+        _ => None,
+    };
 
     // The sing-box Primary is now bound to either the new/reused Xray loopback sidecar or directly
     // to the remote server. Only after that handoff is live do we retire the old sidecar.
@@ -1431,6 +1478,19 @@ async fn apply(
             }
         })
         .collect::<Vec<_>>();
+    // What the UI reads (`§4.2`): intent and applied as separate facts, no port, no password, no
+    // `epoch`. `members` is non-empty only while applied, because only then does an AUX go through
+    // the chain.
+    let chain_snapshot = ChainSnapshot {
+        intent: desired.chain.is_some(),
+        applied: applied_chain.is_some(),
+        primary: applied_chain.as_ref().map(|chain| chain.primary),
+        members: if applied_chain.is_some() {
+            desired.aux().map(|conn| conn.server_id).collect()
+        } else {
+            Vec::new()
+        },
+    };
     let applied = AppliedRuntime {
         generation: desired.generation,
         plan_hash: Some(plan_hash(&plan)),
@@ -1472,6 +1532,7 @@ async fn apply(
             zapret: runtime_status_for(engine_status_for_health(&plane.health)),
         },
         last_error: tun_error.clone(),
+        chain: applied_chain,
     };
     let observed = observed(
         current.observed.owner,
@@ -1485,6 +1546,7 @@ async fn apply(
         desired: Some(desired),
         applied,
         observed,
+        chain: chain_snapshot,
     };
     match tun_error {
         Some(error) => Err(ApplyFailure { error, snapshot }),
@@ -2001,6 +2063,13 @@ async fn detect_runtime_exit(
             ErrorCode::ExternalProcessFailed,
             format!("Xray sidecar exited unexpectedly: {status}"),
         ));
+        // The chain is a fact about a *live* Primary (`CD-02`, `S-G`): with the runtime down it is no
+        // longer applied, though the intent survives. Leaving it set would have the UI claim a chain
+        // that no process carries.
+        snapshot.applied.chain = None;
+        snapshot.chain.applied = false;
+        snapshot.chain.primary = None;
+        snapshot.chain.members.clear();
         snapshot.observed = observed(
             owner,
             primary,
@@ -2045,6 +2114,11 @@ async fn detect_runtime_exit(
             ErrorCode::ExternalProcessFailed,
             format!("Primary sing-box exited unexpectedly: {status}"),
         ));
+        // `S-G`: a dead Primary takes the chain with it, intent preserved.
+        snapshot.applied.chain = None;
+        snapshot.chain.applied = false;
+        snapshot.chain.primary = None;
+        snapshot.chain.members.clear();
     } else {
         let mut failures = Vec::new();
         if let Some(status) = tun_exit {
@@ -2134,6 +2208,7 @@ async fn stop_all(
     let mut snapshot = current.clone();
     snapshot.desired = None;
     snapshot.applied = AppliedRuntime::default();
+    snapshot.chain = ChainSnapshot::default();
     snapshot.observed = ObservedRuntime {
         owner,
         ..Default::default()

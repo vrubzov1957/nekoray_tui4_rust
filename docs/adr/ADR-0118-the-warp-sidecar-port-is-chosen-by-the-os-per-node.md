@@ -3,7 +3,7 @@
 - **Статус:** принято (итерация 39)
 - **Касается:** `crates/neko-domain/src/ports.rs`, `crates/neko-runtime/src/warp/engine.rs`,
   `crates/neko-control/src/{warp,app}.rs`, `crates/neko-store/src/{warp,actor}.rs`
-- **Отменяет:** `ADR-0100` (виртуальная группа каталога) в части слотов портов; дополняет `ADR-0117`
+- **Отменяет:** `ADR-0100` (виртуальная группа каталога) в части слотов портов; дополняет `ADR-0117` (консолидирован в `ADR-0135`)
 
 ## Контекст
 

@@ -2,6 +2,9 @@
 
 **Status:** Accepted
 **Date:** 2026-10-08
+
+> **Superseded by [`ADR-0135`](ADR-0135-warp-is-an-ordinary-group-a-config-modal-and-a-visibility-toggle.md) (consolidation, iteration 46).** Its conclusion survives and is restated there — the group's keys are the ordinary group's keys, and the sweep is deleted — but the "exactly three differences" it lists is now two: the config modal on `a` and the visibility toggle `w`. The file is kept as dated history.
+
 **Introduced by:** iteration 38, from the maintainer's brief: «добиваемся чтобы warp группа была
 идентична обычной группе … warp группа должна от них отличаться только что на `a` запрашивается
 модалка создания туннеля, временно отключаем возможность вставки в эту группу из буфера обмена … и

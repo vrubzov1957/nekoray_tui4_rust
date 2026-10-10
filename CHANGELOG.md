@@ -1,5 +1,82 @@
 # Changelog
 
+## Unreleased — iteration 46
+
+### Chain mode — PR A completed: the WGx sidecar hop, the sidecar key, and the post-apply restart
+
+- **The WGx hop lives inside the sidecar's own config** (`CD-04`). With a hop,
+  `xray_wg::render` adds a `chain-hop` SOCKS outbound to the sidecar's own `outbounds` list and points
+  the `wireguard` outbound at it through `streamSettings.sockopt.dialerProxy`, **keeping the existing
+  `finalmask`** the decoy wrote (`P0.4`). With no hop the config is byte-for-byte what it was without
+  chain mode (`R3`). An AUX whose bridge is a loopback dial to a sidecar this process owns carries **no**
+  `detour` — the hop is the sidecar's (`CompileInput.sidecar_nodes`).
+- **The sidecar key is `(node, epoch, spec_hash)`** (`CD-24`, `CD-09`). `spec_digest(secrets, hop)` in
+  `neko-control/src/warp.rs` hashes the `WarpSecrets` **and** the hop's port, password and epoch together;
+  a changed hop or a changed epoch restarts the sidecar, and the password stays a `SecretString` so no
+  `Debug` or `tracing` call can print it (`R11`). The digest lives in the actor, not in the runtime's
+  `engine.rs`, because the actor does not own the specification.
+- **The hop is a domain value that carries the epoch.** `ChainHop { port, password: SecretString, epoch }`
+  in `neko-domain/src/chain.rs`, built from the session route and the epoch (`ChainHop::from_route`). It
+  does **not** go into `DesiredRuntime.chain`, `AppliedRuntime.chain` or `RuntimeSnapshot.chain` — the
+  restart is driven by the post-apply reconcile, and the port is preserved by the actor, not by the
+  snapshot.
+- **The epoch moves on every Primary (re)start in chain** (`CD-09`). The coordinator increments
+  `chain_epoch` once per successful Primary start while the route is present, and publishes the applied
+  epoch in `AppliedChain.epoch`.
+- **The restart is reconciled after apply** (`CD-09`, `CD-10`). `load_runtime_specs` runs before the
+  apply, and the epoch is decided during it, so the sidecar is started at load with the current epoch and
+  `AppService` reconciles the sidecars after a successful apply whose applied epoch moved
+  (`reconcile_chain_sidecars`). The second call passes the new epoch, the digest differs, and the actor
+  restarts the sidecar on the port it was holding.
+- **The previous port is tried first** (`CD-10`). A restart tries the held port; only when it is taken does
+  the sidecar take a fresh ephemeral one. In the normal path the sidecar is stopped before it restarts, so
+  the port is free and the AUX plan keeps dialling the same port.
+- **The diagnostic names the cause** (handbook §9). `chain.sidecar_restarted` logs the node id, the epoch,
+  the port, whether the port moved, and the reason — `epoch` when the chain epoch moved and `spec_hash`
+  otherwise. A first start is not reported as a restart.
+- **The compiler's sidecar exemption** (`CD-04`). `CompileInput.sidecar_nodes: Vec<ServerId>` lists the AUX
+  entries that are bridges to a sidecar this process owns, and `compile_aux` skips the hop for those nodes
+  instead of adding a `detour` that would route the loopback dial back through the Primary.
+- **The control seam.** `ensure_sidecar_for(server_id, spec, hop)` starts a sidecar with the hop when a
+  chain is applied; `chain_hop_for(desired)` builds the hop from the intent and the current applied epoch;
+  `current_chain_hop` is the epoch the control layer currently believes; `reconcile_chain_sidecars` re-runs
+  the sidecar starts after an apply whose epoch advanced.
+- New documents: `ADR-0126` (the WGx hop, the sidecar key, the post-apply restart), `ADR-0133` (the
+  `measured_via_chain` flag decision, with the tester write path deferred to iteration 47).
+- New and extended tests: `chain_golden.rs`'s sidecar cases (`chain_on_skips_an_aux_that_is_a_sidecar_bridge`,
+  `chain_on_adds_only_the_entry_and_the_first_rule_to_the_primary`), the `chain_hop` domain test, the
+  `spec_digest` tests in `warp.rs`, and the `xray_wg` hop tests (`a_hop_goes_into_the_sidecar_beside_the_finalmask`,
+  `no_hop_adds_nothing_to_the_sidecar_config`).
+
+### Chain mode — PR A, the sing-box seam (no UI yet)
+
+- **The compiler can build a chain, and building none changes nothing.** `CompileInput.chain:
+  Option<ChainRoute>` is the switch. With a route the Primary's config gains a loopback `chain-in`
+  inbound and its route rule **first**, and each AUX's proxy outbound gains `detour: "chain-hop"`,
+  the shared `chain-hop` SOCKS outbound, and loses its `domain_resolver` (`ADR-0125`, `CD-03`,
+  `CD-06`, `CD-08`). With no route every config is byte-for-byte what it was; `chain_golden.rs`
+  proves the additions are the whole change.
+- **Intent and fact are separate, and the session is not persisted.** `DesiredRuntime.chain`
+  (intent), `AppliedRuntime.chain` (fact) and a secret-free `RuntimeSnapshot.chain` (`ADR-0124`,
+  `CD-01`, `CD-02`). The `DesiredRuntime` field is `#[serde(skip)]`, so the session's port and
+  password never reach `runtime_state.desired_json` and a restart starts with chain off (`S-K`); a
+  round-trip test pins it.
+- **A `chain-in` port is chosen from `20000…32767`** by a bind probe that skips the installation's
+  AUX block and the ports the plan already owns, and a session password is 32 bytes of the
+  OS-seeded CSPRNG in standard base64 (`CD-05`). `ChainRoute` keeps the password a `SecretString`, so
+  no derived `Debug` can print it.
+- **The coordinator consumes the route** and publishes `AppliedChain`/`ChainSnapshot`; `epoch` is
+  incremented when the Primary slot that carries `chain-in` is (re)started (`CD-09`), and an applied
+  chain is cleared when the Primary exits (`S-G`).
+- **The control seam.** `AppService::set_chain` toggles intent through the existing `apply` path
+  (`CD-16`) with the enable pre-flight, and `toggle_aux` refuses a **new** AUX while intent is on but
+  no chain is applied (`CD-12`, `R2`). `neko_control::chain` is the pure policy over
+  `chain_support`.
+- New tests: `crates/neko-runtime/tests/chain_golden.rs`, the `neko_control::chain` pre-flight unit
+  tests, and the domain/wire unit tests for the session, the route and the snapshot.
+- Deferred to a later iteration: the `WGx` sidecar hop (`CD-04`), the sidecar spec-hash key
+  (`CD-24`), `measured_via_chain` with migration `0019` (`CD-14`), and the API/TUI surface (PR B).
+
 ## Unreleased — iteration 44
 
 ### Fixes

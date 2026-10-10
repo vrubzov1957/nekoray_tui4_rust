@@ -1,7 +1,10 @@
+use crate::chain::{
+    chain_hop_socks, chain_in_inbound, chain_in_rule, set_detour, strip_domain_resolver,
+};
 use crate::plan::{RuntimePlan, SlotPlan};
 use neko_domain::{
-    DesiredRuntime, Endpoint, Profile, ProfileMode, RuleAction, RuleKind, RuntimeSlot, ServerId,
-    ServerSpec, SocksVersion, SplitRule, TlsMode, Transport,
+    ChainRoute, DesiredRuntime, Endpoint, Profile, ProfileMode, RuleAction, RuleKind, RuntimeSlot,
+    ServerId, ServerSpec, SocksVersion, SplitRule, TlsMode, Transport,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -52,6 +55,21 @@ pub struct CompileInput {
     /// already been bridged to a loopback SOCKS dial and no longer carries the endpoint
     /// (`ADR-0117`). Empty is a normal value and reproduces the pre-fix configuration exactly.
     pub tun_route_exclude_endpoints: Vec<Endpoint>,
+    /// The chain route, when intent is on (`CD-01`, `CD-03`).
+    ///
+    /// `None` is the ordinary mode and must render **byte-for-byte** what it rendered before this
+    /// field existed (`R3`): `chain-in` and the `detour` are added only when a route is present. The
+    /// route never reaches a config that is not compiled while intent is on, so `S-K` holds (a
+    /// restart rebuilds no chain).
+    pub chain: Option<ChainRoute>,
+    /// The AUX nodes whose plan entry is a **bridge to a sidecar** this process owns — a `WGx`/`Mu`
+    /// node (`ADR-0117`). In chain mode these carry no `detour`: the hop is the sidecar's own dial
+    /// (`CD-04`), and a `detour` on the bridge would route its loopback dial through the Primary.
+    ///
+    /// Produced by the control layer, which is where the bridge is made and the only place that
+    /// knows a spec was replaced with a synthetic SOCKS dial. Empty is a normal value and reproduces
+    /// the ordinary configuration exactly.
+    pub sidecar_nodes: Vec<ServerId>,
 }
 
 pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
@@ -75,6 +93,7 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
     // The Primary is optional. `normalize` above guarantees it is at most one and, when present, at
     // index 0 — but it is looked up by the role flag so an AUX-only set renders no Primary slot
     // rather than building one from a connection that never asked to be it.
+    let chain = input.chain.as_ref();
     let primary = if let Some(primary_conn) = desired.primary() {
         let primary_spec = input
             .specs
@@ -103,6 +122,7 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
             &input.profile,
             &input.split_rules,
             bridge_port,
+            chain,
         )?;
         let mut primary_listeners = vec![SocketAddr::new(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -110,6 +130,12 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
         )];
         if let Some(port) = bridge_port {
             primary_listeners.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+        }
+        // `chain-in` is a real listener of the Primary process, so the readiness probe must cover it:
+        // a Primary that bound 2080 but not the chain entry would otherwise report ready while every
+        // AUX is failing (`I5`).
+        if let Some(route) = chain {
+            primary_listeners.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), route.port));
         }
         Some(slot(
             RuntimeSlot::Primary,
@@ -126,6 +152,8 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
         &desired,
         &input.specs,
         input.controller_port.saturating_add(AUX_CONTROLLER_OFFSET),
+        chain,
+        &input.sidecar_nodes,
     )?;
     let tun = if desired.tun_enabled {
         Some(slot(
@@ -186,6 +214,7 @@ fn single_config(
     profile: &Profile,
     split_rules: &[SplitRule],
     tun_bridge_port: Option<u16>,
+    chain: Option<&ChainRoute>,
 ) -> Result<Value, String> {
     let mut proxy = outbound(spec)?;
     proxy["tag"] = json!("proxy");
@@ -193,6 +222,12 @@ fn single_config(
         json!({"type":"socks","tag":"socks-in","listen":listen.ip().to_string(),"listen_port":listen.port()}),
     ];
     let mut route_rules = Vec::new();
+    // `CD-06`: the chain rule stands **first**, before the TUN bridge and every user rule, so no
+    // split rule can route a chained AUX request somewhere other than the Primary's own proxy.
+    if let Some(route) = chain {
+        inbounds.push(chain_in_inbound(route.port, route.password.expose()));
+        route_rules.push(chain_in_rule());
+    }
     if let Some(port) = tun_bridge_port {
         inbounds.push(
             json!({"type":"socks","tag":"tun-bridge-in","listen":"127.0.0.1","listen_port":port}),
@@ -222,6 +257,8 @@ fn compile_aux(
     desired: &DesiredRuntime,
     specs: &HashMap<ServerId, ServerSpec>,
     controller_port: u16,
+    chain: Option<&ChainRoute>,
+    sidecar_nodes: &[ServerId],
 ) -> Result<Option<SlotPlan>, String> {
     // The AUX channels are the non-Primary members, read by role rather than by position: with the
     // Primary held zero or one times, `.skip(1)` would drop a real AUX channel on an AUX-only set.
@@ -233,6 +270,9 @@ fn compile_aux(
     let mut outbounds = Vec::new();
     let mut rules = Vec::new();
     let mut listeners = Vec::new();
+    // Whether any AUX actually dials through the hop. When every AUX is a sidecar bridge, the
+    // `chain-hop` outbound would be declared and never used.
+    let mut any_chained = false;
     for (idx, conn) in aux.into_iter().enumerate() {
         let spec = specs
             .get(&conn.server_id)
@@ -244,9 +284,31 @@ fn compile_aux(
         let mut out = outbound(spec)?;
         out["tag"] = json!(out_tag);
         out["domain_resolver"] = domain_resolver("local");
+        // `CD-04`: an AUX whose entry is a bridge to a sidecar this process owns (`WGx`/`Mu`) carries
+        // no chain keys. Its WireGuard UDP is the sidecar's own dial, and a `detour` here would send
+        // that loopback dial through the Primary and back. The hop lives in the sidecar's config
+        // instead (`xray_wg::render`).
+        if chain.is_some() && !sidecar_nodes.contains(&conn.server_id) {
+            // `CD-08`: the proxy's own server name must not be resolved on the local resolver before
+            // the dial, or the lookup leaves the machine outside the chain. The key is removed, not
+            // changed; the value above stays for the ordinary (non-chain) path, which is not passed
+            // through here.
+            strip_domain_resolver(&mut out);
+            // `CD-03`: the AUX's proxy dials the Primary's `chain-in` and then the node. The `detour`
+            // names the hop outbound; the AUX itself stays a separate process.
+            set_detour(&mut out).map_err(str::to_owned)?;
+            any_chained = true;
+        }
         outbounds.push(out);
         rules.push(json!({"inbound":[in_tag],"outbound":out_tag}));
         listeners.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+    }
+    // One hop outbound serves every AUX that dials through it: they all dial the same `chain-in` with
+    // the same session credentials (`CD-03`). Declared only when at least one AUX uses it.
+    if let Some(route) = chain
+        && any_chained
+    {
+        outbounds.push(chain_hop_socks(route.port, route.password.expose()));
     }
     outbounds.push(json!({"type":"direct","tag":"direct"}));
     let config = json!({
@@ -859,6 +921,7 @@ mod tests {
             9090,
             &global_profile(),
             &[],
+            None,
             None,
         )
         .expect("compile primary config");

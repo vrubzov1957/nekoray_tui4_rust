@@ -2,6 +2,9 @@
 
 **Status:** Accepted
 **Date:** 2026-10-09
+
+> **Superseded by [`ADR-0135`](ADR-0135-warp-is-an-ordinary-group-a-config-modal-and-a-visibility-toggle.md) (consolidation, iteration 46).** What survives is the `w` toggle and the `a` modal, and both are stated in `ADR-0135`: the group is an ordinary `Manual` group, `w` shows or hides it in the session, and `a` opens the config modal. The reveal-the-group mechanism, the separate "emergency channel" and the profile/connect split this record builds are gone. The file is kept as dated history.
+
 **Introduced by:** iteration 36. The user asked for the `WARP` group to be reachable the way the `Zapret`
 group is, for "obtain a tunnel" and "connect to a tunnel" to be two separate actions, and — explicitly — for
 the meaning of `w` to change: «смена смысла `w` (сейчас `WarpToggle`, а мы хотим «показать/включить

@@ -1,6 +1,6 @@
 # ADR-0117: WARP — метка на обычной группе; узлы самодостаточны
 
-- **Статус:** принято (итерация 39)
+- **Статус:** принято (итерация 39) — **консолидировано в [`ADR-0135`](ADR-0135-warp-is-an-ordinary-group-a-config-modal-and-a-visibility-toggle.md)** (итерация 46): решения ниже переносятся туда без изменений, файл сохранён как датированная история.
 - **Касается:** `crates/neko-domain/src/{server,warp_node}.rs`, `crates/neko-store/src/{warp,actor}.rs`, `crates/neko-control/src/{warp,app}.rs`, `crates/neko-runtime/src/{singbox,tester}.rs`
 - **Отменяет:** `ADR-0112`, `ADR-0113`, `ADR-0115`, `ADR-0116` (частично: модалка `a` и TOS-гейт остаются)
 

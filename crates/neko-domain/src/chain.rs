@@ -14,12 +14,120 @@
 //! nobody thought to extend. The table is also the emergency switch (`CD-20`): a protocol found
 //! broken after release moves to `Unsupported` in a patch release, and nothing else changes.
 
-use crate::server::{ProtocolKind, RequiredBackend, ServerSpec};
+use crate::ids::ServerId;
+use crate::server::{ProtocolKind, RequiredBackend, SecretString, ServerSpec};
+use serde::{Deserialize, Serialize};
 
 /// The user name every chain-related SOCKS credential carries (`CD-05`).
 ///
 /// The password is the per-session secret and lives in the chain session, not here.
 pub const CHAIN_USER: &str = "chain";
+
+/// The chain **intent** (`CD-01`): `Some` means the user asked for chain mode.
+///
+/// It exists only while intent is on, and its `port` and `password` are fixed for that whole time
+/// (`CD-05`). It lives in [`crate::DesiredRuntime::chain`] and is never written to disk or to a
+/// snapshot: the password is a secret (`R11`) and the intent itself is not persisted (`CD-01`).
+///
+/// The password is a [`SecretString`], so `Debug` prints `<redacted>` and [`ChainRoute`], the
+/// compiler's view of the same facts, cannot leak it either.
+#[derive(Debug, Clone)]
+pub struct ChainSession {
+    /// The Primary's loopback `chain-in` port, from `20000…32767` (`CD-05`).
+    pub port: u16,
+    /// 32 bytes of a CSPRNG, base64. The session credential, shared by every hop.
+    pub password: SecretString,
+    /// `desired.generation` at the moment intent went on (`§5.3`).
+    pub generation: u64,
+}
+
+/// The compiler's view of a [`ChainSession`] (`CD-03`, `CD-04`).
+///
+/// It carries exactly the two facts a generated config needs — the port and the password — and
+/// nothing else. The password stays a [`SecretString`] rather than a `String` so that the derived
+/// `Debug` of `CompileInput` redacts it and no `tracing` call can print it by accident (`R11`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainRoute {
+    pub port: u16,
+    pub password: SecretString,
+}
+
+impl ChainRoute {
+    /// The route for a session. A clone of the secret, not a move: the session outlives the apply
+    /// that compiled it.
+    #[must_use]
+    pub fn from_session(session: &ChainSession) -> Self {
+        Self {
+            port: session.port,
+            password: session.password.clone(),
+        }
+    }
+}
+
+/// The hop a `WGx` sidecar carries: the session's route and the `epoch` it was built for
+/// (`CD-04`, `CD-09`).
+///
+/// A [`ChainRoute`] is what the compiler writes into a sing-box config; a `ChainHop` is what the
+/// control layer hands the `WireGuard` sidecar, and the two differ by exactly one fact — the
+/// `epoch`. It is here because the sidecar's identity is the triple `(node, epoch, spec_hash)`
+/// (`§4.6`): a Primary restart is a new `epoch`, and the hop moving with it is what restarts the
+/// sidecar instead of leaving it holding a UDP flow through a listener that is gone (`CD-09`).
+///
+/// The password stays a [`SecretString`] so the derived `Debug` of whatever carries this hop redacts
+/// it and no `tracing` call can print it by accident (`R11`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainHop {
+    /// The Primary's `chain-in` port.
+    pub port: u16,
+    /// The session credential, shared with every other hop.
+    pub password: SecretString,
+    /// The chain `epoch` this hop was built for (`CD-09`).
+    pub epoch: u64,
+}
+
+impl ChainHop {
+    /// The hop for a route at an `epoch`. A clone of the secret, not a move: the session outlives
+    /// the apply that built the hop.
+    #[must_use]
+    pub fn from_route(route: &ChainRoute, epoch: u64) -> Self {
+        Self {
+            port: route.port,
+            password: route.password.clone(),
+            epoch,
+        }
+    }
+}
+
+/// The chain **fact** (`CD-02`): set only after an apply whose Primary carries `chain-in`.
+///
+/// `applied.chain.is_some()` implies `desired.chain.is_some()` and a live Primary; the converse does
+/// not hold, because intent may be on while no Primary works (`S-A`, `S-G`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedChain {
+    /// The `ChainSession.generation` this apply was built from (`§5.3`).
+    pub session_generation: u64,
+    /// Counts `chain-in` (re)starts (`CD-09`). Incremented once per successful Primary start while a
+    /// route is present; the `WGx` sidecar seam keys on it.
+    pub epoch: u64,
+    /// The Primary the chain runs through.
+    pub primary: ServerId,
+}
+
+/// What the UI and the API read about chain (`§4.2`).
+///
+/// No port, no password, no `epoch`: the port and the password are secrets or internals (`R11`), and
+/// `epoch` is diagnostics only. `members` is empty whenever `applied` is false.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainSnapshot {
+    /// `desired.chain.is_some()`.
+    pub intent: bool,
+    /// `applied.chain.is_some()`.
+    pub applied: bool,
+    /// The Primary the chain runs through, when applied.
+    pub primary: Option<ServerId>,
+    /// The AUX nodes that go through the chain, in plan order. Empty when `applied` is false.
+    pub members: Vec<ServerId>,
+}
 
 /// A chain works, but the result is worse in a way the user should see before it starts (M-10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,8 +218,7 @@ const fn is_quic(protocol: ProtocolKind) -> bool {
 mod tests {
     use super::*;
     use crate::server::{
-        Endpoint, ImportFormat, SecretString, SourceKind, SourceMeta, TlsMode, TlsOptions,
-        Transport, VlessSpec,
+        Endpoint, ImportFormat, SourceKind, SourceMeta, TlsMode, TlsOptions, Transport, VlessSpec,
     };
 
     fn source() -> SourceMeta {
@@ -232,5 +339,50 @@ mod tests {
             ),
             ChainSupport::Supported
         );
+    }
+
+    /// The sidecar hop is the route plus the `epoch`, and its secret must not print (`CD-09`,
+    /// `R11`).
+    #[test]
+    fn a_chain_hop_carries_the_route_and_the_epoch_without_printing_the_secret() {
+        let route = ChainRoute {
+            port: 20_417,
+            password: SecretString::new("session-secret"),
+        };
+        let hop = ChainHop::from_route(&route, 4);
+        assert_eq!(hop.port, 20_417);
+        assert_eq!(hop.password.expose(), "session-secret");
+        assert_eq!(hop.epoch, 4);
+        let rendered = format!("{hop:?}");
+        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains("session-secret"));
+    }
+
+    /// The compiler's route is the session's two facts and nothing else, and the password stays a
+    /// [`SecretString`] so `CompileInput`'s derived `Debug` redacts it (`R11`).
+    #[test]
+    fn a_chain_route_carries_the_sessions_port_and_secret() {
+        let session = ChainSession {
+            port: 20_417,
+            password: SecretString::new("session-secret"),
+            generation: 3,
+        };
+        let route = ChainRoute::from_session(&session);
+        assert_eq!(route.port, session.port);
+        assert_eq!(route.password.expose(), "session-secret");
+        let rendered = format!("{route:?}");
+        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains("session-secret"));
+    }
+
+    /// The snapshot defaults to "off": an AUX-only plan can hold intent with no applied chain, and
+    /// the snapshot is the secret-free shape the UI reads (`§4.2`).
+    #[test]
+    fn a_default_chain_snapshot_is_off() {
+        let snapshot = ChainSnapshot::default();
+        assert!(!snapshot.intent);
+        assert!(!snapshot.applied);
+        assert!(snapshot.primary.is_none());
+        assert_eq!(snapshot.members, Vec::new());
     }
 }

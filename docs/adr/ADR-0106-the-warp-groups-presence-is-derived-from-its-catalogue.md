@@ -2,6 +2,9 @@
 
 **Status:** Accepted
 **Date:** 2026-10-09
+
+> **Superseded by [`ADR-0135`](ADR-0135-warp-is-an-ordinary-group-a-config-modal-and-a-visibility-toggle.md) (consolidation, iteration 46).** There is no presence to derive: the group is an ordinary `groups` row, and `w` filters it out of the walk for the session (`warp_hidden`). The current model is in `ADR-0135`; the file is kept as dated history.
+
 **Introduced by:** iteration 37. The maintainer reported: «Теряется статус включения варп-группы после
 перезапуска (было включено, перезапустили и отключилось)» — the group was in the bar, the process restarted,
 and it was gone. The same report's first item («при включении или отключении виртуальный Warp-группы — нет

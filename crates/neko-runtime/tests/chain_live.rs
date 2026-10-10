@@ -37,8 +37,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use neko_runtime::chain::{
-    CHAIN_HOP_TAG, chain_hop_socks, chain_in_inbound, chain_in_rule, set_detour,
-    strip_domain_resolver,
+    chain_hop_socks, chain_in_inbound, chain_in_rule, set_detour, strip_domain_resolver,
 };
 use serde_json::{Value, json};
 
@@ -325,8 +324,8 @@ fn s1_the_aux_config_validates_without_a_domain_resolver() {
 #[test]
 #[ignore = "gate: needs the pinned Xray; run `just chain-spikes`"]
 fn s3_xray_accepts_the_finalmask_beside_the_dialer_proxy() {
-    use neko_domain::{SecretString, WarpDecoy, WgAccount};
-    use neko_runtime::chain::{chain_hop_xray, ensure_dialer_proxy};
+    use neko_domain::{ChainHop, SecretString, WarpDecoy, WgAccount};
+    use neko_runtime::chain::CHAIN_HOP_TAG;
     use neko_runtime::warp::{wgconf, xray_wg};
 
     let binary = engine("xray");
@@ -346,32 +345,46 @@ fn s3_xray_accepts_the_finalmask_beside_the_dialer_proxy() {
     };
     let chain = WarpDecoy::parse_chain("<b 0xc7000000010100>").expect("a decoy chain");
     let decoy = WarpDecoy::from_parts(chain, 4, 40, 70);
-    let launch = xray_wg::render(
+    let hop = ChainHop {
+        port: CHAIN_IN_PORT,
+        password: SecretString::new(SESSION_PASSWORD),
+        epoch: 1,
+    };
+
+    // Control: the sidecar exactly as the product ships it with chain off.
+    let plain = xray_wg::render(
         &account,
         &decoy,
         "162.159.195.1:500",
         AUX_SOCKS_PORT,
         Path::new("/run/warp/config.json"),
+        None,
     )
-    .expect("render the sidecar config");
-
-    let mut config: Value = serde_json::from_str(&launch.config_json).expect("parse the render");
-
-    // Control: the sidecar exactly as the product ships it today.
-    let path = scratch.write("sidecar-plain.json", &config);
+    .expect("render the plain sidecar config");
+    let plain: Value = serde_json::from_str(&plain.config_json).expect("parse the plain render");
+    let path = scratch.write("sidecar-plain.json", &plain);
     let (accepted, log) = xray_check(&binary, &path);
     assert!(accepted, "the plain WGx sidecar config was refused:\n{log}");
-
-    let outbound = &mut config["outbounds"][0];
     assert!(
-        outbound["streamSettings"].get("finalmask").is_some(),
+        plain["outbounds"][0]["streamSettings"]
+            .get("finalmask")
+            .is_some(),
         "the fixture carries no `finalmask`, so this gate cannot show that the merge keeps it"
     );
-    ensure_dialer_proxy(outbound, CHAIN_HOP_TAG).expect("merge the hop");
-    config["outbounds"]
-        .as_array_mut()
-        .expect("an outbound list")
-        .push(chain_hop_xray(CHAIN_IN_PORT, SESSION_PASSWORD));
+
+    // Subject: the renderer's own chain config, not a hand-merged one — so the gate covers the code
+    // the product actually runs (`CD-04`).
+    let chained = xray_wg::render(
+        &account,
+        &decoy,
+        "162.159.195.1:500",
+        AUX_SOCKS_PORT,
+        Path::new("/run/warp/config.json"),
+        Some(&hop),
+    )
+    .expect("render the chained sidecar config");
+    let config: Value =
+        serde_json::from_str(&chained.config_json).expect("parse the chained render");
 
     let path = scratch.write("sidecar-chain.json", &config);
     let (accepted, log) = xray_check(&binary, &path);
@@ -387,10 +400,18 @@ fn s3_xray_accepts_the_finalmask_beside_the_dialer_proxy() {
         config["outbounds"][0]["streamSettings"]["sockopt"]["dialerProxy"], CHAIN_HOP_TAG,
         "the merge did not attach the hop"
     );
+    assert_eq!(
+        config["outbounds"][1]["tag"], CHAIN_HOP_TAG,
+        "the hop outbound is not in the sidecar's own list"
+    );
+    assert_eq!(
+        config["outbounds"][1]["settings"]["servers"][0]["port"], CHAIN_IN_PORT,
+        "the hop dials the Primary's chain-in port"
+    );
 
     eprintln!(
-        "S3 config half: passed. The live half (a curl through the tunnel, UDP visible at the \
-         Primary) is recorded as not-run in docs/architecture/chain-spike-results-v1.md."
+        "S3 config half: passed through the renderer. The live half (a curl through the tunnel, UDP \
+         visible at the Primary) is recorded as not-run in docs/architecture/chain-spike-results-v1.md."
     );
 }
 

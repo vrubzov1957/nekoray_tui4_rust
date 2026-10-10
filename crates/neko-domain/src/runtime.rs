@@ -1,3 +1,4 @@
+use crate::chain::{AppliedChain, ChainSession, ChainSnapshot};
 use crate::{GroupId, ProfileId, ServerId};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -39,6 +40,15 @@ pub struct DesiredRuntime {
     pub socks_enabled: bool,
     pub tun_enabled: bool,
     pub connections: Vec<RuntimeConnection>,
+    /// Chain intent (`CD-01`). `Some` means the user asked for chain mode; the session's port and
+    /// password are fixed for as long as it holds (`CD-05`).
+    ///
+    /// `#[serde(skip)]` for two reasons: the session carries the password, which must not reach the
+    /// snapshot or the `runtime_state.desired_json` row (`R11`), and intent is deliberately not
+    /// persisted at all (`CD-01`) — on the next launch the field deserialises to `None` and chain is
+    /// off (`S-K`).
+    #[serde(default, skip)]
+    pub chain: Option<ChainSession>,
 }
 
 impl DesiredRuntime {
@@ -143,6 +153,9 @@ pub struct AppliedRuntime {
     pub connections: Vec<AppliedConnection>,
     pub slots: SlotStates,
     pub last_error: Option<crate::PublicError>,
+    /// The chain fact (`CD-02`). Set only when the applied Primary carries `chain-in`.
+    #[serde(default)]
+    pub chain: Option<AppliedChain>,
 }
 
 impl Default for AppliedRuntime {
@@ -154,6 +167,7 @@ impl Default for AppliedRuntime {
             connections: Vec::new(),
             slots: SlotStates::default(),
             last_error: None,
+            chain: None,
         }
     }
 }
@@ -205,6 +219,9 @@ pub struct RuntimeSnapshot {
     pub desired: Option<DesiredRuntime>,
     pub applied: AppliedRuntime,
     pub observed: ObservedRuntime,
+    /// The chain state the UI and the API read (`§4.2`). Secret-free by construction.
+    #[serde(default)]
+    pub chain: ChainSnapshot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,6 +274,7 @@ mod tests {
             socks_enabled: true,
             tun_enabled: false,
             connections,
+            chain: None,
         }
     }
 
@@ -303,6 +321,32 @@ mod tests {
         assert!(plan(aux_only.clone()).normalize().is_ok());
         aux_only.push(connection(false));
         assert!(plan(aux_only).normalize().is_err());
+    }
+
+    /// `CD-01`/`R11`: the chain session is not persisted and its password is not serialised. The
+    /// store writes the whole `DesiredRuntime` to `runtime_state.desired_json`, so this is the
+    /// guarantee that the session stays in memory only and that a restart starts chain off (`S-K`).
+    #[test]
+    fn a_chain_session_is_not_serialised_and_does_not_survive_a_round_trip() {
+        use crate::chain::ChainSession;
+        use crate::server::SecretString;
+        let mut desired = plan(vec![connection(true)]);
+        desired.chain = Some(ChainSession {
+            port: 20_417,
+            password: SecretString::new("session-secret"),
+            generation: 4,
+        });
+        let json = serde_json::to_string(&desired).expect("serialise");
+        assert!(
+            !json.contains("session-secret"),
+            "the password leaked: {json}"
+        );
+        assert!(!json.contains("20417"), "the port leaked: {json}");
+        let restored: DesiredRuntime = serde_json::from_str(&json).expect("deserialise");
+        assert!(
+            restored.chain.is_none(),
+            "intent must not survive a round trip (`CD-01`)"
+        );
     }
 
     /// A plan that turns SOCKS off keeps nothing: the role is not a way to survive a shutdown.

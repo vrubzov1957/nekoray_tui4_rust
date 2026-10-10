@@ -2,6 +2,9 @@
 
 **Status:** Accepted
 **Date:** 2026-10-05
+
+> **Superseded by [`ADR-0135`](ADR-0135-warp-is-an-ordinary-group-a-config-modal-and-a-visibility-toggle.md) (consolidation, iteration 46).** WARP is an ordinary `Manual` group whose nodes are ordinary `servers` rows, and its only differences are the config modal on `a` and the visibility toggle `w`. The "loopback SOCKS row" this record builds is replaced by the self-contained `Wgx`/`Mu` node (`ADR-0117`), now carried in `ADR-0135`; the file is kept as dated history.
+
 **Supersedes:** nothing. **Amends:** handbook §5 W-3's ADR plan — it reserved `ADR-0078` (subsystem) and
 `ADR-0079` (Primary and TUN bypass), and **both numbers are taken**: `ADR-0078` is "the WARP account is
 ten measured fields" (iteration 23) and `ADR-0079` is "a WARP variant is a transport, not a host"

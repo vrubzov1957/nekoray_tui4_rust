@@ -2,6 +2,9 @@
 
 **Status:** Accepted
 **Date:** 2026-10-08
+
+> **Superseded by [`ADR-0135`](ADR-0135-warp-is-an-ordinary-group-a-config-modal-and-a-visibility-toggle.md) (consolidation, iteration 46).** WARP is not a subsystem, so there is no switch to default on or off. The `warp` Cargo feature this record turns on by default still exists in eight manifests as a leftover (`ADR-0135`, "Остатки"); the model itself is in `ADR-0135`, and the file is kept as dated history.
+
 **Amends:** `ADR-0084` — it flips the default that ADR set, and it does so by discharging that ADR's
 **own removal criterion 1**. Everything else in `ADR-0084` stands: the boundary of what the feature
 gates, the three pieces of plumbing that stay unconditional, and the `dep:p256` / `dep:x25519-dalek`

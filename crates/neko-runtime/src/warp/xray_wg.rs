@@ -26,12 +26,13 @@
 //! address is exactly the failure this subsystem exists to avoid. The refusal names the pool instead.
 
 use neko_domain::warp::WarpEngineKind;
-use neko_domain::{ErrorCode, PublicError};
+use neko_domain::{ChainHop, ErrorCode, PublicError};
 use serde_json::{Value, json};
 
 use super::decoy::{WarpDecoy, noise_entries};
 use super::spec::WarpLaunch;
 use super::wgconf::WgAccount;
+use crate::chain::{CHAIN_HOP_TAG, chain_hop_xray, ensure_dialer_proxy};
 
 /// The `finalmask` transport key: the noise is applied to UDP, which is what WireGuard rides on.
 const FINALMASK_KIND: &str = "noise";
@@ -61,6 +62,12 @@ const WG_KEEPALIVE_SECS: u32 = 25;
 /// `endpoint` is an `IP:port` — the caller has already chosen it, because choosing is the sweep's job
 /// (`ADR-0088`'s rule that an exit is identified by what it runs, applied to endpoints).
 ///
+/// `hop` is chain mode's (`CD-04`): with one, the `WireGuard` outbound dials the Primary's loopback
+/// `chain-in` through `streamSettings.sockopt.dialerProxy`, and the hop outbound is appended to the
+/// sidecar's own list. The `finalmask` the decoy produced is kept — the hop is merged **beside** it,
+/// not instead of it (`P0.4`). With no hop the config is byte-for-byte what it is without chain mode
+/// (`R3`).
+///
 /// # Errors
 ///
 /// [`ErrorCode::WarpNotRegistered`] when the account cannot carry a tunnel at all (no key, no peer,
@@ -73,6 +80,7 @@ pub fn render(
     endpoint: &str,
     port: u16,
     config_path: &std::path::Path,
+    hop: Option<&ChainHop>,
 ) -> Result<WarpLaunch, PublicError> {
     if let Some(reason) = account.unusable_because() {
         return Err(PublicError::new(
@@ -95,6 +103,26 @@ pub fn render(
         .detail("the engine needs at least one of an IPv4 or an IPv6 address inside the tunnel"));
     }
 
+    let mut wireguard = wireguard_outbound(account, decoy, &socket, &addresses);
+    let mut outbounds = Vec::new();
+    if let Some(hop) = hop {
+        // `CD-04`: the hop lives **inside the sidecar's own config**, not as a `detour` on the AUX.
+        // The `WireGuard` outbound's endpoint dial (which is UDP) would bypass an AUX-side `detour`,
+        // so `dialerProxy` — which Xray applies to the outbound's own dial — is the only place that
+        // catches it. The merge keeps the `finalmask` the decoy wrote (`P0.4`).
+        ensure_dialer_proxy(&mut wireguard, CHAIN_HOP_TAG).map_err(|reason| {
+            PublicError::new(
+                ErrorCode::InvalidArgument,
+                "cannot attach the chain hop to the WARP sidecar",
+            )
+            .detail(reason)
+        })?;
+        outbounds.push(wireguard);
+        // The hop is a tag in this config's own outbound list; `dialerProxy` resolves it here.
+        outbounds.push(chain_hop_xray(hop.port, hop.password.expose()));
+    } else {
+        outbounds.push(wireguard);
+    }
     let config = json!({
         "log": { "loglevel": "warning" },
         "inbounds": [{
@@ -104,7 +132,7 @@ pub fn render(
             "protocol": "socks",
             "settings": { "auth": "noauth", "udp": true },
         }],
-        "outbounds": [wireguard_outbound(account, decoy, &socket, &addresses)],
+        "outbounds": outbounds,
         "routing": {
             "rules": [{
                 "type": "field",
@@ -276,6 +304,7 @@ mod tests {
             "162.159.195.1:500",
             2096,
             Path::new("/run/warp/config.json"),
+            None,
         )
         .expect("render")
     }
@@ -420,6 +449,7 @@ mod tests {
             "engage.cloudflareclient.com:2408",
             2096,
             Path::new("/c.json"),
+            None,
         )
         .expect_err("a name is not an endpoint");
         assert_eq!(error.code, ErrorCode::WarpProfileImportRejected);
@@ -429,7 +459,7 @@ mod tests {
 
         for bad in ["162.159.195.1", "162.159.195.1:not-a-port", ":500"] {
             assert!(
-                render(&account(), &decoy(), bad, 2096, Path::new("/c.json")).is_err(),
+                render(&account(), &decoy(), bad, 2096, Path::new("/c.json"), None).is_err(),
                 "{bad} is not an endpoint"
             );
         }
@@ -474,10 +504,86 @@ mod tests {
 
     /// Render an account that must be refused, and return its code with message and detail joined.
     fn refusal(account: &WgAccount) -> (ErrorCode, String) {
-        let error = render(account, &decoy(), "1.1.1.1:500", 2096, Path::new("/c.json"))
-            .expect_err("this account cannot be launched");
+        let error = render(
+            account,
+            &decoy(),
+            "1.1.1.1:500",
+            2096,
+            Path::new("/c.json"),
+            None,
+        )
+        .expect_err("this account cannot be launched");
         let text = format!("{} {}", error.message, error.detail.unwrap_or_default());
         (error.code, text)
+    }
+
+    /// `CD-04`: with a hop the sidecar's own config carries the `chain-hop` outbound and points the
+    /// `wireguard` outbound at it through `sockopt.dialerProxy` — **beside** the `finalmask`, not
+    /// instead of it.
+    #[test]
+    fn a_hop_goes_into_the_sidecar_beside_the_finalmask() {
+        let hop = ChainHop {
+            port: 20_417,
+            password: SecretString::new("session-secret"),
+            epoch: 1,
+        };
+        let launch = render(
+            &account(),
+            &decoy(),
+            "162.159.195.1:500",
+            2096,
+            Path::new("/c.json"),
+            Some(&hop),
+        )
+        .expect("render");
+        let value: Value = serde_json::from_str(&launch.config_json).expect("json");
+        // The wireguard outbound keeps the decoy it had and gains the hop.
+        assert_eq!(value["outbounds"][0]["tag"], "warp");
+        assert_eq!(
+            value["outbounds"][0]["streamSettings"]["sockopt"]["dialerProxy"],
+            "chain-hop"
+        );
+        assert_eq!(
+            value["outbounds"][0]["streamSettings"]["finalmask"]["udp"][0]["type"],
+            "noise"
+        );
+        // The hop is a SOCKS outbound in this config's own list, under the tag `dialerProxy` names.
+        let hop_out = &value["outbounds"][1];
+        assert_eq!(hop_out["tag"], "chain-hop");
+        assert_eq!(hop_out["protocol"], "socks");
+        assert_eq!(hop_out["settings"]["servers"][0]["address"], "127.0.0.1");
+        assert_eq!(hop_out["settings"]["servers"][0]["port"], 20_417);
+        // The routing rule still points the inbound at the wireguard outbound, not the hop.
+        assert_eq!(value["routing"]["rules"][0]["outboundTag"], "warp");
+    }
+
+    /// `R3`: with no hop the sidecar's config gains nothing — one outbound, no `chain-hop`, and no
+    /// `sockopt` beyond what the decoy itself wrote.
+    #[test]
+    fn no_hop_adds_nothing_to_the_sidecar_config() {
+        let launch = render(
+            &account(),
+            &decoy(),
+            "162.159.195.1:500",
+            2096,
+            Path::new("/c.json"),
+            None,
+        )
+        .expect("render");
+        let value: Value = serde_json::from_str(&launch.config_json).expect("json");
+        assert_eq!(
+            value["outbounds"].as_array().expect("outbounds").len(),
+            1,
+            "the hop is the only reason a second outbound exists"
+        );
+        assert!(
+            value["outbounds"][0]["streamSettings"]
+                .get("sockopt")
+                .is_none(),
+            "no `dialerProxy` without a hop"
+        );
+        assert!(!launch.config_json.contains("chain-hop"));
+        assert!(!launch.config_json.contains("session-secret"));
     }
 
     /// Rendering is a pure function of its arguments: same inputs, same bytes.

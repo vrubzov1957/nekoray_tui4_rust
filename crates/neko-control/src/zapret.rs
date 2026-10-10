@@ -3963,6 +3963,7 @@ mod tests {
             socks_enabled: true,
             tun_enabled: false,
             connections: vec![planned(server, 2085)],
+            chain: None,
         });
 
         assert_eq!(snapshot_port_holder(&snapshot, 2085), Some(server));
@@ -3982,6 +3983,7 @@ mod tests {
             socks_enabled: true,
             tun_enabled: false,
             connections: vec![planned(upcoming, 2081)],
+            chain: None,
         });
 
         assert_eq!(snapshot_port_holder(&snapshot, 2081), Some(bound));

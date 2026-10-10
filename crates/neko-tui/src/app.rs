@@ -4566,6 +4566,7 @@ mod reset_tests {
                 socks_enabled: true,
                 tun_enabled: false,
                 connections: desired,
+                chain: None,
             }),
             applied: AppliedRuntime {
                 generation: 1,
@@ -4582,7 +4583,9 @@ mod reset_tests {
                     ..SlotStates::default()
                 },
                 last_error: None,
+                chain: None,
             },
+            chain: neko_domain::ChainSnapshot::default(),
             // A ready slot needs both halves: the applied status *and* a ready observation. Setting
             // only the first is the state the "the UI must not claim a state it is not in" rule is
             // about, so the fixture sets both.

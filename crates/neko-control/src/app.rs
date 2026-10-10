@@ -30,7 +30,7 @@ use neko_domain::{
 // feature has nothing to import (`ADR-0084`). Gated here rather than written as a fully-qualified
 // path at the one use: the path would be the only place in this file naming the type twice.
 #[cfg(feature = "warp")]
-use neko_domain::ServerSpec;
+use neko_domain::{ChainHop, ChainRoute, ServerSpec};
 use neko_import::{preview_text, source::SourceLimits};
 use neko_platform::{AppConfig, AppPaths, NativeSystemProxy, ProxySnapshot, SystemProxyBackend};
 use neko_runtime::{RuntimeHandle, ServerTestMode, ports};
@@ -214,6 +214,9 @@ impl std::fmt::Debug for AppService {
 struct LoadedRuntimeSpecs {
     /// The specs the plan is compiled from — a loopback SOCKS dial for every WARP node (`ADR-0117`).
     specs: HashMap<ServerId, neko_domain::ServerSpec>,
+    /// The plan entries that are bridges to a sidecar this process owns (`CD-04`). Empty in a build
+    /// without the `warp` feature, where no such bridge can exist, and for a plan of ordinary nodes.
+    sidecar_nodes: Vec<ServerId>,
     /// The far side of each WARP node's own tunnel, in connection order and **possibly repeating**:
     /// two rows may name one endpoint, and the compiler is where the list is sorted and
     /// deduplicated. Empty for a plan of ordinary servers, which is what keeps the TUN's config
@@ -1551,7 +1554,7 @@ impl AppService {
         // running before the runtime can dial the row. One call, one place — which is why the TUI's
         // key paths contain no mention of WARP at all.
         #[cfg(feature = "warp")]
-        self.ensure_warp_sidecar(server_id).await?;
+        self.ensure_warp_sidecar(server_id, None).await?;
         let current = self.inner.runtime.snapshot();
         let conns = current
             .desired
@@ -1591,6 +1594,13 @@ impl AppService {
             socks_enabled: true,
             tun_enabled: current.desired.as_ref().is_some_and(|d| d.tun_enabled),
             connections: conns,
+            // Chain intent survives an ordinary connection change (`CD-16`): the session's port and
+            // password are fixed, so the same `ChainSession` is carried into the new plan rather than
+            // rebuilt. `None` when intent is off, which is the whole of the field.
+            chain: current
+                .desired
+                .as_ref()
+                .and_then(|desired| desired.chain.clone()),
         };
         self.apply_runtime(desired, profile).await
     }
@@ -1626,13 +1636,31 @@ impl AppService {
         // The same prerequisite as `connect_primary`'s, for the same reason: an AUX listener dials the
         // row, and a WARP row's peer is a local process this product owns.
         #[cfg(feature = "warp")]
-        self.ensure_warp_sidecar(server_id).await?;
+        self.ensure_warp_sidecar(server_id, self.current_chain_hop())
+            .await?;
         let current = self.inner.runtime.snapshot();
         let mut conns = current
             .desired
             .clone()
             .map_or_else(Vec::new, |d| d.connections);
         let has_primary = conns.iter().any(|c| c.primary);
+        // Fail-closed (`CD-12`, `R2`): while intent is on but no chain is applied, a new AUX must not
+        // start. Its config would carry no hop and its traffic would leave directly through the local
+        // interface — the one outcome chain mode exists to prevent. Removing or repositioning an
+        // existing member is unaffected, and an applied chain admits the node normally (`S-C`).
+        let adding = !conns.iter().any(|c| c.server_id == server_id);
+        if adding
+            && current
+                .desired
+                .as_ref()
+                .is_some_and(|desired| desired.chain.is_some())
+            && current.applied.chain.is_none()
+        {
+            return Err(PublicError::new(
+                ErrorCode::ChainRequiresPrimary,
+                "connect the primary first: chain mode runs an AUX only through it",
+            ));
+        }
         let primary_port = conns.iter().find(|c| c.primary).and_then(|c| c.socks_port);
         if let Some(target) = pinned_port {
             // Snapshot this before removing any occupant below. A port already assigned to one of our
@@ -1714,6 +1742,13 @@ impl AppService {
             socks_enabled: true,
             tun_enabled: current.desired.as_ref().is_some_and(|d| d.tun_enabled),
             connections: conns,
+            // Chain intent survives an ordinary connection change (`CD-16`): the session's port and
+            // password are fixed, so the same `ChainSession` is carried into the new plan rather than
+            // rebuilt. `None` when intent is off, which is the whole of the field.
+            chain: current
+                .desired
+                .as_ref()
+                .and_then(|desired| desired.chain.clone()),
         };
         self.apply_runtime(desired, profile).await
     }
@@ -1865,6 +1900,7 @@ impl AppService {
             socks_enabled: true,
             tun_enabled: false,
             connections: Vec::new(),
+            chain: None,
         });
         desired.generation = current.applied.generation.saturating_add(1);
         desired.tun_enabled = !desired.tun_enabled;
@@ -1962,6 +1998,7 @@ impl AppService {
                     socks_enabled: true,
                     tun_enabled: false,
                     connections: Vec::new(),
+                    chain: None,
                 });
                 desired.generation = runtime.applied.generation.saturating_add(1);
                 desired.socks_enabled = true;
@@ -2460,7 +2497,14 @@ impl AppService {
         // (`ADR-0117`). Keyed by the row's id, the same key `load_runtime_specs` uses, so a node that
         // is both connected and being measured shares one process instead of starting a second one.
         #[cfg(feature = "warp")]
-        let warp_port = match self.ensure_sidecar_for(Some(row.id), &stored.spec).await {
+        let warp_port = match self
+            .ensure_sidecar_for(
+                Some(row.id),
+                &stored.spec,
+                self.sidecar_hop_for_node(row.id),
+            )
+            .await
+        {
             Ok(port) => port,
             Err(error) => {
                 self.inner
@@ -2989,7 +3033,14 @@ impl AppService {
         // WARP node measures the **tunnel**, so the sidecar has to be up before the measuring plan is
         // compiled (`ADR-0117`), and keyed by the row's id so it is the same process a connect uses.
         #[cfg(feature = "warp")]
-        let warp_port = match self.ensure_sidecar_for(Some(server_id), &stored.spec).await {
+        let warp_port = match self
+            .ensure_sidecar_for(
+                Some(server_id),
+                &stored.spec,
+                self.sidecar_hop_for_node(server_id),
+            )
+            .await
+        {
             Ok(port) => port,
             Err(error) => {
                 self.inner
@@ -3418,6 +3469,7 @@ impl AppService {
                 profile,
                 split_rules,
                 loaded.tun_route_exclude_endpoints,
+                loaded.sidecar_nodes,
             )
             .await
         {
@@ -3428,6 +3480,13 @@ impl AppService {
                         .save_runtime_desired(applied_desired, None)
                         .await?;
                 }
+                // `CD-09`: an apply that advanced the chain `epoch` restarts the sidecars. The
+                // start during `load_runtime_specs` ran **before** the apply and could not know the
+                // new `epoch`, so this second call is what moves them — onto the port each held
+                // (`CD-10`). A no-op when no chain is applied, and the whole call is skipped without
+                // the feature, where no sidecar exists.
+                #[cfg(feature = "warp")]
+                self.reconcile_chain_sidecars(&snapshot).await;
                 self.inner
                     .events
                     .emit(Event::RuntimeChanged {
@@ -3448,6 +3507,71 @@ impl AppService {
         }
     }
 
+    /// Turn chain intent on or off (`CD-01`, `CD-16`).
+    ///
+    /// # The pre-flight, and why it refuses
+    ///
+    /// Before the plan reaches the actor, every AUX that would sit behind the chain is checked
+    /// against [`neko_domain::chain_support`] (`CD-11`). An `Unsupported` member refuses the enable
+    /// with the node's protocol named, and no process is touched (`§5.2` step 1, `CD-12`). This is
+    /// the enable-side half of fail-closed; the connect-side half is the guard in [`Self::toggle_aux`].
+    ///
+    /// # The session
+    ///
+    /// Enabling materialises a [`neko_domain::ChainSession`] once — a port from `20000…32767` and a
+    /// 32-byte password — and stores it in the plan. Every later apply carries the same session, so
+    /// the port and password are fixed for the life of the intent (`CD-05`). Disabling drops it.
+    /// Nothing is written to disk either way: the field is `#[serde(skip)]` (`CD-01`, `R11`).
+    ///
+    /// # Errors
+    ///
+    /// `UnsupportedProtocol` from the pre-flight, `PortBusy` when the window is full, and whatever
+    /// [`Self::apply_runtime`] returns.
+    pub async fn set_chain(&self, enabled: bool) -> Result<RuntimeSnapshot, PublicError> {
+        let profile = self.active_profile().await?;
+        let current = self.inner.runtime.snapshot();
+        let mut desired = current.desired.clone().unwrap_or(DesiredRuntime {
+            generation: current.applied.generation,
+            profile_id: profile.id,
+            socks_enabled: true,
+            tun_enabled: false,
+            connections: Vec::new(),
+            chain: None,
+        });
+        // A toggle that asks for the state already in effect applies nothing: a generation bump would
+        // restart the Primary to arrive at the same place.
+        if enabled == desired.chain.is_some() {
+            return Ok(current);
+        }
+        desired.generation = current.applied.generation.saturating_add(1);
+        if enabled {
+            self.chain_preflight(&desired).await?;
+            let base = self.inner.cfg.app_config.socks_port;
+            let reserved = chain_reserved_ports(&desired, base);
+            desired.chain = Some(neko_runtime::chain::create_chain_session(
+                base,
+                &reserved,
+                desired.generation,
+            )?);
+        } else {
+            desired.chain = None;
+        }
+        self.apply_runtime(desired, profile).await
+    }
+
+    /// The enable-side pre-flight (`§5.2` step 1): load each member's spec and ask the one table.
+    async fn chain_preflight(&self, desired: &DesiredRuntime) -> Result<(), PublicError> {
+        let primary_spec = match desired.primary() {
+            Some(conn) => Some(self.load_compatible_server(conn.server_id).await?.spec),
+            None => None,
+        };
+        let mut members = Vec::new();
+        for conn in desired.aux() {
+            members.push(self.load_compatible_server(conn.server_id).await?.spec);
+        }
+        crate::chain::check_members(&members, primary_spec.as_ref())
+    }
+
     /// The plan's specs, plus the tunnel endpoints the TUN must keep out of its own route.
     ///
     /// The second half of the return is not derivable from the first: the spec handed to the plan
@@ -3466,6 +3590,18 @@ impl AppService {
     ) -> Result<LoadedRuntimeSpecs, PublicError> {
         let mut specs = HashMap::with_capacity(desired.connections.len());
         let mut tun_route_exclude_endpoints: Vec<Endpoint> = Vec::new();
+        // `cfg`-paired (`ADR-0084`): with the feature on this is filled below, with it off no bridge
+        // can exist and the list is empty. The pair, rather than one `let mut` the off-build never
+        // mutates, is what keeps the off-build warning-free.
+        #[cfg(feature = "warp")]
+        let mut sidecar_nodes: Vec<ServerId> = Vec::new();
+        #[cfg(not(feature = "warp"))]
+        let sidecar_nodes: Vec<ServerId> = Vec::new();
+        // `CD-04`/`CD-09`: the hop a **sidecar** carries. Only an AUX sidecar carries one — the
+        // Primary's own sidecar dials its node directly, because chaining it through its own
+        // `chain-in` would be a loop — and only while a chain is applied (`I2`).
+        #[cfg(feature = "warp")]
+        let aux_hop = self.chain_hop_for(desired);
         for connection in &desired.connections {
             let stored = self.load_compatible_server(connection.server_id).await?;
             // Read the tunnel endpoint off the **stored** spec, before the bridge below replaces it
@@ -3491,10 +3627,21 @@ impl AppService {
             // this is two `let`s rather than one expression.
             #[cfg(feature = "warp")]
             let spec = match self
-                .ensure_sidecar_for(Some(connection.server_id), &stored.spec)
+                .ensure_sidecar_for(
+                    Some(connection.server_id),
+                    &stored.spec,
+                    if connection.primary {
+                        None
+                    } else {
+                        aux_hop.clone()
+                    },
+                )
                 .await?
             {
-                Some(port) => neko_runtime::synthetic_socks_spec(&stored.spec, port),
+                Some(port) => {
+                    sidecar_nodes.push(connection.server_id);
+                    neko_runtime::synthetic_socks_spec(&stored.spec, port)
+                }
                 None => stored.spec,
             };
             #[cfg(not(feature = "warp"))]
@@ -3517,6 +3664,7 @@ impl AppService {
         Ok(LoadedRuntimeSpecs {
             specs,
             tun_route_exclude_endpoints,
+            sidecar_nodes,
         })
     }
 
@@ -4472,6 +4620,7 @@ impl AppService {
         &self,
         server_id: Option<ServerId>,
         spec: &ServerSpec,
+        hop: Option<ChainHop>,
     ) -> Result<Option<u16>, PublicError> {
         let Some(secrets) = crate::warp::secrets_from_spec(spec) else {
             return Ok(None);
@@ -4487,7 +4636,7 @@ impl AppService {
         let port = self
             .inner
             .warp
-            .up_spec(&key, secrets)
+            .up_spec(&key, secrets, hop)
             .await
             .map_err(|error| {
                 error.detail(format!(
@@ -4505,7 +4654,11 @@ impl AppService {
     /// As [`Self::ensure_sidecar_for`], plus [`ErrorCode::NotFound`] when the row has vanished between
     /// the caller's compatibility check and this read.
     #[cfg(feature = "warp")]
-    async fn ensure_warp_sidecar(&self, server_id: ServerId) -> Result<(), PublicError> {
+    async fn ensure_warp_sidecar(
+        &self,
+        server_id: ServerId,
+        hop: Option<ChainHop>,
+    ) -> Result<(), PublicError> {
         let spec = self
             .inner
             .db
@@ -4513,9 +4666,107 @@ impl AppService {
             .await?
             .map(|stored| stored.spec)
             .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "server not found"))?;
-        self.ensure_sidecar_for(Some(server_id), &spec)
+        self.ensure_sidecar_for(Some(server_id), &spec, hop)
             .await
             .map(|_| ())
+    }
+
+    /// The hop a sidecar carries while a chain is **applied** (`CD-04`).
+    ///
+    /// Read from the runtime's own snapshot: intent lives in `desired.chain` and the `epoch` in
+    /// `applied.chain`. `None` when no chain is applied, which is what keeps `chain = off` — and
+    /// `S-A`, intent on with no Primary — starting a sidecar identical to the ordinary one (`R3`).
+    #[cfg(feature = "warp")]
+    fn current_chain_hop(&self) -> Option<ChainHop> {
+        let snapshot = self.inner.runtime.snapshot();
+        let epoch = snapshot.applied.chain.as_ref()?.epoch;
+        let desired = snapshot.desired.as_ref()?;
+        let session = desired.chain.as_ref()?;
+        // A `chain-in` exists only when a Primary is in the plan (`CD-15`).
+        desired.primary()?;
+        Some(ChainHop::from_route(
+            &ChainRoute::from_session(session),
+            epoch,
+        ))
+    }
+
+    /// The hop a node's sidecar carries under the **applied** plan (`CD-04`).
+    ///
+    /// `None` for the Primary's own sidecar — it dials its node directly, and chaining it through its
+    /// own `chain-in` would be a loop — and for every node when no chain is applied. The connect and
+    /// test paths know a node's id but not its role in the plan, so the role is read here;
+    /// `load_runtime_specs` reads it from the plan it is compiling instead.
+    #[cfg(feature = "warp")]
+    fn sidecar_hop_for_node(&self, server_id: ServerId) -> Option<ChainHop> {
+        let snapshot = self.inner.runtime.snapshot();
+        let is_primary = snapshot
+            .desired
+            .as_ref()
+            .and_then(|desired| desired.primary())
+            .is_some_and(|primary| primary.server_id == server_id);
+        if is_primary {
+            return None;
+        }
+        self.current_chain_hop()
+    }
+
+    /// The hop a plan **being applied** attaches, computed from the plan itself rather than from the
+    /// snapshot, because the snapshot still describes the previous apply.
+    ///
+    /// The `epoch` here is the one currently applied (or `0` when none is). The apply decides the new
+    /// one, so a moved `epoch` is reconciled **after** the apply by [`Self::reconcile_chain_sidecars`].
+    #[cfg(feature = "warp")]
+    fn chain_hop_for(&self, desired: &DesiredRuntime) -> Option<ChainHop> {
+        let session = desired.chain.as_ref()?;
+        desired.primary()?;
+        let epoch = self
+            .inner
+            .runtime
+            .snapshot()
+            .applied
+            .chain
+            .map_or(0, |chain| chain.epoch);
+        Some(ChainHop::from_route(
+            &ChainRoute::from_session(session),
+            epoch,
+        ))
+    }
+
+    /// Restart the chained sidecars after an apply whose `epoch` advanced (`CD-09`).
+    ///
+    /// `up_spec`'s digest covers the `epoch` (`CD-24`), so re-running the start with the new one is
+    /// what moves a sidecar the Primary restart left pointing at a listener that is gone. Only the
+    /// **AUX** sidecars are reconciled: the Primary's is deliberate and un-chained. Best-effort — a
+    /// sidecar that will not restart is logged, not raised — because the apply it belongs to has
+    /// already succeeded.
+    #[cfg(feature = "warp")]
+    async fn reconcile_chain_sidecars(&self, snapshot: &RuntimeSnapshot) {
+        if snapshot.applied.chain.is_none() {
+            return;
+        }
+        let Some(hop) = self.current_chain_hop() else {
+            return;
+        };
+        let Some(desired) = snapshot.desired.clone() else {
+            return;
+        };
+        for connection in desired.aux() {
+            if let Err(error) = self
+                .ensure_warp_sidecar(connection.server_id, Some(hop.clone()))
+                .await
+            {
+                self.inner
+                    .events
+                    .log(
+                        "debug",
+                        format!(
+                            "a chained WARP sidecar was not re-started: {}",
+                            error.message
+                        ),
+                    )
+                    .await;
+            }
+        }
     }
 
     /// The node ids the **current** plan carries, in the spelling the sidecar registry uses.
@@ -6049,6 +6300,24 @@ const SIDECAR_HEAL_COOLDOWN: std::time::Duration = std::time::Duration::from_sec
 /// The final loop restores the invariant [`DesiredRuntime::normalize`] enforces — index 0 is the
 /// Primary and nothing else is — so the set this returns is valid on its own rather than only after
 /// the coordinator has had a look at it.
+/// The ports a fresh `chain-in` must not take: every connection port the plan already owns, plus the
+/// TUN bridge when a tunnel is enabled (`CD-05`, `§4.6`).
+///
+/// The AUX block itself is excluded by [`neko_domain::is_chain_port`] rather than listed here, so a
+/// base inside the window cannot hand `chain-in` a port the block owns even though this helper never
+/// saw the base.
+fn chain_reserved_ports(desired: &DesiredRuntime, base: u16) -> Vec<u16> {
+    let mut reserved: Vec<u16> = desired
+        .connections
+        .iter()
+        .filter_map(|conn| conn.socks_port)
+        .collect();
+    if desired.tun_enabled {
+        reserved.push(neko_domain::tun_bridge_port(base));
+    }
+    reserved
+}
+
 fn with_primary(
     mut conns: Vec<RuntimeConnection>,
     incoming: RuntimeConnection,

@@ -762,7 +762,14 @@ mod tests {
     /// no renderer ever produces.
     fn launch(config: &Path, port: u16, variant: &WarpVariant) -> WarpLaunch {
         let secrets = WarpSecrets::Masque(account());
-        render_for(&secrets, &WarpAttempt::Transport(*variant), port, config).expect("render")
+        render_for(
+            &secrets,
+            &WarpAttempt::Transport(*variant),
+            port,
+            config,
+            None,
+        )
+        .expect("render")
     }
 
     /// A free loopback port, released before use. The engine binds it in between, which is the same
@@ -1224,6 +1231,7 @@ mod tests {
             &WarpAttempt::Transport(h3()),
             2096,
             Path::new("/run/warp/config.json"),
+            None,
         )
         .expect("render");
         assert_eq!(masque.label, "h3");
@@ -1237,6 +1245,7 @@ mod tests {
             },
             2096,
             Path::new("/run/warp/config.json"),
+            None,
         )
         .expect("render");
         assert_eq!(wg.label, "wg:162.159.195.1:2408");
@@ -1259,6 +1268,7 @@ mod tests {
             },
             2096,
             Path::new("/run/warp/config.json"),
+            None,
         )
         .expect_err("a MASQUE account has no WireGuard endpoint");
         assert_eq!(error.code, ErrorCode::InvalidArgument);

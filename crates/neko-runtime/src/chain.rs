@@ -15,7 +15,12 @@
 //! and must not drop a `sockopt` key that is already there. [`ensure_dialer_proxy`] is the only
 //! place the hop is attached to an Xray outbound, so that rule is stated once (`P0.4`).
 
-use neko_domain::CHAIN_USER;
+use base64::Engine as _;
+use neko_domain::{
+    CHAIN_PORT_FIRST, CHAIN_PORT_LAST, CHAIN_USER, ChainSession, ErrorCode, PublicError,
+    SecretString, is_chain_port,
+};
+use rand::RngCore as _;
 use serde_json::{Value, json};
 
 /// The tag of the Primary's loopback entry for chain traffic (`CD-05`).
@@ -104,6 +109,74 @@ pub fn strip_domain_resolver(outbound: &mut Value) {
     if let Some(object) = outbound.as_object_mut() {
         object.remove("domain_resolver");
     }
+}
+
+/// Generate a fresh session password: 32 bytes of the OS-seeded CSPRNG, standard base64 (`CD-05`).
+///
+/// The length is the point. A shorter value could be guessed by another local process, and the whole
+/// reason `chain-in` takes a password is that without one any local process could use the Primary as
+/// an open proxy (`R6`). The redactor catches this string by value, not by shape, so a real session
+/// key is not mistaken for a run-length or a licence key.
+#[must_use]
+fn new_chain_password() -> SecretString {
+    let mut bytes = [0u8; 32];
+    // `rand::rng()` is the OS-seeded thread RNG: a ChaCha CSPRNG, not a predictability matter.
+    rand::rng().fill_bytes(&mut bytes);
+    SecretString::new(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+/// Choose `chain-in`'s port: the lowest admissible free port in `20000…32767` (`CD-05`, `R14`).
+///
+/// Admissible means [`is_chain_port`]: inside the window **and** outside the installation's own
+/// Primary-and-AUX block, so a base inside the window does not hand `chain-in` a port the block
+/// already owns. `reserved` carries the ports the caller has already planned (the connection ports
+/// and the TUN bridge) so two writers cannot take one number.
+///
+/// The probe is a bind on loopback, which is the [`crate::ports::is_free`] definition the rest of the
+/// runtime uses. Between the probe and the Primary's own bind the port can be lost to a racing
+/// process; the handbook accepts that (`§4.6`), because the alternative — reserving the port by
+/// holding the listener — would make the runtime the port's owner rather than `sing-box`.
+///
+/// # Errors
+///
+/// [`ErrorCode::PortBusy`] when no port in the window is both admissible and free.
+pub fn choose_chain_port(base: u16, reserved: &[u16]) -> Result<u16, PublicError> {
+    for port in CHAIN_PORT_FIRST..=CHAIN_PORT_LAST {
+        if !is_chain_port(base, port) {
+            continue;
+        }
+        if reserved.contains(&port) {
+            continue;
+        }
+        if crate::ports::is_free(port) {
+            return Ok(port);
+        }
+    }
+    Err(PublicError::new(
+        ErrorCode::PortBusy,
+        format!("no free chain-in port in {CHAIN_PORT_FIRST}..={CHAIN_PORT_LAST}"),
+    ))
+}
+
+/// Materialise a [`ChainSession`]: pick the port, then generate the password (`CD-05`).
+///
+/// Called by the control layer when intent turns on, so the session is fixed for the whole time it
+/// holds (`§4.1`): every later apply reuses the same `ChainSession` rather than rebuilding one.
+///
+/// # Errors
+///
+/// [`ErrorCode::PortBusy`], from [`choose_chain_port`].
+pub fn create_chain_session(
+    base: u16,
+    reserved: &[u16],
+    generation: u64,
+) -> Result<ChainSession, PublicError> {
+    let port = choose_chain_port(base, reserved)?;
+    Ok(ChainSession {
+        port,
+        password: new_chain_password(),
+        generation,
+    })
 }
 
 /// Attach the chain hop to an Xray outbound through `streamSettings.sockopt.dialerProxy` (`CD-04`).
@@ -277,5 +350,69 @@ mod tests {
         assert!(ensure_dialer_proxy(&mut stream_not_object, CHAIN_HOP_TAG).is_err());
         let mut sockopt_not_object = json!({ "streamSettings": { "sockopt": 1 } });
         assert!(ensure_dialer_proxy(&mut sockopt_not_object, CHAIN_HOP_TAG).is_err());
+    }
+
+    /// The chooser never answers outside the window, and every answer is admissible.
+    #[test]
+    fn a_chosen_port_is_always_in_the_window() {
+        let base = neko_domain::DEFAULT_BASE_PORT;
+        let port = choose_chain_port(base, &[]).expect("a free chain port");
+        assert!((CHAIN_PORT_FIRST..=CHAIN_PORT_LAST).contains(&port));
+        assert!(is_chain_port(base, port));
+    }
+
+    /// A port the caller has already planned is skipped, which is the reservation the runtime's own
+    /// pool needs: without it two writers would take one number.
+    #[test]
+    fn the_chooser_skips_a_reserved_port() {
+        let base = neko_domain::DEFAULT_BASE_PORT;
+        let first = choose_chain_port(base, &[]).expect("a free chain port");
+        let next = choose_chain_port(base, &[first]).expect("a free chain port");
+        // Not `> first`: an unrelated listener that held a lower window port when `first` was chosen
+        // can release it by the second call, and the search always answers the lowest free port. The
+        // property under test is that the **reserved** port is never returned.
+        assert_ne!(first, next, "a reserved port must not be handed out");
+        assert!(is_chain_port(base, next));
+    }
+
+    /// A base whose own block sits inside the window does not hand `chain-in` a port the block owns;
+    /// the first admissible answer is the port just above that block (`§4.6`'s example).
+    #[test]
+    fn the_chooser_steps_over_the_block_inside_the_window() {
+        let base = CHAIN_PORT_FIRST;
+        let port = choose_chain_port(base, &[]).expect("a free chain port");
+        assert!(
+            port > base + neko_domain::AUX_SLOTS,
+            "{port} is inside the base's own block"
+        );
+        assert!(is_chain_port(base, port));
+    }
+
+    /// A session carries the chosen port, the requested generation, and a 32-byte CSPRNG password in
+    /// standard base64 (44 characters including padding). Two sessions must not share a password.
+    #[test]
+    fn a_session_carries_a_long_random_password_and_its_generation() {
+        let base = neko_domain::DEFAULT_BASE_PORT;
+        let session = create_chain_session(base, &[], 7).expect("a session");
+        assert_eq!(session.generation, 7);
+        assert!(is_chain_port(base, session.port));
+        assert_eq!(session.password.expose().len(), 44, "32 bytes in base64");
+        let other = create_chain_session(base, &[], 7).expect("a session");
+        assert_ne!(
+            session.password.expose(),
+            other.password.expose(),
+            "the password is generated per session, not fixed"
+        );
+    }
+
+    /// The session's secret must not print: `ChainSession`'s `Debug` is derived, and it is only safe
+    /// because the password is a `SecretString` (`R11`).
+    #[test]
+    fn a_session_password_does_not_appear_in_debug() {
+        let session =
+            create_chain_session(neko_domain::DEFAULT_BASE_PORT, &[], 1).expect("a session");
+        let rendered = format!("{session:?}");
+        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains(session.password.expose()));
     }
 }
