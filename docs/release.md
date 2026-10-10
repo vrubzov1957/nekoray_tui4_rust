@@ -168,7 +168,8 @@ The repository contains four manual-only workflows:
   Intel/Apple Silicon and Windows amd64, plus a PowerShell parse check of the installer and
   packaging scripts on the Windows runner;
 - **Extended verification (manual)**: upstream runtime-manifest verification, dependency policy,
-  the 100k-row TUI performance fixture and installer/package smokes;
+  the 100k-row TUI performance fixture, installer/package smokes, and the `chain-live` job that
+  fetches the pinned sing-box and Xray and runs `just chain-check` against them;
 - **Release build (manual)**: full preflight, five native release packages, verified sing-box +
   Xray staging into `dist/<platform>/`, stable archives, checksums/installers, assembled-bundle
   verification and one aggregate release bundle.
@@ -176,6 +177,14 @@ The repository contains four manual-only workflows:
 All external GitHub Actions used by these workflows are pinned to full commit SHAs. Normal jobs
 have `contents: read`; only the explicitly requested draft-publication job receives
 `contents: write`.
+
+**A release does not run unless `chain-live` was green on the same commit.** The chain gates are
+claims about the *pinned* sing-box and Xray (`docs/architecture/nekotui-implementation-chain-handbook-v1.md`
+§3.1), and a release built from a commit whose gates were never run against those bytes is a release
+whose chain mode is unverified — the one thing the manual `extended.yml` job exists to prevent.
+Run **Actions -> Extended verification (manual)** on the release commit and let `chain-live` finish
+before **Actions -> Release build (manual)**. The rule is not waived for a documentation-only
+change: a bump of a pin under `upstream/` is exactly the change it is written for (§14.3).
 
 To build a release bundle, open **Actions -> Release build (manual) -> Run workflow** and enter the
 exact workspace version, for example `v0.1.2`. Equivalent GitHub CLI invocation:

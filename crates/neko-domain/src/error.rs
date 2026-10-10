@@ -70,6 +70,21 @@ pub enum ErrorCode {
     /// The **block reason** travels in the error's `detail`, from the one sentence
     /// `neko_control::chain::refusal_text` builds, so every site that refuses says the same thing.
     ChainUnsupportedProtocol,
+    /// A server was asked to become an AUX channel while it already holds the **Primary** role (chain
+    /// handbook §7.5 M-9).
+    ///
+    /// The plan model gives a server one role: the compiled plan is keyed by `ServerId` in four
+    /// places (`load_runtime_specs`, `CompileInput`, the compiler's lookups, the coordinator's) and
+    /// the WARP sidecar is keyed by the node id, so one server cannot be compiled twice with two
+    /// different configs. `toggle_aux` used to express that by treating *any* existing entry as a
+    /// removal, which made `+` on the Primary row **tear the Primary down** — a defect, and the
+    /// reason this code exists: the refusal names the rule instead of performing a different action
+    /// than the key asked for.
+    ///
+    /// The message says what the model is and what to do about it; the reason a chain of one is
+    /// pointless travels in the `detail`. M-9 presents it as a single-button notice, the shape M-5
+    /// and M-7 already use, because the daemon is refusing rather than asking.
+    AuxMatchesPrimary,
     /// There is no WARP account file, so there is nothing to bring the emergency channel up with
     /// (handbook §6.3 X3). The remedy is `nekotui warp setup`, which needs a working connection or an
     /// explicit `--via` proxy.

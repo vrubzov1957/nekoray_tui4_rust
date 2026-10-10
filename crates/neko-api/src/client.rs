@@ -1,8 +1,8 @@
 use crate::wire::{
     ApplyImport, AuxAction, BulkGroupAction, BulkResult, CHAIN_PATH, ChainAction, CreateGroup,
-    DeleteGroup, GroupUris, PreviewImport, ProfileAction, ProfileDraft, RenameGroup, ReorderAction,
-    ReorderGroups, ReplaceRules, ServerAction, SetGroup, StartTest, SystemProxyAction,
-    TestModeWire, TestScopeWire, UpdateGroup, UpdateServerText,
+    DISCONNECT_PATH, DeleteGroup, GroupUris, PreviewImport, ProfileAction, ProfileDraft,
+    RenameGroup, ReorderAction, ReorderGroups, ReplaceRules, ServerAction, SetGroup, StartTest,
+    SystemProxyAction, TestModeWire, TestScopeWire, UpdateGroup, UpdateServerText,
 };
 use futures_util::StreamExt;
 use neko_control::AppService;
@@ -792,6 +792,18 @@ impl Client {
         match self {
             Self::Embedded(a) => a.stop_runtime().await,
             Self::Remote(r) => r.request(Method::POST, "/v1/runtime/stop", None).await,
+        }
+    }
+
+    /// Drop the **Primary** role and keep everything else (handbook §7.3 `OFF` п.1, §7.5 M-8).
+    ///
+    /// No arguments, and no body in the remote arm: the row acted on is whichever one holds the role,
+    /// which the daemon knows and the caller does not. A caller that named a server would be offering
+    /// a second answer to a question that has one.
+    pub async fn disconnect_primary(&self) -> Result<RuntimeSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.disconnect_primary().await,
+            Self::Remote(r) => r.request(Method::POST, DISCONNECT_PATH, None).await,
         }
     }
 

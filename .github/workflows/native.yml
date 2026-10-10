@@ -56,6 +56,18 @@ jobs:
       - name: Check all targets
         run: cargo check --workspace --all-targets --locked
 
+      # The chain surface, named on the two release platforms (chain handbook §13). The workspace
+      # step above already runs these tests, so this is not extra coverage — it is the same tests
+      # under a name that says which subsystem a red run is about, on the two platforms the chain
+      # smoke is signed off on. No live chain test runs here: those need the pinned engines and stay a
+      # manual smoke (`just chain-check` on a machine that has them).
+      - name: Chain tests (TUI)
+        if: matrix.os == 'macos-15' || matrix.os == 'windows-2025'
+        run: cargo test -p neko-tui chain --locked
+      - name: Chain tests (control)
+        if: matrix.os == 'macos-15' || matrix.os == 'windows-2025'
+        run: cargo test -p neko-control chain --locked
+
       # The POSIX installer and packaging smokes are POSIX-only by design (`install.sh` rejects
       # Windows and the just recipes run through `sh`). This keeps the PowerShell half of the
       # packaging surface covered on the platform that actually executes it.

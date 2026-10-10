@@ -33,6 +33,25 @@ pub fn refusal_text(block: ChainBlock) -> &'static str {
     }
 }
 
+/// The sentence that explains why one server cannot hold both roles (`§7.5` M-9), without any internal
+/// term (`R15`).
+///
+/// `chain_intent` picks the **reason**, because the two cases are genuinely different and the user is
+/// owed the true one: with chain mode on, the point is that a chain of one server buys nothing; with it
+/// off, the point is simply that a server is either the Primary or an AUX channel. One function rather
+/// than a string at the refusal site, so the daemon's message and the modal that presents it cannot
+/// come to disagree (`R12`).
+#[must_use]
+pub fn aux_matches_primary_text(chain_intent: bool) -> &'static str {
+    if chain_intent {
+        "A chain of one server gives no benefit. Use another server as the AUX channel, or \
+         disconnect the primary first."
+    } else {
+        "A server is either the primary or an AUX channel. Use another server, or disconnect the \
+         primary first."
+    }
+}
+
 /// Check every AUX member against [`chain_support`] (`CD-12`, `§5.2` step 1).
 ///
 /// `primary` is the spec of the node that would carry the chain, or `None` when no Primary is
@@ -350,5 +369,40 @@ mod tests {
             measurement_route(&snapshot, primary, &xray_only, Some(&xray_only)),
             Ok(None)
         );
+    }
+
+    // ── the two roles (§7.5 M-9) ────────────────────────────────────────────────────────────────
+
+    /// With chain mode on, the reason a server cannot hold both roles is the one M-9 gives: a chain of
+    /// one server buys nothing. The sentence is the daemon's, so the modal that presents it cannot
+    /// drift from the refusal that produced it (`R12`).
+    #[test]
+    fn the_chain_reason_names_the_chain_of_one() {
+        let text = aux_matches_primary_text(true);
+        assert!(text.contains("chain of one"), "{text}");
+        assert!(text.contains("disconnect the primary first"), "{text}");
+    }
+
+    /// With chain mode **off** the same refusal has a different, truthful reason: there is no chain to
+    /// be of one, and telling a user about a chain they did not turn on would be the wrong sentence in
+    /// front of the right refusal.
+    #[test]
+    fn the_no_chain_reason_does_not_mention_a_chain_of_one() {
+        let text = aux_matches_primary_text(false);
+        assert!(!text.contains("chain of one"), "{text}");
+        assert!(text.contains("primary or an AUX channel"), "{text}");
+        assert!(text.contains("disconnect the primary first"), "{text}");
+    }
+
+    /// `R15`: neither sentence names any machinery. They are on screen in the middle of a flow, where
+    /// a leaked implementation term would read as an instruction.
+    #[test]
+    fn neither_reason_names_an_implementation_term() {
+        for chain_intent in [true, false] {
+            let text = aux_matches_primary_text(chain_intent);
+            for term in ["chain-in", "chain-hop", "detour", "dialerProxy", "sockopt"] {
+                assert!(!text.contains(term), "{term} reached the interface: {text}");
+            }
+        }
     }
 }

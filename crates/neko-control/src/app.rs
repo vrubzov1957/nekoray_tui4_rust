@@ -16,15 +16,15 @@ use crate::{
 };
 use futures_util::{StreamExt, stream};
 use neko_domain::{
-    AppliedConnection, BackendMode, BootstrapSnapshot, CatalogReason, CatalogSnapshot,
-    ConfigImportResult, DesiredRuntime, DiagnosticsSnapshot, DnsSnapshot, Endpoint, ErrorCode,
-    Event, GroupId, GroupKind, GroupSummary, ImportWarning, InfoSnapshot, InstanceId, OperationId,
-    OperationKind, OperationSnapshot, Profile, ProfileId, ProfileMode, PublicError, RuleAction,
-    RuntimeCompatibility, RuntimeConnection, RuntimeFlowSummary, RuntimeSlot, RuntimeSnapshot,
-    RuntimeStatus, ServerDetails, ServerId, ServerPatch, ServiceAction, ServiceSnapshot,
-    SourceKind, SourceMeta, SplitRule, StatusSnapshot, SystemProxySnapshot, SystemProxyStatus,
-    TestOrder, TestProgressSummary, TestStatus, TrafficPoint, TrafficScope, ZapretEngineSnapshot,
-    ZapretStrategyId, ZapretStrategySummary,
+    AppliedConnection, AuxKeyIntent, BackendMode, BootstrapSnapshot, CatalogReason,
+    CatalogSnapshot, ConfigImportResult, DesiredRuntime, DiagnosticsSnapshot, DnsSnapshot,
+    Endpoint, ErrorCode, Event, GroupId, GroupKind, GroupSummary, ImportWarning, InfoSnapshot,
+    InstanceId, OperationId, OperationKind, OperationSnapshot, Profile, ProfileId, ProfileMode,
+    PublicError, RuleAction, RuntimeCompatibility, RuntimeConnection, RuntimeFlowSummary,
+    RuntimeSlot, RuntimeSnapshot, RuntimeStatus, ServerDetails, ServerId, ServerPatch,
+    ServiceAction, ServiceSnapshot, SourceKind, SourceMeta, SplitRule, StatusSnapshot,
+    SystemProxySnapshot, SystemProxyStatus, TestOrder, TestProgressSummary, TestStatus,
+    TrafficPoint, TrafficScope, ZapretEngineSnapshot, ZapretStrategyId, ZapretStrategySummary,
 };
 // `ServerSpec` is named by `ensure_sidecar_for`'s signature and nowhere else, so a build without the
 // feature has nothing to import (`ADR-0084`). Gated here rather than written as a fully-qualified
@@ -1644,11 +1644,42 @@ impl AppService {
             .clone()
             .map_or_else(Vec::new, |d| d.connections);
         let has_primary = conns.iter().any(|c| c.primary);
+        // What the key means is the **plan model's** answer, not an expression written here. The
+        // predicate used to be inlined as `!conns.iter().any(|c| c.server_id == server_id)` — "is this
+        // server anywhere in the plan" — which conflated the two roles and made `+` on the **Primary**
+        // row a *removal*: the key tore the Primary down, and when the Primary was the only connection
+        // it stopped the runtime. `aux_key_intent` asks about the **role**, and it is a pure function
+        // of the plan so the defect is pinned by a test rather than by a session (`§7.5` M-9).
+        let key_intent = current
+            .desired
+            .as_ref()
+            .map_or(AuxKeyIntent::Add, |plan| plan.aux_key_intent(server_id));
+        let aux_pos = match key_intent {
+            AuxKeyIntent::Remove { index } => Some(index),
+            AuxKeyIntent::Add | AuxKeyIntent::RefusePrimaryRole => None,
+        };
+        let adding = matches!(key_intent, AuxKeyIntent::Add);
+        // A server that already holds the Primary role cannot also hold the AUX role. The rule is the
+        // plan model's, not a preference: the compiled plan is keyed by `ServerId` in four places and
+        // the WARP sidecar is keyed by the node id, so one server cannot carry two configurations at
+        // once. Refusing states that; the removal it replaces performed a *different* action than the
+        // key asked for, which is the defect.
+        if matches!(key_intent, AuxKeyIntent::RefusePrimaryRole) {
+            return Err(PublicError::new(
+                ErrorCode::AuxMatchesPrimary,
+                "this server is the primary connection",
+            )
+            .detail(crate::chain::aux_matches_primary_text(
+                current
+                    .desired
+                    .as_ref()
+                    .is_some_and(|desired| desired.chain.is_some()),
+            )));
+        }
         // Fail-closed (`CD-12`, `R2`): while intent is on but no chain is applied, a new AUX must not
         // start. Its config would carry no hop and its traffic would leave directly through the local
         // interface — the one outcome chain mode exists to prevent. Removing or repositioning an
         // existing member is unaffected, and an applied chain admits the node normally (`S-C`).
-        let adding = !conns.iter().any(|c| c.server_id == server_id);
         if adding
             && current
                 .desired
@@ -1682,14 +1713,13 @@ impl AppService {
                     "pinned AUX port cannot be the active Primary role port",
                 ));
             }
-            let cursor_pos = conns.iter().position(|c| c.server_id == server_id);
+            // The **non-primary** entry, for the reason the predicate above gives. The old
+            // `position(|c| c.server_id == server_id)` could land on the Primary; the guard that caught
+            // that ("the Primary cannot be removed through a pinned AUX slot") is unreachable now,
+            // because a server holding the Primary role and no AUX entry was refused before this
+            // branch was reached.
+            let cursor_pos = aux_pos;
             if let Some(pos) = cursor_pos.filter(|pos| conns[*pos].socks_port == Some(target)) {
-                if conns[pos].primary {
-                    return Err(PublicError::new(
-                        ErrorCode::InvalidArgument,
-                        "the Primary cannot be removed through a pinned AUX slot",
-                    ));
-                }
                 conns.remove(pos);
             } else {
                 if let Some(pos) = cursor_pos {
@@ -1717,7 +1747,7 @@ impl AppService {
                     share_lan: false,
                 });
             }
-        } else if let Some(pos) = conns.iter().position(|c| c.server_id == server_id) {
+        } else if let Some(pos) = aux_pos {
             conns.remove(pos);
             if conns.is_empty() {
                 return self.stop_runtime().await;
@@ -5166,21 +5196,64 @@ impl AppService {
     /// down, AUX listeners included, which is a coarser operation than "stop pointing the user at
     /// this one server".
     ///
-    /// Implemented as [`Self::toggle_aux`] with no slot for the current Primary, because that is
-    /// exactly what that method already does to a connection: it leaves the member out of the set
-    /// and — by `DesiredRuntime::normalize` — a plan with no Primary is an admissible state.
-    /// Auxiliary listeners pointed at other servers survive, which is what the handbook's `OFF`
-    /// wants: `w` is about the Primary, not about the user's other channels.
+    /// It used to be written as [`Self::toggle_aux`] called on the Primary's own id, because that
+    /// method's removal branch was role-blind and therefore did the right thing by accident. It no
+    /// longer is: `toggle_aux` now reads the **non-primary** entry, so handing it the Primary's id is
+    /// an *add* — and an add of a server that holds the Primary role is `M-9`'s refusal. Dropping the
+    /// role is its own operation with its own body.
+    ///
+    /// Auxiliary listeners pointed at other servers survive, which is what the handbook's `OFF` wants:
+    /// this is about the Primary, not about the user's other channels. The chain **intent** survives
+    /// too (`CD-16`), because the session's port and password are fixed and a disconnect is not a
+    /// decision to leave chain mode — which is exactly what `M-8` tells the user.
+    ///
+    /// # The Primary may be the only connection
+    ///
+    /// A plan whose only member is the Primary cannot become an empty plan: `DesiredRuntime::normalize`
+    /// refuses `socks_enabled` with no connections. So the runtime is **stopped** rather than handed a
+    /// plan the coordinator must reject, which is also what the user means by disconnecting the last
+    /// thing they had connected.
     ///
     /// # Errors
     ///
-    /// As [`Self::toggle_aux`]. A machine that has no Primary is not a failure: it answers with the
-    /// current snapshot.
-    pub async fn disconnect_primary(&self) -> Result<(), PublicError> {
-        let Some(current) = self.current_primary() else {
-            return Ok(());
+    /// Whatever [`Self::apply_runtime`] returns, and [`Self::stop_runtime`]'s when the Primary was the
+    /// only connection. A machine that has no Primary is not a failure: it answers with the current
+    /// snapshot.
+    pub async fn disconnect_primary(&self) -> Result<RuntimeSnapshot, PublicError> {
+        let current = self.inner.runtime.snapshot();
+        let Some(primary) = current
+            .desired
+            .as_ref()
+            .and_then(|desired| desired.primary())
+            .map(|connection| connection.server_id)
+        else {
+            return Ok(current);
         };
-        self.toggle_aux(current, None).await.map(|_| ())
+        let profile = self.active_profile().await?;
+        let conns: Vec<RuntimeConnection> = current
+            .desired
+            .as_ref()
+            .map(|desired| desired.connections.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .filter(|connection| !(connection.primary && connection.server_id == primary))
+            .cloned()
+            .collect();
+        if conns.is_empty() {
+            return self.stop_runtime().await;
+        }
+        let desired = DesiredRuntime {
+            generation: current.applied.generation.saturating_add(1),
+            profile_id: profile.id,
+            socks_enabled: true,
+            tun_enabled: current.desired.as_ref().is_some_and(|d| d.tun_enabled),
+            connections: conns,
+            chain: current
+                .desired
+                .as_ref()
+                .and_then(|desired| desired.chain.clone()),
+        };
+        self.apply_runtime(desired, profile).await
     }
 
     /// The server holding the Primary role, if any — the one place this answer is produced.

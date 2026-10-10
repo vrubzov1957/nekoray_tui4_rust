@@ -271,6 +271,15 @@ pub const DNS_DOCTOR_PATH: &str = "/v1/dns/doctor";
 /// rides in `RuntimeSnapshot.chain` (`§4.2`) and is read with everything else in the status refresh.
 pub const CHAIN_PATH: &str = "/v1/runtime/chain";
 
+/// The route that drops the **Primary** role and keeps everything else (handbook §7.3 `OFF` п.1,
+/// §7.5 M-8).
+///
+/// Its own route rather than a `ServerAction`, because it names a **role** rather than a server: the
+/// row it acts on is whichever row holds the role at the time, and the caller does not have to know
+/// which one that is. That is also why there is no payload — a body would have to name a server, and
+/// naming the wrong one is exactly the mistake the role lookup prevents.
+pub const DISCONNECT_PATH: &str = "/v1/runtime/disconnect";
+
 /// The WARP routes (`ADR-0117`), named once for the same reason the others are.
 ///
 /// Three routes, and between them they are the whole WARP surface of this API: read what the machine
@@ -464,5 +473,21 @@ mod tests {
             serde_json::from_str(r#"{"enabled":true}"#).expect("deserialize without the token");
         assert!(minimal.enabled);
         assert_eq!(minimal.expected_generation, None);
+    }
+
+    /// The runtime routes are namespaced and distinct.
+    ///
+    /// `disconnect` and `stop` are one word apart in intent and would be one keystroke apart in a
+    /// typo, so the two are asserted against each other rather than only against their own literals: a
+    /// route that drifted onto `/v1/runtime/stop` would answer `200` with the wrong meaning, which is
+    /// worse than a `404`.
+    #[test]
+    fn the_runtime_routes_are_namespaced_and_distinct() {
+        assert_eq!(DISCONNECT_PATH, "/v1/runtime/disconnect");
+        for path in [CHAIN_PATH, DISCONNECT_PATH] {
+            assert!(path.starts_with("/v1/runtime/"), "{path}");
+        }
+        assert_ne!(DISCONNECT_PATH, "/v1/runtime/stop");
+        assert_ne!(DISCONNECT_PATH, "/v1/runtime/aux");
     }
 }

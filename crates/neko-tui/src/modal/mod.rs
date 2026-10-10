@@ -1402,7 +1402,10 @@ mod chain_modal_render_tests {
     fn the_enable_prompt_draws_its_title_body_and_verb() {
         let mut state = test_state();
         state.runtime.chain.intent = true;
-        let screen = drawn(crate::chain_view::ChainPrompt::for_press(&state.runtime));
+        let screen = drawn(crate::chain_view::ChainPrompt::for_press(
+            &state.runtime,
+            &|_id: neko_domain::ServerId| None,
+        ));
         // `intent` on with no plan is the plan case, so this is M-1's text.
         assert!(screen.contains("Enable chain mode?"), "{screen}");
         assert!(screen.contains("turns on as a plan"), "{screen}");
@@ -1424,7 +1427,10 @@ mod chain_modal_render_tests {
             primary: Some(neko_domain::ServerId::new()),
             members: Vec::new(),
         };
-        let screen = drawn(crate::chain_view::ChainPrompt::for_press(&state.runtime));
+        let screen = drawn(crate::chain_view::ChainPrompt::for_press(
+            &state.runtime,
+            &|_id: neko_domain::ServerId| None,
+        ));
         assert!(screen.contains("Disable chain mode?"), "{screen}");
         assert!(screen.contains("keeps working as usual"), "{screen}");
         assert!(screen.contains("disable"), "{screen}");
@@ -1606,6 +1612,7 @@ mod chain_intercept_render_tests {
             id: neko_domain::ServerId::new(),
             from: "Tokyo".to_owned(),
             to: "Oslo".to_owned(),
+            quic_over_quic: false,
         });
         assert!(screen.contains("Switch the primary?"), "{screen}");
         assert!(screen.contains("\"Tokyo\""), "{screen}");
@@ -1655,5 +1662,46 @@ mod chain_intercept_render_tests {
         assert!(quic.contains("QUIC through a chain"), "{quic}");
         assert!(quic.contains("Connect it anyway?"), "{quic}");
         assert!(quic.contains("connect"), "{quic}");
+    }
+
+    /// M-8 draws the row it will disconnect and the verb its confirmation performs — and the delete
+    /// route draws the other title and the other verb, so the two acts cannot be confused by a user
+    /// who only reads the last line.
+    #[test]
+    fn the_disconnect_prompt_draws_the_row_and_its_verb() {
+        let screen = drawn(ChainIntercept::DisconnectPrimary {
+            id: neko_domain::ServerId::new(),
+            name: "Tokyo".to_owned(),
+            and_delete: false,
+        });
+        assert!(screen.contains("Disconnect the primary?"), "{screen}");
+        assert!(screen.contains("\"Tokyo\""), "{screen}");
+        assert!(screen.contains("disconnect"), "{screen}");
+        assert!(!screen.contains("Delete"), "M-8 is not a delete: {screen}");
+
+        let screen = drawn(ChainIntercept::DisconnectPrimary {
+            id: neko_domain::ServerId::new(),
+            name: "Tokyo".to_owned(),
+            and_delete: true,
+        });
+        assert!(screen.contains("Delete the primary?"), "{screen}");
+        assert!(screen.contains("delete"), "{screen}");
+    }
+
+    /// M-9 is a refusal, so it draws the daemon's sentence and **no** verb: a button that looked like
+    /// a retry would promise a connect the daemon has just refused. The same shape M-5 and M-7 have.
+    #[test]
+    fn m9_draws_the_daemons_sentence_and_no_verb() {
+        let reason = "A chain of one server gives no benefit.";
+        let screen = drawn(ChainIntercept::AuxIsPrimary {
+            reason: reason.to_owned(),
+        });
+        assert!(screen.contains("This server is the primary"), "{screen}");
+        assert!(
+            screen.contains(reason),
+            "the daemon's sentence is drawn: {screen}"
+        );
+        assert!(screen.contains("close"), "{screen}");
+        assert!(!screen.contains("Ctrl+S"), "{screen}");
     }
 }

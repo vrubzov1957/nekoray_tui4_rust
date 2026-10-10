@@ -18,7 +18,7 @@
 //! **content** — which facts each state must name — and this module renders that content in the
 //! product's own language. `ADR-0136` records the reading.
 
-use neko_domain::{ChainSnapshot, RuntimeSnapshot, ServerId};
+use neko_domain::{ChainSnapshot, ProtocolKind, RuntimeSnapshot, ServerId, is_quic_protocol};
 
 /// How a server id is spelled on screen.
 ///
@@ -27,6 +27,49 @@ use neko_domain::{ChainSnapshot, RuntimeSnapshot, ServerId};
 /// Returning `None` is not an error: the catalogue holds the **current group's** rows, so a Primary in
 /// another group is legitimately unnamed, and the caller decides what to print instead.
 pub type NameLookup<'a> = &'a dyn Fn(ServerId) -> Option<String>;
+
+/// The protocol a server id runs, for the one conditional line that needs it (`§7.5`'s last
+/// paragraph).
+///
+/// A second closure rather than a widened [`NameLookup`], because the two questions are asked in
+/// different places: every state needs a name and only the two chain modals need a protocol, so a
+/// combined lookup would make every test build a protocol table it does not assert. `None` means the
+/// same thing it means for the name — the catalogue does not hold the row — and the QUIC verdict is
+/// then simply "not known to be QUIC", which is the safe reading: the line is a warning, and warning
+/// about a node the user is not looking at would be noise.
+pub type ProtocolLookup<'a> = &'a dyn Fn(ServerId) -> Option<ProtocolKind>;
+
+/// Whether a chain whose two ends are these is QUIC over QUIC (research `§6.7` `R2`, `Q-08`).
+///
+/// **Both** ends, and that is the reading the research gives the risk: `R2` is *«QUIC поверх QUIC
+/// (Hy2/TUIC в обеих ролях)»*, and a single QUIC end is M-10's warning — shown at the moment a QUIC
+/// node is connected as an AUX — not this one. The handbook's `§7.5` says "the primary **or** the
+/// chosen aux", which would make this line fire on every QUIC primary and duplicate M-10 on every
+/// QUIC aux; the narrower reading is the one that carries information. Recorded in `ADR-0138`.
+#[must_use]
+pub fn quic_over_quic(
+    primary: Option<ProtocolKind>,
+    aux: impl IntoIterator<Item = ProtocolKind>,
+) -> bool {
+    primary.is_some_and(is_quic_protocol) && aux.into_iter().any(is_quic_protocol)
+}
+
+/// The QUIC-over-QUIC verdict for the plan a snapshot holds.
+///
+/// Reads the **plan** rather than `ChainSnapshot::members`: the modal is raised before the chain is
+/// applied (M-2) or as it is being re-pointed (M-4), so the applied member list is either empty or
+/// about to change, and the plan is the only place the answer is true.
+fn plan_quic_over_quic(snapshot: &RuntimeSnapshot, protocols: ProtocolLookup<'_>) -> bool {
+    let Some(plan) = snapshot.desired.as_ref() else {
+        return false;
+    };
+    quic_over_quic(
+        plan.primary()
+            .and_then(|connection| protocols(connection.server_id)),
+        plan.aux()
+            .filter_map(|connection| protocols(connection.server_id)),
+    )
+}
 
 /// The generation a confirmation must quote to be accepted (`§4.2`, `§5.3`).
 ///
@@ -226,8 +269,12 @@ pub struct ChainPrompt {
 
 impl ChainPrompt {
     /// The prompt for a `Shift+C` press, given the snapshot it was pressed against.
+    ///
+    /// `protocols` is consulted for **one** thing: whether M-2 must carry the QUIC-over-QUIC line
+    /// (`§7.5`'s last paragraph). M-1 and M-3 never do — M-1 has no primary to pair with and M-3 is a
+    /// disable — so the lookup is read only on the branch that needs it.
     #[must_use]
-    pub fn for_press(snapshot: &RuntimeSnapshot) -> Self {
+    pub fn for_press(snapshot: &RuntimeSnapshot, protocols: ProtocolLookup<'_>) -> Self {
         let chain = &snapshot.chain;
         if chain.applied {
             return Self {
@@ -252,56 +299,65 @@ impl ChainPrompt {
                     .to_owned(),
             };
         }
+        let mut body = "The current primary becomes the entry point for every AUX server and every \
+                        measurement.\n\nSpeed and latency are now a chain of two servers, which is \
+                        slower and less stable. If the primary stops working, the AUX servers that \
+                        run through it stop too.\n\nEnabling restarts the primary, so its current \
+                        connections are dropped. Current AUX servers disconnect, and zapret \
+                        stops.\n\nThe remote AUX server sees the primary's IP, not yours.\n\nEnable \
+                        only if you understand this."
+            .to_owned();
+        // The conditional line, appended rather than woven in so the three facts above keep the order
+        // a user reads them in, and so a test can assert the line's presence without pinning the
+        // whole body.
+        if plan_quic_over_quic(snapshot, protocols) {
+            body.push_str(QUIC_OVER_QUIC_LINE);
+        }
         Self {
             enable: true,
             title: " Enable chain mode? ",
-            body: "The current primary becomes the entry point for every AUX server and every \
-                   measurement.\n\nSpeed and latency are now a chain of two servers, which is \
-                   slower and less stable. If the primary stops working, the AUX servers that run \
-                   through it stop too.\n\nEnabling restarts the primary, so its current \
-                   connections are dropped. Current AUX servers disconnect, and zapret stops.\n\nThe \
-                   remote AUX server sees the primary's IP, not yours.\n\nEnable only if you \
-                   understand this."
-                .to_owned(),
+            body,
         }
     }
 }
+
+/// The conditional line M-2 and M-4 carry when both ends of the chain are QUIC (`§7.5`, `R2`).
+///
+/// One constant for both modals, because the fact is one fact: a user who reads it in M-2 and again in
+/// M-4 must not be told two slightly different things about the same pairing.
+const QUIC_OVER_QUIC_LINE: &str = "\n\nQUIC over QUIC: the primary and an AUX server are both QUIC protocols. That pairing is the \
+     slowest and least stable one to chain, and the connection may drop.";
 
 /// A flow chain mode must interrupt (handbook §7.5, M-4…M-10).
 ///
 /// # Why one type and not seven modals
 ///
-/// The five built here differ only in the sentence they show and in the action the confirmation
+/// The seven built here differ only in the sentence they show and in the action the confirmation
 /// releases. The sentence is a pure function of the facts the caller already has — the snapshot, the
 /// cursor row, the daemon's refusal — so it belongs here with the rest of the surface's texts, and the
 /// action is re-derived from the intercept's own data at confirm time rather than stored as a prepared
 /// command. The handbook's §5.4 says exactly that: the modal remembers the **intent** (which row,
-/// which slot), not the command.
+/// which slot, whether the row was being deleted), not the command.
 ///
-/// # Two of them are acknowledgements
+/// # Three of them are acknowledgements
 ///
-/// [`Self::AuxNeedsPrimary`] and [`Self::Unsupported`] render a refusal the **daemon** already made.
-/// They have no action to release, so [`Self::confirm_label`] is `None` and `Enter` merely closes
-/// them, the way `ZapretAuxOnly` closes. That is the `R8` split: the daemon decides, the interface
-/// presents. The other three are the interface's own warnings, and they release the action they
-/// interrupted.
+/// [`Self::AuxNeedsPrimary`], [`Self::Unsupported`] and [`Self::AuxIsPrimary`] render a refusal the
+/// **daemon** already made. They have no action to release, so [`Self::confirm_label`] is `None` and
+/// `Enter` merely closes them, the way `ZapretAuxOnly` closes. That is the `R8` split: the daemon
+/// decides, the interface presents. The other four are the interface's own warnings, and they release
+/// the action they interrupted.
 ///
-/// # M-9 is deliberately absent
+/// # M-9 is an acknowledgement, and that is a recorded deviation
 ///
-/// The handbook's M-9 warns that an AUX coincides with the Primary and offers "connect anyway"
-/// (`Q-10`: «подключение разрешено»). This product's daemon cannot honour that offer:
-/// `AppService::toggle_aux` treats a server that is **already in the plan** as a *removal*
-/// (`adding = !conns.iter().any(|c| c.server_id == server_id)`), so `+` on the Primary row takes the
-/// Primary down rather than adding an AUX beside it. A modal whose confirmation did that would say
-/// "connect it anyway" and do the opposite — the interface showing one action while performing
-/// another, which is the failure `ADR-0037` names.
-///
-/// Making M-9 real means letting the plan hold one server in **both** roles: `adding` must mean "no
-/// *non-primary* entry with this id", the removal must target that entry rather than the first match,
-/// and `DesiredRuntime::normalize`, the AUX port allocator and the sidecar key must each accept the
-/// duplicate. That is a change to the plan model rather than a modal, and it is recorded for the
-/// iteration that takes it up. Until then the situation stays reachable — and it is a defect in the
-/// ordinary AUX key, not a missing chain modal, so it is reported as one.
+/// The handbook's M-9 offers a question — «Подключить всё равно?» `[Да] [Нет]` — and `Q-10` records
+/// "connecting is allowed". The daemon cannot honour a "yes": a server holds one role in this product,
+/// because the compiled plan is keyed by `ServerId` in four places and the WARP sidecar is keyed by
+/// the node id, so one server cannot carry two configurations at once. Iteration 49 measured that and
+/// fixed the *defect* the old behaviour hid — `+` on the Primary row used to **remove** the Primary —
+/// by making the key's meaning role-aware ([`neko_domain::DesiredRuntime::aux_key_intent`]) and
+/// refusing the overlap with [`neko_domain::ErrorCode::AuxMatchesPrimary`]. So M-9 is built as the
+/// rule stated plainly rather than as a question with one answer, which is the shape M-5 and M-7
+/// already use. `ADR-0138` records both the deviation and the migration that would lift it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChainIntercept {
     /// M-4: the cursor row is asked to become the Primary while the chain is applied.
@@ -312,6 +368,8 @@ pub enum ChainIntercept {
         from: String,
         /// The row's own name, spelled for the screen.
         to: String,
+        /// Whether the new pairing is QUIC at both ends (`§7.5`'s conditional line).
+        quic_over_quic: bool,
     },
     /// M-5: an AUX connect with the intent on and nothing applied — the daemon's
     /// `ChainRequiresPrimary`, presented.
@@ -322,6 +380,24 @@ pub enum ChainIntercept {
     /// `ChainUnsupportedProtocol`, presented. `reason` is the block's own sentence.
     Unsupported {
         /// Why the node cannot chain, in the words the refusal already carried.
+        reason: String,
+    },
+    /// M-8: the user is dropping the **Primary** while the chain intent is on.
+    DisconnectPrimary {
+        /// The row that holds the role, so the confirmation can act on the row it named even if the
+        /// plan moved underneath the modal.
+        id: ServerId,
+        /// The row's own name, spelled for the screen.
+        name: String,
+        /// Whether the user was **deleting** the row rather than disconnecting it (`§8.3`). The
+        /// intent, not the command: the confirm handler performs the disconnect and then re-issues the
+        /// delete it interrupted.
+        and_delete: bool,
+    },
+    /// M-9: the daemon refused an AUX connect because the row holds the Primary role — its
+    /// `AuxMatchesPrimary`, presented. `reason` is the daemon's own sentence.
+    AuxIsPrimary {
+        /// Why the server cannot hold both roles, in the words the refusal already carried.
         reason: String,
     },
     /// M-10: the first QUIC AUX of the session (`Q-08`).
@@ -342,6 +418,14 @@ impl ChainIntercept {
             Self::AuxNeedsPrimary => " Connect a primary first ",
             Self::ZapretBypasses => " Zapret runs directly ",
             Self::Unsupported { .. } => " This node cannot go through a chain ",
+            // Two titles for one modal, because the user arrived by two different routes and the
+            // title is the first thing they read: deleting the Primary is a different act from
+            // dropping the role, even though the second is a step of the first (`§8.3`).
+            Self::DisconnectPrimary {
+                and_delete: true, ..
+            } => " Delete the primary? ",
+            Self::DisconnectPrimary { .. } => " Disconnect the primary? ",
+            Self::AuxIsPrimary { .. } => " This server is the primary ",
             Self::QuicInChain { .. } => " QUIC through a chain ",
         }
     }
@@ -354,11 +438,24 @@ impl ChainIntercept {
     #[must_use]
     pub fn body(&self) -> String {
         match self {
-            Self::SwitchPrimary { from, to, .. } => format!(
-                "Make \"{to}\" the primary instead of \"{from}\"?\n\nEvery AUX server is rebuilt and \
-                 goes through the new primary. Connections through \"{from}\" are dropped, and the \
-                 chain restarts."
-            ),
+            Self::SwitchPrimary {
+                from,
+                to,
+                quic_over_quic,
+                ..
+            } => {
+                let mut body = format!(
+                    "Make \"{to}\" the primary instead of \"{from}\"?\n\nEvery AUX server is rebuilt \
+                     and goes through the new primary. Connections through \"{from}\" are dropped, and \
+                     the chain restarts."
+                );
+                // The same line M-2 carries, from the same constant: the pairing is the fact, and the
+                // modal it is read in is not.
+                if *quic_over_quic {
+                    body.push_str(QUIC_OVER_QUIC_LINE);
+                }
+                body
+            }
             Self::AuxNeedsPrimary => "Chain mode runs everything through the primary, and no primary \
                                        is connected yet.\n\nConnect a primary first; the AUX server \
                                        then goes through it."
@@ -370,6 +467,24 @@ impl ChainIntercept {
             Self::Unsupported { reason } => format!(
                 "{reason}\n\nUse another node, or use this one as the primary instead."
             ),
+            Self::DisconnectPrimary {
+                name,
+                and_delete: true,
+                ..
+            } => format!(
+                "Delete \"{name}\"? It is the primary, so every AUX server that runs through it is \
+                 disconnected first.\n\nChain mode stays on as a plan, and a new primary can be \
+                 connected later."
+            ),
+            Self::DisconnectPrimary { name, .. } => format!(
+                "Disconnect \"{name}\" as the primary?\n\nEvery AUX server that runs through it is \
+                 disconnected too. Chain mode stays on as a plan, and a new primary can be connected \
+                 later."
+            ),
+            // M-9's sentence is the daemon's and it is complete: it names the rule and the two ways
+            // forward. Adding a second sentence here is how the modal and the refusal would come to
+            // describe the same block differently.
+            Self::AuxIsPrimary { reason } => reason.clone(),
             Self::QuicInChain { .. } => "This is a QUIC protocol, and QUIC works poorly over another \
                                          tunnel — especially when the primary is QUIC as well.\n\nThe \
                                          connection may drop or be slow.\n\nConnect it anyway?"
@@ -379,7 +494,7 @@ impl ChainIntercept {
 
     /// What `Enter` does, or `None` when there is nothing to release.
     ///
-    /// The two refusals return `None`: the daemon already refused, and a button that appeared to
+    /// The three refusals return `None`: the daemon already refused, and a button that appeared to
     /// retry a refusal would be the interface promising something it cannot do.
     #[must_use]
     pub const fn confirm_label(&self) -> Option<&'static str> {
@@ -387,7 +502,13 @@ impl ChainIntercept {
             Self::SwitchPrimary { .. } => Some("switch"),
             Self::ZapretBypasses => Some("connect directly"),
             Self::QuicInChain { .. } => Some("connect"),
-            Self::AuxNeedsPrimary | Self::Unsupported { .. } => None,
+            // The verb names what the key is about to do, and the two routes into M-8 do different
+            // things: one drops the role, the other drops the role and then deletes the row.
+            Self::DisconnectPrimary {
+                and_delete: true, ..
+            } => Some("delete"),
+            Self::DisconnectPrimary { .. } => Some("disconnect"),
+            Self::AuxNeedsPrimary | Self::Unsupported { .. } | Self::AuxIsPrimary { .. } => None,
         }
     }
 
@@ -420,6 +541,19 @@ mod tests {
                 .iter()
                 .find(|(known, _)| *known == id)
                 .map(|(_, name)| name.clone())
+        }
+    }
+
+    /// A protocol lookup over a fixed table, for the one conditional line that needs one.
+    fn protocols(
+        pairs: &[(ServerId, ProtocolKind)],
+    ) -> impl Fn(ServerId) -> Option<ProtocolKind> + use<> {
+        let pairs = pairs.to_vec();
+        move |id| {
+            pairs
+                .iter()
+                .find(|(known, _)| *known == id)
+                .map(|(_, kind)| *kind)
         }
     }
 
@@ -645,7 +779,8 @@ mod tests {
     /// M-1: intent off, no Primary — the plan, and no restart to warn about.
     #[test]
     fn the_enable_prompt_without_a_primary_describes_a_plan() {
-        let prompt = ChainPrompt::for_press(&snapshot(ChainSnapshot::default(), None));
+        let prompt =
+            ChainPrompt::for_press(&snapshot(ChainSnapshot::default(), None), &protocols(&[]));
         assert!(prompt.enable);
         assert!(
             prompt.body.contains("turns on as a plan"),
@@ -663,10 +798,10 @@ mod tests {
     /// disclosure, all three, because they are the three things a user cannot discover afterwards.
     #[test]
     fn the_enable_prompt_with_a_primary_names_the_cost() {
-        let prompt = ChainPrompt::for_press(&snapshot(
-            ChainSnapshot::default(),
-            Some(plan(Some(ServerId::new()))),
-        ));
+        let prompt = ChainPrompt::for_press(
+            &snapshot(ChainSnapshot::default(), Some(plan(Some(ServerId::new())))),
+            &protocols(&[]),
+        );
         assert!(prompt.enable);
         for claim in [
             "restarts the primary",
@@ -684,10 +819,10 @@ mod tests {
     /// M-3: applied — the disable prompt, and it confirms.
     #[test]
     fn the_press_while_applied_asks_to_disable() {
-        let prompt = ChainPrompt::for_press(&snapshot(
-            applied(ServerId::new(), vec![ServerId::new()]),
-            None,
-        ));
+        let prompt = ChainPrompt::for_press(
+            &snapshot(applied(ServerId::new(), vec![ServerId::new()]), None),
+            &protocols(&[]),
+        );
         assert!(!prompt.enable);
         assert_eq!(prompt.title, " Disable chain mode? ");
         assert!(
@@ -701,12 +836,15 @@ mod tests {
     #[test]
     fn no_prompt_mentions_an_implementation_term() {
         let bodies = [
-            ChainPrompt::for_press(&snapshot(ChainSnapshot::default(), None)),
-            ChainPrompt::for_press(&snapshot(
-                ChainSnapshot::default(),
-                Some(plan(Some(ServerId::new()))),
-            )),
-            ChainPrompt::for_press(&snapshot(applied(ServerId::new(), Vec::new()), None)),
+            ChainPrompt::for_press(&snapshot(ChainSnapshot::default(), None), &protocols(&[])),
+            ChainPrompt::for_press(
+                &snapshot(ChainSnapshot::default(), Some(plan(Some(ServerId::new())))),
+                &protocols(&[]),
+            ),
+            ChainPrompt::for_press(
+                &snapshot(applied(ServerId::new(), Vec::new()), None),
+                &protocols(&[]),
+            ),
         ];
         for prompt in bodies {
             for term in ["chain-in", "chain-hop", "detour", "dialerProxy", "sockopt"] {
@@ -758,11 +896,12 @@ mod tests {
 
     // ── the intercepts (§7.5 M-4…M-10) ───────────────────────────────────────────────────────────
 
-    /// Every intercept has a title, a body and a defined `Enter` behaviour; the two refusals have no
+    /// Every intercept has a title, a body and a defined `Enter` behaviour; the three refusals have no
     /// action to release, and the four warnings do.
     ///
-    /// The split is the `R8` line: `AuxNeedsPrimary` and `Unsupported` present a decision the daemon
-    /// already made, so a confirmation button on them would offer to retry a refusal.
+    /// The split is the `R8` line: `AuxNeedsPrimary`, `Unsupported` and `AuxIsPrimary` present a
+    /// decision the daemon already made, so a confirmation button on them would offer to retry a
+    /// refusal.
     #[test]
     fn only_the_warnings_are_actionable() {
         let actionable = [
@@ -770,11 +909,22 @@ mod tests {
                 id: ServerId::new(),
                 from: "Tokyo".to_owned(),
                 to: "Oslo".to_owned(),
+                quic_over_quic: false,
             },
             ChainIntercept::ZapretBypasses,
             ChainIntercept::QuicInChain {
                 id: ServerId::new(),
                 port: Some(2081),
+            },
+            ChainIntercept::DisconnectPrimary {
+                id: ServerId::new(),
+                name: "Tokyo".to_owned(),
+                and_delete: false,
+            },
+            ChainIntercept::DisconnectPrimary {
+                id: ServerId::new(),
+                name: "Tokyo".to_owned(),
+                and_delete: true,
             },
         ];
         for intercept in actionable {
@@ -789,6 +939,9 @@ mod tests {
             ChainIntercept::AuxNeedsPrimary,
             ChainIntercept::Unsupported {
                 reason: "this node cannot run through a chain".to_owned(),
+            },
+            ChainIntercept::AuxIsPrimary {
+                reason: "A chain of one server gives no benefit.".to_owned(),
             },
         ];
         for intercept in refusals {
@@ -809,6 +962,7 @@ mod tests {
             id: ServerId::new(),
             from: "Tokyo".to_owned(),
             to: "Oslo".to_owned(),
+            quic_over_quic: false,
         };
         let body = intercept.body();
         assert!(body.contains("\"Oslo\""), "{body}");
@@ -837,6 +991,7 @@ mod tests {
                 id: ServerId::new(),
                 from: "A".to_owned(),
                 to: "B".to_owned(),
+                quic_over_quic: false,
             },
             ChainIntercept::AuxNeedsPrimary,
             ChainIntercept::ZapretBypasses,
@@ -847,6 +1002,19 @@ mod tests {
                 id: ServerId::new(),
                 port: None,
             },
+            ChainIntercept::DisconnectPrimary {
+                id: ServerId::new(),
+                name: "A".to_owned(),
+                and_delete: false,
+            },
+            ChainIntercept::DisconnectPrimary {
+                id: ServerId::new(),
+                name: "A".to_owned(),
+                and_delete: true,
+            },
+            ChainIntercept::AuxIsPrimary {
+                reason: "reason".to_owned(),
+            },
         ];
         for intercept in intercepts {
             let text = format!("{}{}", intercept.title(), intercept.body());
@@ -854,5 +1022,177 @@ mod tests {
                 assert!(!text.contains(term), "{term} reached the interface: {text}");
             }
         }
+    }
+
+    // ── the QUIC-over-QUIC line (§7.5's last paragraph, `R2`) ───────────────────────────────────
+
+    /// A plan with a Primary and the named AUX members, which is what the line's two ends need.
+    fn plan_of(primary: ServerId, aux: Vec<ServerId>) -> DesiredRuntime {
+        let mut plan = plan(Some(primary));
+        plan.connections
+            .extend(aux.into_iter().map(|server_id| RuntimeConnection {
+                group_id: GroupId::new(),
+                server_id,
+                profile_id: ProfileId::new(),
+                socks_port: None,
+                primary: false,
+                share_lan: false,
+            }));
+        plan
+    }
+
+    /// The predicate is **both** ends (`R2`: «в обеих ролях»). The three negative cases are the point:
+    /// a single QUIC end is M-10's warning, and a line that fired on it would be a second, weaker copy
+    /// of a modal the user has already read.
+    #[test]
+    fn the_quic_predicate_requires_both_ends() {
+        use ProtocolKind::{Hysteria2, Tuic, Vless};
+        assert!(quic_over_quic(Some(Hysteria2), [Tuic]));
+        assert!(quic_over_quic(Some(Tuic), [Hysteria2, Vless]));
+        assert!(
+            !quic_over_quic(Some(Hysteria2), [Vless]),
+            "a QUIC primary alone is not QUIC over QUIC"
+        );
+        assert!(
+            !quic_over_quic(Some(Vless), [Hysteria2]),
+            "a QUIC aux alone is M-10's, not this one"
+        );
+        assert!(
+            !quic_over_quic(None, [Hysteria2]),
+            "no primary is not a pairing"
+        );
+        assert!(
+            !quic_over_quic(Some(Hysteria2), []),
+            "no AUX is not a pairing"
+        );
+    }
+
+    /// M-2 carries the line exactly when the plan's two ends are QUIC, and the lookup is read from the
+    /// **plan** — which is what makes the answer true at enable time, when nothing is applied yet.
+    #[test]
+    fn the_enable_prompt_carries_the_quic_line_only_for_a_quic_pairing() {
+        let primary = ServerId::new();
+        let aux = ServerId::new();
+        let snapshot_of = |plan: DesiredRuntime| snapshot(ChainSnapshot::default(), Some(plan));
+
+        let both = snapshot_of(plan_of(primary, vec![aux]));
+        let prompt = ChainPrompt::for_press(
+            &both,
+            &protocols(&[
+                (primary, ProtocolKind::Hysteria2),
+                (aux, ProtocolKind::Tuic),
+            ]),
+        );
+        assert!(prompt.body.contains("QUIC over QUIC"), "{}", prompt.body);
+        assert!(
+            prompt.body.contains("restarts the primary"),
+            "and nothing else moved"
+        );
+
+        let mixed = snapshot_of(plan_of(primary, vec![aux]));
+        let prompt = ChainPrompt::for_press(
+            &mixed,
+            &protocols(&[
+                (primary, ProtocolKind::Hysteria2),
+                (aux, ProtocolKind::Vless),
+            ]),
+        );
+        assert!(!prompt.body.contains("QUIC over QUIC"), "{}", prompt.body);
+    }
+
+    /// M-1 has no primary to pair with and M-3 is a disable, so neither can carry the line — and the
+    /// lookup is not even consulted for them.
+    #[test]
+    fn the_other_prompts_never_carry_the_quic_line() {
+        let no_primary = ChainPrompt::for_press(
+            &snapshot(ChainSnapshot::default(), None),
+            &protocols(&[(ServerId::new(), ProtocolKind::Hysteria2)]),
+        );
+        assert!(!no_primary.body.contains("QUIC over QUIC"));
+
+        let disable = ChainPrompt::for_press(
+            &snapshot(applied(ServerId::new(), Vec::new()), None),
+            &protocols(&[]),
+        );
+        assert!(!disable.body.contains("QUIC over QUIC"));
+    }
+
+    /// M-4 carries the **same** line from the **same** constant, so a user who reads it in one modal
+    /// and again in the other is told one thing about one pairing.
+    #[test]
+    fn the_switch_prompt_carries_the_same_quic_line() {
+        let with = ChainIntercept::SwitchPrimary {
+            id: ServerId::new(),
+            from: "Tokyo".to_owned(),
+            to: "Oslo".to_owned(),
+            quic_over_quic: true,
+        };
+        assert!(with.body().contains("QUIC over QUIC"), "{}", with.body());
+
+        let without = ChainIntercept::SwitchPrimary {
+            id: ServerId::new(),
+            from: "Tokyo".to_owned(),
+            to: "Oslo".to_owned(),
+            quic_over_quic: false,
+        };
+        assert!(
+            !without.body().contains("QUIC over QUIC"),
+            "{}",
+            without.body()
+        );
+    }
+
+    // ── M-8 and M-9 (§7.5, §8.3) ────────────────────────────────────────────────────────────────
+
+    /// M-8 names the row and the cost, and confirms.
+    #[test]
+    fn the_disconnect_prompt_names_the_row_and_its_cost() {
+        let intercept = ChainIntercept::DisconnectPrimary {
+            id: ServerId::new(),
+            name: "Tokyo".to_owned(),
+            and_delete: false,
+        };
+        assert_eq!(intercept.title(), " Disconnect the primary? ");
+        assert_eq!(intercept.confirm_label(), Some("disconnect"));
+        let body = intercept.body();
+        assert!(body.contains("\"Tokyo\""), "{body}");
+        assert!(body.contains("AUX server"), "the cost is named: {body}");
+        assert!(
+            body.contains("stays on as a plan"),
+            "the mode survives the disconnect: {body}"
+        );
+    }
+
+    /// The delete route into M-8 is a different act, so it reads as one: the title, the verb and the
+    /// body all say delete rather than disconnect.
+    #[test]
+    fn the_delete_route_into_m8_is_a_different_title_and_verb() {
+        let intercept = ChainIntercept::DisconnectPrimary {
+            id: ServerId::new(),
+            name: "Tokyo".to_owned(),
+            and_delete: true,
+        };
+        assert_eq!(intercept.title(), " Delete the primary? ");
+        assert_eq!(intercept.confirm_label(), Some("delete"));
+        assert!(
+            intercept.body().contains("Delete \"Tokyo\""),
+            "{}",
+            intercept.body()
+        );
+    }
+
+    /// M-9 is a refusal whose body **is** the daemon's sentence, verbatim: the modal and the refusal
+    /// cannot describe the same block differently if the modal has nothing of its own to say.
+    #[test]
+    fn m9_is_a_refusal_that_carries_the_daemons_sentence() {
+        let reason = "A chain of one server gives no benefit. Use another server as the AUX channel, \
+                      or disconnect the primary first.";
+        let intercept = ChainIntercept::AuxIsPrimary {
+            reason: reason.to_owned(),
+        };
+        assert_eq!(intercept.title(), " This server is the primary ");
+        assert_eq!(intercept.confirm_label(), None);
+        assert_eq!(intercept.body(), reason);
+        assert!(!intercept.is_actionable());
     }
 }

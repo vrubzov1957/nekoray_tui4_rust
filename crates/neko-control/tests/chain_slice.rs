@@ -553,3 +553,133 @@ async fn measuring_without_a_chain_intent_is_admitted() {
         .await
         .expect("with no chain intent there is nothing to require a primary for");
 }
+
+// ── the two roles (§7.5 M-9, and the `+`-on-the-Primary defect) ───────────────────────────────────
+
+/// The defect, end to end: `+` on a row that holds the **Primary** role must not take the Primary
+/// down.
+///
+/// The predicate is pinned without a runtime in `neko_domain`'s own tests; this is the same fact one
+/// level up, where the user meets it. A failed `connect_primary` is enough to put the row in the plan
+/// as the Primary — `apply_failure` keeps the plan the caller asked for (`CD-02`) — so the fixture
+/// needs no engine, and the assertion that matters is that the plan is **unchanged** afterwards: the
+/// old predicate removed the member and, on a Primary-only plan, stopped the runtime.
+#[tokio::test]
+async fn the_aux_key_does_not_remove_the_primary() {
+    let root = TempRoot::new("aux-on-primary");
+    let service = root.service().await;
+    let row = root.insert_vless("primary").await;
+
+    // There is no engine, so this fails — and the plan it asked for is what the runtime now holds.
+    let _ = service.connect_primary(row).await;
+    let before = service.status().await.expect("status").runtime;
+    assert!(
+        before
+            .desired
+            .as_ref()
+            .and_then(|plan| plan.primary())
+            .is_some_and(|primary| primary.server_id == row),
+        "the fixture must hold the row as the Primary, or the test proves nothing"
+    );
+
+    let error = service
+        .toggle_aux(row, None)
+        .await
+        .expect_err("a server cannot hold both roles");
+    assert_eq!(error.code, ErrorCode::AuxMatchesPrimary);
+    assert!(
+        error.message.contains("primary"),
+        "the message says what the model is: {}",
+        error.message
+    );
+    assert!(
+        error.detail.is_some(),
+        "the reason a chain of one is pointless travels in the detail"
+    );
+
+    let after = service.status().await.expect("status").runtime;
+    assert!(
+        after
+            .desired
+            .as_ref()
+            .and_then(|plan| plan.primary())
+            .is_some_and(|primary| primary.server_id == row),
+        "the refused key must leave the Primary in the plan: {:?}",
+        after.desired
+    );
+    assert!(
+        after
+            .desired
+            .as_ref()
+            .is_none_or(|plan| plan.aux().count() == 0),
+        "and it must not have added one either"
+    );
+}
+
+/// With the chain **intent** on, the same refusal carries M-9's own reason — the chain of one. The
+/// refusal is checked before the missing-Primary guard, so a user who pressed `+` on the Primary row
+/// while chain is a plan gets the answer about *their* mistake, not about the chain's state.
+#[tokio::test]
+async fn the_refusal_names_the_chain_of_one_when_the_intent_is_on() {
+    let root = TempRoot::new("aux-on-primary-chain");
+    let service = root.service().await;
+    let row = root.insert_vless("primary").await;
+
+    service.set_chain(true, None).await.expect("a plan");
+    let _ = service.connect_primary(row).await;
+
+    let error = service
+        .toggle_aux(row, None)
+        .await
+        .expect_err("a server cannot hold both roles");
+    assert_eq!(error.code, ErrorCode::AuxMatchesPrimary);
+    assert!(
+        error
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("chain of one")),
+        "M-9's own reason is the one shown: {:?}",
+        error.detail
+    );
+}
+
+/// A row the plan does not hold is still an ordinary AUX connect: the refusal above must not have
+/// turned the key into a refusal for everyone.
+#[tokio::test]
+async fn the_aux_key_still_adds_an_ordinary_member() {
+    let root = TempRoot::new("aux-ordinary");
+    let service = root.service().await;
+    let primary = root.insert_vless("primary").await;
+    let other = root.insert_vless("other").await;
+
+    let _ = service.connect_primary(primary).await;
+    let error = service
+        .toggle_aux(other, None)
+        .await
+        .expect_err("there is no engine, so the apply cannot succeed");
+    assert_ne!(
+        error.code,
+        ErrorCode::AuxMatchesPrimary,
+        "a different row is not refused for the Primary's role"
+    );
+}
+
+/// `disconnect_primary` on a machine that has no Primary is not a failure: it answers with the
+/// current snapshot, which is what makes it safe to bind to a key.
+#[tokio::test]
+async fn disconnecting_without_a_primary_is_a_no_op() {
+    let root = TempRoot::new("disconnect-empty");
+    let service = root.service().await;
+
+    let snapshot = service
+        .disconnect_primary()
+        .await
+        .expect("nothing to disconnect is not an error");
+    assert!(!snapshot.chain.intent);
+    assert!(
+        snapshot
+            .desired
+            .as_ref()
+            .is_none_or(|plan| plan.primary().is_none())
+    );
+}

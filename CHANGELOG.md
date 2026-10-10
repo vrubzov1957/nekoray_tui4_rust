@@ -1,5 +1,47 @@
 # Changelog
 
+## Unreleased — iteration 49
+
+### Chain mode — PR B completed: M-8, M-9, the QUIC line, and the CI that gates a release
+
+- **`+` on the Primary row no longer removes the Primary** — a defect fixed at its root. The AUX key's
+  meaning was `!conns.iter().any(|c| c.server_id == server_id)` — "is this server anywhere in the plan"
+  — which asked about **membership** where the key's question is about the **role**. It is now
+  `DesiredRuntime::aux_key_intent`, a pure function of the plan with three total answers
+  (`Add`, `Remove { index }`, `RefusePrimaryRole`), so the regression is pinned by a test that needs no
+  runtime. The defect was reachable with chain mode entirely off, and it stopped the whole runtime when
+  the Primary was the only connection (`ADR-0138`).
+- **A server holds one role, and the overlap is refused by name.** New `ErrorCode::AuxMatchesPrimary`,
+  raised before the missing-Primary guard so a user who pressed `+` on the Primary row while chain is a
+  plan is answered about their own mistake. The reason comes from
+  `neko_control::chain::aux_matches_primary_text`, which picks the chain-of-one sentence when the intent
+  is on and the plain one-role sentence when it is not.
+- **M-9 is built as a notice, not a question** (`§7.5`). `ChainIntercept::AuxIsPrimary` is a
+  single-button acknowledgement, the shape M-5 and M-7 already use, because the daemon is *refusing*: a
+  `[Да]` button that could not perform the connect would be the interface promising what it cannot do.
+  The deviation from §7.5's `[Да]/[Нет]` is recorded in `ADR-0138` together with the exact shape of the
+  migration that would lift it.
+- **`Enter` on the row that holds the Primary disconnects it** (`§7.3` `OFF` п.1). The key that set the
+  role is the key that unsets it, as `+` already does for an AUX channel; it replaces a no-op notice that
+  left the product with no way to disconnect only the Primary. `AppService::disconnect_primary` gets its
+  own body, returns the new snapshot, and stops the runtime when the Primary was the only connection.
+- **M-8 exists, with two routes into it** (`§7.5`, `§8.3`). The plain disconnect confirms while the chain
+  intent is on — the AUX servers that run through the row go down with it — and **deleting** the Primary
+  raises the same modal with the deletion remembered as its intent, so the confirm disconnects and then
+  deletes. The modal's title and verb follow the route: `Disconnect`/`Delete`.
+- **`POST /v1/runtime/disconnect`**, with no body: the row acted on is whichever holds the role, so a
+  body naming a server would be a second and worse answer to a question that has one. `Client` gains
+  `disconnect_primary` for both arms; the new code maps to `409`.
+- **The QUIC-over-QUIC line in M-2 and M-4** (`§7.5`'s last paragraph, `R2`, `Q-08`). It fires when the
+  Primary **and** at least one AUX member are QUIC protocols — `R2`'s «в обеих ролях» — because a single
+  QUIC end is M-10's warning and a line that also fired for it would be noise. Both modals carry it from
+  one constant, and the predicate is the policy table's own `neko_domain::is_quic_protocol` (`R12`).
+- **The §13 CI wiring.** `extended.yml` gains a `chain-live` job that installs `just`, caches
+  `dist/linux-amd64/bin` under `hashFiles('upstream/*.toml')`, fetches the pinned engines and runs
+  `just chain-check`; `native.yml` gains the two named chain steps on the macOS arm64 and Windows x86_64
+  legs. `docs/release.md` records that a release does not run unless `chain-live` was green on the same
+  commit, and `docs/upstream-pinning.md` records §14.6's paragraph as a rule of the runbook.
+
 ## Unreleased — iteration 48
 
 ### Chain mode — PR B, second half: the measurement through chain, and the flows it interrupts

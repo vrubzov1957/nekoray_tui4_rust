@@ -18,6 +18,15 @@ you are bumping.
    individual file pins that file's SHA-256 separately from the archive's.
 3. **Never redistribute what we may not.** Whether a dependency is fetched at build/install time or
    committed to this repository is a licensing decision recorded per input below, not a convenience.
+4. **sing-box and Xray move only with a green `just chain-check`.** Chain mode's gates are claims
+   about the *pinned bytes* — a config the compiler emits is only known to be accepted by the build it
+   was measured against (chain handbook §3.1) — so a bump of either engine is admissible only after
+   `just chain-check` is green **on the new version**, and the spikes `S1`, `S3` and `S10` are repeated
+   before the bump lands (§14.3). On a regression the pin does not move: the entry goes in the journal
+   and the issue is linked here. The Xray half of this rule is not softened by a harmless-looking
+   changelog — `dialerProxy` regressed once inside the 26.4.x line and the issue was closed as not
+   planned (Xray #5993).
+   **This paragraph is not overridden without an ADR** (chain handbook §14.6).
 
 ## Inventory
 

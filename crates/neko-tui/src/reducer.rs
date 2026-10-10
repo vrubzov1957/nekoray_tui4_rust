@@ -22,7 +22,15 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
         // handler. Routed here rather than in `perform_action` because nothing here reads or writes
         // the backend — the transaction belongs to the confirm.
         Action::Chain => {
-            state.modal = Some(ModalState::Chain(ChainPrompt::for_press(&state.runtime)));
+            // The protocol lookup is the catalogue's, and it is read here because this is the caller
+            // that has the catalogue. The view-model takes **facts** (`R8`) and which row runs which
+            // protocol is one; only M-2's conditional QUIC line reads it.
+            let prompt = {
+                let protocols =
+                    |id: neko_domain::ServerId| state.catalog.row(id).map(|row| row.protocol);
+                ChainPrompt::for_press(&state.runtime, &protocols)
+            };
+            state.modal = Some(ModalState::Chain(prompt));
         }
         Action::SwitchPanel => {
             state.focus = if state.focus == FocusPanel::Servers {
