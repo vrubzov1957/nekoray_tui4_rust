@@ -39,10 +39,10 @@ pub const HEADER_MUTED: Color = Color::Rgb(190, 196, 216);
 
 /// The footer surface while chain intent is on (`CD-18`).
 ///
-/// A deliberate step **darker** than [`PEACH`] rather than a new hue, exactly as
+/// A deliberate step **darker** than [`CYAN`] rather than a new hue, exactly as
 /// [`HEADER_AUX_SURFACE`] is a step lighter than [`HEADER_IDLE_SURFACE`]: the footer already carries
 /// the whole UI's key hints, so a saturated surface would fight the text it has to stay legible
 /// against, and a new hue would claim chain is a fourth proxy mode rather than a plan that sits over
 /// one. The colour is never the only signal (`ADR-0037`) — the footer's chain line names the state in
 /// words, and that sentence is what the tests assert.
-pub const CHAIN_FOOTER_SURFACE: Color = Color::Rgb(84, 58, 39);
+pub const CHAIN_FOOTER_SURFACE: Color = Color::Rgb(42, 74, 69);

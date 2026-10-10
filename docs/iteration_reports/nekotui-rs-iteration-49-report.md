@@ -4,7 +4,9 @@
 one thing the handbook asks for and the tree does not do — one server in **both** roles — is refused by
 name, and the migration that would lift the refusal is written down with its exact shape (`ADR-0138`).
 Шаг 5 (the hardening stand) and the two-platform smoke are untouched: they need a machine the sandbox is
-not.
+not. **§11 is a late-discovered section**: a live verification of the measurement path on a real
+installation found one defect (the catalog patch dropped the chain mark, so no `[C]` was ever visible),
+fixed there with its own test.
 
 Base: `HEAD` = `6df4af9` (iteration 48 committed). Branch `feat/chain-mode-20261010`.
 Environment: macOS arm64, Rust 1.99.0. **Every cargo command in this iteration ran with
@@ -463,3 +465,110 @@ role. Both return the new snapshot.
 **What will *not* work, on purpose.** `+` on a server that is already the Primary (M-9). A chain of one
 server. An Xray-required AUX. Mu in a chain. All four come back as an answer on screen rather than as
 silence.
+
+---
+
+## 11. Live verification of the measurement path, on a real installation
+
+After this iteration's code was built and run (`just run-package`), a chain was brought up on a real
+subscription group — a sing-box primary on the base port plus one AUX on `base+1` — and the group's
+latency/speed test was run with the chain applied. This chapter records what was checked, what was found,
+and the one defect the check surfaced. Server addresses and exit IPs are described, not printed: this
+repository is public.
+
+### 11.1 The question: do the measurements go through the primary?
+
+The user could not see a chain mark on any result row and suspected the measurements were leaving
+directly. **They were not.** Three independent measurements agree:
+
+1. **The primary's own log.** During the four-minute test window, the primary's `chain-in` inbound logged
+   333 connections carrying the `[chain]` route rule, to **39 distinct destinations** — and those
+   destinations are the *measured servers' own endpoints*, i.e. the dial each tester makes to reach the
+   node it is measuring. Correlating the endpoints against the database: **33 of the 35 rows the store
+   marked as chain-measured have their endpoint in that traffic.** The remaining two are a duplicate
+   endpoint counted once and one hostname whose resolution did not survive the log's own formatting —
+   not a second path.
+2. **The store's verdict agrees with the daemon's.** 39 rows were tested in the window. **35 are marked
+   `measured_via_chain = 1`** and all 35 are `sing_box`-backed. The **4 that are not marked are all
+   `xray`-backed** — the protocol the handbook defers (`§15.2`) and which `ADR-0137` **refuses** rather
+   than measures directly (`R2`: a measurement that leaves directly while the chain is on is the leak the
+   refusal exists to prevent). Not one sing-box-backed row escaped the chain.
+3. **The tester's own sockets.** A measurement spawns a short-lived sing-box carrying a test config; with
+   a chain applied that config dials the primary's `chain-in`, and the primary forwards. The tester logs
+   at `warn` (its config says so), which is why its own `chain-hop` lines are absent from the log — the
+   evidence is on the primary's side, at `info`.
+
+**Conclusion: the measurement path works as designed.** The suspicion was an artefact of the defect below.
+
+### 11.2 The defect the check surfaced — and fixed here
+
+`CatalogHandle`'s in-memory patch, `apply_patch` (crates/neko-control/src/catalog.rs), applied every
+`ServerPatch` field **except** `measured_via_chain`. So the store kept the flag, the daemon wrote it, the
+DB row carried it — and the row the TUI renders from did not, because the TUI reads the catalog snapshot,
+not the store. Result: 35 correctly-marked rows on disk, **no mark visible on any of them**, and a user
+who reasonably concluded the measurements were not chained.
+
+The user's observation was therefore the symptom of a real bug, and the bug was in the layer that exists
+precisely so this cannot happen: the catalog is the *cache* of the store, and a cache that drops a field
+is a second, disagreeing answer to the same question.
+
+**Fixed** by applying the field — tri-state, `None` leaves the mark alone, the same contract the store's
+`patch_latency`/`patch_speed` already honour — and pinned by a test that asserts all three cases: a
+marked patch marks, an unmarked status write does not clear, and an explicit `false` clears.
+
+**The mark itself is now `[C]`** — the user asked for compact — instead of `· chain`. Same rule: applied
+to a non-empty result only, and a row measured **outside** a chain is untouched (asserted by the same
+tests, both directions).
+
+### 11.3 The other observations, and what each one is
+
+| Observation | What it actually is |
+|---|---|
+| `vlessx` rows (VLESS XHTTP, Xray-backed) show **red `error`** | **By design, not a failure to start.** An Xray-required node cannot be measured through a chain: its test runs an Xray sidecar that carries no hop, so the probe would leave directly. `ADR-0137` refuses it with `ChainUnsupportedProtocol` rather than run it wrong. All four such rows in the window are `error` and unmarked — exactly the designed outcome. Teaching the Xray *test* sidecar the hop is deferred (`§15.2`, PR C). |
+| Many rows `unavailable` | 19 of the 35 chained measurements. Real, and expected: the path is now two servers plus a WireGuard tunnel, so a node that was marginal becomes unreachable. Several carry a latency **and** `unavailable` — the existing semantics (latency is best-effort metadata; the availability verdict is the strict check), not a new behaviour. |
+| `available` / `reachable` rows carry plausible latencies | The chain works end to end: five `available`, eleven `reachable`, with latencies in the hundreds of milliseconds — consistent with a two-hop path through a WireGuard primary. |
+| No `chain.*` events in the product's log | **§9's mandatory chain logging is not implemented.** `chain.applied`, `chain.intent_changed`, `chain.refused` and `chain.port_retry` do not exist anywhere in `crates/`. Everything above had to be read out of sing-box's own stderr. This is the next iteration's first item: it is mechanical, and its absence is what made this investigation necessary. |
+| The refusal's reason is invisible on the row | An `error` row says nothing about *why*. The refusal text exists (`neko_control::chain::refusal_text`), reaches the API as a `detail`, and is lost at the row. Worth carrying into the details modal when the logging pass is done. |
+| Migration `0019` on a production database | `schema_migrations` max = 19 and the column present, on a **142 466-row** catalog, with the tests run against it afterwards. The additive column is safe in production. |
+
+### 11.4 The reusable method
+
+Recorded because it is what made this answerable in minutes, and `ps` is useless under this sandbox:
+
+* `lsof -a -nP -p <pid> -iTCP` — **`-a` is mandatory**; without it `lsof` ORs the predicates and returns
+  unrelated processes.
+* The primary binds `base` **and** the chain port; the AUX binds `base+1` and nothing else public.
+* To prove a dial is chained: generate traffic, then read the process's sockets in the same instant.
+  Chained ⇒ no public socket, only `127.0.0.1:<n> → 127.0.0.1:<chain-port>`. **Do not use the exit IP**:
+  the AUX's own server is still the last hop, so the internet exit is the AUX server's either way. The
+  handbook's claim is about the *client* IP arriving at the AUX server.
+* Match the socket pair across the two processes — `127.0.0.1:57670 → :20000` on one and
+  `127.0.0.1:20000 → :57670` on the other is one connection seen twice, which is not inference.
+* The generated configs are not on disk after startup (`runtime/` is empty); sing-box's stderr, captured
+  in `nekotui.log`, is the record.
+
+### 11.5 What this changes about the readiness figures
+
+§9's numbers stand — the measurement path was already counted as built and it *is* built. What changes is
+the confidence behind them: the chain-measurement half of `CD-14` is now exercised **end to end on a real
+installation**, which `§2.7`'s tests had only ever asserted at the config level. The `S-I` gap named in
+§7 is therefore narrower than it was: what remains unproven there is only the *timing* of a chained probe
+under load, not its path.
+
+### 11.6 The footer's look, as the user asked for it
+
+Two changes made during the same session, both from the user looking at the running mode:
+
+* **The surface is teal, not orange.** `CHAIN_FOOTER_SURFACE` is derived from [`theme::CYAN`] now
+  (`Rgb(42, 74, 69)` — a dark teal, legible under `TEXT`) instead of a dark peach. The rule that produced
+  it is unchanged: a step darker than the accent, never a saturated surface, never a new hue claiming
+  chain is a fourth proxy mode.
+* **The footer's chain line is a label, not a sentence**: `[CHAIN MODE]` when applied,
+  `[CHAIN MODE · plan]` when the intent is on and the chain is not running. §7.3's three sentences
+  collapsed into two compact ones — a recorded deviation. *Which* plan state it is, and the Primary's
+  name when it is running, moved to where they were already drawn: the `m` map (`§7.4`), which still says
+  "Chain: waiting for a primary" and names every route. `ADR-0037` still holds — the label names the mode
+  in words, so the surface is never the only signal.
+
+The result-cell mark is `[C]` for the same reason (§11.2), and both are asserted in both directions: a
+chained measurement carries the mark, and a direct one carries nothing.

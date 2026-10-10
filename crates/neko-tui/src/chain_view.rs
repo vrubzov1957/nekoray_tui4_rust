@@ -139,13 +139,21 @@ impl ChainFooter {
     }
 
     /// The line the footer shows, or `None` for the ordinary footer (`§7.3` row 1).
+    ///
+    /// **A label, not a sentence** — the user asked for compact, and the footer is a mode indicator
+    /// rather than a status readout. The two plan states collapse into one suffix, `· plan`, because
+    /// the one distinction worth a keystroke of width is "the mode is on but not running yet"; *which*
+    /// of the two plan states it is, and the Primary's name when it is running, are the `m` window's
+    /// job (`§7.4`), which draws both. `ADR-0037` still holds: the label names the mode in words, so
+    /// the surface colour is never the only signal.
+    ///
+    /// This is a recorded deviation from §7.3's three sentences, in `ADR-0138`'s report.
     #[must_use]
     pub fn text(&self) -> Option<String> {
         match self {
             Self::Off => None,
-            Self::PlanNoPrimary => Some("CHAIN · plan: connect a primary".to_owned()),
-            Self::PlanPrimaryDown => Some("CHAIN · plan: the primary is not running".to_owned()),
-            Self::Active { primary } => Some(format!("CHAIN · active through \"{primary}\"")),
+            Self::PlanNoPrimary | Self::PlanPrimaryDown => Some("[CHAIN MODE · plan]".to_owned()),
+            Self::Active { .. } => Some("[CHAIN MODE]".to_owned()),
         }
     }
 
@@ -618,37 +626,33 @@ mod tests {
         assert!(!state.is_active());
     }
 
-    /// Intent on with nothing in the plan: the mode is a plan, and the sentence says what to do.
+    /// Intent on with nothing in the plan: the mode is a plan, and the label says so compactly.
     #[test]
     fn a_plan_without_a_primary_asks_for_one() {
         let state = ChainFooter::of(&snapshot(intent_only(), None), &lookup(&[]));
         assert_eq!(state, ChainFooter::PlanNoPrimary);
-        assert_eq!(
-            state.text().as_deref(),
-            Some("CHAIN · plan: connect a primary")
-        );
+        assert_eq!(state.text().as_deref(), Some("[CHAIN MODE · plan]"));
         assert!(!state.is_active(), "a plan is not an active chain");
     }
 
-    /// The distinction the two planned rows exist for: a Primary **in the plan** that is not up is a
-    /// different sentence from no Primary at all, and the snapshot alone cannot tell them apart —
-    /// `chain.primary` is only set once applied, so the plan is what the view reads.
+    /// A Primary **in the plan** that is not up is a different *state* from no Primary at all — the
+    /// snapshot alone cannot tell them apart, because `chain.primary` is only set once applied, so the
+    /// plan is what the view reads — but the footer's label no longer spends width on the difference:
+    /// both plan states read the same, and `m` carries the detail (`§7.4`).
     #[test]
-    fn a_plan_with_a_primary_that_is_down_says_so() {
+    fn a_plan_with_a_primary_that_is_down_reads_the_same_label() {
         let primary = ServerId::new();
         let planned = snapshot(intent_only(), Some(plan(Some(primary))));
         let state = ChainFooter::of(&planned, &lookup(&[(primary, "Tokyo")]));
         assert_eq!(state, ChainFooter::PlanPrimaryDown);
-        assert_eq!(
-            state.text().as_deref(),
-            Some("CHAIN · plan: the primary is not running")
-        );
+        assert_eq!(state.text().as_deref(), Some("[CHAIN MODE · plan]"));
+        assert!(!state.is_active());
     }
 
-    /// Applied: the sentence names the Primary, and the name comes from the lookup rather than from
-    /// the snapshot (which carries an id and never a name).
+    /// Applied: the label drops the `· plan` suffix, and it no longer names the Primary — that is the
+    /// `m` map's line (`§7.4`), and the footer is a mode indicator.
     #[test]
-    fn an_applied_chain_names_the_primary() {
+    fn an_applied_chain_shows_the_mode_label() {
         let primary = ServerId::new();
         let member = ServerId::new();
         let chain = applied(primary, vec![member]);
@@ -662,11 +666,13 @@ mod tests {
                 primary: "Tokyo".to_owned()
             }
         );
-        assert_eq!(
-            state.text().as_deref(),
-            Some("CHAIN · active through \"Tokyo\"")
-        );
+        assert_eq!(state.text().as_deref(), Some("[CHAIN MODE]"));
         assert!(state.is_active());
+        assert_ne!(
+            state.text(),
+            ChainFooter::of(&snapshot(intent_only(), None), &lookup(&[])).text(),
+            "the plan and the applied chain must not read the same"
+        );
     }
 
     /// A Primary the catalogue does not hold still produces a sentence. The catalogue lists the

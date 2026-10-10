@@ -1754,8 +1754,8 @@ mod chain_footer_render_tests {
         assert!(!line.contains("CHAIN"), "{line}");
     }
 
-    /// Intent on repaints the surface **and** names the state in words. Both halves are asserted
-    /// because the colour alone is not allowed to be the signal (`ADR-0037`), and the sentence alone
+    /// Intent on repaints the surface **and** names the mode in words. Both halves are asserted
+    /// because the colour alone is not allowed to be the signal (`ADR-0037`), and the label alone
     /// would leave the surface — half of §7.2 — untested.
     #[test]
     fn an_on_intent_paints_the_chain_surface_and_names_the_state() {
@@ -1767,8 +1767,8 @@ mod chain_footer_render_tests {
             "the footer takes the chain surface: {backgrounds:?}"
         );
         assert!(
-            line.contains("CHAIN · plan: connect a primary"),
-            "the footer names the state: {line}"
+            line.contains("[CHAIN MODE · plan]"),
+            "the footer names the mode: {line}"
         );
         // The key hints survive the chain line (§7.3): the mode is a fact *about* the footer, not a
         // replacement for it, and a footer that dropped the keys would leave the user with a colour

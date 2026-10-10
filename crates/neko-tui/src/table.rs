@@ -450,7 +450,7 @@ fn test_result_display(server: &neko_domain::ServerSummary) -> (String, Style) {
     }
 }
 
-/// The `· chain` suffix a result cell carries when its last measurement ran through an applied chain
+/// The `[C]` suffix a result cell carries when its last measurement ran through an applied chain
 /// (`§7.4`'s last line, `CD-14`, `ADR-0133`).
 ///
 /// A suffix rather than a colour or a glyph of its own, and the reason is what the column is for: a
@@ -459,11 +459,11 @@ fn test_result_display(server: &neko_domain::ServerSummary) -> (String, Style) {
 /// is the same rule read the other way: the mark must be nameable, not merely visible.
 ///
 /// Applied to a **non-empty** result only. A row with no measurement has nothing to qualify, and
-/// `" · chain"` on an otherwise blank cell would claim a measurement that never happened — the
+/// `" [C]"` on an otherwise blank cell would claim a measurement that never happened — the
 /// "interface showing a state the runtime is not in" failure the whole chain track is about.
 fn chain_marker(server: &neko_domain::ServerSummary, result: String) -> String {
     if server.measured_via_chain && !result.is_empty() {
-        format!("{result} · chain")
+        format!("{result} [C]")
     } else {
         result
     }
@@ -694,7 +694,7 @@ mod tests {
         assert_eq!(range, 99_975..100_000);
     }
 
-    // ── the `· chain` mark (`§7.4`'s last line, `CD-14`) ─────────────────────────────────────────
+    // ── the `[C]` mark (`§7.4`'s last line, `CD-14`) ─────────────────────────────────────────
 
     /// A row whose last measurement ran through a chain says so, and one that did not is untouched.
     ///
@@ -729,7 +729,7 @@ mod tests {
 
         server.measured_via_chain = true;
         let (chained, _) = test_result_display(&server);
-        assert_eq!(chain_marker(&server, chained), "42ms · chain");
+        assert_eq!(chain_marker(&server, chained), "42ms [C]");
     }
 
     /// A row with no measurement has nothing to qualify. `" · chain"` on an empty cell would claim a
@@ -766,7 +766,7 @@ mod tests {
         let mut running = server;
         running.test_status = TestStatus::Running;
         let (text, _) = test_result_display(&running);
-        assert_eq!(chain_marker(&running, text), "testing… · chain");
+        assert_eq!(chain_marker(&running, text), "testing… [C]");
     }
 }
 
