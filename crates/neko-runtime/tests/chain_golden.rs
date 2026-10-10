@@ -21,7 +21,7 @@ use neko_domain::{
     RuleAction, RuntimeConnection, SecretString, ServerId, ServerSpec, SourceKind, SourceMeta,
     TlsMode, TlsOptions, Transport, VlessSpec,
 };
-use neko_runtime::singbox::{CompileInput, compile_plan};
+use neko_runtime::singbox::{CompileInput, compile_plan, compile_test_config};
 use std::collections::HashMap;
 
 fn source() -> SourceMeta {
@@ -330,4 +330,112 @@ fn the_session_password_does_not_appear_in_debug() {
         !rendered.contains("session-secret"),
         "the password leaked into Debug: {rendered}"
     );
+}
+
+// ── the test config (§11.1's golden list names it; `S-I`) ────────────────────────────────────────
+
+/// `R3` for the **measurement**: with no route the test config is the ordinary one, and it keeps the
+/// `domain_resolver` the ordinary path has always written on its proxy.
+///
+/// This is the half that matters most, because the test config is the one config a user's reading of a
+/// node's quality comes from. If chain mode changed it while off, every number in the table would be a
+/// number produced by a different program than the one that produced it yesterday.
+#[test]
+fn the_test_config_without_a_route_is_the_ordinary_one() {
+    let config = compile_test_config(&vless("aux.example"), 18_080, None).expect("a test config");
+    assert!(
+        config["outbounds"]
+            .as_array()
+            .expect("outbounds")
+            .iter()
+            .all(|outbound| outbound.get("detour").is_none()),
+        "no outbound may be chained when chain is off: {}",
+        config_text(&config)
+    );
+    assert!(
+        outbound_maybe(&config, "chain-hop").is_none(),
+        "no hop when chain is off"
+    );
+    assert_eq!(
+        outbound(&config, "proxy")["domain_resolver"]["server"],
+        "direct",
+        "the ordinary test proxy resolves its own name, as it always has"
+    );
+    // The three ordinary outbounds, in the order the compiler has always written them.
+    let tags = config["outbounds"]
+        .as_array()
+        .expect("outbounds")
+        .iter()
+        .map(|outbound| outbound["tag"].as_str().unwrap_or_default().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(tags, ["proxy", "direct", "block"]);
+    // And the values themselves, not just the names: a port or a password in here would be a leak
+    // even without a `chain-*` tag beside it.
+    let text = config_text(&config);
+    assert!(!text.contains("session-secret") && !text.contains("20417"));
+}
+
+/// `S-I`: with a route the test proxy dials the hop and drops its own resolver, and the two additions
+/// are the **whole** change — stripping them yields the ordinary config exactly.
+///
+/// `CD-08`'s reason is at its sharpest here. A measurement's whole purpose is to say what the node is
+/// like *for this machine*; a test proxy that resolved the node's name on the local resolver before
+/// dialling would answer a question about a path the chain does not take, while looking exactly like a
+/// chained result.
+#[test]
+fn the_test_config_with_a_route_dials_the_hop_and_drops_its_resolver() {
+    let plain = compile_test_config(&vless("aux.example"), 18_080, None).expect("a test config");
+    let chained =
+        compile_test_config(&vless("aux.example"), 18_080, Some(&route())).expect("a test config");
+
+    let proxy = outbound(&chained, "proxy");
+    assert_eq!(proxy["detour"], "chain-hop");
+    assert!(
+        proxy.get("domain_resolver").is_none(),
+        "the chained test proxy must not resolve its own name locally"
+    );
+    // The removal is of one key: everything else about the node is untouched.
+    assert_eq!(proxy["server"], "aux.example");
+    assert_eq!(proxy["server_port"], 443);
+
+    let hop = outbound(&chained, "chain-hop");
+    assert_eq!(hop["type"], "socks");
+    assert_eq!(hop["server"], "127.0.0.1");
+    assert_eq!(hop["server_port"], 20_417);
+    assert_eq!(hop["version"], "5");
+    assert_eq!(hop["username"], "chain");
+    assert_eq!(hop["password"], "session-secret");
+
+    // The test proxy still needs its own egress for the hop itself.
+    assert_eq!(outbound(&chained, "direct")["type"], "direct");
+
+    // The chain additions are the whole change to the measurement. The resolver is restored from the
+    // ordinary config rather than re-typed here, so the assertion cannot drift from what the ordinary
+    // path writes.
+    let ordinary_resolver = outbound(&plain, "proxy")["domain_resolver"].clone();
+    let mut stripped = chained.clone();
+    stripped["outbounds"]
+        .as_array_mut()
+        .expect("outbounds")
+        .retain(|outbound| outbound["tag"] != "chain-hop");
+    stripped["outbounds"][0]
+        .as_object_mut()
+        .expect("the proxy outbound")
+        .remove("detour");
+    stripped["outbounds"][0]["domain_resolver"] = ordinary_resolver;
+    assert_eq!(
+        stripped, plain,
+        "the chain additions must be the whole change to the test config"
+    );
+}
+
+/// The test config's listener is the measurement's own business and chain must not touch it: a hop
+/// attached to the wrong side of the proxy would make the probe dial itself.
+#[test]
+fn a_route_does_not_move_the_test_listener_or_its_route() {
+    let plain = compile_test_config(&vless("aux.example"), 18_080, None).expect("a test config");
+    let chained =
+        compile_test_config(&vless("aux.example"), 18_080, Some(&route())).expect("a test config");
+    assert_eq!(chained["inbounds"], plain["inbounds"]);
+    assert_eq!(chained["route"], plain["route"]);
 }

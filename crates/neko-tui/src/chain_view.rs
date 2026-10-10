@@ -267,6 +267,140 @@ impl ChainPrompt {
     }
 }
 
+/// A flow chain mode must interrupt (handbook §7.5, M-4…M-10).
+///
+/// # Why one type and not seven modals
+///
+/// The five built here differ only in the sentence they show and in the action the confirmation
+/// releases. The sentence is a pure function of the facts the caller already has — the snapshot, the
+/// cursor row, the daemon's refusal — so it belongs here with the rest of the surface's texts, and the
+/// action is re-derived from the intercept's own data at confirm time rather than stored as a prepared
+/// command. The handbook's §5.4 says exactly that: the modal remembers the **intent** (which row,
+/// which slot), not the command.
+///
+/// # Two of them are acknowledgements
+///
+/// [`Self::AuxNeedsPrimary`] and [`Self::Unsupported`] render a refusal the **daemon** already made.
+/// They have no action to release, so [`Self::confirm_label`] is `None` and `Enter` merely closes
+/// them, the way `ZapretAuxOnly` closes. That is the `R8` split: the daemon decides, the interface
+/// presents. The other three are the interface's own warnings, and they release the action they
+/// interrupted.
+///
+/// # M-9 is deliberately absent
+///
+/// The handbook's M-9 warns that an AUX coincides with the Primary and offers "connect anyway"
+/// (`Q-10`: «подключение разрешено»). This product's daemon cannot honour that offer:
+/// `AppService::toggle_aux` treats a server that is **already in the plan** as a *removal*
+/// (`adding = !conns.iter().any(|c| c.server_id == server_id)`), so `+` on the Primary row takes the
+/// Primary down rather than adding an AUX beside it. A modal whose confirmation did that would say
+/// "connect it anyway" and do the opposite — the interface showing one action while performing
+/// another, which is the failure `ADR-0037` names.
+///
+/// Making M-9 real means letting the plan hold one server in **both** roles: `adding` must mean "no
+/// *non-primary* entry with this id", the removal must target that entry rather than the first match,
+/// and `DesiredRuntime::normalize`, the AUX port allocator and the sidecar key must each accept the
+/// duplicate. That is a change to the plan model rather than a modal, and it is recorded for the
+/// iteration that takes it up. Until then the situation stays reachable — and it is a defect in the
+/// ordinary AUX key, not a missing chain modal, so it is reported as one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChainIntercept {
+    /// M-4: the cursor row is asked to become the Primary while the chain is applied.
+    SwitchPrimary {
+        /// The row that would become the Primary.
+        id: ServerId,
+        /// The Primary now, spelled for the screen.
+        from: String,
+        /// The row's own name, spelled for the screen.
+        to: String,
+    },
+    /// M-5: an AUX connect with the intent on and nothing applied — the daemon's
+    /// `ChainRequiresPrimary`, presented.
+    AuxNeedsPrimary,
+    /// M-6: zapret is asked to come up while the intent is on.
+    ZapretBypasses,
+    /// M-7: the daemon refused a node because it cannot go through a chain — its
+    /// `ChainUnsupportedProtocol`, presented. `reason` is the block's own sentence.
+    Unsupported {
+        /// Why the node cannot chain, in the words the refusal already carried.
+        reason: String,
+    },
+    /// M-10: the first QUIC AUX of the session (`Q-08`).
+    QuicInChain {
+        /// The row being connected.
+        id: ServerId,
+        /// The pinned AUX slot, when the key named one.
+        port: Option<u16>,
+    },
+}
+
+impl ChainIntercept {
+    /// The modal's title.
+    #[must_use]
+    pub const fn title(&self) -> &'static str {
+        match self {
+            Self::SwitchPrimary { .. } => " Switch the primary? ",
+            Self::AuxNeedsPrimary => " Connect a primary first ",
+            Self::ZapretBypasses => " Zapret runs directly ",
+            Self::Unsupported { .. } => " This node cannot go through a chain ",
+            Self::QuicInChain { .. } => " QUIC through a chain ",
+        }
+    }
+
+    /// The modal's body, composed from the facts the intercept was built with.
+    ///
+    /// No implementation term reaches any of these (`R15`): the words are the ones a user of a proxy
+    /// client already has — primary, AUX, chain, zapret, QUIC — and never `chain-in`, `chain-hop`,
+    /// `detour` or `dialerProxy`.
+    #[must_use]
+    pub fn body(&self) -> String {
+        match self {
+            Self::SwitchPrimary { from, to, .. } => format!(
+                "Make \"{to}\" the primary instead of \"{from}\"?\n\nEvery AUX server is rebuilt and \
+                 goes through the new primary. Connections through \"{from}\" are dropped, and the \
+                 chain restarts."
+            ),
+            Self::AuxNeedsPrimary => "Chain mode runs everything through the primary, and no primary \
+                                       is connected yet.\n\nConnect a primary first; the AUX server \
+                                       then goes through it."
+                .to_owned(),
+            Self::ZapretBypasses => "Zapret strategies do not work through chain mode.\n\nZapret will \
+                                     be connected directly, bypassing the chain. Chain mode itself \
+                                     stays on."
+                .to_owned(),
+            Self::Unsupported { reason } => format!(
+                "{reason}\n\nUse another node, or use this one as the primary instead."
+            ),
+            Self::QuicInChain { .. } => "This is a QUIC protocol, and QUIC works poorly over another \
+                                         tunnel — especially when the primary is QUIC as well.\n\nThe \
+                                         connection may drop or be slow.\n\nConnect it anyway?"
+                .to_owned(),
+        }
+    }
+
+    /// What `Enter` does, or `None` when there is nothing to release.
+    ///
+    /// The two refusals return `None`: the daemon already refused, and a button that appeared to
+    /// retry a refusal would be the interface promising something it cannot do.
+    #[must_use]
+    pub const fn confirm_label(&self) -> Option<&'static str> {
+        match self {
+            Self::SwitchPrimary { .. } => Some("switch"),
+            Self::ZapretBypasses => Some("connect directly"),
+            Self::QuicInChain { .. } => Some("connect"),
+            Self::AuxNeedsPrimary | Self::Unsupported { .. } => None,
+        }
+    }
+
+    /// Whether `Enter` performs the action the modal describes.
+    ///
+    /// The one predicate the key handler and the renderer both read, so a modal that draws a
+    /// confirmation button and a modal that releases nothing cannot disagree about which they are.
+    #[must_use]
+    pub const fn is_actionable(&self) -> bool {
+        self.confirm_label().is_some()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,5 +754,105 @@ mod tests {
             11,
             "with no plan the applied generation is the current one"
         );
+    }
+
+    // ── the intercepts (§7.5 M-4…M-10) ───────────────────────────────────────────────────────────
+
+    /// Every intercept has a title, a body and a defined `Enter` behaviour; the two refusals have no
+    /// action to release, and the four warnings do.
+    ///
+    /// The split is the `R8` line: `AuxNeedsPrimary` and `Unsupported` present a decision the daemon
+    /// already made, so a confirmation button on them would offer to retry a refusal.
+    #[test]
+    fn only_the_warnings_are_actionable() {
+        let actionable = [
+            ChainIntercept::SwitchPrimary {
+                id: ServerId::new(),
+                from: "Tokyo".to_owned(),
+                to: "Oslo".to_owned(),
+            },
+            ChainIntercept::ZapretBypasses,
+            ChainIntercept::QuicInChain {
+                id: ServerId::new(),
+                port: Some(2081),
+            },
+        ];
+        for intercept in actionable {
+            assert!(
+                intercept.is_actionable(),
+                "{intercept:?} releases the action it interrupted"
+            );
+            assert!(intercept.confirm_label().is_some());
+            assert_ne!(intercept.body(), "");
+        }
+        let refusals = [
+            ChainIntercept::AuxNeedsPrimary,
+            ChainIntercept::Unsupported {
+                reason: "this node cannot run through a chain".to_owned(),
+            },
+        ];
+        for intercept in refusals {
+            assert!(
+                !intercept.is_actionable(),
+                "{intercept:?} is a refusal, not a question"
+            );
+            assert_eq!(intercept.confirm_label(), None);
+            assert_ne!(intercept.body(), "");
+        }
+    }
+
+    /// M-4 names both ends of the move: a prompt that said "switch the primary?" without saying to
+    /// **what** would be a question the user cannot answer.
+    #[test]
+    fn the_switch_prompt_names_both_primaries() {
+        let intercept = ChainIntercept::SwitchPrimary {
+            id: ServerId::new(),
+            from: "Tokyo".to_owned(),
+            to: "Oslo".to_owned(),
+        };
+        let body = intercept.body();
+        assert!(body.contains("\"Oslo\""), "{body}");
+        assert!(body.contains("\"Tokyo\""), "{body}");
+        assert!(body.contains("dropped"), "the cost is named: {body}");
+    }
+
+    /// M-7's body carries the daemon's own sentence: the block reason is the actionable part, and
+    /// inventing a second wording here would let the modal and the refusal disagree.
+    #[test]
+    fn the_unsupported_body_carries_the_daemons_sentence() {
+        let reason = "this node cannot run through a chain; for WARP, use a WireGuard node instead";
+        let intercept = ChainIntercept::Unsupported {
+            reason: reason.to_owned(),
+        };
+        assert!(intercept.body().contains(reason));
+    }
+
+    /// `R15`: no implementation term reaches an intercept, which is the same rule the prompts and the
+    /// footer are held to — and these are on screen in the middle of a flow, where a leak would be
+    /// read as an instruction.
+    #[test]
+    fn no_intercept_mentions_an_implementation_term() {
+        let intercepts = [
+            ChainIntercept::SwitchPrimary {
+                id: ServerId::new(),
+                from: "A".to_owned(),
+                to: "B".to_owned(),
+            },
+            ChainIntercept::AuxNeedsPrimary,
+            ChainIntercept::ZapretBypasses,
+            ChainIntercept::Unsupported {
+                reason: "reason".to_owned(),
+            },
+            ChainIntercept::QuicInChain {
+                id: ServerId::new(),
+                port: None,
+            },
+        ];
+        for intercept in intercepts {
+            let text = format!("{}{}", intercept.title(), intercept.body());
+            for term in ["chain-in", "chain-hop", "detour", "dialerProxy", "sockopt"] {
+                assert!(!text.contains(term), "{term} reached the interface: {text}");
+            }
+        }
     }
 }

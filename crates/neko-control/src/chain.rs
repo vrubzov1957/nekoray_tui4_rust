@@ -10,7 +10,8 @@
 //! pure function over the plan's specifications, which is what makes it testable without a stand.
 
 use neko_domain::{
-    ChainBlock, ChainSupport, ChainWarning, ErrorCode, PublicError, ServerSpec, chain_support,
+    ChainBlock, ChainRoute, ChainSupport, ChainWarning, ErrorCode, PublicError, RuntimeSnapshot,
+    ServerId, ServerSpec, chain_support,
 };
 
 /// The sentence a user reads when a protocol cannot go through a chain (M-7), without any internal
@@ -38,11 +39,15 @@ pub fn refusal_text(block: ChainBlock) -> &'static str {
 /// connected yet. A plan with no Primary is legitimate (`S-A`), so the check still runs and answers
 /// what it can; the missing-Primary refusal is the connect path's, not the enable pre-flight's.
 ///
+/// Called from **two** sites — the enable pre-flight and the per-AUX connect — and that is why it
+/// takes an iterator rather than a single spec: the two must refuse the same node the same way, and a
+/// second copy of the loop is how they would come to disagree.
+///
 /// # Errors
 ///
-/// [`ErrorCode::UnsupportedProtocol`] for the **first** member that cannot chain, with the node's
-/// protocol and the block's sentence in the detail. Fail-closed (`CD-12`): the whole enable is
-/// refused rather than applying a plan the compiler could not build a hop for.
+/// [`ErrorCode::ChainUnsupportedProtocol`] for the **first** member that cannot chain, with the node's
+/// protocol in the message and the block's sentence in the detail. Fail-closed (`CD-12`): the whole
+/// enable is refused rather than applying a plan the compiler could not build a hop for.
 pub fn check_members<'a, I>(members: I, primary: Option<&ServerSpec>) -> Result<(), PublicError>
 where
     I: IntoIterator<Item = &'a ServerSpec>,
@@ -50,7 +55,7 @@ where
     for member in members {
         if let ChainSupport::Unsupported(block) = chain_support(member, primary) {
             return Err(PublicError::new(
-                ErrorCode::UnsupportedProtocol,
+                ErrorCode::ChainUnsupportedProtocol,
                 format!("{} cannot be used through a chain", member.protocol()),
             )
             .detail(refusal_text(block)));
@@ -82,11 +87,67 @@ where
     strongest
 }
 
+/// How a measurement of `server_id` reaches its node: directly, or through an applied chain
+/// (`S-I`, `S-I′`, `§5.3`, `R2`, `R12`).
+///
+/// Pure over the snapshot and the two specs, and that is the point: reaching an **applied** chain
+/// through the service needs a real `sing-box`, and this decision is exactly the part worth pinning
+/// without one. `primary_spec` is the spec of the node in the Primary role, or `None` when the plan
+/// holds none — the same shape [`check_members`] takes, for the same reason.
+///
+/// Three answers, each a different fact:
+///
+/// * `Ok(None)` — no chain is applied, or the node **is** the Primary. The Primary's own dial is the
+///   chain's entry rather than a hop through it (`CD-15`), so measuring it is an ordinary measurement
+///   and its result is not marked.
+/// * `Ok(Some(route))` — the node is measured through the chain.
+/// * `Err` — a chain is applied and the node cannot go through it. Refused rather than measured
+///   directly: a direct measurement while the chain is on is the outcome `R2` exists to prevent, and
+///   a row marked "not through chain" would make the leak look like an ordinary result.
+///
+/// # Errors
+///
+/// [`ErrorCode::ChainUnsupportedProtocol`] for a node whose [`chain_support`] is `Unsupported`, with
+/// the block's sentence in the detail — the same sentence the enable pre-flight and the AUX connect
+/// use, so one block is described one way wherever it is met.
+pub fn measurement_route(
+    snapshot: &RuntimeSnapshot,
+    server_id: ServerId,
+    spec: &ServerSpec,
+    primary_spec: Option<&ServerSpec>,
+) -> Result<Option<ChainRoute>, PublicError> {
+    // `applied` is the fact that matters: a `chain-in` listener exists only then.
+    if snapshot.applied.chain.is_none() {
+        return Ok(None);
+    }
+    let Some(desired) = snapshot.desired.as_ref() else {
+        return Ok(None);
+    };
+    let Some(session) = desired.chain.as_ref() else {
+        return Ok(None);
+    };
+    let Some(primary) = desired.primary() else {
+        return Ok(None);
+    };
+    if primary.server_id == server_id {
+        return Ok(None);
+    }
+    if let ChainSupport::Unsupported(block) = chain_support(spec, primary_spec) {
+        return Err(PublicError::new(
+            ErrorCode::ChainUnsupportedProtocol,
+            format!("{} cannot be measured through a chain", spec.protocol()),
+        )
+        .detail(refusal_text(block)));
+    }
+    Ok(Some(ChainRoute::from_session(session)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use neko_domain::{
-        Endpoint, ImportFormat, SecretString, SourceKind, SourceMeta, TlsMode, TlsOptions,
+        AppliedChain, AppliedRuntime, ChainSession, DesiredRuntime, Endpoint, ImportFormat,
+        ProfileId, RuntimeConnection, SecretString, SourceKind, SourceMeta, TlsMode, TlsOptions,
         Transport, VlessSpec,
     };
 
@@ -131,7 +192,7 @@ mod tests {
     fn an_xray_only_member_refuses_the_enable() {
         let members = [vless(Some("xtls-rprx-vision-udp443"))];
         let error = check_members(&members, None).expect_err("an Xray-only member is refused");
-        assert_eq!(error.code, ErrorCode::UnsupportedProtocol);
+        assert_eq!(error.code, ErrorCode::ChainUnsupportedProtocol);
         assert!(
             error
                 .detail
@@ -174,6 +235,120 @@ mod tests {
         assert_eq!(
             strongest_warning([&quic], Some(&hysteria2())),
             Some(ChainWarning::QuicOverQuic)
+        );
+    }
+
+    // ── the measurement's route (`S-I`, `S-I′`) ──────────────────────────────────────────────────
+
+    /// A snapshot with a chain **applied** through `primary`, and the session that carries it.
+    fn applied_snapshot(primary: ServerId) -> RuntimeSnapshot {
+        RuntimeSnapshot {
+            desired: Some(DesiredRuntime {
+                generation: 3,
+                profile_id: ProfileId::new(),
+                socks_enabled: true,
+                tun_enabled: false,
+                connections: vec![RuntimeConnection {
+                    group_id: neko_domain::GroupId::new(),
+                    server_id: primary,
+                    profile_id: ProfileId::new(),
+                    socks_port: Some(2080),
+                    primary: true,
+                    share_lan: false,
+                }],
+                chain: Some(ChainSession {
+                    port: 20_417,
+                    password: SecretString::new("session-secret"),
+                    generation: 3,
+                }),
+            }),
+            applied: AppliedRuntime {
+                chain: Some(AppliedChain {
+                    session_generation: 3,
+                    epoch: 1,
+                    primary,
+                }),
+                ..AppliedRuntime::default()
+            },
+            ..RuntimeSnapshot::default()
+        }
+    }
+
+    /// Intent on, nothing applied (`S-A`): there is no `chain-in` to measure through, so the answer
+    /// is "direct" — and the *operation* refusal (`S-I′`) is the guard's, not this function's.
+    #[test]
+    fn with_no_applied_chain_a_measurement_is_direct() {
+        let snapshot = RuntimeSnapshot {
+            desired: applied_snapshot(ServerId::new()).desired,
+            ..RuntimeSnapshot::default()
+        };
+        assert_eq!(
+            measurement_route(&snapshot, ServerId::new(), &vless(None), None),
+            Ok(None)
+        );
+    }
+
+    /// The Primary's own dial is the chain's entry, not a hop through it (`CD-15`), so measuring it
+    /// is an ordinary measurement and its result is not marked as chained.
+    #[test]
+    fn the_primary_is_measured_directly() {
+        let primary = ServerId::new();
+        let snapshot = applied_snapshot(primary);
+        assert_eq!(
+            measurement_route(&snapshot, primary, &vless(None), Some(&vless(None))),
+            Ok(None)
+        );
+    }
+
+    /// A non-Primary member is measured through the chain, and the route carries the session's own
+    /// port and password — the same pair the AUX hop and the `WGx` sidecar use.
+    #[test]
+    fn a_member_is_measured_through_the_chain() {
+        let primary = ServerId::new();
+        let node = ServerId::new();
+        let snapshot = applied_snapshot(primary);
+        let route = measurement_route(&snapshot, node, &vless(None), Some(&vless(None)))
+            .expect("a chained measurement")
+            .expect("a route");
+        assert_eq!(route.port, 20_417);
+        assert_eq!(route.password.expose(), "session-secret");
+    }
+
+    /// A node that cannot go through a chain is **refused**, not measured direct (`R2`). The refusal
+    /// carries the block's own sentence, so this site says what the enable pre-flight and the AUX
+    /// connect say about the same node.
+    #[test]
+    fn a_node_that_cannot_chain_is_refused_rather_than_measured_directly() {
+        let primary = ServerId::new();
+        let node = ServerId::new();
+        let snapshot = applied_snapshot(primary);
+        let xray_only = vless(Some("xtls-rprx-vision-udp443"));
+        let error = measurement_route(&snapshot, node, &xray_only, Some(&vless(None)))
+            .expect_err("an Xray-only node cannot be measured through a chain");
+        assert_eq!(error.code, ErrorCode::ChainUnsupportedProtocol);
+        assert_eq!(
+            error.detail.as_deref(),
+            Some(refusal_text(ChainBlock::XrayRequired)),
+            "the refusal names the reason a user can act on"
+        );
+        assert!(
+            error.message.contains("VLESS"),
+            "the message names the protocol: {}",
+            error.message
+        );
+    }
+
+    /// The refusal is about the **role**, not about the node: the same Xray-only spec is measured
+    /// normally when it is the Primary, because the Primary is never chained (`CD-15`). A check that
+    /// looked at the spec alone would refuse the one node the user most needs a number for.
+    #[test]
+    fn the_primary_is_never_refused_for_needing_a_backend() {
+        let primary = ServerId::new();
+        let snapshot = applied_snapshot(primary);
+        let xray_only = vless(Some("xtls-rprx-vision-udp443"));
+        assert_eq!(
+            measurement_route(&snapshot, primary, &xray_only, Some(&xray_only)),
+            Ok(None)
         );
     }
 }

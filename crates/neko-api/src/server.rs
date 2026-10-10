@@ -900,6 +900,10 @@ impl IntoResponse for ApiErr {
             | ErrorCode::UnsupportedEnvironment
             | ErrorCode::SingBoxIncompatible
             | ErrorCode::SingBoxCheckFailed
+            // `§4.5`, `§8.1` `ConnectAux`: the request is well formed and the node is a real node, but
+            // it cannot be put behind a chain. The same class as the ordinary protocol refusal beside
+            // it — the request is understood and cannot be served — so the same status.
+            | ErrorCode::ChainUnsupportedProtocol
             | ErrorCode::ZapretIncompatibleField => StatusCode::UNPROCESSABLE_ENTITY,
             ErrorCode::Timeout => StatusCode::REQUEST_TIMEOUT,
             _ => StatusCode::INTERNAL_SERVER_ERROR,

@@ -60,6 +60,7 @@ pub fn server_table(state: &UiState, area: Rect) -> (Table<'_>, usize) {
             _ => Style::default().fg(theme::YELLOW),
         };
         let (result, result_style) = test_result_display(s);
+        let result = chain_marker(s, result);
         let traffic = if s.traffic_up_total + s.traffic_down_total > 0 {
             format!(
                 "↑{} ↓{}",
@@ -449,6 +450,25 @@ fn test_result_display(server: &neko_domain::ServerSummary) -> (String, Style) {
     }
 }
 
+/// The `· chain` suffix a result cell carries when its last measurement ran through an applied chain
+/// (`§7.4`'s last line, `CD-14`, `ADR-0133`).
+///
+/// A suffix rather than a colour or a glyph of its own, and the reason is what the column is for: a
+/// reader comparing two rows needs to see *why* two numbers for the same node differ, and a colour
+/// would say "different" without saying "chained" — the one word that explains it. `ADR-0037`'s rule
+/// is the same rule read the other way: the mark must be nameable, not merely visible.
+///
+/// Applied to a **non-empty** result only. A row with no measurement has nothing to qualify, and
+/// `" · chain"` on an otherwise blank cell would claim a measurement that never happened — the
+/// "interface showing a state the runtime is not in" failure the whole chain track is about.
+fn chain_marker(server: &neko_domain::ServerSummary, result: String) -> String {
+    if server.measured_via_chain && !result.is_empty() {
+        format!("{result} · chain")
+    } else {
+        result
+    }
+}
+
 // Emoji presentation width is terminal-dependent even when unicode-width reports a stable
 // value. Mirror the reference UI policy at render time as a compatibility guard for names
 // already stored by earlier releases: country flags become ASCII [CC], unstable pictographs
@@ -588,7 +608,8 @@ fn human_bytes(v: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        protocol_badge, stable_table_display_name, stable_table_name, visible_projection_range,
+        chain_marker, protocol_badge, stable_table_display_name, stable_table_name,
+        test_result_display, visible_projection_range,
     };
     use neko_domain::{
         GroupId, ProtocolKind, RequiredBackend, ServerId, ServerSummary, TestStatus,
@@ -658,6 +679,7 @@ mod tests {
             sort_order: 0,
             search_key: Arc::from("xray-node"),
             update_rev: 1,
+            measured_via_chain: false,
         };
         assert_eq!(protocol_badge(&summary), "VLESSx");
 
@@ -670,6 +692,81 @@ mod tests {
     fn virtual_rows_clip_at_end() {
         let range = visible_projection_range(100_000, 99_975, 82);
         assert_eq!(range, 99_975..100_000);
+    }
+
+    // ── the `· chain` mark (`§7.4`'s last line, `CD-14`) ─────────────────────────────────────────
+
+    /// A row whose last measurement ran through a chain says so, and one that did not is untouched.
+    ///
+    /// Both halves matter: the mark is the only place a chained number is distinguishable from a
+    /// direct one, and a mark that appeared on every row would be a mark on none.
+    #[test]
+    fn a_chained_measurement_marks_the_result_cell() {
+        let mut server = ServerSummary {
+            id: ServerId::new(),
+            group_id: GroupId::new(),
+            protocol: ProtocolKind::Vless,
+            required_backend: RequiredBackend::SingBox,
+            address: Arc::from("example.com"),
+            port: 443,
+            name: Arc::from("node"),
+            geo_country_code: None,
+            geo_city: None,
+            test_status: TestStatus::Available,
+            latency_ms: Some(42),
+            speed_down_mbps: None,
+            speed_up_mbps: None,
+            traffic_up_total: 0,
+            traffic_down_total: 0,
+            sort_order: 0,
+            search_key: Arc::from("node"),
+            update_rev: 1,
+            measured_via_chain: false,
+        };
+        let (direct, _) = test_result_display(&server);
+        assert_eq!(chain_marker(&server, direct.clone()), direct);
+        assert!(!direct.contains("chain"));
+
+        server.measured_via_chain = true;
+        let (chained, _) = test_result_display(&server);
+        assert_eq!(chain_marker(&server, chained), "42ms · chain");
+    }
+
+    /// A row with no measurement has nothing to qualify. `" · chain"` on an empty cell would claim a
+    /// measurement that never happened — and a `Running` row is the case that reaches this in
+    /// practice, because a test in flight is exactly when the cell is otherwise blank.
+    #[test]
+    fn a_blank_result_is_never_marked() {
+        let server = ServerSummary {
+            id: ServerId::new(),
+            group_id: GroupId::new(),
+            protocol: ProtocolKind::Vless,
+            required_backend: RequiredBackend::SingBox,
+            address: Arc::from("example.com"),
+            port: 443,
+            name: Arc::from("node"),
+            geo_country_code: None,
+            geo_city: None,
+            test_status: TestStatus::Unknown,
+            latency_ms: None,
+            speed_down_mbps: None,
+            speed_up_mbps: None,
+            traffic_up_total: 0,
+            traffic_down_total: 0,
+            sort_order: 0,
+            search_key: Arc::from("node"),
+            update_rev: 1,
+            measured_via_chain: true,
+        };
+        let (blank, _) = test_result_display(&server);
+        assert_eq!(blank, "");
+        assert_eq!(chain_marker(&server, blank), "");
+
+        // A running row is not blank — it says so — and the mark still applies to it.
+        let mut running = server;
+        running.test_status = TestStatus::Running;
+        let (text, _) = test_result_display(&running);
+        assert_eq!(chain_marker(&running, text), "testing… · chain");
     }
 }
 

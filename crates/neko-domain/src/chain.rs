@@ -197,7 +197,7 @@ fn chain_support_for(
     }
     match aux {
         ProtocolKind::Hysteria2 | ProtocolKind::Tuic => {
-            if primary.is_some_and(is_quic) {
+            if primary.is_some_and(is_quic_protocol) {
                 ChainSupport::Warned(ChainWarning::QuicOverQuic)
             } else {
                 ChainSupport::Warned(ChainWarning::QuicInChain)
@@ -209,8 +209,14 @@ fn chain_support_for(
     }
 }
 
-/// The QUIC-based protocols, the only ones whose warning depends on the Primary.
-const fn is_quic(protocol: ProtocolKind) -> bool {
+/// Whether a protocol is QUIC-based (`§4.5`, M-10).
+///
+/// Public because the **interface** has to ask this question too: M-10 is shown by the TUI before a
+/// QUIC AUX is connected, and a second `matches!` there would be the protocol policy living in two
+/// places (`R12`) — drifting the day a third QUIC protocol appears. The table's own escalation to
+/// `QuicOverQuic` uses this function, so the two readings cannot disagree.
+#[must_use]
+pub const fn is_quic_protocol(protocol: ProtocolKind) -> bool {
     matches!(protocol, ProtocolKind::Hysteria2 | ProtocolKind::Tuic)
 }
 
@@ -384,5 +390,47 @@ mod tests {
         assert!(!snapshot.applied);
         assert!(snapshot.primary.is_none());
         assert_eq!(snapshot.members, Vec::new());
+    }
+
+    /// The QUIC predicate is the table's, and the interface reads **this** one (`R12`): a second
+    /// `matches!` in `neko-tui` would be the protocol policy living in two places, and the two would
+    /// drift the day a third QUIC protocol appears. Pinned against the table's own escalation, so the
+    /// predicate and the warning cannot come apart.
+    #[test]
+    fn the_quic_predicate_is_the_tables_own() {
+        assert!(is_quic_protocol(ProtocolKind::Hysteria2));
+        assert!(is_quic_protocol(ProtocolKind::Tuic));
+        for protocol in [
+            ProtocolKind::Vless,
+            ProtocolKind::Vmess,
+            ProtocolKind::Trojan,
+            ProtocolKind::Shadowsocks,
+            ProtocolKind::Socks,
+            ProtocolKind::Wgx,
+            ProtocolKind::Mu,
+        ] {
+            assert!(
+                !is_quic_protocol(protocol),
+                "{protocol} is not a QUIC protocol"
+            );
+        }
+        // The escalation and the predicate agree: a QUIC AUX under a QUIC Primary is the over-QUIC
+        // warning, and it is exactly the predicate that decides it.
+        assert_eq!(
+            chain_support_for(
+                ProtocolKind::Tuic,
+                RequiredBackend::SingBox,
+                Some(ProtocolKind::Tuic)
+            ),
+            ChainSupport::Warned(ChainWarning::QuicOverQuic)
+        );
+        assert_eq!(
+            chain_support_for(
+                ProtocolKind::Tuic,
+                RequiredBackend::SingBox,
+                Some(ProtocolKind::Vless)
+            ),
+            ChainSupport::Warned(ChainWarning::QuicInChain)
+        );
     }
 }

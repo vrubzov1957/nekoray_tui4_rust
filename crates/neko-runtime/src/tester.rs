@@ -3,7 +3,7 @@ use crate::{
     xray::{RunningXray, XrayInfo, synthetic_socks_spec},
 };
 use futures_util::StreamExt;
-use neko_domain::{ErrorCode, PublicError, RequiredBackend, ServerSpec};
+use neko_domain::{ChainRoute, ErrorCode, PublicError, RequiredBackend, ServerSpec};
 use reqwest::{Body, Client, Proxy};
 use std::{
     collections::VecDeque,
@@ -142,6 +142,12 @@ pub struct ServerTestResult {
     pub geo_city: Option<String>,
     pub geo_error: Option<String>,
     pub error: Option<String>,
+    /// Whether this measurement ran through an applied chain (`CD-14`, `ADR-0133`).
+    ///
+    /// A fact about the **plan**, not about where the hop physically sits: a node whose dial is its
+    /// own sidecar carries the hop inside the sidecar's config, so this is `true` for it as well. The
+    /// tester is the only place that knows which config it compiled, so it is the place that answers.
+    pub measured_via_chain: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -167,14 +173,24 @@ impl ServerTester {
         mode: ServerTestMode,
         cancellation: CancellationToken,
         warp_socks_port: Option<u16>,
+        chain: Option<&ChainRoute>,
     ) -> ServerTestResult {
-        match self.run(spec, mode, cancellation, warp_socks_port).await {
+        // Read before the run: the mark describes the **plan** the measurement was asked for, and it
+        // must survive a failure — a probe that ran through the chain and found nothing is still a
+        // chained probe, and a reader comparing it with a direct one needs to know that.
+        let through_chain = chain.is_some();
+        let mut result = match self
+            .run(spec, mode, cancellation, warp_socks_port, chain)
+            .await
+        {
             Ok(result) => result,
             Err(error) => ServerTestResult {
                 error: Some(public_error_text(&error)),
                 ..ServerTestResult::default()
             },
-        }
+        };
+        result.measured_via_chain = through_chain;
+        result
     }
 
     async fn run(
@@ -183,17 +199,23 @@ impl ServerTester {
         mode: ServerTestMode,
         cancellation: CancellationToken,
         warp_socks_port: Option<u16>,
+        chain: Option<&ChainRoute>,
     ) -> Result<ServerTestResult, PublicError> {
         // A WARP node's spec cannot be compiled directly (`ADR-0117`): the plan dials the node's
         // own sidecar, whose port is a start-time decision the caller makes before testing. When
         // the port is here, the test measures the **tunnel** through a synthetic SOCKS bridge —
         // the same shape the Xray path below uses for its own sidecar.
         if let Some(port) = warp_socks_port {
+            // No hop goes into this config, and it is not an oversight (`CD-04`): the caller started
+            // the node's sidecar **with** the hop, and this config's proxy is a dial to that
+            // sidecar's loopback listener. A hop here would send a loopback dial through the
+            // Primary, which cannot reach this machine's loopback — the same rule `compile_aux`
+            // applies to a sidecar-backed AUX.
             let bridged = crate::xray::synthetic_socks_spec(spec, port);
-            return self.run_sing_box(&bridged, mode, cancellation).await;
+            return self.run_sing_box(&bridged, mode, cancellation, None).await;
         }
         if spec.required_backend() != RequiredBackend::Xray {
-            return self.run_sing_box(spec, mode, cancellation).await;
+            return self.run_sing_box(spec, mode, cancellation, chain).await;
         }
         let xray = self.xray.as_ref().ok_or_else(|| {
             PublicError::new(
@@ -204,7 +226,7 @@ impl ServerTester {
         let sidecar =
             RunningXray::start(xray, &self.root.join("xray"), spec, cancellation.clone()).await?;
         let bridged = synthetic_socks_spec(spec, sidecar.socks_port());
-        let result = self.run_sing_box(&bridged, mode, cancellation).await;
+        let result = self.run_sing_box(&bridged, mode, cancellation, None).await;
         let stop_result = sidecar.stop().await;
         match (result, stop_result) {
             (Ok(result), Ok(())) => Ok(result),
@@ -219,6 +241,7 @@ impl ServerTester {
         spec: &ServerSpec,
         mode: ServerTestMode,
         cancellation: CancellationToken,
+        chain: Option<&ChainRoute>,
     ) -> Result<ServerTestResult, PublicError> {
         if cancellation.is_cancelled() {
             return Err(PublicError::new(
@@ -232,8 +255,9 @@ impl ServerTester {
             "the server-test directory",
         )?;
 
-        let (process, proxy_port, test_dir) =
-            self.start_test_proxy(spec, cancellation.clone()).await?;
+        let (process, proxy_port, test_dir) = self
+            .start_test_proxy(spec, cancellation.clone(), chain)
+            .await?;
         let result = async {
             let client = proxy_client(proxy_port, mode)?;
             match mode {
@@ -344,6 +368,7 @@ impl ServerTester {
         &self,
         spec: &ServerSpec,
         cancellation: CancellationToken,
+        chain: Option<&ChainRoute>,
     ) -> Result<(RunningTestProxy, u16, PathBuf), PublicError> {
         let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let test_dir = self.root.join(format!("{}-{sequence}", std::process::id()));
@@ -363,7 +388,7 @@ impl ServerTester {
                 TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
                     .map_err(io_error)?;
             let port = reservation.local_addr().map_err(io_error)?.port();
-            let config = compile_test_config(spec, port)
+            let config = compile_test_config(spec, port, chain)
                 .map_err(|message| PublicError::new(ErrorCode::SingBoxIncompatible, message))?;
             let config_path = test_dir.join(format!("config-{attempt}.json"));
             let bytes = serde_json::to_vec_pretty(&config).map_err(|error| {

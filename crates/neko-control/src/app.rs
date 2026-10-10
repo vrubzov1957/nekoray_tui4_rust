@@ -1661,6 +1661,14 @@ impl AppService {
                 "connect the primary first: chain mode runs an AUX only through it",
             ));
         }
+        // `§8.1` `ConnectAux` (`applied = on`): a node that cannot go through a chain at all is
+        // refused **before** a process is touched. The same table and the same sentence as the enable
+        // pre-flight — one function, two callers — because a node refused at the `+` key must say what
+        // the same node says at the enable modal (`R12`).
+        if adding && current.applied.chain.is_some() {
+            let primary_spec = self.applied_primary_spec().await?;
+            crate::chain::check_members([&server.spec], primary_spec.as_ref())?;
+        }
         let primary_port = conns.iter().find(|c| c.primary).and_then(|c| c.socks_port);
         if let Some(target) = pinned_port {
             // Snapshot this before removing any occupant below. A port already assigned to one of our
@@ -2342,6 +2350,7 @@ impl AppService {
         scope_key: impl Into<String>,
         label: impl Into<String>,
     ) -> Result<OperationSnapshot, PublicError> {
+        self.chain_measurement_guard()?;
         let total = u64::try_from(rows.len()).unwrap_or(u64::MAX);
         let (snapshot, cancellation) = self
             .inner
@@ -2487,11 +2496,29 @@ impl AppService {
             &stored.compatibility,
             RuntimeCompatibility::Unsupported { .. }
         ) {
-            self.patch_latency_result(row.id, TestStatus::Error, None)
+            self.patch_latency_result(row.id, TestStatus::Error, None, None)
                 .await;
             return Some(TestStatus::Error);
         }
-        self.patch_latency_result(row.id, TestStatus::Running, None)
+        // `S-I`/`S-I′`: how this measurement reaches its node, decided before any process is touched.
+        // A refusal here is the policy table's, and it leaves the row's mark alone (`None`): no probe
+        // ran, so the row still describes whatever measurement last did.
+        let chain = match self.measurement_chain(row.id, &stored.spec).await {
+            Ok(route) => route,
+            Err(error) => {
+                self.inner
+                    .events
+                    .log(
+                        "debug",
+                        format!("latency probe refused for {}: {}", row.id, error.message),
+                    )
+                    .await;
+                self.patch_latency_result(row.id, TestStatus::Error, None, None)
+                    .await;
+                return Some(TestStatus::Error);
+            }
+        };
+        self.patch_latency_result(row.id, TestStatus::Running, None, None)
             .await;
         // The node's sidecar has to be running before the plan that measures it can dial it
         // (`ADR-0117`). Keyed by the row's id, the same key `load_runtime_specs` uses, so a node that
@@ -2517,7 +2544,7 @@ impl AppService {
                         ),
                     )
                     .await;
-                self.patch_latency_result(row.id, TestStatus::Error, None)
+                self.patch_latency_result(row.id, TestStatus::Error, None, None)
                     .await;
                 return Some(TestStatus::Error);
             }
@@ -2532,10 +2559,11 @@ impl AppService {
                 ServerTestMode::Latency,
                 cancellation.clone(),
                 warp_port,
+                chain.as_ref(),
             )
             .await;
         if cancellation.is_cancelled() {
-            self.patch_latency_result(row.id, previous_status, previous_latency)
+            self.patch_latency_result(row.id, previous_status, previous_latency, None)
                 .await;
             return None;
         }
@@ -2555,8 +2583,13 @@ impl AppService {
         } else {
             TestStatus::Unavailable
         };
-        self.patch_latency_result(row.id, status, result.latency_ms)
-            .await;
+        self.patch_latency_result(
+            row.id,
+            status,
+            result.latency_ms,
+            Some(result.measured_via_chain),
+        )
+        .await;
         Some(status)
     }
 
@@ -2579,16 +2612,87 @@ impl AppService {
         }
     }
 
+    /// `S-I′`: a measurement with the intent on and no chain applied is **refused**, not run direct.
+    ///
+    /// A measurement is traffic, and chain mode is a promise about where traffic goes (`R2`). With the
+    /// intent on and no Primary carrying `chain-in`, there is no chain to measure through, so the only
+    /// alternatives are to refuse or to answer a question the user did not ask. One refusal for the
+    /// whole operation rather than one per row: the condition is a property of the **plan**, not of any
+    /// node, and reporting it as N node failures would be a lie about what failed.
+    fn chain_measurement_guard(&self) -> Result<(), PublicError> {
+        let snapshot = self.inner.runtime.snapshot();
+        let intent = snapshot
+            .desired
+            .as_ref()
+            .is_some_and(|desired| desired.chain.is_some());
+        if intent && snapshot.applied.chain.is_none() {
+            return Err(PublicError::new(
+                ErrorCode::ChainRequiresPrimary,
+                "connect the primary first: chain mode measures through it",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The spec of the node that currently holds the Primary role, when a chain is **applied**.
+    ///
+    /// `None` in three cases, and all three mean the same thing to both callers — there is no chain
+    /// whose prerequisite could be asked about: no chain is applied, the plan names no Primary, or the
+    /// row has vanished between the snapshot and this read. A vanished row is not worth an error at a
+    /// refusal site: the caller is deciding whether to refuse, and "the Primary is gone" is already the
+    /// stronger answer.
+    async fn applied_primary_spec(&self) -> Result<Option<ServerSpec>, PublicError> {
+        let snapshot = self.inner.runtime.snapshot();
+        if snapshot.applied.chain.is_none() {
+            return Ok(None);
+        }
+        let Some(primary) = snapshot
+            .desired
+            .as_ref()
+            .and_then(|desired| desired.primary())
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .inner
+            .db
+            .get_server(primary.server_id)
+            .await?
+            .map(|stored| stored.spec))
+    }
+
+    /// How a measurement of `server_id` reaches its node: directly, or through an applied chain.
+    ///
+    /// The decision itself is [`crate::chain::measurement_route`]'s — a pure function over the
+    /// snapshot and the two specs, so the three answers are pinned without an engine. This method is
+    /// the thin part: it reads the Primary's spec from the database, and only when a chain is actually
+    /// applied, so an ordinary measurement pays no extra query.
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`crate::chain::measurement_route`] refuses with: [`ErrorCode::ChainUnsupportedProtocol`]
+    /// for a node that cannot go through a chain while one is applied.
+    async fn measurement_chain(
+        &self,
+        server_id: ServerId,
+        spec: &ServerSpec,
+    ) -> Result<Option<ChainRoute>, PublicError> {
+        let snapshot = self.inner.runtime.snapshot();
+        let primary_spec = self.applied_primary_spec().await?;
+        crate::chain::measurement_route(&snapshot, server_id, spec, primary_spec.as_ref())
+    }
+
     async fn patch_latency_result(
         &self,
         server_id: ServerId,
         status: TestStatus,
         latency_ms: Option<u32>,
+        measured_via_chain: Option<bool>,
     ) {
         let Ok(rev) = self
             .inner
             .db
-            .patch_latency(server_id, status, latency_ms)
+            .patch_latency(server_id, status, latency_ms, measured_via_chain)
             .await
         else {
             return;
@@ -2596,6 +2700,7 @@ impl AppService {
         let patch = ServerPatch {
             test_status: Some(status),
             latency_ms: Some(latency_ms),
+            measured_via_chain,
             ..ServerPatch::default()
         };
         self.inner
@@ -2818,6 +2923,7 @@ impl AppService {
         scope_key: impl Into<String>,
         label: impl Into<String>,
     ) -> Result<OperationSnapshot, PublicError> {
+        self.chain_measurement_guard()?;
         let total = u64::try_from(ids.len()).unwrap_or(u64::MAX);
         let (snapshot, cancellation) = self
             .inner
@@ -3023,12 +3129,56 @@ impl AppService {
             &stored.compatibility,
             RuntimeCompatibility::Unsupported { .. }
         ) {
-            self.patch_speed_result(server_id, TestStatus::Error, None, None, None, None, None)
-                .await?;
+            self.patch_speed_result(
+                server_id,
+                TestStatus::Error,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await?;
             return Ok(Some(TestStatus::Error));
         }
-        self.patch_speed_result(server_id, TestStatus::Running, None, None, None, None, None)
-            .await?;
+        // The same `S-I`/`S-I′` decision the latency path makes, for the same reason and with the same
+        // sentence: a speed measurement is traffic too, and the policy table answers for both.
+        let chain = match self.measurement_chain(server_id, &stored.spec).await {
+            Ok(route) => route,
+            Err(error) => {
+                self.inner
+                    .events
+                    .log(
+                        "debug",
+                        format!("speed probe refused for {server_id}: {}", error.message),
+                    )
+                    .await;
+                self.patch_speed_result(
+                    server_id,
+                    TestStatus::Error,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await?;
+                return Ok(Some(TestStatus::Error));
+            }
+        };
+        self.patch_speed_result(
+            server_id,
+            TestStatus::Running,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
         // The same prerequisite as the latency path's, for the same reason: a speed test against a
         // WARP node measures the **tunnel**, so the sidecar has to be up before the measuring plan is
         // compiled (`ADR-0117`), and keyed by the row's id so it is the same process a connect uses.
@@ -3053,8 +3203,17 @@ impl AppService {
                         ),
                     )
                     .await;
-                self.patch_speed_result(server_id, TestStatus::Error, None, None, None, None, None)
-                    .await?;
+                self.patch_speed_result(
+                    server_id,
+                    TestStatus::Error,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await?;
                 return Ok(Some(TestStatus::Error));
             }
         };
@@ -3068,6 +3227,7 @@ impl AppService {
                 ServerTestMode::Speed,
                 cancellation.clone(),
                 warp_port,
+                chain.as_ref(),
             )
             .await;
         if cancellation.is_cancelled() {
@@ -3077,6 +3237,7 @@ impl AppService {
                 None,
                 previous_down,
                 previous_up,
+                None,
                 None,
                 None,
             )
@@ -3118,6 +3279,7 @@ impl AppService {
             result.speed_up_mbps,
             result.geo_country_code,
             result.geo_city,
+            Some(result.measured_via_chain),
         )
         .await?;
         // The sidecar this measurement needed goes with it (`ADR-0118`), unless the node is in the
@@ -3136,6 +3298,7 @@ impl AppService {
         up_mbps: Option<f32>,
         geo_country_code: Option<String>,
         geo_city: Option<String>,
+        measured_via_chain: Option<bool>,
     ) -> Result<(), PublicError> {
         let geo_observed = geo_country_code.is_some();
         let patch = ServerPatch {
@@ -3145,6 +3308,7 @@ impl AppService {
             speed_up_mbps: Some(up_mbps),
             geo_country_code: geo_country_code.clone().map(Some),
             geo_city: geo_observed.then_some(geo_city.clone()),
+            measured_via_chain,
             ..ServerPatch::default()
         };
         let rev = self
@@ -3158,6 +3322,7 @@ impl AppService {
                 up_mbps,
                 geo_country_code,
                 geo_city,
+                measured_via_chain,
             )
             .await?;
         self.inner
@@ -3581,6 +3746,19 @@ impl AppService {
         desired.generation = current.applied.generation.saturating_add(1);
         if enabled {
             self.chain_preflight(&desired).await?;
+            // `§5.2` step 5, `§15.1`, `R7`: zapret never runs through a chain, so enabling the mode
+            // stops the raw tier rather than leaving it steering beside a mode that promised a
+            // different path. The **read** is best-effort — a machine with no container router must
+            // still be able to turn chain on, and the tier cannot be engaged there — while the
+            // **stop** is strict, because the alternative to stopping it is enabling a mode whose own
+            // rule says it must not be running.
+            let zapret_engaged = self
+                .zapret_engine()
+                .await
+                .is_ok_and(|snapshot| snapshot.status.is_engaged());
+            if zapret_engaged {
+                self.zapret_disable().await?;
+            }
             let base = self.inner.cfg.app_config.socks_port;
             let reserved = chain_reserved_ports(&desired, base);
             desired.chain = Some(neko_runtime::chain::create_chain_session(
@@ -6445,6 +6623,7 @@ mod tests {
             sort_order,
             search_key: name.to_ascii_lowercase().into(),
             update_rev: 0,
+            measured_via_chain: false,
         }
     }
 

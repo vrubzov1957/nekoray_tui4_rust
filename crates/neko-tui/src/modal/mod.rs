@@ -492,6 +492,22 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             .wrap(Wrap { trim: false }),
             area,
         ),
+        // The six intercepts (`§7.5` M-4…M-10). The last line is the one thing a value-level test
+        // cannot see: which of the two shapes this modal is. A confirmation names the verb `Enter`
+        // will perform; a refusal has no verb, because the daemon already refused and a button that
+        // looked like a retry would promise something the interface cannot do.
+        ModalState::ChainIntercept(intercept) => frame.render_widget(
+            Paragraph::new(match intercept.confirm_label() {
+                Some(verb) => format!(
+                    "{}\n\nEnter / Ctrl+S  {verb}\nEsc             cancel",
+                    intercept.body()
+                ),
+                None => format!("{}\n\nEnter / Esc  close", intercept.body()),
+            })
+            .block(block.title(intercept.title()))
+            .wrap(Wrap { trim: false }),
+            area,
+        ),
         ModalState::DnsEnableConfirm => frame.render_widget(
             Paragraph::new(
                 "This turns on the local AdGuard Home resolver and points the system resolver at it.\n\n\
@@ -796,6 +812,7 @@ mod tests {
             sort_order: 0,
             search_key: Arc::from("key"),
             update_rev: 1,
+            measured_via_chain: false,
         }
     }
 
@@ -1458,6 +1475,7 @@ mod chain_map_render_tests {
             sort_order: 0,
             search_key: Arc::from("key"),
             update_rev: 1,
+            measured_via_chain: false,
         };
         let mut state = test_state();
         state.catalog.replace(
@@ -1544,5 +1562,98 @@ mod chain_map_render_tests {
         })));
         assert!(screen.contains("Chain: waiting for a primary"), "{screen}");
         assert!(!screen.contains("destination"), "{screen}");
+    }
+}
+
+/// The chain intercepts' render arm (handbook §7.5 M-4…M-10), asserted on a rendered buffer.
+///
+/// The view-model's own tests pin what an intercept *says*; this pins that the modal **draws** it,
+/// and — the part no value-level test can see — that the two shapes are drawn differently. A
+/// confirmation names the verb `Enter` will perform; a refusal offers no verb at all, because a button
+/// that looked like a retry would promise something the interface cannot do.
+#[cfg(test)]
+mod chain_intercept_render_tests {
+    use super::render;
+    use crate::chain_view::ChainIntercept;
+    use crate::state::{ModalState, test_state};
+    use ratatui::{Terminal, backend::TestBackend};
+
+    const WIDTH: u16 = 120;
+    const HEIGHT: u16 = 40;
+
+    fn drawn(intercept: ChainIntercept) -> String {
+        let mut state = test_state();
+        state.modal = Some(ModalState::ChainIntercept(intercept));
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).expect("a test terminal");
+        terminal
+            .draw(|frame| render(frame, &state))
+            .expect("draw the modal");
+        let buffer = terminal.backend().buffer();
+        (0..HEIGHT)
+            .map(|y| {
+                (0..WIDTH)
+                    .filter_map(|x| buffer.cell((x, y)).map(|cell| cell.symbol().to_owned()))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// M-4 draws both names and the verb its confirmation performs.
+    #[test]
+    fn the_switch_prompt_draws_both_names_and_its_verb() {
+        let screen = drawn(ChainIntercept::SwitchPrimary {
+            id: neko_domain::ServerId::new(),
+            from: "Tokyo".to_owned(),
+            to: "Oslo".to_owned(),
+        });
+        assert!(screen.contains("Switch the primary?"), "{screen}");
+        assert!(screen.contains("\"Tokyo\""), "{screen}");
+        assert!(screen.contains("\"Oslo\""), "{screen}");
+        assert!(screen.contains("switch"), "{screen}");
+    }
+
+    /// M-5 and M-7 are refusals: they draw no verb and offer no confirmation, only the way out. The
+    /// distinction is the `R8` split made visible.
+    #[test]
+    fn the_refusals_draw_no_verb() {
+        let needs_primary = drawn(ChainIntercept::AuxNeedsPrimary);
+        assert!(
+            needs_primary.contains("Connect a primary first"),
+            "{needs_primary}"
+        );
+        assert!(needs_primary.contains("close"), "{needs_primary}");
+        assert!(!needs_primary.contains("Ctrl+S"), "{needs_primary}");
+
+        let unsupported = drawn(ChainIntercept::Unsupported {
+            reason: "this node cannot run through a chain".to_owned(),
+        });
+        assert!(
+            unsupported.contains("This node cannot go through a chain"),
+            "{unsupported}"
+        );
+        assert!(
+            unsupported.contains("this node cannot run through a chain"),
+            "the daemon's own sentence is drawn: {unsupported}"
+        );
+        assert!(!unsupported.contains("Ctrl+S"), "{unsupported}");
+    }
+
+    /// M-6 and M-10 are warnings: each draws its verb, and M-6 says plainly that zapret bypasses the
+    /// chain, which is the fact the user has to have before the tier comes up.
+    #[test]
+    fn the_warnings_draw_their_verbs() {
+        let zapret = drawn(ChainIntercept::ZapretBypasses);
+        assert!(zapret.contains("Zapret runs directly"), "{zapret}");
+        assert!(zapret.contains("bypassing the chain"), "{zapret}");
+        assert!(zapret.contains("connect directly"), "{zapret}");
+
+        let quic = drawn(ChainIntercept::QuicInChain {
+            id: neko_domain::ServerId::new(),
+            port: Some(2081),
+        });
+        assert!(quic.contains("QUIC through a chain"), "{quic}");
+        assert!(quic.contains("Connect it anyway?"), "{quic}");
+        assert!(quic.contains("connect"), "{quic}");
     }
 }

@@ -8,5 +8,5 @@ pub use bypass::{
     packet_filter_installed, set_packet_filter_installed, tun_exclude_interfaces,
 };
 pub use capabilities::{SingBoxCapabilities, SingBoxInfo, SingBoxResolver};
-pub use compiler::{CompileInput, compile_plan};
+pub use compiler::{CompileInput, compile_plan, compile_test_config};
 pub use validator::validate_config;

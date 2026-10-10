@@ -522,9 +522,10 @@ impl RuntimeHandle {
         mode: ServerTestMode,
         cancellation: CancellationToken,
         warp_socks_port: Option<u16>,
+        chain: Option<&ChainRoute>,
     ) -> ServerTestResult {
         self.tester
-            .test(spec, mode, cancellation, warp_socks_port)
+            .test(spec, mode, cancellation, warp_socks_port, chain)
             .await
     }
     pub async fn apply(

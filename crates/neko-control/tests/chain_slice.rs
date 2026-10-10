@@ -496,3 +496,60 @@ async fn a_plan_is_never_refused_for_the_absence_of_a_primary() {
         .await
         .expect("M-1: the plan is what a missing primary produces");
 }
+
+// ── the measurement (`S-I′`) ─────────────────────────────────────────────────────────────────────
+
+/// `S-I′`: with the intent on and nothing applied, a measurement is **refused**, not run direct.
+///
+/// The alternative is the leak `R2` forbids wearing the face of an ordinary result: the probe would
+/// run with no hop, leave the machine directly, and write a number indistinguishable from a chained
+/// one. One refusal for the whole operation rather than one per row, because the condition is a
+/// property of the **plan**, not of any node — reporting it as N node failures would be a lie about
+/// what failed. Both measurement paths are asked, because they are two entry points and a guard on one
+/// of them is not a guard.
+///
+/// The `S-I` half — that a chained measurement really carries the hop and comes back marked — needs an
+/// **applied** chain, and therefore a running engine; the file's header names that gap. It is covered
+/// at the level below: `chain_golden.rs` proves the test config, and
+/// `neko_control::chain::measurement_route`'s own tests prove which nodes are routed through the chain
+/// and which are refused.
+#[tokio::test]
+async fn measuring_with_the_intent_on_and_nothing_applied_is_refused() {
+    let root = TempRoot::new("measure-refused");
+    let service = root.service().await;
+    root.insert_vless("node").await;
+    service.set_chain(true, None).await.expect("a plan");
+
+    let error = service
+        .start_latency_all()
+        .await
+        .expect_err("a measurement with no applied chain is refused");
+    assert_eq!(error.code, ErrorCode::ChainRequiresPrimary);
+    assert!(
+        error.message.contains("primary"),
+        "the message says what to do: {}",
+        error.message
+    );
+
+    let error = service
+        .start_speed_all()
+        .await
+        .expect_err("the speed path refuses it too");
+    assert_eq!(error.code, ErrorCode::ChainRequiresPrimary);
+}
+
+/// The guard refuses a **state**, not an action: with no intent the same call is admitted. Without
+/// this, a guard that refused every measurement would pass the test above and break the product.
+///
+/// The fixture holds no rows, so the operation is empty and no probe is spawned — the assertion is
+/// about the guard, not about a probe.
+#[tokio::test]
+async fn measuring_without_a_chain_intent_is_admitted() {
+    let root = TempRoot::new("measure-admitted");
+    let service = root.service().await;
+
+    service
+        .start_latency_all()
+        .await
+        .expect("with no chain intent there is nothing to require a primary for");
+}

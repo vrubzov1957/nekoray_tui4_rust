@@ -59,6 +59,17 @@ pub enum ErrorCode {
     /// the user switched chain mode on to prevent. The message says "connect the primary first"
     /// rather than naming any of the machinery (`R15`).
     ChainRequiresPrimary,
+    /// A node cannot be put behind a chain, and the user asked for exactly that (chain handbook
+    /// §4.5, §8.1 `ConnectAux`, M-7).
+    ///
+    /// Distinct from [`Self::UnsupportedProtocol`], which is the same *word* about a different
+    /// situation: a node the product cannot run at all keeps the ordinary refusal, while this one
+    /// names a node that runs fine and only cannot be chained. The two carry different advice — M-7
+    /// says "use another node, or a `WireGuard` node for WARP", the ordinary refusal says the node
+    /// cannot be used — so collapsing them would put the wrong sentence in front of one of the two.
+    /// The **block reason** travels in the error's `detail`, from the one sentence
+    /// `neko_control::chain::refusal_text` builds, so every site that refuses says the same thing.
+    ChainUnsupportedProtocol,
     /// There is no WARP account file, so there is nothing to bring the emergency channel up with
     /// (handbook §6.3 X3). The remedy is `nekotui warp setup`, which needs a working connection or an
     /// explicit `--via` proxy.

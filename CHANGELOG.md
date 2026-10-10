@@ -1,6 +1,60 @@
 # Changelog
 
-## Unreleased — iteration 47
+## Unreleased — iteration 48
+
+### Chain mode — PR B, second half: the measurement through chain, and the flows it interrupts
+
+- **A measurement now goes through the chain, and says so** (`CD-14`, `S-I`, `ADR-0137`).
+  `compile_test_config(spec, port, chain)` attaches the hop with **the same three calls an AUX makes**
+  (`strip_domain_resolver`, `set_detour`, `chain_hop_socks`), so `S1`'s live half validates one shape
+  rather than two. With no route the test config renders byte-for-byte what it rendered before, which
+  `chain_golden.rs` proves by re-compiling with the route present and absent.
+- **`measured_via_chain` is one additive column, and migration `0019` adds it** (`ADR-0133`,
+  `0019_chain_measured.sql`). A database that predates it reads every row as `0`, which is the correct
+  answer for one that never ran chain mode. The column is carried by `ServerSummary` and `ServerPatch`,
+  so the marker survives a restart.
+- **The write is tri-state.** `patch_latency`/`patch_speed` take `Option<bool>`: `None` means "this
+  write is not a measurement, leave the column alone". Three call sites pass `None` — the `Running`
+  status, a cancelled probe restoring the previous verdict, and the compatibility pre-check that never
+  ran a probe. A `bool` would make those erase the mark a real measurement left.
+- **The result cell carries a `· chain` suffix** (`§7.4`'s last line). A suffix rather than a colour:
+  a reader comparing two rows for one node needs to see *why* they differ, and a colour would say
+  "different" without saying "chained". Applied to a non-empty result only.
+- **Where the hop goes depends on where the dial is** (`ADR-0137`). A **sidecar-backed** test gets no hop
+  in its own config, because the hop is in the sidecar: `WGx`'s sidecar already carries it (`CD-04`), and
+  an Xray-required node's sidecar carries none — so **that measurement is refused** with
+  `ChainUnsupportedProtocol` rather than run direct while the chain is on (`R2`).
+- **The Primary's own measurement is not chained** (`CD-15`): its dial is the chain's entry, not a hop
+  through it, so its result is not marked. The decision is the pure
+  `neko_control::chain::measurement_route`, so all three answers are testable without an engine.
+- **`S-I′`: a measurement with the intent on and nothing applied is refused** with
+  `ChainRequiresPrimary`, at the **operation** rather than per row — the condition is a property of the
+  plan, and reporting it as N node failures would be a lie about what failed. `S-I″` (a measurement whose
+  generation moved is `Cancelled`, not `Error`) is met by the cancellation the runtime already has.
+- **The flow intercepts exist** (`§7.5` M-4…M-10). One view-model
+  (`neko_tui::chain_view::ChainIntercept`), one `ModalState` variant, one render arm, one confirm arm:
+  - **M-4** — moving the Primary while the chain is applied, naming both ends.
+  - **M-5** — an AUX connect with no applied chain, presented from the daemon's own
+    `ChainRequiresPrimary`.
+  - **M-6** — zapret while the intent is on, saying plainly that it runs **directly**.
+  - **M-7** — a node that cannot be chained, presented from the daemon's own
+    `ChainUnsupportedProtocol` with the block's sentence.
+  - **M-10** — the first QUIC AUX of the session, once per session per node.
+  The daemon decides and the interface presents (`R8`, `§7.6`): M-5 and M-7 are **not** pre-checks, so a
+  remote client and the TUI get the same answer to the same request. `neko_domain::is_quic_protocol` is
+  the policy table's own predicate, made public so the interface does not grow a second copy (`R12`).
+- **`ChainUnsupportedProtocol` is one code for one fact** (`§4.5`, `§8.1`). `check_members` — the enable
+  pre-flight — adopts it too, so the pre-flight and the per-AUX connect say the same thing about the same
+  block. `UnsupportedProtocol` keeps its own meaning, and M-7's text is never put in front of a node the
+  user may legitimately use as the Primary.
+- **`toggle_aux` consults `chain_support` on the add path**: a node that cannot chain is refused at the
+  `+` key with the sentence the enable pre-flight uses, rather than starting a listener whose traffic
+  would leave directly.
+- **Enabling chain stops an engaged zapret tier** (`§5.2` step 5, `§15.1`, `R7`). The read is
+  best-effort — a machine with no container router must still be able to turn chain on — while the stop
+  is strict. `ZapretEngineStatus::is_engaged` is the predicate.
+- New document: `ADR-0137` (the measurement's context and the tri-state write, the intercepts as one
+  view-model, the unified error code, the zapret stop, and why M-9 and M-8 are deferred).
 
 ### Chain mode — PR B, first half: the chain becomes reachable from the API and the TUI
 

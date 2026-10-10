@@ -188,16 +188,46 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
     })
 }
 
-pub(crate) fn compile_test_config(spec: &ServerSpec, listen_port: u16) -> Result<Value, String> {
+/// The sing-box config a **measurement** runs (`§11.1`'s golden list names the test config).
+///
+/// Public rather than crate-private for one reason: the golden test that proves chain mode leaves it
+/// byte-for-byte alone when it is off lives in `tests/chain_golden.rs`, and that test can only assert
+/// what the product actually emits if it calls the product's own builder. It starts no process and
+/// reads no state — it is a pure function over a spec, a port and an optional route.
+///
+/// # Errors
+///
+/// When the spec cannot be rendered as a sing-box outbound, or when the route cannot be attached to
+/// it. Both are the same class of refusal the plan's own compile makes.
+pub fn compile_test_config(
+    spec: &ServerSpec,
+    listen_port: u16,
+    chain: Option<&ChainRoute>,
+) -> Result<Value, String> {
     let mut proxy = outbound(spec)?;
     proxy["tag"] = json!("proxy");
+    let mut outbounds = vec![proxy];
+    // The measurement's chain arm, and it is deliberately the **same three calls** an AUX makes
+    // (`CD-03`, `CD-08`): the test config's proxy is the one outbound that dials the measured node, so
+    // it takes the hop and loses its own resolver exactly as an AUX proxy does. Two paths that built
+    // the same thing by different code would be two places for `S1`'s live half to disagree about.
+    if let Some(route) = chain {
+        let proxy = outbounds
+            .first_mut()
+            .ok_or("the test proxy outbound is missing")?;
+        strip_domain_resolver(proxy);
+        set_detour(proxy).map_err(str::to_owned)?;
+        outbounds.push(chain_hop_socks(route.port, route.password.expose()));
+    }
+    outbounds.push(json!({"type":"direct","tag":"direct"}));
+    outbounds.push(json!({"type":"block","tag":"block"}));
     Ok(json!({
         "log":{"level":"warn","timestamp":true},
         "dns":{"servers":[{"type":"local","tag":"direct"}],"final":"direct"},
         "inbounds":[
             {"type":"mixed","tag":"test-in","listen":"127.0.0.1","listen_port":listen_port}
         ],
-        "outbounds":[proxy,{"type":"direct","tag":"direct"},{"type":"block","tag":"block"}],
+        "outbounds":outbounds,
         "route":{
             "auto_detect_interface":true,
             "rules":[],
@@ -900,7 +930,7 @@ mod tests {
             source: source(),
         });
 
-        let config = compile_test_config(&spec, 18080).expect("compile test config");
+        let config = compile_test_config(&spec, 18080, None).expect("compile test config");
         assert_eq!(
             config["route"]["default_domain_resolver"]["server"],
             "direct"

@@ -453,6 +453,7 @@ mod tests {
                 sort_order: 0,
                 search_key: Arc::from("example"),
                 update_rev: 1,
+                measured_via_chain: false,
             },
             spec: ServerSpec::Socks(SocksSpec {
                 endpoint: Endpoint {
@@ -513,6 +514,7 @@ mod tests {
                 sort_order: 0,
                 search_key: Arc::from("warp"),
                 update_rev: 1,
+                measured_via_chain: false,
             },
             spec: ServerSpec::Wgx(neko_domain::WgWarpSpec {
                 tunnel: Endpoint {

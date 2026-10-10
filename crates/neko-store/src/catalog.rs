@@ -51,6 +51,7 @@ impl StoredServer {
                 sort_order,
                 search_key: search_key.into(),
                 update_rev: 1,
+                measured_via_chain: false,
             },
             spec: draft.spec,
             compatibility: draft.compatibility,
