@@ -80,6 +80,26 @@ pub struct ReplaceRules {
 pub struct SystemProxyAction {
     pub enabled: bool,
 }
+
+/// The payload for [`CHAIN_PATH`] (`CD-01`, `CD-16`, handbook §4.2).
+///
+/// `enabled` is the **intent**, stated rather than toggled. The TUI knows which way a `Shift+C` press
+/// should go from the snapshot it is looking at, and a request that *toggled* would invert whatever
+/// the daemon last applied — which is a different thing from what the user is looking at whenever the
+/// two disagree (`S-A`/`S-D`). Stating it also makes the route idempotent, so a retried request
+/// cannot flip the mode back.
+///
+/// `expected_generation` is the optimistic-concurrency token (`§4.2`, `§8.3`). `None` means "apply
+/// this to whatever the plan currently is"; `Some(g)` means "only if the plan is still generation
+/// `g`", and the daemon answers [`neko_domain::ErrorCode::StaleRevision`] otherwise. It is optional
+/// rather than required because the daemon is a trusted local channel (`CD-19`) and the CLI's own
+/// one-shot invocation has no generation to quote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainAction {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_generation: Option<u64>,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BulkGroupAction {
     pub group_id: GroupId,
@@ -241,6 +261,16 @@ pub const DNS_ENABLE_PATH: &str = "/v1/dns/enable";
 pub const DNS_DISABLE_PATH: &str = "/v1/dns/disable";
 pub const DNS_DOCTOR_PATH: &str = "/v1/dns/doctor";
 
+/// The chain route (`CD-01`, `CD-16`, handbook §4.2), named once for the same reason the others are.
+///
+/// **One** route for both directions, unlike the resolver's pair above. The resolver's enable and
+/// disable touch different things (a service and the machine's DNS settings), so they are two acts;
+/// chain's two directions are one field of one resource, and giving them two routes would mean two
+/// payload shapes for one [`ChainAction`]. The path sits under `/v1/runtime` because that is what it
+/// changes — the runtime plan — and because there is no `/v1/runtime/chain` read: the chain state
+/// rides in `RuntimeSnapshot.chain` (`§4.2`) and is read with everything else in the status refresh.
+pub const CHAIN_PATH: &str = "/v1/runtime/chain";
+
 /// The WARP routes (`ADR-0117`), named once for the same reason the others are.
 ///
 /// Three routes, and between them they are the whole WARP surface of this API: read what the machine
@@ -393,5 +423,46 @@ mod tests {
         assert!(!json.contains("accept_tos"), "{json}");
         let back: WarpProfileAddRequest = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, import);
+    }
+
+    /// The chain route is named once, and the body round-trips with and without the token.
+    ///
+    /// The token is optional on purpose (`§4.2`, `CD-19`): a body that omits it must deserialize to
+    /// `None` rather than fail, because a client with no snapshot to quote has no generation to send.
+    /// The **absent** field is the case a hand-written body is most likely to hit, so it is asserted
+    /// rather than assumed — and the round trip is asserted in both directions, because a
+    /// `skip_serializing_if` that dropped a *present* token would make the guard unreachable while
+    /// every test that only built the value still passed.
+    #[test]
+    fn the_chain_request_round_trips_with_and_without_the_token() {
+        assert_eq!(CHAIN_PATH, "/v1/runtime/chain");
+
+        let stated = ChainAction {
+            enabled: true,
+            expected_generation: Some(7),
+        };
+        let json = serde_json::to_string(&stated).expect("serialize");
+        assert!(json.contains("\"expected_generation\":7"), "{json}");
+        let back: ChainAction = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, stated);
+
+        // What the CLI sends: intent, and no generation to quote.
+        let unqualified = ChainAction {
+            enabled: false,
+            expected_generation: None,
+        };
+        let json = serde_json::to_string(&unqualified).expect("serialize");
+        assert!(
+            !json.contains("expected_generation"),
+            "an unqualified body must not carry the key at all: {json}"
+        );
+        let back: ChainAction = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, unqualified);
+
+        // A body written by hand that leaves the key out entirely.
+        let minimal: ChainAction =
+            serde_json::from_str(r#"{"enabled":true}"#).expect("deserialize without the token");
+        assert!(minimal.enabled);
+        assert_eq!(minimal.expected_generation, None);
     }
 }

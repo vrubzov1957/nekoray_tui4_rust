@@ -264,6 +264,13 @@ enum ControlKind {
     /// cannot construct this one.
     #[cfg(feature = "warp")]
     Warp(WarpControl),
+    /// The chain-mode control (`Shift+C`, handbook §7.2). A toggle in every respect except colour, and
+    /// it carries its own state for the reason [`Self::Warp`] does: "the user asked for chain" is a
+    /// fact about the **plan**, not a way of serving the current proxy mode, so borrowing the header's
+    /// mode accent would make it say something about the VPN that it does not mean.
+    ///
+    /// Unlike the gated variants this one has no `cfg`: there is no Cargo feature for chain (`CD-20`).
+    Chain(bool),
 }
 
 impl HeaderMode {
@@ -311,6 +318,18 @@ impl HeaderMode {
                 WarpControl::Hidden => (theme::HEADER_MUTED, theme::HEADER_TEXT),
                 WarpControl::Shown => (theme::BLUE, theme::BLUE),
             },
+            // The chain control decides its own colour, for the same reason the WARP one does: it
+            // reports a plan rather than the proxy mode. On is `BLUE` (`§7.2`) and off is the ordinary
+            // inactive pair. The fact it follows is the **intent**, so a plan with no Primary yet is
+            // lit — a control that only lit once a Primary connected would read as "chain is off" at
+            // the moment the user had just switched it on.
+            ControlKind::Chain(on) => {
+                if on {
+                    (theme::BLUE, theme::BLUE)
+                } else {
+                    (theme::HEADER_MUTED, theme::HEADER_TEXT)
+                }
+            }
             ControlKind::Toggle | ControlKind::Status if active => {
                 let accent = self.active_accent(kind);
                 (accent, accent)
@@ -340,6 +359,9 @@ impl HeaderMode {
             // first — and purple because that is the colour of the channel actually carrying traffic.
             #[cfg(feature = "warp")]
             (_, ControlKind::Warp(_)) => theme::PURPLE,
+            // Likewise unreachable — `control_style` answers this kind first — and blue because that
+            // is the colour an on chain control paints itself (`§7.2`).
+            (_, ControlKind::Chain(_)) => theme::BLUE,
             (false, _) => self.accent,
         }
     }
@@ -416,6 +438,7 @@ fn runtime_buttons(
     tun_active: bool,
     zapret: ZapretControl,
     dns: neko_domain::DnsState,
+    chain_intent: bool,
     service_installed: bool,
     backend: neko_domain::BackendMode,
 ) -> Vec<(&'static str, String, bool, ControlKind)> {
@@ -447,6 +470,16 @@ fn runtime_buttons(
             "DoH".to_owned(),
             matches!(dns, neko_domain::DnsState::On),
             ControlKind::Dns(dns),
+        ),
+        // The chain control, beside the other two mode controls. Its `active` flag is the **intent**
+        // (`§7.2`), not the applied fact: the button is what the user pressed, and `applied` is the
+        // footer's business. `C` is the uppercase form the other shift-bound control (`H`) uses; the
+        // footer and the help screen carry the full `shift+c` label from the binding registry.
+        (
+            "C",
+            "Chain".to_owned(),
+            chain_intent,
+            ControlKind::Chain(chain_intent),
         ),
         (
             "d",
@@ -533,6 +566,7 @@ fn header_line(width: u16, state: &UiState) -> (Line<'static>, Color) {
         state.tun_active(),
         state.zapret_control(),
         state.dns.state,
+        state.runtime.chain.intent,
         state.service.installed,
         state.mode,
     );
@@ -849,6 +883,22 @@ fn format_log_clock(at_ms: i64) -> String {
 }
 
 fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {
+    // `§7.2`: while chain intent is on the whole footer takes the chain surface — the key hints, the
+    // notices and the active-test strip alike. The surface is a property of the footer rather than of
+    // one of its three modes, which is why it is computed once here and threaded through every branch
+    // instead of being decided in the branch that happens to draw the chain line.
+    //
+    // The surface follows the **intent**, not the applied fact: a plan waiting for a Primary is still
+    // the mode the user turned on, and the colour is half of how they know. The other half is the
+    // sentence below, because `ADR-0037` forbids a state the interface shows only as a hue.
+    let chain = crate::chain_view::ChainFooter::of(&state.runtime, &|id| {
+        state.catalog.row(id).map(|row| row.name.to_string())
+    });
+    let surface = if chain.is_on() {
+        theme::CHAIN_FOOTER_SURFACE
+    } else {
+        theme::MANTLE
+    };
     let mut active_tests = state
         .status
         .operations
@@ -896,12 +946,12 @@ fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {
                 }
                 spans.push(Span::styled(
                     prefix,
-                    Style::default().bg(theme::MANTLE).fg(theme::TEXT),
+                    Style::default().bg(surface).fg(theme::TEXT),
                 ));
                 spans.push(Span::styled(
                     detail,
                     Style::default()
-                        .bg(theme::MANTLE)
+                        .bg(surface)
                         .fg(theme::PURPLE)
                         .add_modifier(Modifier::BOLD),
                 ));
@@ -922,19 +972,19 @@ fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {
             }
             spans.push(Span::styled(
                 prefix,
-                Style::default().bg(theme::MANTLE).fg(theme::TEXT),
+                Style::default().bg(surface).fg(theme::TEXT),
             ));
             spans.push(Span::styled(
                 light,
                 Style::default()
-                    .bg(theme::MANTLE)
+                    .bg(surface)
                     .fg(theme::BLUE)
                     .add_modifier(Modifier::BOLD),
             ));
             spans.push(Span::styled(
                 full,
                 Style::default()
-                    .bg(theme::MANTLE)
+                    .bg(surface)
                     .fg(theme::GREEN)
                     .add_modifier(Modifier::BOLD),
             ));
@@ -942,7 +992,7 @@ fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {
             used = used.saturating_add(item_width);
         }
         frame.render_widget(
-            Paragraph::new(Line::from(spans)).style(Style::default().bg(theme::MANTLE)),
+            Paragraph::new(Line::from(spans)).style(Style::default().bg(surface)),
             area,
         );
         return;
@@ -957,9 +1007,9 @@ fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {
         frame.render_widget(
             Paragraph::new(Line::from(vec![Span::styled(
                 format!(" {msg}"),
-                Style::default().bg(theme::MANTLE).fg(color),
+                Style::default().bg(surface).fg(color),
             )]))
-            .style(Style::default().bg(theme::MANTLE)),
+            .style(Style::default().bg(surface)),
             area,
         );
         return;
@@ -984,7 +1034,26 @@ fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {
             .unwrap_or("unresolved")
     );
     let version_width = unicode_width::UnicodeWidthStr::width(version.as_str());
-    let left_budget = budget.saturating_sub(version_width.saturating_add(1));
+    // The chain state rides on the **right**, immediately before the version, rather than at the head
+    // of the line. Both are status facts about the runtime rather than keys, so they read as one
+    // group; and a line that took the head would push key hints off the right edge, while `§7.3` is
+    // explicit that the hints are preserved.
+    //
+    // It yields to the version when the two cannot both fit: the versions are what a bug report needs,
+    // and a mode indicator must never be the reason they disappear. The fallback drops the chain line
+    // and keeps the version, which is the pre-existing footer on a narrow terminal.
+    let chain_line = chain.text().map(|text| format!("{text}  "));
+    let chain_width = chain_line
+        .as_deref()
+        .map_or(0, unicode_width::UnicodeWidthStr::width);
+    let fits_both = version_width.saturating_add(chain_width) <= budget;
+    let chain_line = if fits_both { chain_line } else { None };
+    let right_width = if fits_both {
+        version_width.saturating_add(chain_width)
+    } else {
+        version_width
+    };
+    let left_budget = budget.saturating_sub(right_width.saturating_add(1));
     for binding in bindings().filter(|b| b.footer) {
         let key = format!("┤{}├", binding.key);
         let label = format!(" {}  ", binding.label);
@@ -1002,22 +1071,31 @@ fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {
         ));
         spans.push(Span::styled(
             label,
-            Style::default().bg(theme::MANTLE).fg(theme::TEXT),
+            Style::default().bg(surface).fg(theme::TEXT),
         ));
         used = used.saturating_add(width);
     }
-    if version_width <= budget {
+    if right_width <= budget {
         spans.push(Span::styled(
-            " ".repeat(budget.saturating_sub(used + version_width)),
-            Style::default().bg(theme::MANTLE),
+            " ".repeat(budget.saturating_sub(used.saturating_add(right_width))),
+            Style::default().bg(surface),
         ));
+        if let Some(text) = chain_line {
+            spans.push(Span::styled(
+                text,
+                Style::default()
+                    .bg(surface)
+                    .fg(theme::PEACH)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
         spans.push(Span::styled(
             version,
-            Style::default().bg(theme::MANTLE).fg(theme::MUTED),
+            Style::default().bg(surface).fg(theme::MUTED),
         ));
     }
     frame.render_widget(
-        Paragraph::new(Line::from(spans)).style(Style::default().bg(theme::MANTLE)),
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(surface)),
         area,
     );
 }
@@ -1154,6 +1232,7 @@ mod tests {
             false,
             ZapretControl::Off,
             neko_domain::DnsState::Off,
+            false,
             true,
             BackendMode::Daemon,
         );
@@ -1164,6 +1243,7 @@ mod tests {
                 "TUN",
                 "Zapret",
                 "DoH",
+                "Chain",
                 "Service: [installed]",
                 "Engine: [background]"
             ]
@@ -1175,6 +1255,7 @@ mod tests {
             ZapretControl::Active,
             neko_domain::DnsState::On,
             true,
+            true,
             BackendMode::Embedded,
         );
         assert_eq!(
@@ -1184,6 +1265,7 @@ mod tests {
                 "TUN",
                 "Zapret",
                 "DoH",
+                "Chain",
                 "Service: [installed]",
                 "Engine: [temporary]"
             ]
@@ -1196,6 +1278,52 @@ mod tests {
         // controls can be shown at once — the pairing the user asked for.
         assert_eq!(temporary[3].0, "H", "the DNS control is bound to shift+h");
         assert!(temporary[3].2, "an on resolver control is active");
+        // The chain control follows the resolver, and its flag is the **intent**: the third call
+        // below passes `false` with everything else on, which is the state this assertion is about.
+        assert_eq!(temporary[4].0, "C", "the chain control is bound to shift+c");
+        assert!(temporary[4].2, "an on chain intent lights the control");
+    }
+
+    /// The chain control follows the intent and not the applied fact (`§7.2`), and the two differ
+    /// exactly while a plan waits for a Primary — the case the control exists to make visible.
+    #[test]
+    fn the_chain_control_lights_on_the_intent_alone() {
+        let header = mode(theme::RED, false);
+        let planned = runtime_buttons(
+            false,
+            false,
+            ZapretControl::Off,
+            neko_domain::DnsState::Off,
+            true,
+            false,
+            BackendMode::Embedded,
+        );
+        let control = planned
+            .iter()
+            .find(|(key, ..)| *key == "C")
+            .expect("the chain control is always present");
+        assert!(control.2, "an intent with no primary is still lit");
+        assert_eq!(
+            header.control_style(ControlKind::Chain(true), control.2),
+            (theme::BLUE, theme::BLUE),
+            "an on chain control paints itself blue, not the header's mode accent"
+        );
+
+        let off = runtime_buttons(
+            false,
+            false,
+            ZapretControl::Off,
+            neko_domain::DnsState::Off,
+            false,
+            false,
+            BackendMode::Embedded,
+        );
+        let control = off.iter().find(|(key, ..)| *key == "C").expect("present");
+        assert!(!control.2);
+        assert_eq!(
+            header.control_style(ControlKind::Chain(false), control.2),
+            (theme::HEADER_MUTED, theme::HEADER_TEXT)
+        );
     }
 
     /// The zapret control's four colours: blue while armed, purple once a strategy is steering, red
@@ -1251,6 +1379,7 @@ mod tests {
             ZapretControl::Off,
             neko_domain::DnsState::Off,
             false,
+            false,
             BackendMode::Embedded,
         );
         assert_eq!(
@@ -1260,6 +1389,7 @@ mod tests {
                 "TUN",
                 "Zapret",
                 "DoH",
+                "Chain",
                 "Service: [not installed]"
             ]
         );
@@ -1571,5 +1701,81 @@ mod warp_control_render_tests {
             (theme::BLUE, theme::BLUE),
             "the group is on screen and waiting"
         );
+    }
+}
+
+/// The chain footer, asserted on a **rendered buffer** rather than on a value (handbook §7.2, §7.3).
+///
+/// The two things chain changes about the footer are a span and a **surface**, and neither is visible
+/// in a value: `render_footer` returns nothing. So these tests draw it into `ratatui`'s own
+/// `TestBackend` — part of the crate this file already depends on, so not a new dependency (`R10`) —
+/// and read the result back. This is the closest thing this repository has to the "TUI snapshot" the
+/// handbook's §3.5 asks for; every other UI test here asserts a composed string, and a rendered
+/// buffer is strictly stronger than that.
+#[cfg(test)]
+mod chain_footer_render_tests {
+    use super::{render_footer, theme};
+    use crate::state::{UiState, test_state};
+    use ratatui::{Terminal, backend::TestBackend, layout::Rect, style::Color};
+
+    const WIDTH: u16 = 200;
+
+    /// The footer's one row, and every background painted on it.
+    ///
+    /// The backgrounds come back as a set rather than a single cell: the footer paints its key glyphs
+    /// on `SURFACE`, so a `(0, 0)` check would be asserting the first hint rather than the surface
+    /// under test — which is exactly what the first draft of this test got wrong.
+    fn footer_line(state: &UiState) -> (String, Vec<Color>) {
+        let area = Rect::new(0, 0, WIDTH, 1);
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, 1)).expect("a test terminal");
+        terminal
+            .draw(|frame| render_footer(frame, state, area))
+            .expect("draw the footer");
+        let buffer = terminal.backend().buffer();
+        let line: String = (0..WIDTH)
+            .filter_map(|x| buffer.cell((x, 0)).map(|cell| cell.symbol().to_owned()))
+            .collect();
+        let backgrounds = (0..WIDTH)
+            .filter_map(|x| buffer.cell((x, 0)).map(|cell| cell.bg))
+            .collect();
+        (line, backgrounds)
+    }
+
+    /// Intent off is the ordinary footer: the ordinary surface, and no chain line at all — the footer
+    /// must not claim a mode the user has not asked for (`ADR-0037`).
+    #[test]
+    fn an_off_intent_paints_the_ordinary_surface() {
+        let (line, backgrounds) = footer_line(&test_state());
+        assert!(backgrounds.contains(&theme::MANTLE), "{backgrounds:?}");
+        assert!(
+            !backgrounds.contains(&theme::CHAIN_FOOTER_SURFACE),
+            "no chain, no chain surface: {backgrounds:?}"
+        );
+        assert!(!line.contains("CHAIN"), "{line}");
+    }
+
+    /// Intent on repaints the surface **and** names the state in words. Both halves are asserted
+    /// because the colour alone is not allowed to be the signal (`ADR-0037`), and the sentence alone
+    /// would leave the surface — half of §7.2 — untested.
+    #[test]
+    fn an_on_intent_paints_the_chain_surface_and_names_the_state() {
+        let mut state = test_state();
+        state.runtime.chain.intent = true;
+        let (line, backgrounds) = footer_line(&state);
+        assert!(
+            backgrounds.contains(&theme::CHAIN_FOOTER_SURFACE),
+            "the footer takes the chain surface: {backgrounds:?}"
+        );
+        assert!(
+            line.contains("CHAIN · plan: connect a primary"),
+            "the footer names the state: {line}"
+        );
+        // The key hints survive the chain line (§7.3): the mode is a fact *about* the footer, not a
+        // replacement for it, and a footer that dropped the keys would leave the user with a colour
+        // and no way to act on it. That the chain key is *registered* — and so appears in the footer
+        // and the help screen as far as the terminal's width allows — is asserted in `input.rs`,
+        // beside the binding table it is about.
+        assert!(line.contains("help"), "the key hints survive: {line}");
+        assert!(line.contains("sing-box"), "the version survives: {line}");
     }
 }

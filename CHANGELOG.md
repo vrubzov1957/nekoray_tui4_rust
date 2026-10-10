@@ -1,6 +1,45 @@
 # Changelog
 
-## Unreleased — iteration 46
+## Unreleased — iteration 47
+
+### Chain mode — PR B, first half: the chain becomes reachable from the API and the TUI
+
+- **`POST /v1/runtime/chain` exists** (`§4.2`). `ChainAction { enabled, expected_generation }` is the
+  body; the reply is the ordinary `RuntimeSnapshot`, and there is no read route because the chain state
+  rides in `RuntimeSnapshot.chain`. `Client::set_chain` is on **both** arms of the client enum, so an
+  embedded TUI and a remote one take the same path.
+- **The generation token is optional and is checked first** (`§4.2`, `§8.3`, `ADR-0136`). `None` means
+  "apply to whatever the plan is"; `Some(g)` is refused with `StaleRevision` when the plan has moved, and
+  the refusal carries the current generation in `current_revision`. The check runs **before** the no-op
+  shortcut, so a command that asks for the state already in effect is still refused on a stale token.
+- **`Shift+C` turns chain intent on or off** (`§7.1`, `CD-17`). The uppercase `С` of the Russian layout
+  reaches it through the existing `normalize_russian_layout`; plain `c` stays unbound.
+- **The chain surface is one pure view-model** (`crates/neko-tui/src/chain_view.rs`, `ADR-0136`). The
+  footer state (`§7.3`), the header button (`§7.2`), the map (`§7.4`) and the three confirmation bodies
+  (M-1/M-2/M-3) are derived from a `RuntimeSnapshot` plus a name lookup — no client, no process, no clock
+  — so every state is testable without a terminal. The handbook's UI texts are rendered in the product's
+  language; no implementation term reaches the screen (`R15`).
+- **The footer is repainted while chain intent is on** (`CD-18`, `§7.2`). `theme::CHAIN_FOOTER_SURFACE`
+  is a deliberate step darker than `PEACH`, applied to every branch of `render_footer` — the key hints, the
+  flash and the active-test strip — and the state is always named in words (`ADR-0037`). The chain line
+  rides on the right beside the version, so it never pushes the key hints off the edge, and it yields to
+  the version when both cannot fit.
+- **A `Chain` button in the header** (`§7.2`), lit by the **intent** rather than by the applied fact: the
+  button is the control the user pressed, and `applied` is the footer's business.
+- **The `m` window draws the chain map** (`§7.4`), built from `ChainSnapshot.members` rather than from the
+  live flow list (`ADR-0136`), with the `R-18` disclosure whenever the chain is applied.
+- **`S-A` is implementable again.** `set_chain` always went through `apply_runtime`, and
+  `DesiredRuntime::normalize` refuses `socks_enabled` with an empty connection list — so turning chain on
+  an **idle** machine failed with `InvalidArgument`, which is exactly the state M-1 describes.
+  `set_chain` now derives `socks_enabled` from the plan. Found by `chain_slice.rs`, the harness PR A's exit
+  criterion asked for.
+- **`chain_slice.rs` exists** (`§3.4`): a real `AppService` over a private root and a real coordinator,
+  with no engine installed. Ten tests: the plan, the fixed session, the secret-free snapshot, the stale
+  token (both orderings), and the fail-closed `ChainRequiresPrimary` refusal on an AUX connect.
+- **`just chain-check` now runs `neko-control` too.** `chain_slice.rs` is PR A's own exit criterion and no
+  recipe ran it; the TUI and API halves were already covered and now have chain tests to find.
+- New document: `ADR-0136` (the view-model, the English texts, the snapshot-derived map, the token checked
+  first, and the `S-A` fix).
 
 ### Chain mode — PR A completed: the WGx sidecar hop, the sidecar key, and the post-apply restart
 

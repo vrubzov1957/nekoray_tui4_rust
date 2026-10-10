@@ -1,3 +1,4 @@
+use crate::chain_view::ChainPrompt;
 use neko_domain::{
     AppliedConnection, BackendMode, GroupId, GroupSummary, Profile, ProfileId, ProfileMode,
     PublicLogEntry, RuleAction, RuleId, RuleKind, RuntimeFlowSummary, RuntimeSlot, RuntimeSnapshot,
@@ -662,6 +663,16 @@ pub enum ModalState {
     /// one consequence that outlives the program — the system DNS setting the app writes is not
     /// removed if the process dies unexpectedly. Nothing is enabled until `Enter` is pressed.
     DnsEnableConfirm,
+    /// The confirmation shown before chain intent changes (`Shift+C`, handbook §7.5 M-1…M-3).
+    ///
+    /// The body is composed when the key is pressed, from the snapshot the press was made against —
+    /// `crate::chain_view::ChainPrompt::for_press` — because the three cases M-1/M-2/M-3 differ by
+    /// facts (is a Primary connected? is the chain applied?) that the modal itself must not re-read:
+    /// a prompt that recomputed them at render time would change its text under the user's cursor.
+    ///
+    /// The whole prompt travels in the variant, not just a `bool`: the title and the body are what
+    /// the renderer prints, and the `enable` flag is what the confirm handler sends.
+    Chain(ChainPrompt),
     QuitRuntime,
     Error {
         message: String,

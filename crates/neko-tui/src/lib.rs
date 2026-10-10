@@ -2,6 +2,7 @@
 
 pub mod action;
 pub mod app;
+pub mod chain_view;
 pub mod effects;
 pub mod input;
 pub mod layout;

@@ -1,8 +1,8 @@
 use crate::wire::{
-    ApplyImport, AuxAction, BulkGroupAction, BulkResult, CreateGroup, DeleteGroup, GroupUris,
-    PreviewImport, ProfileAction, ProfileDraft, RenameGroup, ReorderAction, ReorderGroups,
-    ReplaceRules, ServerAction, SetGroup, StartTest, SystemProxyAction, TestModeWire,
-    TestScopeWire, UpdateGroup, UpdateServerText,
+    ApplyImport, AuxAction, BulkGroupAction, BulkResult, CHAIN_PATH, ChainAction, CreateGroup,
+    DeleteGroup, GroupUris, PreviewImport, ProfileAction, ProfileDraft, RenameGroup, ReorderAction,
+    ReorderGroups, ReplaceRules, ServerAction, SetGroup, StartTest, SystemProxyAction,
+    TestModeWire, TestScopeWire, UpdateGroup, UpdateServerText,
 };
 use futures_util::StreamExt;
 use neko_control::AppService;
@@ -745,6 +745,31 @@ impl Client {
         match self {
             Self::Embedded(a) => a.toggle_tun().await,
             Self::Remote(r) => r.request(Method::POST, "/v1/runtime/tun", None).await,
+        }
+    }
+    /// Turn chain intent on or off (handbook §4.2, `CD-01`).
+    ///
+    /// `expected_generation` is the optimistic token the TUI quotes from the snapshot it built its
+    /// prompt from; `None` applies to whatever the plan currently is. Both arms take the same two
+    /// arguments because the daemon — not the transport — owns the `StaleRevision` decision (`CD-19`).
+    pub async fn set_chain(
+        &self,
+        enabled: bool,
+        expected_generation: Option<u64>,
+    ) -> Result<RuntimeSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.set_chain(enabled, expected_generation).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    CHAIN_PATH,
+                    Some(value(&ChainAction {
+                        enabled,
+                        expected_generation,
+                    })?),
+                )
+                .await
+            }
         }
     }
     pub async fn set_system_proxy(

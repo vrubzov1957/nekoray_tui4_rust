@@ -1,0 +1,624 @@
+//! The chain surface's view-model (handbook §7.2–§7.4, `R8`).
+//!
+//! # Why this is its own module, and why every function here is pure
+//!
+//! `R8` says the interface computes no **facts** about chain: whether a protocol may chain, whether a
+//! Primary exists and whether the chain is applied are the daemon's answers, and the TUI's job is to
+//! *present* them. So everything the chain surface says is derived here from
+//! [`neko_domain::RuntimeSnapshot`] and nothing else — no client call, no process, no clock — and the
+//! one fact a snapshot cannot carry, how a server id is spelled, arrives as a parameter. That is what
+//! makes every state in §7.3 and §7.4 testable without a terminal, which is the property the
+//! handbook asks for and the reason this is not inlined into `render.rs`.
+//!
+//! # The strings are English, and that is a recorded deviation
+//!
+//! The handbook's §7.3 and §7.5 tables are written in Russian because the document is. This product's
+//! interface is not: there is no Cyrillic string anywhere in `neko-tui`, and introducing the first one
+//! would make chain the only subsystem that speaks a different language. The handbook's texts are the
+//! **content** — which facts each state must name — and this module renders that content in the
+//! product's own language. `ADR-0136` records the reading.
+
+use neko_domain::{ChainSnapshot, RuntimeSnapshot, ServerId};
+
+/// How a server id is spelled on screen.
+///
+/// A closure rather than the catalogue itself, because a snapshot is all this module is allowed to
+/// depend on (`R8`) and a test should not have to build a whole catalogue to ask what the footer says.
+/// Returning `None` is not an error: the catalogue holds the **current group's** rows, so a Primary in
+/// another group is legitimately unnamed, and the caller decides what to print instead.
+pub type NameLookup<'a> = &'a dyn Fn(ServerId) -> Option<String>;
+
+/// The generation a confirmation must quote to be accepted (`§4.2`, `§5.3`).
+///
+/// The same derivation the daemon makes when it checks the token, and it has to be the same one: the
+/// plan's generation when there is a plan, the applied generation when there is not (a runtime that
+/// has never been applied has no plan to speak of, and `set_chain` builds its plan from
+/// `applied.generation` in exactly that case). A helper rather than an expression at the call site,
+/// so the two cannot drift.
+#[must_use]
+pub fn plan_generation(snapshot: &RuntimeSnapshot) -> u64 {
+    snapshot
+        .desired
+        .as_ref()
+        .map_or(snapshot.applied.generation, |plan| plan.generation)
+}
+
+/// What the footer says about chain (handbook §7.3).
+///
+/// Four states, one per row of the handbook's table, and the colour is never the only signal
+/// (`ADR-0037`): [`Self::text`] names every state in words, and the words are what the tests assert.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChainFooter {
+    /// Intent is off: the ordinary footer, with no chain line at all.
+    Off,
+    /// Intent is on and no Primary is connected (`S-A`).
+    PlanNoPrimary,
+    /// Intent is on, a Primary is in the plan, and the chain is not applied (`S-G`, `S-E`).
+    PlanPrimaryDown,
+    /// Applied (`S-B`): the chain runs through this server.
+    Active { primary: String },
+}
+
+impl ChainFooter {
+    /// The state a snapshot is in, with the Primary's name resolved through `lookup`.
+    ///
+    /// `lookup` is only consulted for [`Self::Active`]: the two planned states are about the *plan*,
+    /// and naming a server the user is not connected to would be the footer describing a connection
+    /// that does not exist.
+    #[must_use]
+    pub fn of(snapshot: &RuntimeSnapshot, lookup: NameLookup<'_>) -> Self {
+        let chain = &snapshot.chain;
+        if !chain.intent {
+            return Self::Off;
+        }
+        if !chain.applied {
+            // "A Primary is in the plan" is a different fact from "a Primary is applied", and it is
+            // the plan that decides which sentence is true: with one in the plan the mode is waiting
+            // for it to come up, with none the user still has to choose one (`§7.3`'s two rows).
+            return if snapshot
+                .desired
+                .as_ref()
+                .is_some_and(|plan| plan.primary().is_some())
+            {
+                Self::PlanPrimaryDown
+            } else {
+                Self::PlanNoPrimary
+            };
+        }
+        // `applied` implies `primary`, so the fallback is unreachable in a well-formed snapshot; it
+        // exists because a name the catalogue does not hold is a real case (another group), and a
+        // footer that panicked on it would take the interface down over a display detail.
+        let primary = chain
+            .primary
+            .and_then(lookup)
+            .unwrap_or_else(|| "the primary".to_owned());
+        Self::Active { primary }
+    }
+
+    /// The line the footer shows, or `None` for the ordinary footer (`§7.3` row 1).
+    #[must_use]
+    pub fn text(&self) -> Option<String> {
+        match self {
+            Self::Off => None,
+            Self::PlanNoPrimary => Some("CHAIN · plan: connect a primary".to_owned()),
+            Self::PlanPrimaryDown => Some("CHAIN · plan: the primary is not running".to_owned()),
+            Self::Active { primary } => Some(format!("CHAIN · active through \"{primary}\"")),
+        }
+    }
+
+    /// Whether the chain is applied — the one state in which the footer's surface is coloured
+    /// (`§7.2`).
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        matches!(self, Self::Active { .. })
+    }
+
+    /// Whether the chain **intent** is on, which is what the footer's surface follows (`§7.2`: the
+    /// footer is painted for `intent = on`, not for `applied`).
+    ///
+    /// The two are different on purpose and the difference is visible: a plan with no Primary has no
+    /// [`Self::is_active`] and still paints the footer, because the mode the user turned on is the
+    /// thing the surface is telling them about.
+    #[must_use]
+    pub const fn is_on(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+/// Whether the header's chain button is painted as active (`§7.2`).
+///
+/// The **intent**, not the applied fact: the button is the control that turns the mode on and off, so
+/// it shows what the user asked for. `applied` is what the footer's colour is for, and the two being
+/// allowed to disagree is the whole point of `CD-02` — a button that only lit up once a Primary was
+/// connected would read as "chain is off" at the exact moment the user had just turned it on.
+#[must_use]
+pub const fn button_active(chain: &ChainSnapshot) -> bool {
+    chain.intent
+}
+
+/// The chain map the `m` window draws (handbook §7.4).
+///
+/// `None` when intent is off: there is no chain to draw a map of, and an empty box would be this
+/// window claiming a mode the user has not asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainMap {
+    /// One line: whether the chain is active or waiting for a Primary.
+    pub headline: String,
+    /// One route per AUX member, in plan order. Empty while the chain is not applied.
+    pub routes: Vec<String>,
+    /// The disclosure `R-18` requires whenever the chain is applied.
+    pub note: Option<String>,
+}
+
+impl ChainMap {
+    /// The map for a snapshot, or `None` when there is no chain.
+    ///
+    /// The routes are built from [`ChainSnapshot::members`] — a fact the coordinator fills from the
+    /// plan whenever a chain is applied — rather than from the live flow list. The map describes the
+    /// **plan**, which is what the user configured; a flow list describes sockets, and a route that is
+    /// configured but momentarily idle would vanish from a map built that way. There is no per-member
+    /// status line for the same reason: the snapshot carries none, and inventing one from the flow
+    /// list would make the map's rows come and go.
+    #[must_use]
+    pub fn of(snapshot: &RuntimeSnapshot, lookup: NameLookup<'_>) -> Option<Self> {
+        let chain = &snapshot.chain;
+        if !chain.intent {
+            return None;
+        }
+        if !chain.applied {
+            return Some(Self {
+                headline: "Chain: waiting for a primary".to_owned(),
+                routes: Vec::new(),
+                note: None,
+            });
+        }
+        let primary = chain
+            .primary
+            .and_then(lookup)
+            .unwrap_or_else(|| "the primary".to_owned());
+        let routes = chain
+            .members
+            .iter()
+            .map(|member| {
+                let name = lookup(*member).unwrap_or_else(|| "an unnamed server".to_owned());
+                format!("\"{primary}\" → \"{name}\" → destination")
+            })
+            .collect();
+        Some(Self {
+            headline: "Chain: active".to_owned(),
+            routes,
+            note: Some("The remote server sees the primary's IP, not yours.".to_owned()),
+        })
+    }
+
+    /// The block as the `m` window prints it: a headline, the routes, and the note.
+    #[must_use]
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = vec![self.headline.clone()];
+        for route in &self.routes {
+            lines.push(format!("  {route}"));
+        }
+        if self.routes.is_empty() {
+            lines.push("  (no AUX server is connected)".to_owned());
+        }
+        if let Some(note) = &self.note {
+            lines.push(note.clone());
+        }
+        lines
+    }
+}
+
+/// The confirmation the `Shift+C` key raises (handbook §7.5, M-1…M-3).
+///
+/// M-1 and M-2 differ by one fact — whether a Primary is connected — and the difference matters
+/// because M-2 is the one that warns about a restart and a broken chain, while M-1 is the one that
+/// explains the mode is a plan for now. M-3 is the disable. The five modals that intercept *other*
+/// actions (M-4, M-6, M-8, M-9, M-10) are not built here: each belongs to the flow it interrupts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainPrompt {
+    /// Whether confirming turns chain **on**. What the confirm handler reads.
+    pub enable: bool,
+    /// The modal's title.
+    pub title: &'static str,
+    /// The modal's body, already composed from the snapshot.
+    pub body: String,
+}
+
+impl ChainPrompt {
+    /// The prompt for a `Shift+C` press, given the snapshot it was pressed against.
+    #[must_use]
+    pub fn for_press(snapshot: &RuntimeSnapshot) -> Self {
+        let chain = &snapshot.chain;
+        if chain.applied {
+            return Self {
+                enable: false,
+                title: " Disable chain mode? ",
+                body: "Turn chain mode off?\n\n\
+                       Every AUX server disconnects. The primary keeps working as usual."
+                    .to_owned(),
+            };
+        }
+        let has_primary = snapshot
+            .desired
+            .as_ref()
+            .is_some_and(|plan| plan.primary().is_some());
+        if !has_primary {
+            return Self {
+                enable: true,
+                title: " Enable chain mode? ",
+                body: "Chain mode runs every AUX through the primary. No primary is connected \
+                       right now.\n\nThe mode turns on as a plan: AUX servers connect once a \
+                       primary does."
+                    .to_owned(),
+            };
+        }
+        Self {
+            enable: true,
+            title: " Enable chain mode? ",
+            body: "The current primary becomes the entry point for every AUX server and every \
+                   measurement.\n\nSpeed and latency are now a chain of two servers, which is \
+                   slower and less stable. If the primary stops working, the AUX servers that run \
+                   through it stop too.\n\nEnabling restarts the primary, so its current \
+                   connections are dropped. Current AUX servers disconnect, and zapret stops.\n\nThe \
+                   remote AUX server sees the primary's IP, not yours.\n\nEnable only if you \
+                   understand this."
+                .to_owned(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neko_domain::{
+        ChainSession, DesiredRuntime, GroupId, ProfileId, RuntimeConnection, SecretString,
+    };
+
+    /// A lookup over a fixed table. Owns its strings, so the returned closure borrows nothing — which
+    /// is what the `use<>` on its return type says and what lets a test hold it beside the snapshot.
+    fn lookup(pairs: &[(ServerId, &str)]) -> impl Fn(ServerId) -> Option<String> + use<> {
+        let pairs: Vec<(ServerId, String)> = pairs
+            .iter()
+            .map(|(id, name)| (*id, (*name).to_owned()))
+            .collect();
+        move |id| {
+            pairs
+                .iter()
+                .find(|(known, _)| *known == id)
+                .map(|(_, name)| name.clone())
+        }
+    }
+
+    /// A plan that holds `primary` when one is named, with a chain session in it either way.
+    fn plan(primary: Option<ServerId>) -> DesiredRuntime {
+        DesiredRuntime {
+            generation: 4,
+            profile_id: ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: false,
+            connections: primary
+                .map(|server_id| RuntimeConnection {
+                    group_id: GroupId::new(),
+                    server_id,
+                    profile_id: ProfileId::new(),
+                    socks_port: None,
+                    primary: true,
+                    share_lan: false,
+                })
+                .into_iter()
+                .collect(),
+            chain: Some(ChainSession {
+                port: 20_417,
+                password: SecretString::new("session-secret"),
+                generation: 4,
+            }),
+        }
+    }
+
+    fn snapshot(chain: ChainSnapshot, desired: Option<DesiredRuntime>) -> RuntimeSnapshot {
+        RuntimeSnapshot {
+            desired,
+            chain,
+            ..RuntimeSnapshot::default()
+        }
+    }
+
+    fn intent_only() -> ChainSnapshot {
+        ChainSnapshot {
+            intent: true,
+            ..ChainSnapshot::default()
+        }
+    }
+
+    fn applied(primary: ServerId, members: Vec<ServerId>) -> ChainSnapshot {
+        ChainSnapshot {
+            intent: true,
+            applied: true,
+            primary: Some(primary),
+            members,
+        }
+    }
+
+    // ── the footer (§7.3) ────────────────────────────────────────────────────────────────────────
+
+    /// The first row: intent off is the ordinary footer, and it says **nothing** about chain.
+    #[test]
+    fn an_off_intent_has_no_chain_line() {
+        let state = ChainFooter::of(&snapshot(ChainSnapshot::default(), None), &lookup(&[]));
+        assert_eq!(state, ChainFooter::Off);
+        assert_eq!(state.text(), None);
+        assert!(!state.is_active());
+    }
+
+    /// Intent on with nothing in the plan: the mode is a plan, and the sentence says what to do.
+    #[test]
+    fn a_plan_without_a_primary_asks_for_one() {
+        let state = ChainFooter::of(&snapshot(intent_only(), None), &lookup(&[]));
+        assert_eq!(state, ChainFooter::PlanNoPrimary);
+        assert_eq!(
+            state.text().as_deref(),
+            Some("CHAIN · plan: connect a primary")
+        );
+        assert!(!state.is_active(), "a plan is not an active chain");
+    }
+
+    /// The distinction the two planned rows exist for: a Primary **in the plan** that is not up is a
+    /// different sentence from no Primary at all, and the snapshot alone cannot tell them apart —
+    /// `chain.primary` is only set once applied, so the plan is what the view reads.
+    #[test]
+    fn a_plan_with_a_primary_that_is_down_says_so() {
+        let primary = ServerId::new();
+        let planned = snapshot(intent_only(), Some(plan(Some(primary))));
+        let state = ChainFooter::of(&planned, &lookup(&[(primary, "Tokyo")]));
+        assert_eq!(state, ChainFooter::PlanPrimaryDown);
+        assert_eq!(
+            state.text().as_deref(),
+            Some("CHAIN · plan: the primary is not running")
+        );
+    }
+
+    /// Applied: the sentence names the Primary, and the name comes from the lookup rather than from
+    /// the snapshot (which carries an id and never a name).
+    #[test]
+    fn an_applied_chain_names_the_primary() {
+        let primary = ServerId::new();
+        let member = ServerId::new();
+        let chain = applied(primary, vec![member]);
+        let state = ChainFooter::of(
+            &snapshot(chain, Some(plan(Some(primary)))),
+            &lookup(&[(primary, "Tokyo")]),
+        );
+        assert_eq!(
+            state,
+            ChainFooter::Active {
+                primary: "Tokyo".to_owned()
+            }
+        );
+        assert_eq!(
+            state.text().as_deref(),
+            Some("CHAIN · active through \"Tokyo\"")
+        );
+        assert!(state.is_active());
+    }
+
+    /// A Primary the catalogue does not hold still produces a sentence. The catalogue lists the
+    /// **current group**, so this is a real state — the Primary can be in another group — and the
+    /// fallback is a phrase rather than a panic or an empty name.
+    #[test]
+    fn an_applied_chain_with_an_unknown_primary_still_reads() {
+        let state = ChainFooter::of(
+            &snapshot(applied(ServerId::new(), Vec::new()), None),
+            &lookup(&[]),
+        );
+        assert_eq!(
+            state,
+            ChainFooter::Active {
+                primary: "the primary".to_owned()
+            }
+        );
+    }
+
+    // ── the button (§7.2) ────────────────────────────────────────────────────────────────────────
+
+    /// The button follows the **intent**, so a plan with no Primary still lights it: the user asked
+    /// for the mode, and the button is the control that asked.
+    #[test]
+    fn the_button_follows_the_intent_and_not_the_fact() {
+        assert!(!button_active(&ChainSnapshot::default()));
+        assert!(button_active(&intent_only()));
+        assert!(button_active(&applied(ServerId::new(), Vec::new())));
+    }
+
+    // ── the map (§7.4) ───────────────────────────────────────────────────────────────────────────
+
+    /// No chain, no map: the window shows nothing rather than an empty box.
+    #[test]
+    fn there_is_no_map_without_an_intent() {
+        assert_eq!(
+            ChainMap::of(&snapshot(ChainSnapshot::default(), None), &lookup(&[])),
+            None
+        );
+    }
+
+    /// Waiting: a headline and no routes, and the disclosure is absent because there is no chain to
+    /// disclose.
+    #[test]
+    fn a_waiting_map_has_no_routes_and_no_disclosure() {
+        let map =
+            ChainMap::of(&snapshot(intent_only(), None), &lookup(&[])).expect("an intent is a map");
+        assert_eq!(map.headline, "Chain: waiting for a primary");
+        assert_eq!(map.routes, Vec::<String>::new());
+        assert_eq!(map.note, None);
+        assert_eq!(
+            map.lines(),
+            vec![
+                "Chain: waiting for a primary",
+                "  (no AUX server is connected)"
+            ]
+        );
+    }
+
+    /// Applied: one route per member, in plan order, and the disclosure is always present (`R-18`).
+    #[test]
+    fn an_active_map_lists_one_route_per_member_and_discloses_the_address() {
+        let primary = ServerId::new();
+        let oslo = ServerId::new();
+        let lima = ServerId::new();
+        let chain = applied(primary, vec![oslo, lima]);
+        let map = ChainMap::of(
+            &snapshot(chain, Some(plan(Some(primary)))),
+            &lookup(&[(primary, "Tokyo"), (oslo, "Oslo"), (lima, "Lima")]),
+        )
+        .expect("an applied chain is a map");
+        assert_eq!(map.headline, "Chain: active");
+        assert_eq!(
+            map.routes,
+            vec![
+                "\"Tokyo\" → \"Oslo\" → destination",
+                "\"Tokyo\" → \"Lima\" → destination"
+            ]
+        );
+        assert_eq!(
+            map.note.as_deref(),
+            Some("The remote server sees the primary's IP, not yours.")
+        );
+        assert_eq!(map.lines().len(), 4, "{:?}", map.lines());
+    }
+
+    /// An applied chain with no members is still a map: the disclosure is about the chain, not about
+    /// the members, so it stays.
+    #[test]
+    fn an_active_map_with_no_members_still_discloses() {
+        let map = ChainMap::of(
+            &snapshot(applied(ServerId::new(), Vec::new()), None),
+            &lookup(&[]),
+        )
+        .expect("an applied chain is a map");
+        assert_eq!(map.routes, Vec::<String>::new());
+        assert!(map.note.is_some());
+        assert_eq!(
+            map.lines(),
+            vec![
+                "Chain: active",
+                "  (no AUX server is connected)",
+                "The remote server sees the primary's IP, not yours."
+            ]
+        );
+    }
+
+    // ── the prompt (§7.5) ────────────────────────────────────────────────────────────────────────
+
+    /// M-1: intent off, no Primary — the plan, and no restart to warn about.
+    #[test]
+    fn the_enable_prompt_without_a_primary_describes_a_plan() {
+        let prompt = ChainPrompt::for_press(&snapshot(ChainSnapshot::default(), None));
+        assert!(prompt.enable);
+        assert!(
+            prompt.body.contains("turns on as a plan"),
+            "{}",
+            prompt.body
+        );
+        assert!(
+            !prompt.body.contains("restarts the primary"),
+            "M-1 must not warn about a restart that cannot happen: {}",
+            prompt.body
+        );
+    }
+
+    /// M-2: intent off, a Primary in the plan — the restart, the broken chain and the address
+    /// disclosure, all three, because they are the three things a user cannot discover afterwards.
+    #[test]
+    fn the_enable_prompt_with_a_primary_names_the_cost() {
+        let prompt = ChainPrompt::for_press(&snapshot(
+            ChainSnapshot::default(),
+            Some(plan(Some(ServerId::new()))),
+        ));
+        assert!(prompt.enable);
+        for claim in [
+            "restarts the primary",
+            "stop too",
+            "sees the primary's IP, not yours",
+        ] {
+            assert!(
+                prompt.body.contains(claim),
+                "{claim} missing: {}",
+                prompt.body
+            );
+        }
+    }
+
+    /// M-3: applied — the disable prompt, and it confirms.
+    #[test]
+    fn the_press_while_applied_asks_to_disable() {
+        let prompt = ChainPrompt::for_press(&snapshot(
+            applied(ServerId::new(), vec![ServerId::new()]),
+            None,
+        ));
+        assert!(!prompt.enable);
+        assert_eq!(prompt.title, " Disable chain mode? ");
+        assert!(
+            prompt.body.contains("keeps working as usual"),
+            "{}",
+            prompt.body
+        );
+    }
+
+    /// No implementation term reaches the interface (`R15`).
+    #[test]
+    fn no_prompt_mentions_an_implementation_term() {
+        let bodies = [
+            ChainPrompt::for_press(&snapshot(ChainSnapshot::default(), None)),
+            ChainPrompt::for_press(&snapshot(
+                ChainSnapshot::default(),
+                Some(plan(Some(ServerId::new()))),
+            )),
+            ChainPrompt::for_press(&snapshot(applied(ServerId::new(), Vec::new()), None)),
+        ];
+        for prompt in bodies {
+            for term in ["chain-in", "chain-hop", "detour", "dialerProxy", "sockopt"] {
+                assert!(
+                    !prompt.body.contains(term) && !prompt.title.contains(term),
+                    "{term} reached the interface: {}",
+                    prompt.body
+                );
+            }
+        }
+    }
+
+    /// The footer's texts are held to the same rule, because they are on screen far more often.
+    #[test]
+    fn no_footer_state_mentions_an_implementation_term() {
+        let states = [
+            ChainFooter::PlanNoPrimary,
+            ChainFooter::PlanPrimaryDown,
+            ChainFooter::Active {
+                primary: "Tokyo".to_owned(),
+            },
+        ];
+        for state in states {
+            let text = state.text().expect("a state names itself");
+            for term in ["chain-in", "chain-hop", "detour", "dialerProxy", "sockopt"] {
+                assert!(!text.contains(term), "{term} reached the footer: {text}");
+            }
+        }
+    }
+
+    // ── the generation the confirmation quotes (§4.2) ────────────────────────────────────────────
+
+    /// The token is the plan's generation when there is a plan, and the applied one when there is
+    /// not — the same derivation `set_chain` makes, which is the point of the helper.
+    #[test]
+    fn the_quoted_generation_is_the_plans_or_the_applied_one() {
+        let mut with_plan = snapshot(intent_only(), Some(plan(Some(ServerId::new()))));
+        with_plan.applied.generation = 11;
+        assert_eq!(plan_generation(&with_plan), 4, "the plan's generation wins");
+
+        let mut without_plan = snapshot(intent_only(), None);
+        without_plan.applied.generation = 11;
+        assert_eq!(
+            plan_generation(&without_plan),
+            11,
+            "with no plan the applied generation is the current one"
+        );
+    }
+}

@@ -3655,6 +3655,29 @@ fn handle_modal_key(
             request_plane(client, rt, state, pending, PlaneIntent::DnsEnable);
             return Ok(true);
         }
+        ModalState::Chain(prompt) if submit || key.code == KeyCode::Enter => {
+            // The transaction the confirmation gates (handbook §5.4, `§8.1` ChainOn/ChainOff). The
+            // generation quoted is the one the snapshot held when the modal was raised — read here
+            // from the same snapshot the body was composed from — so a plan that moved while the
+            // modal was open is refused with `StaleRevision` rather than applied to a different plan
+            // than the one the user read. A plane switch already in flight is refused the same way
+            // every other runtime move is: the apply would land against a snapshot the in-flight move
+            // is about to replace.
+            if refuse_while_switching(state, pending) {
+                state.modal = Some(ModalState::Chain(prompt.clone()));
+                return Ok(true);
+            }
+            let generation = crate::chain_view::plan_generation(&state.runtime);
+            let enable = prompt.enable;
+            let runtime = rt.block_on(client.set_chain(enable, Some(generation)))?;
+            state.replace_runtime(runtime);
+            state.set_flash(if enable {
+                "chain mode on · the primary is the entry point for every aux".to_owned()
+            } else {
+                "chain mode off".to_owned()
+            });
+            return Ok(true);
+        }
         ModalState::QuitRuntime if submit || key.code == KeyCode::Enter => {
             let runtime = rt.block_on(client.stop_runtime())?;
             state.replace_runtime(runtime);

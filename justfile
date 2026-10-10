@@ -557,14 +557,16 @@ warp-live:
 chain-spikes: upstreams
     cargo test -p neko-runtime --locked --features warp --test chain_live -- --ignored --test-threads=1
 
-# `chain-spikes` plus the two suites the handbook requires before a pin is upgraded (§14.3): the TUI
-# and the API. Run over the **whole** of each package rather than through a `chain` name filter,
-# because no chain test lives in either yet — PR B brings them — and a filter that matches nothing
-# reports success after running zero tests, which is the failure mode the comment on `warp-check`
-# already warns about. When those tests land they are picked up without editing this recipe.
+# `chain-spikes` plus the three suites the handbook requires before a pin is upgraded (§14.3): the TUI,
+# the API and the control slice. Run over the **whole** of each package rather than through a `chain`
+# name filter, because a filter that matches nothing reports success after running zero tests, which is
+# the failure mode the comment on `warp-check` already warns about. `neko-control` is here because
+# `chain_slice.rs` — PR A's own exit criterion (§3.4) — lives in it; until iteration 47 it lived
+# nowhere, which is why this recipe had only two lines.
 chain-check: chain-spikes
     cargo test -p neko-tui --locked
     cargo test -p neko-api --locked
+    cargo test -p neko-control --locked
 
 # The release-side smokes, network-free: five fabricated platform bundles through the real archivist
 # and metadata script (which is where `bin/usque` is required), then the generated installer

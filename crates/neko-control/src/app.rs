@@ -3525,11 +3525,36 @@ impl AppService {
     ///
     /// # Errors
     ///
+    /// `StaleRevision` when `expected_generation` names a plan the runtime has already left behind,
     /// `UnsupportedProtocol` from the pre-flight, `PortBusy` when the window is full, and whatever
     /// [`Self::apply_runtime`] returns.
-    pub async fn set_chain(&self, enabled: bool) -> Result<RuntimeSnapshot, PublicError> {
+    pub async fn set_chain(
+        &self,
+        enabled: bool,
+        expected_generation: Option<u64>,
+    ) -> Result<RuntimeSnapshot, PublicError> {
         let profile = self.active_profile().await?;
         let current = self.inner.runtime.snapshot();
+        // `§4.2`/`§8.3`: the token is checked **first** — before the no-op shortcut below and before
+        // the pre-flight — because the promise it makes is that a stale command changes nothing at
+        // all. A caller that quoted a generation has already read a snapshot, and answering it from a
+        // newer plan is exactly the silent inversion the token exists to prevent. `None` is legal: the
+        // daemon is a trusted local channel (`CD-19`), so an unqualified command applies to whatever
+        // the plan currently is.
+        if let Some(expected) = expected_generation {
+            let plan_generation = current
+                .desired
+                .as_ref()
+                .map_or(current.applied.generation, |plan| plan.generation);
+            if expected != plan_generation {
+                return Err(PublicError::new(
+                    ErrorCode::StaleRevision,
+                    "the runtime plan changed while the confirmation was open",
+                )
+                .detail("re-read the snapshot and try again")
+                .with_revision(plan_generation));
+            }
+        }
         let mut desired = current.desired.clone().unwrap_or(DesiredRuntime {
             generation: current.applied.generation,
             profile_id: profile.id,
@@ -3543,6 +3568,16 @@ impl AppService {
         if enabled == desired.chain.is_some() {
             return Ok(current);
         }
+        // `S-A`/M-1: chain may be turned on with **nothing connected**, and that is the case the
+        // handbook's first modal exists for. `DesiredRuntime::normalize` refuses `socks_enabled`
+        // together with an empty connection list, so the flag is derived from the plan instead of
+        // carried over: with nothing connected there is no local listener to enable, and the intent
+        // is the only thing this apply has to publish. Without this the enable fails with
+        // `InvalidArgument` on an idle machine — the one state M-1 describes.
+        //
+        // With a connection present the flag is unchanged, so this is not a second rule about
+        // `socks_enabled`: it is the empty case, which the model already says cannot have SOCKS on.
+        desired.socks_enabled = !desired.connections.is_empty();
         desired.generation = current.applied.generation.saturating_add(1);
         if enabled {
             self.chain_preflight(&desired).await?;

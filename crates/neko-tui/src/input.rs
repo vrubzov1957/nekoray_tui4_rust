@@ -107,6 +107,11 @@ pub fn map_key(mut k: KeyEvent, modal_active: bool) -> Option<Action> {
         // crowded neighbourhood, and `h` had no binding at all. The Russian layout's `'Р'` maps to
         // `'H'` in `normalize_russian_layout`, so the key survives a layout switch.
         KeyCode::Char('H') => Some(Action::Dns),
+        // `shift+c` turns chain intent on or off (handbook §7.1, `CD-17`). Plain `c` stays free — the
+        // only `c` this table has ever answered is `Ctrl+C` above — so the binding is the uppercase
+        // form, like `shift+h`, and the Russian layout's `'С'` reaches it through
+        // `normalize_russian_layout` (`CD-17` names that explicitly).
+        KeyCode::Char('C') => Some(Action::Chain),
         // `w` shows or hides the WARP group beside `z`/`Z`, the other subsystem controls. The Russian
         // layout's `ц` reaches it through `normalize_russian_layout`; uppercase `W` has no WARP UI.
         //
@@ -386,5 +391,33 @@ mod tests {
             .expect("Action::Dns is not in the binding registry");
         assert_eq!(binding.key, "shift+h");
         assert!(binding.footer, "the DNS toggle is hidden from the footer");
+    }
+
+    /// `Shift+C` toggles chain intent, in both layouts, and plain `c` stays free (`CD-17`, §7.1).
+    ///
+    /// The four facts are checked together because each one alone would pass on a wrong binding: the
+    /// uppercase form is the key, the Russian uppercase `С` is the same physical key, the unshifted
+    /// `c` must stay unbound (the handbook's §7.1 row says so explicitly, and the only `c` this table
+    /// has ever answered is `Ctrl+C`), and the registry has to carry the row or the key exists without
+    /// being advertised — the same failure `both_reset_keys_are_in_the_footer_registry` guards.
+    #[test]
+    fn chain_is_shift_c_in_both_layouts_and_plain_c_stays_free() {
+        let upper = KeyEvent::new(KeyCode::Char('C'), KeyModifiers::SHIFT);
+        assert_eq!(map_key(upper, false), Some(Action::Chain));
+
+        // The Russian layout's uppercase `С` is the same physical key as `C`.
+        let russian = KeyEvent::new(KeyCode::Char('С'), KeyModifiers::SHIFT);
+        assert_eq!(map_key(russian, false), Some(Action::Chain));
+
+        let plain = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE);
+        assert_eq!(map_key(plain, false), None, "plain `c` has no binding");
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(map_key(ctrl_c, false), Some(Action::Quit));
+
+        let binding = crate::action::bindings()
+            .find(|binding| binding.action == Action::Chain)
+            .expect("Action::Chain is not in the binding registry");
+        assert_eq!(binding.key, "shift+c");
+        assert!(binding.footer, "the chain key is hidden from the footer");
     }
 }

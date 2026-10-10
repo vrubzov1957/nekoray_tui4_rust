@@ -1,11 +1,11 @@
 use crate::{
     auth::require_local_auth,
     wire::{
-        ApplyImport, AuxAction, BulkGroupAction, BulkResult, CreateGroup, DNS_DISABLE_PATH,
-        DNS_DOCTOR_PATH, DNS_ENABLE_PATH, DeleteGroup, GroupUris, PreviewImport, ProfileAction,
-        ProfileDraft, RenameGroup, ReorderAction, ReorderGroups, ReplaceRules, ServerAction,
-        SetGroup, StartTest, SystemProxyAction, TestModeWire, TestScopeWire, UpdateGroup,
-        UpdateServerText, ZAPRET_ARM_PATH, ZAPRET_CATALOG_PATH, ZAPRET_DISABLE_PATH,
+        ApplyImport, AuxAction, BulkGroupAction, BulkResult, CHAIN_PATH, ChainAction, CreateGroup,
+        DNS_DISABLE_PATH, DNS_DOCTOR_PATH, DNS_ENABLE_PATH, DeleteGroup, GroupUris, PreviewImport,
+        ProfileAction, ProfileDraft, RenameGroup, ReorderAction, ReorderGroups, ReplaceRules,
+        ServerAction, SetGroup, StartTest, SystemProxyAction, TestModeWire, TestScopeWire,
+        UpdateGroup, UpdateServerText, ZAPRET_ARM_PATH, ZAPRET_CATALOG_PATH, ZAPRET_DISABLE_PATH,
         ZAPRET_ENABLE_PATH, ZAPRET_ENGINE_PATH, ZAPRET_EXIT_DOWN_PATH, ZAPRET_EXIT_LAN_PATH,
         ZAPRET_EXIT_PATH, ZAPRET_TEST_PATH, ZapretEnable, ZapretExitDown, ZapretExitLan,
         ZapretTestRequest,
@@ -131,6 +131,7 @@ impl ApiServer {
             .route("/v1/runtime/lan", post(toggle_lan))
             .route("/v1/runtime/tun", post(toggle_tun))
             .route("/v1/runtime/stop", post(stop_runtime))
+            .route(CHAIN_PATH, post(set_chain))
             .route("/v1/runtime/flows", get(runtime_flows))
             .route("/v1/system-proxy", post(system_proxy))
             // The resolver. The state is read through `StatusSnapshot`, so what is here is the two
@@ -503,6 +504,21 @@ async fn toggle_tun(
     State(s): State<ApiState>,
 ) -> Result<Json<neko_domain::RuntimeSnapshot>, ApiErr> {
     Ok(Json(s.app.toggle_tun().await?))
+}
+
+/// Turn chain intent on or off (handbook §4.2, `CD-01`, `CD-16`).
+///
+/// The body is a statement of intent rather than a toggle, and it may carry an `expected_generation`
+/// (`§8.3`). The handler adds nothing to that: the pre-flight, the port reservation, the session and
+/// the `StaleRevision` refusal are all the service's, because a remote client and the TUI have to get
+/// the same answers and `CD-19` puts the invariants in the daemon.
+async fn set_chain(
+    State(s): State<ApiState>,
+    Json(v): Json<ChainAction>,
+) -> Result<Json<neko_domain::RuntimeSnapshot>, ApiErr> {
+    Ok(Json(
+        s.app.set_chain(v.enabled, v.expected_generation).await?,
+    ))
 }
 async fn system_proxy(
     State(s): State<ApiState>,
