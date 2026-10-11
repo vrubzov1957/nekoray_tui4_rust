@@ -557,8 +557,16 @@ pub enum ModalState {
         field: u8,
     },
     Connections {
-        flows: Vec<RuntimeFlowSummary>,
         error: Option<String>,
+        /// How many wrapped lines the body is scrolled down by.
+        ///
+        /// The window is one paragraph of five sections and the flow list is unbounded, so a list
+        /// taller than the modal simply could not be read — the maintainer's report. The value is
+        /// clamped **in the render** and written back there, because the render is the only place that
+        /// knows the view height: a stored offset left beyond the end would make the first few `↑`
+        /// presses look dead the moment the list shrank. `End` stores `u16::MAX` and lets that same
+        /// clamp land it on the last page, which is why nothing here needs to know the height either.
+        scroll: u16,
     },
     Info {
         body: String,
@@ -818,6 +826,42 @@ pub struct UiState {
     /// address" — the same distinction [`Self::zapret_exits`] makes, for the same reason. Sampling is
     /// part of opening the window, so a drawn window always has one.
     pub lan_interface: Option<neko_platform::net::LanInterface>,
+    /// The live flow list the `m` window shows, or `None` before anything has read it.
+    ///
+    /// # Why this is not inside [`ModalState::Connections`] any more
+    ///
+    /// It used to be, and that is what made the window freeze: the read that fills it was awaited on
+    /// the thread that draws the interface — on open, and again **every second** while the window was
+    /// up. `AppService::runtime_flows` queries up to three sing-box clash controllers with a 1.2 s
+    /// budget each, so a single unresponsive slot is a second of frozen interface, per refresh, with
+    /// no relation to how few flows there are. That is exactly what the maintainer reported.
+    ///
+    /// The read is now issued off the render thread and lands here when it finishes
+    /// (`app::request_flows` / `apply_pending_flows`), which needs a home that outlives the modal:
+    /// the window can be closed and reopened while a read is in flight, and a field on the modal would
+    /// either lose the answer or need a second copy of it.
+    ///
+    /// `Option` for the same reason [`Self::zapret_exits`] is one: **"we have not looked" and "there
+    /// are none" are different claims**, and a window that printed `(none)` out of a read it had not
+    /// got would be making the second one out of the first.
+    pub live_flows: Option<Vec<RuntimeFlowSummary>>,
+    /// The endpoint of every server row this session has loaded, keyed by id.
+    ///
+    /// # Why the catalogue alone is not enough
+    ///
+    /// [`UiCatalog`] holds the **current group's** rows, and a WARP node lives in a group of its own
+    /// (`ADR-0112`). So a chain whose Primary is a WARP node has no row to resolve while the user is
+    /// looking at a subscription group, and the `m` window's chain map printed `unknown` for a server
+    /// whose address the product obviously knows. That is the maintainer's report.
+    ///
+    /// This is the TUI's own memory of what it has seen, filled from every catalogue it installs and
+    /// never fetched: connecting a node as the Primary means its group was on screen, so the common
+    /// case resolves. A server never loaded this session still reads `unknown` — the same answer as
+    /// before, so this is strictly an improvement and never a fabricated one.
+    ///
+    /// `Arc<str>` for the host, because the rows already hold one and the cache should not be a second
+    /// copy of the strings.
+    pub seen_endpoints: HashMap<ServerId, (std::sync::Arc<str>, u16)>,
     /// Consecutive router probes that found the container router unable to serve.
     ///
     /// Counted here rather than in the service because it is a **presentation** policy: how long a
@@ -847,6 +891,53 @@ pub struct UiState {
     pub backend_transition: Option<BackendTransitionRequest>,
 }
 impl UiState {
+    /// Install a catalogue snapshot, and remember the endpoints it carries.
+    ///
+    /// The two halves belong together, which is why this exists instead of a second call at each site:
+    /// a row's endpoint is exactly the fact that has to outlive the group it was loaded from
+    /// ([`Self::seen_endpoints`]), so a caller that installed a catalogue and forgot the cache would
+    /// reintroduce the `unknown`-Primary report the cache was added for.
+    pub fn install_catalog(
+        &mut self,
+        revision: u64,
+        rows: Vec<ServerSummary>,
+        sort: ServerSort,
+        old_cursor: Option<ServerId>,
+    ) -> Option<ServerId> {
+        let cursor = self.catalog.replace(revision, rows, sort, old_cursor);
+        self.remember_endpoints();
+        cursor
+    }
+
+    /// Remember the endpoint of every row the catalogue currently holds.
+    ///
+    /// Additive and never a removal: the catalogue is one group's rows, so clearing the cache on every
+    /// install would throw away the very entries it exists to keep — the ones from groups the user is
+    /// not looking at. See [`Self::seen_endpoints`] for why the cache is needed at all.
+    pub fn remember_endpoints(&mut self) {
+        for row in &self.catalog.summaries {
+            self.seen_endpoints
+                .insert(row.id, (row.address.clone(), row.port));
+        }
+    }
+
+    /// The endpoint of a server this session has loaded, for the chain map.
+    ///
+    /// The catalogue first, then the cache: the catalogue is the live answer for the current group and
+    /// should win if a row was edited, and the cache is the fallback that makes a WARP-group Primary
+    /// resolvable from a subscription group.
+    #[must_use]
+    pub fn server_endpoint(&self, id: ServerId) -> Option<(String, u16)> {
+        self.catalog
+            .row(id)
+            .map(|row| (row.address.to_string(), row.port))
+            .or_else(|| {
+                self.seen_endpoints
+                    .get(&id)
+                    .map(|(host, port)| (host.to_string(), *port))
+            })
+    }
+
     #[must_use]
     pub fn from_bootstrap(b: neko_domain::BootstrapSnapshot) -> Self {
         let mut catalog = UiCatalog::empty();
@@ -889,6 +980,8 @@ impl UiState {
             zapret_catalog: neko_control::ZapretCatalog::default(),
             zapret_exits: None,
             lan_interface: None,
+            live_flows: None,
+            seen_endpoints: HashMap::new(),
             zapret_router_strikes: 0,
             logs: b.log_tail,
             log_scroll: 0,
@@ -913,6 +1006,7 @@ impl UiState {
         }
         state.set_groups(b.groups);
         state.sync_traffic_connection_from_catalog();
+        state.remember_endpoints();
         state
     }
 
@@ -3835,6 +3929,110 @@ mod warp_group_tests {
             state.warp_control(),
             WarpControl::Hidden,
             "a hide is the only thing this control still answers"
+        );
+    }
+}
+
+/// The endpoint cache the chain map reads (`UiState::server_endpoint`).
+///
+/// The report this exists for: a chain whose Primary is a **WARP** node showed `unknown` in the `m`
+/// window's chain map while the user was looking at a subscription group. The cause is structural —
+/// [`UiCatalog`] holds one group's rows and a WARP node lives in a group of its own (`ADR-0112`) — so
+/// the fix is a session memory of what has been seen, filled from every catalogue the TUI installs.
+#[cfg(test)]
+mod endpoint_cache_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn row(id: ServerId, group: GroupId, address: &str, port: u16) -> ServerSummary {
+        ServerSummary {
+            id,
+            group_id: group,
+            protocol: neko_domain::ProtocolKind::Wgx,
+            required_backend: neko_domain::RequiredBackend::SingBox,
+            address: Arc::from(address),
+            port,
+            name: Arc::from("node"),
+            geo_country_code: None,
+            geo_city: None,
+            test_status: neko_domain::TestStatus::Unknown,
+            latency_ms: None,
+            speed_down_mbps: None,
+            speed_up_mbps: None,
+            traffic_up_total: 0,
+            traffic_down_total: 0,
+            sort_order: 0,
+            search_key: Arc::from("key"),
+            update_rev: 1,
+            measured_via_chain: false,
+        }
+    }
+
+    /// A WARP-group Primary stays resolvable after the user goes back to a subscription group. This
+    /// is the report, end to end: the row was loaded once, the catalogue moved on, and the map still
+    /// needs the address.
+    #[test]
+    fn an_endpoint_survives_the_group_it_was_loaded_from() {
+        let mut state = test_state();
+        let warp_group = GroupId::new();
+        let warp_node = ServerId::new();
+        state.install_catalog(
+            1,
+            vec![row(warp_node, warp_group, "198.51.100.9", 8443)],
+            ServerSort::Original,
+            None,
+        );
+        assert_eq!(
+            state.server_endpoint(warp_node),
+            Some(("198.51.100.9".to_owned(), 8443))
+        );
+
+        // The user switches to a subscription group: the catalogue no longer holds the WARP node...
+        let other = ServerId::new();
+        state.install_catalog(
+            2,
+            vec![row(other, GroupId::new(), "203.0.113.5", 443)],
+            ServerSort::Original,
+            None,
+        );
+        assert!(state.catalog.row(warp_node).is_none(), "the row is gone");
+        // ...and the map still resolves it, which is the whole point.
+        assert_eq!(
+            state.server_endpoint(warp_node),
+            Some(("198.51.100.9".to_owned(), 8443))
+        );
+    }
+
+    /// A server this session has never loaded is `unknown`, not fabricated. The cache is strictly an
+    /// improvement: it can only ever answer more than the catalogue did.
+    #[test]
+    fn a_server_never_loaded_is_still_unknown() {
+        let state = test_state();
+        assert_eq!(state.server_endpoint(ServerId::new()), None);
+    }
+
+    /// The live catalogue wins over the cache, so an edited address is not shadowed by a stale one.
+    #[test]
+    fn the_live_catalogue_wins_over_the_cache() {
+        let mut state = test_state();
+        let id = ServerId::new();
+        let group = GroupId::new();
+        state.install_catalog(
+            1,
+            vec![row(id, group, "198.51.100.9", 8443)],
+            ServerSort::Original,
+            None,
+        );
+        // The same row comes back with a new address, as an edit would produce.
+        state.install_catalog(
+            2,
+            vec![row(id, group, "203.0.113.77", 443)],
+            ServerSort::Original,
+            None,
+        );
+        assert_eq!(
+            state.server_endpoint(id),
+            Some(("203.0.113.77".to_owned(), 443))
         );
     }
 }

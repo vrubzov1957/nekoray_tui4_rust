@@ -151,18 +151,19 @@ impl ChainFooter {
 
     /// The line the footer shows, or `None` for the ordinary footer (`§7.3` row 1).
     ///
-    /// **A label, not a sentence** — the maintainer asked for it by name. `ADR-0037` still holds: the
-    /// label names the state in words, so the red the footer is painted in while chain is on is never
-    /// the only signal.
+    /// **A label, not a sentence** — the maintainer asked for it by name. The words carry no brackets
+    /// any more either: the renderer paints the label as an inverted chip (blue behind, dark text), and
+    /// a chip that also had brackets would be two ways of saying "this is a badge". `ADR-0037` still
+    /// holds — the label names the state in words, so the colour is never the only signal.
     ///
     /// This is a recorded deviation from §7.3's three sentences, in `ADR-0139`.
     #[must_use]
     pub fn text(&self) -> Option<String> {
         match self {
             Self::Off => None,
-            Self::Pending => Some("[CHAIN PENDING]".to_owned()),
-            Self::Ready => Some("[CHAIN READY]".to_owned()),
-            Self::Active { chains } => Some(format!("[CHAIN ACTIVE ({chains})]")),
+            Self::Pending => Some("CHAIN PENDING".to_owned()),
+            Self::Ready => Some("CHAIN READY".to_owned()),
+            Self::Active { chains } => Some(format!("CHAIN ACTIVE ({chains})")),
         }
     }
 
@@ -277,7 +278,11 @@ impl ChainMap {
                     || "unknown".to_owned(),
                     |(host, port)| format!("{host}:{port}"),
                 );
-                format!("{primary} → {hop} → destination")
+                // The path starts at `You`, because that is what makes it a *path* rather than a list
+                // of servers: the first hop is the machine the user is sitting at, and the arrows then
+                // read as the route the traffic takes. Without it the leftmost endpoint looks like
+                // where the traffic begins, which is the one thing a chain's map must not imply.
+                format!("You → {primary} → {hop} → destination")
             })
             .collect();
         Some(Self {
@@ -680,7 +685,7 @@ mod tests {
     fn a_plan_is_pending() {
         let state = ChainFooter::of(&snapshot(intent_only(), None));
         assert_eq!(state, ChainFooter::Pending);
-        assert_eq!(state.text().as_deref(), Some("[CHAIN PENDING]"));
+        assert_eq!(state.text().as_deref(), Some("CHAIN PENDING"));
         assert!(state.is_on(), "the intent is what paints the footer");
         assert!(!state.is_running(), "a plan is not a running chain");
     }
@@ -694,7 +699,7 @@ mod tests {
         let planned = snapshot(intent_only(), Some(plan(Some(primary))));
         let state = ChainFooter::of(&planned);
         assert_eq!(state, ChainFooter::Pending);
-        assert_eq!(state.text().as_deref(), Some("[CHAIN PENDING]"));
+        assert_eq!(state.text().as_deref(), Some("CHAIN PENDING"));
     }
 
     /// Applied with **no** member: `chain-in` is up and nothing is going through it. Its own state,
@@ -703,7 +708,7 @@ mod tests {
     fn an_applied_chain_with_no_member_is_ready() {
         let state = ChainFooter::of(&snapshot(applied(ServerId::new(), Vec::new()), None));
         assert_eq!(state, ChainFooter::Ready);
-        assert_eq!(state.text().as_deref(), Some("[CHAIN READY]"));
+        assert_eq!(state.text().as_deref(), Some("CHAIN READY"));
         assert!(!state.is_running());
     }
 
@@ -717,14 +722,14 @@ mod tests {
             Some(plan(Some(primary))),
         ));
         assert_eq!(one, ChainFooter::Active { chains: 1 });
-        assert_eq!(one.text().as_deref(), Some("[CHAIN ACTIVE (1)]"));
+        assert_eq!(one.text().as_deref(), Some("CHAIN ACTIVE (1)"));
         assert!(one.is_running());
 
         let two = ChainFooter::of(&snapshot(
             applied(primary, vec![ServerId::new(), ServerId::new()]),
             Some(plan(Some(primary))),
         ));
-        assert_eq!(two.text().as_deref(), Some("[CHAIN ACTIVE (2)]"));
+        assert_eq!(two.text().as_deref(), Some("CHAIN ACTIVE (2)"));
     }
 
     /// The four labels are four different strings. A state the interface shows as a label has to be
@@ -745,9 +750,9 @@ mod tests {
             labels,
             vec![
                 None,
-                Some("[CHAIN PENDING]".to_owned()),
-                Some("[CHAIN READY]".to_owned()),
-                Some("[CHAIN ACTIVE (1)]".to_owned()),
+                Some("CHAIN PENDING".to_owned()),
+                Some("CHAIN READY".to_owned()),
+                Some("CHAIN ACTIVE (1)".to_owned()),
             ]
         );
     }
@@ -822,8 +827,8 @@ mod tests {
         assert_eq!(
             map.routes,
             vec![
-                "203.0.113.10:443 → 198.51.100.7:8443 → destination",
-                "203.0.113.10:443 → 192.0.2.44:443 → destination"
+                "You → 203.0.113.10:443 → 198.51.100.7:8443 → destination",
+                "You → 203.0.113.10:443 → 192.0.2.44:443 → destination"
             ]
         );
         assert_eq!(
@@ -847,7 +852,7 @@ mod tests {
         .expect("an applied chain is a map");
         assert_eq!(
             map.routes,
-            vec!["unknown → unknown → destination".to_owned()]
+            vec!["You → unknown → unknown → destination".to_owned()]
         );
     }
 

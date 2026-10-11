@@ -10,6 +10,11 @@ runbook, and no chain code was changed on the strength of a hypothesis.
 Base: `HEAD` = `cf74af0` (iteration 49 merged through PR #1; tree clean).
 Environment: macOS arm64, Rust 1.99.0.
 
+> **§10 is a late section, added after this report was first written.** The maintainer reviewed the
+> running mode and sent four refinements, one of which turned out to be a defect this iteration had
+> **only half fixed** — the `m` window's freeze. §10 records them, with its own files and checks tables;
+> the tables above are left as they were measured.
+
 ---
 
 ## 1. The audit the task asked for
@@ -379,3 +384,158 @@ two-platform smoke.
 
 Items 2–3 are what stand between this tree and 0.2.0, and neither can be done from here. Everything the
 handbook asks a keyboard and a macOS machine to do is now done.
+
+---
+
+## 10. Late section — four refinements from the maintainer, and a freeze this iteration had only half fixed
+
+Added after the maintainer reviewed the running mode. One of the four is a **defect this iteration
+reported as fixed and had not fixed**, and it is the reason this section exists rather than a quiet
+edit: §2.3 bounded the `m` window's container probe and removed its per-frame syscall, and the freeze
+**remained, every time the window was opened**. The cause was a third read that §2.3 did not look at.
+
+### 10.1 The freeze was `runtime_flows`, awaited every second
+
+`AppService::runtime_flows` queries up to **three** sing-box clash controllers — TUN, Primary, Aux — each
+under a **1.2 s** budget. The window awaited it:
+
+* when it opened,
+* again on its **one-second tick**, and
+* again on `r`.
+
+So a single unresponsive slot is a second of frozen interface per refresh, and two are two and a half. The
+duration is set by the **timeouts**, not by the data — which is why the maintainer's observation ("there
+is only one chain and ten connections") was the right observation and the wrong suspect. §2.3's bounded
+exit probe made the *other* blocking read finite and left this one untouched.
+
+The fix is the rule the codebase already states twice — `PendingZapret`'s "opening the view must not wait
+for a read", and `request_router_check`'s slot for exactly this shape. The window now **awaits nothing**:
+both reads are issued through `PendingWork` and land on the state.
+
+* `PendingFlows` is a new slot; its answer lands in `UiState::live_flows`.
+* The exit probe reuses the existing router-check slot.
+* `ModalState::Connections` keeps only its `error`; the flows moved to the state, because the read is
+  issued off the render thread and must land somewhere that outlives a window the user can close and
+  reopen while it is in flight.
+* `live_flows` is an `Option`: `None` renders as `reading…` and `Some(vec![])` as `(none)`, which is the
+  difference between "we have not looked" and "there are none" — the same distinction `zapret_exits`
+  already makes for the same reason.
+* The reads are also made **asynchronous at the source of the keystroke**: `r` is the key a user presses
+  *because* something looks stale, and it must not be the one that freezes.
+
+### 10.2 The footer's signal is blue and inverted, not red
+
+§2.4 painted the hints and the label `RED` on a plain surface. The maintainer asked for **blue**, and for
+the **inverted** shape — a solid blue block with the dark base colour for the text, which is what an
+active zapret key already looks like. The square brackets are gone with it: the chip is what says
+"badge", and `[…]` on top of it would be two ways of saying the same thing.
+
+The test asserts the `BLUE` **background** rather than a blue foreground, and that is deliberate: the
+ordinary footer's key hints already print blue glyphs on `SURFACE`, so a foreground check could not tell
+the two footers apart.
+
+### 10.3 The chain map starts at `You`, and resolves a Primary from another group
+
+Two changes to `ChainMap`, one of them a defect:
+
+* The route reads `You → host:port → host:port → destination`. Without the first hop the leftmost
+  endpoint looks like where the traffic *begins*, which is the one thing a chain's map must not imply.
+* **The reported `unknown`.** A chain whose Primary is a WARP node showed `unknown` while the user was
+  looking at a subscription group. The cause is structural, not a lookup bug: `UiCatalog` holds **one
+  group's** rows and a WARP node lives in a group of its own (`ADR-0112`), so the Primary had no row to
+  resolve. `UiState::seen_endpoints` is now the session's memory of every row it has loaded — filled
+  through `UiState::install_catalog`, consulted after the live catalogue — so a Primary whose group was
+  ever on screen resolves. A server never loaded this session still reads `unknown`, which is the
+  previous answer, so the cache can only ever answer more and never fabricates one.
+
+### 10.4 Files, this section only
+
+| File | Change |
+|---|---|
+| `crates/neko-tui/src/state.rs` | `UiState::{live_flows, seen_endpoints}`; `install_catalog`, `remember_endpoints`, `server_endpoint`; `ModalState::Connections` loses `flows`; 3 tests. |
+| `crates/neko-tui/src/app.rs` | `PendingFlows` + the `flows` slot; `request_flows` / `apply_pending_flows`; the open path, the one-second tick and `r` all issue instead of awaiting; `read_exits_for_the_window` deleted in favour of `request_router_check`; four catalogue installs routed through `install_catalog`. |
+| `crates/neko-tui/src/modal/mod.rs` | the flow list read from `state.live_flows` with `reading…`/`(none)`; the map's lookup through `state.server_endpoint`; 2 tests. |
+| `crates/neko-tui/src/chain_view.rs` | the labels lose their brackets; the route gains `You →`; test expectations. |
+| `crates/neko-tui/src/render.rs` | `BLUE` inverted chips instead of `RED`; the label padded as a chip; the footer tests assert the block. |
+| `docs/adr/ADR-0139-*.md` | decisions 3, 5 and 6 revised; the revision recorded in the status line. |
+| `CHANGELOG.md` | the bullets rewritten to the shipped behaviour. |
+
+### 10.5 Checks, re-run after this section
+
+| Command | Result | Note |
+|---|---|---|
+| `cargo fmt --all` then `--check` | **passed** | applied, then clean. |
+| `cargo check --workspace --all-targets --all-features --locked` | **passed**, warning-free | |
+| `cargo test --workspace --locked --no-fail-fast` | **1298 passed, 6 failed, 6 ignored** | the same environmental 6 (`4 × neko-platform` + `2 × neko-runtime::warp::engine`). §2's figure was 1293, so this section adds **5** tests. |
+| `python3 scripts/verify-static.py` | **194 passed, 0 failed, 1 warned** | unchanged; the warning is the in-tree hygiene notice. |
+| clippy, by **attribution** | **0 findings on the lines this iteration added** | 387 tree-wide, none on an added line. |
+| `cargo test -p neko-tui --lib` | **225 passed** | §2 measured 220. |
+
+### 10.6 What this changes about §2's claims
+
+Two of §2's statements are now **superseded**, and the report says so rather than leaving them to be
+discovered:
+
+* **§2.3's "the `m` window no longer freezes" was wrong.** It bounded one of the two blocking reads and
+  removed a per-frame syscall; the window still froze, on a read §2.3 never examined. The claim holds now
+  for a different reason — the window awaits nothing at all.
+* **§2.4's "the hints and the chain label are red" is superseded** by §10.2's blue inverted chips.
+
+Nothing else in §2 changed, and the readiness figures in §9 stand: this section fixed a defect and
+followed a styling request, and neither moves a step of the handbook's bootstrap sequence.
+
+### 10.7 A second follow-up pass — the `m` window's presentation
+
+Three items, all about the same window, from a screenshot of it on the maintainer's machine
+(`m_modal.png`).
+
+**`(no exits)` was noise, and it is gone.** The window printed it whenever the container router answered
+and this product had started no exits — which on a machine that does not use zapret at all is a claim
+about a subsystem nobody asked about, wedged between two sections that do have content. The three-state
+distinction the code already documented (not read / read and empty / read with rows) survives; only the
+middle state stops speaking. `(exits not read — open this window again)` is kept, because that one is a
+fact the window owes the user.
+
+**The window reads as sections instead of a wall.** One level of indentation under each heading
+(`modal::indent`) and a blank line between sections (`modal::section`) — the whole of the treatment,
+because a table or a box per section would be more chrome than this window can carry. Two things follow
+from the same reading:
+
+* the `Chain map:` heading is gone: the map's own first line (`Chain: active`, `Chain: waiting for a
+  primary`) already is one, and a heading over a heading spends a third of the window's height saying the
+  same thing twice;
+* a flow's `rule` is shown only when it is **not** `final`. `final` is the default outbound — the rule
+  every connection that matched nothing more specific takes — so printing it on nearly every row spent
+  the widest part of the line on the one value the reader already assumes, and it is what pushed these
+  rows past the modal's width and into a wrap. A **named** rule is kept: that is the interesting case.
+
+**The body scrolls, and the hint is pinned.** The flow list is unbounded and the modal is not, so the rows
+past the bottom edge could not be read at all. `↑`/`↓` (and `k`/`j`), `PgUp`/`PgDn`, `Home`/`End` move
+`ModalState::Connections::scroll`; the body is a `Paragraph::scroll` and the hint is a separate pinned
+line, the shape `ModalState::GroupManager` already uses — folding the hint into the scrolling paragraph
+let it ride the rows off the bottom edge, which is a regression that modal had already fixed.
+
+The offset is clamped **in the render and written back there**, which is why `modal::render` now takes
+`&mut UiState`. The render is the only place that knows the view height, and clamping for display alone
+would leave the stored value beyond the end and make the first several `↑` presses look dead after the
+list shrank. `End` stores `u16::MAX` and lets that same clamp land it on the last page, so the key
+handler needs to know nothing about geometry. This is the same shape as `rows_formatted_this_frame`: a
+measurement only the draw can make, recorded for the code that has to act on it.
+
+**Cyclic scrolling was rejected.** The request's phrasing allowed it; clamping is what every pager in this
+interface already does, and a list that silently jumped from the last row to the first would be a second
+navigation idiom inside one window.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | **passed** |
+| `cargo check --workspace --all-targets --all-features --locked` | **passed**, warning-free |
+| `cargo test --workspace --locked --no-fail-fast` | **1300 passed, 6 failed, 6 ignored** — the same environmental six; §10.5 measured 1298, so this pass adds **2** |
+| `cargo test -p neko-tui --lib` | **227 passed** — §10.5 measured 225 |
+| `python3 scripts/verify-static.py` | **194 passed, 0 failed, 1 warned** — unchanged |
+| clippy, by **attribution** | **0 findings on the lines this iteration added** |
+
+Three tests were added for the three items: an empty exit list is silent while an unread one is not; a
+long flow list scrolls, the clamp lands on the last page, and the hint stays pinned at both ends; and the
+chain map's route assertion was repointed at the heading-less block. A fourth (`an_unread_flow_list_says_so`)
+already existed from §10.1.

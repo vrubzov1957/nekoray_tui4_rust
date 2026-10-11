@@ -72,7 +72,15 @@ pub(crate) fn group_manager_rows(state: &UiState, index: usize) -> Vec<String> {
     rows
 }
 
-pub fn render(frame: &mut Frame, state: &UiState) {
+/// Draw the modal, if one is open.
+///
+/// Takes `&mut UiState` for exactly one reason, and it is worth stating because every other arm
+/// ignores it: the `m` window's scroll offset is **clamped here and written back**. The render is the
+/// only place that knows how tall the view is, and the alternative — clamping only for display while
+/// the stored value stays beyond the end — would make the first several `↑` presses look dead after the
+/// flow list shrank. This is the same shape as `rows_formatted_this_frame`: a measurement only the draw
+/// can make, recorded for the code that has to act on it.
+pub fn render(frame: &mut Frame, state: &mut UiState) {
     let Some(modal) = &state.modal else {
         return;
     };
@@ -87,6 +95,9 @@ pub fn render(frame: &mut Frame, state: &UiState) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme::BLUE))
         .style(Style::default().bg(theme::MANTLE).fg(theme::TEXT));
+    // Set by the one arm whose content scrolls; consumed after the match, once the borrow of
+    // `state.modal` this match holds has ended.
+    let mut clamped_scroll: Option<u16> = None;
     match modal {
         ModalState::Help => {
             let mut lines = Vec::new();
@@ -240,7 +251,7 @@ pub fn render(frame: &mut Frame, state: &UiState) {
                 if *enabled { "yes" } else { "no" }
             )).block(block.title(title)).wrap(Wrap { trim: false }), area);
         }
-        ModalState::Connections { flows, error } => {
+        ModalState::Connections { error, scroll } => {
             // The machine's own LAN address, shown once at the top and substituted into every
             // LAN-shared row below — **with the interface it was found on**. The address alone is not
             // auditable: `192.168.3.202` on `en0` is the LAN, the same address on a bridge would be a
@@ -291,50 +302,149 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             // rows. Collapsing the first into the second would have this window claim "no exits" on
             // a machine whose container daemon is simply stopped — which is the one reading a user
             // would act on by rebuilding something that was never broken.
-            let exit_block = match (&exits, state.zapret_exits.as_ref().and_then(|status| status.guidance.as_deref())) {
-                (Some(rows), _) if !rows.is_empty() => format!(
-                    "\n{rows}{}",
-                    match capture_reason {
+            //
+            // The **empty** state is now silent, and the maintainer's screenshot is the argument: on a
+            // machine that does not use zapret at all, `(no exits)` is a claim about a subsystem nobody
+            // asked about, wedged between two sections that do have content. "Nothing to show" needs no
+            // announcement; "nothing was *read*" does, and that is a different branch.
+            let exit_block = match (
+                &exits,
+                state
+                    .zapret_exits
+                    .as_ref()
+                    .and_then(|status| status.guidance.as_deref()),
+            ) {
+                (Some(rows), _) if !rows.is_empty() => {
+                    let capture = match capture_reason {
                         Some(reason) => format!(
                             "\nthe TUN captures these exits ({reason}): the desync stops at the tunnel, so what leaves is the connection's traffic"
                         ),
                         None => String::new(),
-                    }
-                ),
-                (Some(_), Some(guidance)) => format!("\n(no exits) {guidance}"),
-                (Some(_), None) => "\n(no exits)".to_owned(),
-                (None, _) => "\n(exits not read — open this window again)".to_owned(),
+                    };
+                    section(&format!("{rows}{capture}"))
+                }
+                (Some(_), Some(guidance)) => section(guidance),
+                (Some(_), None) => String::new(),
+                (None, _) => section("(exits not read — open this window again)"),
             };
             // What the probe has to say about itself, which is the part the rows cannot express.
-            let router_note = router_note(state);
-            let exit_block = format!("{exit_block}{router_note}");
+            let router_block = match router_note(state) {
+                note if note.is_empty() => String::new(),
+                note => format!("\n{}", indent(note.trim_start_matches('\n'))),
+            };
+            let exit_block = format!("{exit_block}{router_block}");
             // The chain map (`§7.4`), when there is a chain. Built from the snapshot's own
             // `ChainSnapshot.members` rather than from the live flow list below it: the map describes
             // the **plan**, so a member whose sockets happen to be idle right now is still a member,
             // and one that is configured but not yet dialled must not vanish from its own map. Each
             // hop is named by its **endpoint** — `host:port` — rather than by its name, because a chain
             // is a path and two hops a subscription gave the same name would be indistinguishable.
+            //
+            // The lookup is `UiState::server_endpoint`, not `catalog.row`: the catalogue holds the
+            // **current group's** rows, and a WARP node lives in a group of its own (`ADR-0112`), so a
+            // chain whose Primary is a WARP node printed `unknown` while the user was looking at a
+            // subscription group. `server_endpoint` falls back to what this session has already seen.
+            //
+            // No `Chain map:` heading of its own: the map's first line already is one (`Chain: active`,
+            // `Chain: waiting for a primary`), and a heading above a heading is a third of the window's
+            // vertical budget spent saying the same thing twice.
             let chain_block = crate::chain_view::ChainMap::of(&state.runtime, &|id| {
-                state
-                    .catalog
-                    .row(id)
-                    .map(|row| (row.address.to_string(), row.port))
+                state.server_endpoint(id)
             })
-            .map_or(String::new(), |map| {
-                format!("\nChain map:\n{}\n", map.lines().join("\n"))
-            });
-            let live = flows.iter().take(80).map(|flow| {
-                let target = flow.host.as_deref().or(flow.destination.as_deref()).unwrap_or("-");
-                let process = flow.process.as_deref().map_or(String::new(), |value| format!(" · {value}"));
-                let rule = flow.rule.as_deref().map_or(String::new(), |value| format!(" · rule={value}"));
-                format!("{:?} {:<4} {} -> {} · ↑{} ↓{}{}{}", flow.slot, flow.network.as_deref().unwrap_or("-"), flow.source.as_deref().unwrap_or("-"), target, flow.upload, flow.download, process, rule)
-            }).collect::<Vec<_>>().join("\n");
-            let error_line = error.as_deref().map_or(String::new(), |value| format!("\nController: {value}\n"));
+            .map_or(String::new(), |map| section(&map.lines().join("\n")));
+            // The flows are read from the **state**, not from the modal. The read is issued off the
+            // render thread and lands in `UiState::live_flows` (`app::apply_pending_flows`), so the
+            // value has to outlive a window that can be closed and reopened while a read is still in
+            // flight — and a field on the modal would either lose that answer or need a second copy.
+            //
+            // `None` is "we have not looked", said out loud rather than rendered as `(none)`: with a
+            // slow clash controller the difference is a second, and a window that printed `(none)`
+            // during it would be claiming there are no flows out of a read it had not got.
+            let live = match &state.live_flows {
+                None => "reading…".to_owned(),
+                Some(flows) if flows.is_empty() => "(none)".to_owned(),
+                Some(flows) => flows
+                    .iter()
+                    .take(80)
+                    .map(|flow| {
+                        let target = flow
+                            .host
+                            .as_deref()
+                            .or(flow.destination.as_deref())
+                            .unwrap_or("-");
+                        let process = flow
+                            .process
+                            .as_deref()
+                            .map_or(String::new(), |value| format!(" · {value}"));
+                        // The **rule** is shown only when it says something. `final` is the default
+                        // outbound — the rule every connection that matched nothing more specific
+                        // takes — so printing it on almost every row spends the widest part of the line
+                        // on the one value the reader already assumes, and it is what pushed these rows
+                        // past the modal's width and into a wrap. A named rule is kept: that is the
+                        // interesting case, and the one a user opens this window to see.
+                        let rule = match flow.rule.as_deref() {
+                            None | Some("final") => String::new(),
+                            Some(value) => format!(" · rule={value}"),
+                        };
+                        format!(
+                            "{:?} {:<4}{} -> {} · ↑{} ↓{}{}{}",
+                            flow.slot,
+                            flow.network.as_deref().unwrap_or("-"),
+                            flow.source.as_deref().unwrap_or("-"),
+                            target,
+                            flow.upload,
+                            flow.download,
+                            process,
+                            rule
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            };
+            let error_block = error
+                .as_deref()
+                .map_or(String::new(), |value| section(&format!("Controller: {value}")));
+            // One paragraph, five sections, one level of indentation under each heading. The whole of
+            // the treatment is a blank line and two spaces: enough for the eye to see where a section
+            // starts and which rows belong to it, little enough to keep the flow list's columns where
+            // they were. A table, a box per section or a nested list would all be more chrome than a
+            // window that exists to answer "what is going through the machine right now" can carry.
             let body = format!(
-                "{lan_line}\n\nRuntime slots / AUX channels:\n{}{}{}\n{}\nLive sing-box flows (refresh 1s):\n{}\n\nr refresh · Esc close",
-                if slots.is_empty() { "(none)" } else { &slots }, exit_block, chain_block, error_line, if live.is_empty() { "(none)" } else { &live }
+                "{lan_line}\n\nRuntime slots / AUX channels:\n{}{exit_block}{chain_block}{error_block}\n\nLive sing-box flows (refresh 1s):\n{}",
+                indent(if slots.is_empty() { "(none)" } else { &slots }),
+                indent(&live),
             );
-            frame.render_widget(Paragraph::new(body).block(block.title(" Active connections / live flows ")).wrap(Wrap { trim: false }), area);
+            // The hint is **pinned**, not part of the scrolling body: folding it in let it ride the
+            // rows off the bottom edge, which is the regression `ModalState::GroupManager` already
+            // fixed one modal over. `↑↓` is what makes a long flow list reachable at all — the
+            // maintainer's report was that a list taller than the window could not be read.
+            let hint = "\n r refresh · ↑↓ scroll · Esc close";
+            let inner = area.inner(Margin {
+                horizontal: 1,
+                vertical: 1,
+            });
+            if inner.width == 0 || inner.height == 0 {
+                return;
+            }
+            let footer_height = wrapped_line_count(hint, inner.width)
+                .min(inner.height.saturating_sub(1).max(1));
+            let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(footer_height)])
+                .split(inner);
+            let view = chunks[0];
+            // The offset is clamped **here** and written back after the match: the render is the only
+            // place that knows the view height, and a stored offset left beyond the end would make the
+            // first few `↑` presses look dead the moment the flow list shrank.
+            let total = wrapped_line_count(&body, view.width);
+            let offset = (*scroll).min(total.saturating_sub(view.height));
+            clamped_scroll = Some(offset);
+            frame.render_widget(block.title(" Active connections / live flows "), area);
+            frame.render_widget(
+                Paragraph::new(body)
+                    .wrap(Wrap { trim: false })
+                    .scroll((offset, 0)),
+                view,
+            );
+            frame.render_widget(Paragraph::new(hint).wrap(Wrap { trim: false }), chunks[1]);
         }
         ModalState::Info { body } => frame.render_widget(Paragraph::new(body.as_str()).block(block.title(" Runtime / backend info ")).wrap(Wrap { trim: false }), area),
         // The `a` modal (`ADR-0104`). The note at the top is the reason this modal exists rather than
@@ -539,6 +649,43 @@ pub fn render(frame: &mut Frame, state: &UiState) {
         ModalState::QuitRuntime => frame.render_widget(Paragraph::new("Embedded mode owns every running plane: the sing-box processes and, when it is live, the zapret raw tier.\n\nEnter / Ctrl+S  stop runtime and quit safely\nEsc             cancel\n\nLeaving runtime behind is intentionally unavailable without a successful daemon handoff.").block(block.title(" Runtime is active ")).wrap(Wrap { trim: false }), area),
         ModalState::Error { message } => frame.render_widget(Paragraph::new(message.as_str()).block(block.title(" Error ")).wrap(Wrap { trim: false }), area),
     }
+    // The one piece of state a draw is allowed to write back. `clamped_scroll` is `Some` only from the
+    // `m` arm, and the borrow of `state.modal` the match held has ended by here.
+    if let (Some(offset), Some(ModalState::Connections { scroll, .. })) =
+        (clamped_scroll, state.modal.as_mut())
+    {
+        *scroll = offset;
+    }
+}
+
+/// Indent every line of a block by two spaces, for the rows under a section heading.
+///
+/// The `m` window is one paragraph of five sections, and without a level for the rows the headings and
+/// their content read as a single wall — the maintainer's complaint about it. Two spaces is the whole of
+/// the treatment: enough for the eye to see the hierarchy, little enough that the flow list's columns do
+/// not move. Blank lines are left blank rather than turned into two spaces, so the separator between
+/// sections stays a separator.
+fn indent(block: &str) -> String {
+    block
+        .lines()
+        .map(|line| {
+            if line.is_empty() {
+                String::new()
+            } else {
+                format!("  {line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A block of rows under its heading: indented, and separated from the section above by a blank line.
+///
+/// Used for the sections that may be **absent** — the exits and the chain map — so that the separator
+/// travels with the content. A caller that emitted the blank line itself would leave a gap in the
+/// middle of the window whenever the section below it had nothing to say.
+fn section(block: &str) -> String {
+    format!("\n\n{}", indent(block))
 }
 
 /// Upper bound on the terminal rows `text` needs at `width`, counting explicit newlines.
@@ -1395,7 +1542,7 @@ mod chain_modal_render_tests {
         state.modal = Some(ModalState::Chain(prompt));
         let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).expect("a test terminal");
         terminal
-            .draw(|frame| render(frame, &state))
+            .draw(|frame| render(frame, &mut state))
             .expect("draw the modal");
         let buffer = terminal.backend().buffer();
         (0..HEIGHT)
@@ -1505,6 +1652,9 @@ mod chain_map_render_tests {
             ServerSort::Original,
             None,
         );
+        // Through the same funnel production uses, so the fixture also fills `seen_endpoints` — the
+        // cache a Primary from another group is resolved from.
+        state.remember_endpoints();
         state.runtime.applied.connections = vec![
             AppliedConnection {
                 server_id: primary,
@@ -1529,14 +1679,20 @@ mod chain_map_render_tests {
     }
 
     fn drawn(state: &UiState) -> String {
+        drawn_with_scroll(state, 0)
+    }
+
+    /// The window at a given scroll offset. Separate from [`drawn`] so a test can drive the offset the
+    /// arrows drive, and so the clamp can be asserted with `u16::MAX` — which is what `End` stores.
+    fn drawn_with_scroll(state: &UiState, scroll: u16) -> String {
         let mut state = state.clone();
         state.modal = Some(ModalState::Connections {
-            flows: Vec::new(),
             error: None,
+            scroll,
         });
         let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).expect("a test terminal");
         terminal
-            .draw(|frame| render(frame, &state))
+            .draw(|frame| render(frame, &mut state))
             .expect("draw the connections window");
         let buffer = terminal.backend().buffer();
         (0..HEIGHT)
@@ -1549,18 +1705,37 @@ mod chain_map_render_tests {
             .join("\n")
     }
 
+    /// A flow row, numbered so a test can tell where the window is looking.
+    fn flow(index: usize) -> neko_domain::RuntimeFlowSummary {
+        neko_domain::RuntimeFlowSummary {
+            id: format!("flow-{index}"),
+            slot: neko_domain::RuntimeSlot::Primary,
+            network: Some("tcp".to_owned()),
+            source: Some(format!("127.0.0.1:{}", 20_000 + index)),
+            destination: Some(format!("host{index}.example:443")),
+            host: Some(format!("host{index}.example")),
+            process: None,
+            inbound: None,
+            rule: None,
+            upload: 1,
+            download: 2,
+            chains: Vec::new(),
+        }
+    }
+
     /// An applied chain draws its routes and the address disclosure (`R-18`).
     ///
     /// Each hop is an **endpoint**, not a name: the maintainer asked for it, and the fixture's two
     /// rows deliberately have the same shape of name and different addresses, which is the case a
-    /// name-based map cannot render legibly.
+    /// name-based map cannot render legibly. The route starts at `You`, and there is no `Chain map:`
+    /// heading above the block — the map's own first line is already one, and a heading over a heading
+    /// spends a third of the window's height saying the same thing twice.
     #[test]
     fn an_applied_chain_draws_its_routes_and_the_disclosure() {
         let screen = drawn(&state_with_chain(None));
-        assert!(screen.contains("Chain map:"), "{screen}");
         assert!(screen.contains("Chain: active"), "{screen}");
         assert!(
-            screen.contains("203.0.113.10:443 → 198.51.100.7:8443 → destination"),
+            screen.contains("You → 203.0.113.10:443 → 198.51.100.7:8443 → destination"),
             "{screen}"
         );
         assert!(
@@ -1571,6 +1746,114 @@ mod chain_map_render_tests {
             screen.contains("The remote server sees the primary's IP, not yours."),
             "{screen}"
         );
+    }
+
+    /// A Primary in **another group** still resolves — the report this cache exists for.
+    ///
+    /// The map printed `unknown` for a WARP-group Primary while the user was looking at a subscription
+    /// group, because the catalogue holds one group's rows and a WARP node lives in its own
+    /// (`ADR-0112`). The fixture empties the catalogue and leaves the Primary only in the session's
+    /// `seen_endpoints`, which is exactly the state after a group switch.
+    #[test]
+    fn a_primary_from_another_group_is_resolved_rather_than_unknown() {
+        let mut state = state_with_chain(None);
+        let primary = state
+            .runtime
+            .chain
+            .primary
+            .expect("the fixture applies a chain");
+        let endpoint = state
+            .server_endpoint(primary)
+            .expect("the fixture's primary is known");
+        state.catalog = crate::state::UiCatalog::empty();
+        assert!(
+            state.catalog.row(primary).is_none(),
+            "the Primary is no longer in the current group"
+        );
+        assert_eq!(
+            state.server_endpoint(primary),
+            Some(endpoint),
+            "the session cache is what keeps the map honest"
+        );
+        let screen = drawn(&state);
+        assert!(
+            screen.contains("You → 203.0.113.10:443 → 198.51.100.7:8443 → destination"),
+            "{screen}"
+        );
+        assert!(
+            !screen.contains("unknown"),
+            "a Primary this session has seen is never `unknown`: {screen}"
+        );
+    }
+
+    /// An unread flow list says so, rather than claiming there are none.
+    ///
+    /// The read is issued off the render thread now, so the window draws before the answer exists. The
+    /// distinction is the whole reason `live_flows` is an `Option`: with a slow clash controller it is
+    /// a second, and `(none)` during it would be a claim the window has not earned (`ADR-0037`).
+    #[test]
+    fn an_unread_flow_list_says_so() {
+        let screen = drawn(&state_with_chain(None));
+        assert!(screen.contains("Live sing-box flows"), "{screen}");
+        assert!(screen.contains("reading…"), "{screen}");
+    }
+
+    /// An exit list that was read and is **empty** is not announced.
+    ///
+    /// This is the maintainer's first item, and the screenshot is the argument: `(no exits)` sat in the
+    /// middle of a window on a machine that does not use zapret at all — a claim about a subsystem
+    /// nobody asked about, between two sections that do have content. "Nothing to show" needs no
+    /// announcement; "nothing was read" does, and that branch is asserted beside it.
+    #[test]
+    fn an_empty_exit_list_is_silent_but_an_unread_one_is_not() {
+        let mut state = state_with_chain(None);
+        state.zapret_exits = Some(neko_control::ZapretExitStatus {
+            runtime: Some("docker".to_owned()),
+            daemon: true,
+            image: "ghcr.io/example/exit".to_owned(),
+            image_present: true,
+            exits: Vec::new(),
+            guidance: None,
+        });
+        let screen = drawn(&state);
+        assert!(
+            !screen.contains("(no exits)"),
+            "an empty list is not announced: {screen}"
+        );
+
+        // The `None` state — nothing has read the exits — still says so, because that one is a fact the
+        // window owes the user rather than noise.
+        let unread = drawn(&state_with_chain(None));
+        assert!(unread.contains("(exits not read"), "{unread}");
+    }
+
+    /// A list taller than the window is reachable, and the hint stays pinned while it moves.
+    ///
+    /// The maintainer's third item: the flow list is unbounded and the modal is not, so without an
+    /// offset the rows past the bottom edge could not be read at all. `u16::MAX` is what `End` stores,
+    /// so asserting it also pins the **clamp** — the offset has to land on the last page rather than
+    /// running off the end.
+    #[test]
+    fn a_long_flow_list_scrolls_and_keeps_its_hint() {
+        let mut state = state_with_chain(None);
+        state.live_flows = Some((0..80).map(flow).collect());
+        let hint = "r refresh · ↑↓ scroll · Esc close";
+
+        let top = drawn_with_scroll(&state, 0);
+        assert!(top.contains("host0.example"), "{top}");
+        assert!(
+            !top.contains("host79.example"),
+            "the tail is below the fold"
+        );
+        assert!(top.contains(hint), "the hint is pinned: {top}");
+
+        let bottom = drawn_with_scroll(&state, u16::MAX);
+        assert!(
+            bottom.contains("host79.example"),
+            "the clamp lands on the last page: {bottom}"
+        );
+        assert!(bottom.contains(hint), "the hint is pinned: {bottom}");
+        assert_ne!(top, bottom, "scrolling moved the window");
     }
 
     /// No chain, no map: the window must not show an empty box claiming a mode the user has not
@@ -1615,7 +1898,7 @@ mod chain_intercept_render_tests {
         state.modal = Some(ModalState::ChainIntercept(intercept));
         let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).expect("a test terminal");
         terminal
-            .draw(|frame| render(frame, &state))
+            .draw(|frame| render(frame, &mut state))
             .expect("draw the modal");
         let buffer = terminal.backend().buffer();
         (0..HEIGHT)

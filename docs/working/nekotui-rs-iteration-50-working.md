@@ -364,6 +364,8 @@ Legend: ☐ not started · ◐ in progress · ☑ done · ⊘ blocked (reason re
 | 7 | **F4c** — the header button's third state (purple) | ☑ | `ChainControl`; `ControlKind::Chain(ChainControl)`; 2 tests incl. the purple-equals-zapret-active assertion |
 | 8 | **F2** — the Reality-in-chain finding + the protocol survey | ☑ | `docs/architecture/chain-reality-in-chain-findings.md`; **not closed**, runbook recorded |
 | 9 | `ADR-0139`, `CHANGELOG`, the report, the archive | ☑ | `ADR-0139-one-applier-and-the-footer-s-three-states.md`; the `Unreleased — iteration 50` section; the report; `dist/nekotui-rs-iteration-50.tar.gz` (1517 entries, unpacked → **195/0/0 warn**) |
+| 10 | **Maintainer's follow-up pass** — blue inverted footer chips, no brackets, the `m` freeze really fixed, `You →` in the map, cross-group Primary resolution | ☑ | report §10; ADR-0139 decisions 3/5/6 revised; `neko-tui --lib` 220 → **225**; workspace **1298/6/6** |
+| 11 | **Maintainer's second follow-up** — `(no exits)` silence, sectioned layout, scrolling `m` window | ☑ | report §10.7; ADR-0139 decision 8; `neko-tui --lib` **227**; workspace **1300/6/6** |
 
 ### Journal
 
@@ -431,8 +433,49 @@ Legend: ☐ not started · ◐ in progress · ☑ done · ⊘ blocked (reason re
 
 ### If context is lost — the state in one paragraph
 
-All nine items are done. The only open question is **F2**, which is deliberately open and is documented
+All ten items are done. The only open question is **F2**, which is deliberately open and is documented
 in `docs/architecture/chain-reality-in-chain-findings.md`; the next action there is **H1**: measure a
 failing Reality node with the chain **off**. If it fails there too, the chain is innocent. Nothing else
 in this iteration is outstanding, and no item was left partially applied.
+
+* **Entry 9** — **the maintainer's follow-up pass, and one of our claims was wrong.** Four items:
+  1. **The `m` freeze was NOT fixed by entry 4** — it stayed, every time. The cause entry 4 missed is
+     `client.runtime_flows()` awaited on the render thread **on the window's one-second tick** (and on
+     open, and on `r`); it queries up to three clash controllers at 1.2 s each, so the freeze's length
+     is set by *timeouts*, not by the number of flows. Fixed by the same rule entry 4 half-applied:
+     **the window now awaits nothing.** New `PendingFlows` slot on `PendingWork`; the answer lands in
+     `UiState::live_flows`; the exit probe reuses the existing `request_router_check` slot;
+     `read_exits_for_the_window` deleted. `ModalState::Connections` keeps only `error` — the flows had
+     to leave the modal because a read issued off-thread must land somewhere that outlives a window
+     the user can close mid-read. `live_flows: Option<…>` renders `reading…` vs `(none)`, the same
+     "not looked" / "none" distinction `zapret_exits` makes.
+  2. **Footer colour: red → BLUE, and inverted.** The hints and the label are solid `BLUE` blocks with
+     `BASE` text (an active zapret key's shape), and the **brackets are gone** — the chip is the badge.
+     The test asserts the `BLUE` *background*, because the ordinary hints already print blue glyphs.
+  3. **`ChainMap` routes read `You → host:port → host:port → destination`.**
+  4. **`unknown` for a WARP-group Primary, fixed.** `UiCatalog` holds one group's rows and a WARP node
+     lives in its own group, so the Primary had no row to resolve. `UiState::seen_endpoints` is the
+     session's memory of every row loaded, filled through the new `UiState::install_catalog` (which
+     every catalogue install now goes through, so it cannot be forgotten) and consulted after the live
+     catalogue. Never-loaded servers still read `unknown` — strictly an improvement, never fabricated.
+  Gates after: `fmt` clean, `check --all-features` warning-free, workspace **1298/6/6**, `neko-tui
+  --lib` **225**, `verify-static.py` **194/0 + 1 warn**, clippy **0 on added lines**.
+
+* **Entry 10** — **the maintainer's second follow-up, from a screenshot of `m_modal.png`.** Three items,
+  all presentation, all in the same window:
+  1. **`(no exits)` is gone.** It printed whenever the router answered and no exits were started — on a
+     machine that does not use zapret at all, that is a claim about a subsystem nobody asked about. The
+     three states (not read / read-and-empty / read-with-rows) survive; only the middle one is silent.
+     `(exits not read — open this window again)` stays.
+  2. **Sections instead of a wall.** New `modal::indent` (two spaces) and `modal::section` (blank line +
+     indent). The redundant `Chain map:` heading went — the map's own `Chain: active` line is one. A
+     flow's `rule` is shown only when it is **not** `final`, because the default outbound is the value the
+     reader assumes and printing it wrapped every row.
+  3. **The body scrolls** (`↑↓`/`kj`/`PgUp`/`PgDn`/`Home`/`End`) with the hint **pinned** —
+     `GroupManager`'s shape. The offset is clamped **in the render and written back**, so `modal::render`
+     now takes `&mut UiState` (the `rows_formatted_this_frame` shape); `End` stores `u16::MAX` and lets
+     the clamp land it on the last page, so the key handler needs no geometry. **Cyclic scrolling was
+     rejected** — clamping is what every other pager here does.
+  Gates after: `fmt` clean, `check --all-features` warning-free, workspace **1300/6/6**, `neko-tui --lib`
+  **227**, `verify-static.py` **194/0 + 1 warn**, clippy **0 on added lines**.
 

@@ -17,25 +17,45 @@
   Iteration 49 had fixed the daemon's copy and written down the general reason; this fixes the second by
   removing it — the mapping is now `neko_domain::ServerSummary::apply_patch`, stated once, and both
   callers use it.
-- **The footer's chain line is `[CHAIN PENDING]` / `[CHAIN READY]` / `[CHAIN ACTIVE (n)]`**, replacing
+- **The footer's chain line is `CHAIN PENDING` / `CHAIN READY` / `CHAIN ACTIVE (n)`**, replacing
   §7.3's three sentences. The cut is now "carrying traffic" versus "not yet", which is the better one
   for a one-line label; the old cut's distinction between the two plan states stays where it was already
   drawn, the `m` map. The Primary's name leaves the footer for the same reason.
-- **The footer is no longer tinted, and its hints and label are red while the mode is on.** The
-  maintainer asked for the coloured band across the footer to go — it fights the text it has to stay
-  legible against — so the signal moved onto what the user actually reads. `theme::CHAIN_FOOTER_SURFACE`
-  is removed, not left unused.
+- **The footer is no longer tinted, and its hints and label are inverted blue chips while the mode is
+  on.** The maintainer asked for the coloured band across the footer to go — it fights the text it has to
+  stay legible against — and then for the signal to be blue rather than red, in the shape an active
+  zapret key already uses: a solid `BLUE` block with the dark base colour for the text. The square
+  brackets are gone too; the chip is what says "badge", and both would be two ways of saying it.
+  `theme::CHAIN_FOOTER_SURFACE` is removed, not left unused.
 - **The header's chain button turns purple when a chain is running** (`ControlKind::Chain` is three
   states now: off, armed blue, active purple), borrowing the active zapret tier's colour as asked. A
   plan waiting for a Primary is still lit blue, and the two lit states are asserted to differ.
-- **The `m` window's chain map prints `host:port` per hop** instead of node names — a chain is a path,
-  and two hops a subscription named the same are indistinguishable in a map that prints names. A hop the
-  catalogue does not hold prints `unknown` rather than being dropped.
-- **The `m` window no longer freezes.** Two things in its path did work the draw path must not do: the
-  LAN interface enumeration ran **once per frame**, and opening the window awaited the container
-  runtime's CLI **unbounded**. The interface is now sampled when the window opens and on `r` and cached
-  on the UI state; the exit probe is bounded by the budget `check_router` already used, and a read that
-  does not answer in time is one `RouterProbe::Silent` strike rather than a claim that there are none.
+- **The `m` window's chain map reads `You → host:port → host:port → destination`**, and a Primary in
+  **another group** resolves instead of printing `unknown`. The second half is the reported defect: the
+  catalogue holds one group's rows and a WARP node lives in a group of its own, so a WARP Primary had no
+  row to resolve while the user was looking at a subscription group. `UiState::seen_endpoints` is the
+  session's memory of every row it has loaded, consulted after the live catalogue. A hop the catalogue
+  does not hold still prints `unknown` rather than being dropped.
+- **The `m` window no longer freezes — and the first attempt at this did not fix it.** Three things in
+  its path did work the draw path must not do: the LAN interface enumeration ran **once per frame**;
+  opening the window awaited the container runtime's CLI **unbounded**; and — the one that survived the
+  first fix — it awaited `client.runtime_flows()` **every second while the window was up**. That read
+  queries up to three sing-box clash controllers with a 1.2 s budget each, so one unresponsive slot is a
+  second of frozen interface per refresh, with no relation to how many flows come back. All three are
+  gone: the interface is sampled on open and on `r`; the exit probe goes through the router-check slot
+  that already existed; the flow read goes through a new `PendingFlows` slot and lands in
+  `UiState::live_flows`. The window awaits **nothing**, and prints `reading…` for a list it has not got
+  rather than claiming there are none.
+- **The `m` window reads as sections, scrolls, and stops announcing an empty exit list.** An empty exit
+  list printed `(no exits)` — a claim about a subsystem nobody asked about, on a machine that does not use
+  zapret at all; the three-state distinction (not read / read and empty / read with rows) survives, and
+  only the middle state stopped speaking. Rows are now indented one level under each heading with a blank
+  line between sections, the redundant `Chain map:` heading is gone (the map's own first line already is
+  one), and a flow's `rule` is shown only when it is not `final` — the default outbound, which is what
+  pushed every row past the modal's width and into a wrap. The body scrolls with `↑`/`↓`, `PgUp`/`PgDn`
+  and `Home`/`End`, with the hint pinned at the bottom (`ModalState::GroupManager`'s shape). The offset is
+  clamped in the render and written back there, so `modal::render` takes `&mut UiState` — the same shape
+  as `rows_formatted_this_frame`.
 - **Reality AUX nodes failing through a chain: recorded, not guessed.**
   `docs/architecture/chain-reality-in-chain-findings.md` establishes that the message is sing-box's own
   client-side one, that the chain is byte-transparent and cannot corrupt the handshake, and that Xray's

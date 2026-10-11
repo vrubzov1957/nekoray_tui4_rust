@@ -135,6 +135,21 @@ struct ZapretReads {
     engine: Option<neko_domain::ZapretEngineSnapshot>,
 }
 
+/// A read of the live flow list for the `m` window, running on the Tokio runtime instead of the
+/// render thread.
+///
+/// The third instance of one rule, after [`PendingZapret`] and [`PendingRouter`]: **opening a view
+/// must not wait for a read**. Here the read is `AppService::runtime_flows`, which queries up to three
+/// sing-box clash controllers with a 1.2 s budget each, and it was awaited inline both when the window
+/// opened and again on its one-second tick. That is the reported freeze, and its size has nothing to
+/// do with how many flows there are — which is why "there is only one chain and ten connections" was
+/// the right observation and the wrong suspect.
+struct PendingFlows {
+    handle: tokio::task::JoinHandle<
+        Result<Vec<neko_domain::RuntimeFlowSummary>, neko_domain::PublicError>,
+    >,
+}
+
 /// A WARP transition — a variant sweep, or the create — running on the Tokio runtime instead of the
 /// render thread.
 ///
@@ -254,6 +269,8 @@ struct PendingWork {
     connect: Option<PendingConnect>,
     router: Option<PendingRouter>,
     zapret: Option<PendingZapret>,
+    /// The `m` window's flow read. Ungated like [`Self::connect`]: the `m` key exists on every build.
+    flows: Option<PendingFlows>,
     /// The WARP transition slot. Gated with the subsystem it drives (`ADR-0084`) — the field is an
     /// `Option`, so a default build's `Default` is the same `None` either way.
     #[cfg(feature = "warp")]
@@ -551,6 +568,15 @@ fn run_blocking(
             apply_pending_zapret(&mut state, rt.block_on(finished.handle));
             dirty = true;
         }
+        let flows_finished = pending
+            .flows
+            .as_ref()
+            .is_some_and(|flows| flows.handle.is_finished());
+        if flows_finished {
+            let finished = pending.flows.take().expect("checked finished above");
+            apply_pending_flows(&mut state, rt.block_on(finished.handle));
+            dirty = true;
+        }
         // The WARP slot, polled the same way and for the same reason — with the largest constant of
         // the five. `up` sweeps the attempt table under a 40-second budget, so this is the handle
         // whose being awaited inline was the reported freeze; it is also the reason a notice can now
@@ -640,25 +666,14 @@ fn run_blocking(
         if matches!(state.modal.as_ref(), Some(ModalState::Connections { .. }))
             && last_flow_refresh.elapsed() >= Duration::from_secs(1)
         {
-            match rt.block_on(client.runtime_flows()) {
-                Ok(flows) => {
-                    if let Some(ModalState::Connections {
-                        flows: current,
-                        error,
-                    }) = state.modal.as_mut()
-                    {
-                        *current = flows;
-                        *error = None;
-                    }
-                }
-                Err(err) => {
-                    if let Some(ModalState::Connections { error, .. }) = state.modal.as_mut() {
-                        *error = Some(err.message);
-                    }
-                }
-            }
+            // Issued, **not awaited**. This line used to be `rt.block_on(client.runtime_flows())` on
+            // the thread that draws the interface, once a second, and that is the freeze the
+            // maintainer reported: `runtime_flows` queries up to three sing-box clash controllers
+            // with a 1.2 s budget each, so one unresponsive slot is a second of frozen interface per
+            // refresh — with no relation to how few flows there are, which is exactly what the report
+            // said. The read now lands through `apply_pending_flows` and repaints then.
+            request_flows(&client, &rt, &mut pending);
             last_flow_refresh = Instant::now();
-            dirty = true;
         }
         if state.exit_requested {
             break;
@@ -1496,36 +1511,61 @@ fn request_router_check(
 ///
 /// The three failure shapes are folded into one message because they have one fix between them: start
 /// or install the container runtime, then run the ecosystem setup.
-/// The budget every container-runtime probe gets, wherever it is made.
 ///
-/// Module-level rather than a local of [`check_router`], because a second caller now needs the same
-/// number and the reason it is generous applies to both: a probe spawns the container runtime's CLI
-/// three or four times, and a busy daemon can take longer than a couple of seconds for the set. Two
-/// copies of this constant would drift the day one of them is tuned.
+/// The budget every container-runtime probe gets, wherever it is made — module-level rather than a
+/// local of this function, because the `m` window's own probe uses the same number and the reason it is
+/// generous applies to both: a probe spawns the container runtime's CLI three or four times, and a busy
+/// daemon can take longer than a couple of seconds for the set. Two copies of this constant would drift
+/// the day one of them is tuned.
 const ROUTER_CHECK_BUDGET: Duration = Duration::from_secs(5);
 
-/// Read the container exits for a caller that is **drawing**, not acting.
+/// Issue a read of the live flow list for the `m` window, **without waiting for it**.
 ///
-/// The `m` window needs the exit list to draw its AUX rows, and reading it spawns the container
-/// runtime's CLI. Opening the window used to await that with no bound at all, on the thread that draws
-/// the interface — which is the freeze the maintainer reported, "the window hangs for more than a
-/// second before it appears". The budget turns "however long the daemon takes" into "at most
-/// [`ROUTER_CHECK_BUDGET`]", and a read that did not answer in time is recorded as
-/// [`RouterProbe::Silent`] — one strike, exactly the reading [`check_router`] gives it — rather than
-/// being left to look like "there are no exits", which is a claim this window must never make out of a
-/// read it did not get.
+/// The window's own half of the rule [`request_router_check`] states: opening a view must not wait for
+/// a read. `AppService::runtime_flows` queries up to three sing-box clash controllers with a 1.2 s
+/// budget each, so awaiting it inline — which is what this replaces, both on open and on the window's
+/// one-second tick — is a frozen interface whose duration is set by the **timeouts** and not by how
+/// many flows come back. That is why "there is only one chain and ten connections" was the right
+/// observation and the wrong suspect.
 ///
-/// Deliberately **not** used by the zapret actions that also read the exits: those are explicit user
-/// work on a container, where waiting for the daemon is the operation rather than an obstacle to
-/// drawing.
-fn read_exits_for_the_window(client: &Client, rt: &tokio::runtime::Handle, state: &mut UiState) {
-    let probe = rt.block_on(async {
-        match tokio::time::timeout(ROUTER_CHECK_BUDGET, client.zapret_exits()).await {
-            Ok(Ok(status)) => crate::state::RouterProbe::Answered(status),
-            _ => crate::state::RouterProbe::Silent,
+/// A no-op while a read is already in flight, so a slow controller cannot queue a second read behind
+/// the first.
+fn request_flows(client: &Client, rt: &tokio::runtime::Handle, pending: &mut PendingWork) {
+    if pending.flows.is_some() {
+        return;
+    }
+    let client = client.clone();
+    let handle = rt.spawn(async move { client.runtime_flows().await });
+    pending.flows = Some(PendingFlows { handle });
+}
+
+/// Land a finished flow read on the state the window draws from.
+///
+/// The read is stored whether or not the window is open, so reopening it shows the last answer
+/// immediately instead of a blank list. A **join failure** is dropped rather than reported: a cancelled
+/// task and a read that never happened are the same thing to the window, which keeps saying
+/// `reading…` rather than inventing an empty list.
+fn apply_pending_flows(
+    state: &mut UiState,
+    joined: Result<
+        Result<Vec<neko_domain::RuntimeFlowSummary>, neko_domain::PublicError>,
+        tokio::task::JoinError,
+    >,
+) {
+    match joined {
+        Ok(Ok(flows)) => {
+            state.live_flows = Some(flows);
+            if let Some(ModalState::Connections { error, .. }) = state.modal.as_mut() {
+                *error = None;
+            }
         }
-    });
-    state.record_router_probe(probe);
+        Ok(Err(error)) => {
+            if let Some(ModalState::Connections { error: slot, .. }) = state.modal.as_mut() {
+                *slot = Some(error.message);
+            }
+        }
+        Err(_) => {}
+    }
 }
 
 async fn check_router(client: Client) -> RouterCheck {
@@ -2569,28 +2609,25 @@ fn perform_action(
             });
         }
         Action::Connections => {
-            // The exits are read here as well as the flows, because the window's AUX list is made of
-            // both and they come from two different places: the flows are sing-box's view of the
-            // runtime, the exits are containers this product started. A failure to read the exits is
-            // not a failure to open the window — the flows are still worth showing — and it is now
-            // also not a claim about the machine: the read is recorded as a probe, so an unanswered
-            // one leaves the last corroborated list in place instead of blanking it.
+            // The window opens on this keystroke and nothing is awaited to open it. Both of its data
+            // sources are **issued** and land later: the exits are containers this product started
+            // (read by spawning the container runtime's CLI), the flows are sing-box's view (read by
+            // querying up to three clash controllers). Awaiting either inline is what made the window
+            // freeze before it appeared, and again on its one-second tick — the same rule the `Zapret`
+            // view and the router check already obey.
             //
-            // Bounded, and the LAN interface is sampled here too: both are things the window needs and
-            // neither belongs in the draw path. The probe spawns the container runtime's CLI, so an
-            // unbounded read is a window that hangs before it appears; the interface enumeration is a
-            // syscall, and running it per frame was pure waste.
-            read_exits_for_the_window(client, rt, state);
+            // The LAN interface is sampled here because it is a syscall the draw path must not make:
+            // it used to run once per frame while the window was up.
+            //
+            // An exit read that does not answer is recorded as a probe, not as an empty list, so the
+            // last corroborated rows stay on screen rather than the window claiming there are none.
+            request_router_check(client, rt, pending, false);
+            request_flows(client, rt, pending);
             state.lan_interface = neko_platform::net::lan_interface();
-            match rt.block_on(client.runtime_flows()) {
-                Ok(flows) => state.modal = Some(ModalState::Connections { flows, error: None }),
-                Err(err) => {
-                    state.modal = Some(ModalState::Connections {
-                        flows: Vec::new(),
-                        error: Some(err.message),
-                    });
-                }
-            }
+            state.modal = Some(ModalState::Connections {
+                error: None,
+                scroll: 0,
+            });
         }
         Action::Info => {
             let info = rt.block_on(client.info())?;
@@ -3183,9 +3220,7 @@ fn switch_group_index(
     state.status.current_group_id = Some(id);
     state.status.current_group_revision = Some(c.revision);
     state.status.current_group_server_count = u32::try_from(c.total).unwrap_or(u32::MAX);
-    state.cursor_id = state
-        .catalog
-        .replace(c.revision, c.rows, state.sort, state.cursor_id);
+    state.cursor_id = state.install_catalog(c.revision, c.rows, state.sort, state.cursor_id);
     state.viewport_start = 0;
     Ok(())
 }
@@ -3198,9 +3233,7 @@ fn reload_current(
         let c = rt.block_on(client.catalog(group))?;
         state.status.current_group_revision = Some(c.revision);
         state.status.current_group_server_count = u32::try_from(c.total).unwrap_or(u32::MAX);
-        state.cursor_id = state
-            .catalog
-            .replace(c.revision, c.rows, state.sort, state.cursor_id);
+        state.cursor_id = state.install_catalog(c.revision, c.rows, state.sort, state.cursor_id);
     }
     state.set_groups(rt.block_on(client.groups())?);
     Ok(())
@@ -3231,9 +3264,7 @@ fn refresh_group_context(
         let c = rt.block_on(client.catalog(group_id))?;
         state.status.current_group_revision = Some(c.revision);
         state.status.current_group_server_count = u32::try_from(c.total).unwrap_or(u32::MAX);
-        state.cursor_id = state
-            .catalog
-            .replace(c.revision, c.rows, state.sort, state.cursor_id);
+        state.cursor_id = state.install_catalog(c.revision, c.rows, state.sort, state.cursor_id);
         state.viewport_start = 0;
     }
     Ok(())
@@ -4273,21 +4304,34 @@ fn handle_modal_key(
             }
             state.modal = Some(modal);
         }
-        ModalState::Connections { flows, error } => {
-            if key.code == KeyCode::Char('r') {
-                // `r` refreshes every half of what the window shows, for the same reason opening it
-                // reads them all: a refresh that updated the flows and left the exit list or the LAN
-                // address alone would be a stale half inside a screen the user just asked to be made
-                // current. The exit read is bounded here for the same reason it is bounded on open.
-                read_exits_for_the_window(client, rt, state);
-                state.lan_interface = neko_platform::net::lan_interface();
-                match rt.block_on(client.runtime_flows()) {
-                    Ok(updated) => {
-                        *flows = updated;
-                        *error = None;
-                    }
-                    Err(err) => *error = Some(err.message),
+        ModalState::Connections { scroll, .. } => {
+            match key.code {
+                KeyCode::Char('r') => {
+                    // `r` refreshes every half of what the window shows, for the same reason opening it
+                    // reads them all: a refresh that updated the flows and left the exit list or the LAN
+                    // address alone would be a stale half inside a screen the user just asked to be made
+                    // current. Both reads are **issued**, never awaited — this is the keystroke the user
+                    // presses *because* something looks stale, and it must not be the one that freezes.
+                    request_router_check(client, rt, pending, false);
+                    request_flows(client, rt, pending);
+                    state.lan_interface = neko_platform::net::lan_interface();
                 }
+                // The flow list is unbounded and the window is not, so the arrows are what make the
+                // rows past the bottom edge reachable at all — the maintainer's report. `PgUp`/`PgDn`
+                // and `Home`/`End` come along because a screenful is the natural unit for a list this
+                // shape, and because they cost one match arm each.
+                //
+                // `End` stores a sentinel rather than a computed maximum: the render clamps the offset
+                // and writes it back every frame (`modal::render`), so a value that is too large lands
+                // on the last page on its own. Nothing here needs to know how tall the view is, which
+                // is the point — the key handler has no frame to measure.
+                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                KeyCode::PageDown => *scroll = scroll.saturating_add(10),
+                KeyCode::Home => *scroll = 0,
+                KeyCode::End => *scroll = u16::MAX,
+                _ => {}
             }
             state.modal = Some(modal);
         }
@@ -4659,9 +4703,7 @@ fn apply_backend_event(
                 && let Ok(c) = rt.block_on(client.catalog(group_id))
             {
                 state.cursor_id =
-                    state
-                        .catalog
-                        .replace(c.revision, c.rows, state.sort, state.cursor_id);
+                    state.install_catalog(c.revision, c.rows, state.sort, state.cursor_id);
                 state.status.current_group_revision = Some(c.revision);
                 state.status.current_group_server_count =
                     u32::try_from(c.total).unwrap_or(u32::MAX);

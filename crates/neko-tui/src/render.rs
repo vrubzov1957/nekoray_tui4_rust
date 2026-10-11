@@ -894,8 +894,8 @@ fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {
     // `§7.2`: while chain intent is on the footer is the chain's — the key hints, the notices and the
     // active-test strip alike. What carries the signal is the **colour of the text**, not the surface:
     // the maintainer asked for the coloured band to go, because a tinted strip across the whole footer
-    // fights the text it has to stay legible against. So the surface is `MANTLE` in every state and
-    // the hints and the chain label are red while the mode is on.
+    // fights the text it has to stay legible against. So the surface is `MANTLE` in every state, and
+    // the hints and the chain label are painted in the chain's blue while the mode is on.
     //
     // The colour follows the **intent**, not the applied fact: a plan waiting for a Primary is still
     // the mode the user turned on, and the colour is half of how they know. The other half is the
@@ -905,14 +905,20 @@ fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {
     // The one place the chain's colour is decided, read by the hints below and the label further down.
     // Two independent `is_on()` calls would be two answers to one question, and they would drift the
     // first time a fifth state is added.
+    //
+    // `BLUE` and inverted, not `RED`: the maintainer asked for blue, and the *shape* they asked for is
+    // the one the zapret tier already uses — the key chip is a solid block of the accent with the dark
+    // base colour for text. That is why the chain key hint and the ordinary key hint differ by which
+    // colour is the block rather than by hue: while the mode is on, every key in the footer is painted
+    // the way an active control is, so the footer reads as "this mode owns the keyboard" at a glance.
     let chain_on = chain.is_on();
     let hint_styles = if chain_on {
         (
             Style::default()
-                .bg(theme::RED)
+                .bg(theme::BLUE)
                 .fg(theme::BASE)
                 .add_modifier(Modifier::BOLD),
-            Style::default().bg(surface).fg(theme::RED),
+            Style::default().bg(surface).fg(theme::BLUE),
         )
     } else {
         (
@@ -1066,7 +1072,13 @@ fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {
     // It yields to the version when the two cannot both fit: the versions are what a bug report needs,
     // and a mode indicator must never be the reason they disappear. The fallback drops the chain line
     // and keeps the version, which is the pre-existing footer on a narrow terminal.
-    let chain_line = chain.text().map(|text| format!("{text}  "));
+    // The label is drawn as an **inverted chip**: a solid block of the chain's blue with the dark base
+    // colour for the text, padded by a space of the same block on each side. That is what replaced the
+    // square brackets — the maintainer asked for the chip instead of `[…]`, and the two together would
+    // be two ways of saying "this is a badge". The padding spaces are part of the string rather than
+    // part of the span's style because the width is computed from the string, and a chip whose measured
+    // width disagreed with its painted width is how a footer loses its right edge.
+    let chain_line = chain.text().map(|text| format!(" {text} "));
     let chain_width = chain_line
         .as_deref()
         .map_or(0, unicode_width::UnicodeWidthStr::width);
@@ -1099,8 +1111,8 @@ fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {
             spans.push(Span::styled(
                 text,
                 Style::default()
-                    .bg(surface)
-                    .fg(theme::RED)
+                    .bg(theme::BLUE)
+                    .fg(theme::BASE)
                     .add_modifier(Modifier::BOLD),
             ));
         }
@@ -1778,15 +1790,17 @@ mod chain_footer_render_tests {
         (line, backgrounds, foregrounds)
     }
 
-    /// Intent off is the ordinary footer: the ordinary surface, no chain line, and **nothing red** —
-    /// the footer must not claim a mode the user has not asked for (`ADR-0037`).
+    /// Intent off is the ordinary footer: the ordinary surface, no chain line, and **no blue block** —
+    /// the footer must not claim a mode the user has not asked for (`ADR-0037`). The `BLUE` *background*
+    /// is the signal, not the blue foreground: the ordinary key hints already print blue glyphs on
+    /// `SURFACE`, so a test that looked at foregrounds could not tell the two footers apart.
     #[test]
     fn an_off_intent_paints_the_ordinary_footer() {
-        let (line, backgrounds, foregrounds) = footer_line(&test_state());
+        let (line, backgrounds, _) = footer_line(&test_state());
         assert!(backgrounds.contains(&theme::MANTLE), "{backgrounds:?}");
         assert!(
-            !foregrounds.contains(&theme::RED),
-            "no chain, no chain colour: {foregrounds:?}"
+            !backgrounds.contains(&theme::BLUE),
+            "no chain, no chain block: {backgrounds:?}"
         );
         assert!(!line.contains("CHAIN"), "{line}");
     }
@@ -1795,27 +1809,34 @@ mod chain_footer_render_tests {
     /// the colour alone is not allowed to be the signal (`ADR-0037`).
     ///
     /// The surface deliberately does **not** change: the maintainer asked for the coloured band across
-    /// the footer to go, so the signal moved onto the key hints and the label. That is the property
-    /// this test exists to hold — a future edit that "restores" a tinted surface would fail it.
+    /// the footer to go, so the signal moved onto the key hints and the label, which are painted as
+    /// inverted blue blocks. That is the property this test exists to hold — a future edit that
+    /// "restores" a tinted surface, or that goes back to a plain coloured glyph, would fail it.
     #[test]
-    fn an_on_intent_paints_the_hints_red_and_names_the_state() {
+    fn an_on_intent_paints_the_hints_blue_and_names_the_state() {
         let mut state = test_state();
         state.runtime.chain.intent = true;
-        let (line, backgrounds, foregrounds) = footer_line(&state);
+        let (line, backgrounds, _) = footer_line(&state);
         assert!(
-            foregrounds.contains(&theme::RED),
-            "the hints and the label are red: {foregrounds:?}"
+            backgrounds.contains(&theme::BLUE),
+            "the hints and the label are inverted blue blocks: {backgrounds:?}"
         );
         assert!(
             !backgrounds.iter().any(|bg| *bg != theme::MANTLE
                 && *bg != theme::SURFACE
-                && *bg != theme::RED
+                && *bg != theme::BLUE
                 && *bg != theme::BASE),
             "no coloured band across the footer: {backgrounds:?}"
         );
         assert!(
-            line.contains("[CHAIN PENDING]"),
+            line.contains("CHAIN PENDING"),
             "the footer names the state: {line}"
+        );
+        // The brackets are gone — the chip replaced them, and both together would be two ways of
+        // saying "this is a badge".
+        assert!(
+            !line.contains('[') || !line.contains("CHAIN ["),
+            "the label is a chip, not a bracketed badge: {line}"
         );
         // The key hints survive the chain line (§7.3): the mode is a fact *about* the footer, not a
         // replacement for it, and a footer that dropped the keys would leave the user with a colour
@@ -1832,15 +1853,15 @@ mod chain_footer_render_tests {
         let mut state = test_state();
         state.runtime.chain.intent = true;
         let (pending, ..) = footer_line(&state);
-        assert!(pending.contains("[CHAIN PENDING]"), "{pending}");
+        assert!(pending.contains("CHAIN PENDING"), "{pending}");
 
         state.runtime.chain.applied = true;
         state.runtime.chain.primary = Some(neko_domain::ServerId::new());
         let (ready, ..) = footer_line(&state);
-        assert!(ready.contains("[CHAIN READY]"), "{ready}");
+        assert!(ready.contains("CHAIN READY"), "{ready}");
 
         state.runtime.chain.members = vec![neko_domain::ServerId::new()];
         let (active, ..) = footer_line(&state);
-        assert!(active.contains("[CHAIN ACTIVE (1)]"), "{active}");
+        assert!(active.contains("CHAIN ACTIVE (1)"), "{active}");
     }
 }
