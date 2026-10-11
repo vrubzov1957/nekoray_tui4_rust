@@ -280,6 +280,44 @@ pub const CHAIN_PATH: &str = "/v1/runtime/chain";
 /// naming the wrong one is exactly the mistake the role lookup prevents.
 pub const DISCONNECT_PATH: &str = "/v1/runtime/disconnect";
 
+/// The snapshot layer's routes (snapshot handbook §10.1), named once for the same reason the others
+/// are.
+///
+/// Four routes, and the shape follows the resource rather than the verbs: a read of the summary, a
+/// write that captures the current state, a read that plans a restore, and a write that starts one.
+/// The preview is a **read** even though it computes a verdict — it changes nothing, and giving it a
+/// `POST` would suggest it might. The restore is a `POST` that answers with an operation rather than
+/// waiting for the transaction: a restore can take tens of seconds with WARP nodes, so the caller
+/// watches `OperationProgress`/`OperationFinished` like every other long operation.
+pub const LAYER_PATH: &str = "/v1/layer";
+/// `POST /v1/layer/capture` — save the current state, optionally replacing a saved one.
+pub const LAYER_CAPTURE_PATH: &str = "/v1/layer/capture";
+/// `GET /v1/layer/preview` — what a restore would do. Takes no lock: it is a read.
+pub const LAYER_PREVIEW_PATH: &str = "/v1/layer/preview";
+/// `POST /v1/layer/restore` — start the restore transaction.
+pub const LAYER_RESTORE_PATH: &str = "/v1/layer/restore";
+
+/// The body of [`LAYER_CAPTURE_PATH`]: the confirmation that a saved snapshot may be replaced.
+///
+/// `#[serde(default)]` so a body of `{}` means "do not replace" — the safe direction, and the one a
+/// hand-written request is most likely to mean. The interface sends `replace = true` only after the
+/// user has confirmed (snapshot handbook §14).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LayerCaptureAction {
+    #[serde(default)]
+    pub replace: bool,
+}
+
+/// The body of [`LAYER_RESTORE_PATH`]: the generation the caller's confirmation was made against.
+///
+/// Required rather than optional, unlike [`ChainAction::expected_generation`]: a restore replaces
+/// every connection, and an unqualified request would be one that cannot be refused for staleness at
+/// all. The preview carries the value, so a caller always has one to send.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct LayerRestoreAction {
+    pub expected_generation: u64,
+}
+
 /// The WARP routes (`ADR-0117`), named once for the same reason the others are.
 ///
 /// Three routes, and between them they are the whole WARP surface of this API: read what the machine
@@ -473,6 +511,48 @@ mod tests {
             serde_json::from_str(r#"{"enabled":true}"#).expect("deserialize without the token");
         assert!(minimal.enabled);
         assert_eq!(minimal.expected_generation, None);
+    }
+
+    /// The layer routes are distinct and namespaced, and the two reads are told from the two writes.
+    #[test]
+    fn the_layer_routes_are_distinct_and_namespaced() {
+        for path in [
+            LAYER_PATH,
+            LAYER_CAPTURE_PATH,
+            LAYER_PREVIEW_PATH,
+            LAYER_RESTORE_PATH,
+        ] {
+            assert!(path.starts_with("/v1/layer"), "{path}");
+        }
+        let mut sorted = [
+            LAYER_PATH,
+            LAYER_CAPTURE_PATH,
+            LAYER_PREVIEW_PATH,
+            LAYER_RESTORE_PATH,
+        ];
+        sorted.sort_unstable();
+        let before = sorted.len();
+        let mut deduped = sorted.to_vec();
+        deduped.dedup();
+        assert_eq!(deduped.len(), before, "a layer path is registered twice");
+    }
+
+    /// The capture body defaults to "do not replace", and the restore body always carries its token.
+    #[test]
+    fn the_layer_bodies_round_trip() {
+        let empty: LayerCaptureAction = serde_json::from_str("{}").expect("deserialize");
+        assert!(!empty.replace, "an absent flag must not mean replace");
+        let json = serde_json::to_string(&LayerCaptureAction { replace: true }).expect("serialize");
+        assert!(json.contains("\"replace\":true"), "{json}");
+        let back: LayerCaptureAction = serde_json::from_str(&json).expect("deserialize");
+        assert!(back.replace);
+
+        let action = LayerRestoreAction {
+            expected_generation: 7,
+        };
+        let json = serde_json::to_string(&action).expect("serialize");
+        let back: LayerRestoreAction = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back.expected_generation, 7);
     }
 
     /// The runtime routes are namespaced and distinct.

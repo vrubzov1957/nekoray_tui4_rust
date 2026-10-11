@@ -87,6 +87,20 @@ pub enum Action {
     Autostart,
     Info,
     Connections,
+    /// The `Shift+F` key: save the current runtime state as the snapshot (snapshot handbook §13.1).
+    ///
+    /// A key of its own rather than a modifier on a control, because the snapshot is a subject of its
+    /// own: it is the one thing in the product that remembers a *whole* state, and the two keys that
+    /// touch it are the pair a user reaches for together. `f` beside it restores.
+    ///
+    /// It calls the backend (a capture reads the runtime and the container tier), so it is routed in
+    /// `perform_action`, not in `reduce_local`.
+    LayerCapture,
+    /// The `f` key: restore the saved snapshot, or say there is none (snapshot handbook §13.1).
+    ///
+    /// Routed through a preview first: what the restore would do is shown before it is confirmed,
+    /// because it replaces every connection the user has.
+    LayerRestore,
     PrevGroup,
     NextGroup,
     NewGroup,
@@ -362,6 +376,28 @@ pub const BINDINGS: &[Binding] = &[
         Action::Chain,
         HotkeyContext::Runtime,
         true
+    ),
+    // Snapshot handbook §13.1: `Shift+F` saves and `f` restores, and the two sit beside each other
+    // because they are one subject. The Russian layout's `А`/`а` reach them through
+    // `normalize_russian_layout`, exactly as `shift+c` reaches chain through `С`.
+    //
+    // Only the **save** half is a footer row. The restore half's hint is the pinned button on the
+    // second line (§13.2), which is where the handbook puts it — a footer row as well would be the
+    // same key advertised twice on one screen. Both are in the registry, so the help screen lists
+    // both.
+    bind!(
+        "F",
+        "save snapshot",
+        Action::LayerCapture,
+        HotkeyContext::Runtime,
+        true
+    ),
+    bind!(
+        "f",
+        "restore snapshot",
+        Action::LayerRestore,
+        HotkeyContext::Runtime,
+        false
     ),
     // `w` sits beside `z`/`H` because it is the WARP group control alongside the DNS and Zapret
     // controls. The Russian layout's `ц` maps to it in `normalize_russian_layout`; uppercase `W` is

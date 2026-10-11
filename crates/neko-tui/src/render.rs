@@ -117,6 +117,11 @@ fn render_server_panel(frame: &mut Frame, state: &mut UiState, area: Rect) {
             chunks[1].width,
             group_text,
             !state.zapret_view && state.current_subscription().is_some(),
+            // Snapshot handbook §13.2: the restore hint is a button when a snapshot is saved and is
+            // absent entirely when the backend does not offer the feature (`UI-5`). Both facts are
+            // the state's, so the line stays a pure function of what it is handed.
+            state.layer_capable(),
+            state.layer.is_some(),
         ))
         .style(Style::default().bg(theme::MANTLE).fg(theme::TEXT)),
         chunks[1],
@@ -666,19 +671,84 @@ fn header_line(width: u16, state: &UiState) -> (Line<'static>, Color) {
     (Line::from(spans), background)
 }
 
-fn group_bar_line(width: u16, mut left: String, subscription: bool) -> Line<'static> {
+/// One right-hand hint on the second line.
+///
+/// `pinned` is what keeps the restore button on screen (snapshot handbook §13.2 п.3): the collapse
+/// loop drops hints from the end while the line does not fit, and a pinned hint is never the one it
+/// drops. It is not an absolute guarantee — if even the pinned hint and the left-hand state cannot
+/// share the width, the hint is simply not printed, because the left-hand state is authoritative and
+/// a truncated group name is a worse lie than a missing key.
+#[derive(Debug, Clone, Copy)]
+struct BarHint {
+    key: &'static str,
+    label: &'static str,
+    pinned: bool,
+}
+
+impl BarHint {
+    const fn hint(key: &'static str, label: &'static str) -> Self {
+        Self {
+            key,
+            label,
+            pinned: false,
+        }
+    }
+
+    /// Its rendered width, including the chip's brackets and the spaces around the label.
+    fn width(self) -> usize {
+        unicode_width::UnicodeWidthStr::width(format!("┤{}├ {} ", self.key, self.label).as_str())
+    }
+}
+
+/// The right-hand hints for a group line, in priority order from left to right.
+fn bar_hints(subscription: bool, layer_capable: bool, layer_present: bool) -> Vec<BarHint> {
     let mut actions = vec![
-        ("[", "prev"),
-        ("]", "next"),
-        ("G", "groups"),
-        ("P", "profiles"),
-        ("N", "new"),
-        ("R", "refresh all"),
-        ("?", "help"),
+        BarHint::hint("[", "prev"),
+        BarHint::hint("]", "next"),
+        BarHint::hint("G", "groups"),
+        BarHint::hint("P", "profiles"),
+        BarHint::hint("N", "new"),
+        BarHint::hint("R", "refresh all"),
+        BarHint::hint("?", "help"),
     ];
     if subscription {
-        actions.insert(2, ("U", "refresh"));
+        actions.insert(2, BarHint::hint("U", "refresh"));
     }
+    // Snapshot handbook §13.2: the restore button sits **between** `R` and `?`, and it is pinned so
+    // the collapse loop cannot take it. Absent entirely without the capability (`UI-5`) — a hint for
+    // a feature the backend does not have is a key that appears to do nothing.
+    if layer_capable {
+        let index = actions
+            .iter()
+            .position(|hint| hint.key == "?")
+            .unwrap_or(actions.len());
+        actions.insert(
+            index,
+            BarHint {
+                key: "f",
+                // The `●` marker is a **sign**, not a colour (`ADR-0037`): "a snapshot is saved" is
+                // stated in the text, and the style below is what makes it read as an active
+                // control. A colour alone would be the claim this product forbids.
+                label: if layer_present {
+                    "● restore"
+                } else {
+                    "restore"
+                },
+                pinned: true,
+            },
+        );
+    }
+    actions
+}
+
+fn group_bar_line(
+    width: u16,
+    mut left: String,
+    subscription: bool,
+    layer_capable: bool,
+    layer_present: bool,
+) -> Line<'static> {
+    let mut actions = bar_hints(subscription, layer_capable, layer_present);
     let budget = usize::from(width);
     if unicode_width::UnicodeWidthStr::width(left.as_str()) > budget {
         left = truncate(&left, budget);
@@ -687,25 +757,23 @@ fn group_bar_line(width: u16, mut left: String, subscription: bool) -> Line<'sta
 
     // Handbook §15.8: collapse low-priority right-side hints one by one instead of making the
     // whole action strip disappear. The left group/profile/source state remains authoritative.
-    while actions.len() > 2 {
-        let right_width = actions
-            .iter()
-            .map(|(key, label)| {
-                unicode_width::UnicodeWidthStr::width(format!("┤{key}├ {label} ").as_str())
-            })
-            .sum::<usize>();
+    //
+    // Snapshot handbook §13.2 п.3: the hint the loop drops is the last **unpinned** one. A pinned
+    // hint is skipped over rather than popped, so a narrow terminal loses `help` before it loses the
+    // restore button — and when only pinned hints remain, the loop stops rather than emptying the
+    // line.
+    while actions.iter().any(|hint| !hint.pinned) {
+        let right_width = actions.iter().map(|hint| hint.width()).sum::<usize>();
         if left_width.saturating_add(right_width).saturating_add(1) <= budget {
             break;
         }
-        actions.pop();
+        let Some(index) = actions.iter().rposition(|hint| !hint.pinned) else {
+            break;
+        };
+        actions.remove(index);
     }
 
-    let right_width = actions
-        .iter()
-        .map(|(key, label)| {
-            unicode_width::UnicodeWidthStr::width(format!("┤{key}├ {label} ").as_str())
-        })
-        .sum::<usize>();
+    let right_width = actions.iter().map(|hint| hint.width()).sum::<usize>();
     let show_right = left_width.saturating_add(right_width).saturating_add(1) <= budget;
     let pad = if show_right {
         budget.saturating_sub(left_width + right_width)
@@ -718,18 +786,30 @@ fn group_bar_line(width: u16, mut left: String, subscription: bool) -> Line<'sta
     )];
     if show_right {
         spans.push(Span::raw(" ".repeat(pad)));
-        for (key, label) in actions {
-            spans.push(Span::styled(
-                format!("┤{key}├"),
-                Style::default()
-                    .bg(theme::SURFACE)
-                    .fg(theme::BLUE)
-                    .add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::styled(
-                format!(" {label} "),
-                Style::default().bg(theme::MANTLE).fg(theme::MUTED),
-            ));
+        for hint in actions {
+            // A pinned hint that is *present* is drawn the way an active control is — the same
+            // shape the footer's chain chips use, so "there is a snapshot to restore" reads at a
+            // glance. A pinned-but-absent hint is an ordinary hint.
+            let active = hint.pinned && layer_present;
+            let (key_style, label_style) = if active {
+                (
+                    Style::default()
+                        .bg(theme::BLUE)
+                        .fg(theme::BASE)
+                        .add_modifier(Modifier::BOLD),
+                    Style::default().bg(theme::MANTLE).fg(theme::BLUE),
+                )
+            } else {
+                (
+                    Style::default()
+                        .bg(theme::SURFACE)
+                        .fg(theme::BLUE)
+                        .add_modifier(Modifier::BOLD),
+                    Style::default().bg(theme::MANTLE).fg(theme::MUTED),
+                )
+            };
+            spans.push(Span::styled(format!("┤{}├", hint.key), key_style));
+            spans.push(Span::styled(format!(" {} ", hint.label), label_style));
         }
     }
     Line::from(spans)
@@ -940,7 +1020,12 @@ fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {
                 OperationState::Pending | OperationState::Running
             ) && matches!(
                 operation.kind,
-                OperationKind::LatencyTest | OperationKind::SpeedTest | OperationKind::ZapretTest
+                OperationKind::LatencyTest
+                    | OperationKind::SpeedTest
+                    | OperationKind::ZapretTest
+                    // Snapshot handbook §13.7: a restore reports its phase through the same strip, so
+                    // "restoring the snapshot 3/6: applied" is visible without opening anything.
+                    | OperationKind::LayerRestore
             )
         })
         .take(2)
@@ -955,6 +1040,7 @@ fn render_footer(frame: &mut Frame, state: &UiState, area: Rect) {
                 OperationKind::LatencyTest => "latency",
                 OperationKind::SpeedTest => "speed",
                 OperationKind::ZapretTest => "zapret",
+                OperationKind::LayerRestore => "snapshot",
                 _ => "test",
             };
             let total = operation
@@ -1863,5 +1949,90 @@ mod chain_footer_render_tests {
         state.runtime.chain.members = vec![neko_domain::ServerId::new()];
         let (active, ..) = footer_line(&state);
         assert!(active.contains("CHAIN ACTIVE (1)"), "{active}");
+    }
+}
+
+/// The restore button on the second line (snapshot handbook §13.2, §16.6).
+#[cfg(test)]
+mod layer_button_tests {
+    use super::*;
+
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    /// §13.2 п.3: the pinned button survives the collapse at every width the handbook names, and the
+    /// lower-priority hints are the ones that go.
+    #[test]
+    fn restore_button_is_pinned_at_width_60_80_120() {
+        for width in [60_u16, 80, 120] {
+            let text = line_text(&group_bar_line(
+                width,
+                " servers ".to_owned(),
+                false,
+                true,
+                true,
+            ));
+            assert!(text.contains("restore"), "width {width}: {text}");
+        }
+        // The narrowest case is the one that proves the pinning: `help` is unpinned and last, so it
+        // is dropped before the button.
+        let narrow = line_text(&group_bar_line(
+            60,
+            " servers ".to_owned(),
+            false,
+            true,
+            true,
+        ));
+        assert!(
+            !narrow.contains("help"),
+            "at 60 columns the unpinned hints go first: {narrow}"
+        );
+        assert!(narrow.contains("restore"), "{narrow}");
+    }
+
+    /// §13.2 п.4/§13.2 п.5: the marker is a **sign** in the text, the active style is the signal that
+    /// accompanies it, and without the capability there is no hint at all.
+    #[test]
+    fn restore_button_marker_when_layer_present() {
+        let present = group_bar_line(120, " g ".to_owned(), false, true, true);
+        let text = line_text(&present);
+        assert!(text.contains("● restore"), "{text}");
+        // The active shape is the one an active footer chip has: the key is a solid block of the
+        // accent and the label is the accent on the surface. Asserted on both spans, because either
+        // alone would pass on an ordinary hint that happened to be blue.
+        let chip = present
+            .spans
+            .iter()
+            .find(|span| span.content.as_ref() == "┤f├")
+            .expect("the key chip");
+        assert_eq!(
+            chip.style.bg,
+            Some(theme::BLUE),
+            "the key is a solid accent block when a snapshot is saved"
+        );
+        let label = present
+            .spans
+            .iter()
+            .find(|span| span.content.contains("restore"))
+            .expect("the label span");
+        assert_eq!(
+            label.style.fg,
+            Some(theme::BLUE),
+            "the label carries the accent"
+        );
+
+        let absent = group_bar_line(120, " g ".to_owned(), false, true, false);
+        let text = line_text(&absent);
+        assert!(text.contains("restore"), "{text}");
+        assert!(!text.contains('●'), "no snapshot, no marker: {text}");
+
+        // `UI-5`: without the capability the hint is absent entirely, so a key that would do nothing
+        // is not advertised.
+        let incapable = line_text(&group_bar_line(120, " g ".to_owned(), false, false, false));
+        assert!(!incapable.contains("restore"), "{incapable}");
     }
 }

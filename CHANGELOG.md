@@ -1,5 +1,80 @@
 # Changelog
 
+## Unreleased — iteration 51
+
+### Snapshot layer — one key saves the runtime state, another restores it as one transaction
+
+- **The snapshot layer exists end to end** (`ADR-0140`, `ADR-0141`, `nekotui-snapshot-handbook-v1.md`).
+  `Shift+F` saves the whole runtime state — the profile, the SOCKS/TUN switches, the system-proxy flag,
+  the Primary and its AUX channels with their ports and LAN flags, the zapret exits and the chain flag —
+  and `f` restores it as a single transaction: it either succeeds whole, rolls back to the previous
+  state, or says honestly what it could not bring back. **Secrets are not saved**: no chain password, no
+  chain port, no WARP key or sidecar port. The layer describes *what was connected*, not how to
+  authenticate to it, and `a_secret_never_serialises` is the guard.
+- **A new singleton table `runtime_layer`** (`neko-store` migration `0020`, schema 20). It is its own
+  table and not `runtime_state.desired_json`, because the intent row is the *live* plan and the layer is
+  a *saved* state that must not move when the plan does. The step is additive by design: `migrations.rs`
+  does not refuse a newer schema, so an older binary opening this database must find every table it
+  knows exactly as it left it — `migration_20_is_additive` asserts that rather than trusting it.
+- **One gate for the whole feature.** `Inner.layer_gate` is a `tokio::sync::Mutex` held for a capture
+  and for the whole of a restore, and **checked** — with `try_lock`, never awaited — by every public
+  runtime mutator (`connect_primary`, `toggle_aux`, `toggle_tun`, `set_chain`, `set_system_proxy`,
+  `stop_runtime`, the zapret verbs, the resolver, and the WARP verbs). The restore's own transaction
+  calls internal paths only, so it cannot block itself (`F-04`).
+- **The decision is a pure function.** `neko_domain::plan_restore` reads a layer, a set of facts and two
+  capability flags and answers `Refused` or `Ready(plan)`. Every machine-dependent fact — is the profile
+  there, is the node still in the catalogue, can it go through a chain, is the port free, is TUN
+  authorized, is the proxy ours — is gathered by one control-side factory. That is what makes the
+  handbook's whole check table testable without a runtime: **25 domain tests**, each an assertion over
+  values.
+- **A slot is an offset from the base, never from the Primary.** A pinned port is `base + slot`, so a
+  saved layer survives `NEKOTUI_BASE_PORT` moving — and the pinned keys `shift+<n>`, which set
+  `base + n`, keep meaning what they meant.
+- **The chain gate is closed and fail-closed.** `RESTORE_CAPS` keeps `chain_restore` and
+  `tun_with_chain` false until `F2`/`S-R12` and `S-TUN` close. With the gate closed a layer that asked
+  for the chain raises its **Primary** and skips **every** AUX, because raising them directly is the one
+  outcome the mode exists to prevent; the zapret exits still go up, directly, because the raw tier never
+  runs through a chain. Both halves of the open path are implemented and exercised by tests that pass
+  the capabilities explicitly, so opening a gate is a one-line change with the other side already
+  covered.
+- **Four new error codes and one operation kind.** `LayerRefused` (the only one that is an HTTP status,
+  `422`), `LayerPartial`, `LayerRolledBack`, `LayerRecoveryNeeded` (all three operation outcomes, with
+  explicit branches in the API's error table so none of them falls into the `_` arm's 500), and
+  `OperationKind::LayerRestore`. `OperationRegistry` gains `finish_with_error` and `finish_cancelled`.
+- **The restore answers with an operation** and reports progress through the existing footer strip; no
+  new `Event` variant. Its outcome is carried by the **error**, not the state: a partial restore is
+  `Finished` with a `LayerPartial` error, and the footer's severity rule now reads `error.is_some()`
+  before it reads the state (`§13.7`).
+- **The interface**: `Shift+F` / `f` (both layouts — the Russian `А`/`а` already normalise to `F`/`f`),
+  four modals (no snapshot, replace, restore confirm — complete or partial with every skip and its
+  reason — and refusal), a **pinned** `● restore` button between `R` and `?` on the second line, and a
+  capture that refreshes the summary so the button lights the moment a save lands.
+- **The guards**: while a restore runs, every mutating key refuses with a notice, `Esc` cancels it while
+  the daemon still allows a cancel (and reports the refusal once it does not), `Shift+C` is refused
+  before it even opens its confirmation, and `q` is refused in embedded mode — where the interface owns
+  the process — while remaining allowed against a daemon.
+- **`api_minor` is 2 and the `layer` capability is declared**, which is what an interface reads before it
+  shows the button; four routes (`GET /v1/layer`, `POST /v1/layer/capture`, `GET /v1/layer/preview`,
+  `POST /v1/layer/restore`) and four client methods with both arms.
+- **`scripts/verify-static.py` gains `check_layer_invariants`**: the nine diagnostic names defined once
+  and emitted from a call site, no public mutator or `ensure_primary` in the transaction, the version
+  and capability pair, the schema number, the domain layer's purity, **every public runtime mutator
+  checking the gate** (`G-2`, all twenty), and both capability gates still closed. `194 → 204` checks.
+- **Handbook coverage, measured**: 9 of the 10 PRs of `§17` are done; **59 of the 74** tests the
+  handbook names exist under those names (§16.1, §16.4, §16.5, §16.6 complete); **0 of 10** live spikes
+  have run. Weighted, the feature is **≈ 88 % ready** — implementation **≈ 99 %**, verification **40 %** —
+  and what remains is a stand, not a decision. The report's §9 carries the rubric; `ADR-0141` gains a
+  seventh deviation (the interface's texts are English, like every other string it prints, rather than
+  the handbook's Russian templates).
+- **The first live restore taught one real defect, and it is fixed** (`ADR-0141` deviation 8): the
+  restore's transaction now runs the **sidecar prerequisite** the ordinary connect paths always ran —
+  `ensure_warp_sidecar` for every planned WARP row, the Primary un-chained and an AUX on the plan's
+  hop (`chain_hop_for`). A member whose sidecar cannot be had is **skipped** (`SkipReason::
+  WarpSidecarFailed`, the third added reason), not rolled back, and a skipped Primary takes the chain
+  with it (`F-09`). The modals now say **when** the snapshot was captured — "saved 2 h ago (2026-10-11
+  18:54 UTC)" in the replace prompt, the same stamp in the restore prompt — and the chain-skip
+  sentence says what happens to the members that dial through it. `verify-static.py` **204 → 205**.
+
 ## Unreleased — iteration 50
 
 ### Chain mode — the diagnostics §9 asked for, the `[C]` mark, and the footer the maintainer specified

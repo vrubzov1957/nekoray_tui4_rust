@@ -1,17 +1,19 @@
 use crate::wire::{
     ApplyImport, AuxAction, BulkGroupAction, BulkResult, CHAIN_PATH, ChainAction, CreateGroup,
-    DISCONNECT_PATH, DeleteGroup, GroupUris, PreviewImport, ProfileAction, ProfileDraft,
-    RenameGroup, ReorderAction, ReorderGroups, ReplaceRules, ServerAction, SetGroup, StartTest,
-    SystemProxyAction, TestModeWire, TestScopeWire, UpdateGroup, UpdateServerText,
+    DISCONNECT_PATH, DeleteGroup, GroupUris, LAYER_CAPTURE_PATH, LAYER_PATH, LAYER_PREVIEW_PATH,
+    LAYER_RESTORE_PATH, LayerCaptureAction, LayerRestoreAction, PreviewImport, ProfileAction,
+    ProfileDraft, RenameGroup, ReorderAction, ReorderGroups, ReplaceRules, ServerAction, SetGroup,
+    StartTest, SystemProxyAction, TestModeWire, TestScopeWire, UpdateGroup, UpdateServerText,
 };
 use futures_util::StreamExt;
 use neko_control::AppService;
 use neko_domain::{
     CatalogSnapshot, ConfigImportResult, DiagnosticsSnapshot, DnsSnapshot, Event, EventEnvelope,
-    GroupId, GroupKind, GroupSummary, ImportApplyResult, ImportPreview, InfoSnapshot, OperationId,
-    OperationSnapshot, Profile, ProfileId, PublicError, RuntimeFlowSummary, RuntimeSnapshot,
-    ServerDetails, ServerId, ServiceAction, ServiceSnapshot, SourceKind, StatusSnapshot,
-    SystemProxySnapshot, TestOrder, ZapretEngineSnapshot, ZapretStrategyId,
+    GroupId, GroupKind, GroupSummary, ImportApplyResult, ImportPreview, InfoSnapshot, LayerPreview,
+    LayerSummary, OperationId, OperationSnapshot, Profile, ProfileId, PublicError,
+    RuntimeFlowSummary, RuntimeSnapshot, ServerDetails, ServerId, ServiceAction, ServiceSnapshot,
+    SourceKind, StatusSnapshot, SystemProxySnapshot, TestOrder, ZapretEngineSnapshot,
+    ZapretStrategyId,
 };
 // The WARP half of the client, imported separately from the two groups above because an attribute on
 // a nested `use`-tree item is not accepted by rustc — the whole statement has to carry the `cfg`
@@ -772,6 +774,66 @@ impl Client {
             }
         }
     }
+    /// The saved snapshot's summary, or `None` (snapshot handbook §10.1).
+    ///
+    /// Both arms call the same service read, so the embedded and remote cases cannot answer
+    /// differently — the property `client_parity_layer` exists for.
+    pub async fn layer(&self) -> Result<Option<LayerSummary>, PublicError> {
+        match self {
+            Self::Embedded(a) => a.layer_summary().await,
+            Self::Remote(r) => r.request(Method::GET, LAYER_PATH, None).await,
+        }
+    }
+
+    /// Save the current runtime state as the snapshot (`§7`).
+    ///
+    /// `replace` is the confirmation. A capture is short and synchronous, so it answers with the
+    /// summary rather than an operation: there is nothing to watch.
+    pub async fn capture_layer(&self, replace: bool) -> Result<LayerSummary, PublicError> {
+        match self {
+            Self::Embedded(a) => a.capture_layer(replace).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    LAYER_CAPTURE_PATH,
+                    Some(value(&LayerCaptureAction { replace })?),
+                )
+                .await
+            }
+        }
+    }
+
+    /// What a restore would do, without doing it (`§8`).
+    pub async fn layer_preview(&self) -> Result<LayerPreview, PublicError> {
+        match self {
+            Self::Embedded(a) => a.preview_layer().await,
+            Self::Remote(r) => r.request(Method::GET, LAYER_PREVIEW_PATH, None).await,
+        }
+    }
+
+    /// Start the restore transaction (`§9`).
+    ///
+    /// Answers with the operation; the outcome arrives as `OperationFinished`. The token is the
+    /// generation the caller's confirmation was made against, which the preview supplied.
+    pub async fn restore_layer(
+        &self,
+        expected_generation: u64,
+    ) -> Result<OperationSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.restore_layer(expected_generation).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    LAYER_RESTORE_PATH,
+                    Some(value(&LayerRestoreAction {
+                        expected_generation,
+                    })?),
+                )
+                .await
+            }
+        }
+    }
+
     pub async fn set_system_proxy(
         &self,
         enabled: bool,
@@ -1470,4 +1532,52 @@ fn net(e: reqwest::Error) -> PublicError {
     PublicError::new(neko_domain::ErrorCode::Timeout, "daemon request failed")
         .detail(e.to_string())
         .retryable(true)
+}
+
+#[cfg(test)]
+mod tests {
+    /// Snapshot handbook §10.7/§16.5: each layer method has **both** arms, and the remote one names
+    /// the route the server registers.
+    ///
+    /// A parity test by source, because a `Client` cannot be built here without an `AppService` or a
+    /// live daemon: what it guards is the failure that actually happens — a new method whose `Remote`
+    /// arm was forgotten, which compiles, and whose `Embedded` arm alone would make the feature
+    /// silently embedded-only. Each method's two arms are asserted together with the route constant,
+    /// so a renamed path fails here as well as at the server.
+    #[test]
+    fn client_parity_layer() {
+        let source = include_str!("client.rs");
+        for (embedded, remote, path) in [
+            (
+                "Self::Embedded(a) => a.layer_summary().await",
+                "LAYER_PATH",
+                "LAYER_PATH",
+            ),
+            (
+                "Self::Embedded(a) => a.capture_layer(replace).await",
+                "LAYER_CAPTURE_PATH",
+                "LAYER_CAPTURE_PATH",
+            ),
+            (
+                "Self::Embedded(a) => a.preview_layer().await",
+                "LAYER_PREVIEW_PATH",
+                "LAYER_PREVIEW_PATH",
+            ),
+            (
+                "Self::Embedded(a) => a.restore_layer(expected_generation).await",
+                "LAYER_RESTORE_PATH",
+                "LAYER_RESTORE_PATH",
+            ),
+        ] {
+            assert!(
+                source.contains(embedded),
+                "the embedded arm is missing: {embedded}"
+            );
+            assert!(
+                source.contains(remote),
+                "the remote arm is missing: {remote}"
+            );
+            assert_eq!(path, remote);
+        }
+    }
 }

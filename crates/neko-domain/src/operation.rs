@@ -14,6 +14,14 @@ pub enum OperationKind {
     ZapretApply,
     /// Connectivity probe of a zapret strategy (handbook §9.4).
     ZapretTest,
+    /// Restoring the saved runtime snapshot (snapshot handbook §9, `layer_restore`).
+    ///
+    /// Its own kind rather than a flag on `RuntimeApply`, because it is the one operation that
+    /// **rolls back**: a failure ends in `Finished` with a `LayerPartial` error or in `Failed` with
+    /// `LayerRolledBack`/`LayerRecoveryNeeded`, and the footer's severity rule (snapshot handbook
+    /// §13.7) reads the error rather than the state to tell "restored" from "restored partly". The
+    /// capture side has no kind: it is a short synchronous call (snapshot handbook §1.2).
+    LayerRestore,
     /// Registering the WARP account: the network round trip plus the atomic write of the secret file
     /// (handbook §6.3). Its own kind rather than a flag on a generic one, because it is the only
     /// operation in the product that writes a secret and the only one whose result cannot be undone by

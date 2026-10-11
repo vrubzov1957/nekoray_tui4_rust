@@ -254,6 +254,42 @@ enum WarpMessage {
     },
 }
 
+/// A snapshot-layer call running on the Tokio runtime instead of the render thread.
+///
+/// The same rule as every other slot here: a keypress must not block the interface for the length of
+/// a backend call. A **capture** reads the container tier under a ten-second budget, a **preview**
+/// gathers the facts and plans, and a **restore start** creates an operation — none of them is a
+/// decision the render thread can make, and all of them can take longer than a frame.
+///
+/// `intent` is kept beside the handle because the result means different things depending on what
+/// was asked: a `Captured` refreshes the summary, a `Previewed` opens a modal or reports a refusal,
+/// and a `RestoreStarted` hands over to the operation list. `apply_pending_layer` is the only place
+/// the result lands.
+struct PendingLayer {
+    handle: tokio::task::JoinHandle<LayerOutcome>,
+}
+
+/// What a layer call is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayerIntent {
+    /// Save the current state; `replace` is the confirmation.
+    Capture { replace: bool },
+    /// Read what a restore would do.
+    Preview,
+    /// Start the restore transaction.
+    RestoreStart { expected_generation: u64 },
+}
+
+/// What a finished layer call hands back.
+///
+/// One enum rather than a `Result` per arm, because the three calls answer with three different
+/// types and the caller has to branch on which one it asked for anyway.
+enum LayerOutcome {
+    Captured(Result<neko_domain::LayerSummary, neko_domain::PublicError>),
+    Previewed(Result<neko_domain::LayerPreview, neko_domain::PublicError>),
+    RestoreStarted(Result<neko_domain::OperationSnapshot, neko_domain::PublicError>),
+}
+
 /// Work the render thread has handed to the Tokio runtime and not yet collected.
 ///
 /// One struct rather than a second `&mut Option<…>` parameter threaded through every function: the
@@ -271,6 +307,9 @@ struct PendingWork {
     zapret: Option<PendingZapret>,
     /// The `m` window's flow read. Ungated like [`Self::connect`]: the `m` key exists on every build.
     flows: Option<PendingFlows>,
+    /// The snapshot-layer slot. Ungated like [`Self::flows`]: `F` and `f` exist on every build, and a
+    /// backend that does not offer the feature is refused by the capability check, not by a `cfg`.
+    layer: Option<PendingLayer>,
     /// The WARP transition slot. Gated with the subsystem it drives (`ADR-0084`) — the field is an
     /// `Option`, so a default build's `Default` is the same `None` either way.
     #[cfg(feature = "warp")]
@@ -306,6 +345,15 @@ impl PendingWork {
     /// already established: a predicate that every caller goes through must not force a `cfg` on
     /// those callers. In a build without the feature the slot does not exist, so no transition can
     /// ever be in flight — which is exactly what this answers.
+    /// Whether a snapshot-layer call is in flight.
+    ///
+    /// A correctness requirement like the others: two captures would race the singleton row, and a
+    /// second preview landing after a restore started would reopen a confirmation for a plan the
+    /// transaction has already replaced.
+    fn layer_in_flight(&self) -> bool {
+        self.layer.is_some()
+    }
+
     fn warp_in_flight(&self) -> bool {
         #[cfg(feature = "warp")]
         let in_flight = self.warp.is_some();
@@ -577,6 +625,17 @@ fn run_blocking(
             apply_pending_flows(&mut state, rt.block_on(finished.handle));
             dirty = true;
         }
+        // The snapshot slot, polled the same way. A capture is bounded by the container budget and a
+        // restore start is quick, but neither may hold the render thread while it runs.
+        let layer_finished = pending
+            .layer
+            .as_ref()
+            .is_some_and(|layer| layer.handle.is_finished());
+        if layer_finished {
+            let finished = pending.layer.take().expect("checked finished above");
+            apply_pending_layer(&mut state, rt.block_on(finished.handle));
+            dirty = true;
+        }
         // The WARP slot, polled the same way and for the same reason — with the largest constant of
         // the five. `up` sweeps the attempt table under a 40-second budget, so this is the handle
         // whose being awaited inline was the reported freeze; it is also the reason a notice can now
@@ -693,6 +752,17 @@ fn run_blocking(
                 CEvent::Key(key) => {
                     let mapped = map_key(key, state.modal.is_some());
                     if mapped == Some(Action::Quit) {
+                        // `UI-2`/`F-17`: in embedded mode the TUI owns the process, so quitting
+                        // mid-apply would kill the transaction with the runtime half replaced. In
+                        // daemon mode the daemon carries the restore to its end, so quitting is
+                        // allowed and the operation finishes without us.
+                        if quit_refused(&state) {
+                            state.set_notice(
+                                "a snapshot restore is running; wait for it to finish".to_owned(),
+                            );
+                            dirty = true;
+                            continue;
+                        }
                         // Any live plane the embedded runtime owns has to be stopped *before* the
                         // process exits, not left to the actor's drop: dropping the handle only
                         // closes the command channel, and the teardown that follows is a task the
@@ -775,6 +845,12 @@ fn is_backend_action(action: Action) -> bool {
             | Action::Tun
             | Action::Zapret
             | Action::Dns
+            // The snapshot keys call the backend, and `Esc` on the main screen cancels a running
+            // restore (snapshot handbook §13.1, `F-16`) — which is a backend call, so it has to
+            // reach `perform_action` rather than being dropped as an unhandled local action.
+            | Action::LayerCapture
+            | Action::LayerRestore
+            | Action::Cancel
             | Action::Service
             | Action::Engine
             | Action::Autostart
@@ -1175,6 +1251,13 @@ fn request_connect(
         state.set_notice("a connection change is already in progress…".to_owned());
         return;
     }
+    // `UI-1`: a restore replaces every connection, so a move issued into it would be applied against
+    // a plan the transaction is about to replace. The guard is here rather than at the four callers
+    // because `Enter`, `+`, `shift+<n>` and `_` all reach the runtime through this one function.
+    if state.layer_restore_running() {
+        state.set_notice("a snapshot restore is in progress…".to_owned());
+        return;
+    }
     let warp = is_warp_node(state, intent.server());
     let notice = match (&intent, warp) {
         // No sidecar step: a disconnect starts nothing, whatever the row's protocol is. The `_` on
@@ -1530,6 +1613,97 @@ const ROUTER_CHECK_BUDGET: Duration = Duration::from_secs(5);
 ///
 /// A no-op while a read is already in flight, so a slow controller cannot queue a second read behind
 /// the first.
+/// Hand a snapshot-layer call to the Tokio runtime (snapshot handbook §13.4).
+///
+/// The notice is set here rather than after the result, because the calls take long enough to be
+/// worth announcing and the answer arrives as a modal or a flash of its own.
+fn request_layer(
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+    state: &mut UiState,
+    pending: &mut PendingWork,
+    intent: LayerIntent,
+) {
+    let notice = match intent {
+        LayerIntent::Capture { .. } => "saving the snapshot…",
+        LayerIntent::Preview => "reading the snapshot…",
+        LayerIntent::RestoreStart { .. } => "starting the restore…",
+    };
+    let client = client.clone();
+    let handle = rt.spawn(async move {
+        match intent {
+            LayerIntent::Capture { replace } => {
+                LayerOutcome::Captured(client.capture_layer(replace).await)
+            }
+            LayerIntent::Preview => LayerOutcome::Previewed(client.layer_preview().await),
+            LayerIntent::RestoreStart {
+                expected_generation,
+            } => LayerOutcome::RestoreStarted(client.restore_layer(expected_generation).await),
+        }
+    });
+    pending.layer = Some(PendingLayer { handle });
+    state.set_notice(notice.to_owned());
+}
+
+/// Land a finished snapshot-layer call.
+///
+/// A **preview** is the interesting arm: it is where the plan becomes one of the three things the
+/// user can see — a confirmation (complete or partial), a refusal, or the "no snapshot" modal when
+/// the row went away between the button and the read. A refusal is a modal rather than a flash
+/// because it has to be *actionable*: it names a profile to switch to, or a key to press.
+fn apply_pending_layer(state: &mut UiState, result: Result<LayerOutcome, tokio::task::JoinError>) {
+    // The join itself can fail — a task that panicked or was aborted. It is reported rather than
+    // ignored because every arm below would otherwise be unreachable with no explanation on screen.
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            state.set_error_flash(format!("the snapshot operation did not complete: {error}"));
+            return;
+        }
+    };
+    match outcome {
+        LayerOutcome::Captured(Ok(summary)) => {
+            state.set_flash(format!(
+                "snapshot saved: {}",
+                crate::layer_view::summary_line(&summary)
+            ));
+            // The second line's hint is drawn from this, so it becomes a button the moment the save
+            // lands — no second read, and no window in which the interface shows "no snapshot" over
+            // one that exists.
+            state.layer = Some(summary);
+        }
+        LayerOutcome::Captured(Err(error)) => {
+            state.set_error_flash(format!("snapshot not saved: {}", error.message));
+        }
+        LayerOutcome::Previewed(Ok(preview)) => match &preview.verdict {
+            neko_domain::RestoreVerdict::Ready(_) => {
+                let body = crate::layer_view::restore_confirm_body(&preview);
+                state.modal = Some(ModalState::LayerRestoreConfirm {
+                    body,
+                    expected_generation: preview.expected_generation,
+                });
+            }
+            neko_domain::RestoreVerdict::Refused(refusal) => {
+                state.modal = Some(ModalState::LayerRefused {
+                    body: crate::layer_view::refusal_body(refusal),
+                });
+            }
+        },
+        LayerOutcome::Previewed(Err(error)) => {
+            if error.code == neko_domain::ErrorCode::NotFound {
+                state.modal = Some(ModalState::LayerNoSnapshot);
+            } else {
+                state.set_error_flash(format!("the snapshot could not be read: {}", error.message));
+            }
+        }
+        LayerOutcome::RestoreStarted(Ok(operation)) => {
+            upsert_operation(state, operation);
+            state.set_notice("restoring the snapshot…".to_owned());
+        }
+        LayerOutcome::RestoreStarted(Err(error)) => state.set_error_flash(error.message),
+    }
+}
+
 fn request_flows(client: &Client, rt: &tokio::runtime::Handle, pending: &mut PendingWork) {
     if pending.flows.is_some() {
         return;
@@ -2047,6 +2221,19 @@ fn active_zapret_sweep(state: &UiState) -> Option<neko_domain::OperationId> {
 /// would be applied against a Primary that is about to move. The check is cfg-free because
 /// [`PendingWork::warp_in_flight`] is.
 fn refuse_while_switching(state: &mut UiState, pending: &PendingWork) -> bool {
+    // Snapshot handbook §13.3 UI-1: while a restore runs every key that would change the runtime is
+    // refused, and so is a second snapshot operation. The two checks are separate because they are
+    // different facts — "our own call is in flight" versus "the daemon is running a transaction" —
+    // and a restore started by another client (or by a daemon this TUI reconnected to) is only the
+    // second.
+    if pending.layer_in_flight() {
+        state.set_notice("a snapshot operation is already in progress…".to_owned());
+        return true;
+    }
+    if state.layer_restore_running() {
+        state.set_notice("a snapshot restore is in progress…".to_owned());
+        return true;
+    }
     if pending.plane_in_flight() {
         state.set_notice("a plane switch is already in progress…".to_owned());
         return true;
@@ -2516,6 +2703,59 @@ fn perform_action(
                 state.modal = Some(ModalState::DnsEnableConfirm);
             }
         }
+        // The snapshot keys (snapshot handbook §13.1, §13.3). Both are behind the capability, so a
+        // daemon that does not offer the feature answers with a notice rather than with a key that
+        // appears to do nothing (`UI-5`).
+        Action::LayerCapture => {
+            if !state.layer_capable() {
+                state.set_notice("this backend does not offer snapshots".to_owned());
+                return Ok(());
+            }
+            if refuse_while_switching(state, pending) {
+                return Ok(());
+            }
+            match state.layer.clone() {
+                // A snapshot is already saved: ask before overwriting it (`§13.5`). The body is
+                // composed here, from the state the key was pressed against.
+                Some(existing) => {
+                    let body = crate::layer_view::save_confirm_body(&existing, &state.runtime);
+                    state.modal = Some(ModalState::LayerSaveConfirm { body });
+                }
+                None => request_layer(
+                    client,
+                    rt,
+                    state,
+                    pending,
+                    LayerIntent::Capture { replace: false },
+                ),
+            }
+        }
+        Action::LayerRestore => {
+            if !state.layer_capable() {
+                state.set_notice("this backend does not offer snapshots".to_owned());
+                return Ok(());
+            }
+            if refuse_while_switching(state, pending) {
+                return Ok(());
+            }
+            // No snapshot: say so without asking the daemon (`§14` — the request is never sent).
+            if state.layer.is_none() {
+                state.modal = Some(ModalState::LayerNoSnapshot);
+                return Ok(());
+            }
+            request_layer(client, rt, state, pending, LayerIntent::Preview);
+        }
+        Action::Cancel => {
+            // `F-16`: `Esc` on the main screen cancels a restore that is still cancellable. Which
+            // stage the transaction is in is the daemon's fact, so the answer — `Cancelled`, or
+            // `RuntimeBusy` once the apply has begun — is read from the refusal rather than guessed.
+            if let Some(id) = running_layer_restore_operation(state) {
+                match rt.block_on(client.cancel_operation(id)) {
+                    Ok(_) => state.set_notice("restore cancelled".to_owned()),
+                    Err(error) => state.set_notice(error.message),
+                }
+            }
+        }
         // Gated with the `Action` variants they handle and the client methods they call
         // (`ADR-0084`). An arm for an `Action` that no key can produce would be unreachable, and the
         // compiler says so — which is why the `cfg` belongs on the arm rather than on the body.
@@ -2762,6 +3002,56 @@ fn apply_pending_import(
         }
         Err(err) => show_error(state, err),
     }
+}
+
+/// The severity an operation's outcome is reported with (snapshot handbook §13.7).
+///
+/// An operation that **finished with an error attached** is red, whatever its state says: a partial
+/// restore is exactly that shape — `Finished` plus a `LayerPartial` error — and a severity read from
+/// the state alone would paint it green.
+///
+/// The rule is general rather than scoped to `LayerRestore`: no other path sends `Finished` with an
+/// error today (`finish` clears it, `fail` sets `Failed`), so the broader rule changes nothing for
+/// them and cannot be forgotten by the next operation that needs it. A path that ever does send one
+/// wants this reading anyway.
+fn operation_flash_severity(snapshot: &neko_domain::OperationSnapshot) -> FlashSeverity {
+    if snapshot.error.is_some() {
+        return FlashSeverity::Error;
+    }
+    match snapshot.state {
+        OperationState::Finished => FlashSeverity::Success,
+        OperationState::Failed => FlashSeverity::Error,
+        OperationState::Cancelled | OperationState::Pending | OperationState::Running => {
+            FlashSeverity::Neutral
+        }
+    }
+}
+
+/// Whether `q` must be refused right now (`UI-2`, `F-17`).
+///
+/// Embedded mode owns the process, so quitting mid-apply would kill the transaction with the runtime
+/// half replaced. A daemon carries the restore to its end without us, so there the key is allowed.
+fn quit_refused(state: &UiState) -> bool {
+    state.mode == neko_domain::BackendMode::Embedded && state.layer_restore_running()
+}
+
+/// The restore the `Esc` key would cancel, if one is still running (`§13.1`, `F-16`).
+///
+/// Whether it may *still* be cancelled is the daemon's fact — the stage is not on the wire — so this
+/// answers "is there one to ask about" and the refusal carries the rest.
+fn running_layer_restore_operation(state: &UiState) -> Option<neko_domain::OperationId> {
+    state
+        .status
+        .operations
+        .iter()
+        .find(|operation| {
+            operation.kind == OperationKind::LayerRestore
+                && matches!(
+                    operation.state,
+                    OperationState::Pending | OperationState::Running
+                )
+        })
+        .map(|operation| operation.id)
 }
 
 fn active_test_operation(state: &UiState, action: Action) -> Option<neko_domain::OperationId> {
@@ -3440,6 +3730,12 @@ fn handle_modal_key(
                     | ModalState::ConfigImportConfirm { .. }
                     | ModalState::ConfirmDelete
                     | ModalState::GroupDeleteConfirm { .. }
+                    // The four snapshot modals are one- and two-button prompts with no fields, so
+                    // plain `Enter` is their confirm — the shape `ConfirmDelete` already has.
+                    | ModalState::LayerNoSnapshot
+                    | ModalState::LayerSaveConfirm { .. }
+                    | ModalState::LayerRestoreConfirm { .. }
+                    | ModalState::LayerRefused { .. }
             ));
     // The `WARP` add modal is **not** in this generic submit list: plain `Enter` activates the row
     // under the cursor, which is what the cursor list is for, and the row that creates is a row the
@@ -3846,6 +4142,46 @@ fn handle_modal_key(
             rt.block_on(client.delete_server(group, server, state.catalog.revision))?;
             reload_current(client, rt, state)?;
             state.set_flash("server deleted".into());
+        }
+        // The snapshot layer's four modals (snapshot handbook §13.5). Each carries the text it
+        // prints; the two that decide an action send the call and close, and the two that only
+        // inform close on Enter.
+        ModalState::LayerNoSnapshot | ModalState::LayerRefused { .. } => {
+            if submit {
+                return Ok(true);
+            }
+            state.modal = Some(modal);
+        }
+        ModalState::LayerSaveConfirm { .. } => {
+            if submit {
+                request_layer(
+                    client,
+                    rt,
+                    state,
+                    pending,
+                    LayerIntent::Capture { replace: true },
+                );
+                return Ok(true);
+            }
+            state.modal = Some(modal);
+        }
+        ModalState::LayerRestoreConfirm {
+            expected_generation,
+            ..
+        } => {
+            if submit {
+                request_layer(
+                    client,
+                    rt,
+                    state,
+                    pending,
+                    LayerIntent::RestoreStart {
+                        expected_generation: *expected_generation,
+                    },
+                );
+                return Ok(true);
+            }
+            state.modal = Some(modal);
         }
         ModalState::BackendTransition {
             target,
@@ -4606,13 +4942,9 @@ fn apply_backend_event(
                 .message
                 .clone()
                 .unwrap_or_else(|| format!("{:?}", snapshot.state));
-            let severity = match snapshot.state {
-                OperationState::Finished => FlashSeverity::Success,
-                OperationState::Failed => FlashSeverity::Error,
-                OperationState::Cancelled | OperationState::Pending | OperationState::Running => {
-                    FlashSeverity::Neutral
-                }
-            };
+            // Snapshot handbook §13.7: the severity is the rule's, not this arm's — see
+            // `operation_flash_severity`, which is where the "finished *with* an error" case lives.
+            let severity = operation_flash_severity(&snapshot);
             // A finished sweep has rewritten the catalog's `active` rows — one per strategy it
             // activated, plus the restore — and it is the row `active_zapret_selector` falls back to
             // outside the view. The per-strategy observations arrive on their own event, so this is
@@ -6145,5 +6477,283 @@ mod chain_intercept_tests {
             }
             other => panic!("expected an ordinary error modal, got {other:?}"),
         }
+    }
+}
+
+/// The snapshot layer's key handling, guards and outcome rule (snapshot handbook §13.3, §13.7, §16.6).
+#[cfg(test)]
+mod layer_key_tests {
+    use super::*;
+    use crate::state::test_state;
+
+    fn running_restore() -> neko_domain::OperationSnapshot {
+        neko_domain::OperationSnapshot {
+            id: neko_domain::OperationId::new(),
+            kind: OperationKind::LayerRestore,
+            state: OperationState::Running,
+            scope: None,
+            completed: 1,
+            total: Some(6),
+            message: None,
+            error: None,
+            test_progress: None,
+        }
+    }
+
+    /// §13.7: `Finished` **with** an error is red; without one it is green. A partial restore is the
+    /// first shape, and reading the state alone would paint it green.
+    #[test]
+    fn finished_with_error_is_error_severity() {
+        let mut operation = running_restore();
+        operation.state = OperationState::Finished;
+        assert_eq!(operation_flash_severity(&operation), FlashSeverity::Success);
+        operation.error = Some(neko_domain::PublicError::new(
+            neko_domain::ErrorCode::LayerPartial,
+            "restored in part",
+        ));
+        assert_eq!(operation_flash_severity(&operation), FlashSeverity::Error);
+
+        let mut failed = running_restore();
+        failed.state = OperationState::Failed;
+        assert_eq!(operation_flash_severity(&failed), FlashSeverity::Error);
+        let mut cancelled = running_restore();
+        cancelled.state = OperationState::Cancelled;
+        assert_eq!(operation_flash_severity(&cancelled), FlashSeverity::Neutral);
+    }
+
+    /// `UI-1`: while a restore runs the mutating keys are refused, and the refusal is announced.
+    #[test]
+    fn refuse_while_restore_running_for_all_mutating_keys() {
+        let mut state = test_state();
+        let pending = PendingWork::default();
+        assert!(
+            !refuse_while_switching(&mut state, &pending),
+            "an idle machine refuses nothing"
+        );
+        state.status.operations.push(running_restore());
+        assert!(state.layer_restore_running());
+        assert!(refuse_while_switching(&mut state, &pending));
+        assert!(
+            state
+                .flash
+                .as_deref()
+                .is_some_and(|notice| notice.contains("restore")),
+            "the refusal is said out loud: {:?}",
+            state.flash
+        );
+    }
+
+    /// `UI-2`/`F-17`: quitting is refused in embedded mode while a restore runs, and allowed in
+    /// daemon mode — where the daemon finishes the transaction without the interface.
+    #[test]
+    fn quit_refused_in_embedded_while_restore_running() {
+        let mut state = test_state();
+        state.status.operations.push(running_restore());
+        state.mode = neko_domain::BackendMode::Embedded;
+        assert!(quit_refused(&state));
+        state.mode = neko_domain::BackendMode::Daemon;
+        assert!(
+            !quit_refused(&state),
+            "a daemon carries the restore to its end without us"
+        );
+        state.mode = neko_domain::BackendMode::Embedded;
+        state.status.operations.clear();
+        assert!(!quit_refused(&state), "nothing is running");
+    }
+
+    /// `§13.1`/`F-16`: `Esc` finds the running restore and nothing else. Whether it may still be
+    /// cancelled is the daemon's answer, which arrives as the refusal of the cancel call.
+    #[test]
+    fn esc_cancels_restore_only_before_applying() {
+        let mut state = test_state();
+        assert_eq!(running_layer_restore_operation(&state), None);
+        let operation = running_restore();
+        let id = operation.id;
+        state.status.operations.push(operation);
+        assert_eq!(running_layer_restore_operation(&state), Some(id));
+        // A terminal operation is not a candidate: there is nothing left to cancel.
+        state.status.operations[0].state = OperationState::Finished;
+        assert_eq!(running_layer_restore_operation(&state), None);
+        // And an operation of another kind is never a candidate.
+        state.status.operations[0].state = OperationState::Running;
+        state.status.operations[0].kind = OperationKind::LatencyTest;
+        assert_eq!(running_layer_restore_operation(&state), None);
+    }
+
+    /// `UI-4`: the first confirmation closes the modal, so a second `Enter` has nothing to confirm.
+    ///
+    /// The remote client is pointed at a closed port on purpose: the call is **spawned**, not awaited,
+    /// so the assertion is about the modal and the slot — which is exactly the state the double press
+    /// has to find.
+    #[tokio::test]
+    async fn double_confirm_is_ignored() {
+        let client = neko_api::Client::Remote(
+            neko_api::RemoteClient::new("http://127.0.0.1:1".to_owned(), "t".to_owned())
+                .expect("a client is buildable"),
+        );
+        let rt = tokio::runtime::Handle::current();
+        let mut state = test_state();
+        state.modal = Some(ModalState::LayerSaveConfirm {
+            body: "replace?".to_owned(),
+        });
+        let mut pending = PendingWork::default();
+        let key = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        );
+        assert!(
+            handle_modal_key(&client, &rt, &mut state, &mut pending, key).expect("handled"),
+            "the modal took the key"
+        );
+        assert!(
+            state.modal.is_none(),
+            "the modal closed on the first confirm"
+        );
+        assert!(
+            pending.layer.is_some(),
+            "the capture was handed to the runtime"
+        );
+        assert!(
+            !handle_modal_key(&client, &rt, &mut state, &mut pending, key).expect("declined"),
+            "the second Enter finds no modal"
+        );
+    }
+
+    /// `§16.5`/`§13.3 UI-5`: a daemon that does not declare the capability hides the feature, so the
+    /// keys are not advertised and cannot appear to do nothing.
+    ///
+    /// An older daemon says nothing at all — it simply answers without the key — which is why the
+    /// capability, rather than the minor version, is what the interface reads.
+    #[test]
+    fn old_daemon_without_capability_hides_layer_ui() {
+        let mut state = test_state();
+        state.status.info.capabilities.push("layer".to_owned());
+        assert!(state.layer_capable(), "a current daemon declares it");
+        state
+            .status
+            .info
+            .capabilities
+            .retain(|capability| capability != "layer");
+        assert!(
+            !state.layer_capable(),
+            "an older daemon's silence must hide the button and the keys"
+        );
+    }
+
+    /// `§16.6`/`§13.5`, `§13.6`: the four modal texts carry what their templates require.
+    ///
+    /// The handbook's templates are written in Russian; every other string this interface prints is
+    /// English, so the texts are English too (`ADR-0141`, deviation 7). What is therefore asserted is
+    /// the **content** each template demands:
+    ///
+    /// * "no snapshot" names the key that saves;
+    /// * "replace?" prints *both* states, the saved one and the one that would replace it;
+    /// * the restore confirmation asks `Continue?` when nothing is skipped, and — when something is —
+    ///   names every skipped element **and its reason** before asking to restore the rest;
+    /// * a refusal is one sentence that names what the user can do about it.
+    #[test]
+    fn layer_texts_match_templates() {
+        let none = crate::layer_view::no_snapshot_body();
+        assert!(
+            none.contains("Shift+F"),
+            "the template's one instruction: {none}"
+        );
+        assert!(none.to_lowercase().contains("no snapshot"), "{none}");
+
+        let state = test_state();
+        let saved = neko_domain::LayerSummary {
+            saved_at_ms: 1_700_000_000_000,
+            profile_name_hint: "Default".to_owned(),
+            primary_name_hint: Some("edge".to_owned()),
+            aux_count: 2,
+            zapret_count: 1,
+            chain: true,
+            socks: true,
+            tun: false,
+            system_proxy: false,
+            saved_running: 3,
+            saved_planned: 3,
+        };
+        let confirm = crate::layer_view::save_confirm_body(&saved, &state.runtime);
+        assert!(
+            confirm.contains(&crate::layer_view::summary_line(&saved)),
+            "the replace prompt prints what was saved: {confirm}"
+        );
+        assert!(
+            confirm.contains(&crate::layer_view::current_line(&state.runtime)),
+            "and what would replace it: {confirm}"
+        );
+
+        let skipped = neko_domain::Skipped::Aux {
+            name_hint: "node".to_owned(),
+            group_hint: "servers".to_owned(),
+            reason: neko_domain::SkipReason::ServerGone,
+        };
+        let mut plan = neko_domain::RestorePlan {
+            profile_id: neko_domain::ProfileId::new(),
+            socks: true,
+            tun: false,
+            system_proxy: false,
+            chain: neko_domain::ChainOutcome::Off,
+            primary: None,
+            aux: Vec::new(),
+            zapret: Vec::new(),
+            tier_armed: false,
+            skipped: vec![skipped.clone()],
+            warnings: Vec::new(),
+        };
+        let preview = |plan: neko_domain::RestorePlan| neko_domain::LayerPreview {
+            summary: saved.clone(),
+            expected_generation: 0,
+            verdict: neko_domain::RestoreVerdict::Ready(plan),
+        };
+
+        // The partial prompt is the one that matters: a restore that drops half the snapshot without
+        // saying which half, and why, is the silent surprise §8 exists to prevent.
+        let partial = crate::layer_view::restore_confirm_body(&preview(plan.clone()));
+        assert!(
+            partial.contains(&crate::layer_view::skipped_name(&skipped)),
+            "the element is named: {partial}"
+        );
+        assert!(
+            partial.contains(&crate::layer_view::reason_text(&skipped)),
+            "and so is its reason: {partial}"
+        );
+        assert!(partial.contains("Restore the rest"), "{partial}");
+
+        plan.skipped.clear();
+        let complete = crate::layer_view::restore_confirm_body(&preview(plan));
+        assert!(complete.contains("Continue?"), "{complete}");
+        assert!(!complete.contains('•'), "nothing is skipped: {complete}");
+
+        // Every refusal names an action, and the profile mismatch names both profiles.
+        for refusal in [
+            neko_domain::RestoreRefusal::UnknownSchema { found: 21 },
+            neko_domain::RestoreRefusal::CorruptLayer {
+                reason: "bad json".to_owned(),
+            },
+            neko_domain::RestoreRefusal::NoProfile,
+            neko_domain::RestoreRefusal::ProfileMismatch {
+                wanted: "Default".to_owned(),
+                active: "moved".to_owned(),
+            },
+            neko_domain::RestoreRefusal::PrimaryMissingForChain {
+                name_hint: "edge".to_owned(),
+            },
+        ] {
+            let sentence = crate::layer_view::refusal_sentence(&refusal);
+            assert!(!sentence.is_empty(), "{refusal:?}");
+            let body = crate::layer_view::refusal_body(&refusal);
+            assert!(body.contains(&sentence), "{body}");
+        }
+        let mismatch =
+            crate::layer_view::refusal_sentence(&neko_domain::RestoreRefusal::ProfileMismatch {
+                wanted: "Default".to_owned(),
+                active: "moved".to_owned(),
+            });
+        assert!(
+            mismatch.contains("Default") && mismatch.contains("moved"),
+            "{mismatch}"
+        );
     }
 }

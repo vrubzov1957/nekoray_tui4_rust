@@ -5,6 +5,7 @@ pub mod app;
 pub mod chain_view;
 pub mod effects;
 pub mod input;
+pub mod layer_view;
 pub mod layout;
 pub mod modal;
 pub mod reducer;

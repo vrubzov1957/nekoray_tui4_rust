@@ -65,6 +65,31 @@ pub fn local_ipv4() -> Option<Ipv4Addr> {
     lan_interface().map(|interface| interface.address)
 }
 
+/// Whether `addr` can be bound right now — a `bind` probe and an immediate close (snapshot handbook
+/// §12.3).
+///
+/// # Why a probe and not a table
+///
+/// The caller is a restore deciding whether a pinned AUX port is still available, and the only
+/// authority on that is the kernel: a port a foreign process holds, a port a container published, a
+/// port left in `TIME_WAIT` by something else — all of them are "no" and none of them is written
+/// down anywhere this process can read. `TcpListener::bind` asks the kernel directly, and the
+/// listener is dropped on the same line, so the probe does not hold the port it just proved free.
+///
+/// # The address is the caller's decision
+///
+/// `addr` carries the interface as well as the port, and the caller chooses it: `0.0.0.0` for a
+/// LAN-shared channel (which is how the runtime binds it), `127.0.0.1` otherwise. A probe on
+/// loopback would call a port free that a `0.0.0.0` listener already holds, so the two must not be
+/// conflated.
+///
+/// A port our **own** runtime already holds must be excluded by the caller before it gets here:
+/// this probe would truthfully report it as busy, and the busy process would be us.
+#[must_use]
+pub fn port_is_free(addr: SocketAddr) -> bool {
+    std::net::TcpListener::bind(addr).is_ok()
+}
+
 /// An address found by the UDP-connect trick, named after the interface it was found on.
 ///
 /// A last resort, and documented as one: it is reached only when enumeration found nothing, which is
@@ -434,6 +459,28 @@ mod tests {
             address: address.parse().expect("a test address is a literal"),
             prefix_len,
         }
+    }
+
+    /// The probe answers the kernel's own question: a port something is listening on is busy, and
+    /// the same port is free once that listener is gone.
+    ///
+    /// The second half is a real probe of the same port rather than a different one, which is what
+    /// makes it a test of the probe rather than of "two ports are usually free": it holds a listener,
+    /// proves the probe says busy, drops the listener, and proves the probe says free. A listener
+    /// that never accepted a connection leaves no `TIME_WAIT`, so the answer flips immediately.
+    #[test]
+    fn a_port_somebody_listens_on_is_busy_and_becomes_free_when_they_stop() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
+        let addr = listener.local_addr().expect("local address");
+        assert!(
+            !port_is_free(addr),
+            "a listener is on {addr}, so the probe must say busy"
+        );
+        drop(listener);
+        assert!(
+            port_is_free(addr),
+            "the listener is gone, so {addr} must be free"
+        );
     }
 
     /// The measurement this module was rewritten for, as a test.

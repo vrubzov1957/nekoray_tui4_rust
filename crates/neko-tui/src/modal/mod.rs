@@ -87,6 +87,10 @@ pub fn render(frame: &mut Frame, state: &mut UiState) {
     let (px, py) = match modal {
         ModalState::Help => (82, 86),
         ModalState::ServerDetails { .. } => (82, 82),
+        // The snapshot modals are text, so they take the default width and a height that fits the
+        // longest body — a partial restore lists one line per skipped element.
+        ModalState::LayerNoSnapshot | ModalState::LayerRefused { .. } => (74, 50),
+        ModalState::LayerSaveConfirm { .. } | ModalState::LayerRestoreConfirm { .. } => (74, 60),
         _ => (74, 72),
     };
     let area = centered(px, py, frame.area());
@@ -644,6 +648,33 @@ pub fn render(frame: &mut Frame, state: &mut UiState) {
             )
             .block(block.title(" Enable DNS resolver? "))
             .wrap(Wrap { trim: false }),
+            area,
+        ),
+        // The snapshot layer's four modals (snapshot handbook §13.5). The bodies were composed by
+        // `layer_view` when the key was pressed, so nothing here re-reads state — the text cannot
+        // change under the cursor.
+        ModalState::LayerNoSnapshot => frame.render_widget(
+            Paragraph::new(crate::layer_view::no_snapshot_body())
+                .block(block.title(crate::layer_view::NO_SNAPSHOT_TITLE))
+                .wrap(Wrap { trim: false }),
+            area,
+        ),
+        ModalState::LayerSaveConfirm { body } => frame.render_widget(
+            Paragraph::new(body.as_str())
+                .block(block.title(crate::layer_view::SAVE_CONFIRM_TITLE))
+                .wrap(Wrap { trim: false }),
+            area,
+        ),
+        ModalState::LayerRestoreConfirm { body, .. } => frame.render_widget(
+            Paragraph::new(body.as_str())
+                .block(block.title(crate::layer_view::RESTORE_CONFIRM_TITLE))
+                .wrap(Wrap { trim: false }),
+            area,
+        ),
+        ModalState::LayerRefused { body } => frame.render_widget(
+            Paragraph::new(body.as_str())
+                .block(block.title(crate::layer_view::REFUSED_TITLE))
+                .wrap(Wrap { trim: false }),
             area,
         ),
         ModalState::QuitRuntime => frame.render_widget(Paragraph::new("Embedded mode owns every running plane: the sing-box processes and, when it is live, the zapret raw tier.\n\nEnter / Ctrl+S  stop runtime and quit safely\nEsc             cancel\n\nLeaving runtime behind is intentionally unavailable without a successful daemon handoff.").block(block.title(" Runtime is active ")).wrap(Wrap { trim: false }), area),

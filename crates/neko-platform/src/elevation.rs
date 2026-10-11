@@ -413,6 +413,39 @@ pub fn helper_is_privileged() -> bool {
     false
 }
 
+/// Whether TUN can be raised **without a prompt** right now (snapshot handbook §12.2).
+///
+/// This is the fact a snapshot restore reads instead of asking for a password. A restore runs as a
+/// background operation, and a system authorization prompt raised in the middle of a transaction is
+/// exactly what `ADR-0058` forbids — so the answer is either "yes, the helper is ready" or "no, skip
+/// TUN with a reason", and never a question.
+///
+/// On Unix that is [`helper_is_privileged`]: a root-owned, setuid helper beside the application.
+/// Working through `sudo` deliberately does **not** count — the lease that makes `sudo` promptless
+/// is a per-process cache this product does not own and cannot rely on across a restart, so a
+/// restore that counted it would be claiming an authorization it does not have.
+///
+/// On Windows it is [`win_helper_path`], because [`helper_is_privileged`] is always `false` there
+/// (the setuid mechanism does not exist). The exact privilege semantics on Windows are unverified
+/// (`O-3`, spike `L9`); if `L9` shows otherwise, the answer here becomes "skip TUN on Windows".
+#[cfg(unix)]
+#[must_use]
+pub fn tun_ready() -> bool {
+    helper_is_privileged()
+}
+
+#[cfg(windows)]
+#[must_use]
+pub fn tun_ready() -> bool {
+    win_helper_path().is_some()
+}
+
+#[cfg(not(any(unix, windows)))]
+#[must_use]
+pub fn tun_ready() -> bool {
+    false
+}
+
 /// The one-time commands that make the helper promptless — the only password this product asks for
 /// that it does not ask for again.
 ///
@@ -2166,5 +2199,23 @@ mod windows_tests {
                 Some("nekotui-win-helper.exe")
             );
         }
+    }
+}
+
+/// The snapshot handbook's TUN readiness (§12.2).
+///
+/// Unix-only, because the fact it reads is: on Windows the answer is a different function
+/// ([`win_helper_path`]) and the test would be measuring the wrong mapping.
+#[cfg(all(test, unix))]
+mod tun_ready_tests {
+    use super::*;
+
+    /// `tun_ready` is exactly the helper's privilege on Unix — no second opinion, no `sudo` lease
+    /// counted. The assertion is written against the function it delegates to rather than against a
+    /// literal `false`, so it holds on a machine that *has* an authorized helper as well as on this
+    /// one, and so a future change that stopped delegating would fail here.
+    #[test]
+    fn tun_ready_is_the_helpers_privilege_on_unix() {
+        assert_eq!(tun_ready(), helper_is_privileged());
     }
 }

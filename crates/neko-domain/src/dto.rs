@@ -83,6 +83,52 @@ pub struct BootstrapSnapshot {
     pub subscriptions: Vec<Subscription>,
     pub catalog: Option<CatalogSnapshot>,
     pub log_tail: Vec<crate::PublicLogEntry>,
+    /// The saved snapshot's one-line summary, or `None` when there is none (snapshot handbook
+    /// §10.2).
+    ///
+    /// It rides in the bootstrap for the same reason `system_proxy` rides in `StatusSnapshot`: the
+    /// second line's `restore` hint is drawn from it, and a second round trip would let the hint
+    /// and the runtime disagree about which moment they describe. `#[serde(default)]` keeps an older
+    /// peer's payload readable — a TUI talking to a daemon that predates the feature should see "no
+    /// snapshot", not fail to parse.
+    #[serde(default)]
+    pub layer: Option<LayerSummary>,
+}
+
+/// The saved snapshot, as the interface reads it (snapshot handbook §10.2).
+///
+/// Every `*_hint` is a name recorded **when the layer was taken**, not a live lookup: the layer is
+/// never cleaned up when a server is deleted (§8.4), so the hint is the only thing left to name a
+/// row that is gone.
+// The four flags are independent facts about a saved state — SOCKS, TUN, the system proxy and the
+// chain are four different subsystems — and folding them into an enum would make "SOCKS on, TUN off,
+// chain on" unrepresentable. The same argument `ServiceSnapshot` makes for its own four.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerSummary {
+    pub saved_at_ms: i64,
+    pub profile_name_hint: String,
+    pub primary_name_hint: Option<String>,
+    pub aux_count: u16,
+    pub zapret_count: u16,
+    pub chain: bool,
+    pub socks: bool,
+    pub tun: bool,
+    pub system_proxy: bool,
+    pub saved_running: u16,
+    pub saved_planned: u16,
+}
+
+/// What a restore would do, before it is confirmed (snapshot handbook §10.2).
+///
+/// `expected_generation` is read at the moment of the preview and quoted back by the confirm, which
+/// is what turns "the state moved under the modal" into a `StaleRevision` rather than a restore of
+/// the wrong thing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LayerPreview {
+    pub summary: LayerSummary,
+    pub expected_generation: u64,
+    pub verdict: crate::layer::RestoreVerdict,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

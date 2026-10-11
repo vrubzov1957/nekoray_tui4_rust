@@ -23,10 +23,11 @@ const MIGRATION_16: &str = include_str!("../migrations/0016_warp_profile_rows.sq
 const MIGRATION_17: &str = include_str!("../migrations/0017_warp_label.sql");
 const MIGRATION_18: &str = include_str!("../migrations/0018_warp_group_label_backfill.sql");
 const MIGRATION_19: &str = include_str!("../migrations/0019_chain_measured.sql");
+const MIGRATION_20: &str = include_str!("../migrations/0020_runtime_layer.sql");
 /// A **repair**, not a schema step — see the block in [`migrate`] and the file's own header for why
 /// it lives outside `migrations/`.
 const REPAIR_9: &str = include_str!("../repairs/0009_zapret_last_strategy_restored.sql");
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 19;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 20;
 
 pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
@@ -406,6 +407,20 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         tx.execute_batch(MIGRATION_19)?;
         tx.execute(
             "INSERT INTO schema_migrations(version, applied_at) VALUES(19, ?1)",
+            [now_ms()],
+        )?;
+        tx.commit()?;
+    }
+    if current < 20 {
+        // `0020` — the runtime snapshot layer's singleton row (snapshot handbook §6.1). A **new
+        // table** and nothing else, which is what the early return above requires: an older binary
+        // opening this database is not refused a newer schema, so a step that changed an existing
+        // table would hand that binary a shape it does not know. `migration_20_is_additive` asserts
+        // the property rather than trusting it.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_20)?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(20, ?1)",
             [now_ms()],
         )?;
         tx.commit()?;

@@ -3,12 +3,13 @@ use crate::{
     wire::{
         ApplyImport, AuxAction, BulkGroupAction, BulkResult, CHAIN_PATH, ChainAction, CreateGroup,
         DISCONNECT_PATH, DNS_DISABLE_PATH, DNS_DOCTOR_PATH, DNS_ENABLE_PATH, DeleteGroup,
-        GroupUris, PreviewImport, ProfileAction, ProfileDraft, RenameGroup, ReorderAction,
-        ReorderGroups, ReplaceRules, ServerAction, SetGroup, StartTest, SystemProxyAction,
-        TestModeWire, TestScopeWire, UpdateGroup, UpdateServerText, ZAPRET_ARM_PATH,
-        ZAPRET_CATALOG_PATH, ZAPRET_DISABLE_PATH, ZAPRET_ENABLE_PATH, ZAPRET_ENGINE_PATH,
-        ZAPRET_EXIT_DOWN_PATH, ZAPRET_EXIT_LAN_PATH, ZAPRET_EXIT_PATH, ZAPRET_TEST_PATH,
-        ZapretEnable, ZapretExitDown, ZapretExitLan, ZapretTestRequest,
+        GroupUris, LAYER_CAPTURE_PATH, LAYER_PATH, LAYER_PREVIEW_PATH, LAYER_RESTORE_PATH,
+        LayerCaptureAction, LayerRestoreAction, PreviewImport, ProfileAction, ProfileDraft,
+        RenameGroup, ReorderAction, ReorderGroups, ReplaceRules, ServerAction, SetGroup, StartTest,
+        SystemProxyAction, TestModeWire, TestScopeWire, UpdateGroup, UpdateServerText,
+        ZAPRET_ARM_PATH, ZAPRET_CATALOG_PATH, ZAPRET_DISABLE_PATH, ZAPRET_ENABLE_PATH,
+        ZAPRET_ENGINE_PATH, ZAPRET_EXIT_DOWN_PATH, ZAPRET_EXIT_LAN_PATH, ZAPRET_EXIT_PATH,
+        ZAPRET_TEST_PATH, ZapretEnable, ZapretExitDown, ZapretExitLan, ZapretTestRequest,
     },
 };
 // The WARP wire names, imported separately from the tree above because an attribute on a nested
@@ -134,6 +135,12 @@ impl ApiServer {
             .route(CHAIN_PATH, post(set_chain))
             .route(DISCONNECT_PATH, post(disconnect_primary))
             .route("/v1/runtime/flows", get(runtime_flows))
+            // The snapshot layer (snapshot handbook §10.1). Two reads and two writes; the reads
+            // take no lock, and the restore answers with an operation rather than waiting.
+            .route(LAYER_PATH, get(layer_summary))
+            .route(LAYER_CAPTURE_PATH, post(layer_capture))
+            .route(LAYER_PREVIEW_PATH, get(layer_preview))
+            .route(LAYER_RESTORE_PATH, post(layer_restore))
             .route("/v1/system-proxy", post(system_proxy))
             // The resolver. The state is read through `StatusSnapshot`, so what is here is the two
             // user actions and the diagnostic — see [`crate::wire::DNS_STATUS_PATH`] for why the read
@@ -533,6 +540,51 @@ async fn disconnect_primary(
 ) -> Result<Json<neko_domain::RuntimeSnapshot>, ApiErr> {
     Ok(Json(s.app.disconnect_primary().await?))
 }
+/// `GET /v1/layer` — the saved snapshot's summary, or `null` (snapshot handbook §10.1).
+///
+/// `null` is a legitimate answer and means "nothing is saved". A row this build cannot summarise is
+/// an error rather than a `null`: reporting "nothing is saved" about a snapshot the user took is the
+/// class of claim `ADR-0037` forbids.
+async fn layer_summary(
+    State(s): State<ApiState>,
+) -> Result<Json<Option<neko_domain::LayerSummary>>, ApiErr> {
+    Ok(Json(s.app.layer_summary().await?))
+}
+
+/// `POST /v1/layer/capture` — save the current runtime state.
+///
+/// `replace` is the confirmation; without it a second capture is `409 Conflict`, which is the answer
+/// the interface turns into its "replace?" modal.
+async fn layer_capture(
+    State(s): State<ApiState>,
+    Json(v): Json<LayerCaptureAction>,
+) -> Result<Json<neko_domain::LayerSummary>, ApiErr> {
+    Ok(Json(s.app.capture_layer(v.replace).await?))
+}
+
+/// `GET /v1/layer/preview` — what a restore would do, without doing it.
+///
+/// The verdict rides in the payload, refusals included, so a caller reads one answer rather than a
+/// status code and a body.
+async fn layer_preview(
+    State(s): State<ApiState>,
+) -> Result<Json<neko_domain::LayerPreview>, ApiErr> {
+    Ok(Json(s.app.preview_layer().await?))
+}
+
+/// `POST /v1/layer/restore` — start the restore transaction.
+///
+/// Answers with the operation immediately. The transaction runs off the request: it can take tens of
+/// seconds with WARP nodes, and the caller watches `OperationProgress` / `OperationFinished` exactly
+/// as for a test sweep. A refusal that can be decided synchronously — no snapshot, a stale token, a
+/// plan that cannot be restored — is the HTTP answer instead.
+async fn layer_restore(
+    State(s): State<ApiState>,
+    Json(v): Json<LayerRestoreAction>,
+) -> Result<Json<neko_domain::OperationSnapshot>, ApiErr> {
+    Ok(Json(s.app.restore_layer(v.expected_generation).await?))
+}
+
 async fn system_proxy(
     State(s): State<ApiState>,
     Json(v): Json<SystemProxyAction>,
@@ -911,6 +963,13 @@ impl IntoResponse for ApiErr {
             // it — the server named already holds the Primary role. A conflict with the current state,
             // the same shape as the two above.
             | ErrorCode::AuxMatchesPrimary
+            // Snapshot handbook §10.4: the three layer codes that are operation outcomes rather than
+            // request answers. They never reach this mapping from the routes that produce them, but
+            // the handbook requires an explicit branch for each so that none of them can fall into
+            // the `_` arm's 500 and be read as a server fault.
+            | ErrorCode::LayerPartial
+            | ErrorCode::LayerRolledBack
+            | ErrorCode::LayerRecoveryNeeded
             | ErrorCode::TestBusy => StatusCode::CONFLICT,
             ErrorCode::ImportExpired => StatusCode::GONE,
             ErrorCode::UnsupportedProtocol
@@ -921,6 +980,10 @@ impl IntoResponse for ApiErr {
             // it cannot be put behind a chain. The same class as the ordinary protocol refusal beside
             // it — the request is understood and cannot be served — so the same status.
             | ErrorCode::ChainUnsupportedProtocol
+            // Snapshot handbook §10.4: the request is well formed and the snapshot cannot be
+            // restored — an unknown schema, a corrupt layer, a missing profile or Primary. The same
+            // class as the two above: understood, and unservable.
+            | ErrorCode::LayerRefused
             | ErrorCode::ZapretIncompatibleField => StatusCode::UNPROCESSABLE_ENTITY,
             ErrorCode::Timeout => StatusCode::REQUEST_TIMEOUT,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
@@ -937,5 +1000,55 @@ mod neko_store_wire {
         pub updated: usize,
         pub removed: usize,
         pub revision: u64,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::response::IntoResponse;
+
+    fn status_for(code: ErrorCode) -> StatusCode {
+        ApiErr(PublicError::new(code, "x")).into_response().status()
+    }
+
+    /// Snapshot handbook §10.4/§16.5: each of the four layer codes has an explicit branch, and none
+    /// of them falls into the `_` arm's 500. The three operation-outcome codes are 409 and the one
+    /// request-level refusal is 422 — asserted individually, because "it is not 500" would also pass
+    /// for a mapping that made them all 404.
+    #[test]
+    fn api_error_mapping_covers_layer_codes() {
+        assert_eq!(
+            status_for(ErrorCode::LayerRefused),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(status_for(ErrorCode::LayerPartial), StatusCode::CONFLICT);
+        assert_eq!(status_for(ErrorCode::LayerRolledBack), StatusCode::CONFLICT);
+        assert_eq!(
+            status_for(ErrorCode::LayerRecoveryNeeded),
+            StatusCode::CONFLICT
+        );
+    }
+
+    /// The refusal that is a request answer maps to 422, and not to the `_` arm.
+    #[test]
+    fn layer_refused_maps_to_422() {
+        assert_eq!(
+            status_for(ErrorCode::LayerRefused),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
+    /// The existing codes are untouched by the new arms — a regression guard for the two `match`
+    /// lists the layer's codes were added to.
+    #[test]
+    fn the_neighbouring_codes_keep_their_status() {
+        assert_eq!(status_for(ErrorCode::RuntimeBusy), StatusCode::CONFLICT);
+        assert_eq!(status_for(ErrorCode::StaleRevision), StatusCode::CONFLICT);
+        assert_eq!(
+            status_for(ErrorCode::UnsupportedProtocol),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(status_for(ErrorCode::NotFound), StatusCode::NOT_FOUND);
     }
 }

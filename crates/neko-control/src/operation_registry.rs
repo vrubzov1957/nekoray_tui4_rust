@@ -47,6 +47,30 @@ enum Msg {
         error: PublicError,
         reply: oneshot::Sender<Result<OperationSnapshot, PublicError>>,
     },
+    /// Finish **successfully but with an error attached** (snapshot handbook §10.6).
+    ///
+    /// The shape a partial restore needs: the transaction completed, and the outcome is worth
+    /// reporting as an error because something was skipped. `Fail` cannot express it — that is a
+    /// failed operation — and `Finish` cannot either, because the interface decides the footer's
+    /// severity from `error.is_some()` (§13.7), so an errorless `Finished` would paint a partial
+    /// restore green.
+    FinishWithError {
+        id: OperationId,
+        message: Option<String>,
+        error: PublicError,
+        reply: oneshot::Sender<Result<OperationSnapshot, PublicError>>,
+    },
+    /// Finish as **cancelled** with a message (§10.6).
+    ///
+    /// Distinct from `Cancel`, which is the *request* to cancel and answers the caller; this is the
+    /// task reporting that it honoured one. The distinction matters for a restore, where a cancel
+    /// before `T5` also puts stopped zapret exits back: the operation is `Cancelled` and the message
+    /// says what was restored.
+    FinishCancelled {
+        id: OperationId,
+        message: Option<String>,
+        reply: oneshot::Sender<Result<OperationSnapshot, PublicError>>,
+    },
     Cancel {
         id: OperationId,
         reply: oneshot::Sender<Result<OperationSnapshot, PublicError>>,
@@ -198,6 +222,49 @@ impl OperationRegistry {
                                     entry.snapshot.state = OperationState::Failed;
                                     entry.snapshot.message = Some(error.message.clone());
                                     entry.snapshot.error = Some(error);
+                                }
+                                entry.snapshot.clone()
+                            });
+                        let _ = reply.send(result);
+                    }
+                    Msg::FinishWithError {
+                        id,
+                        message,
+                        mut error,
+                        reply,
+                    } => {
+                        let result = entries
+                            .get_mut(&id)
+                            .ok_or_else(|| {
+                                PublicError::new(ErrorCode::NotFound, "operation not found")
+                            })
+                            .map(|entry| {
+                                if entry.snapshot.state != OperationState::Cancelled {
+                                    error.operation_id = Some(id);
+                                    entry.snapshot.state = OperationState::Finished;
+                                    if let Some(total) = entry.snapshot.total {
+                                        entry.snapshot.completed = total;
+                                    }
+                                    entry.snapshot.message = message;
+                                    entry.snapshot.error = Some(error);
+                                }
+                                entry.snapshot.clone()
+                            });
+                        let _ = reply.send(result);
+                    }
+                    Msg::FinishCancelled { id, message, reply } => {
+                        let result = entries
+                            .get_mut(&id)
+                            .ok_or_else(|| {
+                                PublicError::new(ErrorCode::NotFound, "operation not found")
+                            })
+                            .map(|entry| {
+                                if matches!(
+                                    entry.snapshot.state,
+                                    OperationState::Running | OperationState::Pending
+                                ) {
+                                    entry.snapshot.state = OperationState::Cancelled;
+                                    entry.snapshot.message = message;
                                 }
                                 entry.snapshot.clone()
                             });
@@ -365,6 +432,48 @@ impl OperationRegistry {
             .send(Msg::Fail {
                 id,
                 error,
+                reply: tx,
+            })
+            .await
+            .map_err(closed)?;
+        rx.await.map_err(closed)?
+    }
+
+    /// Finish **successfully with an error attached** (snapshot handbook §10.6).
+    ///
+    /// The partial-restore outcome: the operation is `Finished`, and `error` is what tells the footer
+    /// to paint it red (§13.7). `fail` is not a substitute — that would claim the operation did not
+    /// complete.
+    pub async fn finish_with_error(
+        &self,
+        id: OperationId,
+        message: Option<String>,
+        error: PublicError,
+    ) -> Result<OperationSnapshot, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Msg::FinishWithError {
+                id,
+                message,
+                error,
+                reply: tx,
+            })
+            .await
+            .map_err(closed)?;
+        rx.await.map_err(closed)?
+    }
+
+    /// Report that the task honoured a cancellation (§10.6).
+    pub async fn finish_cancelled(
+        &self,
+        id: OperationId,
+        message: Option<String>,
+    ) -> Result<OperationSnapshot, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Msg::FinishCancelled {
+                id,
+                message,
                 reply: tx,
             })
             .await
