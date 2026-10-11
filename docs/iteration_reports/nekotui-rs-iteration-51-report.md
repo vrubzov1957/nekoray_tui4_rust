@@ -530,3 +530,88 @@ the open one now in the slice.
 **`S-R12`** — the live spike: a chain of real nodes restored end to end. What opened is the capability;  
 the verification is the same "live-unverified" status the rest of the feature carries, and a failing  
 live chain restore now exercises the transaction's rollback rather than being unreachable.
+
+---
+
+## 12. The group manager acted on the wrong group, and the two protected rows now refuse by name
+
+Found by the owner, running the packaged build: *"G группа неверно индекс вычисляется — мы учитываем
+warp и zapret группы виртуальные и переходы вроде работают; но когда жмем D — то запускается удаление
+не той группы."* Both halves are recorded here — the index defect and the safeguard the same report
+asked for.
+
+### 12.1 The defect: a position is not a `groups` index
+
+The `G` modal's cursor is a **position in the walk order** — the same order `modal::group_manager_rows`
+draws: the virtual `Zapret` entry first while the raw tier is on, then the stored groups in
+`group_order()`'s order. Three of the modal's per-group keys read that position correctly, through the
+walk; **`D` and `e` did not** — they read `state.groups.get(index - offset)`, the row the *database*
+happens to hold at that slot.
+
+The two numbers are equal only in the default view, and there are two ways to leave it:
+
+| Condition | What `groups[index - offset]` gives |
+|---|---|
+| A sort is applied (`s`) | `group_order()` is a **permutation** of `groups`, so the slot names some other group. With four groups sorted by name the walk reads `WARP, Default, alpha, Zeta` while `groups` reads `Zeta, alpha, Default, WARP` — every position disagrees. |
+| The `WARP` group is hidden (`w`) | `group_order()` **drops** the row, so the walk is one shorter than `groups` and every position after it shifts by one. |
+
+So `D` confirmed the deletion of a group the cursor was not on — a destructive key reading a stale
+order. The same report suspected the *measurements* were leaving directly; that turned out to be a
+display bug (§11.2). This one was real.
+
+A second, quieter half of the same defect: the cursor's wrap count was `groups.len() + offset` rather
+than `group_count()`. With `WARP` hidden that is one more than the list has rows, so `↑` from the top
+could land the cursor on a row nothing is drawn for — where `D` and `e` then did nothing at all and
+showed no error.
+
+### 12.2 The fix
+
+One conversion, used by every per-group key:
+
+* `manager_group_ref(state, index) -> Option<GroupRef>` — the entry at a walk position, via
+  `UiState::group_ref_at`. The virtual entry and a position past the end answer `None`.
+* `manager_group(state, index) -> Option<GroupSummary>` — the stored group that reference names.
+* `positions` is now `state.group_count()`, the walk's length.
+
+`Shift+↑↓`/`KJ` (reorder) and `s` (sort) already went through `group_order()`; they now go through the
+same helper, so there is one answer to "which row is the cursor on" in the whole arm.
+
+### 12.3 The safeguard: the two rows a user must not delete
+
+`D` on either of them now opens **`ModalState::GroupDeleteRefused`** instead of a delete confirmation:
+
+* **The virtual `Zapret` entry** — a view over the raw tier's strategies with no row behind it. The
+  refusal says press **`z`**, which turns the tier off and takes the entry out of the list.
+* **The `WARP` group** — a real, deletable-looking row that is where acquired nodes live. Deleting it
+  would not switch WARP off; it would drop the tunnels and leave the next acquire with nowhere to put a
+  node. The refusal says press **`w`**, which hides the group.
+* A raw-tier **storage partition** (`!GroupKind::is_user_group()`) that ever reaches the list is
+  treated as `Zapret` and gets the same answer.
+
+A modal rather than the inline `error` line the other refusals in this modal use, because the sentence
+the user needs is three clauses and a key, and the error line is one line of a list they are scrolling
+past. `Enter` and `Esc` both dismiss it and return the cursor to the row it was raised on.
+
+### 12.4 Files
+
+| File | Change |
+|---|---|
+| `crates/neko-tui/src/app.rs` | `manager_group_ref` / `manager_group` / `group_delete_refusal` + `ProtectedRow`; the `D`, `e`/`v`/`E`, reorder and sort-follow paths read the walk; `positions` is `group_count()`; the `GroupDeleteRefused` arm and its `Esc` return |
+| `crates/neko-tui/src/state.rs` | `ModalState::GroupDeleteRefused { title, body, manager_index }` |
+| `crates/neko-tui/src/modal/mod.rs` | its render arm |
+
+### 12.5 Checks
+
+| Check | Result |
+|---|---|
+| `cargo test --workspace --locked --no-fail-fast` | **1396 passed / 6 failed / 6 ignored** — the 6 are the known environmental `ps` failures |
+| `cargo test -p neko-tui --lib group_manager_tests` | **5 passed / 0 failed** (all five new) |
+| `cargo fmt --all -- --check` | clean |
+| `cargo check --workspace --all-targets --all-features --locked` | warning-free |
+| `cargo clippy -p neko-tui --all-targets --all-features --locked --no-deps` | **exit 0**, no findings on added lines (attribution against `git diff -U0`) |
+| `python3 scripts/verify-static.py` | **205 passed / 0 failed / 1 warn** (the in-tree `dist`/`target` hygiene notice) |
+
+The five tests: the cursor reads the walk order and not the database slot (under a name sort); a hidden
+`WARP` group shortens the walk below the database count; the virtual `Zapret` entry is refused and the
+refusal names `z`; the `WARP` group is refused and the refusal names `w` (and *not* `z`); and an
+ordinary group is **not** refused — the safeguard must not fire on everything.

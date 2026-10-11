@@ -13,8 +13,8 @@ use crossterm::{
 };
 use neko_api::Client;
 use neko_domain::{
-    BackendMode, ErrorCode, Event, GroupKind, OperationKind, OperationState, RuntimeStatus,
-    ServiceAction, SourceKind, SystemProxyStatus, TestOrder,
+    BackendMode, ErrorCode, Event, GroupKind, GroupSummary, OperationKind, OperationState,
+    RuntimeStatus, ServiceAction, SourceKind, SystemProxyStatus, TestOrder,
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
 use std::{
@@ -3611,6 +3611,102 @@ fn clamp_group_position(state: &UiState, position: usize) -> usize {
     position.min(state.group_count().saturating_sub(1))
 }
 
+/// The entry the `G` modal's cursor is on, as a walk-order reference.
+///
+/// The modal's cursor is a **position in the walk order**, which is the order
+/// `modal::group_manager_rows` draws: the virtual `Zapret` entry first while it is present, then the
+/// stored groups in [`UiState::group_order`]'s order. That order is a *permutation* of `groups` as
+/// soon as a sort is applied, and *shorter* than `groups` while the `WARP` group is hidden, so a
+/// position and a `groups` index are two different numbers that happen to agree only in the default
+/// view.
+///
+/// Reading `groups[position - offset]` — what the per-group keys used to do — is therefore right by
+/// accident: under a sort it names some other group, and with `WARP` hidden it is off by one for
+/// every row after it. That is how `D` came to confirm the deletion of a group the cursor was not
+/// on. The rows come from `group_order()`, so the row the cursor is on has to be read from the same
+/// walk; this is the one place that does it.
+#[must_use]
+fn manager_group_ref(state: &UiState, index: usize) -> Option<crate::state::GroupRef> {
+    state.group_ref_at(index)
+}
+
+/// The stored group the cursor is on, cloned — what every per-group action needs.
+///
+/// `None` on the virtual entry and past the end of the list, so a caller cannot act on a row the
+/// walk does not hold.
+#[must_use]
+fn manager_group(state: &UiState, index: usize) -> Option<GroupSummary> {
+    let crate::state::GroupRef::Real(stored) = manager_group_ref(state, index)? else {
+        return None;
+    };
+    state.groups.get(stored).cloned()
+}
+
+/// What `D` says when the row it was pressed on cannot be deleted.
+///
+/// Two rows, and both are rows a user asks to delete by mistake: the virtual `Zapret` entry is a
+/// view with no row behind it, and the `WARP` group is a real row whose deletion would not switch
+/// WARP off — it would drop the tunnels and leave the subsystem with nowhere to put the next one.
+/// Each answer names the key that does what the user actually wanted, because "cannot be deleted"
+/// alone leaves them nowhere to go.
+#[must_use]
+fn group_delete_refusal(state: &UiState, index: usize) -> Option<(String, String)> {
+    let reference = manager_group_ref(state, index)?;
+    // Which of the three it is decides the key the body names, so it is answered here rather than
+    // by a caller that would have to repeat the two predicates.
+    let kind = match reference {
+        crate::state::GroupRef::Zapret => ProtectedRow::Zapret,
+        crate::state::GroupRef::Real(stored) => {
+            let group = state.groups.get(stored)?;
+            if group.warp_label {
+                ProtectedRow::Warp(group.name.clone())
+            } else if group.kind.is_user_group() {
+                return None;
+            } else {
+                ProtectedRow::Zapret
+            }
+        }
+    };
+    Some((kind.title(), kind.body()))
+}
+
+/// Which protected row a refusal is about — the one thing that decides what the body says.
+enum ProtectedRow {
+    /// The virtual `Zapret` entry, or a raw-tier storage partition that reached the list.
+    Zapret,
+    /// The `WARP` group: a real, deletable-looking row that is the subsystem's storage.
+    Warp(String),
+}
+
+impl ProtectedRow {
+    #[must_use]
+    fn title(&self) -> String {
+        match self {
+            Self::Zapret => " Zapret cannot be deleted ".to_owned(),
+            Self::Warp(_) => " WARP cannot be deleted ".to_owned(),
+        }
+    }
+
+    #[must_use]
+    fn body(&self) -> String {
+        match self {
+            Self::Zapret => "Zapret is the raw tier's surface, not a group you manage: the entry is \
+                             a view over its strategies, and the row behind it is the storage the \
+                             strategies hang from. Deleting either would take the tier's own catalog \
+                             with it.\n\nTo take Zapret out of this list, press z: that turns the \
+                             raw tier off, and the entry goes with it. Press z again to bring it \
+                             back.\n\nEnter / Esc  back to the group list"
+                .to_owned(),
+            Self::Warp(name) => format!(
+                "'{name}' is the group the WARP subsystem keeps its acquired nodes in. Deleting it \
+                 would not switch WARP off — it would drop the tunnels and leave the next acquire \
+                 with nowhere to put a node.\n\nTo take the group out of this list, press w: that \
+                 hides it. Press w again to bring it back.\n\nEnter / Esc  back to the group list"
+            ),
+        }
+    }
+}
+
 fn public_error_text(error: &neko_domain::PublicError) -> String {
     error.detail.as_deref().map_or_else(
         || error.message.clone(),
@@ -3712,7 +3808,8 @@ fn handle_modal_key(
                     error: None,
                 });
             }
-            ModalState::GroupDeleteConfirm { manager_index, .. } => {
+            ModalState::GroupDeleteConfirm { manager_index, .. }
+            | ModalState::GroupDeleteRefused { manager_index, .. } => {
                 state.modal = Some(ModalState::GroupManager {
                     index: clamp_group_position(state, *manager_index),
                     error: None,
@@ -4337,6 +4434,19 @@ fn handle_modal_key(
         ModalState::ZapretEngineUnavailable { .. } if submit || key.code == KeyCode::Enter => {
             return Ok(true);
         }
+        // A refusal has nothing to confirm, so `Enter` dismisses it exactly as Esc does — the same
+        // rule the other two refusals above follow. It returns to the group manager rather than
+        // closing outright: the user was doing something in that list and the row they were on is
+        // where they belong.
+        ModalState::GroupDeleteRefused { manager_index, .. }
+            if submit || key.code == KeyCode::Enter =>
+        {
+            state.modal = Some(ModalState::GroupManager {
+                index: clamp_group_position(state, *manager_index),
+                error: None,
+            });
+            return Ok(true);
+        }
         ModalState::GroupDeleteConfirm {
             group_id,
             revision,
@@ -4372,8 +4482,17 @@ fn handle_modal_key(
             // (`group_ref_position`). Everything below that acts on a stored group maps the position
             // through the walk order first; position 0 below the offset has no stored group to act
             // on, and says so rather than acting on the wrong one.
+            //
+            // The mapping is [`manager_group_ref`] and nothing else. `groups[index - offset]` is the
+            // row the *database* holds at that slot, which is the row the modal draws only while the
+            // list is unsorted and nothing is hidden: a sort permutes the two, and `w` makes the
+            // walk one shorter than `groups`. Under either, `D` and `e` used to act on a group the
+            // cursor was not on.
             let offset = usize::from(state.zapret_entry_present());
-            let positions = state.groups.len() + offset;
+            // The walk's length, not `groups.len() + offset`: hiding the `WARP` group removes a row
+            // from the list without removing it from `groups`, and a cursor allowed to wrap into the
+            // gap would sit on a row no group is drawn for.
+            let positions = state.group_count();
             let reorder_delta = match key.code {
                 KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => Some(-1),
                 KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => Some(1),
@@ -4396,7 +4515,9 @@ fn handle_modal_key(
                          groups by hand",
                         state.group_sort.label()
                     ));
-                } else if let Some(mut stored) = state.group_order().get(*index - offset).copied() {
+                } else if let Some(crate::state::GroupRef::Real(mut stored)) =
+                    manager_group_ref(state, *index)
+                {
                     // The helper writes back the index it moved *within `groups`*, so it is handed a
                     // stored row and the cursor is re-derived from the walk order on the way back —
                     // the modal's cursor is a position, the helper's is a stored row.
@@ -4444,14 +4565,10 @@ fn handle_modal_key(
                     // on row 4 would leave it pointing at a different group than the one the user had
                     // selected — the row under their eyes is the thing they are pointing at. The
                     // virtual entry is position 0 in every mode, so it has nothing to follow.
-                    let followed = (*index >= offset)
-                        .then(|| state.group_order().get(*index - offset).copied())
-                        .flatten();
+                    let followed = manager_group_ref(state, *index);
                     state.group_sort = state.group_sort.cycle();
                     if let Some(row) = followed {
-                        *index = state
-                            .group_ref_position(crate::state::GroupRef::Real(row))
-                            .unwrap_or(*index);
+                        *index = state.group_ref_position(row).unwrap_or(*index);
                     }
                     *error = None;
                     state.set_flash(format!("groups sorted by {}", state.group_sort.label()));
@@ -4484,7 +4601,7 @@ fn handle_modal_key(
                 KeyCode::Char('e' | 'v' | 'E') => {
                     if *index < offset {
                         *error = Some("the Zapret entry is virtual; it has nothing to edit".into());
-                    } else if let Some(group) = state.groups.get(*index - offset).cloned() {
+                    } else if let Some(group) = manager_group(state, *index) {
                         let url = state
                             .subscriptions
                             .iter()
@@ -4505,18 +4622,29 @@ fn handle_modal_key(
                     }
                 }
                 KeyCode::Char('D') | KeyCode::Delete => {
-                    if *index < offset {
-                        *error =
-                            Some("the Zapret entry is virtual; it has nothing to delete".into());
-                    } else if let Some(group) = state.groups.get(*index - offset).cloned() {
-                        state.modal = Some(ModalState::GroupDeleteConfirm {
-                            group_id: group.id,
-                            revision: group.revision,
-                            name: group.name,
+                    // The two rows that must not be deleted answer with a modal that names the key
+                    // which does what the user wanted (`w` for the WARP group, `z` for the raw
+                    // tier), rather than with a one-line error in a list they are scrolling past.
+                    if let Some((title, body)) = group_delete_refusal(state, *index) {
+                        state.modal = Some(ModalState::GroupDeleteRefused {
+                            title,
+                            body,
                             manager_index: *index,
-                            error: None,
                         });
                         return Ok(true);
+                    }
+                    match manager_group(state, *index) {
+                        Some(group) => {
+                            state.modal = Some(ModalState::GroupDeleteConfirm {
+                                group_id: group.id,
+                                revision: group.revision,
+                                name: group.name,
+                                manager_index: *index,
+                                error: None,
+                            });
+                            return Ok(true);
+                        }
+                        None => *error = Some("this row holds no group to delete".into()),
                     }
                 }
                 KeyCode::Char('r') => {
@@ -6763,5 +6891,162 @@ mod layer_key_tests {
             mismatch.contains("Default") && mismatch.contains("moved"),
             "{mismatch}"
         );
+    }
+}
+
+#[cfg(test)]
+mod group_manager_tests {
+    use super::*;
+    use crate::state::{GroupRef, GroupSort, test_state};
+    use neko_domain::{GroupId, ZapretEngineSnapshot, ZapretEngineStatus};
+
+    fn group(name: &str, server_count: u32, warp_label: bool) -> GroupSummary {
+        GroupSummary {
+            id: GroupId::new(),
+            name: name.to_owned(),
+            kind: GroupKind::Manual,
+            revision: 0,
+            server_count,
+            zapret_strategy_count: 0,
+            traffic_up_total: 0,
+            traffic_down_total: 0,
+            last_update_at_ms: None,
+            last_error: None,
+            warp_label,
+        }
+    }
+
+    /// Deliberately not alphabetical: `Zeta` before `alpha` before `Default`, so a read that goes
+    /// through `groups` instead of the walk order cannot agree with one that does not.
+    fn state() -> UiState {
+        let mut state = test_state();
+        state.groups = vec![
+            group("Zeta", 3, false),
+            group("alpha", 10, false),
+            group("Default", 1, false),
+            group("WARP", 2, true),
+        ];
+        state.status.current_group_id = Some(state.groups[2].id);
+        state
+    }
+
+    fn armed(state: &mut UiState) {
+        state.zapret = ZapretEngineSnapshot {
+            status: ZapretEngineStatus::Armed,
+            ..ZapretEngineSnapshot::default()
+        };
+    }
+
+    /// The defect this module exists for: the cursor is a position in the walk order, and a
+    /// `groups` index is not one. Sorted by name the list reads `WARP, Default, alpha, Zeta`
+    /// (`WARP` partitioned to the front, `Default` pinned) while `groups` reads
+    /// `Zeta, alpha, Default, WARP` — so every position names a different group, and position 0 is
+    /// the row `D` used to get wrong.
+    #[test]
+    fn the_cursor_reads_the_walk_order_and_not_the_database_slot() {
+        let mut state = state();
+        state.group_sort = GroupSort::NameAsc;
+
+        assert_eq!(
+            manager_group(&state, 0).map(|group| group.name),
+            Some("WARP".to_owned()),
+            "position 0 is the row the modal draws: `groups[3]`, not `groups[0]`"
+        );
+        assert_eq!(
+            manager_group(&state, 1).map(|group| group.name),
+            Some("Default".to_owned()),
+            "the pinned row, which is `groups[2]`"
+        );
+        assert_eq!(
+            manager_group(&state, 3).map(|group| group.name),
+            Some("Zeta".to_owned()),
+            "the last position is `groups[0]` — the row the old read asked about deleting"
+        );
+        assert_eq!(
+            state.groups[0].name, "Zeta",
+            "so the database slot and the cursor position disagree at every row"
+        );
+    }
+
+    /// Hiding the `WARP` group makes the walk **one shorter than `groups`**, and the cursor's wrap
+    /// count used to be `groups.len() + offset` — so it could wrap onto a row no group is drawn
+    /// for, leaving `D` and `e` with nothing to act on and no error to show.
+    #[test]
+    fn a_hidden_warp_group_shortens_the_walk_below_the_database_count() {
+        let mut state = state();
+        state.set_warp_hidden(true);
+
+        assert_eq!(state.groups.len(), 4, "the group is still in `groups`");
+        assert_eq!(
+            state.group_count(),
+            3,
+            "but not in the walk, so the last position is 2"
+        );
+        assert_eq!(
+            manager_group(&state, 2).map(|group| group.name),
+            Some("Default".to_owned()),
+            "the third row is the last one"
+        );
+        assert_eq!(
+            manager_group(&state, 3).map(|group| group.name),
+            None,
+            "and the fourth position, which the old wrap count allowed, holds nothing"
+        );
+    }
+
+    /// The virtual entry is a view with no row behind it, so it is not a `Real` and has nothing to
+    /// delete — but `D` must still answer with something, and that answer names `z`.
+    #[test]
+    fn the_virtual_zapret_entry_is_refused_and_the_refusal_names_z() {
+        let mut state = state();
+        armed(&mut state);
+        assert!(state.zapret_entry_present());
+        assert_eq!(manager_group_ref(&state, 0), Some(GroupRef::Zapret));
+        assert_eq!(
+            manager_group(&state, 0).map(|group| group.name),
+            None,
+            "it holds no stored group"
+        );
+
+        let (title, body) = group_delete_refusal(&state, 0).expect("the refusal");
+        assert!(title.contains("Zapret"), "{title}");
+        assert!(body.contains("press z"), "the body names the key: {body}");
+    }
+
+    /// The `WARP` group is a real, deletable-looking row, and deleting it would drop the tunnels
+    /// rather than switch WARP off. The refusal says what to press instead.
+    #[test]
+    fn the_warp_group_is_refused_and_the_refusal_names_w() {
+        let state = state();
+        let position = state
+            .group_ref_position(GroupRef::Real(3))
+            .expect("the WARP group is in the walk");
+
+        let (title, body) = group_delete_refusal(&state, position).expect("the refusal");
+        assert!(title.contains("WARP"), "{title}");
+        assert!(body.contains("WARP"), "and names the group: {body}");
+        assert!(body.contains("press w"), "the body names the key: {body}");
+        assert!(
+            !body.contains("press z"),
+            "and not the raw tier's key: {body}"
+        );
+    }
+
+    /// The safeguard must not fire on an ordinary group, or `D` would refuse everything.
+    #[test]
+    fn an_ordinary_group_is_not_refused() {
+        let state = state();
+        for stored in [0, 1, 2] {
+            let position = state
+                .group_ref_position(GroupRef::Real(stored))
+                .expect("in the walk");
+            assert_eq!(
+                group_delete_refusal(&state, position),
+                None,
+                "{} is deletable",
+                state.groups[stored].name
+            );
+        }
+        assert_eq!(group_delete_refusal(&state, 99), None, "past the end");
     }
 }

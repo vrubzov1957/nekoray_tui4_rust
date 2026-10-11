@@ -527,6 +527,26 @@ pub enum ModalState {
         manager_index: usize,
         error: Option<String>,
     },
+    /// What `D` opens **instead of** a delete confirmation, for the two rows a user asks to delete
+    /// by mistake and must not be able to.
+    ///
+    /// A modal rather than the inline `error` line the other refusals in the group manager use,
+    /// because the sentence the user needs is three clauses and a key, and the error line is one
+    /// line of a list they are scrolling past. The two rows are:
+    ///
+    /// * the virtual `Zapret` entry — a view over the raw tier's strategies, not a stored row, so
+    ///   there is nothing to delete; and
+    /// * the `WARP` group — a real, deletable-looking row that is where acquired nodes live.
+    ///
+    /// Both answers are only useful with the key that does what the user actually wanted, which is
+    /// why the body names `z` and `w` rather than just refusing.
+    GroupDeleteRefused {
+        title: String,
+        body: String,
+        /// The walk-order position the refusal was raised on, so dismissing returns the cursor to
+        /// the row the user was on rather than to the top of the list.
+        manager_index: usize,
+    },
     GroupManager {
         index: usize,
         error: Option<String>,

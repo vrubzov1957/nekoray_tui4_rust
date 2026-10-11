@@ -176,6 +176,12 @@ pub fn render(frame: &mut Frame, state: &mut UiState) {
                 area,
             );
         }
+        ModalState::GroupDeleteRefused { title, body, .. } => frame.render_widget(
+            Paragraph::new(body.as_str())
+                .block(block.title(title.clone()))
+                .wrap(Wrap { trim: false }),
+            area,
+        ),
         ModalState::GroupManager { index, error } => {
             let rows = group_manager_rows(state, *index);
             let body = if rows.is_empty() { "(no groups)".to_string() } else { rows.join("\n") };
