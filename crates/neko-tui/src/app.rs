@@ -6676,6 +6676,10 @@ mod layer_key_tests {
         };
         let confirm = crate::layer_view::save_confirm_body(&saved, &state.runtime);
         assert!(
+            confirm.starts_with("SAVING: STATE > DB\n\n"),
+            "the header says which way the write goes: {confirm}"
+        );
+        assert!(
             confirm.contains(&crate::layer_view::summary_line(&saved)),
             "the replace prompt prints what was saved: {confirm}"
         );
@@ -6711,6 +6715,10 @@ mod layer_key_tests {
         // The partial prompt is the one that matters: a restore that drops half the snapshot without
         // saying which half, and why, is the silent surprise §8 exists to prevent.
         let partial = crate::layer_view::restore_confirm_body(&preview(plan.clone()));
+        assert!(
+            partial.starts_with("RESTORING: DB > STATE\n\n"),
+            "the header says which way the read goes: {partial}"
+        );
         assert!(
             partial.contains(&crate::layer_view::skipped_name(&skipped)),
             "the element is named: {partial}"

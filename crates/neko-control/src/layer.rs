@@ -51,13 +51,21 @@ use tokio_util::sync::CancellationToken;
 
 /// Which halves of a restore are open (`§8.3`).
 ///
-/// Both are closed, and stay closed until the gates the handbook names are shut: chain restoration
-/// waits on the `F2` finding and the `S-R12` spike, TUN-with-chain on `S-TUN`. The code that
-/// implements both halves is here and exercised — the tests pass both values explicitly rather than
-/// editing this constant, so the day a gate opens is a one-line change with a test that already
-/// covers the other side (`§8.3`, `§17`).
+/// **Chain restoration is open** (`ADR-0142`): the owner's instruction after the first live restore,
+/// with the prerequisites the gate was waiting on now wired and pinned — the sidecar prerequisite
+/// (`T5½`), the AUX hop (`chain_hop_for`), the skip-not-rollback shape for an unserved member, the
+/// same chain-support table `chain_preflight` uses, and a session that is rebuilt from scratch
+/// (port, password, generation) rather than trusted from the layer. What the opening does **not**
+/// claim is live verification: the `S-R12` spike (a chain of real nodes, end to end) is still owed,
+/// and a `Reality`/`Mu` member does not lean on the gate at all — the chain-support table skips it
+/// with a named reason.
+///
+/// **TUN-with-chain stays closed** until the `S-TUN` spike: a chain layer with `tun: true` restores
+/// the chain and skips TUN (`ChainTunDisabled`), exactly as `§8.2a` says. The tests pass both values
+/// explicitly rather than editing this constant, so a further change is a one-line change with a
+/// test that already covers the other side (`§8.3`, `§17`).
 pub(crate) const RESTORE_CAPS: RestoreCapabilities = RestoreCapabilities {
-    chain_restore: false,
+    chain_restore: true,
     tun_with_chain: false,
 };
 

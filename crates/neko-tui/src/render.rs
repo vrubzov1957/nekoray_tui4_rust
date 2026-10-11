@@ -122,6 +122,7 @@ fn render_server_panel(frame: &mut Frame, state: &mut UiState, area: Rect) {
             // the state's, so the line stays a pure function of what it is handed.
             state.layer_capable(),
             state.layer.is_some(),
+            state.layer_restore_running(),
         ))
         .style(Style::default().bg(theme::MANTLE).fg(theme::TEXT)),
         chunks[1],
@@ -701,7 +702,7 @@ impl BarHint {
 }
 
 /// The right-hand hints for a group line, in priority order from left to right.
-fn bar_hints(subscription: bool, layer_capable: bool, layer_present: bool) -> Vec<BarHint> {
+fn bar_hints(subscription: bool, layer_capable: bool) -> Vec<BarHint> {
     let mut actions = vec![
         BarHint::hint("[", "prev"),
         BarHint::hint("]", "next"),
@@ -726,14 +727,10 @@ fn bar_hints(subscription: bool, layer_capable: bool, layer_present: bool) -> Ve
             index,
             BarHint {
                 key: "f",
-                // The `●` marker is a **sign**, not a colour (`ADR-0037`): "a snapshot is saved" is
-                // stated in the text, and the style below is what makes it read as an active
-                // control. A colour alone would be the claim this product forbids.
-                label: if layer_present {
-                    "● restore"
-                } else {
-                    "restore"
-                },
+                // No marker: the owner's decision (`ADR-0141` deviation 9) is that the **colour of
+                // the text** is the one presence indicator — the button reads "restore" either way,
+                // and the style below says whether there is anything to restore.
+                label: "restore",
                 pinned: true,
             },
         );
@@ -747,8 +744,9 @@ fn group_bar_line(
     subscription: bool,
     layer_capable: bool,
     layer_present: bool,
+    layer_restoring: bool,
 ) -> Line<'static> {
-    let mut actions = bar_hints(subscription, layer_capable, layer_present);
+    let mut actions = bar_hints(subscription, layer_capable);
     let budget = usize::from(width);
     if unicode_width::UnicodeWidthStr::width(left.as_str()) > budget {
         left = truncate(&left, budget);
@@ -787,15 +785,29 @@ fn group_bar_line(
     if show_right {
         spans.push(Span::raw(" ".repeat(pad)));
         for hint in actions {
-            // A pinned hint that is *present* is drawn the way an active control is — the same
-            // shape the footer's chain chips use, so "there is a snapshot to restore" reads at a
-            // glance. A pinned-but-absent hint is an ordinary hint.
-            let active = hint.pinned && layer_present;
+            // The restore button has **three** faces, and they are the owner's spelling
+            // (`ADR-0141` deviation 9):
+            //
+            // * a snapshot exists — the text turns accent-blue and nothing is filled: the colour is
+            //   the one presence indicator, by decision, in place of the `●` marker this replaced;
+            // * a restore transaction is **running** — the button fills, the way the footer's active
+            //   chips do, because "the machine is mid-transaction" is worth more than a colour;
+            // * nothing is saved — an ordinary hint.
+            let active = hint.pinned && layer_restoring;
+            let present = hint.pinned && layer_present;
             let (key_style, label_style) = if active {
                 (
                     Style::default()
                         .bg(theme::BLUE)
                         .fg(theme::BASE)
+                        .add_modifier(Modifier::BOLD),
+                    Style::default().bg(theme::MANTLE).fg(theme::BLUE),
+                )
+            } else if present {
+                (
+                    Style::default()
+                        .bg(theme::SURFACE)
+                        .fg(theme::BLUE)
                         .add_modifier(Modifier::BOLD),
                     Style::default().bg(theme::MANTLE).fg(theme::BLUE),
                 )
@@ -1975,6 +1987,7 @@ mod layer_button_tests {
                 false,
                 true,
                 true,
+                false,
             ));
             assert!(text.contains("restore"), "width {width}: {text}");
         }
@@ -1986,6 +1999,7 @@ mod layer_button_tests {
             false,
             true,
             true,
+            false,
         ));
         assert!(
             !narrow.contains("help"),
@@ -1994,45 +2008,71 @@ mod layer_button_tests {
         assert!(narrow.contains("restore"), "{narrow}");
     }
 
-    /// §13.2 п.4/§13.2 п.5: the marker is a **sign** in the text, the active style is the signal that
-    /// accompanies it, and without the capability there is no hint at all.
+    /// The button's three faces (`ADR-0141` deviation 9): a snapshot present turns the **text**
+    /// accent-blue with no fill at all — the colour is the one presence indicator, the marker is
+    /// gone; a **running restore** fills the button the way an active footer chip is filled; and
+    /// without a snapshot it is an ordinary hint. Every face is asserted on both spans, because
+    /// either alone would pass on a style that happened to be blue.
     #[test]
-    fn restore_button_marker_when_layer_present() {
-        let present = group_bar_line(120, " g ".to_owned(), false, true, true);
-        let text = line_text(&present);
-        assert!(text.contains("● restore"), "{text}");
-        // The active shape is the one an active footer chip has: the key is a solid block of the
-        // accent and the label is the accent on the surface. Asserted on both spans, because either
-        // alone would pass on an ordinary hint that happened to be blue.
-        let chip = present
-            .spans
-            .iter()
-            .find(|span| span.content.as_ref() == "┤f├")
-            .expect("the key chip");
-        assert_eq!(
-            chip.style.bg,
-            Some(theme::BLUE),
-            "the key is a solid accent block when a snapshot is saved"
-        );
-        let label = present
-            .spans
-            .iter()
-            .find(|span| span.content.contains("restore"))
-            .expect("the label span");
-        assert_eq!(
-            label.style.fg,
-            Some(theme::BLUE),
-            "the label carries the accent"
-        );
+    fn the_restore_button_has_three_faces() {
+        let chip_of = |line: &Line<'_>| {
+            line.spans
+                .iter()
+                .find(|span| span.content.as_ref() == "┤f├")
+                .expect("the key chip")
+                .style
+        };
+        let label_of = |line: &Line<'_>| {
+            line.spans
+                .iter()
+                .find(|span| span.content.contains("restore"))
+                .expect("the label span")
+                .style
+        };
 
-        let absent = group_bar_line(120, " g ".to_owned(), false, true, false);
-        let text = line_text(&absent);
-        assert!(text.contains("restore"), "{text}");
-        assert!(!text.contains('●'), "no snapshot, no marker: {text}");
+        // Present, idle: blue text, no fill.
+        let present = group_bar_line(120, " g ".to_owned(), false, true, true, false);
+        assert!(!line_text(&present).contains('●'), "no marker: any state");
+        let chip = chip_of(&present);
+        assert_eq!(chip.fg, Some(theme::BLUE), "the key reads blue");
+        assert_eq!(
+            chip.bg,
+            Some(theme::SURFACE),
+            "and nothing is filled: the colour is the indicator"
+        );
+        let label = label_of(&present);
+        assert_eq!(label.fg, Some(theme::BLUE), "the label carries the accent");
+
+        // Restoring: the fill arrives, on the key alone.
+        let restoring = group_bar_line(120, " g ".to_owned(), false, true, true, true);
+        let chip = chip_of(&restoring);
+        assert_eq!(
+            chip.bg,
+            Some(theme::BLUE),
+            "a running transaction fills the button"
+        );
+        assert_eq!(chip.fg, Some(theme::BASE), "inverted, like an active chip");
+
+        // Absent: an ordinary hint — muted, unfilled.
+        let absent = group_bar_line(120, " g ".to_owned(), false, true, false, false);
+        let label = label_of(&absent);
+        assert_eq!(
+            label.fg,
+            Some(theme::MUTED),
+            "nothing to restore, no accent"
+        );
+        assert_eq!(chip_of(&absent).bg, Some(theme::SURFACE));
 
         // `UI-5`: without the capability the hint is absent entirely, so a key that would do nothing
         // is not advertised.
-        let incapable = line_text(&group_bar_line(120, " g ".to_owned(), false, false, false));
+        let incapable = line_text(&group_bar_line(
+            120,
+            " g ".to_owned(),
+            false,
+            false,
+            false,
+            false,
+        ));
         assert!(!incapable.contains("restore"), "{incapable}");
     }
 }

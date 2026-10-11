@@ -417,6 +417,16 @@ Legend: ☐ not started · ◐ in progress · ☑ done · ⊘ blocked (reason re
   reasons, the spikes at 0/10, and the rubric: **97/110 ≈ 88 %** (implementation ≈ 99 %, verification
   40 %). Workspace **1389/6/6**, clippy **0 on added lines**.
 
+* **Entry 7 — the chain gate is open (`ADR-0142`).** The owner asked for the chain to restore. The
+  prerequisites the gate waited on are wired and pinned (session rebuilt from scratch — the layer
+  carries no secret; the same `chain_support` table chain-enable uses; `T5½` + `chain_hop_for`;
+  reconcile on apply; both caps values tested), so `RESTORE_CAPS.chain_restore` is now **`true`**;
+  `tun_with_chain` stays **`false`** until `S-TUN`. The slice test became
+  `preview_keeps_the_aux_and_the_chain_for_a_chain_layer` (its pin moved to slot 2: the fixture's own
+  controller port holds base+1 and `PortBusy` correctly reported it). `verify-static` check 6 pins the
+  recorded values. Gates re-run: workspace **1391/6/6**, clippy **0 on added lines**, `verify-static`
+  **205/0**. `S-R12` — the live chain spike — remains owed.
+
 * **Entry 5 — PR-9, the gates, and the delivery.** `check_layer_invariants` added (194 → 203, one of
   its six checks initially failed on a **comment** that named the rule it obeys — the check now measures
   the code and says so). Gates: `fmt` clean; both workspace checks warning-free; workspace **1385/6/6**

@@ -3012,18 +3012,20 @@ def check_layer_invariants() -> None:
         f"mutators without ensure_runtime_free: {ungated}",
     )
 
-    # 6. `§8.3`: both gates are closed until `F2`/`S-R12` and `S-TUN` are shut. Opening one is a
-    #    decision with a journal entry, not a side effect of a refactor — so a change here fails the
-    #    gate rather than sliding through.
+    # 6. `§8.3`: each gate's value is a recorded decision, not a side effect of a refactor. The
+    #    chain gate is **open** (`ADR-0142` — the owner's instruction after the first live restore,
+    #    with the prerequisites wired and pinned); TUN-with-chain stays closed until the `S-TUN`
+    #    spike. A further change to either value is a decision with a journal entry, so this check
+    #    fails until that entry exists.
     require(
-        "layer: RESTORE_CAPS keeps both gates closed (§8.3)",
+        "layer: RESTORE_CAPS carries the recorded gate values (§8.3, ADR-0142)",
         re.search(
             r"RESTORE_CAPS: RestoreCapabilities = RestoreCapabilities \{\s*"
-            r"chain_restore: false,\s*tun_with_chain: false,\s*\}",
+            r"chain_restore: true,\s*tun_with_chain: false,\s*\}",
             control_layer,
         )
         is not None,
-        "RESTORE_CAPS is missing or has a gate open",
+        "RESTORE_CAPS is missing or its gates moved without a decision record",
     )
 
 

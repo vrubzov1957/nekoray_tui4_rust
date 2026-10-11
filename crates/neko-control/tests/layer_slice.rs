@@ -457,10 +457,12 @@ async fn preview_refuses_a_chain_without_primary() {
     ));
 }
 
-/// `F-01`/`§8.2a`: with the chain gate closed, every AUX of a chain layer is skipped and the Primary
-/// still plans — the fail-closed rule the gate exists for.
+/// `§8.2a` with the gate **open** (`ADR-0142`): a chain layer keeps its AUX — they ride the chain —
+/// and the chain plans `On`. The closed-gate half of this behaviour is the domain's
+/// `chain_snapshot_without_chain_restore_skips_all_aux`, which passes the closed capability
+/// explicitly; this test pins the value `RESTORE_CAPS` actually carries.
 #[tokio::test]
-async fn preview_keeps_the_primary_and_skips_every_aux_for_a_chain_layer() {
+async fn preview_keeps_the_aux_and_the_chain_for_a_chain_layer() {
     let root = TempRoot::new("preview-chain-aux");
     let service = root.service().await;
     let profile = root.active_profile_id().await;
@@ -470,7 +472,9 @@ async fn preview_keeps_the_primary_and_skips_every_aux_for_a_chain_layer() {
     let mut saved = layer(
         profile,
         Some(member(group, primary, None)),
-        vec![member(group, aux, Some(1))],
+        // Slot 1 is the fixture's own controller port, so the pin lands there as busy; slot 2 is
+        // free, and which slot it is does not matter to what this test pins.
+        vec![member(group, aux, Some(2))],
     );
     saved.chain = true;
     root.db
@@ -482,13 +486,21 @@ async fn preview_keeps_the_primary_and_skips_every_aux_for_a_chain_layer() {
     let RestoreVerdict::Ready(plan) = preview.verdict else {
         panic!("expected a ready plan");
     };
-    assert!(plan.primary.is_some(), "the Primary stands on its own");
-    assert_eq!(plan.aux.len(), 0, "no AUX may be raised directly");
-    assert_eq!(plan.chain, ChainOutcome::NotRestored);
-    assert!(
+    assert!(plan.primary.is_some(), "the Primary enters the chain");
+    assert_eq!(
+        plan.aux.len(),
+        1,
+        "the AUX rides the chain, so it is kept; skipped: {:?}",
         plan.skipped
+    );
+    assert_eq!(plan.chain, ChainOutcome::On);
+    assert!(
+        !plan
+            .skipped
             .iter()
-            .any(|entry| matches!(entry, Skipped::Chain { .. }))
+            .any(|entry| matches!(entry, Skipped::Chain { .. })),
+        "nothing is skipped: {:?}",
+        plan.skipped
     );
 }
 

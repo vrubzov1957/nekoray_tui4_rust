@@ -1,4 +1,4 @@
-# ADR-0141 — the handbook's gaps: eight deliberate deviations, and the rule they were decided by
+# ADR-0141 — the handbook's gaps: nine deliberate deviations, and the rule they were decided by
 
 **Status:** Accepted (iteration 51).
 **Date:** 2026-10-11
@@ -13,10 +13,10 @@ before, because each of the six only became visible while the code was being wri
 
 ## Context
 
-The handbook is unusually complete, and eight of its statements still could not be followed literally.
+The handbook is unusually complete, and nine of its statements still could not be followed literally.
 Two are genuine gaps in its own lists, two are spellings that would have failed at runtime, three are
-places where a second visibility widening was the smaller cost, and one is a language the rest of the
-interface does not speak. None of them changes the feature's behaviour, and each is stated here so that
+places where a second visibility widening was the smaller cost, one is a language the rest of the
+interface does not speak, and one is a styling rule the owner has overruled. None of them changes the feature's behaviour, and each is stated here so that
 the next reader can find the decision rather than rediscover the problem.
 
 ## Deviation 1 — `SkipReason` gains `StartFailed` and `SystemProxyFailed`
@@ -126,9 +126,25 @@ read, made for the same reason: the alternative was for the layer module to re-d
 prerequisites itself, a second answer to a question one place already answers. Both are private
 machinery, neither is a mutator, and neither can deadlock against the gate.
 
+## Deviation 9 — the restore button's presence indicator is colour, not a sign
+
+**The gap.** §13.2 puts a `●` marker on the restore button when a snapshot is saved, in the spirit of
+`ADR-0037` — a state is claimed by a sign in the text, never by colour alone. The first build carried
+the marker and filled the button's key while a snapshot existed.
+
+**The decision.** The owner overruled the fill and the marker: with a snapshot saved, the button's
+**text turns accent-blue and nothing is filled** — the colour is the one presence indicator — and the
+fill is reserved for the one state where more than a colour is warranted: a restore transaction
+**running**. The three faces are: present (blue text, no fill), restoring (filled, inverted, the way an
+active footer chip is drawn), absent (an ordinary muted hint). This is a recorded exception to
+`ADR-0037` for this one control, made by the person the rule protects.
+
+**If it is ever reversed**, the marker and the fill return in `bar_hints` and `group_bar_line`, and
+`the_restore_button_has_three_faces` is the test that changes with them.
+
 ## Consequences
 
-* Seven of the eight are recorded in the feature's own report as "handbook deviations", so a reader of
+* Eight of the nine are recorded in the feature's own report as "handbook deviations", so a reader of
   either document finds the other.
 * The two `SkipReason` additions and the two extra `RestoreFacts` fields are the only places where the
   implementation's types are a superset of the handbook's sketch. The feature's behaviour matches the

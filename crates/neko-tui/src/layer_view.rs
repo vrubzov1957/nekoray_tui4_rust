@@ -159,7 +159,8 @@ fn now_ms() -> i64 {
 #[must_use]
 pub fn save_confirm_body(existing: &LayerSummary, runtime: &RuntimeSnapshot) -> String {
     format!(
-        "A snapshot is already saved, {}:\n  {}\n\n\
+        "SAVING: STATE > DB\n\n\
+         A snapshot is already saved, {}:\n  {}\n\n\
          Replace it with the current state:\n  {}\n\n\
          Enter / F2  replace\nEsc        cancel",
         saved_when(existing.saved_at_ms, now_ms()),
@@ -186,7 +187,11 @@ pub fn restore_confirm_body(preview: &LayerPreview) -> String {
         // A refusal never reaches this prompt; the caller shows the refusal modal instead.
         return refusal_body_of(&preview.verdict);
     };
+    // The header is the owner's spelling (`§13.5`): what this modal is about to do, and in which
+    // direction — a save writes the state into the database, a restore reads it back out. Uppercase
+    // and first, because the two confirmations differ by one word otherwise.
     let mut body = String::new();
+    let _ = writeln!(body, "RESTORING: DB > STATE\n");
     let _ = writeln!(
         body,
         "The snapshot was captured {}.",

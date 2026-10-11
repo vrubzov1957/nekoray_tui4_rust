@@ -74,6 +74,21 @@
   with it (`F-09`). The modals now say **when** the snapshot was captured — "saved 2 h ago (2026-10-11
   18:54 UTC)" in the replace prompt, the same stamp in the restore prompt — and the chain-skip
   sentence says what happens to the members that dial through it. `verify-static.py` **204 → 205**.
+- **The chain gate is open** (`ADR-0142`, the owner's instruction): a saved chain snapshot now restores
+  its **chain** — the Primary enters it, the AUX the chain-support table admits ride it, and the session
+  is rebuilt from scratch (port from the free window, a new password, the new generation), because the
+  layer never carries a secret. A `Mu`/Xray-backend member is skipped with a named reason, a
+  QUIC-over-QUIC one is kept with a warning, and a chain whose AUX set empties turns off with a warning
+  (`F-10`). Switching chain → non-chain and back recreates the members correctly: the config is
+  regenerated wholesale by the apply, and a WARP AUX's sidecar is restarted on the plan's hop — or
+  without one — by `T5½`. **TUN-with-chain stays closed** until `S-TUN`; the live `S-R12` spike remains
+  owed. `verify-static.py` pins both values (`ADR-0142`).
+- **The restore button's look is the owner's spelling** (`ADR-0141` deviation 9): no `●` marker and no
+  fill when a snapshot is saved — the **blue text** is the one presence indicator; the button **fills**
+  only while a restore transaction is running (read from the operation list, so it is true even after a
+  reconnect); without a snapshot it is an ordinary muted hint. The save and restore confirmations now
+  open with an uppercase direction header — **`SAVING: STATE > DB`** and **`RESTORING: DB > STATE`** —
+  followed by a blank line, so the two modals cannot be told apart by one word.
 
 ## Unreleased — iteration 50
 
