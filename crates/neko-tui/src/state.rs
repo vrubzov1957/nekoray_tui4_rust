@@ -804,6 +804,20 @@ pub struct UiState {
     /// Fetched when the `m` window opens and on `r` rather than on its one-second tick, because
     /// listing containers spawns the runtime's CLI and the list changes only when the user acts.
     pub zapret_exits: Option<neko_control::ZapretExitStatus>,
+    /// The machine's LAN interface, sampled when the `m` window opens and on `r`.
+    ///
+    /// Cached here rather than computed where it is printed, and that is a **performance** decision
+    /// with a visible consequence: `neko_platform::net::lan_interface` enumerates every interface on
+    /// the machine (plus a UDP socket for the route hint), and the `m` window's render arm used to call
+    /// it on **every frame** — up to sixty times a second while anything was animating, for a value
+    /// that changes when the machine's network changes and at no other time. The maintainer reported
+    /// the window freezing for over a second; this call in the draw path was the clearest inefficiency
+    /// in it.
+    ///
+    /// `None` means "not sampled yet", which is a different claim from "the machine has no LAN
+    /// address" — the same distinction [`Self::zapret_exits`] makes, for the same reason. Sampling is
+    /// part of opening the window, so a drawn window always has one.
+    pub lan_interface: Option<neko_platform::net::LanInterface>,
     /// Consecutive router probes that found the container router unable to serve.
     ///
     /// Counted here rather than in the service because it is a **presentation** policy: how long a
@@ -874,6 +888,7 @@ impl UiState {
             dns: neko_domain::DnsSnapshot::default(),
             zapret_catalog: neko_control::ZapretCatalog::default(),
             zapret_exits: None,
+            lan_interface: None,
             zapret_router_strikes: 0,
             logs: b.log_tail,
             log_scroll: 0,

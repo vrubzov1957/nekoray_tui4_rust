@@ -1377,16 +1377,50 @@ async fn apply(
         plan.primary.as_ref(),
     ) {
         (Some(session), Some(primary_conn), Some(candidate)) => {
-            if primary_hash_before.as_deref() != Some(candidate.semantic_hash.as_str()) {
+            let restarted =
+                primary_hash_before.as_deref() != Some(candidate.semantic_hash.as_str());
+            if restarted {
                 *chain_epoch = chain_epoch.saturating_add(1);
             }
+            // §9's `chain.applied`: one record per apply that produced a live `chain-in`. `epoch` is
+            // the field that makes the log answerable rather than merely present — it is what the
+            // `WGx` sidecar seam keys on (`CD-09`), so "the sidecar restarted for no reason" and "the
+            // chain re-applied" are one question read from two sides, and the epoch is what lets a
+            // reader join them. `primary_restarted` is derived from the same hash comparison that
+            // decides the epoch, so the two cannot disagree.
+            tracing::info!(
+                target: neko_domain::CHAIN_LOG_TARGET,
+                event = neko_domain::CHAIN_LOG_APPLIED,
+                applied = true,
+                generation = session.generation,
+                epoch = *chain_epoch,
+                primary = %primary_conn.server_id,
+                primary_restarted = restarted,
+                "the chain is applied"
+            );
             Some(AppliedChain {
                 session_generation: session.generation,
                 epoch: *chain_epoch,
                 primary: primary_conn.server_id,
             })
         }
-        _ => None,
+        _ => {
+            if desired.chain.is_some() {
+                // Intent on and nothing applied: the plan is waiting for a Primary (`S-A`, `S-G`). Not
+                // an error and not a refusal — it is the state the footer calls *pending* — but it is
+                // the first thing a "why is my chain doing nothing" report needs to see, and without
+                // it the log would be silent in exactly the case that generates the report. Emitted
+                // under the same event with `applied = false`, so one query finds both outcomes.
+                tracing::debug!(
+                    target: neko_domain::CHAIN_LOG_TARGET,
+                    event = neko_domain::CHAIN_LOG_APPLIED,
+                    applied = false,
+                    has_plan_primary = plan.primary.is_some(),
+                    "the chain is not applied"
+                );
+            }
+            None
+        }
     };
 
     // The sing-box Primary is now bound to either the new/reused Xray loopback sidecar or directly

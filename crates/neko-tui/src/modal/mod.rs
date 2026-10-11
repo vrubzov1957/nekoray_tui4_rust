@@ -247,7 +247,14 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             // virtual machine's network, and on a machine running this product's TUN plane the
             // address a route lookup returns is the tunnel's (`neko_platform::net` documents why).
             // Printing the name is what lets a user check the answer against `ifconfig`.
-            let lan = neko_platform::net::lan_interface();
+            //
+            // The value is **read from the state**, not computed here: enumerating the machine's
+            // interfaces is a syscall, and a draw path that ran one per frame was the freeze the
+            // maintainer reported. It is sampled when the window opens and on `r`
+            // (`app::Action::Connections`, and the modal's own refresh), which is the same policy
+            // `zapret_exits` already follows and for the same reason — the list changes when the user
+            // acts, not between frames.
+            let lan = state.lan_interface.clone();
             let lan_ip = lan.as_ref().map(|interface| interface.address);
             let lan_line = match &lan {
                 Some(interface) => format!(
@@ -304,10 +311,14 @@ pub fn render(frame: &mut Frame, state: &UiState) {
             // The chain map (`§7.4`), when there is a chain. Built from the snapshot's own
             // `ChainSnapshot.members` rather than from the live flow list below it: the map describes
             // the **plan**, so a member whose sockets happen to be idle right now is still a member,
-            // and one that is configured but not yet dialled must not vanish from its own map. The
-            // name is the one the catalogue prints, so a row here and a row in the table agree.
+            // and one that is configured but not yet dialled must not vanish from its own map. Each
+            // hop is named by its **endpoint** — `host:port` — rather than by its name, because a chain
+            // is a path and two hops a subscription gave the same name would be indistinguishable.
             let chain_block = crate::chain_view::ChainMap::of(&state.runtime, &|id| {
-                state.catalog.row(id).map(|row| row.name.to_string())
+                state
+                    .catalog
+                    .row(id)
+                    .map(|row| (row.address.to_string(), row.port))
             })
             .map_or(String::new(), |map| {
                 format!("\nChain map:\n{}\n", map.lines().join("\n"))
@@ -1452,23 +1463,24 @@ mod chain_map_render_tests {
     const WIDTH: u16 = 140;
     const HEIGHT: u16 = 44;
 
-    /// A state whose catalogue resolves names, which is what the map needs.
+    /// A state whose catalogue resolves the chain's endpoints, which is what the map needs.
     ///
     /// `UiCatalog::row` reads the id index, and only `replace` builds it — the other fixture in this
-    /// file assigns `summaries` directly, so a test built on it would silently render
-    /// `an unnamed server`. The names are distinct so the route line is checkable.
+    /// file assigns `summaries` directly, so a test built on it would silently render `unknown`. The
+    /// addresses are distinct so the route line is checkable: a map that printed the same endpoint
+    /// twice would pass a test that only looked for `destination`.
     fn state_with_chain(chain: Option<ChainSnapshot>) -> UiState {
         use std::sync::Arc;
         let group = GroupId::new();
         let primary = ServerId::new();
         let aux = ServerId::new();
-        let row = |id: ServerId, name: &str| neko_domain::ServerSummary {
+        let row = |id: ServerId, name: &str, address: &str, port: u16| neko_domain::ServerSummary {
             id,
             group_id: group,
             protocol: neko_domain::ProtocolKind::Vless,
             required_backend: neko_domain::RequiredBackend::SingBox,
-            address: Arc::from("edge.example.com"),
-            port: 443,
+            address: Arc::from(address),
+            port,
             name: Arc::from(name),
             geo_country_code: None,
             geo_city: None,
@@ -1486,7 +1498,10 @@ mod chain_map_render_tests {
         let mut state = test_state();
         state.catalog.replace(
             1,
-            vec![row(primary, "Tokyo"), row(aux, "Oslo")],
+            vec![
+                row(primary, "Tokyo", "203.0.113.10", 443),
+                row(aux, "Oslo", "198.51.100.7", 8443),
+            ],
             ServerSort::Original,
             None,
         );
@@ -1535,14 +1550,22 @@ mod chain_map_render_tests {
     }
 
     /// An applied chain draws its routes and the address disclosure (`R-18`).
+    ///
+    /// Each hop is an **endpoint**, not a name: the maintainer asked for it, and the fixture's two
+    /// rows deliberately have the same shape of name and different addresses, which is the case a
+    /// name-based map cannot render legibly.
     #[test]
     fn an_applied_chain_draws_its_routes_and_the_disclosure() {
         let screen = drawn(&state_with_chain(None));
         assert!(screen.contains("Chain map:"), "{screen}");
         assert!(screen.contains("Chain: active"), "{screen}");
         assert!(
-            screen.contains("\"Tokyo\" → \"Oslo\" → destination"),
+            screen.contains("203.0.113.10:443 → 198.51.100.7:8443 → destination"),
             "{screen}"
+        );
+        assert!(
+            !screen.contains("Tokyo → "),
+            "the map names endpoints, not node names: {screen}"
         );
         assert!(
             screen.contains("The remote server sees the primary's IP, not yours."),

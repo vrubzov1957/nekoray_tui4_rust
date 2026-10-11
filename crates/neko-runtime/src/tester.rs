@@ -179,17 +179,41 @@ impl ServerTester {
         // must survive a failure — a probe that ran through the chain and found nothing is still a
         // chained probe, and a reader comparing it with a direct one needs to know that.
         let through_chain = chain.is_some();
+        let mut cancelled = false;
         let mut result = match self
             .run(spec, mode, cancellation, warp_socks_port, chain)
             .await
         {
             Ok(result) => result,
-            Err(error) => ServerTestResult {
-                error: Some(public_error_text(&error)),
-                ..ServerTestResult::default()
-            },
+            Err(error) => {
+                cancelled = error.code == ErrorCode::Cancelled;
+                ServerTestResult {
+                    error: Some(public_error_text(&error)),
+                    ..ServerTestResult::default()
+                }
+            }
         };
         result.measured_via_chain = through_chain;
+        // §9's `chain.measure_cancelled`: a **chained** probe that was cancelled rather than run to a
+        // verdict. Emitted here because this is the only place that knows both halves — that the
+        // measurement was asked for through the chain and that it ended as a cancellation — and
+        // because a cancelled chained probe is otherwise indistinguishable from a cancelled direct one
+        // in the log. A **direct** cancellation is not a chain event and is deliberately not reported.
+        //
+        // The identifying field is the endpoint rather than a server id: the tester is handed a
+        // `ServerSpec` and never learns which row it came from (`test_server` takes the same shape), so
+        // naming an id here would mean inventing one. The endpoint is what a reader greps the store
+        // for anyway.
+        if through_chain && cancelled {
+            let endpoint = spec.endpoint();
+            tracing::info!(
+                target: neko_domain::CHAIN_LOG_TARGET,
+                event = neko_domain::CHAIN_LOG_MEASURE_CANCELLED,
+                endpoint = %format!("{}:{}", endpoint.host, endpoint.port),
+                protocol = %spec.protocol(),
+                "a chained measurement was cancelled"
+            );
+        }
         result
     }
 

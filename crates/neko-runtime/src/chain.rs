@@ -151,6 +151,16 @@ pub fn choose_chain_port(base: u16, reserved: &[u16]) -> Result<u16, PublicError
         if crate::ports::is_free(port) {
             return Ok(port);
         }
+        // §9's `chain.port_retry`: admissible and unplanned, but the probe says something else holds
+        // it. Worth a record, because it is the shape a "the chain stopped working" report takes — a
+        // desktop application sitting on a port in this window — and the port that was finally chosen
+        // is the first thing anyone reading the log needs.
+        tracing::debug!(
+            target: neko_domain::CHAIN_LOG_TARGET,
+            event = neko_domain::CHAIN_LOG_PORT_RETRY,
+            port,
+            "a chain-in port was busy; trying the next"
+        );
     }
     Err(PublicError::new(
         ErrorCode::PortBusy,

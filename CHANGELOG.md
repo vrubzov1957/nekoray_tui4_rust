@@ -1,5 +1,47 @@
 # Changelog
 
+## Unreleased — iteration 50
+
+### Chain mode — the diagnostics §9 asked for, the `[C]` mark, and the footer the maintainer specified
+
+- **§9's six chain diagnostics now exist** (`ADR-0139`). `chain.intent_changed`, `chain.applied`,
+  `chain.refused`, `chain.port_retry`, `chain.sidecar_restarted` and `chain.measure_cancelled` are
+  emitted under one `tracing` target, which is what iteration 49 recorded as missing — and why that
+  iteration's whole live investigation had to be read out of sing-box's stderr. The **names** are
+  `pub const` strings in `neko-domain/src/chain.rs` (the pure crate has no `tracing` and does not gain
+  one); the emissions live in `neko-runtime` and `neko-control`, the two crates that do I/O.
+  `scripts/verify-static.py` asserts each name is defined once **and** emitted from a call site.
+- **The `[C]` mark appears without a group switch** — a defect fixed at its root. There were two
+  hand-written appliers of a `ServerPatch` onto a cached row, and the interface's copy
+  (`neko-tui/src/app.rs`, `Event::ServerPatched`) applied every field except `measured_via_chain`.
+  Iteration 49 had fixed the daemon's copy and written down the general reason; this fixes the second by
+  removing it — the mapping is now `neko_domain::ServerSummary::apply_patch`, stated once, and both
+  callers use it.
+- **The footer's chain line is `[CHAIN PENDING]` / `[CHAIN READY]` / `[CHAIN ACTIVE (n)]`**, replacing
+  §7.3's three sentences. The cut is now "carrying traffic" versus "not yet", which is the better one
+  for a one-line label; the old cut's distinction between the two plan states stays where it was already
+  drawn, the `m` map. The Primary's name leaves the footer for the same reason.
+- **The footer is no longer tinted, and its hints and label are red while the mode is on.** The
+  maintainer asked for the coloured band across the footer to go — it fights the text it has to stay
+  legible against — so the signal moved onto what the user actually reads. `theme::CHAIN_FOOTER_SURFACE`
+  is removed, not left unused.
+- **The header's chain button turns purple when a chain is running** (`ControlKind::Chain` is three
+  states now: off, armed blue, active purple), borrowing the active zapret tier's colour as asked. A
+  plan waiting for a Primary is still lit blue, and the two lit states are asserted to differ.
+- **The `m` window's chain map prints `host:port` per hop** instead of node names — a chain is a path,
+  and two hops a subscription named the same are indistinguishable in a map that prints names. A hop the
+  catalogue does not hold prints `unknown` rather than being dropped.
+- **The `m` window no longer freezes.** Two things in its path did work the draw path must not do: the
+  LAN interface enumeration ran **once per frame**, and opening the window awaited the container
+  runtime's CLI **unbounded**. The interface is now sampled when the window opens and on `r` and cached
+  on the UI state; the exit probe is bounded by the budget `check_router` already used, and a read that
+  does not answer in time is one `RouterProbe::Silent` strike rather than a claim that there are none.
+- **Reality AUX nodes failing through a chain: recorded, not guessed.**
+  `docs/architecture/chain-reality-in-chain-findings.md` establishes that the message is sing-box's own
+  client-side one, that the chain is byte-transparent and cannot corrupt the handshake, and that Xray's
+  `minClientVer` is inert in the pinned revision. Three hypotheses survive, with the runbook that
+  settles each. **No chain code was changed on the strength of a hypothesis.**
+
 ## Unreleased — iteration 49
 
 ### Chain mode — PR B completed: M-8, M-9, the QUIC line, and the CI that gates a release

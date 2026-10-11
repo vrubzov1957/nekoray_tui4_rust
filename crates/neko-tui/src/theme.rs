@@ -37,12 +37,14 @@ pub const HEADER_TUN_SURFACE: Color = Color::Rgb(74, 45, 56);
 pub const HEADER_TEXT: Color = Color::Rgb(242, 244, 255);
 pub const HEADER_MUTED: Color = Color::Rgb(190, 196, 216);
 
-/// The footer surface while chain intent is on (`CD-18`).
-///
-/// A deliberate step **darker** than [`CYAN`] rather than a new hue, exactly as
-/// [`HEADER_AUX_SURFACE`] is a step lighter than [`HEADER_IDLE_SURFACE`]: the footer already carries
-/// the whole UI's key hints, so a saturated surface would fight the text it has to stay legible
-/// against, and a new hue would claim chain is a fourth proxy mode rather than a plan that sits over
-/// one. The colour is never the only signal (`ADR-0037`) — the footer's chain line names the state in
-/// words, and that sentence is what the tests assert.
-pub const CHAIN_FOOTER_SURFACE: Color = Color::Rgb(42, 74, 69);
+// There is deliberately **no** chain footer surface any more.
+//
+// `CHAIN_FOOTER_SURFACE` was a dark teal the whole footer took while chain intent was on (`CD-18`).
+// The maintainer asked for it gone after looking at the running mode, and the argument is the one the
+// constant's own doc comment was already half-making: the footer carries the entire interface's key
+// hints, so a tinted band across it fights the text it has to stay legible against, and the colour
+// was never the signal anyway (`ADR-0037`). The signal moved onto the things the user actually reads —
+// the key hints and the chain label are `RED` while the mode is on (`render::render_footer`).
+//
+// It is removed rather than left unused, so that "the footer is tinted while chain is on" cannot come
+// back by accident: a future edit would have to reintroduce the constant and its call site together.

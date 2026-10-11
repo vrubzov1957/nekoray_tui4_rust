@@ -20,23 +20,32 @@
 
 use neko_domain::{ChainSnapshot, ProtocolKind, RuntimeSnapshot, ServerId, is_quic_protocol};
 
-/// How a server id is spelled on screen.
+/// How a server's remote endpoint is spelled on screen: its address and its port.
 ///
 /// A closure rather than the catalogue itself, because a snapshot is all this module is allowed to
-/// depend on (`R8`) and a test should not have to build a whole catalogue to ask what the footer says.
-/// Returning `None` is not an error: the catalogue holds the **current group's** rows, so a Primary in
-/// another group is legitimately unnamed, and the caller decides what to print instead.
-pub type NameLookup<'a> = &'a dyn Fn(ServerId) -> Option<String>;
+/// depend on (`R8`) and a test should not have to build a whole catalogue to ask what the map says.
+/// Returning `None` is not an error: the catalogue holds the **current group's** rows, so a member in
+/// another group is legitimately unknown, and the caller decides what to print instead.
+///
+/// # Why the map shows an endpoint rather than a name
+///
+/// The maintainer asked for it, and the reason holds up: a chain is a *path*, and two hops in a path
+/// have to be told apart by where they are. A subscription routinely names two nodes the same way, and
+/// a map that printed `"Tokyo" → "Tokyo" → destination` would be unreadable at exactly the moment it
+/// is needed. The address and port are also the only thing in the row that is a property of the node
+/// rather than of whoever wrote the subscription. Neither is a secret (`R11` covers the credential,
+/// not the endpoint), and both are already printed in the table's detail view.
+pub type EndpointLookup<'a> = &'a dyn Fn(ServerId) -> Option<(String, u16)>;
 
 /// The protocol a server id runs, for the one conditional line that needs it (`§7.5`'s last
 /// paragraph).
 ///
-/// A second closure rather than a widened [`NameLookup`], because the two questions are asked in
-/// different places: every state needs a name and only the two chain modals need a protocol, so a
+/// A second closure rather than a widened [`EndpointLookup`], because the two questions are asked in
+/// different places: the map needs an endpoint and only the two chain modals need a protocol, so a
 /// combined lookup would make every test build a protocol table it does not assert. `None` means the
-/// same thing it means for the name — the catalogue does not hold the row — and the QUIC verdict is
-/// then simply "not known to be QUIC", which is the safe reading: the line is a warning, and warning
-/// about a node the user is not looking at would be noise.
+/// same thing it means for the endpoint — the catalogue does not hold the row — and the QUIC verdict
+/// is then simply "not known to be QUIC", which is the safe reading: the line is a warning, and
+/// warning about a node the user is not looking at would be noise.
 pub type ProtocolLookup<'a> = &'a dyn Fn(ServerId) -> Option<ProtocolKind>;
 
 /// Whether a chain whose two ends are these is QUIC over QUIC (research `§6.7` `R2`, `Q-08`).
@@ -86,105 +95,133 @@ pub fn plan_generation(snapshot: &RuntimeSnapshot) -> u64 {
         .map_or(snapshot.applied.generation, |plan| plan.generation)
 }
 
-/// What the footer says about chain (handbook §7.3).
+/// What the footer says about chain (handbook §7.3, as the maintainer restated it).
 ///
-/// Four states, one per row of the handbook's table, and the colour is never the only signal
-/// (`ADR-0037`): [`Self::text`] names every state in words, and the words are what the tests assert.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Four states, and the colour is never the only signal (`ADR-0037`): [`Self::text`] names every
+/// state in words, and the words are what the tests assert.
+///
+/// # The three on-states are named after what the *runtime* is doing
+///
+/// §7.3's original three sentences distinguished the two plan states from each other ("no primary
+/// chosen" vs "a primary is in the plan but not up"). The maintainer asked for a different cut, and it
+/// is a better one for a one-line label: what a user wants to know at a glance is **whether the chain
+/// is carrying traffic yet**, and the two plan states are equally "not yet". So they collapse into
+/// [`Self::Pending`], and the distinction the old cut made stays where it was already drawn — the `m`
+/// map (`§7.4`), which still says "waiting for a primary" and lists the routes.
+///
+/// [`Self::Ready`] and [`Self::Active`] are the new split: an applied chain with **no** member has a
+/// live `chain-in` and nothing going through it, which is a real and easily-mistaken-for-working
+/// state; an applied chain with members is the mode actually doing its job, and the member count is
+/// the one number the label can carry that the user cannot otherwise see from the footer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChainFooter {
     /// Intent is off: the ordinary footer, with no chain line at all.
     Off,
-    /// Intent is on and no Primary is connected (`S-A`).
-    PlanNoPrimary,
-    /// Intent is on, a Primary is in the plan, and the chain is not applied (`S-G`, `S-E`).
-    PlanPrimaryDown,
-    /// Applied (`S-B`): the chain runs through this server.
-    Active { primary: String },
+    /// Intent is on and the chain is not applied — no Primary is connected (`S-A`, `S-G`).
+    Pending,
+    /// Applied, with no AUX member: `chain-in` is up and nothing is going through it.
+    Ready,
+    /// Applied with `chains` AUX members: one route per member is carrying traffic.
+    Active { chains: usize },
 }
 
 impl ChainFooter {
-    /// The state a snapshot is in, with the Primary's name resolved through `lookup`.
+    /// The state a snapshot is in.
     ///
-    /// `lookup` is only consulted for [`Self::Active`]: the two planned states are about the *plan*,
-    /// and naming a server the user is not connected to would be the footer describing a connection
-    /// that does not exist.
+    /// Read from [`neko_domain::ChainSnapshot`] and nothing else, so the footer cannot describe a
+    /// connection the snapshot does not know about. No name is resolved: the label names the state,
+    /// and *which* server is the Primary is the `m` map's line (`§7.4`), where there is room for it.
     #[must_use]
-    pub fn of(snapshot: &RuntimeSnapshot, lookup: NameLookup<'_>) -> Self {
+    pub fn of(snapshot: &RuntimeSnapshot) -> Self {
         let chain = &snapshot.chain;
         if !chain.intent {
             return Self::Off;
         }
         if !chain.applied {
-            // "A Primary is in the plan" is a different fact from "a Primary is applied", and it is
-            // the plan that decides which sentence is true: with one in the plan the mode is waiting
-            // for it to come up, with none the user still has to choose one (`§7.3`'s two rows).
-            return if snapshot
-                .desired
-                .as_ref()
-                .is_some_and(|plan| plan.primary().is_some())
-            {
-                Self::PlanPrimaryDown
-            } else {
-                Self::PlanNoPrimary
-            };
+            return Self::Pending;
         }
-        // `applied` implies `primary`, so the fallback is unreachable in a well-formed snapshot; it
-        // exists because a name the catalogue does not hold is a real case (another group), and a
-        // footer that panicked on it would take the interface down over a display detail.
-        let primary = chain
-            .primary
-            .and_then(lookup)
-            .unwrap_or_else(|| "the primary".to_owned());
-        Self::Active { primary }
+        if chain.members.is_empty() {
+            Self::Ready
+        } else {
+            Self::Active {
+                chains: chain.members.len(),
+            }
+        }
     }
 
     /// The line the footer shows, or `None` for the ordinary footer (`§7.3` row 1).
     ///
-    /// **A label, not a sentence** — the user asked for compact, and the footer is a mode indicator
-    /// rather than a status readout. The two plan states collapse into one suffix, `· plan`, because
-    /// the one distinction worth a keystroke of width is "the mode is on but not running yet"; *which*
-    /// of the two plan states it is, and the Primary's name when it is running, are the `m` window's
-    /// job (`§7.4`), which draws both. `ADR-0037` still holds: the label names the mode in words, so
-    /// the surface colour is never the only signal.
+    /// **A label, not a sentence** — the maintainer asked for it by name. `ADR-0037` still holds: the
+    /// label names the state in words, so the red the footer is painted in while chain is on is never
+    /// the only signal.
     ///
-    /// This is a recorded deviation from §7.3's three sentences, in `ADR-0138`'s report.
+    /// This is a recorded deviation from §7.3's three sentences, in `ADR-0139`.
     #[must_use]
     pub fn text(&self) -> Option<String> {
         match self {
             Self::Off => None,
-            Self::PlanNoPrimary | Self::PlanPrimaryDown => Some("[CHAIN MODE · plan]".to_owned()),
-            Self::Active { .. } => Some("[CHAIN MODE]".to_owned()),
+            Self::Pending => Some("[CHAIN PENDING]".to_owned()),
+            Self::Ready => Some("[CHAIN READY]".to_owned()),
+            Self::Active { chains } => Some(format!("[CHAIN ACTIVE ({chains})]")),
         }
     }
 
-    /// Whether the chain is applied — the one state in which the footer's surface is coloured
-    /// (`§7.2`).
+    /// Whether the chain is applied **with at least one member** — the state the maintainer called
+    /// "at least one chain is running", and the one the header button paints purple for.
     #[must_use]
-    pub const fn is_active(&self) -> bool {
+    pub const fn is_running(&self) -> bool {
         matches!(self, Self::Active { .. })
     }
 
-    /// Whether the chain **intent** is on, which is what the footer's surface follows (`§7.2`: the
+    /// Whether the chain **intent** is on, which is what the footer's colour follows (`§7.2`: the
     /// footer is painted for `intent = on`, not for `applied`).
     ///
     /// The two are different on purpose and the difference is visible: a plan with no Primary has no
-    /// [`Self::is_active`] and still paints the footer, because the mode the user turned on is the
-    /// thing the surface is telling them about.
+    /// member and still paints the footer, because the mode the user turned on is the thing the colour
+    /// is telling them about.
     #[must_use]
     pub const fn is_on(&self) -> bool {
         !matches!(self, Self::Off)
     }
 }
 
-/// Whether the header's chain button is painted as active (`§7.2`).
+/// What the header's chain button shows (`§7.2`).
 ///
-/// The **intent**, not the applied fact: the button is the control that turns the mode on and off, so
-/// it shows what the user asked for. `applied` is what the footer's colour is for, and the two being
-/// allowed to disagree is the whole point of `CD-02` — a button that only lit up once a Primary was
-/// connected would read as "chain is off" at the exact moment the user had just turned it on.
+/// Three states rather than a `bool`, and the shape is deliberately the one [`ZapretControl`] already
+/// has — the maintainer asked for the chain button to take zapret's active colour, and the reason the
+/// zapret control has three states is the reason this one needs them: "the user asked for the mode"
+/// and "the mode is carrying traffic" are different facts, and a single lit colour for both reads as
+/// "the chain is working" over a chain that has nothing in it.
+///
+/// [`Self::Off`] and [`Self::Armed`] keep the pair `§7.2` already specified, so a plan waiting for a
+/// Primary is still lit — the reason the control followed the intent at all.
+///
+/// [`ZapretControl`]: crate::render::ZapretControl
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainControl {
+    /// No intent: the ordinary inactive pair.
+    Off,
+    /// Intent on, but no member is going through the chain — a plan, or an applied chain with nothing
+    /// in it. Blue, like an armed zapret tier.
+    Armed,
+    /// Intent on and at least one member carrying traffic. Purple, like a steering zapret tier.
+    Active,
+}
+
+/// The button's state for a snapshot (`§7.2`).
+///
+/// The **intent** decides whether it is lit at all — the button is the control that turns the mode on
+/// and off, so it shows what the user asked for, and `applied` is the footer's business. The
+/// `Armed`/`Active` split is the maintainer's "at least one chain is running".
 #[must_use]
-pub const fn button_active(chain: &ChainSnapshot) -> bool {
-    chain.intent
+pub const fn chain_control(chain: &ChainSnapshot) -> ChainControl {
+    if !chain.intent {
+        ChainControl::Off
+    } else if chain.applied && !chain.members.is_empty() {
+        ChainControl::Active
+    } else {
+        ChainControl::Armed
+    }
 }
 
 /// The chain map the `m` window draws (handbook §7.4).
@@ -210,8 +247,13 @@ impl ChainMap {
     /// configured but momentarily idle would vanish from a map built that way. There is no per-member
     /// status line for the same reason: the snapshot carries none, and inventing one from the flow
     /// list would make the map's rows come and go.
+    ///
+    /// Each hop is printed as `host:port` rather than as a name (`EndpointLookup` documents why). A
+    /// hop the catalogue does not hold prints `unknown` rather than being dropped: a route with a hole
+    /// in it is a truthful picture of a plan that names a server this group does not contain, and
+    /// silently shortening the path would hide exactly that.
     #[must_use]
-    pub fn of(snapshot: &RuntimeSnapshot, lookup: NameLookup<'_>) -> Option<Self> {
+    pub fn of(snapshot: &RuntimeSnapshot, endpoints: EndpointLookup<'_>) -> Option<Self> {
         let chain = &snapshot.chain;
         if !chain.intent {
             return None;
@@ -223,16 +265,19 @@ impl ChainMap {
                 note: None,
             });
         }
-        let primary = chain
-            .primary
-            .and_then(lookup)
-            .unwrap_or_else(|| "the primary".to_owned());
+        let primary = chain.primary.and_then(endpoints).map_or_else(
+            || "unknown".to_owned(),
+            |(host, port)| format!("{host}:{port}"),
+        );
         let routes = chain
             .members
             .iter()
             .map(|member| {
-                let name = lookup(*member).unwrap_or_else(|| "an unnamed server".to_owned());
-                format!("\"{primary}\" → \"{name}\" → destination")
+                let hop = endpoints(*member).map_or_else(
+                    || "unknown".to_owned(),
+                    |(host, port)| format!("{host}:{port}"),
+                );
+                format!("{primary} → {hop} → destination")
             })
             .collect();
         Some(Self {
@@ -537,18 +582,21 @@ mod tests {
         ChainSession, DesiredRuntime, GroupId, ProfileId, RuntimeConnection, SecretString,
     };
 
-    /// A lookup over a fixed table. Owns its strings, so the returned closure borrows nothing — which
-    /// is what the `use<>` on its return type says and what lets a test hold it beside the snapshot.
-    fn lookup(pairs: &[(ServerId, &str)]) -> impl Fn(ServerId) -> Option<String> + use<> {
-        let pairs: Vec<(ServerId, String)> = pairs
+    /// An endpoint lookup over a fixed table, keyed by server id. Owns its strings, so the returned
+    /// closure borrows nothing — which is what the `use<>` on its return type says and what lets a
+    /// test hold it beside the snapshot.
+    fn endpoints(
+        pairs: &[(ServerId, &str, u16)],
+    ) -> impl Fn(ServerId) -> Option<(String, u16)> + use<> {
+        let pairs: Vec<(ServerId, String, u16)> = pairs
             .iter()
-            .map(|(id, name)| (*id, (*name).to_owned()))
+            .map(|(id, host, port)| (*id, (*host).to_owned(), *port))
             .collect();
         move |id| {
             pairs
                 .iter()
-                .find(|(known, _)| *known == id)
-                .map(|(_, name)| name.clone())
+                .find(|(known, _, _)| *known == id)
+                .map(|(_, host, port)| (host.clone(), *port))
         }
     }
 
@@ -615,92 +663,112 @@ mod tests {
         }
     }
 
-    // ── the footer (§7.3) ────────────────────────────────────────────────────────────────────────
+    // ── the footer (§7.3, as the maintainer restated it) ─────────────────────────────────────────
 
-    /// The first row: intent off is the ordinary footer, and it says **nothing** about chain.
+    /// Intent off is the ordinary footer, and it says **nothing** about chain.
     #[test]
     fn an_off_intent_has_no_chain_line() {
-        let state = ChainFooter::of(&snapshot(ChainSnapshot::default(), None), &lookup(&[]));
+        let state = ChainFooter::of(&snapshot(ChainSnapshot::default(), None));
         assert_eq!(state, ChainFooter::Off);
         assert_eq!(state.text(), None);
-        assert!(!state.is_active());
+        assert!(!state.is_on());
+        assert!(!state.is_running());
     }
 
-    /// Intent on with nothing in the plan: the mode is a plan, and the label says so compactly.
+    /// Intent on, nothing applied: **pending**.
     #[test]
-    fn a_plan_without_a_primary_asks_for_one() {
-        let state = ChainFooter::of(&snapshot(intent_only(), None), &lookup(&[]));
-        assert_eq!(state, ChainFooter::PlanNoPrimary);
-        assert_eq!(state.text().as_deref(), Some("[CHAIN MODE · plan]"));
-        assert!(!state.is_active(), "a plan is not an active chain");
+    fn a_plan_is_pending() {
+        let state = ChainFooter::of(&snapshot(intent_only(), None));
+        assert_eq!(state, ChainFooter::Pending);
+        assert_eq!(state.text().as_deref(), Some("[CHAIN PENDING]"));
+        assert!(state.is_on(), "the intent is what paints the footer");
+        assert!(!state.is_running(), "a plan is not a running chain");
     }
 
-    /// A Primary **in the plan** that is not up is a different *state* from no Primary at all — the
-    /// snapshot alone cannot tell them apart, because `chain.primary` is only set once applied, so the
-    /// plan is what the view reads — but the footer's label no longer spends width on the difference:
-    /// both plan states read the same, and `m` carries the detail (`§7.4`).
+    /// A Primary **in the plan** that is not up is `Pending` too. The old cut spent the label's width
+    /// on the difference between the two plan states; the maintainer's cut does not, and the
+    /// difference stays where it was already drawn — the `m` map (`§7.4`).
     #[test]
-    fn a_plan_with_a_primary_that_is_down_reads_the_same_label() {
+    fn a_plan_with_a_primary_that_is_down_is_pending_too() {
         let primary = ServerId::new();
         let planned = snapshot(intent_only(), Some(plan(Some(primary))));
-        let state = ChainFooter::of(&planned, &lookup(&[(primary, "Tokyo")]));
-        assert_eq!(state, ChainFooter::PlanPrimaryDown);
-        assert_eq!(state.text().as_deref(), Some("[CHAIN MODE · plan]"));
-        assert!(!state.is_active());
+        let state = ChainFooter::of(&planned);
+        assert_eq!(state, ChainFooter::Pending);
+        assert_eq!(state.text().as_deref(), Some("[CHAIN PENDING]"));
     }
 
-    /// Applied: the label drops the `· plan` suffix, and it no longer names the Primary — that is the
-    /// `m` map's line (`§7.4`), and the footer is a mode indicator.
+    /// Applied with **no** member: `chain-in` is up and nothing is going through it. Its own state,
+    /// because it is the one that most easily looks like a chain doing its job.
     #[test]
-    fn an_applied_chain_shows_the_mode_label() {
+    fn an_applied_chain_with_no_member_is_ready() {
+        let state = ChainFooter::of(&snapshot(applied(ServerId::new(), Vec::new()), None));
+        assert_eq!(state, ChainFooter::Ready);
+        assert_eq!(state.text().as_deref(), Some("[CHAIN READY]"));
+        assert!(!state.is_running());
+    }
+
+    /// Applied with members: the label carries the **count**, which is the one number a footer can
+    /// show that the user cannot otherwise see from it.
+    #[test]
+    fn an_applied_chain_with_members_counts_them() {
         let primary = ServerId::new();
-        let member = ServerId::new();
-        let chain = applied(primary, vec![member]);
-        let state = ChainFooter::of(
-            &snapshot(chain, Some(plan(Some(primary)))),
-            &lookup(&[(primary, "Tokyo")]),
-        );
-        assert_eq!(
-            state,
-            ChainFooter::Active {
-                primary: "Tokyo".to_owned()
-            }
-        );
-        assert_eq!(state.text().as_deref(), Some("[CHAIN MODE]"));
-        assert!(state.is_active());
-        assert_ne!(
-            state.text(),
-            ChainFooter::of(&snapshot(intent_only(), None), &lookup(&[])).text(),
-            "the plan and the applied chain must not read the same"
-        );
+        let one = ChainFooter::of(&snapshot(
+            applied(primary, vec![ServerId::new()]),
+            Some(plan(Some(primary))),
+        ));
+        assert_eq!(one, ChainFooter::Active { chains: 1 });
+        assert_eq!(one.text().as_deref(), Some("[CHAIN ACTIVE (1)]"));
+        assert!(one.is_running());
+
+        let two = ChainFooter::of(&snapshot(
+            applied(primary, vec![ServerId::new(), ServerId::new()]),
+            Some(plan(Some(primary))),
+        ));
+        assert_eq!(two.text().as_deref(), Some("[CHAIN ACTIVE (2)]"));
     }
 
-    /// A Primary the catalogue does not hold still produces a sentence. The catalogue lists the
-    /// **current group**, so this is a real state — the Primary can be in another group — and the
-    /// fallback is a phrase rather than a panic or an empty name.
+    /// The four labels are four different strings. A state the interface shows as a label has to be
+    /// distinguishable **in words**, because `ADR-0037` forbids the colour being the only signal.
     #[test]
-    fn an_applied_chain_with_an_unknown_primary_still_reads() {
-        let state = ChainFooter::of(
-            &snapshot(applied(ServerId::new(), Vec::new()), None),
-            &lookup(&[]),
-        );
+    fn the_four_labels_are_distinct() {
+        let primary = ServerId::new();
+        let labels: Vec<Option<String>> = [
+            ChainFooter::of(&snapshot(ChainSnapshot::default(), None)),
+            ChainFooter::of(&snapshot(intent_only(), None)),
+            ChainFooter::of(&snapshot(applied(primary, Vec::new()), None)),
+            ChainFooter::of(&snapshot(applied(primary, vec![ServerId::new()]), None)),
+        ]
+        .iter()
+        .map(ChainFooter::text)
+        .collect();
         assert_eq!(
-            state,
-            ChainFooter::Active {
-                primary: "the primary".to_owned()
-            }
+            labels,
+            vec![
+                None,
+                Some("[CHAIN PENDING]".to_owned()),
+                Some("[CHAIN READY]".to_owned()),
+                Some("[CHAIN ACTIVE (1)]".to_owned()),
+            ]
         );
     }
 
     // ── the button (§7.2) ────────────────────────────────────────────────────────────────────────
 
-    /// The button follows the **intent**, so a plan with no Primary still lights it: the user asked
-    /// for the mode, and the button is the control that asked.
+    /// Three states, and the two that are lit must not be the same colour — that is the maintainer's
+    /// request, and the reason the control is not a `bool` any more.
     #[test]
-    fn the_button_follows_the_intent_and_not_the_fact() {
-        assert!(!button_active(&ChainSnapshot::default()));
-        assert!(button_active(&intent_only()));
-        assert!(button_active(&applied(ServerId::new(), Vec::new())));
+    fn the_button_has_three_states() {
+        assert_eq!(chain_control(&ChainSnapshot::default()), ChainControl::Off);
+        assert_eq!(chain_control(&intent_only()), ChainControl::Armed);
+        assert_eq!(
+            chain_control(&applied(ServerId::new(), Vec::new())),
+            ChainControl::Armed,
+            "applied with nothing in it is not a running chain"
+        );
+        assert_eq!(
+            chain_control(&applied(ServerId::new(), vec![ServerId::new()])),
+            ChainControl::Active
+        );
     }
 
     // ── the map (§7.4) ───────────────────────────────────────────────────────────────────────────
@@ -709,7 +777,7 @@ mod tests {
     #[test]
     fn there_is_no_map_without_an_intent() {
         assert_eq!(
-            ChainMap::of(&snapshot(ChainSnapshot::default(), None), &lookup(&[])),
+            ChainMap::of(&snapshot(ChainSnapshot::default(), None), &endpoints(&[])),
             None
         );
     }
@@ -718,8 +786,8 @@ mod tests {
     /// disclose.
     #[test]
     fn a_waiting_map_has_no_routes_and_no_disclosure() {
-        let map =
-            ChainMap::of(&snapshot(intent_only(), None), &lookup(&[])).expect("an intent is a map");
+        let map = ChainMap::of(&snapshot(intent_only(), None), &endpoints(&[]))
+            .expect("an intent is a map");
         assert_eq!(map.headline, "Chain: waiting for a primary");
         assert_eq!(map.routes, Vec::<String>::new());
         assert_eq!(map.note, None);
@@ -732,7 +800,9 @@ mod tests {
         );
     }
 
-    /// Applied: one route per member, in plan order, and the disclosure is always present (`R-18`).
+    /// Applied: one route per member, in plan order, the disclosure is always present (`R-18`), and
+    /// each hop is named by its **endpoint** rather than by its name — a chain is a path, and two hops
+    /// a subscription gave the same name would otherwise be indistinguishable.
     #[test]
     fn an_active_map_lists_one_route_per_member_and_discloses_the_address() {
         let primary = ServerId::new();
@@ -741,15 +811,19 @@ mod tests {
         let chain = applied(primary, vec![oslo, lima]);
         let map = ChainMap::of(
             &snapshot(chain, Some(plan(Some(primary)))),
-            &lookup(&[(primary, "Tokyo"), (oslo, "Oslo"), (lima, "Lima")]),
+            &endpoints(&[
+                (primary, "203.0.113.10", 443),
+                (oslo, "198.51.100.7", 8443),
+                (lima, "192.0.2.44", 443),
+            ]),
         )
         .expect("an applied chain is a map");
         assert_eq!(map.headline, "Chain: active");
         assert_eq!(
             map.routes,
             vec![
-                "\"Tokyo\" → \"Oslo\" → destination",
-                "\"Tokyo\" → \"Lima\" → destination"
+                "203.0.113.10:443 → 198.51.100.7:8443 → destination",
+                "203.0.113.10:443 → 192.0.2.44:443 → destination"
             ]
         );
         assert_eq!(
@@ -759,13 +833,31 @@ mod tests {
         assert_eq!(map.lines().len(), 4, "{:?}", map.lines());
     }
 
+    /// A hop the catalogue does not hold prints `unknown` and is **not** dropped: a route with a hole
+    /// in it is a truthful picture of a plan naming a server this group does not contain, and
+    /// shortening the path would hide exactly that.
+    #[test]
+    fn an_unknown_hop_is_named_rather_than_dropped() {
+        let primary = ServerId::new();
+        let member = ServerId::new();
+        let map = ChainMap::of(
+            &snapshot(applied(primary, vec![member]), None),
+            &endpoints(&[]),
+        )
+        .expect("an applied chain is a map");
+        assert_eq!(
+            map.routes,
+            vec!["unknown → unknown → destination".to_owned()]
+        );
+    }
+
     /// An applied chain with no members is still a map: the disclosure is about the chain, not about
     /// the members, so it stays.
     #[test]
     fn an_active_map_with_no_members_still_discloses() {
         let map = ChainMap::of(
             &snapshot(applied(ServerId::new(), Vec::new()), None),
-            &lookup(&[]),
+            &endpoints(&[]),
         )
         .expect("an applied chain is a map");
         assert_eq!(map.routes, Vec::<String>::new());
@@ -867,11 +959,9 @@ mod tests {
     #[test]
     fn no_footer_state_mentions_an_implementation_term() {
         let states = [
-            ChainFooter::PlanNoPrimary,
-            ChainFooter::PlanPrimaryDown,
-            ChainFooter::Active {
-                primary: "Tokyo".to_owned(),
-            },
+            ChainFooter::Pending,
+            ChainFooter::Ready,
+            ChainFooter::Active { chains: 2 },
         ];
         for state in states {
             let text = state.text().expect("a state names itself");

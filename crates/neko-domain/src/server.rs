@@ -1,3 +1,4 @@
+use crate::event::ServerPatch;
 use crate::warp_node::{MasqueWarpSpec, WgWarpSpec};
 use crate::{GroupId, ServerId};
 use serde::{Deserialize, Serialize};
@@ -109,6 +110,67 @@ pub struct ServerSummary {
     /// column existed readable, and the migration's `DEFAULT 0` is the same answer on the SQL side.
     #[serde(default)]
     pub measured_via_chain: bool,
+}
+
+impl ServerSummary {
+    /// Apply one [`ServerPatch`] to this row, and report whether it was applied.
+    ///
+    /// # Why the applier lives on the type and not at each call site
+    ///
+    /// A row is cached in two places that must agree field for field: the daemon's active catalogue
+    /// (`neko_control::catalog`) and the interface's own copy. They did not agree. `measured_via_chain`
+    /// was applied by one and dropped by the other, so a row whose measurement really did run through a
+    /// chain showed no `[C]` mark until something re-installed the whole catalogue — a group switch —
+    /// and a user reasonably concluded the measurements were leaving directly. The lesson is not
+    /// "remember the new field": it is that a hand-written copy of the mapping is a second, disagreeing
+    /// answer to the same question. The mapping is stated once, here, on the type it is about.
+    ///
+    /// # The tri-state, and why `None` is not `false`
+    ///
+    /// `measured_via_chain` is `Option<bool>` (`CD-14`, `ADR-0133`), and this is the reason: a `Running`
+    /// status, a cancelled probe restoring a previous verdict and a compatibility pre-check that never
+    /// probed anything all write a patch with **no** mark, and reading the absent field as `false` would
+    /// silently un-chain a row the user is looking at.
+    ///
+    /// # Returns
+    ///
+    /// `false` when `update_rev` is older than the row's — a patch that lost a race on the wire must not
+    /// overwrite a newer one — and `true` otherwise. Callers use it to skip a repaint they do not need.
+    #[must_use]
+    pub fn apply_patch(&mut self, update_rev: u64, patch: &ServerPatch) -> bool {
+        if update_rev < self.update_rev {
+            return false;
+        }
+        if let Some(value) = patch.test_status {
+            self.test_status = value;
+        }
+        if let Some(value) = patch.latency_ms {
+            self.latency_ms = value;
+        }
+        if let Some(value) = patch.speed_down_mbps {
+            self.speed_down_mbps = value;
+        }
+        if let Some(value) = patch.speed_up_mbps {
+            self.speed_up_mbps = value;
+        }
+        if let Some(value) = patch.geo_country_code.as_ref() {
+            self.geo_country_code = value.as_deref().map(Arc::from);
+        }
+        if let Some(value) = patch.geo_city.as_ref() {
+            self.geo_city = value.as_deref().map(Arc::from);
+        }
+        if let Some(value) = patch.traffic_up_total {
+            self.traffic_up_total = value;
+        }
+        if let Some(value) = patch.traffic_down_total {
+            self.traffic_down_total = value;
+        }
+        if let Some(value) = patch.measured_via_chain {
+            self.measured_via_chain = value;
+        }
+        self.update_rev = update_rev;
+        true
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -974,5 +1036,135 @@ mod warp_node_tests {
                 "the round-tripped node carries a usable account: {json}"
             );
         }
+    }
+}
+
+/// `ServerSummary::apply_patch` is the **one** applier of a `ServerPatch` onto a cached row, shared
+/// by the daemon's active catalogue and the interface's own copy. These tests pin the two properties
+/// that make it worth having one: the tri-state of `measured_via_chain` (`CD-14`), and the staleness
+/// guard — both of which were got wrong by exactly one of the two hand-written copies it replaces.
+#[cfg(test)]
+mod server_patch_tests {
+    use super::{GroupId, ProtocolKind, RequiredBackend, ServerId, ServerSummary, TestStatus};
+    use crate::event::ServerPatch;
+    use std::sync::Arc;
+
+    fn row(update_rev: u64) -> ServerSummary {
+        ServerSummary {
+            id: ServerId::new(),
+            group_id: GroupId::new(),
+            protocol: ProtocolKind::Socks,
+            required_backend: RequiredBackend::SingBox,
+            address: Arc::from("127.0.0.1"),
+            port: 1080,
+            name: Arc::from("node"),
+            geo_country_code: None,
+            geo_city: None,
+            test_status: TestStatus::Unknown,
+            latency_ms: None,
+            speed_down_mbps: None,
+            speed_up_mbps: None,
+            traffic_up_total: 0,
+            traffic_down_total: 0,
+            sort_order: 0,
+            search_key: Arc::from("node 127.0.0.1"),
+            update_rev,
+            measured_via_chain: false,
+        }
+    }
+
+    /// The mark rides the same patch as the number it qualifies, an unmarked write leaves it alone,
+    /// and only an explicit `false` clears it. This is `CD-14` and it is the whole reason the field
+    /// is `Option<bool>` rather than `bool`.
+    #[test]
+    fn the_chain_mark_is_tri_state() {
+        let mut row = row(5);
+        assert!(row.apply_patch(
+            6,
+            &ServerPatch {
+                test_status: Some(TestStatus::Available),
+                measured_via_chain: Some(true),
+                ..ServerPatch::default()
+            }
+        ));
+        assert!(row.measured_via_chain, "a chained measurement is marked");
+        assert_eq!(row.test_status, TestStatus::Available);
+        assert_eq!(row.update_rev, 6);
+
+        // The `Running` write carries no mark, and must not clear one.
+        let _ = row.apply_patch(
+            7,
+            &ServerPatch {
+                test_status: Some(TestStatus::Running),
+                ..ServerPatch::default()
+            },
+        );
+        assert!(
+            row.measured_via_chain,
+            "an unmarked patch leaves the mark alone"
+        );
+
+        // The cancelled-probe restore is the one thing that clears it.
+        let _ = row.apply_patch(
+            8,
+            &ServerPatch {
+                measured_via_chain: Some(false),
+                ..ServerPatch::default()
+            },
+        );
+        assert!(!row.measured_via_chain);
+    }
+
+    /// A patch that lost a race on the wire is refused **and says so**, which is what lets a caller
+    /// skip a repaint. The row is left byte-for-byte as it was.
+    #[test]
+    fn a_stale_patch_is_refused_and_changes_nothing() {
+        let mut row = row(10);
+        let applied = row.apply_patch(
+            4,
+            &ServerPatch {
+                latency_ms: Some(Some(999)),
+                measured_via_chain: Some(true),
+                ..ServerPatch::default()
+            },
+        );
+        assert!(!applied, "an older revision is not applied");
+        assert_eq!(row.update_rev, 10);
+        assert_eq!(row.latency_ms, None);
+        assert!(!row.measured_via_chain);
+    }
+
+    /// The geo fields are `Option<Option<String>>` on the wire and `Option<Arc<str>>` on the row, and
+    /// the three states have to survive the conversion: absent leaves it, `Some(None)` clears it, and
+    /// `Some(Some(..))` sets it.
+    #[test]
+    fn the_geo_fields_carry_all_three_states_across_the_arc_conversion() {
+        let mut row = row(0);
+        let _ = row.apply_patch(
+            1,
+            &ServerPatch {
+                geo_country_code: Some(Some("DE".to_owned())),
+                geo_city: Some(Some("Berlin".to_owned())),
+                ..ServerPatch::default()
+            },
+        );
+        assert_eq!(row.geo_country_code.as_deref(), Some("DE"));
+        assert_eq!(row.geo_city.as_deref(), Some("Berlin"));
+
+        // Absent: untouched.
+        let _ = row.apply_patch(2, &ServerPatch::default());
+        assert_eq!(row.geo_country_code.as_deref(), Some("DE"));
+
+        // `Some(None)`: cleared.
+        let _ = row.apply_patch(
+            3,
+            &ServerPatch {
+                geo_country_code: Some(None),
+                geo_city: Some(None),
+                ..ServerPatch::default()
+            },
+        );
+        assert!(row.geo_country_code.is_none());
+        assert!(row.geo_city.is_none());
     }
 }

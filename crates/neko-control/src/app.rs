@@ -3774,6 +3774,17 @@ impl AppService {
         // `socks_enabled`: it is the empty case, which the model already says cannot have SOCKS on.
         desired.socks_enabled = !desired.connections.is_empty();
         desired.generation = current.applied.generation.saturating_add(1);
+        // §9's `chain.intent_changed`, emitted only when the intent **actually** changes: the no-op
+        // shortcut above returns before this line, so "the user pressed shift+c and nothing happened"
+        // is not recorded as a change. `generation` is the plan's new generation, which is the number
+        // every later `chain.applied` line quotes — so the two records join on it.
+        tracing::info!(
+            target: neko_domain::CHAIN_LOG_TARGET,
+            event = neko_domain::CHAIN_LOG_INTENT_CHANGED,
+            enabled,
+            generation = desired.generation,
+            "the chain intent changed"
+        );
         if enabled {
             self.chain_preflight(&desired).await?;
             // `§5.2` step 5, `§15.1`, `R7`: zapret never runs through a chain, so enabling the mode

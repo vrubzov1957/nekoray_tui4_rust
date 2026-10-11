@@ -73,6 +73,20 @@ where
 {
     for member in members {
         if let ChainSupport::Unsupported(block) = chain_support(member, primary) {
+            // §9's `chain.refused`, emitted **at** the refusal rather than by each caller: the two
+            // sites that use this loop must log the same thing about the same block, and a log line
+            // written by the caller is how they would come to differ. The block itself is logged, so a
+            // reader can tell "this node can never chain" from "this node cannot chain behind *that*
+            // primary" without reproducing anything.
+            tracing::info!(
+                target: neko_domain::CHAIN_LOG_TARGET,
+                event = neko_domain::CHAIN_LOG_REFUSED,
+                code = ?ErrorCode::ChainUnsupportedProtocol,
+                protocol = %member.protocol(),
+                role = "aux",
+                block = ?block,
+                "a chain member was refused"
+            );
             return Err(PublicError::new(
                 ErrorCode::ChainUnsupportedProtocol,
                 format!("{} cannot be used through a chain", member.protocol()),
@@ -152,6 +166,20 @@ pub fn measurement_route(
         return Ok(None);
     }
     if let ChainSupport::Unsupported(block) = chain_support(spec, primary_spec) {
+        // §9's `chain.refused`, the measurement's own site. `role = "measurement"` rather than `"aux"`
+        // so a reader can tell the two apart: the same node can be refused for a different reason
+        // here, because the test sidecar carries no hop (`ADR-0137`) and this is the refusal that
+        // produces the red `error` row a user asks about.
+        tracing::info!(
+            target: neko_domain::CHAIN_LOG_TARGET,
+            event = neko_domain::CHAIN_LOG_REFUSED,
+            code = ?ErrorCode::ChainUnsupportedProtocol,
+            server = %server_id,
+            protocol = %spec.protocol(),
+            role = "measurement",
+            block = ?block,
+            "a chained measurement was refused"
+        );
         return Err(PublicError::new(
             ErrorCode::ChainUnsupportedProtocol,
             format!("{} cannot be measured through a chain", spec.protocol()),

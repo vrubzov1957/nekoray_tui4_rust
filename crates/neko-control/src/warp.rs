@@ -595,6 +595,10 @@ impl Actor {
         // Handbook §9's event. Only a **restart** is reported: a first start (`held` is `None`) is
         // not a sidecar that was moved. The reason is `epoch` when the chain `epoch` moved and
         // `spec_hash` otherwise, which is the distinction a reader of the log needs.
+        //
+        // The name and the target come from `neko_domain`, where §9's six events are listed once
+        // (`CHAIN_LOG_EVENTS`). Spelling them out here would work until the day one of the two is
+        // renamed, which is the failure the constants exist to make impossible.
         if let (Some(hop), true) = (hop, held.is_some()) {
             let reason = if previous_epoch == Some(hop.epoch) {
                 "spec_hash"
@@ -602,13 +606,14 @@ impl Actor {
                 "epoch"
             };
             tracing::info!(
-                target: "chain",
+                target: neko_domain::CHAIN_LOG_TARGET,
+                event = neko_domain::CHAIN_LOG_SIDECAR_RESTARTED,
                 node = %key,
                 epoch = hop.epoch,
                 port,
                 port_changed = held != Some(port),
                 reason,
-                "chain.sidecar_restarted"
+                "the WireGuard sidecar was restarted"
             );
         }
         self.up_inner(key, port, &secrets, hop).await?;

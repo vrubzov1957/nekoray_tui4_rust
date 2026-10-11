@@ -2781,6 +2781,53 @@ def check_chain_invariants() -> None:
         f"tracing calls naming a password: {leaky}",
     )
 
+    # §9 makes chain logging **mandatory**: six events under one `tracing` target. Iteration 49
+    # recorded that none of them existed, and the cost of that was measured — a live investigation of
+    # the measurement path had to be done by reading sing-box's stderr. Two halves have to hold, and
+    # either one alone is the failure mode this check exists for: the six **names** are defined once
+    # (so a rename cannot silently drop one), and every one of them is **emitted** from a call site (a
+    # name nobody emits is exactly the state iteration 49 found).
+    log_events = {
+        "CHAIN_LOG_INTENT_CHANGED": "chain.intent_changed",
+        "CHAIN_LOG_APPLIED": "chain.applied",
+        "CHAIN_LOG_REFUSED": "chain.refused",
+        "CHAIN_LOG_PORT_RETRY": "chain.port_retry",
+        "CHAIN_LOG_SIDECAR_RESTARTED": "chain.sidecar_restarted",
+        "CHAIN_LOG_MEASURE_CANCELLED": "chain.measure_cancelled",
+    }
+    sources = {
+        path.relative_to(ROOT).as_posix(): path.read_text(encoding="utf-8")
+        for path in sorted((ROOT / "crates").rglob("*.rs"))
+    }
+    domain_chain = sources["crates/neko-domain/src/chain.rs"]
+    missing_names = [
+        name for name, literal in log_events.items() if f'"{literal}"' not in domain_chain
+    ]
+    require(
+        "chain: §9's six diagnostic names are defined once, in neko-domain",
+        not missing_names,
+        f"a name is missing from neko-domain/src/chain.rs: {missing_names}",
+    )
+    unemitted = [
+        name
+        for name in log_events
+        if not any(
+            name in text
+            for rel, text in sources.items()
+            if rel != "crates/neko-domain/src/chain.rs"
+        )
+    ]
+    require(
+        "chain: every §9 diagnostic is emitted from a call site",
+        not unemitted,
+        f"defined but never emitted: {unemitted}",
+    )
+    require(
+        "chain: §9's event list is a single constant",
+        "pub const CHAIN_LOG_EVENTS" in domain_chain,
+        "CHAIN_LOG_EVENTS is missing, so the list has no single source",
+    )
+
 
 def main() -> int:
     print(f"nekotui-rs bootstrap static verifier: {ROOT}")

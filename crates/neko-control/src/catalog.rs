@@ -82,7 +82,7 @@ impl CatalogHandle {
                         if update_rev < row.update_rev {
                             continue;
                         }
-                        apply_patch(row, update_rev, patch);
+                        let _ = row.apply_patch(update_rev, &patch);
                     }
                     Cmd::Snapshot { reply } => {
                         let snapshot = active.as_ref().map(|catalog| CatalogSnapshot {
@@ -144,42 +144,6 @@ impl CatalogHandle {
     }
 }
 
-fn apply_patch(row: &mut ServerSummary, update_rev: u64, patch: ServerPatch) {
-    if let Some(value) = patch.test_status {
-        row.test_status = value;
-    }
-    if let Some(value) = patch.latency_ms {
-        row.latency_ms = value;
-    }
-    if let Some(value) = patch.speed_down_mbps {
-        row.speed_down_mbps = value;
-    }
-    if let Some(value) = patch.speed_up_mbps {
-        row.speed_up_mbps = value;
-    }
-    if let Some(value) = patch.geo_country_code {
-        row.geo_country_code = value.map(Into::into);
-    }
-    if let Some(value) = patch.geo_city {
-        row.geo_city = value.map(Into::into);
-    }
-    // `CD-14`: the chain mark rides the same patch as the number it qualifies, and **absent means
-    // leave it alone** — the same tri-state the store's `patch_latency`/`patch_speed` use. A `Running`
-    // row, a cancelled probe restoring the previous verdict and a compatibility pre-check that never
-    // ran a probe all write a status with no mark, and overwriting with `false` would silently
-    // un-chain a row the user is looking at.
-    if let Some(value) = patch.measured_via_chain {
-        row.measured_via_chain = value;
-    }
-    if let Some(value) = patch.traffic_up_total {
-        row.traffic_up_total = value;
-    }
-    if let Some(value) = patch.traffic_down_total {
-        row.traffic_down_total = value;
-    }
-    row.update_rev = update_rev;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,15 +181,18 @@ mod tests {
     ///
     /// The tri-state is the other half: `None` means "not a measurement", and a patch that carried no
     /// mark must not clear one a real measurement left.
+    ///
+    /// The mapping itself now lives on `ServerSummary` (`neko_domain`), because this catalogue and the
+    /// interface's own copy are two writers of the same row and a second hand-written copy is how one
+    /// of them came to drop the mark. This test keeps the catalogue's **use** of it honest.
     #[test]
     fn the_chain_mark_rides_the_patch_and_none_leaves_it_alone() {
         let mut row = row(ServerId::new(), GroupId::new(), 5);
         assert!(!row.measured_via_chain);
 
-        apply_patch(
-            &mut row,
+        let _ = row.apply_patch(
             6,
-            ServerPatch {
+            &ServerPatch {
                 test_status: Some(TestStatus::Available),
                 measured_via_chain: Some(true),
                 ..ServerPatch::default()
@@ -235,10 +202,9 @@ mod tests {
         assert_eq!(row.test_status, TestStatus::Available);
 
         // A status write with no mark — the `Running` case — must not clear it.
-        apply_patch(
-            &mut row,
+        let _ = row.apply_patch(
             7,
-            ServerPatch {
+            &ServerPatch {
                 test_status: Some(TestStatus::Running),
                 ..ServerPatch::default()
             },
@@ -249,10 +215,9 @@ mod tests {
         );
 
         // And an explicit `false` is the only thing that clears it: the cancelled-probe restore.
-        apply_patch(
-            &mut row,
+        let _ = row.apply_patch(
             8,
-            ServerPatch {
+            &ServerPatch {
                 measured_via_chain: Some(false),
                 ..ServerPatch::default()
             },

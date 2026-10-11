@@ -1496,8 +1496,39 @@ fn request_router_check(
 ///
 /// The three failure shapes are folded into one message because they have one fix between them: start
 /// or install the container runtime, then run the ecosystem setup.
+/// The budget every container-runtime probe gets, wherever it is made.
+///
+/// Module-level rather than a local of [`check_router`], because a second caller now needs the same
+/// number and the reason it is generous applies to both: a probe spawns the container runtime's CLI
+/// three or four times, and a busy daemon can take longer than a couple of seconds for the set. Two
+/// copies of this constant would drift the day one of them is tuned.
+const ROUTER_CHECK_BUDGET: Duration = Duration::from_secs(5);
+
+/// Read the container exits for a caller that is **drawing**, not acting.
+///
+/// The `m` window needs the exit list to draw its AUX rows, and reading it spawns the container
+/// runtime's CLI. Opening the window used to await that with no bound at all, on the thread that draws
+/// the interface — which is the freeze the maintainer reported, "the window hangs for more than a
+/// second before it appears". The budget turns "however long the daemon takes" into "at most
+/// [`ROUTER_CHECK_BUDGET`]", and a read that did not answer in time is recorded as
+/// [`RouterProbe::Silent`] — one strike, exactly the reading [`check_router`] gives it — rather than
+/// being left to look like "there are no exits", which is a claim this window must never make out of a
+/// read it did not get.
+///
+/// Deliberately **not** used by the zapret actions that also read the exits: those are explicit user
+/// work on a container, where waiting for the daemon is the operation rather than an obstacle to
+/// drawing.
+fn read_exits_for_the_window(client: &Client, rt: &tokio::runtime::Handle, state: &mut UiState) {
+    let probe = rt.block_on(async {
+        match tokio::time::timeout(ROUTER_CHECK_BUDGET, client.zapret_exits()).await {
+            Ok(Ok(status)) => crate::state::RouterProbe::Answered(status),
+            _ => crate::state::RouterProbe::Silent,
+        }
+    });
+    state.record_router_probe(probe);
+}
+
 async fn check_router(client: Client) -> RouterCheck {
-    const ROUTER_CHECK_BUDGET: Duration = Duration::from_secs(5);
     match tokio::time::timeout(ROUTER_CHECK_BUDGET, client.zapret_exits()).await {
         Ok(Ok(status)) => {
             let unavailable =
@@ -2544,9 +2575,13 @@ fn perform_action(
             // not a failure to open the window — the flows are still worth showing — and it is now
             // also not a claim about the machine: the read is recorded as a probe, so an unanswered
             // one leaves the last corroborated list in place instead of blanking it.
-            if let Ok(exits) = rt.block_on(client.zapret_exits()) {
-                state.record_router_probe(crate::state::RouterProbe::Answered(exits));
-            }
+            //
+            // Bounded, and the LAN interface is sampled here too: both are things the window needs and
+            // neither belongs in the draw path. The probe spawns the container runtime's CLI, so an
+            // unbounded read is a window that hangs before it appears; the interface enumeration is a
+            // syscall, and running it per frame was pure waste.
+            read_exits_for_the_window(client, rt, state);
+            state.lan_interface = neko_platform::net::lan_interface();
             match rt.block_on(client.runtime_flows()) {
                 Ok(flows) => state.modal = Some(ModalState::Connections { flows, error: None }),
                 Err(err) => {
@@ -4240,12 +4275,12 @@ fn handle_modal_key(
         }
         ModalState::Connections { flows, error } => {
             if key.code == KeyCode::Char('r') {
-                // `r` refreshes both halves of what the window shows, for the same reason opening it
-                // reads both: a refresh that updated the flows and left the exit list alone would be
-                // a stale half inside a screen the user just asked to be made current.
-                if let Ok(exits) = rt.block_on(client.zapret_exits()) {
-                    state.record_router_probe(crate::state::RouterProbe::Answered(exits));
-                }
+                // `r` refreshes every half of what the window shows, for the same reason opening it
+                // reads them all: a refresh that updated the flows and left the exit list or the LAN
+                // address alone would be a stale half inside a screen the user just asked to be made
+                // current. The exit read is bounded here for the same reason it is bounded on open.
+                read_exits_for_the_window(client, rt, state);
+                state.lan_interface = neko_platform::net::lan_interface();
                 match rt.block_on(client.runtime_flows()) {
                     Ok(updated) => {
                         *flows = updated;
@@ -4595,36 +4630,16 @@ fn apply_backend_event(
             update_rev,
             patch,
         } => {
-            let mut changed = false;
-            if let Some(row) = state.catalog.row_mut(id)
-                && update_rev >= row.update_rev
-            {
-                if let Some(v) = patch.test_status {
-                    row.test_status = v;
-                }
-                if let Some(v) = patch.latency_ms {
-                    row.latency_ms = v;
-                }
-                if let Some(v) = patch.speed_down_mbps {
-                    row.speed_down_mbps = v;
-                }
-                if let Some(v) = patch.speed_up_mbps {
-                    row.speed_up_mbps = v;
-                }
-                if let Some(v) = patch.geo_country_code {
-                    row.geo_country_code = v.map(Into::into);
-                }
-                if let Some(v) = patch.geo_city {
-                    row.geo_city = v.map(Into::into);
-                }
-                if let Some(v) = patch.traffic_up_total {
-                    row.traffic_up_total = v;
-                }
-                if let Some(v) = patch.traffic_down_total {
-                    row.traffic_down_total = v;
-                }
-                row.update_rev = update_rev;
-                changed = true;
+            // The mapping lives on `ServerSummary` (`neko_domain::ServerSummary::apply_patch`), not
+            // here. It used to be written out in this arm and again in the daemon's active catalogue,
+            // and the two disagreed: this copy applied every field except `measured_via_chain`, so a
+            // row measured through a chain showed no `[C]` mark until something re-installed the whole
+            // catalogue — which is what a group switch does. One applier, one answer.
+            let changed = state
+                .catalog
+                .row_mut(id)
+                .is_some_and(|row| row.apply_patch(update_rev, &patch));
+            if changed {
                 if matches!(
                     state.sort,
                     crate::state::ServerSort::Latency
@@ -4633,8 +4648,6 @@ fn apply_backend_event(
                 ) {
                     state.projection_dirty = true;
                 }
-            }
-            if changed {
                 state.sync_traffic_connection_from_catalog();
                 UiInvalidation::Full
             } else {

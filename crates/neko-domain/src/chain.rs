@@ -23,6 +23,55 @@ use serde::{Deserialize, Serialize};
 /// The password is the per-session secret and lives in the chain session, not here.
 pub const CHAIN_USER: &str = "chain";
 
+// ── Diagnostics (handbook §9) ───────────────────────────────────────────────────────────────────
+//
+// §9 makes chain logging **mandatory**: six events, written to the existing rotating diagnostics
+// stream under one `tracing` target, so that a support conversation about chain mode has a record
+// without anyone having to reproduce it. Until iteration 50 none of them existed, and the cost of
+// that was measured: a live investigation of the measurement path had to be conducted by reading
+// sing-box's own stderr, because the product said nothing.
+//
+// # Why the *names* live here
+//
+// `neko-domain` is the pure crate — types, policy, ports, errors — and has no `tracing` dependency;
+// it must not gain one, because logging is I/O and this crate is the one thing in the workspace that
+// does not do any. The two crates that *do* emit (`neko-runtime` and `neko-control`) do not depend on
+// each other, so neither can own a list the other reads. String constants are the one thing all three
+// can share without moving a dependency: the spelling is stated once here, and each site emits it.
+//
+// # The rule the emissions are held to
+//
+// A chain event may name the generation, the epoch, the port, the server and the error code. It may
+// **not** carry the session password (`R11`, `CD-21`). That is not left to discipline: the password is
+// a [`SecretString`](crate::SecretString), whose `Debug` prints `<redacted>`, and
+// `scripts/verify-static.py` asserts no emission site names it.
+
+/// The `tracing` target every chain diagnostic uses.
+pub const CHAIN_LOG_TARGET: &str = "chain";
+
+/// The chain intent was switched on or off. Fields: `enabled`, `generation`.
+pub const CHAIN_LOG_INTENT_CHANGED: &str = "chain.intent_changed";
+/// An apply produced a live `chain-in`. Fields: `generation`, `epoch`, `primary`.
+pub const CHAIN_LOG_APPLIED: &str = "chain.applied";
+/// An operation was refused because of chain. Fields: `code`, `server`, `role`.
+pub const CHAIN_LOG_REFUSED: &str = "chain.refused";
+/// An admissible `chain-in` port was taken and the next one was tried. Fields: `port`.
+pub const CHAIN_LOG_PORT_RETRY: &str = "chain.port_retry";
+/// The `WGx` sidecar was rebuilt because the chain's `epoch` moved. Fields: `epoch`.
+pub const CHAIN_LOG_SIDECAR_RESTARTED: &str = "chain.sidecar_restarted";
+/// A chained measurement was cancelled, normally by a generation bump. Fields: `server`.
+pub const CHAIN_LOG_MEASURE_CANCELLED: &str = "chain.measure_cancelled";
+
+/// Every chain event name, for the static verifier and for a reader who wants the list in one place.
+pub const CHAIN_LOG_EVENTS: &[&str] = &[
+    CHAIN_LOG_INTENT_CHANGED,
+    CHAIN_LOG_APPLIED,
+    CHAIN_LOG_REFUSED,
+    CHAIN_LOG_PORT_RETRY,
+    CHAIN_LOG_SIDECAR_RESTARTED,
+    CHAIN_LOG_MEASURE_CANCELLED,
+];
+
 /// The chain **intent** (`CD-01`): `Some` means the user asked for chain mode.
 ///
 /// It exists only while intent is on, and its `port` and `password` are fixed for that whole time
