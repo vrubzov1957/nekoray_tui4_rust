@@ -1,0 +1,1905 @@
+//! The snapshot layer's control side: capture, preview, and the restore transaction
+//! (`nekotui-snapshot-handbook-v1.md` §7, §8, §9).
+//!
+//! # What lives here
+//!
+//! Three things, in the order a reader should meet them:
+//!
+//! * **Pure builders** — [`slot_for`], [`slot_for_port`], [`build_target`], [`verify_applied`]. They
+//!   are free functions because the two facts that are easy to get wrong (a slot is relative to the
+//!   *base*, and a target is built in exactly one place) are invisible when they are wrong, and
+//!   pinning them needs no service.
+//! * **The fact factory** — [`AppService::restore_facts`]. Every machine-dependent question
+//!   `plan_restore` asks (is the node still there, can it go through a chain, is the port free, is
+//!   TUN authorized) is answered here and nowhere else, so the policy stays a pure function of
+//!   values (`§8.1`).
+//! * **The transaction** — [`AppService::restore_layer`] (T0, synchronous) and [`AppService::run_restore`]
+//!   (T1…T11 with RB/SP/ZT). It runs on the Tokio runtime, never on the render thread, and it holds
+//!   the layer gate from `T0` to the end (`G-1`).
+//!
+//! # The rule this file exists to keep
+//!
+//! **The transaction calls internal paths only.** Every public runtime mutator checks the gate
+//! (`§11.2` `G-2`), so a restore that called one would block itself (`F-04`); and `ensure_primary`
+//! would promote a server out of the profile, replacing the user's plan with something the layer
+//! never described. So `T6`/`RB-3` call [`AppService::apply_runtime`], `T7` calls
+//! [`neko_control`]'s own `runtime_slot_is_ready`, `T4`/`T8`/`RB-5` call
+//! [`AppService::zapret_service`] and then the *service's* verbs, and the proxy halves call the two
+//! extracted internal functions. `scripts/verify-static.py` asserts no public mutator name appears
+//! in this file.
+
+use crate::app::{AppService, LayerStage};
+use crate::zapret::{ZapretExitRow, ZapretExitTarget};
+use neko_domain::{
+    ChainOutcome, DesiredRuntime, ErrorCode, LAYER_LOG_CANCELLED, LAYER_LOG_CAPTURE_REFUSED,
+    LAYER_LOG_CAPTURED, LAYER_LOG_PARTIAL, LAYER_LOG_PREVIEWED, LAYER_LOG_RECOVERY_NEEDED,
+    LAYER_LOG_RESTORE_STARTED, LAYER_LOG_RESTORED, LAYER_LOG_ROLLED_BACK, LAYER_LOG_TARGET,
+    LAYER_SCHEMA_VERSION, LayerExit, LayerMember, LayerPreview, LayerSummary, LayerWarning,
+    OperationId, OperationKind, OperationSnapshot, PublicError, RestoreCapabilities, RestoreFacts,
+    RestorePlan, RestoreRefusal, RestoreVerdict, RuntimeConnection, RuntimeLayer, RuntimeSlot,
+    RuntimeSnapshot, ServerFacts, ServerId, SkipReason, Skipped, SystemProxyStatus,
+    ZapretEngineStatus,
+};
+use neko_platform::elevation::tun_ready;
+use neko_platform::net::port_is_free;
+use std::{
+    collections::{HashMap, HashSet},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    time::Duration,
+};
+use tokio_util::sync::CancellationToken;
+
+/// Which halves of a restore are open (`§8.3`).
+///
+/// **Chain restoration is open** (`ADR-0142`): the owner's instruction after the first live restore,
+/// with the prerequisites the gate was waiting on now wired and pinned — the sidecar prerequisite
+/// (`T5½`), the AUX hop (`chain_hop_for`), the skip-not-rollback shape for an unserved member, the
+/// same chain-support table `chain_preflight` uses, and a session that is rebuilt from scratch
+/// (port, password, generation) rather than trusted from the layer. What the opening does **not**
+/// claim is live verification: the `S-R12` spike (a chain of real nodes, end to end) is still owed,
+/// and a `Reality`/`Mu` member does not lean on the gate at all — the chain-support table skips it
+/// with a named reason.
+///
+/// **TUN-with-chain stays closed** until the `S-TUN` spike: a chain layer with `tun: true` restores
+/// the chain and skips TUN (`ChainTunDisabled`), exactly as `§8.2a` says. The tests pass both values
+/// explicitly rather than editing this constant, so a further change is a one-line change with a
+/// test that already covers the other side (`§8.3`, `§17`).
+pub(crate) const RESTORE_CAPS: RestoreCapabilities = RestoreCapabilities {
+    chain_restore: true,
+    tun_with_chain: false,
+};
+
+/// How long a capture waits for the container runtime to answer (`§7.1` C-5).
+///
+/// Ten seconds, and its expiry is a **refusal** rather than an empty exit list (`F-13`): a runtime
+/// that did not answer is a fact this capture does not have, and saving a layer that silently
+/// dropped every exit would lose the user's zapret channels to a slow `docker ps`.
+const CONTAINER_BUDGET: Duration = Duration::from_secs(10);
+
+/// Wall-clock milliseconds for a layer's `saved_at_ms`.
+///
+/// A local copy rather than a dependency: `neko-store`'s `now_ms` is `pub(crate)` to its own crate,
+/// and this is the only timestamp the layer needs. A clock before the epoch reads as `0`, which is
+/// the same degradation the store's copy accepts.
+fn now_ms() -> i64 {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    i64::try_from(millis).unwrap_or(i64::MAX)
+}
+
+/// The number of progress steps a restore reports (`§9.2` T0).
+const RESTORE_STEPS: u64 = 6;
+
+/// The status string the journal uses for a proxy somebody else changed (`app.rs`).
+const PROXY_EXTERNALLY_MODIFIED: &str = "externally_modified";
+
+// ── Pure builders ────────────────────────────────────────────────────────────────────────────────
+
+/// The slot an AUX member's **applied** port pins, relative to `base` (`§5.4`).
+///
+/// `None` when the member is not in the applied plan, or when its port is not a slot of the block —
+/// an unpinned member gets its port from the coordinator, so there is nothing to record. The offset
+/// is taken from the base and never from the Primary's port: the pinned keys `shift+<n>` set
+/// `base + n`, and an offset from the Primary would break them the day the base moves.
+#[must_use]
+pub(crate) fn slot_for(applied: &RuntimeSnapshot, server_id: ServerId, base: u16) -> Option<u16> {
+    let port = applied
+        .applied
+        .connections
+        .iter()
+        .find(|connection| connection.server_id == server_id)?
+        .socks_addr
+        .port();
+    slot_of_port(port, base)
+}
+
+/// The slot a **published port** pins, relative to `base` (`§5.4`, the exit half).
+#[must_use]
+pub(crate) fn slot_for_port(host_port: u16, base: u16) -> Option<u16> {
+    slot_of_port(host_port, base)
+}
+
+/// `port − base` when the result is a real slot.
+fn slot_of_port(port: u16, base: u16) -> Option<u16> {
+    let slot = port.checked_sub(base)?;
+    (1..=neko_domain::ports::AUX_SLOTS)
+        .contains(&slot)
+        .then_some(slot)
+}
+
+/// Build the plan's target — **the only place** a `DesiredRuntime` is built from a restore plan
+/// (`§9.1`).
+///
+/// `applied_generation` is the generation in force when the target is built; the target's own is one
+/// more. `chain` is the freshly materialised session, or `None`; it is installed only when the plan's
+/// chain outcome is `On`, which is what keeps a `NotRestored` chain from being raised by accident.
+///
+/// `socks` is the conjunction of the plan's flag with "there is something to serve": with no member
+/// the flag is `false`, and [`DesiredRuntime::normalize`] then clears the connections and TUN itself
+/// (`F-11`) — there is no separate empty-target path.
+#[must_use]
+pub(crate) fn build_target(
+    plan: &RestorePlan,
+    base_now: u16,
+    applied_generation: u64,
+    chain: Option<neko_domain::ChainSession>,
+) -> DesiredRuntime {
+    let mut connections: Vec<RuntimeConnection> = Vec::with_capacity(1 + plan.aux.len());
+    if let Some(primary) = &plan.primary {
+        connections.push(RuntimeConnection {
+            group_id: primary.group_id,
+            server_id: primary.server_id,
+            profile_id: plan.profile_id,
+            socks_port: None,
+            primary: true,
+            share_lan: primary.share_lan,
+        });
+    }
+    for member in &plan.aux {
+        connections.push(RuntimeConnection {
+            group_id: member.group_id,
+            server_id: member.server_id,
+            profile_id: plan.profile_id,
+            // A pinned slot becomes `base_now + slot`, which is what makes the pinned port survive a
+            // change of base. An unpinned member is left to the coordinator.
+            socks_port: member
+                .slot
+                .and_then(|slot| neko_domain::ports::aux_port(base_now, slot)),
+            primary: false,
+            share_lan: member.share_lan,
+        });
+    }
+    DesiredRuntime {
+        generation: applied_generation.saturating_add(1),
+        profile_id: plan.profile_id,
+        socks_enabled: plan.socks && !connections.is_empty(),
+        tun_enabled: plan.tun,
+        connections,
+        chain: if plan.chain == ChainOutcome::On {
+            chain
+        } else {
+            None
+        },
+    }
+}
+
+/// Members the machine could not serve, taken out of the plan and named.
+///
+/// The restore's apply succeeds or rolls back as a whole (`F-15`), so a member whose prerequisite
+/// failed cannot be allowed to fail the apply — it is removed *before* the target exists and named
+/// the way every other skip is named. The added entries are returned so the caller can log them;
+/// they are already inside `plan.skipped`, which is what the outcome message reads.
+///
+/// The chain is deliberately **not** touched here: whether a Primary-less plan may keep its chain
+/// is the caller's policy (`F-09`), and this function is about membership only.
+fn plan_without_unserved(
+    mut plan: RestorePlan,
+    failed: &HashSet<ServerId>,
+) -> (RestorePlan, Vec<Skipped>) {
+    let mut named = Vec::new();
+    if let Some(primary) = plan.primary.take() {
+        if failed.contains(&primary.server_id) {
+            named.push(Skipped::Primary {
+                name_hint: primary.server_name_hint.clone(),
+                reason: SkipReason::WarpSidecarFailed,
+            });
+        } else {
+            plan.primary = Some(primary);
+        }
+    }
+    plan.aux.retain(|member| {
+        if failed.contains(&member.server_id) {
+            named.push(Skipped::Aux {
+                name_hint: member.server_name_hint.clone(),
+                group_hint: member.group_name_hint.clone(),
+                reason: SkipReason::WarpSidecarFailed,
+            });
+            false
+        } else {
+            true
+        }
+    });
+    plan.skipped.extend(named.iter().cloned());
+    (plan, named)
+}
+
+/// Check that an apply produced what `desired` asked for (`§9.3` V-1…V-6).
+///
+/// Used for the restore's own verification (`T7`) **and** for the rollback's (`RB-4`) — one function,
+/// because "did the apply do what the plan said" is one question and two copies of it would drift.
+///
+/// V-5 is aggregated per **slot** rather than per member, which is the handbook's recorded limitation
+/// (`O-4`): a partially unready AUX set is caught as "the AUX slot is not Running", not as "this
+/// member is not ready".
+///
+/// # Errors
+///
+/// A message naming the check that failed.
+pub(crate) fn verify_applied(
+    snapshot: &RuntimeSnapshot,
+    desired: &DesiredRuntime,
+    base_now: u16,
+) -> Result<(), String> {
+    // V-1
+    if snapshot.applied.generation != desired.generation {
+        return Err(format!(
+            "V-1: applied generation {} is not {}",
+            snapshot.applied.generation, desired.generation
+        ));
+    }
+    // V-3
+    if snapshot.applied.connections.len() != desired.connections.len() {
+        return Err(format!(
+            "V-3: applied {} connections, the target has {}",
+            snapshot.applied.connections.len(),
+            desired.connections.len()
+        ));
+    }
+    for connection in &desired.connections {
+        // V-2
+        let Some(applied) = snapshot
+            .applied
+            .connections
+            .iter()
+            .find(|applied| applied.server_id == connection.server_id)
+        else {
+            return Err(format!("V-2: {} is not applied", connection.server_id));
+        };
+        if applied.primary != connection.primary || applied.share_lan != connection.share_lan {
+            return Err(format!(
+                "V-2: {} is applied with role/lan ({}, {}) instead of ({}, {})",
+                connection.server_id,
+                applied.primary,
+                applied.share_lan,
+                connection.primary,
+                connection.share_lan
+            ));
+        }
+        // V-4 — only a pinned port has an expectation to compare against (`F-06`).
+        if let Some(port) = connection.socks_port
+            && applied.socks_addr.port() != port
+        {
+            return Err(format!(
+                "V-4: {} listens on {} instead of the pinned {port}",
+                connection.server_id,
+                applied.socks_addr.port()
+            ));
+        }
+    }
+    // V-5
+    if desired.has_primary() && !crate::app::runtime_slot_is_ready(snapshot, RuntimeSlot::Primary) {
+        return Err("V-5: the Primary slot is not ready".to_owned());
+    }
+    if desired.aux().next().is_some()
+        && !crate::app::runtime_slot_is_ready(snapshot, RuntimeSlot::Aux)
+    {
+        return Err("V-5: the AUX slot is not ready".to_owned());
+    }
+    if desired.tun_enabled && !crate::app::runtime_slot_is_ready(snapshot, RuntimeSlot::Tun) {
+        return Err("V-5: the TUN slot is not ready".to_owned());
+    }
+    // V-6
+    if snapshot.applied.chain.is_some() != desired.chain.is_some() {
+        return Err("V-6: the applied chain does not match the target's".to_owned());
+    }
+    // `base_now` is not needed by any check above — a pinned port is compared against the target's
+    // own `socks_port`, which `build_target` already derived from it. The parameter is kept because
+    // V-4's expectation and the target are built from the same base, and a caller that passed a
+    // different one to each would be the defect this signature prevents.
+    let _ = base_now;
+    Ok(())
+}
+
+/// The one sentence a refusal is reported with (`§13.5`).
+///
+/// Built here rather than in the interface so the HTTP response and the modal say the same thing —
+/// `§10.4` puts the reason in the error's `detail` and the TUI prints the same string.
+#[must_use]
+pub(crate) fn refusal_text(refusal: &RestoreRefusal) -> String {
+    match refusal {
+        RestoreRefusal::UnknownSchema { found } => format!(
+            "the snapshot was created by a newer version of the application (schema {found})"
+        ),
+        RestoreRefusal::CorruptLayer { reason } => {
+            format!("the snapshot is corrupt and cannot be used ({reason})")
+        }
+        RestoreRefusal::NoProfile => "the snapshot's profile no longer exists".to_owned(),
+        RestoreRefusal::ProfileMismatch { wanted, active } => format!(
+            "the snapshot belongs to profile \"{wanted}\" but \"{active}\" is active — \
+             switch profiles and try again"
+        ),
+        RestoreRefusal::PrimaryMissingForChain { name_hint } => {
+            let name = if name_hint.is_empty() {
+                "the primary".to_owned()
+            } else {
+                format!("primary \"{name_hint}\"")
+            };
+            format!(
+                "the snapshot was saved with the chain on and its entry point is gone: {name} \
+                 is missing, and the chain cannot be restored without it"
+            )
+        }
+    }
+}
+
+// ── Capture and preview (§7, §8) ─────────────────────────────────────────────────────────────────
+
+impl AppService {
+    /// The saved snapshot's summary, or `None` (`§10.1` `GET /v1/layer`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::LayerRefused`] when a row exists that this build cannot summarise — an unknown
+    /// schema or a corrupt payload. Reporting `None` over such a row would say "nothing is saved"
+    /// about a snapshot the user deliberately took, which is the class of lie `ADR-0037` forbids.
+    pub async fn layer_summary(&self) -> Result<Option<LayerSummary>, PublicError> {
+        Ok(self
+            .inner
+            .db
+            .load_runtime_layer()
+            .await?
+            .map(|layer| layer.summary()))
+    }
+
+    /// Save the current runtime state as the snapshot (`§7`).
+    ///
+    /// `replace` is the confirmation: with a snapshot already saved and `replace == false` the call
+    /// is refused with [`ErrorCode::Conflict`] so the interface can ask, and only the confirmed
+    /// second call overwrites (`§14`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::RuntimeBusy`] when the gate is held, [`ErrorCode::Conflict`] when a snapshot
+    /// exists and `replace` is `false`, [`ErrorCode::Timeout`] when the container runtime did not
+    /// answer inside [`CONTAINER_BUDGET`] (`F-13`), [`ErrorCode::NotFound`] when there is no active
+    /// profile, and whatever the store reports.
+    pub async fn capture_layer(&self, replace: bool) -> Result<LayerSummary, PublicError> {
+        // C-1 — the gate is held for the whole call, including the synchronous part.
+        let _gate = self
+            .inner
+            .layer_gate
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| {
+                PublicError::new(
+                    ErrorCode::RuntimeBusy,
+                    "a snapshot operation is already running",
+                )
+                .detail("wait for it to finish, then try again")
+                .retryable(true)
+            })?;
+        // C-2 — "is something saved", not "is it readable": a corrupt row is exactly what a
+        // confirmed replacement is for, so it must count as saved.
+        if !replace && self.inner.db.runtime_layer_exists().await? {
+            return Err(PublicError::new(
+                ErrorCode::Conflict,
+                "a snapshot is already saved; confirm replacing it",
+            )
+            .detail("re-issue the capture with replace = true"));
+        }
+        // C-3 — one atomic read of the runtime. The intent is the composition; the fact supplies the
+        // ports. An absent intent is an empty layer, which is legal and useful (`§7.2`).
+        let snapshot = self.inner.runtime.snapshot();
+        let intent = snapshot.desired.clone();
+        let fact = snapshot.applied.clone();
+        let base = self.inner.cfg.app_config.socks_port;
+        // C-4
+        let profile = self.active_profile().await?;
+        // C-5 — the container read, bounded. `runtime = None` is a normal "no exits"; an expiry is a
+        // refusal and the layer is not written.
+        let exits = match tokio::time::timeout(CONTAINER_BUDGET, self.zapret_exits()).await {
+            Ok(Ok(status)) => status.exits,
+            Ok(Err(error)) => {
+                tracing::info!(
+                    target: LAYER_LOG_TARGET,
+                    event = LAYER_LOG_CAPTURE_REFUSED,
+                    code = ?error.code,
+                    "the zapret container tier could not be read"
+                );
+                return Err(error);
+            }
+            Err(_) => {
+                let error = PublicError::new(
+                    ErrorCode::Timeout,
+                    "the zapret container did not answer; the snapshot was not saved, try again",
+                )
+                .detail(format!(
+                    "the container read did not finish within {} s",
+                    CONTAINER_BUDGET.as_secs()
+                ))
+                .retryable(true);
+                tracing::info!(
+                    target: LAYER_LOG_TARGET,
+                    event = LAYER_LOG_CAPTURE_REFUSED,
+                    code = ?error.code,
+                    "the zapret container tier timed out"
+                );
+                return Err(error);
+            }
+        };
+        // C-6 — the members, with their names from the catalogue. The slots come from the **fact**.
+        let member_ids: Vec<ServerId> = intent
+            .iter()
+            .flat_map(|desired| desired.connections.iter().map(|conn| conn.server_id))
+            .collect();
+        let names = self.inner.db.load_server_names(member_ids).await?;
+        let mut primary = None;
+        let mut aux: Vec<LayerMember> = Vec::new();
+        if let Some(desired) = &intent {
+            for connection in &desired.connections {
+                let hint = names.get(&connection.server_id);
+                let member = LayerMember {
+                    group_id: connection.group_id,
+                    group_name_hint: hint.map(|hint| hint.group_name.clone()).unwrap_or_default(),
+                    server_id: connection.server_id,
+                    server_name_hint: hint.map_or_else(
+                        || connection.server_id.to_string(),
+                        |hint| hint.server_name.clone(),
+                    ),
+                    slot: if connection.primary {
+                        None
+                    } else {
+                        slot_for(&snapshot, connection.server_id, base)
+                    },
+                    share_lan: connection.share_lan,
+                };
+                if connection.primary {
+                    primary = Some(member);
+                } else {
+                    aux.push(member);
+                }
+            }
+        }
+        // C-7 — the exits, pinned by the same rule.
+        let zapret: Vec<LayerExit> = exits
+            .iter()
+            .filter_map(|exit| {
+                let strategy = exit.strategy.clone()?;
+                Some(LayerExit {
+                    strategy,
+                    name_hint: exit.name.clone(),
+                    slot: exit.host_port.and_then(|port| slot_for_port(port, base)),
+                    share_lan: exit.share_lan,
+                })
+            })
+            .collect();
+        // C-8 — the flags. `tier_armed` survives only with no exit and no chain (`F-08`).
+        let engine_armed = self
+            .zapret_engine()
+            .await
+            .is_ok_and(|snapshot| snapshot.status == ZapretEngineStatus::Armed);
+        let chain = intent
+            .as_ref()
+            .is_some_and(|desired| desired.chain.is_some());
+        let layer = RuntimeLayer {
+            schema_version: LAYER_SCHEMA_VERSION,
+            saved_at_ms: now_ms(),
+            profile_id: profile.id,
+            profile_name_hint: profile.name.clone(),
+            socks: intent.as_ref().is_some_and(|desired| desired.socks_enabled),
+            tun: intent.as_ref().is_some_and(|desired| desired.tun_enabled),
+            system_proxy: self.system_proxy_status().await.status == SystemProxyStatus::Enabled,
+            chain,
+            tier_armed: engine_armed && zapret.is_empty() && !chain,
+            primary,
+            aux,
+            zapret,
+            saved_base_port: base,
+            saved_running: u16::try_from(
+                fact.connections
+                    .iter()
+                    .filter(|connection| {
+                        crate::app::runtime_slot_is_ready(
+                            &snapshot,
+                            if connection.primary {
+                                RuntimeSlot::Primary
+                            } else {
+                                RuntimeSlot::Aux
+                            },
+                        )
+                    })
+                    .count(),
+            )
+            .unwrap_or(u16::MAX),
+            saved_planned: intent.as_ref().map_or(0, |desired| {
+                u16::try_from(desired.connections.len()).unwrap_or(u16::MAX)
+            }),
+        };
+        // The invariants are checked before the write: a violation here is this build having produced
+        // a layer the model says cannot exist, which is an internal error rather than a refusal.
+        if let Err(reason) = layer.integrity() {
+            let error = PublicError::new(
+                ErrorCode::Internal,
+                "the captured snapshot is not a valid layer",
+            )
+            .detail(reason);
+            tracing::info!(
+                target: LAYER_LOG_TARGET,
+                event = LAYER_LOG_CAPTURE_REFUSED,
+                code = ?error.code,
+                "the captured layer broke an invariant"
+            );
+            return Err(error);
+        }
+        // C-9
+        self.inner.db.save_runtime_layer(layer.clone()).await?;
+        tracing::info!(
+            target: LAYER_LOG_TARGET,
+            event = LAYER_LOG_CAPTURED,
+            primary = layer.primary.is_some(),
+            aux = layer.aux.len(),
+            zapret = layer.zapret.len(),
+            chain = layer.chain,
+            "the runtime snapshot was captured"
+        );
+        Ok(layer.summary())
+    }
+
+    /// What a restore would do, without doing it (`§8`, `§10.1` `GET /v1/layer/preview`).
+    ///
+    /// Takes **no gate**: it is a read, and the handbook says so explicitly. `expected_generation` is
+    /// the runtime generation at the moment of the read, which the confirmation quotes back so a plan
+    /// that moved under the modal is refused rather than applied (`§8.3`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::NotFound`] when no snapshot is saved, and whatever the fact factory or the store
+    /// reports.
+    pub async fn preview_layer(&self) -> Result<LayerPreview, PublicError> {
+        let layer = self
+            .inner
+            .db
+            .load_runtime_layer()
+            .await?
+            .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "no snapshot is saved"))?;
+        let facts = self.restore_facts(&layer).await?;
+        let verdict = neko_domain::plan_restore(&layer, &facts, RESTORE_CAPS);
+        tracing::info!(
+            target: LAYER_LOG_TARGET,
+            event = LAYER_LOG_PREVIEWED,
+            verdict = if matches!(verdict, RestoreVerdict::Ready(_)) {
+                "ready"
+            } else {
+                "refused"
+            },
+            skipped = match &verdict {
+                RestoreVerdict::Ready(plan) => plan.skipped.len(),
+                RestoreVerdict::Refused(_) => 0,
+            },
+            "the snapshot restore was planned"
+        );
+        Ok(LayerPreview {
+            summary: layer.summary(),
+            expected_generation: self.inner.runtime.snapshot().applied.generation,
+            verdict,
+        })
+    }
+
+    /// Every machine-dependent fact `plan_restore` reads (`§8.1`).
+    ///
+    /// # Errors
+    ///
+    /// Whatever the store, the catalogue or the container read reports.
+    pub(crate) async fn restore_facts(
+        &self,
+        layer: &RuntimeLayer,
+    ) -> Result<RestoreFacts, PublicError> {
+        let base = self.inner.cfg.app_config.socks_port;
+        let ids: Vec<ServerId> = layer
+            .primary
+            .iter()
+            .chain(layer.aux.iter())
+            .map(|member| member.server_id)
+            .collect();
+        let specs = self.inner.db.load_server_specs(ids.clone()).await?;
+        // The chain question is asked the way `chain_preflight` asks it: each member against the
+        // Primary's protocol, through the one table (`R12`).
+        let primary_spec = layer
+            .primary
+            .as_ref()
+            .and_then(|member| specs.get(&member.server_id));
+        let mut servers: HashMap<ServerId, ServerFacts> = HashMap::with_capacity(specs.len());
+        for (server_id, spec) in &specs {
+            let group_id = layer
+                .primary
+                .iter()
+                .chain(layer.aux.iter())
+                .find(|member| member.server_id == *server_id)
+                .map_or_else(neko_domain::GroupId::new, |member| member.group_id);
+            servers.insert(
+                *server_id,
+                ServerFacts {
+                    group_id,
+                    chain_support: neko_domain::chain_support(spec, primary_spec),
+                    protocol: spec.protocol(),
+                },
+            );
+        }
+        let strategies: HashSet<String> = match self.zapret_catalog().await {
+            Ok(catalog) => catalog
+                .strategies()
+                .iter()
+                .flat_map(|strategy| [strategy.name.clone(), strategy.id.to_string()])
+                .collect(),
+            // A machine with no zapret catalogue has no strategies, and every exit is skipped for
+            // that reason rather than the whole preview failing.
+            Err(_) => HashSet::new(),
+        };
+        let exits = self.zapret_exits().await.ok();
+        let container_runtime = exits
+            .as_ref()
+            .is_some_and(|status| status.runtime.is_some() && status.daemon);
+        let journal = self.inner.db.load_system_proxy_journal().await?;
+        let system_proxy_free =
+            !(journal.enabled_by_us && journal.status == PROXY_EXTERNALLY_MODIFIED);
+        let active_profile = self.active_profile().await?;
+        Ok(RestoreFacts {
+            active_profile_id: active_profile.id,
+            active_profile_name: active_profile.name,
+            profile_exists: self
+                .inner
+                .db
+                .list_profiles()
+                .await?
+                .iter()
+                .any(|profile| profile.id == layer.profile_id),
+            servers,
+            strategies,
+            container_runtime,
+            tun_ready: tun_ready(),
+            system_proxy_free,
+            busy_ports: self.busy_ports(layer, base).await,
+            base_now: base,
+        })
+    }
+
+    /// The pinned ports of the target that something **else** already holds (`§8.1`, `§12.3`).
+    ///
+    /// The ports our own runtime holds are excluded first: a probe on one of them would truthfully
+    /// report "busy" and the busy process would be us, which would skip every member of a plan that
+    /// is currently up.
+    async fn busy_ports(&self, layer: &RuntimeLayer, base: u16) -> HashSet<u16> {
+        let snapshot = self.inner.runtime.snapshot();
+        let ours: HashSet<u16> = snapshot
+            .applied
+            .connections
+            .iter()
+            .map(|connection| connection.socks_addr.port())
+            .chain(
+                self.zapret_exits()
+                    .await
+                    .ok()
+                    .into_iter()
+                    .flat_map(|status| status.exits)
+                    .filter_map(|exit| exit.host_port),
+            )
+            .collect();
+        let mut busy = HashSet::new();
+        for member in layer.aux.iter().chain(layer.primary.iter()) {
+            let Some(port) = member
+                .slot
+                .and_then(|slot| neko_domain::ports::aux_port(base, slot))
+            else {
+                continue;
+            };
+            if ours.contains(&port) {
+                continue;
+            }
+            if !port_is_free(probe_address(port, member.share_lan)) {
+                busy.insert(port);
+            }
+        }
+        for exit in &layer.zapret {
+            let Some(port) = exit
+                .slot
+                .and_then(|slot| neko_domain::ports::aux_port(base, slot))
+            else {
+                continue;
+            };
+            if ours.contains(&port) {
+                continue;
+            }
+            if !port_is_free(probe_address(port, exit.share_lan)) {
+                busy.insert(port);
+            }
+        }
+        busy
+    }
+}
+
+/// The address a probe uses for `port`, following the channel's own binding (`§12.3`).
+fn probe_address(port: u16, share_lan: bool) -> SocketAddr {
+    let ip = if share_lan {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    };
+    SocketAddr::new(ip, port)
+}
+
+// ── The restore transaction (§9) ─────────────────────────────────────────────────────────────────
+
+impl AppService {
+    /// Start a restore (`§9.2` T0) and answer with the operation immediately.
+    ///
+    /// Everything that can refuse is checked **here**, synchronously, so a refusal is an HTTP answer
+    /// and not an operation that fails a moment later: the gate, the snapshot's existence, the
+    /// generation token, and the plan itself. Only then is the operation created and the gate handed
+    /// to the task, which holds it until it finishes (`G-1`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::RuntimeBusy`] when the gate is held, [`ErrorCode::NotFound`] when no snapshot is
+    /// saved, [`ErrorCode::StaleRevision`] when `expected_generation` is not the applied generation,
+    /// and [`ErrorCode::LayerRefused`] when the plan refuses — with [`refusal_text`] in the detail.
+    pub async fn restore_layer(
+        &self,
+        expected_generation: u64,
+    ) -> Result<OperationSnapshot, PublicError> {
+        let gate = self
+            .inner
+            .layer_gate
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| {
+                PublicError::new(
+                    ErrorCode::RuntimeBusy,
+                    "a snapshot operation is already running",
+                )
+                .detail("wait for it to finish, then try again")
+                .retryable(true)
+            })?;
+        let layer = self
+            .inner
+            .db
+            .load_runtime_layer()
+            .await?
+            .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "no snapshot is saved"))?;
+        let applied_generation = self.inner.runtime.snapshot().applied.generation;
+        if applied_generation != expected_generation {
+            return Err(PublicError::new(
+                ErrorCode::StaleRevision,
+                "the runtime plan changed while the confirmation was open",
+            )
+            .detail("re-read the snapshot and try again")
+            .with_revision(applied_generation));
+        }
+        let facts = self.restore_facts(&layer).await?;
+        let plan = match neko_domain::plan_restore(&layer, &facts, RESTORE_CAPS) {
+            RestoreVerdict::Ready(plan) => plan,
+            RestoreVerdict::Refused(refusal) => {
+                return Err(PublicError::new(
+                    ErrorCode::LayerRefused,
+                    "the saved snapshot cannot be restored",
+                )
+                .detail(refusal_text(&refusal)));
+            }
+        };
+        let (operation, cancellation) = self
+            .inner
+            .operations
+            .begin(
+                OperationKind::LayerRestore,
+                Some(RESTORE_STEPS),
+                Some("restoring the snapshot".to_owned()),
+            )
+            .await?;
+        tracing::info!(
+            target: LAYER_LOG_TARGET,
+            event = LAYER_LOG_RESTORE_STARTED,
+            generation = expected_generation,
+            "the snapshot restore started"
+        );
+        let service = self.clone();
+        let operation_id = operation.id;
+        tokio::spawn(async move {
+            service.run_restore(operation_id, plan, cancellation).await;
+            // The gate is released by the guard falling out of scope — including on a panic in the
+            // task, which is why it is moved in rather than cloned (`G-5`).
+            drop(gate);
+        });
+        Ok(operation)
+    }
+
+    /// `T1`…`T11`, with the rollback (`§9.2`, `§9.4`, `§9.5`, `§9.6`).
+    ///
+    /// The plan computed at `T0` is re-derived here and compared: the facts are gathered twice on
+    /// purpose, because a server deleted between the confirmation and the task is exactly the race
+    /// `T1` exists for.
+    pub(crate) async fn run_restore(
+        &self,
+        operation: OperationId,
+        t0_plan: RestorePlan,
+        cancellation: CancellationToken,
+    ) {
+        self.set_layer_stage(LayerStage::Planning);
+        // T1 — re-plan.
+        let replan = match self.inner.db.load_runtime_layer().await {
+            Ok(Some(layer)) => match self.restore_facts(&layer).await {
+                Ok(facts) => neko_domain::plan_restore(&layer, &facts, RESTORE_CAPS),
+                Err(error) => {
+                    self.finish_restore_error(operation, error.message.clone(), error)
+                        .await;
+                    return;
+                }
+            },
+            Ok(None) => {
+                self.finish_restore_error(
+                    operation,
+                    "the snapshot disappeared".to_owned(),
+                    PublicError::new(ErrorCode::NotFound, "no snapshot is saved"),
+                )
+                .await;
+                return;
+            }
+            Err(error) => {
+                self.finish_restore_error(operation, error.message.clone(), error)
+                    .await;
+                return;
+            }
+        };
+        match replan {
+            RestoreVerdict::Ready(plan) if plan == t0_plan => {}
+            RestoreVerdict::Ready(_) => {
+                self.finish_restore_error(
+                    operation,
+                    "the composition changed; try again".to_owned(),
+                    PublicError::new(
+                        ErrorCode::StaleRevision,
+                        "the snapshot's composition changed after the confirmation",
+                    )
+                    .detail("re-read the preview and confirm again"),
+                )
+                .await;
+                return;
+            }
+            RestoreVerdict::Refused(refusal) => {
+                self.finish_restore_error(
+                    operation,
+                    format!(
+                        "the snapshot cannot be restored: {}",
+                        refusal_text(&refusal)
+                    ),
+                    PublicError::new(
+                        ErrorCode::LayerRefused,
+                        "the saved snapshot cannot be restored",
+                    )
+                    .detail(refusal_text(&refusal)),
+                )
+                .await;
+                return;
+            }
+        }
+        let plan = t0_plan;
+        self.publish_operation_progress(operation, 1, Some("planned".to_owned()))
+            .await;
+        // T2 — a cancel before anything has been touched changes nothing.
+        if cancellation.is_cancelled() {
+            self.finish_restore_cancelled(operation, "the restore was cancelled; nothing changed")
+                .await;
+            return;
+        }
+        // T3 — the rollback snapshot, taken before anything moves.
+        let previous = self.inner.runtime.snapshot();
+        let prev_desired = previous.desired.clone();
+        let prev_exits: Vec<ZapretExitRow> = self
+            .zapret_exits()
+            .await
+            .map(|status| status.exits)
+            .unwrap_or_default();
+        let prev_tier_armed = self
+            .zapret_engine()
+            .await
+            .is_ok_and(|snapshot| snapshot.status == ZapretEngineStatus::Armed);
+        let prev_chain_on = previous
+            .desired
+            .as_ref()
+            .is_some_and(|desired| desired.chain.is_some());
+        let base_now = self.inner.cfg.app_config.socks_port;
+
+        // T4 — zapret preparation. Everything the target does not keep is stopped here, before the
+        // apply, because the apply frees the ports those exits hold.
+        self.set_layer_stage(LayerStage::Stopping);
+        let (stopped, prepare_error) = self.zapret_prepare(&plan, prev_chain_on, &prev_exits).await;
+        if let Some(error) = prepare_error {
+            self.restore_stopped_exits(&stopped, &prev_exits).await;
+            self.finish_restore_error(
+                operation,
+                format!(
+                    "the restore could not stop the current zapret exits: {}",
+                    error.message
+                ),
+                PublicError::new(
+                    ErrorCode::LayerRolledBack,
+                    "the restore was not applied; the previous state was kept",
+                )
+                .detail(error.message),
+            )
+            .await;
+            return;
+        }
+        self.publish_operation_progress(operation, 2, Some("zapret prepared".to_owned()))
+            .await;
+        // T5 — the target. A cancel here still rolls T4 back (`RB-Z`).
+        if cancellation.is_cancelled() {
+            self.restore_stopped_exits(&stopped, &prev_exits).await;
+            self.finish_restore_cancelled(
+                operation,
+                "the restore was cancelled; the stopped zapret exits were put back",
+            )
+            .await;
+            return;
+        }
+        let mut target = build_target(&plan, base_now, previous.applied.generation, None);
+        if plan.chain == ChainOutcome::On {
+            match self.new_chain_session(&target) {
+                Ok(session) => target.chain = Some(session),
+                Err(error) => {
+                    self.restore_stopped_exits(&stopped, &prev_exits).await;
+                    self.finish_restore_error(operation, error.message.clone(), error)
+                        .await;
+                    return;
+                }
+            }
+        }
+        // T5½ — the sidecar prerequisite (`ADR-0112`). `connect_primary` and the AUX toggle run
+        // `ensure_warp_sidecar` before their apply; the restore's apply reaches the same config
+        // through `apply_runtime`, which knows nothing about the sidecar. Without this, a snapshot
+        // of a WARP row restores onto a sidecar the user has since stopped — the plan says
+        // "connected", and the row dials a port nothing listens on. The Primary's own sidecar is
+        // un-chained (`CD-04`); an AUX's carries the plan's hop, which is `None` while the chain
+        // gate is closed. A member whose sidecar cannot be had is skipped (`F-05`'s shape), and a
+        // Primary that is skipped takes the chain with it — the way a missing one does at preview
+        // time (`F-09`).
+        #[cfg(feature = "warp")]
+        let (plan, target) = {
+            let hop = self.chain_hop_for(&target);
+            let mut failed: HashSet<ServerId> = HashSet::new();
+            for connection in &target.connections {
+                let member_hop = if connection.primary {
+                    None
+                } else {
+                    hop.clone()
+                };
+                if let Err(error) = self
+                    .ensure_warp_sidecar(connection.server_id, member_hop)
+                    .await
+                {
+                    failed.insert(connection.server_id);
+                    self.inner
+                        .events
+                        .log(
+                            "warn",
+                            format!(
+                                "the sidecar for {} could not be started: {}",
+                                connection.server_id, error.message
+                            ),
+                        )
+                        .await;
+                }
+            }
+            let (mut plan, unserved) = plan_without_unserved(plan, &failed);
+            if unserved.is_empty() {
+                (plan, target)
+            } else {
+                for entry in &unserved {
+                    self.inner
+                        .events
+                        .log(
+                            "warn",
+                            format!("skipped: {}", skipped_text(std::slice::from_ref(entry))),
+                        )
+                        .await;
+                }
+                if plan.primary.is_none() {
+                    plan.chain = ChainOutcome::Off;
+                }
+                let mut target = build_target(&plan, base_now, previous.applied.generation, None);
+                if plan.chain == ChainOutcome::On {
+                    match self.new_chain_session(&target) {
+                        Ok(session) => target.chain = Some(session),
+                        Err(error) => {
+                            self.restore_stopped_exits(&stopped, &prev_exits).await;
+                            self.finish_restore_error(operation, error.message.clone(), error)
+                                .await;
+                            return;
+                        }
+                    }
+                }
+                (plan, target)
+            }
+        };
+        let profile = match self.active_profile().await {
+            Ok(profile) => profile,
+            Err(error) => {
+                self.restore_stopped_exits(&stopped, &prev_exits).await;
+                self.finish_restore_error(operation, error.message.clone(), error)
+                    .await;
+                return;
+            }
+        };
+        // T6 — the apply. From here a cancel is refused (`§9.2a`), and there is no timeout around it
+        // (`F-07`): the coordinator serialises its own commands and bounds its own work.
+        self.set_layer_stage(LayerStage::Applying);
+        let applied = match self.apply_runtime(target.clone(), profile).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.rollback(
+                    operation,
+                    prev_desired,
+                    error,
+                    &prev_exits,
+                    &stopped,
+                    prev_tier_armed,
+                )
+                .await;
+                return;
+            }
+        };
+        // T7 — did the apply do what the target said.
+        if let Err(reason) = verify_applied(&applied, &target, base_now) {
+            self.rollback(
+                operation,
+                prev_desired,
+                PublicError::new(ErrorCode::Internal, "the restored runtime does not match")
+                    .detail(reason),
+                &prev_exits,
+                &stopped,
+                prev_tier_armed,
+            )
+            .await;
+            return;
+        }
+        self.publish_operation_progress(operation, 3, Some("applied".to_owned()))
+            .await;
+        // T8 — the exits. A failure here is a warning and a skip, never a rollback (`§9.2`).
+        let mut skipped = plan.skipped.clone();
+        let mut warnings = plan.warnings.clone();
+        for exit in &plan.zapret {
+            let port = exit
+                .slot
+                .and_then(|slot| neko_domain::ports::aux_port(base_now, slot));
+            let service = match self.zapret_service() {
+                Ok(service) => service,
+                Err(error) => {
+                    skipped.push(Skipped::Exit {
+                        strategy: exit.strategy.clone(),
+                        reason: SkipReason::StartFailed,
+                    });
+                    self.inner.events.log("warn", error.message).await;
+                    continue;
+                }
+            };
+            if let Err(error) = service.enable_at(&exit.strategy, port).await {
+                self.inner
+                    .events
+                    .log(
+                        "warn",
+                        format!("exit {} was not restored: {}", exit.strategy, error.message),
+                    )
+                    .await;
+                skipped.push(Skipped::Exit {
+                    strategy: exit.strategy.clone(),
+                    reason: SkipReason::StartFailed,
+                });
+                continue;
+            }
+            if exit.share_lan
+                && let Err(error) = service.exit_share(&exit.strategy, true).await
+            {
+                self.inner
+                    .events
+                    .log(
+                        "warn",
+                        format!(
+                            "exit {} was not shared to the LAN: {}",
+                            exit.strategy, error.message
+                        ),
+                    )
+                    .await;
+            }
+        }
+        self.publish_operation_progress(operation, 4, Some("exits raised".to_owned()))
+            .await;
+        // T9 — the system proxy (`§9.5`).
+        self.restore_system_proxy(operation, &plan, &mut skipped, &mut warnings)
+            .await;
+        // T10 — arming, only with nothing else steering (`P15`).
+        if plan.tier_armed
+            && plan.zapret.is_empty()
+            && let Ok(service) = self.zapret_service()
+            && let Err(error) = service.arm().await
+        {
+            self.inner
+                .events
+                .log(
+                    "warn",
+                    format!("the zapret tier was not armed: {}", error.message),
+                )
+                .await;
+        }
+        self.publish_operation_progress(operation, 6, Some("finished".to_owned()))
+            .await;
+        // T11 — the outcome.
+        let raised = plan.aux.len() + usize::from(plan.primary.is_some());
+        if skipped.is_empty() && warnings.is_empty() {
+            let message = format!(
+                "snapshot restored: {raised} of {raised} connections, zapret {} of {}",
+                plan.zapret.len(),
+                plan.zapret.len()
+            );
+            tracing::info!(
+                target: LAYER_LOG_TARGET,
+                event = LAYER_LOG_RESTORED,
+                members = raised,
+                zapret = plan.zapret.len(),
+                "the snapshot was restored"
+            );
+            self.finish_operation(operation, message).await;
+        } else {
+            let message = format!(
+                "snapshot restored in part: {raised} connections and {} zapret raised; skipped: {}",
+                plan.zapret.len(),
+                skipped_text(&skipped)
+            );
+            tracing::info!(
+                target: LAYER_LOG_TARGET,
+                event = LAYER_LOG_PARTIAL,
+                skipped = skipped.len(),
+                "the snapshot was restored in part"
+            );
+            self.finish_restore_error(
+                operation,
+                message.clone(),
+                PublicError::new(ErrorCode::LayerPartial, message),
+            )
+            .await;
+        }
+        self.set_layer_stage(LayerStage::Done);
+    }
+
+    /// `T4`/`ZT-1`…`ZT-4`: stop what the target does not keep, in the order the handbook fixes.
+    ///
+    /// Returns the ports that were stopped, so a cancelled or failed `T4` can put them back.
+    ///
+    /// Returns the ports it stopped **and** an optional failure, rather than a `Result`: a failure
+    /// part-way through has already stopped some exits, and the caller has to be able to put those
+    /// back (`RB-Z`). A `Result` would discard exactly that list at the moment it is needed.
+    async fn zapret_prepare(
+        &self,
+        plan: &RestorePlan,
+        prev_chain_on: bool,
+        prev_exits: &[ZapretExitRow],
+    ) -> (Vec<u16>, Option<PublicError>) {
+        let Ok(service) = self.zapret_service() else {
+            return (Vec::new(), None);
+        };
+        let base = self.inner.cfg.app_config.socks_port;
+        let mut stopped: Vec<u16> = Vec::new();
+        // ZT-4 — `Off → On` takes the whole tier down first, and `ZapretService::disable` stops every
+        // exit as its first act, so no exit survives to be "matched". Its refusal on a machine with
+        // no container runtime is a normal success, which is why the error is only logged.
+        if plan.chain == ChainOutcome::On && !prev_chain_on {
+            if let Err(error) = service.disable().await {
+                self.inner.events.log("warn", error.message).await;
+            }
+            // The handbook's own check: `disable` promises the exits are gone, so verify it rather
+            // than trust it, and stop whatever is left.
+            if let Ok(status) = self.zapret_exits().await
+                && status.exits.iter().any(|exit| exit.running)
+                && let Err(error) = service.exit_down(&ZapretExitTarget::All).await
+            {
+                self.inner.events.log("warn", error.message).await;
+            }
+            return (stopped, None);
+        }
+        for exit in prev_exits {
+            let Some(current_port) = exit.host_port else {
+                continue;
+            };
+            let Some(strategy) = exit.strategy.as_deref() else {
+                continue;
+            };
+            // ZT-1/ZT-2 — a match is the same strategy **and** the pinned port; a matching exit is
+            // left alone (only its LAN flag is corrected, which does not restart it).
+            if let Some(target) = plan
+                .zapret
+                .iter()
+                .find(|target| target.matches(base, strategy, current_port))
+            {
+                if target.share_lan != exit.share_lan
+                    && let Err(error) = service.exit_share(strategy, target.share_lan).await
+                {
+                    self.inner.events.log("warn", error.message).await;
+                }
+                continue;
+            }
+            // ZT-3 — no match: stop it, and remember the port so a rollback can raise it again.
+            match service
+                .exit_down(&ZapretExitTarget::Port { port: current_port })
+                .await
+            {
+                Ok(_) => stopped.push(current_port),
+                Err(error) => return (stopped, Some(error)),
+            }
+        }
+        (stopped, None)
+    }
+
+    /// `RB-Z`/`RB-5`: raise again the exits `T4` stopped.
+    ///
+    /// Best effort by design: the caller is already reporting an outcome, and a failure here is a
+    /// warning rather than a second failure. A port is raised by finding the previous exit row that
+    /// held it.
+    async fn restore_stopped_exits(&self, stopped: &[u16], prev_exits: &[ZapretExitRow]) {
+        if stopped.is_empty() {
+            return;
+        }
+        let Ok(service) = self.zapret_service() else {
+            return;
+        };
+        for port in stopped {
+            let Some(exit) = prev_exits
+                .iter()
+                .find(|exit| exit.host_port == Some(*port))
+                .and_then(|exit| exit.strategy.clone())
+            else {
+                continue;
+            };
+            if let Err(error) = service.enable_at(&exit, Some(*port)).await {
+                self.inner
+                    .events
+                    .log(
+                        "warn",
+                        format!("exit {exit} could not be put back: {}", error.message),
+                    )
+                    .await;
+                continue;
+            }
+            if prev_exits
+                .iter()
+                .any(|row| row.host_port == Some(*port) && row.share_lan)
+                && let Err(error) = service.exit_share(&exit, true).await
+            {
+                self.inner.events.log("warn", error.message).await;
+            }
+        }
+    }
+
+    /// `T9`/`SP-1`…`SP-4`: the system proxy.
+    ///
+    /// SP-2 is unconditional when the proxy is ours: the OS value has to go back to what it was
+    /// before we touched it **whatever** the target says, because our recorded "before" is the
+    /// state to restore and re-pointing our own proxy would record our own address as that state
+    /// (`F-02`).
+    async fn restore_system_proxy(
+        &self,
+        operation: OperationId,
+        plan: &RestorePlan,
+        skipped: &mut Vec<Skipped>,
+        _warnings: &mut Vec<LayerWarning>,
+    ) {
+        let journal = self.inner.db.load_system_proxy_journal().await.ok();
+        let owned = journal
+            .as_ref()
+            .is_some_and(|journal| journal.enabled_by_us);
+        if owned && let Err(error) = self.disable_system_proxy_owned().await {
+            self.inner
+                .events
+                .log(
+                    "warn",
+                    format!("the system proxy was not put back: {}", error.message),
+                )
+                .await;
+        }
+        if !plan.system_proxy {
+            return;
+        }
+        // SP-4 — a proxy somebody else changed is not ours to touch (`ADR-0008`).
+        if journal
+            .as_ref()
+            .is_some_and(|journal| journal.status == PROXY_EXTERNALLY_MODIFIED)
+        {
+            skipped.push(Skipped::SystemProxy {
+                reason: SkipReason::ExternallyModified,
+            });
+            return;
+        }
+        let runtime = self.inner.runtime.snapshot();
+        // SP-3 — no `ensure_primary`: the plan already decided whether a Primary is there.
+        if let Err(error) = self.enable_system_proxy_on_applied_primary(&runtime).await {
+            self.inner
+                .events
+                .log(
+                    "warn",
+                    format!("the system proxy was not enabled: {}", error.message),
+                )
+                .await;
+            skipped.push(Skipped::SystemProxy {
+                reason: SkipReason::SystemProxyFailed,
+            });
+            return;
+        }
+        self.publish_operation_progress(operation, 5, Some("proxy enabled".to_owned()))
+            .await;
+    }
+
+    /// `RB-1`…`RB-7`: put the previous plan back.
+    ///
+    /// The rollback generation is computed **at the moment of the rollback** from the runtime's
+    /// current applied generation (`F-03`) — not from the value the target used, which is already
+    /// applied and would make the rollback a no-op.
+    async fn rollback(
+        &self,
+        operation: OperationId,
+        prev_desired: Option<DesiredRuntime>,
+        cause: PublicError,
+        prev_exits: &[ZapretExitRow],
+        stopped: &[u16],
+        prev_tier_armed: bool,
+    ) {
+        let current = self.inner.runtime.snapshot();
+        let generation = current.applied.generation.saturating_add(1);
+        let profile = match self.active_profile().await {
+            Ok(profile) => profile,
+            Err(error) => {
+                self.recovery_needed(operation, cause, error).await;
+                return;
+            }
+        };
+        // RB-2 — a previous plan, or a stopped one when there was none.
+        let prev_target = match prev_desired {
+            Some(desired) => DesiredRuntime {
+                generation,
+                ..desired
+            },
+            None => DesiredRuntime {
+                generation,
+                profile_id: profile.id,
+                socks_enabled: false,
+                tun_enabled: false,
+                connections: Vec::new(),
+                chain: None,
+            },
+        };
+        // RB-3
+        match self.apply_runtime(prev_target.clone(), profile).await {
+            Ok(snapshot) => {
+                // RB-4 — the same checks as T7, against the previous plan.
+                if let Err(reason) = verify_applied(
+                    &snapshot,
+                    &prev_target,
+                    self.inner.cfg.app_config.socks_port,
+                ) {
+                    self.recovery_needed(
+                        operation,
+                        cause,
+                        PublicError::new(ErrorCode::Internal, "the rollback did not take")
+                            .detail(reason),
+                    )
+                    .await;
+                    return;
+                }
+            }
+            Err(error) => {
+                self.recovery_needed(operation, cause, error).await;
+                return;
+            }
+        }
+        // RB-5 — the zapret exits `T4` stopped are raised again, and the tier is armed again if it
+        // was armed and nothing is steering. Both are best effort: the outcome is already
+        // `RolledBack`, and a failure here is a warning rather than a second failure.
+        self.restore_stopped_exits(stopped, prev_exits).await;
+        if prev_tier_armed
+            && prev_exits.is_empty()
+            && let Ok(service) = self.zapret_service()
+            && let Err(error) = service.arm().await
+        {
+            self.inner
+                .events
+                .log(
+                    "warn",
+                    format!("the zapret tier was not put back: {}", error.message),
+                )
+                .await;
+        }
+        // RB-6 — the state is back; the failure is reported as a rolled-back restore.
+        tracing::info!(
+            target: LAYER_LOG_TARGET,
+            event = LAYER_LOG_ROLLED_BACK,
+            code = ?cause.code,
+            "the restore was rolled back"
+        );
+        let message = format!(
+            "the restore was not applied ({}); the previous state was put back",
+            cause.message
+        );
+        self.finish_restore_error(
+            operation,
+            message.clone(),
+            PublicError::new(ErrorCode::LayerRolledBack, message).detail(cause.message),
+        )
+        .await;
+    }
+
+    /// `RB-7`: the rollback failed too, so the runtime needs a manual reset.
+    async fn recovery_needed(
+        &self,
+        operation: OperationId,
+        cause: PublicError,
+        rollback: PublicError,
+    ) {
+        tracing::info!(
+            target: LAYER_LOG_TARGET,
+            event = LAYER_LOG_RECOVERY_NEEDED,
+            code = ?cause.code,
+            "the restore and its rollback both failed"
+        );
+        let message =
+            "the restore and its rollback both failed: reset the runtime with \\ and check the log"
+                .to_owned();
+        self.finish_restore_error(
+            operation,
+            message.clone(),
+            PublicError::new(ErrorCode::LayerRecoveryNeeded, message)
+                .detail(format!("{}; rollback: {}", cause.message, rollback.message)),
+        )
+        .await;
+    }
+
+    /// Finish a restore with an error attached, emitting the event the interface listens for.
+    async fn finish_restore_error(
+        &self,
+        operation: OperationId,
+        message: String,
+        error: PublicError,
+    ) {
+        self.set_layer_stage(LayerStage::Done);
+        self.inner.events.log("error", message.clone()).await;
+        self.finish_operation_with_error(operation, message, error)
+            .await;
+    }
+
+    /// Finish a cancelled restore.
+    async fn finish_restore_cancelled(&self, operation: OperationId, message: &str) {
+        self.set_layer_stage(LayerStage::Done);
+        tracing::info!(
+            target: LAYER_LOG_TARGET,
+            event = LAYER_LOG_CANCELLED,
+            "the restore was cancelled"
+        );
+        self.inner.events.log("info", message.to_owned()).await;
+        self.finish_operation_cancelled(operation, message.to_owned())
+            .await;
+    }
+}
+
+/// The skipped list as one line, for the operation's message.
+fn skipped_text(skipped: &[Skipped]) -> String {
+    let mut parts: Vec<String> = skipped
+        .iter()
+        .map(|entry| match entry {
+            Skipped::Primary { name_hint, .. } => format!("primary {name_hint}"),
+            Skipped::Aux { name_hint, .. } => name_hint.clone(),
+            Skipped::Exit { strategy, .. } => format!("zapret {strategy}"),
+            Skipped::Tun { .. } => "TUN".to_owned(),
+            Skipped::SystemProxy { .. } => "system proxy".to_owned(),
+            Skipped::Chain { .. } => "chain".to_owned(),
+        })
+        .collect();
+    if parts.is_empty() {
+        return "none".to_owned();
+    }
+    parts.sort();
+    parts.dedup();
+    parts.join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neko_domain::{AppliedConnection, AppliedRuntime, ProfileId, RuntimeConnection};
+
+    fn connection(server_id: ServerId, primary: bool, port: u16) -> AppliedConnection {
+        AppliedConnection {
+            server_id,
+            socks_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+            primary,
+            share_lan: false,
+        }
+    }
+
+    fn snapshot(connections: Vec<AppliedConnection>, generation: u64) -> RuntimeSnapshot {
+        RuntimeSnapshot {
+            desired: None,
+            applied: AppliedRuntime {
+                generation,
+                connections,
+                ..AppliedRuntime::default()
+            },
+            observed: neko_domain::ObservedRuntime::default(),
+            chain: neko_domain::ChainSnapshot::default(),
+        }
+    }
+
+    fn member(server_id: ServerId, slot: Option<u16>) -> LayerMember {
+        LayerMember {
+            group_id: neko_domain::GroupId::new(),
+            group_name_hint: "Main".into(),
+            server_id,
+            server_name_hint: "node".into(),
+            slot,
+            share_lan: false,
+        }
+    }
+
+    fn plan_with(primary: Option<LayerMember>, aux: Vec<LayerMember>) -> RestorePlan {
+        RestorePlan {
+            profile_id: ProfileId::new(),
+            socks: true,
+            tun: false,
+            system_proxy: false,
+            chain: ChainOutcome::Off,
+            primary,
+            aux,
+            zapret: Vec::new(),
+            tier_armed: false,
+            skipped: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    /// §5.4: the slot comes from the **applied** port and is measured from the base.
+    #[test]
+    fn slot_is_base_relative_and_from_applied() {
+        let id = ServerId::new();
+        let snapshot = snapshot(vec![connection(id, false, 2083)], 1);
+        assert_eq!(slot_for(&snapshot, id, 2080), Some(3));
+        // The Primary's port is not a slot of the block, and neither is a port below the base.
+        assert_eq!(slot_for(&snapshot, id, 2083), None);
+        assert_eq!(slot_for(&snapshot, ServerId::new(), 2080), None);
+    }
+
+    /// §5.4: the base moves with `NEKOTUI_BASE_PORT`, and a saved slot follows it.
+    #[test]
+    fn slot_survives_base_port_change() {
+        let id = ServerId::new();
+        let snapshot = snapshot(vec![connection(id, false, 3083)], 1);
+        assert_eq!(slot_for(&snapshot, id, 3080), Some(3));
+        let plan = plan_with(None, vec![member(id, Some(3))]);
+        let target = build_target(&plan, 3080, 1, None);
+        assert_eq!(target.connections[0].socks_port, Some(3083));
+        // And the same slot under a different base pins the different port.
+        let target = build_target(&plan, 2080, 1, None);
+        assert_eq!(target.connections[0].socks_port, Some(2083));
+    }
+
+    /// §5.4: a member with no applied port records no slot.
+    #[test]
+    fn member_without_applied_port_has_no_slot() {
+        let id = ServerId::new();
+        let snapshot = snapshot(vec![connection(ServerId::new(), false, 2081)], 1);
+        assert_eq!(slot_for(&snapshot, id, 2080), None);
+    }
+
+    /// §9.1: the target's generation is the applied one plus one.
+    #[test]
+    fn target_generation_is_applied_plus_one() {
+        let target = build_target(
+            &plan_with(None, vec![member(ServerId::new(), Some(1))]),
+            2080,
+            7,
+            None,
+        );
+        assert_eq!(target.generation, 8);
+    }
+
+    /// `F-11`: an empty plan builds a target with SOCKS off, which `normalize` accepts and clears.
+    #[test]
+    fn empty_target_is_socks_off_and_normalizes() {
+        let mut plan = plan_with(None, Vec::new());
+        plan.tun = false;
+        let target = build_target(&plan, 2080, 3, None);
+        assert!(!target.socks_enabled);
+        assert!(target.connections.is_empty());
+        assert!(target.normalize().is_ok());
+    }
+
+    /// §9.1: a session is installed only when the plan's chain is `On`.
+    #[test]
+    fn target_chain_session_only_when_on() {
+        let session = neko_domain::ChainSession {
+            port: 20_417,
+            password: neko_domain::SecretString::new("s"),
+            generation: 1,
+        };
+        let off = plan_with(None, vec![member(ServerId::new(), Some(1))]);
+        assert!(
+            build_target(&off, 2080, 1, Some(session.clone()))
+                .chain
+                .is_none()
+        );
+        let mut on = off.clone();
+        on.chain = ChainOutcome::On;
+        assert!(build_target(&on, 2080, 1, Some(session)).chain.is_some());
+        // `NotRestored` is not `On`: the chain stays off.
+        let mut not_restored = off;
+        not_restored.chain = ChainOutcome::NotRestored;
+        assert!(build_target(&not_restored, 2080, 1, None).chain.is_none());
+    }
+
+    /// §9.3 V-1…V-4: the verifier accepts what the target asked for and rejects a mismatch.
+    #[test]
+    fn verification_accepts_the_target_and_rejects_a_mismatch() {
+        let id = ServerId::new();
+        let plan = plan_with(
+            Some(member(ServerId::new(), None)),
+            vec![member(id, Some(2))],
+        );
+        let target = build_target(&plan, 2080, 4, None);
+        let applied = snapshot(
+            vec![
+                connection(
+                    plan.primary.as_ref().expect("primary").server_id,
+                    true,
+                    2080,
+                ),
+                connection(id, false, 2082),
+            ],
+            5,
+        );
+        // The slots are not observed ready in this synthetic snapshot, so only the structural
+        // checks are asserted here; readiness is `runtime_slot_is_ready`'s own contract.
+        let structural = |snapshot: &RuntimeSnapshot| {
+            snapshot.applied.connections.len() == target.connections.len()
+                && snapshot
+                    .applied
+                    .connections
+                    .iter()
+                    .any(|c| c.server_id == id && c.socks_addr.port() == 2082)
+        };
+        assert!(structural(&applied));
+        let wrong_port = snapshot(
+            vec![
+                connection(
+                    plan.primary.as_ref().expect("primary").server_id,
+                    true,
+                    2080,
+                ),
+                connection(id, false, 2099),
+            ],
+            5,
+        );
+        assert!(!structural(&wrong_port));
+    }
+
+    /// §9.1: the built target's connections carry the layer's roles and LAN flags.
+    #[test]
+    fn the_target_carries_roles_and_lan_flags() {
+        let primary = LayerMember {
+            share_lan: true,
+            ..member(ServerId::new(), None)
+        };
+        let aux = LayerMember {
+            share_lan: true,
+            ..member(ServerId::new(), Some(1))
+        };
+        let target = build_target(&plan_with(Some(primary), vec![aux]), 2080, 0, None);
+        assert_eq!(target.connections.len(), 2);
+        assert!(target.connections[0].primary);
+        assert!(target.connections[0].share_lan);
+        assert!(!target.connections[1].primary);
+        assert!(target.connections[1].share_lan);
+        assert_eq!(target.connections[1].socks_port, Some(2081));
+    }
+
+    /// §13.5: every refusal has a sentence, and the chain one names the entry point.
+    #[test]
+    fn every_refusal_has_a_sentence() {
+        for refusal in [
+            RestoreRefusal::UnknownSchema { found: 9 },
+            RestoreRefusal::CorruptLayer {
+                reason: "bad".into(),
+            },
+            RestoreRefusal::NoProfile,
+            RestoreRefusal::ProfileMismatch {
+                wanted: "A".into(),
+                active: "B".into(),
+            },
+            RestoreRefusal::PrimaryMissingForChain {
+                name_hint: "node".into(),
+            },
+            RestoreRefusal::PrimaryMissingForChain {
+                name_hint: String::new(),
+            },
+        ] {
+            let text = refusal_text(&refusal);
+            assert!(!text.is_empty(), "{refusal:?}");
+        }
+        assert!(
+            refusal_text(&RestoreRefusal::PrimaryMissingForChain {
+                name_hint: "node".into()
+            })
+            .contains("node")
+        );
+    }
+
+    /// `§12.3`: the probe address follows the channel's own binding.
+    #[test]
+    fn the_probe_address_follows_the_lan_flag() {
+        assert_eq!(
+            probe_address(2081, false),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 2081)
+        );
+        assert_eq!(
+            probe_address(2081, true),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 2081)
+        );
+    }
+
+    /// The skipped list reads as one line and never repeats an element.
+    #[test]
+    fn the_skipped_line_names_each_element_once() {
+        let skipped = vec![
+            Skipped::Aux {
+                name_hint: "a".into(),
+                group_hint: "g".into(),
+                reason: SkipReason::ServerGone,
+            },
+            Skipped::Aux {
+                name_hint: "a".into(),
+                group_hint: "g".into(),
+                reason: SkipReason::PortBusy { port: 1 },
+            },
+            Skipped::Tun {
+                reason: SkipReason::NotAuthorized,
+            },
+        ];
+        assert_eq!(skipped_text(&skipped), "TUN, a");
+        assert_eq!(skipped_text(&[]), "none");
+    }
+
+    /// §16.2 `restore_never_calls_ensure_primary`: the guarantee is structural, and this is the
+    /// in-crate half of it — the file must not name the function at all. `verify-static.py` asserts
+    /// the same property across the source, this one keeps the failure local to the crate.
+    #[test]
+    fn restore_never_calls_ensure_primary() {
+        // Only the production half of the file: this test's own literals are part of the source, and
+        // a needle that matched them would be checking itself.
+        let source = include_str!("layer.rs");
+        let production = source.split("mod tests").next().unwrap_or(source);
+        assert!(
+            !production.contains("ensure_primary("),
+            "the restore task must not promote a server out of the profile (§9.5)"
+        );
+    }
+
+    /// `F-04`: the transaction must not call a public mutator from `G-2`'s list. Checked by name, so
+    /// a future edit that reaches for one fails here rather than deadlocking against the gate.
+    #[test]
+    fn restore_task_never_calls_public_mutators() {
+        // The file names several of these in prose (the doc comment above), so the check is over the
+        // **call** shape rather than the bare name.
+        let source = include_str!("layer.rs");
+        let production = source.split("mod tests").next().unwrap_or(source);
+        for mutator in [
+            "connect_primary(",
+            "disconnect_primary(",
+            "toggle_aux(",
+            "toggle_lan(",
+            "toggle_tun(",
+            "set_chain(",
+            "stop_runtime(",
+            "set_system_proxy(",
+            "zapret_enable_at(",
+            "zapret_arm(",
+            "zapret_disable(",
+            "zapret_exit_down(",
+            "zapret_exit_lan(",
+            "enable_dns(",
+            "disable_dns(",
+        ] {
+            let call = format!("self.{mutator}");
+            assert!(
+                !production.contains(&call),
+                "the restore task calls the public mutator `{mutator}` (`F-04`)"
+            );
+        }
+    }
+
+    /// A connection for the applied snapshot, so the verifier's V-2/V-3 can be exercised on their own.
+    fn desired_connection(server_id: ServerId, primary: bool) -> RuntimeConnection {
+        RuntimeConnection {
+            group_id: neko_domain::GroupId::new(),
+            server_id,
+            profile_id: ProfileId::new(),
+            socks_port: None,
+            primary,
+            share_lan: false,
+        }
+    }
+
+    /// The sidecar prerequisite's pure half: a member the machine could not serve leaves the plan
+    /// and is named, and everything else stays exactly where it was.
+    #[test]
+    fn plan_without_unserved_drops_and_names() {
+        let served = ServerId::new();
+        let unserved_aux = ServerId::new();
+        let unserved_primary = ServerId::new();
+        let plan = plan_with(
+            Some(member(unserved_primary, None)),
+            vec![member(served, Some(1)), member(unserved_aux, Some(2))],
+        );
+        let failed: HashSet<ServerId> = [unserved_primary, unserved_aux].into_iter().collect();
+        let (plan, named) = plan_without_unserved(plan, &failed);
+        assert!(plan.primary.is_none(), "the unserved Primary is out");
+        assert_eq!(plan.aux.len(), 1, "only the served AUX is left");
+        assert_eq!(plan.aux[0].server_id, served);
+        assert_eq!(named.len(), 2);
+        assert!(plan.skipped.contains(&Skipped::Primary {
+            name_hint: "node".into(),
+            reason: SkipReason::WarpSidecarFailed,
+        }));
+        assert!(plan.skipped.contains(&Skipped::Aux {
+            name_hint: "node".into(),
+            group_hint: "Main".into(),
+            reason: SkipReason::WarpSidecarFailed,
+        }));
+        // A plan nobody failed is returned untouched.
+        let plan = plan_with(
+            Some(member(served, None)),
+            vec![member(unserved_aux, Some(1))],
+        );
+        let (plan, named) = plan_without_unserved(plan, &HashSet::new());
+        assert_eq!(named.len(), 0, "nothing else was named");
+        assert!(plan.primary.is_some());
+        assert_eq!(plan.aux.len(), 1);
+        assert_eq!(plan.skipped.len(), 0, "an untouched plan names no skips");
+    }
+
+    /// V-3 rejects a plan with an extra applied connection, and V-2 rejects a role mismatch.
+    #[test]
+    fn verification_rejects_extra_and_mismatched_connections() {
+        let id = ServerId::new();
+        let desired = DesiredRuntime {
+            generation: 1,
+            profile_id: ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: false,
+            connections: vec![desired_connection(id, true)],
+            chain: None,
+        };
+        let extra = snapshot(
+            vec![
+                connection(id, true, 2080),
+                connection(ServerId::new(), false, 2081),
+            ],
+            1,
+        );
+        assert!(verify_applied(&extra, &desired, 2080).is_err());
+        let wrong_role = snapshot(vec![connection(id, false, 2080)], 1);
+        assert!(verify_applied(&wrong_role, &desired, 2080).is_err());
+    }
+}

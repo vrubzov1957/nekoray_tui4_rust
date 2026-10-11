@@ -527,6 +527,26 @@ pub enum ModalState {
         manager_index: usize,
         error: Option<String>,
     },
+    /// What `D` opens **instead of** a delete confirmation, for the two rows a user asks to delete
+    /// by mistake and must not be able to.
+    ///
+    /// A modal rather than the inline `error` line the other refusals in the group manager use,
+    /// because the sentence the user needs is three clauses and a key, and the error line is one
+    /// line of a list they are scrolling past. The two rows are:
+    ///
+    /// * the virtual `Zapret` entry — a view over the raw tier's strategies, not a stored row, so
+    ///   there is nothing to delete; and
+    /// * the `WARP` group — a real, deletable-looking row that is where acquired nodes live.
+    ///
+    /// Both answers are only useful with the key that does what the user actually wanted, which is
+    /// why the body names `z` and `w` rather than just refusing.
+    GroupDeleteRefused {
+        title: String,
+        body: String,
+        /// The walk-order position the refusal was raised on, so dismissing returns the cursor to
+        /// the row the user was on rather than to the top of the list.
+        manager_index: usize,
+    },
     GroupManager {
         index: usize,
         error: Option<String>,
@@ -691,6 +711,28 @@ pub enum ModalState {
     /// (`§5.4`: the modal remembers the intent, not the command).
     ChainIntercept(ChainIntercept),
     QuitRuntime,
+    /// The snapshot layer's four modals (snapshot handbook §13.5).
+    ///
+    /// One variant per question the interface asks, and each carries the text it prints. The bodies
+    /// are composed by [`crate::layer_view`] **when the key is pressed**, from the snapshot the press
+    /// was made against — the rule `ChainPrompt` already follows, so a modal cannot rewrite its own
+    /// text under the user's cursor while it is open.
+    ///
+    /// `LayerRestoreConfirm` carries the generation the confirmation was built against, and that is
+    /// not an optimisation: it is the token the restore sends back, which is what turns "the plan
+    /// moved while the modal was open" into a `StaleRevision` instead of a restore of the wrong
+    /// thing (`§8.3`).
+    LayerNoSnapshot,
+    LayerSaveConfirm {
+        body: String,
+    },
+    LayerRestoreConfirm {
+        body: String,
+        expected_generation: u64,
+    },
+    LayerRefused {
+        body: String,
+    },
     Error {
         message: String,
     },
@@ -826,6 +868,14 @@ pub struct UiState {
     /// address" — the same distinction [`Self::zapret_exits`] makes, for the same reason. Sampling is
     /// part of opening the window, so a drawn window always has one.
     pub lan_interface: Option<neko_platform::net::LanInterface>,
+    /// The saved snapshot's summary, or `None` when there is none (snapshot handbook §10.2).
+    ///
+    /// It comes from the bootstrap and is refreshed by every capture, so it is the single answer to
+    /// both questions the interface asks of it: whether the restore hint is shown as a *button* (it
+    /// is, whenever this is `Some`) and whether `f` opens the confirmation or the "no snapshot"
+    /// modal. `Option` and not a `bool`, because the hint's `●` marker is only half of what the
+    /// summary says — the second line prints nothing else, and the modals read the rest.
+    pub layer: Option<neko_domain::LayerSummary>,
     /// The live flow list the `m` window shows, or `None` before anything has read it.
     ///
     /// # Why this is not inside [`ModalState::Connections`] any more
@@ -980,6 +1030,7 @@ impl UiState {
             zapret_catalog: neko_control::ZapretCatalog::default(),
             zapret_exits: None,
             lan_interface: None,
+            layer: b.layer,
             live_flows: None,
             seen_endpoints: HashMap::new(),
             zapret_router_strikes: 0,
@@ -1038,6 +1089,36 @@ impl UiState {
     pub fn set_groups(&mut self, groups: Vec<GroupSummary>) {
         self.groups = neko_control::user_groups(groups);
         self.refresh_traffic_connection_group_label();
+    }
+
+    /// Whether this backend offers the snapshot layer (snapshot handbook §10.3).
+    ///
+    /// The capability, not the minor version: a daemon of an older build answers without the key, and
+    /// a key that appears to do nothing is worse than one that is not there. Every layer key and
+    /// every layer modal is behind this.
+    #[must_use]
+    pub fn layer_capable(&self) -> bool {
+        self.status
+            .info
+            .capabilities
+            .iter()
+            .any(|capability| capability == "layer")
+    }
+
+    /// Whether a snapshot restore is running (snapshot handbook §13.3 UI-1, UI-2).
+    ///
+    /// Read from the operation list rather than from a flag of our own: the operation is the daemon's
+    /// record of the transaction, and a local flag would drift the moment the TUI reconnected to a
+    /// daemon that had started one — or lost a `ResyncRequired`.
+    #[must_use]
+    pub fn layer_restore_running(&self) -> bool {
+        self.status.operations.iter().any(|operation| {
+            operation.kind == neko_domain::OperationKind::LayerRestore
+                && matches!(
+                    operation.state,
+                    neko_domain::OperationState::Pending | neko_domain::OperationState::Running
+                )
+        })
     }
 
     pub fn set_flash(&mut self, message: String) {
@@ -2112,6 +2193,7 @@ mod runtime_truth_tests {
             subscriptions: Vec::new(),
             catalog: None,
             log_tail: Vec::new(),
+            layer: None,
         };
         bootstrap.info.base_port = 3055;
         let state = UiState::from_bootstrap(bootstrap);
@@ -2827,6 +2909,7 @@ pub(crate) fn test_state() -> UiState {
         subscriptions: Vec::new(),
         catalog: None,
         log_tail: Vec::new(),
+        layer: None,
     })
 }
 
@@ -3159,6 +3242,7 @@ mod group_partition_tests {
             subscriptions: Vec::new(),
             catalog: None,
             log_tail: Vec::new(),
+            layer: None,
         });
 
         assert_eq!(

@@ -85,6 +85,24 @@ pub enum ErrorCode {
     /// pointless travels in the `detail`. M-9 presents it as a single-button notice, the shape M-5
     /// and M-7 already use, because the daemon is refusing rather than asking.
     AuxMatchesPrimary,
+    /// The saved snapshot cannot be restored (snapshot handbook §10.4).
+    ///
+    /// The plan refused — the schema is unknown, the layer is corrupt, its profile is gone or
+    /// belongs to another one, or the chain's Primary is missing. The **reason** travels in the
+    /// error's `detail`, from the one sentence `neko-tui::layer_view` builds, so the HTTP response
+    /// and the modal say the same thing. This is the only one of the four layer codes that is ever
+    /// an HTTP status (`422`); the other three are operation outcomes.
+    LayerRefused,
+    /// The restore ran but some elements were skipped (snapshot handbook §9.2 T11).
+    ///
+    /// Delivered as a `Finished` operation **with** an error, which is the shape the footer's
+    /// severity rule exists for: `error.is_some()` is what makes it red, not the state (§13.7).
+    LayerPartial,
+    /// The restore failed and the previous state was put back (snapshot handbook §9.4 RB-6).
+    LayerRolledBack,
+    /// The restore and its rollback both failed; the runtime needs a manual reset (snapshot
+    /// handbook §9.4 RB-7). The message names the `\` reset key.
+    LayerRecoveryNeeded,
     /// There is no WARP account file, so there is nothing to bring the emergency channel up with
     /// (handbook §6.3 X3). The remedy is `nekotui warp setup`, which needs a working connection or an
     /// explicit `--via` proxy.

@@ -4,6 +4,7 @@ mod actor;
 mod backup;
 mod catalog;
 mod groups;
+mod layer;
 mod migrations;
 mod profiles;
 mod runtime_journal;
@@ -18,6 +19,10 @@ pub use backup::{
     ConfigRestorePlan, ConfigRestoreResult, RestoreGroup, RestoreProfile, RestoreSubscription,
 };
 pub use catalog::{SourceImportApplyResult, StoredServer, SubscriptionReplaceResult};
+// The snapshot layer's row shape (snapshot handbook §6.3). `ServerNameHint` is public because the
+// control layer builds a layer's `*_hint` fields from it and the type has to cross the boundary;
+// the three functions that read and write the row are `pub(crate)` and reached through `DbHandle`.
+pub use layer::ServerNameHint;
 pub use runtime_journal::{
     DnsPersistedState, RuntimePersistedState, RuntimeSlotPersistedState, SystemProxyPersistedState,
 };

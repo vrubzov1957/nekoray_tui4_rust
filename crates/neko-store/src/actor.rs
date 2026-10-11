@@ -1,5 +1,5 @@
 use crate::{
-    ConfigRestorePlan, ConfigRestoreResult, SourceImportApplyResult, StoredServer,
+    ConfigRestorePlan, ConfigRestoreResult, ServerNameHint, SourceImportApplyResult, StoredServer,
     SubscriptionReplaceResult,
     groups::{group_kind_from_db, group_kind_to_db},
     migrations::{migrate, now_ms, prepare_migration_backup},
@@ -275,6 +275,24 @@ enum DbMsg {
     SaveDnsJournal {
         state: DnsPersistedState,
         reply: Reply<()>,
+    },
+    /// The runtime snapshot layer's singleton row (snapshot handbook §6.3). `None` means there is no
+    /// layer; an unknown schema or a corrupt payload is an error, never `None`.
+    LoadRuntimeLayer(Reply<Option<neko_domain::RuntimeLayer>>),
+    RuntimeLayerExists(Reply<bool>),
+    SaveRuntimeLayer {
+        layer: neko_domain::RuntimeLayer,
+        reply: Reply<()>,
+    },
+    /// The specifications of the named servers, for the restore's `chain_support` question (§8.1).
+    LoadServerSpecs {
+        ids: Vec<ServerId>,
+        reply: Reply<HashMap<ServerId, neko_domain::ServerSpec>>,
+    },
+    /// The name and group of the named servers, for a layer's `*_hint` fields (§5.1).
+    LoadServerNames {
+        ids: Vec<ServerId>,
+        reply: Reply<HashMap<ServerId, ServerNameHint>>,
     },
     /// The id of the group a WARP node is acquired into, creating it if it is not there yet.
     ///
@@ -1018,6 +1036,53 @@ impl DbHandle {
         recv(rx).await
     }
 
+    /// The saved snapshot layer, or `None` when none was taken (snapshot handbook §6.3).
+    pub async fn load_runtime_layer(
+        &self,
+    ) -> Result<Option<neko_domain::RuntimeLayer>, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::LoadRuntimeLayer(tx)).await?;
+        recv(rx).await
+    }
+
+    /// Whether a snapshot layer row exists at all — including one this build cannot parse (§7.1 C-2).
+    pub async fn runtime_layer_exists(&self) -> Result<bool, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::RuntimeLayerExists(tx)).await?;
+        recv(rx).await
+    }
+
+    /// Write the snapshot layer, replacing whatever was there (§6.2).
+    pub async fn save_runtime_layer(
+        &self,
+        layer: neko_domain::RuntimeLayer,
+    ) -> Result<(), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::SaveRuntimeLayer { layer, reply: tx })
+            .await?;
+        recv(rx).await
+    }
+
+    /// The specifications of the named servers (§8.1). Ids the catalogue does not hold are absent.
+    pub async fn load_server_specs(
+        &self,
+        ids: Vec<ServerId>,
+    ) -> Result<HashMap<ServerId, neko_domain::ServerSpec>, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::LoadServerSpecs { ids, reply: tx }).await?;
+        recv(rx).await
+    }
+
+    /// The name and group of the named servers (§5.1). Ids the catalogue does not hold are absent.
+    pub async fn load_server_names(
+        &self,
+        ids: Vec<ServerId>,
+    ) -> Result<HashMap<ServerId, ServerNameHint>, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::LoadServerNames { ids, reply: tx }).await?;
+        recv(rx).await
+    }
+
     /// The id of the group WARP nodes are acquired into, creating it if it is not there yet
     /// (`ADR-0117`).
     ///
@@ -1577,6 +1642,17 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
         DbMsg::LoadDnsJournal(reply) => send_reply(reply, load_dns_journal(conn)),
         DbMsg::SaveDnsJournal { state, reply } => {
             send_reply(reply, save_dns_journal(conn, &state));
+        }
+        DbMsg::LoadRuntimeLayer(reply) => send_reply(reply, crate::layer::load_runtime_layer(conn)),
+        DbMsg::RuntimeLayerExists(reply) => send_reply(reply, crate::layer::layer_exists(conn)),
+        DbMsg::SaveRuntimeLayer { layer, reply } => {
+            send_reply(reply, crate::layer::save_runtime_layer(conn, &layer));
+        }
+        DbMsg::LoadServerSpecs { ids, reply } => {
+            send_reply(reply, crate::layer::load_server_specs(conn, &ids));
+        }
+        DbMsg::LoadServerNames { ids, reply } => {
+            send_reply(reply, crate::layer::load_server_names(conn, &ids));
         }
         #[cfg(feature = "warp")]
         DbMsg::WarpEnsureGroup { name, reply } => {

@@ -22,6 +22,14 @@ pub fn reduce_local(state: &mut UiState, action: Action, rows: NavigationRows) {
         // handler. Routed here rather than in `perform_action` because nothing here reads or writes
         // the backend — the transaction belongs to the confirm.
         Action::Chain => {
+            // `UI-1`: a restore replaces the whole plan, so turning the chain on or off while one is
+            // running would be applied against a plan the transaction is about to replace. This key
+            // only opens a confirmation — it is a **local** action — which is exactly why the guard
+            // has to be here rather than in the shared refusal the backend keys go through.
+            if state.layer_restore_running() {
+                state.set_notice("a snapshot restore is in progress…".to_owned());
+                return;
+            }
             // The protocol lookup is the catalogue's, and it is read here because this is the caller
             // that has the catalogue. The view-model takes **facts** (`R8`) and which row runs which
             // protocol is one; only M-2's conditional QUIC line reads it.

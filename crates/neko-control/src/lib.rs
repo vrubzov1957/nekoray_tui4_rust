@@ -11,6 +11,11 @@ pub mod dns;
 pub mod event_hub;
 pub mod groups;
 pub mod import_registry;
+// The snapshot layer's control side (snapshot handbook §7, §8, §9). A private module: everything it
+// exposes is either a method on `AppService` (which is what the API and the TUI call) or a
+// `pub(crate)` internal path the transaction shares with `app.rs`. Nothing of it is part of this
+// crate's public surface, which is what `B-2` asks for.
+mod layer;
 mod legacy_backup;
 pub mod operation_registry;
 pub mod subscription_service;

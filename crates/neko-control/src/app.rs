@@ -19,10 +19,10 @@ use neko_domain::{
     AppliedConnection, AuxKeyIntent, BackendMode, BootstrapSnapshot, CatalogReason,
     CatalogSnapshot, ConfigImportResult, DesiredRuntime, DiagnosticsSnapshot, DnsSnapshot,
     Endpoint, ErrorCode, Event, GroupId, GroupKind, GroupSummary, ImportWarning, InfoSnapshot,
-    InstanceId, OperationId, OperationKind, OperationSnapshot, Profile, ProfileId, ProfileMode,
-    PublicError, RuleAction, RuntimeCompatibility, RuntimeConnection, RuntimeFlowSummary,
-    RuntimeSlot, RuntimeSnapshot, RuntimeStatus, ServerDetails, ServerId, ServerPatch,
-    ServiceAction, ServiceSnapshot, SourceKind, SourceMeta, SplitRule, StatusSnapshot,
+    InstanceId, OperationId, OperationKind, OperationSnapshot, OperationState, Profile, ProfileId,
+    ProfileMode, PublicError, RuleAction, RuntimeCompatibility, RuntimeConnection,
+    RuntimeFlowSummary, RuntimeSlot, RuntimeSnapshot, RuntimeStatus, ServerDetails, ServerId,
+    ServerPatch, ServiceAction, ServiceSnapshot, SourceKind, SourceMeta, SplitRule, StatusSnapshot,
     SystemProxySnapshot, SystemProxyStatus, TestOrder, TestProgressSummary, TestStatus,
     TrafficPoint, TrafficScope, ZapretEngineSnapshot, ZapretStrategyId, ZapretStrategySummary,
 };
@@ -52,13 +52,57 @@ use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
     time::{Duration, Instant},
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 const LATENCY_TEST_PARALLELISM: usize = 32;
+
+/// Where a snapshot restore is, for the two questions that depend on it (snapshot handbook §11.1).
+///
+/// # Why this is not just a `bool`
+///
+/// The interesting boundary is not "is a restore running" but "may it still be cancelled": up to
+/// `T5` the transaction has only *stopped* things it can put back, and after `T6` it has begun an
+/// apply the coordinator owns. A single flag would answer the first question and force the cancel
+/// path to re-derive the second — and the derivation is exactly the rule (`§9.2a`) that must not
+/// live in two places.
+///
+/// `Done` is where the value rests outside a restore, so "no restore is running" is a stage rather
+/// than a `None`: a reader asks `stage() != Done` and never has to handle an absent value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum LayerStage {
+    /// No restore is running. The resting state.
+    Done = 0,
+    /// Fact-gathering and rollback snapshotting — nothing has been applied yet.
+    Planning = 1,
+    /// The zapret preparation (`T4`) and the target build (`T5`) — still cancellable.
+    Stopping = 2,
+    /// `apply_runtime` has been called (`T6`); a cancel is refused (`§9.2a`).
+    Applying = 3,
+}
+
+impl LayerStage {
+    pub(crate) const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Planning,
+            2 => Self::Stopping,
+            3 => Self::Applying,
+            _ => Self::Done,
+        }
+    }
+
+    /// Whether a restore in this stage may still be cancelled (`§9.2a`).
+    pub(crate) const fn is_cancellable(self) -> bool {
+        matches!(self, Self::Planning | Self::Stopping)
+    }
+}
 const SPEED_TEST_PARALLELISM: usize = 3;
 const TEST_PROGRESS_BATCH: u64 = 32;
 const TEST_PROGRESS_MAX_DELAY: Duration = Duration::from_millis(100);
@@ -173,14 +217,17 @@ pub struct AppServiceConfig {
 
 #[derive(Clone)]
 pub struct AppService {
-    inner: Arc<Inner>,
+    /// `pub(crate)` so the sibling `layer` module can reach the facts a restore transaction needs
+    /// (`snapshot handbook §11.3`). Nothing outside this crate can see it, and no other widening is
+    /// permitted by the feature.
+    pub(crate) inner: Arc<Inner>,
 }
 
-struct Inner {
-    cfg: AppServiceConfig,
-    db: DbHandle,
+pub(crate) struct Inner {
+    pub(crate) cfg: AppServiceConfig,
+    pub(crate) db: DbHandle,
     catalog: CatalogHandle,
-    runtime: RuntimeHandle,
+    pub(crate) runtime: RuntimeHandle,
     /// The WARP sidecar's owner. One per process, spawned in [`AppService::new`]: an actor built per
     /// call would be two actors on one runtime directory. It is a handle, not the service —
     /// [`WarpAcquire`] is built per call the way every other service here is.
@@ -189,11 +236,19 @@ struct Inner {
     /// `warp_resolver`: that one is a *fact the binary resolved*, this one is the *process*.
     #[cfg(feature = "warp")]
     warp: WarpEngineHandle,
-    events: EventHub,
+    pub(crate) events: EventHub,
     imports: ImportRegistry,
-    operations: OperationRegistry,
+    pub(crate) operations: OperationRegistry,
     http: reqwest::Client,
     parse_jobs: Arc<Semaphore>,
+    /// The snapshot layer's mutual exclusion (`§11.2`). One per process, held for the whole of a
+    /// capture and for the whole of a restore, and *checked* — never awaited — by every public
+    /// runtime mutator. `G-4`: a lock taken with `lock().await` from an HTTP handler or from the
+    /// render thread would be the freeze this product has spent three iterations removing.
+    pub(crate) layer_gate: Arc<Mutex<()>>,
+    /// The restore's stage, so the cancel path and the interface can ask "may this still be
+    /// cancelled" without holding the gate.
+    pub(crate) layer_stage: Arc<AtomicU8>,
 }
 
 impl std::fmt::Debug for AppService {
@@ -259,6 +314,8 @@ impl AppService {
                 operations: OperationRegistry::spawn(),
                 http: subscription_service::client()?,
                 parse_jobs: Arc::new(Semaphore::new(2)),
+                layer_gate: Arc::new(Mutex::new(())),
+                layer_stage: Arc::new(AtomicU8::new(LayerStage::Done as u8)),
             }),
         };
         // Subscribe before any recovery/apply work so early sing-box startup output cannot be
@@ -399,11 +456,49 @@ impl AppService {
         self.inner.events.clone()
     }
 
+    /// The restore's current stage (snapshot handbook §11.1).
+    pub(crate) fn layer_stage(&self) -> LayerStage {
+        LayerStage::from_u8(self.inner.layer_stage.load(Ordering::SeqCst))
+    }
+
+    /// Publish the restore's stage.
+    pub(crate) fn set_layer_stage(&self, stage: LayerStage) {
+        self.inner.layer_stage.store(stage as u8, Ordering::SeqCst);
+    }
+
+    /// The barrier every public runtime mutator passes before it changes anything (`§11.2` `G-2`).
+    ///
+    /// It **tries** the gate and releases it immediately: the question is "is a snapshot operation
+    /// running", not "may I hold the gate". Awaiting it would be the freeze `G-4` forbids, and
+    /// holding it would deadlock the mutator against itself the moment it is called from inside a
+    /// restore — which is why the restore's own paths call the internal functions instead (`§11.3`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::RuntimeBusy`] while a capture or a restore holds the gate.
+    pub(crate) fn ensure_runtime_free(&self) -> Result<(), PublicError> {
+        match self.inner.layer_gate.try_lock() {
+            Ok(guard) => {
+                drop(guard);
+                Ok(())
+            }
+            Err(_) => Err(PublicError::new(
+                ErrorCode::RuntimeBusy,
+                "a snapshot operation is already running",
+            )
+            .detail("wait for the snapshot operation to finish, then try again")
+            .retryable(true)),
+        }
+    }
+
     #[must_use]
     pub fn info(&self) -> InfoSnapshot {
         InfoSnapshot {
             api_major: 1,
-            api_minor: 1,
+            // `2` since the snapshot layer: the minor version is what a client reads to know whether
+            // the `layer` capability it is about to use exists (snapshot handbook §10.3). A minor
+            // bump is the contract for an additive change, and every layer route is additive.
+            api_minor: 2,
             app_version: self.inner.cfg.app_version.clone(),
             instance_id: self.inner.cfg.instance_id,
             capabilities: vec![
@@ -417,6 +512,10 @@ impl AppService {
                 "dns".into(),
                 "traffic".into(),
                 "bulk_mutations".into(),
+                // Snapshot handbook §10.3: the interface must see this before it shows the restore
+                // hint or reacts to `f`/`F` against a daemon, so that an older daemon's silence is
+                // "the feature is not there" rather than a key that appears to do nothing.
+                "layer".into(),
             ],
             sing_box_version: self.inner.cfg.sing_box_version.clone(),
             xray_version: self.inner.cfg.xray_version.clone(),
@@ -445,6 +544,11 @@ impl AppService {
             subscriptions: self.inner.db.list_subscriptions().await?,
             catalog: self.inner.catalog.snapshot().await,
             log_tail: self.inner.events.logs(0, 500).await,
+            // Best effort on purpose: the bootstrap is how the interface gets its first frame, and a
+            // snapshot row this build cannot summarise must not stop the whole bootstrap. It reads as
+            // "no snapshot", which is what the second line's hint shows — and the refusal itself is
+            // still reachable, because `GET /v1/layer` and the preview both report it.
+            layer: self.layer_summary().await.unwrap_or(None),
         })
     }
 
@@ -1548,6 +1652,7 @@ impl AppService {
         &self,
         server_id: ServerId,
     ) -> Result<RuntimeSnapshot, PublicError> {
+        self.ensure_runtime_free()?;
         let profile = self.active_profile().await?;
         let server = self.load_compatible_server(server_id).await?;
         // `ADR-0112`: a WARP row's peer is a local sidecar this product owns, so the sidecar has to be
@@ -1631,6 +1736,7 @@ impl AppService {
         server_id: ServerId,
         pinned_port: Option<u16>,
     ) -> Result<RuntimeSnapshot, PublicError> {
+        self.ensure_runtime_free()?;
         let profile = self.active_profile().await?;
         let server = self.load_compatible_server(server_id).await?;
         // The same prerequisite as `connect_primary`'s, for the same reason: an AUX listener dials the
@@ -1882,6 +1988,7 @@ impl AppService {
     }
 
     pub async fn toggle_lan(&self, server_id: ServerId) -> Result<RuntimeSnapshot, PublicError> {
+        self.ensure_runtime_free()?;
         let profile = self.active_profile().await?;
         let current = self.inner.runtime.snapshot();
         let mut desired = current.desired.clone().ok_or_else(|| {
@@ -1930,6 +2037,7 @@ impl AppService {
     ///    fallback;
     /// 3. otherwise a refusal that asks for a selection.
     pub async fn toggle_tun(&self) -> Result<RuntimeSnapshot, PublicError> {
+        self.ensure_runtime_free()?;
         let profile = self.active_profile().await?;
         let current = self.inner.runtime.snapshot();
         let mut desired = current.desired.clone().unwrap_or(DesiredRuntime {
@@ -2020,110 +2128,150 @@ impl AppService {
         &self,
         enabled: bool,
     ) -> Result<SystemProxySnapshot, PublicError> {
-        let backend = NativeSystemProxy;
-        if enabled {
-            let mut runtime = self.inner.runtime.snapshot();
-            // The system proxy dials the Primary's port, so an AUX-only (or empty) runtime has to
-            // have a Primary resolved before it can be pointed at — the same rule TUN follows, and
-            // the same "remember what was working" the empty case always had. Refusing here was the
-            // regression the AUX-only model introduced: the user pressed `o` and was told to connect
-            // a Primary, instead of being connected.
-            if !runtime.applied.connections.iter().any(|c| c.primary) {
-                let profile = self.active_profile().await?;
-                let mut desired = runtime.desired.clone().unwrap_or(DesiredRuntime {
-                    generation: runtime.applied.generation,
-                    profile_id: profile.id,
-                    socks_enabled: true,
-                    tun_enabled: false,
-                    connections: Vec::new(),
-                    chain: None,
-                });
-                desired.generation = runtime.applied.generation.saturating_add(1);
-                desired.socks_enabled = true;
-                if !self.ensure_primary(&mut desired, &profile).await? {
-                    return Err(PublicError::new(
-                        ErrorCode::InvalidArgument,
-                        "select a server before enabling the system proxy",
-                    ));
-                }
-                runtime = self.apply_runtime(desired, profile).await?;
-            }
-            let primary = runtime
-                .applied
-                .connections
-                .iter()
-                .find(|c| c.primary)
-                .ok_or_else(|| {
-                    PublicError::new(
-                        ErrorCode::RuntimeConflict,
-                        "Primary SOCKS must be running before system proxy can be enabled",
-                    )
-                })?;
-            if !runtime_slot_is_ready(&runtime, RuntimeSlot::Primary) {
+        self.ensure_runtime_free()?;
+        if !enabled {
+            return self.disable_system_proxy_owned().await;
+        }
+        let mut runtime = self.inner.runtime.snapshot();
+        // The system proxy dials the Primary's port, so an AUX-only (or empty) runtime has to
+        // have a Primary resolved before it can be pointed at — the same rule TUN follows, and
+        // the same "remember what was working" the empty case always had. Refusing here was the
+        // regression the AUX-only model introduced: the user pressed `o` and was told to connect
+        // a Primary, instead of being connected.
+        if !runtime.applied.connections.iter().any(|c| c.primary) {
+            let profile = self.active_profile().await?;
+            let mut desired = runtime.desired.clone().unwrap_or(DesiredRuntime {
+                generation: runtime.applied.generation,
+                profile_id: profile.id,
+                socks_enabled: true,
+                tun_enabled: false,
+                connections: Vec::new(),
+                chain: None,
+            });
+            desired.generation = runtime.applied.generation.saturating_add(1);
+            desired.socks_enabled = true;
+            if !self.ensure_primary(&mut desired, &profile).await? {
                 return Err(PublicError::new(
-                    ErrorCode::RuntimeConflict,
-                    "Primary SOCKS is not observed ready",
+                    ErrorCode::InvalidArgument,
+                    "select a server before enabling the system proxy",
                 ));
             }
-            let host = if primary.socks_addr.ip().is_unspecified() {
-                IpAddr::V4(Ipv4Addr::LOCALHOST)
-            } else {
-                primary.socks_addr.ip()
-            };
-            let before = backend.snapshot()?;
-            let applied = match backend.apply_socks(host, primary.socks_addr.port()) {
-                Ok(applied) => applied,
-                Err(error) => {
-                    return Err(proxy_enable_error(error, backend.restore(&before)));
-                }
-            };
-            let before_json = match serde_json::to_string(&before).map_err(json_error) {
-                Ok(value) => value,
-                Err(error) => {
-                    return Err(proxy_enable_error(
-                        error,
-                        rollback_proxy_enable(&backend, &before, &applied),
-                    ));
-                }
-            };
-            let applied_json = match serde_json::to_string(&applied).map_err(json_error) {
-                Ok(value) => value,
-                Err(error) => {
-                    return Err(proxy_enable_error(
-                        error,
-                        rollback_proxy_enable(&backend, &before, &applied),
-                    ));
-                }
-            };
-            let state = SystemProxyPersistedState {
-                generation: runtime.applied.generation,
-                backend: Some(before.backend.clone()),
-                enabled_by_us: true,
-                snapshot_json: Some(before_json),
-                applied_state_json: Some(applied_json),
-                ownership_fingerprint: Some(snapshot_fingerprint(&applied)),
-                status: "enabled".into(),
-            };
-            if let Err(error) = self.inner.db.save_system_proxy_journal(state).await {
+            runtime = self.apply_runtime(desired, profile).await?;
+        }
+        self.enable_system_proxy_on_applied_primary(&runtime).await
+    }
+
+    /// Point the machine's proxy at the Primary a snapshot already holds (snapshot handbook §9.5
+    /// SP-3).
+    ///
+    /// This is the half of `set_system_proxy(true)` **after** the Primary is known to be applied: it
+    /// finds the role, proves the slot is observed ready, records the OS state it is about to
+    /// overwrite, applies and journals. It is a separate function so a restore can reach it without
+    /// the public method's gate check (`F-04`) and, crucially, **without** `ensure_primary` — a
+    /// restore that promoted a server out of the profile would replace the user's plan with something
+    /// the layer never described (`§9.5`, `O-10`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::RuntimeConflict`] when the snapshot holds no Primary or its slot is not observed
+    /// ready, plus whatever the platform backend or the journal reports.
+    pub(crate) async fn enable_system_proxy_on_applied_primary(
+        &self,
+        runtime: &RuntimeSnapshot,
+    ) -> Result<SystemProxySnapshot, PublicError> {
+        let backend = NativeSystemProxy;
+        let primary = runtime
+            .applied
+            .connections
+            .iter()
+            .find(|c| c.primary)
+            .ok_or_else(|| {
+                PublicError::new(
+                    ErrorCode::RuntimeConflict,
+                    "Primary SOCKS must be running before system proxy can be enabled",
+                )
+            })?;
+        if !runtime_slot_is_ready(runtime, RuntimeSlot::Primary) {
+            return Err(PublicError::new(
+                ErrorCode::RuntimeConflict,
+                "Primary SOCKS is not observed ready",
+            ));
+        }
+        let host = if primary.socks_addr.ip().is_unspecified() {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            primary.socks_addr.ip()
+        };
+        let before = backend.snapshot()?;
+        let applied = match backend.apply_socks(host, primary.socks_addr.port()) {
+            Ok(applied) => applied,
+            Err(error) => {
+                return Err(proxy_enable_error(error, backend.restore(&before)));
+            }
+        };
+        let before_json = match serde_json::to_string(&before).map_err(json_error) {
+            Ok(value) => value,
+            Err(error) => {
                 return Err(proxy_enable_error(
                     error,
                     rollback_proxy_enable(&backend, &before, &applied),
                 ));
             }
-            let snapshot = SystemProxySnapshot {
-                status: SystemProxyStatus::Enabled,
-                endpoint: Some(SocketAddr::new(host, primary.socks_addr.port())),
-                message: None,
-            };
-            self.inner
-                .events
-                .emit(Event::SystemProxyChanged {
-                    snapshot: snapshot.clone(),
-                })
-                .await;
-            return Ok(snapshot);
+        };
+        let applied_json = match serde_json::to_string(&applied).map_err(json_error) {
+            Ok(value) => value,
+            Err(error) => {
+                return Err(proxy_enable_error(
+                    error,
+                    rollback_proxy_enable(&backend, &before, &applied),
+                ));
+            }
+        };
+        let state = SystemProxyPersistedState {
+            generation: runtime.applied.generation,
+            backend: Some(before.backend.clone()),
+            enabled_by_us: true,
+            snapshot_json: Some(before_json),
+            applied_state_json: Some(applied_json),
+            ownership_fingerprint: Some(snapshot_fingerprint(&applied)),
+            status: "enabled".into(),
+        };
+        if let Err(error) = self.inner.db.save_system_proxy_journal(state).await {
+            return Err(proxy_enable_error(
+                error,
+                rollback_proxy_enable(&backend, &before, &applied),
+            ));
         }
+        let snapshot = SystemProxySnapshot {
+            status: SystemProxyStatus::Enabled,
+            endpoint: Some(SocketAddr::new(host, primary.socks_addr.port())),
+            message: None,
+        };
+        self.inner
+            .events
+            .emit(Event::SystemProxyChanged {
+                snapshot: snapshot.clone(),
+            })
+            .await;
+        Ok(snapshot)
+    }
 
+    /// Put the machine's proxy back if we were the ones who set it (snapshot handbook §9.5 SP-2).
+    ///
+    /// The whole of `set_system_proxy(false)`, extracted so a restore can reach it without the
+    /// public method's gate check (`F-04`). It is a no-op when the journal does not say the proxy is
+    /// ours — the same guard `stop_runtime` used to make before calling the public method — and when
+    /// the proxy **was** ours but the OS value no longer matches what we wrote, it clears ownership
+    /// rather than overwriting somebody else's change (`ADR-0008`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::DatabaseError`] when the journal is missing a snapshot it claims to have, plus
+    /// whatever the platform backend reports.
+    pub(crate) async fn disable_system_proxy_owned(
+        &self,
+    ) -> Result<SystemProxySnapshot, PublicError> {
+        let backend = NativeSystemProxy;
         let mut journal = self.inner.db.load_system_proxy_journal().await?;
         if !journal.enabled_by_us {
             return Ok(SystemProxySnapshot::default());
@@ -2290,6 +2438,7 @@ impl AppService {
     }
 
     pub async fn stop_runtime(&self) -> Result<RuntimeSnapshot, PublicError> {
+        self.ensure_runtime_free()?;
         if self
             .inner
             .db
@@ -2297,7 +2446,11 @@ impl AppService {
             .await
             .is_ok_and(|j| j.enabled_by_us)
         {
-            self.set_system_proxy(false).await?;
+            // The internal path, not the public `set_system_proxy(false)`: `stop_runtime` is itself
+            // behind the gate, and the disable half is now reachable without it (`§9.5` SP-2). The
+            // outer `is_ok_and` guard is kept so a journal read that fails still lets the runtime
+            // stop, which is what this did before.
+            self.disable_system_proxy_owned().await?;
         }
         let previous_generation = self.inner.runtime.snapshot().applied.generation;
         let snapshot = self.inner.runtime.stop().await?;
@@ -2328,6 +2481,20 @@ impl AppService {
         &self,
         id: OperationId,
     ) -> Result<OperationSnapshot, PublicError> {
+        // A restore that has begun applying cannot be cancelled (snapshot handbook §9.2a): the
+        // coordinator owns the apply, and a cancel that claimed otherwise would report a state the
+        // product is not in. `RuntimeBusy` is the answer, with the instruction to wait.
+        let requested = self.inner.operations.get(id).await?;
+        if requested.kind == OperationKind::LayerRestore
+            && requested.state == OperationState::Running
+            && !self.layer_stage().is_cancellable()
+        {
+            return Err(PublicError::new(
+                ErrorCode::RuntimeBusy,
+                "the restore has already begun applying",
+            )
+            .detail("wait for it to finish"));
+        }
         let snapshot = self.inner.operations.cancel(id).await?;
         self.inner
             .events
@@ -3613,7 +3780,7 @@ impl AppService {
         }
     }
 
-    async fn active_profile(&self) -> Result<Profile, PublicError> {
+    pub(crate) async fn active_profile(&self) -> Result<Profile, PublicError> {
         self.inner
             .db
             .active_profile()
@@ -3644,7 +3811,7 @@ impl AppService {
         Ok(stored)
     }
 
-    async fn apply_runtime(
+    pub(crate) async fn apply_runtime(
         &self,
         desired: DesiredRuntime,
         profile: Profile,
@@ -3728,6 +3895,7 @@ impl AppService {
         enabled: bool,
         expected_generation: Option<u64>,
     ) -> Result<RuntimeSnapshot, PublicError> {
+        self.ensure_runtime_free()?;
         let profile = self.active_profile().await?;
         let current = self.inner.runtime.snapshot();
         // `§4.2`/`§8.3`: the token is checked **first** — before the no-op shortcut below and before
@@ -3800,17 +3968,33 @@ impl AppService {
             if zapret_engaged {
                 self.zapret_disable().await?;
             }
-            let base = self.inner.cfg.app_config.socks_port;
-            let reserved = chain_reserved_ports(&desired, base);
-            desired.chain = Some(neko_runtime::chain::create_chain_session(
-                base,
-                &reserved,
-                desired.generation,
-            )?);
+            desired.chain = Some(self.new_chain_session(&desired)?);
         } else {
             desired.chain = None;
         }
         self.apply_runtime(desired, profile).await
+    }
+
+    /// Materialise a chain session for `desired` (snapshot handbook §9.1).
+    ///
+    /// Extracted from `set_chain` **without changing it**: the port is chosen from the admissible
+    /// window against the ports the plan already reserves, and the password is a fresh 32 bytes. The
+    /// caller stores the result in the plan; nothing is written to disk (`CD-01`, `R11`).
+    ///
+    /// It is a function because a restore has to build a session the same way — a restore that
+    /// invented its own port or reused a stale one would be a second answer to "which port is the
+    /// chain on", and the two would drift.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::PortBusy`] when every admissible port in the window is taken.
+    pub(crate) fn new_chain_session(
+        &self,
+        desired: &DesiredRuntime,
+    ) -> Result<neko_domain::ChainSession, PublicError> {
+        let base = self.inner.cfg.app_config.socks_port;
+        let reserved = chain_reserved_ports(desired, base);
+        neko_runtime::chain::create_chain_session(base, &reserved, desired.generation)
     }
 
     /// The enable-side pre-flight (`§5.2` step 1): load each member's spec and ask the one table.
@@ -4062,7 +4246,7 @@ impl AppService {
         }
     }
 
-    async fn system_proxy_status(&self) -> SystemProxySnapshot {
+    pub(crate) async fn system_proxy_status(&self) -> SystemProxySnapshot {
         let mut journal = match self.inner.db.load_system_proxy_journal().await {
             Ok(journal) => journal,
             Err(err) => {
@@ -4759,6 +4943,7 @@ impl AppService {
     /// Whatever the transaction's failing step reported. A failure at or after the apply puts the
     /// machine back exactly once before returning, so the caller never has to.
     pub async fn enable_dns(&self) -> Result<DnsSnapshot, PublicError> {
+        self.ensure_runtime_free()?;
         let snapshot = self.dns_service().enable().await?;
         self.emit_dns(&snapshot).await;
         Ok(snapshot)
@@ -4772,6 +4957,7 @@ impl AppService {
     /// resolver cannot be put back — in which case the engine is deliberately **not** stopped,
     /// because the machine still points at it.
     pub async fn disable_dns(&self) -> Result<DnsSnapshot, PublicError> {
+        self.ensure_runtime_free()?;
         let snapshot = self.dns_service().disable().await?;
         self.emit_dns(&snapshot).await;
         Ok(snapshot)
@@ -4908,7 +5094,7 @@ impl AppService {
     /// As [`Self::ensure_sidecar_for`], plus [`ErrorCode::NotFound`] when the row has vanished between
     /// the caller's compatibility check and this read.
     #[cfg(feature = "warp")]
-    async fn ensure_warp_sidecar(
+    pub(crate) async fn ensure_warp_sidecar(
         &self,
         server_id: ServerId,
         hop: Option<ChainHop>,
@@ -4970,7 +5156,7 @@ impl AppService {
     /// The `epoch` here is the one currently applied (or `0` when none is). The apply decides the new
     /// one, so a moved `epoch` is reconciled **after** the apply by [`Self::reconcile_chain_sidecars`].
     #[cfg(feature = "warp")]
-    fn chain_hop_for(&self, desired: &DesiredRuntime) -> Option<ChainHop> {
+    pub(crate) fn chain_hop_for(&self, desired: &DesiredRuntime) -> Option<ChainHop> {
         let session = desired.chain.as_ref()?;
         desired.primary()?;
         let epoch = self
@@ -5110,6 +5296,7 @@ impl AppService {
     ///
     /// Whatever the registration or the row write reports.
     pub async fn warp_setup(&self, via: Option<&str>) -> Result<WarpSetup, PublicError> {
+        self.ensure_runtime_free()?;
         let setup = self.warp_acquire().setup(via).await?;
         self.reload_warp_group().await;
         Ok(setup)
@@ -5127,6 +5314,7 @@ impl AppService {
         via: Option<&str>,
         accept_tos: bool,
     ) -> Result<WarpProfileAdded, PublicError> {
+        self.ensure_runtime_free()?;
         // The gate, and the only copy of it on this path. The TUI's add modal, the HTTP handler and
         // any future caller all arrive here, so a second check anywhere else would be a second rule to
         // keep in step — and the one that drifted would be the one that let a request out. Registering
@@ -5153,6 +5341,7 @@ impl AppService {
         &self,
         path: &Path,
     ) -> Result<WarpProfileAdded, PublicError> {
+        self.ensure_runtime_free()?;
         let added = self.warp_acquire().add_import(path).await?;
         self.reload_warp_group().await;
         Ok(added)
@@ -5167,6 +5356,7 @@ impl AppService {
     ///
     /// Whatever the database reports.
     pub async fn warp_forget(&self) -> Result<usize, PublicError> {
+        self.ensure_runtime_free()?;
         let removed = self.warp_acquire().forget().await?;
         self.reload_warp_group().await;
         Ok(removed)
@@ -5231,6 +5421,7 @@ impl AppService {
     /// only connection. A machine that has no Primary is not a failure: it answers with the current
     /// snapshot.
     pub async fn disconnect_primary(&self) -> Result<RuntimeSnapshot, PublicError> {
+        self.ensure_runtime_free()?;
         let current = self.inner.runtime.snapshot();
         let Some(primary) = current
             .desired
@@ -5300,7 +5491,7 @@ impl AppService {
     ///
     /// [`ErrorCode::Internal`] when the tester's TLS backend cannot be initialised, which is a
     /// defect in the build rather than anything about the user's machine.
-    fn zapret_service(&self) -> Result<ZapretService, PublicError> {
+    pub(crate) fn zapret_service(&self) -> Result<ZapretService, PublicError> {
         ZapretService::new(
             self.inner.cfg.paths.clone(),
             self.inner.db.clone(),
@@ -5343,6 +5534,7 @@ impl AppService {
     /// platform's tier cannot express, [`ErrorCode::ZapretMutualExclusionTun`] when the TUN plane is
     /// live, and [`ErrorCode::ZapretEngineUnavailable`] when the engine is not installed.
     pub async fn zapret_enable(&self, selector: &str) -> Result<ZapretEnableOutcome, PublicError> {
+        self.ensure_runtime_free()?;
         self.zapret_service()?.enable(selector).await
     }
 
@@ -5358,6 +5550,7 @@ impl AppService {
     /// As [`ZapretService::arm`]: [`ErrorCode::UnsupportedEnvironment`] when the container tier cannot
     /// serve, carrying [`ZapretExitStatus::advice`] as the message.
     pub async fn zapret_arm(&self) -> Result<ZapretArmOutcome, PublicError> {
+        self.ensure_runtime_free()?;
         self.zapret_service()?.arm().await
     }
 
@@ -5390,6 +5583,7 @@ impl AppService {
         selector: &str,
         port: Option<u16>,
     ) -> Result<ZapretEnableOutcome, PublicError> {
+        self.ensure_runtime_free()?;
         if let Some(port) = port
             && let Some(holder) = runtime_port_holder(Some(&self.inner.runtime), port)
         {
@@ -5438,6 +5632,7 @@ impl AppService {
         &self,
         target: &ZapretExitTarget,
     ) -> Result<Vec<String>, PublicError> {
+        self.ensure_runtime_free()?;
         self.zapret_service()?.exit_down(target).await
     }
 
@@ -5456,6 +5651,7 @@ impl AppService {
         selector: &str,
         lan: bool,
     ) -> Result<ZapretExit, PublicError> {
+        self.ensure_runtime_free()?;
         self.zapret_service()?.exit_share(selector, lan).await
     }
 
@@ -5468,6 +5664,7 @@ impl AppService {
     ///
     /// Only when a running engine cannot be reaped.
     pub async fn zapret_disable(&self) -> Result<ZapretEngineSnapshot, PublicError> {
+        self.ensure_runtime_free()?;
         self.zapret_service()?.disable().await
     }
 
@@ -5721,7 +5918,7 @@ impl AppService {
             })
             .await;
     }
-    async fn publish_operation_progress(
+    pub(crate) async fn publish_operation_progress(
         &self,
         id: OperationId,
         completed: u64,
@@ -5744,8 +5941,44 @@ impl AppService {
         }
     }
 
-    async fn finish_operation(&self, id: OperationId, message: String) {
+    pub(crate) async fn finish_operation(&self, id: OperationId, message: String) {
         if let Ok(finished) = self.inner.operations.finish(id, Some(message)).await {
+            self.inner
+                .events
+                .emit(Event::OperationFinished { snapshot: finished })
+                .await;
+        }
+    }
+
+    /// Finish an operation that completed **with** an error — the partial-restore outcome
+    /// (snapshot handbook §9.2 T11, §13.7).
+    pub(crate) async fn finish_operation_with_error(
+        &self,
+        id: OperationId,
+        message: String,
+        error: PublicError,
+    ) {
+        if let Ok(finished) = self
+            .inner
+            .operations
+            .finish_with_error(id, Some(message), error)
+            .await
+        {
+            self.inner
+                .events
+                .emit(Event::OperationFinished { snapshot: finished })
+                .await;
+        }
+    }
+
+    /// Finish an operation the task cancelled (snapshot handbook §10.6).
+    pub(crate) async fn finish_operation_cancelled(&self, id: OperationId, message: String) {
+        if let Ok(finished) = self
+            .inner
+            .operations
+            .finish_cancelled(id, Some(message))
+            .await
+        {
             self.inner
                 .events
                 .emit(Event::OperationFinished { snapshot: finished })
@@ -6472,7 +6705,7 @@ fn json_error(err: serde_json::Error) -> PublicError {
     )
     .detail(err.to_string())
 }
-fn runtime_slot_is_ready(snapshot: &RuntimeSnapshot, slot: RuntimeSlot) -> bool {
+pub(crate) fn runtime_slot_is_ready(snapshot: &RuntimeSnapshot, slot: RuntimeSlot) -> bool {
     let applied = match slot {
         RuntimeSlot::Primary => snapshot.applied.slots.primary,
         RuntimeSlot::Tun => snapshot.applied.slots.tun,

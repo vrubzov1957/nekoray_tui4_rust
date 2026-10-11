@@ -126,6 +126,12 @@ pub fn map_key(mut k: KeyEvent, modal_active: bool) -> Option<Action> {
         // does not list but the reducer would still receive.
         #[cfg(feature = "warp")]
         KeyCode::Char('w') => Some(Action::WarpGroup),
+        // `Shift+F` saves the snapshot and `f` restores it (snapshot handbook §13.1). The uppercase
+        // form is the destructive one and the lowercase one is the read-then-confirm, which is the
+        // same shape `D`/`d` and `S`/`s` already have. The Russian layout's `А`/`а` arrive here
+        // through `normalize_russian_layout`, so both layouts work with no extra binding.
+        KeyCode::Char('F') => Some(Action::LayerCapture),
+        KeyCode::Char('f') => Some(Action::LayerRestore),
         KeyCode::Char('d') => Some(Action::Service),
         KeyCode::Char('b') => Some(Action::Engine),
         KeyCode::Char('A') => Some(Action::Autostart),
@@ -391,6 +397,44 @@ mod tests {
             .expect("Action::Dns is not in the binding registry");
         assert_eq!(binding.key, "shift+h");
         assert!(binding.footer, "the DNS toggle is hidden from the footer");
+    }
+
+    /// `F` and `f` are the snapshot keys, in both layouts (snapshot handbook §13.1).
+    ///
+    /// Four facts together, because each alone would pass on a wrong binding: the uppercase form
+    /// saves, the lowercase one restores, the Russian layout's `А`/`а` are the same physical keys,
+    /// and the registry carries both rows so help lists them. The last assertion is what keeps `f`
+    /// from being a key that exists without being documented — the failure
+    /// `both_reset_keys_are_in_the_footer_registry` guards for the reset keys.
+    // The name is the handbook's own (§16.6), and it spells the two keys it pins; renaming it to
+    // satisfy the lint would break the test's correspondence with the document.
+    #[allow(non_snake_case)]
+    #[test]
+    fn f_and_F_map_to_layer_actions_russian_too() {
+        let upper = KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT);
+        assert_eq!(map_key(upper, false), Some(Action::LayerCapture));
+        let lower = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE);
+        assert_eq!(map_key(lower, false), Some(Action::LayerRestore));
+        // The Russian layout: `А` is the physical key of `F` and `а` of `f` — the mapping
+        // `normalize_russian_layout` already carries, and the one the handbook names in §13.1.
+        let russian_upper = KeyEvent::new(KeyCode::Char('А'), KeyModifiers::SHIFT);
+        assert_eq!(map_key(russian_upper, false), Some(Action::LayerCapture));
+        let russian_lower = KeyEvent::new(KeyCode::Char('а'), KeyModifiers::NONE);
+        assert_eq!(map_key(russian_lower, false), Some(Action::LayerRestore));
+
+        for action in [Action::LayerCapture, Action::LayerRestore] {
+            let binding = crate::action::bindings()
+                .find(|binding| binding.action == action)
+                .unwrap_or_else(|| panic!("{action:?} is not in the binding registry"));
+            assert!(binding.footer || action == Action::LayerRestore);
+        }
+        // Only the save half is a footer row: the restore half's hint is the pinned second-line
+        // button (§13.2), and advertising one key twice on one screen is noise.
+        let restore = crate::action::bindings()
+            .find(|binding| binding.action == Action::LayerRestore)
+            .expect("registered");
+        assert_eq!(restore.key, "f");
+        assert!(!restore.footer);
     }
 
     /// `Shift+C` toggles chain intent, in both layouts, and plain `c` stays free (`CD-17`, §7.1).

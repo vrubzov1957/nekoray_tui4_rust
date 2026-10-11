@@ -2829,6 +2829,206 @@ def check_chain_invariants() -> None:
     )
 
 
+def check_layer_invariants() -> None:
+    """Snapshot-layer invariants from the snapshot handbook (iteration 51, §16.7).
+
+    Six facts, each of which is a rule the handbook states and none of which a unit test can hold on
+    its own: a name that is defined once, a module that must not call a public mutator, a version
+    pair, a schema number, an absence of I/O, and a capability constant that must stay closed until
+    its gate does.
+    """
+    sources = {
+        path.relative_to(ROOT).as_posix(): path.read_text(encoding="utf-8")
+        for path in sorted((ROOT / "crates").rglob("*.rs"))
+    }
+    domain_layer = sources["crates/neko-domain/src/layer.rs"]
+    control_layer = sources["crates/neko-control/src/layer.rs"]
+
+    # 1. The nine diagnostic names are defined once, in the domain, and every one of them is emitted
+    #    from a call site outside it. Both halves matter and either alone is the failure mode this
+    #    check exists for: a name nobody emits is a diagnostic that does not exist.
+    log_events = [
+        "LAYER_LOG_CAPTURED",
+        "LAYER_LOG_CAPTURE_REFUSED",
+        "LAYER_LOG_PREVIEWED",
+        "LAYER_LOG_RESTORE_STARTED",
+        "LAYER_LOG_RESTORED",
+        "LAYER_LOG_PARTIAL",
+        "LAYER_LOG_ROLLED_BACK",
+        "LAYER_LOG_RECOVERY_NEEDED",
+        "LAYER_LOG_CANCELLED",
+    ]
+    missing = [name for name in log_events if f"pub const {name}" not in domain_layer]
+    require(
+        "layer: the diagnostic names are defined once, in neko-domain",
+        not missing,
+        f"missing from neko-domain/src/layer.rs: {missing}",
+    )
+    unemitted = [
+        name
+        for name in log_events
+        if not any(
+            name in text
+            for rel, text in sources.items()
+            if rel != "crates/neko-domain/src/layer.rs"
+        )
+    ]
+    require(
+        "layer: every diagnostic is emitted from a call site",
+        not unemitted,
+        f"defined but never emitted: {unemitted}",
+    )
+    require(
+        "layer: the event list is a single constant",
+        "pub const LAYER_LOG_EVENTS" in domain_layer,
+        "LAYER_LOG_EVENTS is missing, so the list has no single source",
+    )
+
+    # 2. The restore transaction calls internal paths only (`F-04`, `§11.3`). The forbidden set is
+    #    `G-2`'s list plus `ensure_primary`; the two positive assertions below keep the check from
+    #    passing on a file that stopped calling anything at all.
+    forbidden = [
+        "connect_primary",
+        "disconnect_primary",
+        "toggle_aux",
+        "toggle_lan",
+        "toggle_tun",
+        "set_chain",
+        "stop_runtime",
+        "set_system_proxy",
+        "zapret_enable_at",
+        "zapret_arm",
+        "zapret_disable",
+        "zapret_exit_down",
+        "zapret_exit_lan",
+        "enable_dns",
+        "disable_dns",
+        "ensure_primary",
+    ]
+    offenders = [name for name in forbidden if f"self.{name}(" in control_layer]
+    require(
+        "layer: the restore task calls no public mutator and never ensure_primary (F-04)",
+        not offenders,
+        f"calls found in neko-control/src/layer.rs: {offenders}",
+    )
+    require(
+        "layer: the internal paths are still the ones it uses (F-04)",
+        "self.apply_runtime(" in control_layer
+        and "self.zapret_service()" in control_layer
+        and "self.active_profile()" in control_layer,
+        "the transaction no longer reaches the internal paths it is allowed to use",
+    )
+    # The sidecar prerequisite (`ADR-0112`): the connect paths ensure a WARP row's sidecar before
+    # the apply, and the restore must do the same — this is the fact a snapshot of a WARP Primary
+    # restored onto a stopped sidecar taught the hard way.
+    require(
+        "layer: the restore ensures the sidecar its plan needs (ADR-0112)",
+        "ensure_warp_sidecar(" in control_layer
+        and "plan_without_unserved(" in control_layer,
+        "the transaction no longer ensures the sidecar before it applies",
+    )
+
+    # 3. `§10.3`: the minor version moved and the capability is declared, which is what a client
+    #    reads before it shows the restore hint.
+    app = sources["crates/neko-control/src/app.rs"]
+    require(
+        "layer: api_minor is 2 and the `layer` capability is declared (§10.3)",
+        "api_minor: 2," in app and '"layer".into(),' in app,
+        "neko-control/src/app.rs no longer declares both halves",
+    )
+
+    # 4. `§6.1`: the schema step exists and is the current one.
+    migrations = sources["crates/neko-store/src/migrations.rs"]
+    require(
+        "layer: CURRENT_SCHEMA_VERSION is 20 (§6.1)",
+        "CURRENT_SCHEMA_VERSION: i64 = 20;" in migrations,
+        "the schema version is not 20",
+    )
+
+    # 5. `B-1`: the domain layer is pure. No runtime, no filesystem, no per-OS branch.
+    #
+    # Comments are stripped first, and that is not a loophole: the module's own header states the
+    # rule it obeys ("no `tokio`, no per-OS branch"), and a check that forbade naming the rule would
+    # make the documentation and the gate disagree. What is measured is the code.
+    domain_code = "\n".join(
+        line
+        for line in domain_layer.splitlines()
+        if not line.lstrip().startswith(("//", "*", "/*"))
+    )
+    impure = [
+        token
+        for token in ("tokio::", "std::fs", "cfg(target_os")
+        if token in domain_code
+    ]
+    require(
+        "layer: neko-domain/src/layer.rs stays pure (B-1)",
+        not impure,
+        f"found I/O or a platform branch in the domain layer: {impure}",
+    )
+
+    # 6. `G-2`: every public runtime mutator checks the gate. The runtime counterpart of this rule
+    #    (`public_mutator_during_restore_is_busy`, §16.3) needs an engine to hold the transaction open,
+    #    which this machine does not have; what can be asserted here is the rule itself, for all
+    #    twenty, which is the part a future refactor would silently drop.
+    #
+    #    The body is delimited by the function's own closing brace at column 4 — a nested block is
+    #    indented further, so the first `\n    }\n` after the signature is the end of the function.
+    mutators = [
+        "connect_primary",
+        "disconnect_primary",
+        "toggle_aux",
+        "toggle_lan",
+        "toggle_tun",
+        "set_system_proxy",
+        "stop_runtime",
+        "set_chain",
+        "warp_setup",
+        "warp_profile_add_generated",
+        "warp_profile_add_import",
+        "warp_forget",
+        "zapret_enable",
+        "zapret_arm",
+        "zapret_enable_at",
+        "zapret_exit_down",
+        "zapret_exit_lan",
+        "zapret_disable",
+        "enable_dns",
+        "disable_dns",
+    ]
+    ungated = []
+    for name in mutators:
+        signature = f"    pub async fn {name}("
+        start = app.find(signature)
+        if start < 0:
+            ungated.append(f"{name} (not found)")
+            continue
+        end = app.find("\n    }\n", start)
+        body = app[start:end] if end > 0 else app[start:]
+        if "ensure_runtime_free" not in body:
+            ungated.append(name)
+    require(
+        "layer: every public runtime mutator checks the layer gate (G-2)",
+        not ungated,
+        f"mutators without ensure_runtime_free: {ungated}",
+    )
+
+    # 6. `§8.3`: each gate's value is a recorded decision, not a side effect of a refactor. The
+    #    chain gate is **open** (`ADR-0142` — the owner's instruction after the first live restore,
+    #    with the prerequisites wired and pinned); TUN-with-chain stays closed until the `S-TUN`
+    #    spike. A further change to either value is a decision with a journal entry, so this check
+    #    fails until that entry exists.
+    require(
+        "layer: RESTORE_CAPS carries the recorded gate values (§8.3, ADR-0142)",
+        re.search(
+            r"RESTORE_CAPS: RestoreCapabilities = RestoreCapabilities \{\s*"
+            r"chain_restore: true,\s*tun_with_chain: false,\s*\}",
+            control_layer,
+        )
+        is not None,
+        "RESTORE_CAPS is missing or its gates moved without a decision record",
+    )
+
+
 def main() -> int:
     print(f"nekotui-rs bootstrap static verifier: {ROOT}")
     check_toml()
@@ -2837,6 +3037,7 @@ def main() -> int:
     check_no_placeholders_or_shell()
     check_architecture_constants()
     check_chain_invariants()
+    check_layer_invariants()
     check_dns_subsystem()
     check_rust_delimiters()
     check_sqlite_100k()
