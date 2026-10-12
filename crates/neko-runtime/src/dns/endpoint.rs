@@ -172,7 +172,7 @@ mod tests {
     #[test]
     fn colimas_own_answer_names_the_address() {
         // Captured verbatim from `colima status --json` on macOS 26 with Colima 0.9 (ADR-0071).
-        let observed = r#"{"display_name":"colima","driver":"macOS Virtualization.Framework","arch":"aarch64","runtime":"docker","mount_type":"virtiofs","ip_address":"192.168.64.2","docker_socket":"unix:///Users/user/.colima/default/docker.sock","containerd_socket":"unix:///Users/user/.colima/default/containerd.sock","kubernetes":false,"cpu":4,"memory":4294967296,"disk":107374182400}"#;
+        let observed = r#"{"display_name":"colima","driver":"macOS Virtualization.Framework","arch":"aarch64","runtime":"docker","mount_type":"virtiofs","ip_address":"192.168.64.2","docker_socket":"unix://~/.colima/default/docker.sock","containerd_socket":"unix://~/.colima/default/containerd.sock","kubernetes":false,"cpu":4,"memory":4294967296,"disk":107374182400}"#;
         assert_eq!(
             parse_colima_status(observed),
             Some("192.168.64.2".parse().expect("an address"))

@@ -146,7 +146,7 @@ did not run.
 
 ```sh
 export PATH="/opt/homebrew/bin:$PATH"
-cd /Users/user/Dev/nekoray_tui4_rust
+cd ~/Dev/nekoray_tui4_rust
 
 # The chain configs.
 cargo test -p neko-runtime --test chain_golden

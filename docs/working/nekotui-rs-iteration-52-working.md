@@ -22,7 +22,7 @@ Pinned engines (verified this session):
 `target/nekotui-tools/bin/{sing-box,xray,usque}` — sing-box **1.14.3**, Xray **26.3.27**,
 usque **4.2.1**.
 Production catalogue (read-only): `~/Library/Application Support/NekoTUI/catalog-v1.sqlite3`.
-usque sources: `/Users/user/Dev/usque` @ `6aa03fc` (== tag `v4.2.1`).
+usque sources: `~/Dev/usque` @ `6aa03fc` (== tag `v4.2.1`).
 
 ---
 
@@ -111,7 +111,7 @@ Same key under ALPN `h2`, `h3`, none; same key with and without a client certifi
 **A freshly registered account behaves identically.** A new device was registered through the
 maintainer's own local proxy (`127.0.0.1:2080`) — `POST /v0a4471/reg` then
 `PATCH /v0a4471/reg/<id>` with `key_type=secp256r1`, `tunnel_type=masque`, exactly as `usque` does
-(`/Users/user/Dev/usque/cmd/register.go:70-103`) — and `usque` with that account fails the same way.
+(`~/Dev/usque/cmd/register.go:70-103`) — and `usque` with that account fails the same way.
 So the account is not the variable.
 
 **What actually happens, with a clean environment:**
@@ -128,7 +128,7 @@ the maintainer's own hypothesis ("если распознаваемый извн
 network.** Recorded, and the item moves on.
 
 **F-1a — a real defect found on the way, and fixed.** `usque`'s HTTP/2 client is built with
-`http.ProxyFromEnvironment` (`/Users/user/Dev/usque/api/masque.go:235`), and the product spawned the
+`http.ProxyFromEnvironment` (`~/Dev/usque/api/masque.go:235`), and the product spawned the
 sidecar with `Command::new(binary)` and **no environment hygiene**
 (`crates/neko-runtime/src/warp/engine.rs:256-269`). In this session's shell
 `HTTPS_PROXY=http://127.0.0.1:60095` is set, and that is **exactly** what produced the misleading
@@ -521,7 +521,7 @@ Run at the end of the iteration, in this order (project convention):
 
 ```sh
 export PATH="/opt/homebrew/bin:$PATH"
-cd /Users/user/Dev/nekoray_tui4_rust
+cd ~/Dev/nekoray_tui4_rust
 cargo fmt --all -- --check
 cargo check --workspace --all-targets --locked
 cargo check --workspace --all-targets --all-features --locked

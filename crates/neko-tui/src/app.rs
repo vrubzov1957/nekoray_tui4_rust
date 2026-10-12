@@ -7472,7 +7472,7 @@ mod share_gesture_tests {
         state.modal = Some(ModalState::Share(ShareState {
             addresses: vec![neko_platform::net::LanInterface {
                 name: "en0".to_owned(),
-                address: "192.168.3.202".parse().expect("a literal address"),
+                address: "192.168.3.2".parse().expect("a literal address"),
                 prefix_len: 24,
             }],
             ..ShareState::default()

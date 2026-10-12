@@ -393,8 +393,8 @@ Disabling LAN sharing for PRIMARY…
 ```
 Share this address with devices on your local network:
 
-  socks5://192.168.3.202:2080
-  interface: en0 (192.168.3.202)   address 1 of 2  (Tab: next)
+  socks5://192.168.3.2:2080
+  interface: en0 (192.168.3.2)   address 1 of 2  (Tab: next)
 
 [ QR code ]
 
@@ -436,7 +436,7 @@ How to use this address
 
 Сообщения после действий:
 ```
-address copied: socks5://192.168.3.202:2080
+address copied: socks5://192.168.3.2:2080
 clipboard unavailable: select the address above manually
 LAN sharing enabled for PRIMARY
 LAN sharing disabled for PRIMARY
@@ -501,7 +501,7 @@ LAN sharing disabled for PRIMARY
 
 | Функция или поведение | Тест |
 | --- | --- |
-| `share_uri(ip, port)` | `socks5://192.168.3.202:2080`; порт 2081; IPv6 не принимается |
+| `share_uri(ip, port)` | `socks5://192.168.3.2:2080`; порт 2081; IPv6 не принимается |
 | `resolve_lan` | см. §3.4 (четыре случая) |
 | `lan_candidates` | ранжирование как в `choose_lan`; туннель не попадает в список |
 | `set_lan` | идемпотентность; восстановление после failed apply; стейл-намерение сбрасывается; параллельные move (V12) |

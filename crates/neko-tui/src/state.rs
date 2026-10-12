@@ -4676,14 +4676,14 @@ mod share_stage_tests {
             selected: Some(id),
             addresses: vec![neko_platform::net::LanInterface {
                 name: "en0".to_owned(),
-                address: "192.168.3.202".parse().expect("a literal address"),
+                address: "192.168.3.2".parse().expect("a literal address"),
                 prefix_len: 24,
             }],
             ..ShareState::default()
         };
         assert_eq!(
             state.share_uri_for(&share).as_deref(),
-            Some("socks5://192.168.3.202:2081"),
+            Some("socks5://192.168.3.2:2081"),
             "the wildcard `applied` binds on must never reach the URI"
         );
     }
@@ -4703,7 +4703,7 @@ mod share_stage_tests {
         let with_address = ShareState {
             addresses: vec![neko_platform::net::LanInterface {
                 name: "en0".to_owned(),
-                address: "192.168.3.202".parse().expect("a literal address"),
+                address: "192.168.3.2".parse().expect("a literal address"),
                 prefix_len: 24,
             }],
             ..ShareState::default()

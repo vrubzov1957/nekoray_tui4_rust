@@ -23,7 +23,7 @@
 
 set -uo pipefail
 
-REPO="/Users/user/Dev/nekoray_tui4_rust"
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="$REPO/dist/darwin-arm64/bin"
 SING_BOX="$BIN/sing-box"
 
@@ -201,9 +201,9 @@ probe_plain() {
 
 write_tun_config() {
   local path="$1" api_port="$2" extra_exclude="$3"
-  "$PY" - "$path" "$api_port" "$PRIMARY_PORT" "$extra_exclude" <<'PYEOF'
+  "$PY" - "$path" "$api_port" "$PRIMARY_PORT" "$extra_exclude" "$BIN" <<'PYEOF'
 import json, sys
-path, api_port, primary_port, extra = sys.argv[1:5]
+path, api_port, primary_port, extra, bin_dir = sys.argv[1:6]
 base_exclude = [
     "10.0.0.0/8", "172.16.0.0/15", "172.18.0.0/16",
     "172.19.0.4/30", "172.19.0.8/29", "172.19.0.16/28", "172.19.0.32/27",
@@ -251,9 +251,9 @@ cfg = {
         "rules": [
             {"inbound": ["tun-in"], "network": "icmp", "outbound": "direct"},
             {"inbound": ["tun-in"], "process_path": [
-                "/Users/user/Dev/nekoray_tui4_rust/dist/darwin-arm64/bin/sing-box",
-                "/Users/user/Dev/nekoray_tui4_rust/dist/darwin-arm64/bin/xray",
-                "/Users/user/Dev/nekoray_tui4_rust/dist/darwin-arm64/bin/usque",
+                f"{bin_dir}/sing-box",
+                f"{bin_dir}/xray",
+                f"{bin_dir}/usque",
             ], "outbound": "direct"},
             {"inbound": ["tun-in"], "action": "sniff", "timeout": "1s"},
             {"inbound": ["tun-in"], "protocol": "dns", "action": "hijack-dns"},

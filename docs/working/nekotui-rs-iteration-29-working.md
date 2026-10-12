@@ -21,8 +21,8 @@
    и правка если что-то не так, и документация по zapret2 замерам и отличия от zapret если реальные
    отличия есть и особенности работы с тем или иным».
 
-Исходники, указанные maintainer-ом: `/Users/user/Dev/zapret2` (сам zapret2, есть `docs/manual.en.md`
-на 5688 строк) и `/Users/user/Dev/netzapret` (проект, где движок zapret2 должен использоваться).
+Исходники, указанные maintainer-ом: `~/Dev/zapret2` (сам zapret2, есть `docs/manual.en.md`
+на 5688 строк) и `~/Dev/netzapret` (проект, где движок zapret2 должен использоваться).
 
 ---
 
@@ -213,7 +213,7 @@ E: p4+p5+p7 = multidisorder:pos=1,host+2,sld+2,sld+5,sniext+1,sniext+2,endhost-2
 
 ### 3.4 Подтверждение из netzapret (независимое, из исходников)
 
-Maintainer указал на `/Users/user/Dev/netzapret` как на проект, где движок zapret2 должен использоваться.
+Maintainer указал на `~/Dev/netzapret` как на проект, где движок zapret2 должен использоваться.
 Там это подтверждено **текстом, а не нашим замером** — `src/NetZapret.Zapret/RecipeCatalog.cs`:
 
 | Рецепт | Шаги | Примечание (как в коде) |

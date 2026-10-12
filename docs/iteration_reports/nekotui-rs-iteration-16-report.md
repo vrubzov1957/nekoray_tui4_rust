@@ -42,14 +42,14 @@ change.
      that marker should only mean "our **transport** channel is connected, not a test one" — use
      different SOCKS ports for tests if needed — and passing rows are painted green, which is the same
      defect seen from the colour side; debug the state model properly;
-  5. the test's accuracy is broken — the user has a SOCKS5 proxy at `192.168.3.60:1080` (a Windows box
+  5. the test's accuracy is broken — the user has a SOCKS5 proxy at `192.168.3.6:1080` (a Windows box
      running `alt9`) where `YouTube` works, and the tester says `alt9` does not work (`d+g+c` reports
      `6/9`); re-check the reference, work with our container router;
   6. zapret mode/extension sometimes turns itself off and the virtual group disappears, and the user
      does not know why — it must never turn itself off;
   7. study the Flowseal tester and our tester's architecture, work through them comprehensively and fix
      the tester properly. Followed by two clarifications: the Flowseal clone is at
-     `/Users/user/Dev/zapret-discord-youtube`; and the strategy currently being tested must render as a
+     `~/Dev/zapret-discord-youtube`; and the strategy currently being tested must render as a
      yellow `testing…` in the results, visually analogous to how VPN servers look while they are being
      tested.
 - `docs/adr/ADR-0041`, `ADR-0044` — the placement that invalidated the exclusion's premise: `nfqws`
@@ -70,7 +70,7 @@ change.
 - `ADR-0002` — `groups.sort_order` is the order `[`/`]` walks; the baseline the sort view extends.
 - **The reference tester**, read as the specification it is: `Flowseal/zapret-discord-youtube`'s
   `utils/test zapret.ps1` + `utils/targets.txt`, local clone at
-  `/Users/user/Dev/zapret-discord-youtube`. Side-by-side analysis in
+  `~/Dev/zapret-discord-youtube`. Side-by-side analysis in
   `docs/architecture/zapret-tester-ctl-ref.md`.
 
 ## 2. What was done
@@ -237,7 +237,7 @@ deleting or reloading a group — six sites) now convert through `group_manager_
 
 ### 2.8 The probe was measuring `rustls`, not the strategy
 
-**The report.** A Windows box at `192.168.3.60:1080` running `general-alt9` served `YouTube` — slowly,
+**The report.** A Windows box at `192.168.3.6:1080` running `general-alt9` served `YouTube` — slowly,
 and `alt11` was faster, but it worked — while the tester called `alt9` broken: `6/9`, with `d+g+c` as
 the services that answered in full. Two observations of the same exit disagreed, so the question was
 never "is the verdict wrong" but **"which of the two probes is measuring the strategy"**.
@@ -539,7 +539,7 @@ Part B — items 7–10 need a container runtime and a live network; 11–12 nee
 7. **The accuracy claim, on the user's own reference.** Run `l` (or `nekotui zapret test <strategy>`)
    for `general-alt9` through the exit and compare with the same nine endpoints issued by `curl`
    through the same exit. They must agree. This is the check ADR-0050 rests on and it is not in the
-   suite; it was performed manually, through both the Windows box at `192.168.3.60:1080` and our own
+   suite; it was performed manually, through both the Windows box at `192.168.3.6:1080` and our own
    exit on `127.0.0.1:2081`, and the numbers are in ADR-0050 §Consequences.
 8. **The tier survives a sweep.** Arm the tier (`z`), note the header and the virtual group, then press
    `l` and let the sweep finish. The tier must still be on, the virtual group must still be in the

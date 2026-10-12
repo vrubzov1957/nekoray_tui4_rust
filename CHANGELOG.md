@@ -1983,7 +1983,7 @@
 
 - **Inventoried the unpacked ZapretGUI installer and answered whether to add its strategies.** The
   maintainer downloaded and installed `Zapret2Setup_21_1_1_7.exe`; its tree is at
-  `/Users/user/Dev/zapretgui/exe_Zapret/Stable/`. The containing checkout is the ZapretGUI **source**
+  `~/Dev/zapretgui/exe_Zapret/Stable/`. The containing checkout is the ZapretGUI **source**
   repository (`git.zapret.moe/zapretdiscordyoutube/zapretgui`, `4ee81652`), **MIT © 2025-2026
   censorliber** — so vendoring is permitted. Nothing from the tree was executed; only read.
 

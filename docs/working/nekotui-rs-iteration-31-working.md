@@ -23,7 +23,7 @@
 самодостаточный.
 
 **Maintainer скачал и распаковал установщик.** `Zapret2Setup_21_1_1_7.exe`, развёрнут в
-`/Users/user/Dev/zapretgui/exe_Zapret/Stable/`. Это не отменяет пивот итерации 26, но **снимает
+`~/Dev/zapretgui/exe_Zapret/Stable/`. Это не отменяет пивот итерации 26, но **снимает
 вопрос «а что если»**: то, что было недостижимо, теперь можно измерить, а не оценивать по описанию.
 Именно это и сделано ниже.
 
@@ -33,11 +33,11 @@
 
 | Источник | Путь | Лицензия | Что даёт |
 |---|---|---|---|
-| **ZapretGUI** (репозиторий) | `/Users/user/Dev/zapretgui` @ `4ee81652`, `git.zapret.moe/zapretdiscordyoutube/zapretgui` | MIT © 2025-2026 censorliber | `src/presets/builtin/winws2/` — **129** пресетов z2; `src/presets/builtin/winws1/` — **171** пресет z1; `src/system/strategy_catalogs/{winws1,winws2}` — 766 блоков «приёмов» |
-| **ZapretGUI** (установщик) | `/Users/user/Dev/zapretgui/exe_Zapret/Stable` | то же | `presets/winws2_builtin/` — **107** z2; `presets/winws1_builtin/` — **149** z1; **417** списков (2,7 МБ), **92** блоба, **21** lua-модуль, `exe/Monkey64.sys` (WinDivert) |
-| **netzapret** | `/Users/user/Dev/netzapret` @ `5ce5d49`, `github.com/RixyPow/netzapret` | MIT © 2026 RixyPow | `presets/` — **17** пресетов z2; `config/lists/` — 109 списков |
-| **zapret-gui** (avatarDD) | `/Users/user/Dev/zapret-gui` @ `2624f0f`, `github.com/avatarDD/zapret-gui` | MIT © 2026 avatarDD | `catalogs/` — 751 id «приёмов»; `import/` — 26 lua, 89 списков, 90 блобов |
-| **tachyon** | `/Users/user/Dev/tachyon`-чекаут | **GPL-2.0** | `dpi-presets.json` — 19 записей z2; документация (уже скопирована в `docs/reference/tachyon/`) |
+| **ZapretGUI** (репозиторий) | `~/Dev/zapretgui` @ `4ee81652`, `git.zapret.moe/zapretdiscordyoutube/zapretgui` | MIT © 2025-2026 censorliber | `src/presets/builtin/winws2/` — **129** пресетов z2; `src/presets/builtin/winws1/` — **171** пресет z1; `src/system/strategy_catalogs/{winws1,winws2}` — 766 блоков «приёмов» |
+| **ZapretGUI** (установщик) | `~/Dev/zapretgui/exe_Zapret/Stable` | то же | `presets/winws2_builtin/` — **107** z2; `presets/winws1_builtin/` — **149** z1; **417** списков (2,7 МБ), **92** блоба, **21** lua-модуль, `exe/Monkey64.sys` (WinDivert) |
+| **netzapret** | `~/Dev/netzapret` @ `5ce5d49`, `github.com/RixyPow/netzapret` | MIT © 2026 RixyPow | `presets/` — **17** пресетов z2; `config/lists/` — 109 списков |
+| **zapret-gui** (avatarDD) | `~/Dev/zapret-gui` @ `2624f0f`, `github.com/avatarDD/zapret-gui` | MIT © 2026 avatarDD | `catalogs/` — 751 id «приёмов»; `import/` — 26 lua, 89 списков, 90 блобов |
+| **tachyon** | `~/Dev/tachyon`-чекаут | **GPL-2.0** | `dpi-presets.json` — 19 записей z2; документация (уже скопирована в `docs/reference/tachyon/`) |
 
 ---
 
@@ -265,5 +265,5 @@ zapret-ctr-setup`»). Новый поставщик z1 встраивается 
    **124** флага; корпус в 149 пресетов использует **50**, все приняты, 0 неизвестных. `--dup`,
    `--dup-cutoff`, `--dup-fooling`, `--dpi-desync-split-tls` и `--comment` там есть. Значит пробел G1
    был целиком в **нашем** парсере, а не в движке — что и сделало шаг 7 осмысленным.
-   (`/Users/user/Dev/zapret` — zapret1 @ `v72.13-1-gd437963`, на один коммит позже пина; все проверки
+   (`~/Dev/zapret` — zapret1 @ `v72.13-1-gd437963`, на один коммит позже пина; все проверки
    сделаны по тегу.)

@@ -137,7 +137,7 @@ MZ2 = после Z4, MZ3 = после Z5, MZ4 = после Z6.
 
 ## 4. Три локальных референса (что брать откуда)
 
-### 4.1 `/Users/user/Dev/zapret` — bol-van/zapret (исходники `nfqws`, `tpws`)
+### 4.1 `~/Dev/zapret` — bol-van/zapret (исходники `nfqws`, `tpws`)
 
 - remote: `https://github.com/bol-van/zapret.git`; локально HEAD `d437963`; теги до `v72.13`
   (последний релиз GitHub: **v72.13**, ассеты — только исходники `zapret-v72.13.{zip,tar.gz}` + `sha256sum.txt`).
@@ -147,7 +147,7 @@ MZ2 = после Z4, MZ3 = после Z5, MZ4 = после Z6.
 - `nfq/Makefile` также умеет `cygwin64` (сборка `winws`), `mac` (`dvtws`) — **не используется**, у нас Windows берётся готовым бинарём.
 - Здесь же первоисточник семантики флагов (`--dpi-desync*`) для `batconv` и `Technique`.
 
-### 4.2 `/Users/user/Dev/zapret-discord-youtube` — **Flowseal** (стратегии `.bat` + Windows-бинарии)
+### 4.2 `~/Dev/zapret-discord-youtube` — **Flowseal** (стратегии `.bat` + Windows-бинарии)
 
 - remote: `https://github.com/Flowseal/zapret-discord-youtube.git` (проверено — это основной репозиторий Flowseal);
   локально HEAD `865da4f` (2026-09-20 «Bump version»), `git describe` = **`1.10.3`**, т.е. клон совпадает с
@@ -168,7 +168,7 @@ MZ2 = после Z4, MZ3 = после Z5, MZ4 = после Z6.
   Переменные `%GameFilterTCP%`/`%LISTS%`/`%BIN%` и вызовы `service.bat` — **не** являются частью стратегии:
   конвертер должен читать только командную строку `winws.exe`.
 
-### 4.3 `/Users/user/Dev/zapret-for-mac` — naladwepo/zapret-for-mac (`zapretd`, целевой macOS-движок)
+### 4.3 `~/Dev/zapret-for-mac` — naladwepo/zapret-for-mac (`zapretd`, целевой macOS-движок)
 
 - remote: `https://github.com/naladwepo/zapret-for-mac.git`, клон на теге **`v0.2.0`** (HEAD `763790e`).
 - Релизы GitHub: `v0.2.0` → ассет **`zapret-for-mac_v0.2.0_darwin_arm64.tar.gz`** (проверено: содержит `zapretd`,

@@ -231,7 +231,7 @@ Full reasoning in `docs/adr/ADR-0093-a-service-is-whole-partly-or-absent.md`. In
 
 ```sh
 export PATH="/usr/local/bin:/opt/homebrew/bin:$PATH"   # docker is at /usr/local/bin/docker
-export DOCKER_HOST=unix:///Users/user/.colima/default/docker.sock
+export DOCKER_HOST=unix://~/.colima/default/docker.sock
 
 ./target/debug/nekotui zapret exit up '2:general ALT [flowseal]'   --port 2081
 ./target/debug/nekotui zapret exit up '1:general ALT12 [flowseal]' --port 2082

@@ -177,7 +177,7 @@
    попытки дают ~96 %.
 3. **`endpoint.v4` из ответа регистрации — не привилегированный адрес, а один draw из того же пула**,
    и он бывает плохим: `8.6.112.0` дал 1/5, тогда как девять других адресов пула — 9/10.
-   Эталонный генератор (`/Users/user/Dev/warp-config-generator-vercel/lib/endpoint-pool.ts`) именно
+   Эталонный генератор (`~/Dev/warp-config-generator-vercel/lib/endpoint-pool.ts`) именно
    поэтому **не доверяет `endpoint.v4`**, а тянет `prefix + floor(random()*256)` из своего списка.
 
 ### M3. `endpoint.ports` в ответе API — не константа **[И]**

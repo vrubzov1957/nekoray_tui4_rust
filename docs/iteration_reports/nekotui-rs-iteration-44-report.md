@@ -230,7 +230,7 @@ is deliberate and carries its reason: `RangeInclusive::contains` is not `const` 
 
 ```sh
 export PATH="/opt/homebrew/bin:$PATH"
-cd /Users/user/Dev/nekoray_tui4_rust
+cd ~/Dev/nekoray_tui4_rust
 
 # The chain gates. Needs the pinned engines; `just upstreams` fetches them into
 # dist/<platform>/bin/. `NEKOTUI_SING_BOX` / `NEKOTUI_XRAY` override the lookup.

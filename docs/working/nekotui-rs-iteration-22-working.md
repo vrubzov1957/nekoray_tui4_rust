@@ -101,7 +101,7 @@ exit=0
 ### 1.5 usque (WARP-движок) — releases/latest
 
 `Diniboy1123/usque` latest = **v4.2.1**. Ассеты по платформам (zip), плюс `checksums.txt`.
-Источник Go, лицензия — в `/Users/user/Dev/warp/LICENSE-MIT` (справочно; сам пин — W-1).
+Источник Go, лицензия — в `~/Dev/warp/LICENSE-MIT` (справочно; сам пин — W-1).
 Handbook §6.2 фиксирует раскладку `config.json`, но это **не проверено** (W-0).
 
 ---

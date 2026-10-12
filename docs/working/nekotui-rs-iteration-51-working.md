@@ -326,7 +326,7 @@ L6 TUN without authorization, L7 Caps Lock, L8 a 60-column terminal, L9 Windows)
 
 ```sh
 export PATH="/opt/homebrew/bin:$PATH"
-cd /Users/user/Dev/nekoray_tui4_rust
+cd ~/Dev/nekoray_tui4_rust
 
 # This iteration's own pieces, as the PRs land.
 cargo test -p neko-domain --lib

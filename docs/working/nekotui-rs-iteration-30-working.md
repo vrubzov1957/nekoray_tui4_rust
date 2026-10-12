@@ -22,7 +22,7 @@
    не так» — делать в этой итерации.
 3. **Недостающие стратегии.** «если каких-то стратегий нет, которые доступны из каналов
    вендоринга (например universal — мы почему-то не видели в нашем проекте, хотя в
-   `/Users/user/Dev/zapret-strategies/ есть`) — то можно добавить; но только если это не
+   `~/Dev/zapret-strategies/ есть`) — то можно добавить; но только если это не
    дубликаты flowseal-стратегий, а отдельные самостоятельные — тогда и канал вендоринга подключить
    (качивание в наш репо), и канал установки в контейнер (`just zapret-ctr-setup` устройства)».
 
@@ -76,7 +76,7 @@
 
 ### 1.3 universal и гейты (счёт по данным)
 
-Источник: `/Users/user/Dev/zapret-strategies` (manifest `zapret-strategies.vendoring-manifest/1`):
+Источник: `~/Dev/zapret-strategies` (manifest `zapret-strategies.vendoring-manifest/1`):
 `05-netzapret-presets/` — netzapret Universal V5…V11, Default v1–v5 (game filter),
 `ALL TCP & UDP multisplit_stun`; `02-zapretgui-presets/winws2/Universal V5.txt` — тот же family
 в zapretgui; `07-zapret2-youtube-discord/` — наш текущий pin (presets + bin + lists + **собственные
@@ -143,7 +143,7 @@ lua**: `custom_funcs.lua`, `custom_diag.lua`, `zapret-multishake.lua`, `fakemult
   добавить только пресеты, проходящие действующие гейты (сейчас — ни одного). Замер CPU и прогоны
   с широким окном — перед решением.
 * **H-channels.** «Канал вендоринга» = скрипт/xtask, переносящий стратегии из пиненного
-  `/Users/user/Dev/zapret-strategies` (сверка по `manifest.json`/`checksums.sha256`) в `fixtures/`;
+  `~/Dev/zapret-strategies` (сверка по `manifest.json`/`checksums.sha256`) в `fixtures/`;
   «канал установки» = существующие `just zapret-ctr-setup` (= `import` + `pack-install` + status) —
   для z2-пака уже готов, для z1 — `import`; новых just-рецептов, возможно, не требуется, только
   документирование + (если добавляем universal) расширение пака.
@@ -237,7 +237,7 @@ ADR-0086 сделал имя **неоднозначным между движк�
 
 ### 5.1 Свип: 19 патченных z2 + 3 z1, тестер продукта, один выход за раз
 
-Скрипт `/Users/user/i30-sweep/sweep.sh`, логи `/Users/user/i30-sweep/logs/`, команда на строку:
+Скрипт `~/i30-sweep/sweep.sh`, логи `~/i30-sweep/logs/`, команда на строку:
 
 ```
 NEKOTUI_CTR_HOME=dev sh scripts/zapret-ctr.sh nekotui zapret test '<selector>' --refresh
@@ -303,11 +303,11 @@ NEKOTUI_CTR_HOME=dev sh scripts/zapret-ctr.sh nekotui zapret test '<selector>' -
 (например `3/9` против `4/9`) находится в пределах шума: тестер делает до двух попыток на эндпоинт
 с бюджетом 5 с. **Разница z1↔z2 (9/9 против 3–6/9, и `www.youtube.com` 4/4 против 0/19) шумом быть
 не может** — она воспроизводится на всех 19 z2-пресетах и подтверждена чередующимся A/B
-(`/Users/user/i30-ab/confirm.sh`, §5.4).
+(`~/i30-ab/confirm.sh`, §5.4).
 
 ### 5.4 Чередующийся A/B (сеть не могла «дрейфовать» между движками)
 
-`/Users/user/i30-ab/confirm.sh` — четыре прогона в одной сессии, порядок `z2 → z1 → z2 → z1`:
+`~/i30-ab/confirm.sh` — четыре прогона в одной сессии, порядок `z2 → z1 → z2 → z1`:
 
 | Прогон | Стратегия | Результат |
 |---|---|---:|
@@ -319,7 +319,7 @@ NEKOTUI_CTR_HOME=dev sh scripts/zapret-ctr.sh nekotui zapret test '<selector>' -
 (z2 `general ALT9` не существует — в паке нет пресета с таким upstream-именем; третий прогон в
 скрипте оставлен как проверка того, что селектор действительно отказывает.)
 
-### 5.5 Замер G4: что стоит «поднять лимит» (`/Users/user/i30-g4/g4.sh`)
+### 5.5 Замер G4: что стоит «поднять лимит» (`~/i30-g4/g4.sh`)
 
 Один выход z1 `general ALT9`, один контейнер. Сначала проба семи адресов через его SOCKS,
 затем **внутри контейнера** правило захвата переписывается с `tcp dport { 12, 80, 443, 2053, 2083,
@@ -477,7 +477,7 @@ zapret2 не разблокировал ютуб (до итерации 30 хо�
 Google и Cloudflare. Десинк там и режет незаблокированный сайт: это подпись каждой строки `PATCHED`
 выше (`cloudflare-web` срезан, `google-web` — 200).
 
-`/Users/user/Dev/netzapret` — референс, из которого и мы, и netzapret взяли рецепт, — **так не делает
+`~/Dev/netzapret` — референс, из которого и мы, и netzapret взяли рецепт, — **так не делает
 никогда.** В его `presets/Universal V11 Lite.txt` 70 секций, рецепт **на сервис**, и **нет широкого
 TCP catch-all с десинком вообще**; Cloudflare TCP — `pass`. Строка
 `multidisorder:pos=1,host+2,sld+2,sld+5,sniext+1,sniext+2,endhost-2:seqovl=1` встречается там **24 раза,
@@ -780,7 +780,7 @@ netzapret, и «приёмы» zapret-gui никем в нашем контей�
 ### 9.4 Установщик ZapretGUI развёрнут: опись и ответ «стоит ли добавлять стратегии»
 
 Maintainer скачал `Zapret2Setup_21_1_1_7.exe`, установил, содержимое лежит в
-`/Users/user/Dev/zapretgui/exe_Zapret/Stable/`. Сам `/Users/user/Dev/zapretgui` — это **исходник**
+`~/Dev/zapretgui/exe_Zapret/Stable/`. Сам `~/Dev/zapretgui` — это **исходник**
 ZapretGUI (`git.zapret.moe/zapretdiscordyoutube/zapretgui` @ `4ee81652`), лицензия
 **MIT © 2025-2026 censorliber** (`docs/LICENSE`) — то есть вендорить разрешено.
 Я ничего из этого дерева **не запускал** — только читал файлы.
@@ -893,7 +893,7 @@ argv отсутствуют — и **должны** отсутствовать, 
 1. **Все вызовы десинка покрыты.** Во всех 19 пресетах `--lua-desync=` встречается 249 раз и использует
    ровно семь функций: `fake` (157), `multisplit` (47), `fakedsplit` (13), `hostfakesplit` (10),
    `syndata` (9), `multidisorder` (7), `multidisorder_legacy` (6). **Каждая** определена в
-   `zapret-antidpi.lua` (проверено `grep` по `/Users/user/Dev/zapret2/lua/`, то есть по bol-van
+   `zapret-antidpi.lua` (проверено `grep` по `~/Dev/zapret2/lua/`, то есть по bol-van
    upstream, а не по форку). В argv ровно те же 249 вызовов — 1:1.
 2. **`zapret-auto.lua` не нужен:** он обслуживает `--hostlist-auto`, а этой опции нет **ни в одном** из
    19 пресетов (0 вхождений).
@@ -903,7 +903,7 @@ argv отсутствуют — и **должны** отсутствовать, 
 
 ### 10.3 `--wf-*` — опции Windows-only, их отсутствие и есть правильная трансляция
 
-В `/Users/user/Dev/zapret2/nfq2/nfqws.c` **все** `--wf-*` (включая `--wf-tcp-out`, `--wf-udp-out`,
+В `~/Dev/zapret2/nfq2/nfqws.c` **все** `--wf-*` (включая `--wf-tcp-out`, `--wf-udp-out`,
 `--wf-raw-part`) объявлены внутри `#ifdef __CYGWIN__`. В Linux-`nfqws2` их передать нельзя — это была бы
 фатальная ошибка разбора. Захват на Linux делает nftables-очередь, и наш `rule.nft` воспроизводит
 порты upstream-а **точно**:

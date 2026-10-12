@@ -34,7 +34,7 @@ Measured on the machine in question:
 | the host, an ordinary request | `95.164.91.98` (the tunnel's exit) |
 | the host, bound to the physical `en0` | `178.234.254.192` |
 | the UDP-connect trick | `172.19.0.1` (`utun4`) |
-| the answer the `m` window needs | `192.168.3.202` (`en0`) |
+| the answer the `m` window needs | `192.168.3.2` (`en0`) |
 
 The address the trick returned is *real* and it is dialable from this machine. It is simply not
 reachable from anywhere else on the LAN, which is the only property the window is asking about.
@@ -104,7 +104,7 @@ machine: the regression that produced this record — a tunnel and a container r
 
 ## Decision 4 — the window prints the interface, not only the address
 
-`This machine on the LAN: 192.168.3.202 (en0)`. An address alone is not auditable: the same address on
+`This machine on the LAN: 192.168.3.2 (en0)`. An address alone is not auditable: the same address on
 a bridge would be a virtual machine's network, and a user who suspects the answer has no way to check
 it. The name is what makes the answer checkable against `ifconfig`, which is the only thing that turns
 "trust the window" into "verify the window".

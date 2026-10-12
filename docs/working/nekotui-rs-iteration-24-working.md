@@ -40,15 +40,15 @@
 То есть дело не в «двух-трёх недостающих файлах», а в том, что **ни один** пресет не собирается.
 
 Проверено, где именно их нет:
-* `/Users/user/Dev/zapretgui-main` — это **исходники приложения**: `src/lists/` содержит 7 `.py`
+* `~/Dev/zapretgui-main` — это **исходники приложения**: `src/lists/` содержит 7 `.py`
   (Python-модули менеджера списков), а не `.txt`; каталога `bin/` нет вообще; `find` по `*.bin`
   даёт 0 совпадений.
-* `/Users/user/Dev/zapret-discord-youtube` — `lists/` (6 файлов: `ipset-all.txt`,
+* `~/Dev/zapret-discord-youtube` — `lists/` (6 файлов: `ipset-all.txt`,
   `ipset-exclude.txt`, `list-exclude.txt`, `list-general.txt`, `list-google.txt`) и `bin/`
   (21 файл) есть, но **имена не совпадают** с требуемыми (`ipset-ru.txt` там нет, есть
   `ipset-all.txt`; `list-general.txt` вместо `youtube.txt`/`discord.txt`). Это другой вендор
   Flowseal со своим набором имён, а не тот, на который ссылаются пресеты ZapretGUI.
-* `/Users/user/Dev/zapret2` — `files/fake/` содержит 47 `.bin`, но состав другой
+* `~/Dev/zapret2` — `files/fake/` содержит 47 `.bin`, но состав другой
   (`tls_clienthello_google_com_tlsrec.bin` и т. п.); из 49 недостающих блобов пресетов там
   закрывается меньшинство.
 

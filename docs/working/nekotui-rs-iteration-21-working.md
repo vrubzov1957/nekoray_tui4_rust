@@ -15,7 +15,7 @@
 - **`docker` — ЕСТЬ и работает** (`docker info` → ok). Это меняет план прошлой итерации.
   `colima` есть. Сеть — есть (`curl https://api.github.com` → 200).
 - Docker Desktop **не делится `/tmp`/`/private/tmp`**. Монтировать надо каталог под
-  `/Users/user/...` (проверено: mount `target/z2pin` работает, `/tmp/...` — нет).
+  `~/...` (проверено: mount `target/z2pin` работает, `/tmp/...` — нет).
 - BSD `grep` не умеет `\|` — только `rg`/Grep-инструмент.
 
 ---
@@ -27,7 +27,7 @@
 `docs/architecture/nekors-zapret2-implementation-foundation-handbook-v1.md`.
 Текущий роутинг/zapret работает на macOS (Colima) и Windows — проверено; **ничего не ломать**.
 Доп-проекты (роли: reference): `zapretgui-main`, `netzapret`, `zapret2`, `zapret-discord-youtube`
-(локально в `/Users/user/Dev/*`, плюс ссылки в задании).
+(локально в `~/Dev/*`, плюс ссылки в задании).
 
 **Юрисдикция итерации (handbook):** задание = желаемое изменение; репозиторий = baseline;
 handbook + ADR-0001…0075 = архитектурная конституция; `zapretgui-main`/`zapret2`/research = reference.

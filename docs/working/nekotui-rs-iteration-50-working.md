@@ -252,7 +252,7 @@ candidates, in the order they should be eliminated:
    `finalmask` decoy interferes is a real question and `S3`'s live half was never run.
 
 **Also surveyed here:** which protocols still need "encapsulation" work with the sing-box and Xray
-sources available at `/Users/user/Dev/sing-box` and `/Users/user/Dev/Xray-core`. The answer is
+sources available at `~/Dev/sing-box` and `~/Dev/Xray-core`. The answer is
 recorded as a list with the reason for each, not as code.
 
 ---
@@ -322,7 +322,7 @@ recorded as a list with the reason for each, not as code.
 
 ```sh
 export PATH="/opt/homebrew/bin:$PATH"
-cd /Users/user/Dev/nekoray_tui4_rust
+cd ~/Dev/nekoray_tui4_rust
 
 # This iteration's own pieces.
 cargo test -p neko-domain --lib
@@ -478,4 +478,3 @@ in this iteration is outstanding, and no item was left partially applied.
      rejected** — clamping is what every other pager here does.
   Gates after: `fmt` clean, `check --all-features` warning-free, workspace **1300/6/6**, `neko-tui --lib`
   **227**, `verify-static.py` **194/0 + 1 warn**, clippy **0 on added lines**.
-

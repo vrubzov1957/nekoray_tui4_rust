@@ -168,7 +168,7 @@ schema number, the domain layer's purity, both gates still closed). `194 → 203
 
 ```sh
 export PATH="/opt/homebrew/bin:$PATH"
-cd /Users/user/Dev/nekoray_tui4_rust
+cd ~/Dev/nekoray_tui4_rust
 
 # The feature's own pieces, cheapest first.
 cargo test -p neko-domain --lib layer

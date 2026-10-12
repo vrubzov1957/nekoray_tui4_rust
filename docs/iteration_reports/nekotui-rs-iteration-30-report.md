@@ -128,7 +128,7 @@ empty.
 
 Method: the product's own tester (`nekotui zapret test <selector> --refresh`), one strategy per run, one
 exit at a time, 9 MVP endpoints, on the working Colima container. 19 zapret2 presets and 3 zapret1
-references. Scripts `/Users/user/i30-sweep/sweep.sh` and `/Users/user/i30-ab/confirm.sh`.
+references. Scripts `~/i30-sweep/sweep.sh` and `~/i30-ab/confirm.sh`.
 
 | | zapret1 (3 strategies) | zapret2 (19 presets) |
 |---|---|---|
@@ -193,7 +193,7 @@ negative filter therefore matches everything nothing earlier claimed — includi
 Cloudflare. Adding a desync there is what cuts a site that was never blocked, and it is the exact signature
 in every `PATCHED` row above: `cloudflare-web` cut, `google-web` still 200.
 
-`/Users/user/Dev/netzapret` — the reference both our patch and the netzapret project drew the recipe from —
+`~/Dev/netzapret` — the reference both our patch and the netzapret project drew the recipe from —
 **never does this.** Its `presets/Universal V11 Lite.txt` has 70 sections, a recipe per service, and **no
 wide TCP catch-all carrying a desync at all**; Cloudflare TCP is `pass`. The recipe
 `multidisorder:pos=1,host+2,sld+2,sld+5,sniext+1,sniext+2,endhost-2:seqovl=1` is used there **24 times, every
@@ -242,7 +242,7 @@ through:
 same six modules. The 249 `--lua-desync=` calls in the corpus use exactly seven functions — `fake`
 (157), `multisplit` (47), `fakedsplit` (13), `hostfakesplit` (10), `syndata` (9), `multidisorder` (7),
 `multidisorder_legacy` (6) — and **every one of them is defined in `zapret-antidpi.lua`**, which we
-load (checked by `grep` over `/Users/user/Dev/zapret2/lua/`, i.e. bol-van's own tree). `zapret-auto.lua`
+load (checked by `grep` over `~/Dev/zapret2/lua/`, i.e. bol-van's own tree). `zapret-auto.lua`
 serves `--hostlist-auto`, which appears in **none** of the 19 presets. And `custom_funcs.lua`,
 `custom_diag.lua`, `zapret-multishake.lua` **do not exist in bol-van/zapret2 at all** — they are
 Flowseal-fork modules from the Windows build, so their absence is a difference between two
@@ -327,7 +327,7 @@ pack.
 
 ### 2.5 A measurement that corrected a load-bearing claim
 
-The maintainer asked to «*замерить, поднять лимит*». Measured directly (`/Users/user/i30-g4/g4.sh`): one
+The maintainer asked to «*замерить, поднять лимит*». Measured directly (`~/i30-g4/g4.sh`): one
 zapret1 exit, one container, probe seven endpoints, then rewrite the capture rule **inside the container**
 from the corpus window to `tcp dport { 80, 443-65535 }` — the window the netzapret presets declare — and
 probe again. **Nothing changed: all seven endpoints answered identically.**

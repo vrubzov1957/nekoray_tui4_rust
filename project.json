@@ -51,7 +51,7 @@
     },
     "environmentNotes": [
       "cargo/rustc are not on the default PATH; run `export PATH=\"/opt/homebrew/bin:$PATH\"` first.",
-      "Python 3.13 with tomllib lives at /Users/user/.workbuddy-ai/binaries/python/versions/3.13.12/bin/python3."
+      "Python 3.13 with tomllib lives at ~/.workbuddy-ai/binaries/python/versions/3.13.12/bin/python3."
     ]
   },
   "activeSlice": {
@@ -108,9 +108,9 @@
       }
     ],
     "referenceCheckouts": [
-      "/Users/user/Dev/zapret — upstream zapret (nfq/desync.c is the authority for the knob -> op attachment table)",
-      "/Users/user/Dev/zapret-discord-youtube — the Flowseal .bat corpus source; its git history is the authority for which revision each published TOML came from (Z2 §4).",
-      "/Users/user/Dev/zapret-for-mac — naladwepo port at tag v0.2.0. cmd/batconv/convert.go (1309 lines) is the upstream converter: the reference for the knob -> op attachment table, the source of the golden TOML, and the thing Z1 diverges from on --skip and Z2 diverges from on the `!` fake. internal/strategy/{types.go,load.go} is the load-fatal TOML schema; internal/desync/registry.go is the op-name registry; docs/limits.md holds the capability matrix. Requires Go (1.27.1 is installed) to run the reference converter."
+      "~/Dev/zapret — upstream zapret (nfq/desync.c is the authority for the knob -> op attachment table)",
+      "~/Dev/zapret-discord-youtube — the Flowseal .bat corpus source; its git history is the authority for which revision each published TOML came from (Z2 §4).",
+      "~/Dev/zapret-for-mac — naladwepo port at tag v0.2.0. cmd/batconv/convert.go (1309 lines) is the upstream converter: the reference for the knob -> op attachment table, the source of the golden TOML, and the thing Z1 diverges from on --skip and Z2 diverges from on the `!` fake. internal/strategy/{types.go,load.go} is the load-fatal TOML schema; internal/desync/registry.go is the op-name registry; docs/limits.md holds the capability matrix. Requires Go (1.27.1 is installed) to run the reference converter."
     ],
     "nextRequiredArtifacts": [
       "docs/adr/ADR-0027-zapret-raw-tier-planes.md — required before Bootstrap Z3 (accepted)",
@@ -139,7 +139,7 @@
     "zapretImport": "just zapret-ctr-import   (converts fixtures/zapret/bat with --assets fixtures/zapret/assets into the container tier's catalog at target/ctr-home; a real Flowseal checkout: `sh scripts/zapret-ctr.sh import <dir>`)",
     "zapretPackaged": "just package && nekotui zapret import fixtures/zapret/bat --assets fixtures/zapret/assets --tag 1.10.3   (a staged bundle carries no raw-tier engine by design, ADR-0031: the engine lives in the container image `just zapret-ctr-build` produces). The `zapret-pkg-*` recipes are gone with the host-engine track",
     "zapretSlice": "cargo test -p neko-control --locked --test zapret_slice   (the end-to-end chain below the engine boundary)",
-    "staticCheck": "/Users/user/.workbuddy-ai/binaries/python/versions/3.13.12/bin/python3 scripts/verify-static.py",
+    "staticCheck": "~/.workbuddy-ai/binaries/python/versions/3.13.12/bin/python3 scripts/verify-static.py",
     "verifyFast": "just verify-fast",
     "verify": "just verify",
     "run": "just dev",

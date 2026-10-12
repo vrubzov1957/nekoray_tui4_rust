@@ -209,7 +209,7 @@ cargo deny check
 
 Тесты (`neko-domain`):
 
-- `share_uri(192.168.3.202, 2080) == "socks5://192.168.3.202:2080"`.
+- `share_uri(192.168.3.2, 2080) == "socks5://192.168.3.2:2080"`.
 - Порт 2081 и 65535 формируются без потери цифр.
 - IPv6-адрес не принимается: функция принимает `Ipv4Addr`, у неё нет IPv6-варианта.
 
@@ -230,7 +230,7 @@ cargo deny check
 | Вход | Ожидание |
 | --- | --- |
 | `Ok([utun4 172.19.0.1/1])`, hint `Some(172.19.0.1)` | `None` (C8) |
-| `Ok([en0 192.168.3.202/24, utun4 172.19.0.1/1])` | `en0` |
+| `Ok([en0 192.168.3.2/24, utun4 172.19.0.1/1])` | `en0` |
 | `Err(..)`, hint `Some(10.0.0.5)` | `LanInterface { name: "the default route", address: 10.0.0.5 }` |
 | `Err(..)`, hint `None` | `None` |
 | `Ok([])` | `None` |
@@ -746,8 +746,8 @@ Ready, адрес найден:
 ```
 Share this address with devices on your local network:
 
-  socks5://192.168.3.202:2080
-  interface: en0 (192.168.3.202)   address 1 of 2  (Tab: next)
+  socks5://192.168.3.2:2080
+  interface: en0 (192.168.3.2)   address 1 of 2  (Tab: next)
 
 [ QR code ]
 
@@ -784,7 +784,7 @@ How to use this address
 
 Сообщения после действий:
 ```
-address copied: socks5://192.168.3.202:2080
+address copied: socks5://192.168.3.2:2080
 clipboard unavailable: select the address above manually
 ```
 

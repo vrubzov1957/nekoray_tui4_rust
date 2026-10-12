@@ -81,7 +81,7 @@ The rule, as it is installed:
 
 ```text
 pass in quick on bridge100 route-to (en0 192.168.3.1) inet from 192.168.64.1/24 \
-    to !{ 192.168.64.1/24, 192.168.3.202/24 } no state
+    to !{ 192.168.64.1/24, 192.168.3.2/24 } no state
 ```
 
 Three details are load-bearing, and each was measured rather than reasoned about:

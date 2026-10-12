@@ -90,7 +90,7 @@ control timeout is 15 s.
 ## 3. Defect B — the tester does not test the way the reference tester does
 
 The reference is `Flowseal/zapret-discord-youtube` `utils/test zapret.ps1` + `utils/targets.txt`
-(checked out at `/Users/user/Dev/zapret-discord-youtube`). It has two suites; both drive **`curl`**.
+(checked out at `~/Dev/zapret-discord-youtube`). It has two suites; both drive **`curl`**.
 
 | | Flowseal "standard" | Flowseal "DPI checkers" | ours (`tester.rs`) |
 |---|---|---|---|
@@ -406,7 +406,7 @@ PY
 #   {"cmd":"start"}                                  -> the datapath comes up
 
 # the reference tester's semantics
-sed -n '106,120p;158,265p;687,760p' "/Users/user/Dev/zapret-discord-youtube/utils/test zapret.ps1"
+sed -n '106,120p;158,265p;687,760p' "~/Dev/zapret-discord-youtube/utils/test zapret.ps1"
 
 # direct vs proxied — the sandbox sets HTTPS_PROXY, which makes curl lie about the datapath
 env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy \

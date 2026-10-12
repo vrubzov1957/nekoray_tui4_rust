@@ -25,7 +25,7 @@ The maintainer's request:
 > понять в чем л дело, чт оименно как и почему блокируется и починить
 >
 > --- твоя задача — и усилить работу со стратегиями, лучше понимая и верно zapret1 и zapret2 включая, см
-> исъодники запрета самого — `/Users/user/Dev/zapret2` и `/Users/user/Dev/zapret` — и усилить тестер —
+> исъодники запрета самого — `~/Dev/zapret2` и `~/Dev/zapret` — и усилить тестер —
 > как минимум чтобы не падал а мог переходить к следующему чтобы не падал, а также может еще какие-то
 > баги или неоптимальности теста доступности сервисов»
 
@@ -607,4 +607,3 @@ after:  [app.nekotui.nekotuid.plist]    ← and comes back, correctly spelled
 4. **The `clippy` gate is now red at `HEAD` for a second reason.** §8 п.5 recorded ~60 findings under
    `rustc 1.98.1`; the toolchain move to `1.99.0` added more, on files this iteration never touched. Restoring
    the gate is now a toolchain-sized job rather than a small one, and it should be sized before it is started.
-

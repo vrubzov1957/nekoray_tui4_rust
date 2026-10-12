@@ -10,7 +10,7 @@ others on the same primary work.
 
 Constitution: `docs/architecture/nekotui-implementation-chain-handbook-v1.md` §15.2 (`R2`, the deferred
 scope), `docs/architecture/chain-spike-results-v1.md` (`S3`). Sources read: the pinned sing-box
-(`/Users/user/Dev/sing-box`) and Xray (`/Users/user/Dev/Xray-core`).
+(`~/Dev/sing-box`) and Xray (`~/Dev/Xray-core`).
 
 ---
 

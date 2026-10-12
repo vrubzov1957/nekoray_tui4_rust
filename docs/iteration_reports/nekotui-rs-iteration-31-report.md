@@ -44,7 +44,7 @@ digest recorded there, extraction date `2026-10-07`, with no invented git commit
 
 ## 2. What is now in the repository
 
-Source: `/Users/user/Dev/zapretgui/exe_Zapret/Stable/`.
+Source: `~/Dev/zapretgui/exe_Zapret/Stable/`.
 
 | Installer tree | Count/size measured | Destination | Purpose |
 |---|---:|---|---|
@@ -73,7 +73,7 @@ The installer-only Sberbank payloads are present:
 The copy command is:
 
 ```sh
-just zapret-vendor-copy source=/Users/user/Dev/zapretgui/exe_Zapret/Stable
+just zapret-vendor-copy source=~/Dev/zapretgui/exe_Zapret/Stable
 ```
 
 The script is `scripts/zapret-vendor-copy.py`. It skips Windows executables/tooling (`.exe`, `.dll`,
@@ -179,7 +179,7 @@ The `package` home must be passed through the product's platform resolver. A mis
 as `just zapret-ctr-import home=package` creates a literal `home=package` directory; that accidental
 workspace directory was removed. The verified production invocation is simply `just zapret-ctr-import`
 (or a positional home value supported by the recipe), and it reported the real platform path:
-`/Users/user/Library/Application Support/NekoTUI/catalog-v1.sqlite3`.
+`~/Library/Application Support/NekoTUI/catalog-v1.sqlite3`.
 
 ---
 
@@ -188,7 +188,7 @@ workspace directory was removed. The verified production invocation is simply `j
 Before deleting the old rows, a consistent online SQLite backup was written:
 
 ```text
-/Users/user/Library/Application Support/NekoTUI/
+~/Library/Application Support/NekoTUI/
 catalog-v1.sqlite3.backup-zapret-revendor-20261007-054846.gz
 ```
 

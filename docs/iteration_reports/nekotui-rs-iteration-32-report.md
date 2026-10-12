@@ -200,7 +200,7 @@ one cut. That is a verdict, and nine of the nineteen z2 rows legitimately have i
 
 ```sh
 export PATH="/usr/local/bin:$PATH"
-export DOCKER_HOST=unix:///Users/user/.colima/default/docker.sock
+export DOCKER_HOST=unix://~/.colima/default/docker.sock
 
 # 1. Is the apply path still what it was?
 python3 scripts/zapret-z2-fingerprint.py --out /tmp/z2-now.txt

@@ -225,7 +225,7 @@ What this means concretely:
 
 The user delegated this one ("выбери сам наиболее оптимальный вариант … корректируясь с иной
 архитектурной нашей, включая включение tun"). Decision, grounded in the upstream checkout
-(`/Users/user/Dev/zapret-for-mac`, v0.2.0) and in our own code:
+(`~/Dev/zapret-for-mac`, v0.2.0) and in our own code:
 
 - Upstream: root is **mandatory** for real interception (`main.go` `exitNotRoot`; "no unprivileged
   fallback on macOS: no divert socket, no NetworkExtension entitlement, no helper tool"),

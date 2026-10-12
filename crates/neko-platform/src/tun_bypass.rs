@@ -47,7 +47,7 @@
 //!
 //! ```text
 //! pass in quick on bridge100 route-to (en0 192.168.3.1) inet from 192.168.64.1/24 \
-//!     to !{ 192.168.64.1/24, 192.168.3.202/24, 172.19.0.1/30 } no state
+//!     to !{ 192.168.64.1/24, 192.168.3.2/24, 172.19.0.1/30 } no state
 //! ```
 //!
 //! Three details are load-bearing and each was measured:
@@ -236,7 +236,7 @@ mod tests {
             source: "192.168.64.1/24".to_owned(),
             egress: "en0".to_owned(),
             gateway: "192.168.3.1".parse().unwrap(),
-            keep_direct: vec!["192.168.64.1/24".to_owned(), "192.168.3.202/24".to_owned()],
+            keep_direct: vec!["192.168.64.1/24".to_owned(), "192.168.3.2/24".to_owned()],
         }
     }
 
@@ -250,7 +250,7 @@ mod tests {
         assert_eq!(
             rule().line(),
             "pass in quick on bridge100 route-to (en0 192.168.3.1) inet from 192.168.64.1/24 \
-             to !{ 192.168.64.1/24, 192.168.3.202/24 } no state"
+             to !{ 192.168.64.1/24, 192.168.3.2/24 } no state"
         );
     }
 

@@ -608,7 +608,7 @@ enable(selector)
 (асинхронные переходы), `ADR-0040` (`l`-свип), `ADR-0041` (направление), `zapret-open-work.md` §1/§3/§5.2,
 `zapret-bootstrap-z3.md` (Linux-путь, который переиспользуем).
 
-**Апстримы (в `/Users/user/Dev/`):**
+**Апстримы (в `~/Dev/`):**
 `bol-van/zapret` README (`--qnum`, `--dpi-desync*`, `--dpi-desync-fwmark`),
 `zapret-for-mac/docs/limits.md` (что вообще возможно на Darwin — полезно как **отрицательный** список),
 `zapret-discord-youtube` (корпус стратегий).

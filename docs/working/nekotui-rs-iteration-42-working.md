@@ -136,7 +136,7 @@
 
 ### 4.3 Изучение прогрева (Xray source + код)
 
-Что показывает исходник Xray (`/Users/user/Dev/Xray-core`):
+Что показывает исходник Xray (`~/Dev/Xray-core`):
 
 * **Handshake ленивый.** `proxy/wireguard/client.go` открывает TCP через userspace-netstack
   (`h.tnet.DialContext`), и рукопожатие WG запускается **первым пакетом**. Значит bind SOCKS-порта

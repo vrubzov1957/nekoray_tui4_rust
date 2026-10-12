@@ -1,6 +1,6 @@
 ## The reference
 
-`Flowseal/zapret-discord-youtube`, `utils/test zapret.ps1` + `utils/targets.txt` (local clone at `/Users/user/Dev/zapret-discord-youtube`). Our own record of it is `docs/architecture/zapret-open-work.md` §3 ("Defect B — the tester does not test the way the reference tester does"), which has the side-by-side table; §3.1 is the rustls divergence, now resolved by ADR-0050.
+`Flowseal/zapret-discord-youtube`, `utils/test zapret.ps1` + `utils/targets.txt` (local clone at `~/Dev/zapret-discord-youtube`). Our own record of it is `docs/architecture/zapret-open-work.md` §3 ("Defect B — the tester does not test the way the reference tester does"), which has the side-by-side table; §3.1 is the rustls divergence, now resolved by ADR-0050.
 
 > **Status: this document is the *analysis* that produced the fix, and both of its findings are closed.**
 > The "stable 2/9" below was real and was fixed by ADR-0046 — the probe now enters the exit's published

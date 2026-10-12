@@ -24,7 +24,7 @@
 //!
 //! The crate's `with_error_correction_level` picks the smallest version that fits, and it is *better*
 //! at that than the handbook assumed: it segments the payload, so the digits of an address go in
-//! **numeric** mode and `socks5://192.168.3.202:2080` fits version 2 (25 modules) rather than the
+//! **numeric** mode and `socks5://192.168.3.2:2080` fits version 2 (25 modules) rather than the
 //! version 3 the handbook's byte-mode arithmetic predicted. Letting it choose would make the code's
 //! size depend on how many digits the user's address happens to have, and the modal would then have to
 //! print "Terminal too small for the QR code (needs 37×19)" on a terminal where the 33×17 code it
@@ -172,12 +172,12 @@ mod tests {
 
     /// A realistic address encodes, and its matrix is the size the reserved geometry assumes.
     ///
-    /// `socks5://192.168.3.202:2080` is 27 bytes: past version 2's 26-byte ceiling at level M, so it
+    /// `socks5://192.168.3.2:2080` is 27 bytes: past version 2's 26-byte ceiling at level M, so it
     /// lands in version 3 and is 29 modules wide. This is the measurement `D-10` rests on, taken from
     /// the crate rather than from the standard's table.
     #[test]
     fn a_realistic_uri_encodes_at_version_three() {
-        let matrix = qr_matrix("socks5://192.168.3.202:2080").expect("a 27-byte URI encodes");
+        let matrix = qr_matrix("socks5://192.168.3.2:2080").expect("a 27-byte URI encodes");
         assert_eq!(matrix.len(), 29, "version 3 is 29 modules");
         assert!(matrix.iter().all(|row| row.len() == 29), "square");
         assert!(
@@ -196,7 +196,7 @@ mod tests {
     fn the_version_is_pinned_so_every_address_renders_the_same_size() {
         for uri in [
             "socks5://10.0.0.5:2080",
-            "socks5://192.168.3.202:2080",
+            "socks5://192.168.3.2:2080",
             "socks5://255.255.255.255:65535",
         ] {
             let matrix = qr_matrix(uri).unwrap_or_else(|| panic!("{uri} encodes"));
@@ -211,7 +211,7 @@ mod tests {
     /// reserves and would be dropped by its own check.
     #[test]
     fn the_render_is_half_as_tall_as_the_padded_code() {
-        let matrix = qr_matrix("socks5://192.168.3.202:2080").expect("encodes");
+        let matrix = qr_matrix("socks5://192.168.3.2:2080").expect("encodes");
         let lines = half_block_lines(&matrix);
         assert_eq!(lines.len(), usize::from(QR_ROWS));
         for line in &lines {
@@ -233,7 +233,7 @@ mod tests {
     /// inverted code seen from the other side.
     #[test]
     fn the_quiet_zone_is_white_and_the_modules_are_black() {
-        let matrix = qr_matrix("socks5://192.168.3.202:2080").expect("encodes");
+        let matrix = qr_matrix("socks5://192.168.3.2:2080").expect("encodes");
         let lines = half_block_lines(&matrix);
         let first = &lines[0];
         assert_eq!(

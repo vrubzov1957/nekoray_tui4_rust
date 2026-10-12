@@ -20,7 +20,7 @@ where every other handbook in this project lives.
 | 2 | Stages Pick → Enabling → Ready with address, interface, URI, QR, hint | `share_stage()` is a pure function of `applied` + pending + `ShareState`; all three stages render per `HB` §9.6 |
 | 3 | `set_lan(id, enabled)` in control with `move_gate`; `toggle_lan` rewritten through `lan_move` | `HB` B3 tests green; `toggle_lan` no longer calls `apply_runtime` directly |
 | 4 | Resolver `resolve_lan` + `lan_candidates`, fallback fixed | `HB` B2 table green; a TUN-only machine returns `None` |
-| 5 | `share_uri` in `neko-domain` | `share_uri(192.168.3.202, 2080) == "socks5://192.168.3.202:2080"`; IPv6 unrepresentable |
+| 5 | `share_uri` in `neko-domain` | `share_uri(192.168.3.2, 2080) == "socks5://192.168.3.2:2080"`; IPv6 unrepresentable |
 | 6 | QR rendered in half blocks, level M, explicit colours | `qr_matrix`/`half_block_lines` with explicit RGB; quiet zone 4; 37×19 |
 | 7 | URI copied via the clipboard; on failure the URI is shown in the modal | `y` copies; a clipboard error leaves the URI on screen |
 | 8 | API: capability `lan_share`, route `POST /v1/runtime/lan/set`, `Client::set_lan` on both arms | Remote and Embedded give the same result; the old route stays |

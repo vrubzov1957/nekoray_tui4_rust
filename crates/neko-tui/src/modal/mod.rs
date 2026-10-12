@@ -280,7 +280,7 @@ pub fn render(frame: &mut Frame, state: &mut UiState, share_pending: Option<Conn
         ModalState::Connections { error, scroll } => {
             // The machine's own LAN address, shown once at the top and substituted into every
             // LAN-shared row below — **with the interface it was found on**. The address alone is not
-            // auditable: `192.168.3.202` on `en0` is the LAN, the same address on a bridge would be a
+            // auditable: `192.168.3.2` on `en0` is the LAN, the same address on a bridge would be a
             // virtual machine's network, and on a machine running this product's TUN plane the
             // address a route lookup returns is the tunnel's (`neko_platform::net` documents why).
             // Printing the name is what lets a user check the answer against `ifconfig`.
@@ -1124,11 +1124,11 @@ mod tests {
     #[test]
     fn a_runtime_slot_is_named_the_way_the_graph_header_names_it() {
         let state = with_slots();
-        let rows = connection_rows(&state, Some(Ipv4Addr::new(192, 168, 3, 202)));
+        let rows = connection_rows(&state, Some(Ipv4Addr::new(192, 168, 3, 2)));
         assert_eq!(
             rows,
             "PRIMARY 127.0.0.1:2080 → edge.example.com [PL, Warsaw] (All Config Premium)\n\
-             AUX 192.168.3.202:2081 → edge2.example.com [NL] (All Config Premium) · LAN"
+             AUX 192.168.3.2:2081 → edge2.example.com [NL] (All Config Premium) · LAN"
         );
         for connection in &state.runtime.applied.connections {
             assert!(
@@ -2236,7 +2236,7 @@ mod share_render_tests {
             "0.0.0.0:2080".parse().expect("a literal address");
         state.modal = Some(ModalState::Share(ShareState {
             selected: Some(primary),
-            addresses: vec![address("en0", "192.168.3.202")],
+            addresses: vec![address("en0", "192.168.3.2")],
             ..ShareState::default()
         }));
         state
@@ -2246,7 +2246,7 @@ mod share_render_tests {
     fn pick_state() -> crate::state::UiState {
         let mut state = with_slots();
         state.modal = Some(ModalState::Share(ShareState {
-            addresses: vec![address("en0", "192.168.3.202")],
+            addresses: vec![address("en0", "192.168.3.2")],
             ..ShareState::default()
         }));
         state
@@ -2279,11 +2279,8 @@ mod share_render_tests {
     fn the_ready_screen_shows_the_uri_the_interface_and_the_keys() {
         let mut state = ready_state();
         let screen = drawn(&mut state, 80, 30);
-        assert!(screen.contains("socks5://192.168.3.202:2080"), "{screen}");
-        assert!(
-            screen.contains("interface: en0 (192.168.3.202)"),
-            "{screen}"
-        );
+        assert!(screen.contains("socks5://192.168.3.2:2080"), "{screen}");
+        assert!(screen.contains("interface: en0 (192.168.3.2)"), "{screen}");
         assert!(screen.contains("address 1 of 1"), "{screen}");
         assert!(screen.contains("y copy address"), "{screen}");
         assert!(screen.contains("Esc back"), "{screen}");
@@ -2324,7 +2321,7 @@ mod share_render_tests {
             screen.contains("Terminal too small for the QR code (needs 37×19)"),
             "{screen}"
         );
-        assert!(screen.contains("socks5://192.168.3.202:2080"), "{screen}");
+        assert!(screen.contains("socks5://192.168.3.2:2080"), "{screen}");
         assert!(
             !screen.contains('█'),
             "the code is not drawn when the sentence is: {screen}"

@@ -35,7 +35,7 @@ started and its log was healthy, and the TUI showed:
 ### What was measured on the reporting machine
 
 macOS 26, `aarch64`. `docker info` reports the daemon as **`colima`** (Ubuntu 24.04.4, docker 29.5.2) at
-`unix:///Users/user/.colima/default/docker.sock`; Docker Desktop is installed but is not the active
+`unix://~/.colima/default/docker.sock`; Docker Desktop is installed but is not the active
 context. `colima status` reports `vz`, address `192.168.64.2`, and `colima start --help` reports
 `--port-forwarder (ssh, grpc, none)`, **default `ssh`**. A user-level `ssh` process holds
 `127.0.0.1:3000` and `127.0.0.1:2081` — the SSH forwarder, working, for the ports it can carry.
@@ -52,7 +52,7 @@ context. `colima status` reports `vz`, address `192.168.64.2`, and `colima start
    as written, including the asymmetry that makes it awkward.
 4. **Publishing on `0.0.0.0` is not a way out, and the document is right to refuse it.** With
    `-p 0.0.0.0:53:53` the host binds `*.53` on tcp4/tcp6/udp4/udp6 — and the host's own LAN address
-   (`192.168.3.202:53`) answers. That is an open resolver on the local network.
+   (`192.168.3.2:53`) answers. That is an open resolver on the local network.
 5. **The SSH forwarder does not carry UDP at all.** With a listener genuinely bound inside a container,
    `-p 127.0.0.1:15454:53/udp` and `-p 0.0.0.0:15454:53/udp` produce a **TCP listener only**, and a
    datagram sent from the host never arrives. Lima documents this ("SSH … doesn't support UDP based port

@@ -15,7 +15,7 @@ decided". It is decided here, and it is decided in favour of the platform stack.
 
 The user reported that the tester disagreed with reality:
 
-> «точность теста не совсем работает — например тебе доступна по сокс5 прокси `192.168.3.60:1080`
+> «точность теста не совсем работает — например тебе доступна по сокс5 прокси `192.168.3.6:1080`
 > винда со стратегией альт9, ютуб там работает … но у нас тестер говорит что альт9 стратегия не
 > работает (`d+g+c` пишет 6\9)»
 
@@ -24,7 +24,7 @@ wrong" but "which of the two probes is measuring the strategy". That was answere
 by inference:
 
 * the same nine endpoints, issued as a `curl` script through the Windows box's SOCKS proxy
-  (`192.168.3.60:1080`) **and** through our own exit (`127.0.0.1:2081`) — **all nine answered**
+  (`192.168.3.6:1080`) **and** through our own exit (`127.0.0.1:2081`) — **all nine answered**
   (`200`/`303`/`403`/`404`);
 * the product's probe, through that same exit, reported **6/9**, with `youtube-web`, `youtube-short`
   and `youtube-video-redirect` cut at the 5.0 s budget;

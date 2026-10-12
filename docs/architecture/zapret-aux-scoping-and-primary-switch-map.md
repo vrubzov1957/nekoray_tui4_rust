@@ -238,7 +238,7 @@ add rule   inet nekotui-zapret output tcp dport { …окно… } queue num N b
   по умолчанию метит свои инжекты (`--dpi-desync-fwmark`, default `0x40000000`) — иначе возможны
   рекурсия/дедлок. Наше правило метку **не** проверяет.
 
-**macOS — правила апстрима** (`/Users/user/Dev/zapret-for-mac/internal/netcfg/anchor.go`):
+**macOS — правила апстрима** (`~/Dev/zapret-for-mac/internal/netcfg/anchor.go`):
 
 * `SteerOpts` (`:416-470`) / `LogDropOpts` (`:548-566`): окно портов (`TCPPorts/UDPPorts`),
   `ExcludeTable` (`<zmx>`, nozapret), `TargetTable` (`<zmt>`, **пусто**), `ExemptRoot`
@@ -479,11 +479,11 @@ Discord-голос: `limits.md:74-84`). `proxy`-транспорт остаёт�
 
 | Файл | Почему важен |
 |---|---|
-| `/Users/user/Dev/zapret-for-mac/internal/netcfg/anchor.go:416-605,710` | генерация pf-правил; `TargetTable`, `ExemptRoot`, `destClause` |
-| `/Users/user/Dev/zapret-for-mac/internal/transport/divert/divert.go:233,598,606` | `<zmt>` + `TargetPrefixes` — готовый destination-скоуп |
-| `/Users/user/Dev/zapret-for-mac/cmd/zapretd/daemon.go:82-130` | почему `<zmt>` пуст; exclude-списки |
-| `/Users/user/Dev/zapret-for-mac/docs/limits.md` | таблица `divert` vs `proxy`, нереализуемое на Darwin |
-| `/Users/user/Dev/zapret-for-mac/docs/known-issues.md`, `docs/parity.md` | побайтовый паритет, §3 «где мы приближаем nfqws» |
-| `/Users/user/Dev/zapret-for-mac/cmd/zaprctl/commands.go:421-856` | `use --force`, `Unsupported`/`Degraded`, `notHonouredCell` |
-| `/Users/user/Dev/zapret-discord-youtube/general (ALT9).bat`, `general (ALT13).bat` | эталоны стратегий |
+| `~/Dev/zapret-for-mac/internal/netcfg/anchor.go:416-605,710` | генерация pf-правил; `TargetTable`, `ExemptRoot`, `destClause` |
+| `~/Dev/zapret-for-mac/internal/transport/divert/divert.go:233,598,606` | `<zmt>` + `TargetPrefixes` — готовый destination-скоуп |
+| `~/Dev/zapret-for-mac/cmd/zapretd/daemon.go:82-130` | почему `<zmt>` пуст; exclude-списки |
+| `~/Dev/zapret-for-mac/docs/limits.md` | таблица `divert` vs `proxy`, нереализуемое на Darwin |
+| `~/Dev/zapret-for-mac/docs/known-issues.md`, `docs/parity.md` | побайтовый паритет, §3 «где мы приближаем nfqws» |
+| `~/Dev/zapret-for-mac/cmd/zaprctl/commands.go:421-856` | `use --force`, `Unsupported`/`Degraded`, `notHonouredCell` |
+| `~/Dev/zapret-discord-youtube/general (ALT9).bat`, `general (ALT13).bat` | эталоны стратегий |
 | `bol-van/zapret` README/docs (в сессии собран в tool-output) | `--dpi-desync-fwmark`, nft/iptables-паттерны, `tpws --socks`, `--wf-*` |

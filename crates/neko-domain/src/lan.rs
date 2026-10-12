@@ -65,8 +65,8 @@ pub const LAN_SHARE_API_MINOR: u32 = 3;
 /// ```
 /// use std::net::Ipv4Addr;
 /// assert_eq!(
-///     neko_domain::lan::share_uri(Ipv4Addr::new(192, 168, 3, 202), 2080),
-///     "socks5://192.168.3.202:2080"
+///     neko_domain::lan::share_uri(Ipv4Addr::new(192, 168, 3, 2), 2080),
+///     "socks5://192.168.3.2:2080"
 /// );
 /// ```
 #[must_use]
@@ -86,8 +86,8 @@ mod tests {
     #[test]
     fn the_uri_is_the_socks5_scheme_with_an_address_and_a_port() {
         assert_eq!(
-            share_uri(Ipv4Addr::new(192, 168, 3, 202), 2080),
-            "socks5://192.168.3.202:2080"
+            share_uri(Ipv4Addr::new(192, 168, 3, 2), 2080),
+            "socks5://192.168.3.2:2080"
         );
     }
 

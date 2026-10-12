@@ -9,7 +9,7 @@ change, and what is already done. The *deliverable* is
 **Iteration:** 17. **Project id:** `nekotui-rs`.
 
 **Environment.** `export PATH="/opt/homebrew/bin:$PATH"`; toolchain 1.98.1; Python at
-`/Users/user/.workbuddy-ai/binaries/python/versions/3.13.12/bin/python3`. No Docker, no root, no `ps` in
+`~/.workbuddy-ai/binaries/python/versions/3.13.12/bin/python3`. No Docker, no root, no `ps` in
 this shell, so anything that needs a container runtime or a TTY cannot be executed here — those checks are
 recorded as `not-run` with the exact command.
 

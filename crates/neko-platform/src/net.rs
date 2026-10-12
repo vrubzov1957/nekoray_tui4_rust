@@ -30,7 +30,7 @@ use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 
 /// An interface that could carry the machine's LAN address, as interface enumeration found it.
 ///
-/// The name is carried because the address alone is not auditable: `192.168.3.202` on `en0` is the
+/// The name is carried because the address alone is not auditable: `192.168.3.2` on `en0` is the
 /// answer, the same address on `bridge100` would be a virtual machine's network, and a user reading
 /// the `m` window has no way to tell them apart. Printing the name is what makes the choice
 /// checkable against `ifconfig`.
@@ -595,12 +595,12 @@ mod tests {
             candidate("lo0", "127.0.0.1", 8),
             candidate("utun4", "172.19.0.1", 30),
             candidate("bridge100", "192.168.64.1", 24),
-            candidate("en0", "192.168.3.202", 24),
+            candidate("en0", "192.168.3.2", 24),
         ];
         let chosen = choose_lan(&candidates, Some("172.19.0.1".parse().unwrap()));
         assert_eq!(
             chosen.map(|interface| interface.address),
-            Some("192.168.3.202".parse().unwrap()),
+            Some("192.168.3.2".parse().unwrap()),
             "the tunnel's address is where the default route points, not where the LAN is"
         );
     }
@@ -625,7 +625,7 @@ mod tests {
     #[test]
     fn the_route_hint_picks_between_two_physical_interfaces() {
         let candidates = vec![
-            candidate("en0", "192.168.3.202", 24),
+            candidate("en0", "192.168.3.2", 24),
             candidate("en7", "192.168.9.7", 24),
         ];
         let chosen = choose_lan(&candidates, Some("192.168.9.7".parse().unwrap()));
@@ -720,7 +720,7 @@ mod tests {
     #[test]
     fn the_physical_interface_wins_beside_a_tunnel() {
         let enumerated = Ok(vec![
-            interface("en0", "192.168.3.202", 24),
+            interface("en0", "192.168.3.2", 24),
             interface("utun4", "172.19.0.1", 30),
         ]);
         let chosen = resolve_lan(enumerated, || Some("172.19.0.1".parse().unwrap()));
@@ -780,7 +780,7 @@ mod tests {
     #[test]
     fn the_candidate_list_holds_only_the_usable_interfaces_and_starts_with_the_answer() {
         let enumerated = Ok(vec![
-            interface("en0", "192.168.3.202", 24),
+            interface("en0", "192.168.3.2", 24),
             interface("utun4", "172.19.0.1", 30),
             interface("docker0", "172.17.0.1", 16),
         ]);
@@ -809,7 +809,7 @@ mod tests {
     #[test]
     fn the_candidate_list_keeps_both_physical_interfaces_in_ranked_order() {
         let enumerated = Ok(vec![
-            interface("en0", "192.168.3.202", 24),
+            interface("en0", "192.168.3.2", 24),
             interface("en7", "192.168.9.7", 24),
         ]);
         let candidates = lan_candidates(enumerated, || Some("192.168.9.7".parse().unwrap()));

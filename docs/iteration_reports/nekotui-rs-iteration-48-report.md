@@ -230,7 +230,7 @@ Every command below ran in this environment (macOS arm64, Rust 1.99.0,
 
 ```sh
 export PATH="/opt/homebrew/bin:$PATH"
-cd /Users/user/Dev/nekoray_tui4_rust
+cd ~/Dev/nekoray_tui4_rust
 
 # This iteration's own pieces.
 cargo test -p neko-store --locked
