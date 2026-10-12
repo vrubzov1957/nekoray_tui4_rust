@@ -3,13 +3,14 @@ use crate::{
     wire::{
         ApplyImport, AuxAction, BulkGroupAction, BulkResult, CHAIN_PATH, ChainAction, CreateGroup,
         DISCONNECT_PATH, DNS_DISABLE_PATH, DNS_DOCTOR_PATH, DNS_ENABLE_PATH, DeleteGroup,
-        GroupUris, LAYER_CAPTURE_PATH, LAYER_PATH, LAYER_PREVIEW_PATH, LAYER_RESTORE_PATH,
-        LayerCaptureAction, LayerRestoreAction, PreviewImport, ProfileAction, ProfileDraft,
-        RenameGroup, ReorderAction, ReorderGroups, ReplaceRules, ServerAction, SetGroup, StartTest,
-        SystemProxyAction, TestModeWire, TestScopeWire, UpdateGroup, UpdateServerText,
-        ZAPRET_ARM_PATH, ZAPRET_CATALOG_PATH, ZAPRET_DISABLE_PATH, ZAPRET_ENABLE_PATH,
-        ZAPRET_ENGINE_PATH, ZAPRET_EXIT_DOWN_PATH, ZAPRET_EXIT_LAN_PATH, ZAPRET_EXIT_PATH,
-        ZAPRET_TEST_PATH, ZapretEnable, ZapretExitDown, ZapretExitLan, ZapretTestRequest,
+        GroupUris, LAN_SET_PATH, LAYER_CAPTURE_PATH, LAYER_PATH, LAYER_PREVIEW_PATH,
+        LAYER_RESTORE_PATH, LanSetAction, LayerCaptureAction, LayerRestoreAction, PreviewImport,
+        ProfileAction, ProfileDraft, RenameGroup, ReorderAction, ReorderGroups, ReplaceRules,
+        ServerAction, SetGroup, StartTest, SystemProxyAction, TestModeWire, TestScopeWire,
+        UpdateGroup, UpdateServerText, ZAPRET_ARM_PATH, ZAPRET_CATALOG_PATH, ZAPRET_DISABLE_PATH,
+        ZAPRET_ENABLE_PATH, ZAPRET_ENGINE_PATH, ZAPRET_EXIT_DOWN_PATH, ZAPRET_EXIT_LAN_PATH,
+        ZAPRET_EXIT_PATH, ZAPRET_TEST_PATH, ZapretEnable, ZapretExitDown, ZapretExitLan,
+        ZapretTestRequest,
     },
 };
 // The WARP wire names, imported separately from the tree above because an attribute on a nested
@@ -130,6 +131,9 @@ impl ApiServer {
             .route("/v1/runtime/connect", post(connect_primary))
             .route("/v1/runtime/aux", post(toggle_aux))
             .route("/v1/runtime/lan", post(toggle_lan))
+            // The absolute sibling of the route above, added by `D-17` (`R-09`): the old route keeps
+            // its meaning and its clients, and this one is what the Share modal uses.
+            .route(LAN_SET_PATH, post(set_lan))
             .route("/v1/runtime/tun", post(toggle_tun))
             .route("/v1/runtime/stop", post(stop_runtime))
             .route(CHAIN_PATH, post(set_chain))
@@ -507,6 +511,18 @@ async fn toggle_lan(
     Json(v): Json<ServerAction>,
 ) -> Result<Json<neko_domain::RuntimeSnapshot>, ApiErr> {
     Ok(Json(s.app.toggle_lan(v.server_id).await?))
+}
+/// `POST /v1/runtime/lan/set` — state the LAN-sharing intent for one connection (`D-17`).
+///
+/// The absolute sibling of [`toggle_lan`] above, and both are kept: the old route is what a client of
+/// the older build calls and its meaning has not changed (`R-09`). This one is what the Share modal
+/// calls, because it acts on the applied state the user is looking at and a toggle would invert an
+/// intent that may never have been applied.
+async fn set_lan(
+    State(s): State<ApiState>,
+    Json(v): Json<LanSetAction>,
+) -> Result<Json<neko_domain::RuntimeSnapshot>, ApiErr> {
+    Ok(Json(s.app.set_lan(v.server_id, v.enabled).await?))
 }
 async fn toggle_tun(
     State(s): State<ApiState>,

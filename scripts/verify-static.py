@@ -67,6 +67,21 @@ def read(path: str) -> str:
     return (ROOT / path).read_text(encoding="utf-8")
 
 
+def _function_body(source: str, name: str) -> str:
+    """The text of one `impl` method, from its signature to its closing brace at column 4.
+
+    A nested block is indented further than the method body, so the first `\\n    }\\n` after the
+    signature ends the method. Returns `""` when the method is absent, which lets a caller treat
+    "not found" and "found but empty" the same way — a mutator that does not exist cannot be gated.
+    """
+    for prefix in ("    pub async fn ", "    async fn ", "    pub fn ", "    fn "):
+        start = source.find(f"{prefix}{name}(")
+        if start >= 0:
+            end = source.find("\n    }\n", start)
+            return source[start:end] if end > 0 else source[start:]
+    return ""
+
+
 def schema_step_is_current(migrations_text: str) -> bool:
     """Whether `CURRENT_SCHEMA_VERSION` names the highest step `neko-store` registers.
 
@@ -2930,11 +2945,19 @@ def check_layer_invariants() -> None:
 
     # 3. `§10.3`: the minor version moved and the capability is declared, which is what a client
     #    reads before it shows the restore hint.
+    #
+    #    The pair moved once more in iteration 53: LAN sharing added `POST /v1/runtime/lan/set` and
+    #    the `lan_share` capability without removing anything, so `api_minor` is `3` and both
+    #    capabilities are declared (`ADR-0145`). A minor version and its capabilities move together —
+    #    a client that reads the version to decide whether a route exists has to find the name it is
+    #    looking for, and this check is what keeps the two halves from drifting apart.
     app = sources["crates/neko-control/src/app.rs"]
     require(
-        "layer: api_minor is 2 and the `layer` capability is declared (§10.3)",
-        "api_minor: 2," in app and '"layer".into(),' in app,
-        "neko-control/src/app.rs no longer declares both halves",
+        "layer: api_minor is 3 and the `layer` and `lan_share` capabilities are declared (§10.3)",
+        "api_minor: 3," in app
+        and '"layer".into(),' in app
+        and "neko_domain::CAP_LAN_SHARE.into()," in app,
+        "neko-control/src/app.rs no longer declares the version and both capability halves",
     )
 
     # 4. `§6.1`: the schema step exists and is the current one.
@@ -2969,14 +2992,29 @@ def check_layer_invariants() -> None:
     # 6. `G-2`: every public runtime mutator checks the gate. The runtime counterpart of this rule
     #    (`public_mutator_during_restore_is_busy`, §16.3) needs an engine to hold the transaction open,
     #    which this machine does not have; what can be asserted here is the rule itself, for all
-    #    twenty, which is the part a future refactor would silently drop.
+    #    twenty-one, which is the part a future refactor would silently drop.
     #
     #    The body is delimited by the function's own closing brace at column 4 — a nested block is
     #    indented further, so the first `\n    }\n` after the signature is the end of the function.
+    #
+    #    **A mutator may also satisfy the rule by delegating to a gated helper**, which is how
+    #    `set_lan`/`toggle_lan` work since iteration 53: both are one-line wrappers over `lan_move`,
+    #    the single read-modify-write of `share_lan` (`R-02`), and `lan_move` is where the gate is
+    #    taken. Requiring the literal token in every public body would have forced the check to be
+    #    duplicated into two wrappers — and a duplicated check is exactly the kind of thing that gets
+    #    dropped from one of them later. So the helper set is **derived, not listed**: any function in
+    #    this file whose body takes the gate is a gated helper, and a public mutator passes by calling
+    #    one. One hop only — a chain of delegations would make the rule unfalsifiable here.
+    gated_helpers = {
+        name
+        for name in re.findall(r"\n    (?:pub )?async fn (\w+)\(", app)
+        if "ensure_runtime_free" in _function_body(app, name)
+    }
     mutators = [
         "connect_primary",
         "disconnect_primary",
         "toggle_aux",
+        "set_lan",
         "toggle_lan",
         "toggle_tun",
         "set_system_proxy",
@@ -2998,18 +3036,17 @@ def check_layer_invariants() -> None:
     ungated = []
     for name in mutators:
         signature = f"    pub async fn {name}("
-        start = app.find(signature)
-        if start < 0:
+        if app.find(signature) < 0:
             ungated.append(f"{name} (not found)")
             continue
-        end = app.find("\n    }\n", start)
-        body = app[start:end] if end > 0 else app[start:]
-        if "ensure_runtime_free" not in body:
+        body = _function_body(app, name)
+        delegates = [helper for helper in gated_helpers if f"self.{helper}(" in body]
+        if "ensure_runtime_free" not in body and not delegates:
             ungated.append(name)
     require(
         "layer: every public runtime mutator checks the layer gate (G-2)",
         not ungated,
-        f"mutators without ensure_runtime_free: {ungated}",
+        f"mutators that neither check the gate nor delegate to one that does: {ungated}",
     )
 
     # 6. `§8.3`: each gate's value is a recorded decision, not a side effect of a refactor. The
@@ -3029,6 +3066,215 @@ def check_layer_invariants() -> None:
     )
 
 
+def check_lan_share_invariants() -> None:
+    """LAN-share invariants from the implementation handbook (iteration 53, `HB` §12.3).
+
+    Nine textual facts the handbook states and no unit test can hold on its own: a name that is
+    defined once, a string that is built in one place, a function that is not called from the draw
+    path, a mutation that has a single writer, and two pairs of numbers that must agree.
+
+    The check is deliberately coarse and it is a **fuse, not a proof** — the handbook says so itself.
+    The evidence is the test set in `HB` §5 and the manual matrix in `HB` §12.4. What this buys is
+    that a later refactor which quietly moves one of these facts trips a red gate instead of shipping.
+    """
+    sources = {
+        path.relative_to(ROOT).as_posix(): path.read_text(encoding="utf-8")
+        for path in sorted(
+            list((ROOT / "crates").rglob("*.rs")) + list((ROOT / "bins").rglob("*.rs"))
+        )
+    }
+    tui = {rel: text for rel, text in sources.items() if rel.startswith("crates/neko-tui/")}
+    domain_lan = "crates/neko-domain/src/lan.rs"
+    control_app = "crates/neko-control/src/app.rs"
+
+    def production(text: str) -> str:
+        """The code only: the test module is not the product, and neither is a comment.
+
+        It matters here more than in `check_chain_invariants`: a *pinned-literal* test legitimately
+        spells out the very string this check forbids in production — that is what makes it a pin —
+        so a check that could not tell the test from the code would forbid the evidence it depends on.
+
+        The cut is at the first test-gated **module**, not at the first `#[cfg(test)]` token. The tree
+        carries inline `#[cfg(test)] fn`/`const`/`impl` helpers in five files, and a cut at the token
+        would silently discard every line after one of them — turning this fuse off for the rest of
+        that file without anything going red. A test module is what the convention puts last, so it is
+        the boundary that is safe to cut at.
+        """
+        module = re.search(r"#\[cfg\(test\)\]\s*(?:pub(?:\(crate\))?\s*)?mod\s+\w+", text)
+        body = text[: module.start()] if module else text
+        return "\n".join(
+            line for line in body.splitlines() if not line.lstrip().startswith("//")
+        )
+
+    # 1. `R-07`: the sharing URI is built by one function, and only there. Two halves, and either
+    #    alone is the failure mode this check exists for — a builder nobody calls is dead code, and a
+    #    second builder is two places that can disagree about the scheme.
+    call_sites = sorted(
+        rel for rel, text in sources.items() if re.search(r"(?<![\w])share_uri\(", production(text))
+    )
+    require(
+        "lan share: `share_uri` is called only from the domain and the TUI (R-07)",
+        all(rel == domain_lan or rel.startswith("crates/neko-tui/") for rel in call_sites)
+        and domain_lan in call_sites,
+        f"unexpected call sites: {[r for r in call_sites if not (r == domain_lan or r.startswith('crates/neko-tui/'))]}",
+    )
+    #    The *construction*, not the literal. `neko-import` legitimately carries `"socks5://"` in its
+    #    scheme tables — that is the importer recognising the scheme on the way **in**, which is the
+    #    opposite direction from building one — so the check looks for the string being *assembled*.
+    assemblers = sorted(
+        rel
+        for rel, text in sources.items()
+        if rel != domain_lan
+        and any(
+            "socks5://" in line
+            and any(
+                marker in line
+                for marker in ("format!", "concat!", "write!", ".push_str", ".to_string()", "+")
+            )
+            for line in production(text).splitlines()
+        )
+    )
+    require(
+        "lan share: no second place assembles a `socks5://` string (R-07)",
+        not assemblers,
+        f"a module other than {domain_lan} builds the URI: {assemblers}",
+    )
+
+    # 2. `R-09`: the capability name is one constant. A typo on either side of the wire would hide the
+    #    whole feature silently — the daemon would announce a name the interface does not look for,
+    #    or the interface would look for a name the daemon never announces — and neither would error.
+    declared = sorted(rel for rel, text in sources.items() if '"lan_share"' in text)
+    require(
+        "lan share: the `lan_share` capability is defined once (R-09)",
+        declared == [domain_lan],
+        f"the literal appears in {declared}",
+    )
+
+    # 3. `R-05`: nothing on the Share path blocks the draw. `app.rs` as a whole cannot be asserted —
+    #    the event loop lives there and `block_on` is how it lands its futures — so the rule is asked
+    #    of the parts that are new: the two render modules, and every function whose name says it is
+    #    part of this feature. A function added later under a Share name is covered without an edit.
+    blocking: list[str] = []
+    for rel, text in tui.items():
+        if rel.endswith(("modal/share.rs", "qr.rs")) and "block_on" in production(text):
+            blocking.append(rel)
+        for name in re.findall(r"\bfn (\w*share\w*)\s*[<(]", text, re.I):
+            if "block_on" in _function_body(text, name):
+                blocking.append(f"{rel}::{name}")
+    require(
+        "lan share: nothing on the Share path blocks the draw (R-05)",
+        not blocking,
+        f"block_on inside the feature: {blocking}",
+    )
+
+    # 4. `R-05`, the other half: the interface is **sampled** in the key handler, never in the draw.
+    #    `modal/mod.rs` is allowed to read `state.lan_interface` — that is the pre-existing `m` window
+    #    address line, a field, and it does not match the call form this check looks for.
+    draw_path = sorted(
+        rel
+        for rel, text in tui.items()
+        if (rel.endswith("render.rs") or "/modal/" in rel)
+        and re.search(r"lan_candidates\(|lan_interface\(", production(text))
+    )
+    require(
+        "lan share: the draw path never samples an interface (R-05)",
+        not draw_path,
+        f"an interface enumeration is reachable from a frame: {draw_path}",
+    )
+
+    # 5. `R-06`: the route lookup is a fallback **inside one module**. It is the address of last
+    #    resort, and a caller that reached for it directly would bypass the "only when enumeration
+    #    failed" rule that `ADR-0053` states and the C8 fix implements.
+    hint_sites = sorted(rel for rel, text in sources.items() if "route_hint" in text)
+    require(
+        "lan share: the route hint is read in one module (R-06)",
+        hint_sites == ["crates/neko-platform/src/net.rs"],
+        f"route_hint appears in {hint_sites}",
+    )
+
+    # 6. `R-02`: one writer. `share_lan` is a field on a plan the whole daemon reads, and the modal's
+    #    whole correctness argument rests on the read-modify-write happening under one gate. A second
+    #    assignment — anywhere, for any reason — breaks that argument silently, so this is asserted
+    #    as a count and not as "the expected file mentions it".
+    #    `(?![=>])` is what keeps a *comparison* and a *match guard* out of the count: the TUI's table
+    #    renders the shared marker with `row.share_lan => "="`, which is a test of the field and a
+    #    string in the same line, and reading it as a write would make the check unusable.
+    writers = [
+        (rel, line.strip())
+        for rel, text in sources.items()
+        for line in production(text).splitlines()
+        if re.search(r"\.share_lan\s*=(?![=>])", line)
+    ]
+    require(
+        "lan share: `share_lan` has exactly one writer (R-02)",
+        len(writers) == 1 and writers[0][0] == control_app,
+        f"expected one write in {control_app}, found {writers}",
+    )
+    require(
+        "lan share: the single writer is the gated read-modify-write (R-02)",
+        "connection.share_lan = target;" in _function_body(sources[control_app], "lan_move"),
+        "the one assignment to share_lan moved out of lan_move",
+    )
+
+    # 7. `D-01`: the `m` window is the second door into the modal, and its footer is the only place
+    #    the key is written down for a user who is already in that window. Losing the line would not
+    #    break the key — it would make it undiscoverable, which is how the key came to be asked for.
+    require(
+        "lan share: the `m` window's footer still names the key (D-01)",
+        re.search(
+            r'let hint = "[^"]*n share[^"]*";',
+            sources["crates/neko-tui/src/modal/mod.rs"],
+        )
+        is not None,
+        "the connections window's footer no longer advertises `n share`",
+    )
+
+    # 8. The advertised version and the daemon's version are two numbers that must agree, and the
+    #    number is **read**, not pinned: moving both together is a decision, moving one alone is the
+    #    bug. A client that trusted the version and found the capability absent has no way to tell
+    #    "not implemented" from "spelled differently".
+    advertised = re.search(r"LAN_SHARE_API_MINOR: u32 = (\d+);", sources[domain_lan])
+    announced = re.search(r"api_minor: (\d+),", sources[control_app])
+    require(
+        "lan share: the advertised minor version is the daemon's (R-09)",
+        advertised is not None
+        and announced is not None
+        and advertised.group(1) == announced.group(1),
+        f"LAN_SHARE_API_MINOR says {advertised and advertised.group(1)}, the daemon says "
+        f"{announced and announced.group(1)}",
+    )
+
+    # 9. `D-10`, the one deliberate deviation from the handbook's sketch. The modal tells the user the
+    #    code "needs 37×19"; the encoder, left to itself, picks the *smallest* version a payload fits
+    #    and would draw a 25-module code for a short address — so the sentence the user reads would be
+    #    false exactly when the terminal is too small for the size it names. The version is pinned so
+    #    that the reserved geometry is the geometry drawn, for every address the product can produce.
+    require(
+        "lan share: the QR version is pinned to the size the modal names (D-10)",
+        "const QR_VERSION: i16 = 3;" in sources["crates/neko-tui/src/qr.rs"]
+        and "qrcode::Version::Normal(QR_VERSION)" in sources["crates/neko-tui/src/qr.rs"],
+        "the QR is built at the encoder's choice, so a short address draws a code smaller than the "
+        "37x19 the modal's own sentence promises",
+    )
+
+    # 10. `§8.2`'s lock order, and the deadlock it prevents: `layer_gate` is only ever `try_lock`ed
+    #     and released at once, so a move that took `move_gate` **first** and then checked the snapshot
+    #     gate would sit on the move gate for as long as a restore is running — and every other move
+    #     would queue behind it instead of being told `RuntimeBusy`. The rule is a statement about
+    #     line order, which is why it can be asserted here at all; the live counterpart
+    #     (`lan_move_is_refused_during_restore`) needs a restore slow enough to hold the gate, which
+    #     needs a stand.
+    body = _function_body(sources[control_app], "lan_move")
+    free_at = body.find("ensure_runtime_free")
+    gate_at = body.find("move_gate.lock()")
+    require(
+        "lan share: the snapshot gate is checked before the move gate (HB §8.2)",
+        free_at >= 0 and gate_at >= 0 and free_at < gate_at,
+        "lan_move must call ensure_runtime_free() before taking move_gate, or a restore blocks "
+        "every move instead of refusing one",
+    )
+
+
 def main() -> int:
     print(f"nekotui-rs bootstrap static verifier: {ROOT}")
     check_toml()
@@ -3038,6 +3284,7 @@ def main() -> int:
     check_architecture_constants()
     check_chain_invariants()
     check_layer_invariants()
+    check_lan_share_invariants()
     check_dns_subsystem()
     check_rust_delimiters()
     check_sqlite_100k()

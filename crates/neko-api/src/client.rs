@@ -1,9 +1,10 @@
 use crate::wire::{
     ApplyImport, AuxAction, BulkGroupAction, BulkResult, CHAIN_PATH, ChainAction, CreateGroup,
-    DISCONNECT_PATH, DeleteGroup, GroupUris, LAYER_CAPTURE_PATH, LAYER_PATH, LAYER_PREVIEW_PATH,
-    LAYER_RESTORE_PATH, LayerCaptureAction, LayerRestoreAction, PreviewImport, ProfileAction,
-    ProfileDraft, RenameGroup, ReorderAction, ReorderGroups, ReplaceRules, ServerAction, SetGroup,
-    StartTest, SystemProxyAction, TestModeWire, TestScopeWire, UpdateGroup, UpdateServerText,
+    DISCONNECT_PATH, DeleteGroup, GroupUris, LAN_SET_PATH, LAYER_CAPTURE_PATH, LAYER_PATH,
+    LAYER_PREVIEW_PATH, LAYER_RESTORE_PATH, LanSetAction, LayerCaptureAction, LayerRestoreAction,
+    PreviewImport, ProfileAction, ProfileDraft, RenameGroup, ReorderAction, ReorderGroups,
+    ReplaceRules, ServerAction, SetGroup, StartTest, SystemProxyAction, TestModeWire,
+    TestScopeWire, UpdateGroup, UpdateServerText,
 };
 use futures_util::StreamExt;
 use neko_control::AppService;
@@ -738,6 +739,30 @@ impl Client {
                     Method::POST,
                     "/v1/runtime/lan",
                     Some(value(&ServerAction { server_id: id })?),
+                )
+                .await
+            }
+        }
+    }
+    /// State the LAN-sharing intent for one connection, absolutely (`D-17`, `R-09`).
+    ///
+    /// The Share modal's call, and the sibling of [`Self::toggle_lan`] rather than a replacement: the
+    /// toggle route stays for clients of the older build, whose meaning has not changed. Both arms
+    /// take the same two arguments because the daemon — not the transport — owns what a repeated or
+    /// racing request means; the embedded arm is the same `AppService` the remote arm reaches over
+    /// HTTP, so the two cannot disagree about the outcome.
+    pub async fn set_lan(
+        &self,
+        server_id: ServerId,
+        enabled: bool,
+    ) -> Result<RuntimeSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.set_lan(server_id, enabled).await,
+            Self::Remote(r) => {
+                r.request(
+                    Method::POST,
+                    LAN_SET_PATH,
+                    Some(value(&LanSetAction { server_id, enabled })?),
                 )
                 .await
             }

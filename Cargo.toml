@@ -69,6 +69,14 @@ if-addrs = "0.15.0"
 # that this subsystem adds no second `rand_core` version to a graph `deny.toml` watches.
 p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 percent-encoding = "2.3.2"
+# The QR code the Share modal draws for a LAN address (`nekotui-lan-share-implementation-handbook-v1.md`
+# `D-10`). A pure-Rust encoder with no build script and no C, and the **only** dependency this feature
+# adds. `default-features = false` keeps the `image` and `svg` writers out of the tree: this product
+# renders the matrix itself, as half blocks in a terminal, and never writes a picture file — pulling an
+# image encoder in for a feature that draws characters would be the sort of dependency `deny.toml`
+# exists to notice. The contract the rest of the product sees is three functions in `neko-tui/src/qr.rs`,
+# so the crate is swappable without touching anything else (`HB` App. D, V1).
+qrcode = { version = "0.14.1", default-features = false }
 rand = "0.9.2"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "underline-color"] }
 # `native-tls` and **not** `rustls`, and the difference is measured rather than stylistic: the zapret

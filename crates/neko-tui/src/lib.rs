@@ -8,6 +8,7 @@ pub mod input;
 pub mod layer_view;
 pub mod layout;
 pub mod modal;
+pub mod qr;
 pub mod reducer;
 pub mod render;
 mod server_details;

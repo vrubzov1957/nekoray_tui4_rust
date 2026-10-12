@@ -31,6 +31,7 @@ neko-api = { path = "../neko-api" }
 neko-control = { path = "../neko-control" }
 neko-platform = { path = "../neko-platform" }
 crossterm.workspace = true
+qrcode.workspace = true
 ratatui.workspace = true
 tokio.workspace = true
 unicode-width.workspace = true

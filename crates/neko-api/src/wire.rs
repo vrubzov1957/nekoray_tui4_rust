@@ -61,6 +61,20 @@ pub struct AuxAction {
     pub server_id: ServerId,
     pub pinned_port: Option<u16>,
 }
+
+/// The payload for [`LAN_SET_PATH`]: which connection, and whether it should be shared (`D-03`).
+///
+/// The state is explicit rather than a toggle, and that is not a stylistic choice: the TUI knows
+/// which way the user asked from the **applied** state it is looking at, while the daemon's `desired`
+/// may hold an intent that was never applied after a refused enable. A toggling request would then
+/// turn the feature **off** on what the user meant as a retry. Stating the target also makes the
+/// route idempotent, so a retried request cannot flip anything back — the same argument
+/// [`ChainAction`] makes for the same field.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LanSetAction {
+    pub server_id: ServerId,
+    pub enabled: bool,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileAction {
     pub profile_id: ProfileId,
@@ -279,6 +293,19 @@ pub const CHAIN_PATH: &str = "/v1/runtime/chain";
 /// which one that is. That is also why there is no payload — a body would have to name a server, and
 /// naming the wrong one is exactly the mistake the role lookup prevents.
 pub const DISCONNECT_PATH: &str = "/v1/runtime/disconnect";
+
+/// The absolute LAN-sharing route (`nekotui-lan-share-implementation-handbook-v1.md` `D-17`, `R-09`).
+///
+/// A **sibling** of `/v1/runtime/lan` rather than a replacement for it, and the reason is the whole
+/// shape of an additive API change: the old route toggles, the new one states. A client of the older
+/// build keeps its meaning and keeps working; a client of the newer build uses this one and gets the
+/// idempotence the Share modal needs. Removing the old route would break the first client for no gain
+/// to the second, so `R-09` forbids it.
+///
+/// The path is a constant rather than a literal at the one `route` call for the same reason every
+/// other path here is: a typo on one side of the wire yields a `404` that reads like "this daemon
+/// does not support it" rather than like the bug it is.
+pub const LAN_SET_PATH: &str = "/v1/runtime/lan/set";
 
 /// The snapshot layer's routes (snapshot handbook §10.1), named once for the same reason the others
 /// are.
@@ -569,5 +596,38 @@ mod tests {
         }
         assert_ne!(DISCONNECT_PATH, "/v1/runtime/stop");
         assert_ne!(DISCONNECT_PATH, "/v1/runtime/aux");
+    }
+
+    /// The absolute LAN route is a sibling of the toggling one, not a rename of it (`D-17`, `R-09`).
+    ///
+    /// The two facts that matter are asserted together: the new path is namespaced with the others,
+    /// and it is **not** the old path. The second is the one a typo would break — if this constant
+    /// drifted onto `/v1/runtime/lan`, the route table would carry one path twice, the second `route`
+    /// call would win, and the old toggling meaning would disappear from the API while both clients
+    /// kept compiling.
+    #[test]
+    fn the_absolute_lan_route_is_a_sibling_of_the_toggling_one() {
+        assert_eq!(LAN_SET_PATH, "/v1/runtime/lan/set");
+        assert!(LAN_SET_PATH.starts_with("/v1/runtime/"));
+        assert_ne!(LAN_SET_PATH, "/v1/runtime/lan");
+        assert_ne!(LAN_SET_PATH, DISCONNECT_PATH);
+    }
+
+    /// The payload states the intent rather than toggling it, and round-trips (`D-03`).
+    ///
+    /// A serde round trip rather than a field-by-field check, because the field names *are* the wire
+    /// contract with a client of another build: a rename here is a breaking change that no compiler
+    /// would catch on the other side.
+    #[test]
+    fn the_lan_set_payload_round_trips() {
+        let action = LanSetAction {
+            server_id: ServerId::new(),
+            enabled: true,
+        };
+        let json = serde_json::to_string(&action).expect("the payload serialises");
+        let back: LanSetAction = serde_json::from_str(&json).expect("and deserialises");
+        assert_eq!(back.server_id, action.server_id);
+        assert!(back.enabled);
+        assert!(json.contains("\"enabled\":true"), "{json}");
     }
 }

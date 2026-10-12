@@ -1,10 +1,10 @@
 use crate::chain_view::{ChainIntercept, ChainPrompt};
 use neko_domain::{
-    AppliedConnection, BackendMode, GroupId, GroupSummary, Profile, ProfileId, ProfileMode,
-    PublicLogEntry, RuleAction, RuleId, RuleKind, RuntimeFlowSummary, RuntimeSlot, RuntimeSnapshot,
-    RuntimeStatus, ServerId, ServerSummary, ServiceSnapshot, SourceKind, SplitRule, StatusSnapshot,
-    Subscription, SystemProxyStatus, TestOutcome, TrafficPoint, ZapretEngineSnapshot,
-    ZapretEngineStatus, ZapretStrategySummary, ZapretTestDegree,
+    AppliedConnection, AppliedRuntime, BackendMode, GroupId, GroupSummary, Profile, ProfileId,
+    ProfileMode, PublicLogEntry, RuleAction, RuleId, RuleKind, RuntimeFlowSummary, RuntimeSlot,
+    RuntimeSnapshot, RuntimeStatus, ServerId, ServerSummary, ServiceSnapshot, SourceKind,
+    SplitRule, StatusSnapshot, Subscription, SystemProxyStatus, TestOutcome, TrafficPoint,
+    ZapretEngineSnapshot, ZapretEngineStatus, ZapretStrategySummary, ZapretTestDegree,
 };
 use std::{
     cmp::Ordering,
@@ -736,6 +736,126 @@ pub enum ModalState {
     Error {
         message: String,
     },
+    /// The Share-over-LAN modal (`nekotui-lan-share-implementation-handbook-v1.md`, `D-01`).
+    ///
+    /// One variant carrying the whole [`ShareState`], like the other modals that own a cursor and a
+    /// set of fields. What makes it different from its neighbours is what it does **not** carry: the
+    /// stage. It is computed by [`share_stage`] from `applied` and the pending slot, so the modal
+    /// cannot claim a state the runtime is not in (`R-01`).
+    Share(ShareState),
+}
+
+/// Where a runtime move was started from, so that its outcome lands where it belongs (`D-07`, §6.6).
+///
+/// The distinction exists for exactly one reason: a failure must not be reported the same way to two
+/// different surfaces. The keys report one by **replacing** whatever is on screen with the error modal
+/// — the behaviour every move has always had — while the Share modal has to stay open with the reason
+/// *inside* it, because the whole point of the modal is that the user can correct the thing that was
+/// refused without losing the connection list and the address they were looking at. Before this type
+/// the second case did not exist and a refused enable closed the modal it was started from.
+///
+/// Defined here rather than beside [`crate::app::PendingWork`] (which holds it) because [`share_stage`]
+/// reads it and this module's only intra-crate dependency is [`crate::chain_view`] — a pure view-model
+/// with no dependency of its own. `app` depends on `state`, not the other way round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectOrigin {
+    /// `Enter`, `+`, `shift+<n>`, `_`: a failure goes to the error modal, as it always has.
+    Key,
+    /// The Share modal: a failure goes into [`ShareState::error`] and the modal stays open.
+    Share { enabled: bool },
+}
+
+/// The Share modal's stored state (`HB` §6.5).
+///
+/// The **stage is not stored** (`D-06`): [`share_stage`] computes it from `applied`, the pending slot
+/// and this struct, so there is no second copy of "is this connection shared" that can disagree with
+/// the runtime. What is stored is what a computation cannot recover — the cursor, the selection, the
+/// sampled addresses, the last refusal, and two caches.
+#[derive(Debug, Clone, Default)]
+pub struct ShareState {
+    /// The cursor in the connection list, during Pick.
+    pub cursor: usize,
+    /// The connection the user chose. `None` means the modal is still picking.
+    pub selected: Option<ServerId>,
+    /// The addresses sampled when the modal opened and on `r`.
+    ///
+    /// **Never** sampled in a draw (`R-05`): enumerating interfaces is a syscall, and running one per
+    /// frame is the freeze the `m` window already had to be fixed for. `Tab` walks this list rather
+    /// than re-enumerating, so it is a snapshot by design and not by accident.
+    pub addresses: Vec<neko_platform::net::LanInterface>,
+    /// Which of [`Self::addresses`] `Tab` is showing.
+    pub address_index: usize,
+    /// The last refusal or failure, shown over the Pick stage. Cleared by the next action.
+    pub error: Option<String>,
+    /// The `m` window's scroll offset to restore when the modal was opened from there (`U5`).
+    pub return_scroll: Option<u16>,
+    /// The QR matrix, cached against the URI it was built for. Recomputed only when the URI changes.
+    pub qr: Option<(String, Vec<Vec<bool>>)>,
+}
+
+impl ShareState {
+    /// The address the modal is currently showing, if it found any (`D-08`, `D-21`).
+    ///
+    /// A read of the cached list, never a sample. `address_index` is kept in range by the `Tab`
+    /// handler rather than clamped here, because the render is not the place to fix a stored offset —
+    /// the same rule the `m` window's scroll follows.
+    #[must_use]
+    pub fn current_address(&self) -> Option<&neko_platform::net::LanInterface> {
+        self.addresses.get(self.address_index)
+    }
+}
+
+/// Which of the Share modal's three screens is current (`HB` §9.2).
+///
+/// Computed, never stored (`D-06`). The `enabled` on [`Self::Enabling`] is what lets the one screen
+/// say "Enabling…" or "Disabling…", which is the difference between a modal that explains the wait and
+/// one that leaves the user guessing which way their keypress went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareStage {
+    /// Choose a connection.
+    Pick,
+    /// A move is in flight; `enabled` is the direction it is going.
+    Enabling { enabled: bool },
+    /// The chosen connection is shared, per `applied`.
+    Ready,
+}
+
+/// Which screen the Share modal is on, from the applied truth and the pending slot (`HB` §6.5).
+///
+/// # Why this is a function and not a field
+///
+/// A stored stage is a second copy of "is this connection shared", and the two copies drift the
+/// moment an apply fails: `apply_failure` keeps the *intent* in `desired` and leaves `applied` alone
+/// (`F-3`), so a stage written optimistically on the keypress would claim a success the runtime never
+/// produced. Reading `applied` every frame means the modal cannot say "enabled" about a connection
+/// that is not (`R-01`).
+///
+/// # The order of the two questions
+///
+/// The pending slot is asked **first**, and the order matters: while a move is in flight the runtime's
+/// answer is still the *old* one, so reading `applied` first would show Pick for the whole of an
+/// enable and then jump to Ready — which is exactly the "it did nothing" reading the Enabling screen
+/// exists to prevent.
+#[must_use]
+pub fn share_stage(
+    share: &ShareState,
+    applied: &AppliedRuntime,
+    pending: Option<&ConnectOrigin>,
+) -> ShareStage {
+    if let Some(ConnectOrigin::Share { enabled }) = pending {
+        return ShareStage::Enabling { enabled: *enabled };
+    }
+    match share.selected {
+        Some(id)
+            if applied
+                .connections
+                .iter()
+                .any(|connection| connection.server_id == id && connection.share_lan) =>
+        {
+            ShareStage::Ready
+        }
+        _ => ShareStage::Pick,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1194,6 +1314,69 @@ impl UiState {
             .capabilities
             .iter()
             .any(|capability| capability == "layer")
+    }
+
+    /// Whether this backend offers LAN sharing (`HB` `D-17`).
+    ///
+    /// The capability, not the minor version, for the same reason [`Self::layer_capable`] reads the
+    /// capability: a daemon of an older build answers without the key, and a key that appears to do
+    /// nothing is worse than one that is not there. Every Share key and the modal itself are behind
+    /// this — a build whose daemon does not announce `lan_share` says so and opens nothing.
+    ///
+    /// The name comes from `neko_domain::CAP_LAN_SHARE`, which is the single definition of the
+    /// contract; a literal here would be a second one and a typo would hide the feature silently.
+    #[must_use]
+    pub fn lan_share_capable(&self) -> bool {
+        self.status
+            .info
+            .capabilities
+            .iter()
+            .any(|capability| capability == neko_domain::CAP_LAN_SHARE)
+    }
+
+    /// The connections the Share modal offers, in the runtime's own order (`HB` §9.2).
+    ///
+    /// Read from **`applied`**, which is the truth about what is listening, and filtered by
+    /// [`Self::effective_connection`] so a connection whose slot is not ready is not offered: sharing
+    /// a listener that is not up would produce an address and a URI that nothing answers.
+    ///
+    /// `desired` is deliberately not consulted. It holds intent, and after a refused apply the two
+    /// disagree (`F-3`) — a list built from it would offer a connection that is not running, which is
+    /// the claim `R-01` forbids the interface to make.
+    #[must_use]
+    pub fn shareable_connections(&self) -> Vec<AppliedConnection> {
+        self.runtime
+            .applied
+            .connections
+            .iter()
+            .filter(|connection| self.effective_connection(connection.server_id).is_some())
+            .cloned()
+            .collect()
+    }
+
+    /// The canonical URI the Share modal shows for its current selection (`D-09`, `D-22`).
+    ///
+    /// Both halves come from sources that cannot invent a value: the **address** from the modal's own
+    /// sampled list — never `127.0.0.1` or `0.0.0.0`, which `HB` §9.7 forbids — and the **port** from
+    /// `applied.connections[].socks_addr`, which is the port the runtime actually bound and not
+    /// necessarily the default, because the whole block moves with `NEKOTUI_BASE_PORT` (`D-22`).
+    ///
+    /// `None` when there is nothing to build: no selection, no sampled address, or no applied
+    /// connection for the selection. The caller renders the absence rather than a URI made of a guess,
+    /// and the one place the string is built is `neko_domain::lan::share_uri` (`R-07`).
+    #[must_use]
+    pub fn share_uri_for(&self, share: &ShareState) -> Option<String> {
+        let id = share.selected?;
+        let address = share.current_address()?;
+        let port = self
+            .runtime
+            .applied
+            .connections
+            .iter()
+            .find(|connection| connection.server_id == id)?
+            .socks_addr
+            .port();
+        Some(neko_domain::lan::share_uri(address.address, port))
     }
 
     /// Whether a snapshot restore is running (snapshot handbook §13.3 UI-1, UI-2).
@@ -4350,5 +4533,198 @@ mod endpoint_cache_tests {
             state.server_endpoint(id),
             Some(("203.0.113.77".to_owned(), 443))
         );
+    }
+}
+
+/// The Share modal's computed stage and URI (`nekotui-lan-share-implementation-handbook-v1.md` §6.5,
+/// `D-06`, `D-09`, `D-22`).
+///
+/// Every assertion here is about a *computation*, which is the point of `D-06`: the modal stores no
+/// stage, so the only way it can be wrong is for these functions to be wrong, and these functions are
+/// pure.
+#[cfg(test)]
+mod share_stage_tests {
+    use super::*;
+
+    /// A runtime with one connection, applied and shared or not.
+    fn applied_with(id: ServerId, share_lan: bool) -> AppliedRuntime {
+        AppliedRuntime {
+            generation: 3,
+            connections: vec![AppliedConnection {
+                server_id: id,
+                // The wildcard, because that is what the coordinator binds for a LAN-shared listener:
+                // the address half of the URI never comes from here (`D-22`).
+                socks_addr: "0.0.0.0:2081".parse().expect("a literal address"),
+                primary: true,
+                share_lan,
+            }],
+            ..AppliedRuntime::default()
+        }
+    }
+
+    /// A selection whose connection is shared in `applied` is Ready.
+    #[test]
+    fn a_shared_connection_is_ready() {
+        let id = ServerId::new();
+        let share = ShareState {
+            selected: Some(id),
+            ..ShareState::default()
+        };
+        assert_eq!(
+            share_stage(&share, &applied_with(id, true), None),
+            ShareStage::Ready
+        );
+    }
+
+    /// A selection whose connection is **not** shared stays on Pick, however recently it was made.
+    ///
+    /// This is `R-01` as a test: the modal may not report a state the runtime is not in, and after a
+    /// refused enable `applied` is exactly what it was before the keypress (`F-3`).
+    #[test]
+    fn a_selected_but_unshared_connection_is_not_ready() {
+        let id = ServerId::new();
+        let share = ShareState {
+            selected: Some(id),
+            ..ShareState::default()
+        };
+        assert_eq!(
+            share_stage(&share, &applied_with(id, false), None),
+            ShareStage::Pick
+        );
+    }
+
+    /// Nothing selected is Pick, and so is a selection the runtime does not hold at all.
+    #[test]
+    fn nothing_selected_or_a_vanished_connection_is_pick() {
+        let id = ServerId::new();
+        let other = ServerId::new();
+        assert_eq!(
+            share_stage(&ShareState::default(), &applied_with(id, true), None),
+            ShareStage::Pick
+        );
+        let stale = ShareState {
+            selected: Some(other),
+            ..ShareState::default()
+        };
+        assert_eq!(
+            share_stage(&stale, &applied_with(id, true), None),
+            ShareStage::Pick,
+            "a connection that has gone is not shared, whatever the modal remembers"
+        );
+    }
+
+    /// A pending Share move is Enabling, and it carries the direction the user asked for.
+    ///
+    /// The direction is what makes the one screen say "Enabling…" or "Disabling…", and it is read from
+    /// the *request*, not from `applied` — while the move is in flight `applied` is still the old
+    /// answer, which is exactly why the pending slot is asked first.
+    #[test]
+    fn a_pending_share_move_is_enabling_and_names_its_direction() {
+        let id = ServerId::new();
+        let share = ShareState {
+            selected: Some(id),
+            ..ShareState::default()
+        };
+        assert_eq!(
+            share_stage(
+                &share,
+                &applied_with(id, false),
+                Some(&ConnectOrigin::Share { enabled: true })
+            ),
+            ShareStage::Enabling { enabled: true }
+        );
+        assert_eq!(
+            share_stage(
+                &share,
+                &applied_with(id, true),
+                Some(&ConnectOrigin::Share { enabled: false })
+            ),
+            ShareStage::Enabling { enabled: false },
+            "a disable is in flight, so the old `applied` does not make it Ready"
+        );
+    }
+
+    /// A move started by a **key** does not put the Share modal into Enabling.
+    ///
+    /// The origin exists precisely to tell the two apart (`D-07`): a user who pressed `_` on the main
+    /// screen while the modal happened to be open is not waiting on the modal's behalf.
+    #[test]
+    fn a_key_move_does_not_put_the_modal_into_enabling() {
+        let id = ServerId::new();
+        let share = ShareState {
+            selected: Some(id),
+            ..ShareState::default()
+        };
+        assert_eq!(
+            share_stage(&share, &applied_with(id, true), Some(&ConnectOrigin::Key)),
+            ShareStage::Ready
+        );
+    }
+
+    /// The URI is the canonical string, with the port from `applied` and the address from the modal.
+    ///
+    /// Both halves are asserted at once because that is the whole point of the function: the address
+    /// can only come from the sampled interface (never `0.0.0.0`, which is what `applied` holds) and
+    /// the port can only come from `applied` (never a hardcoded 2080, which `NEKOTUI_BASE_PORT` can
+    /// move — `D-22`).
+    #[test]
+    fn the_uri_takes_the_address_from_the_sample_and_the_port_from_applied() {
+        let id = ServerId::new();
+        let mut state = test_state();
+        state.runtime.applied = applied_with(id, true);
+        let share = ShareState {
+            selected: Some(id),
+            addresses: vec![neko_platform::net::LanInterface {
+                name: "en0".to_owned(),
+                address: "192.168.3.202".parse().expect("a literal address"),
+                prefix_len: 24,
+            }],
+            ..ShareState::default()
+        };
+        assert_eq!(
+            state.share_uri_for(&share).as_deref(),
+            Some("socks5://192.168.3.202:2081"),
+            "the wildcard `applied` binds on must never reach the URI"
+        );
+    }
+
+    /// `Tab` walks the sampled list, and a URI with no address or no selection is `None`.
+    #[test]
+    fn the_uri_is_none_without_an_address_or_a_selection() {
+        let id = ServerId::new();
+        let mut state = test_state();
+        state.runtime.applied = applied_with(id, true);
+        let no_address = ShareState {
+            selected: Some(id),
+            ..ShareState::default()
+        };
+        assert_eq!(state.share_uri_for(&no_address), None);
+
+        let with_address = ShareState {
+            addresses: vec![neko_platform::net::LanInterface {
+                name: "en0".to_owned(),
+                address: "192.168.3.202".parse().expect("a literal address"),
+                prefix_len: 24,
+            }],
+            ..ShareState::default()
+        };
+        assert_eq!(state.share_uri_for(&with_address), None, "nothing selected");
+        assert_eq!(
+            with_address.current_address().map(|i| i.name.as_str()),
+            Some("en0")
+        );
+    }
+
+    /// The Share modal is offered only when the owner announces the capability (`D-17`).
+    #[test]
+    fn the_share_capability_gates_the_feature() {
+        let mut state = test_state();
+        assert!(!state.lan_share_capable(), "a daemon of the older build");
+        state
+            .status
+            .info
+            .capabilities
+            .push(neko_domain::CAP_LAN_SHARE.to_owned());
+        assert!(state.lan_share_capable());
     }
 }
