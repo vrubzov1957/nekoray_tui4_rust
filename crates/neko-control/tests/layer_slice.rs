@@ -657,22 +657,36 @@ async fn cancel_after_apply_is_refused() {
 
 // ── API surface (§10.3) ──────────────────────────────────────────────────────────────────────────
 
-/// `§10.3`/`§16.5`: the minor version moved and the capability is declared, which is what a client
-/// checks before it shows the restore hint.
+/// `§10.3`/`§16.5`: the minor version moved and the capabilities are declared, which is what a client
+/// checks before it shows the restore hint or the Share modal.
+///
+/// The pair moved to `3` in iteration 53 (`ADR-0145`): LAN sharing added `POST /v1/runtime/lan/set`
+/// and the `lan_share` capability without removing anything, which is what an additive change means.
+/// Both capabilities are asserted together because both are read the same way — a client that trusted
+/// the version and found a name absent has no way to tell "not implemented" from "spelled
+/// differently". The value is **pinned**, so the next additive change fails this test until it is
+/// accompanied by its own decision, exactly as the static verifier's twin check does.
 #[tokio::test]
-async fn api_minor_is_two_and_declares_layer() {
+async fn api_minor_is_three_and_declares_both_capabilities() {
     let root = TempRoot::new("api-minor");
     let service = root.service().await;
     let info = service.info();
     assert_eq!(info.api_major, 1);
-    assert_eq!(info.api_minor, 2);
-    assert!(
-        info.capabilities
-            .iter()
-            .any(|capability| capability == "layer"),
-        "the layer capability is what gates the interface: {:?}",
-        info.capabilities
-    );
+    assert_eq!(info.api_minor, 3);
+    // The `lan_share` name is read from its one definition rather than spelled again: a second
+    // literal here is exactly what the rule against one exists to prevent, and
+    // `check_lan_share_invariants` fails the build for it — which is how this test was caught
+    // spelling it. What is asserted is that the **constant** is announced, which is the pair a
+    // client actually relies on.
+    for capability in ["layer", neko_domain::CAP_LAN_SHARE] {
+        assert!(
+            info.capabilities
+                .iter()
+                .any(|declared| declared == capability),
+            "`{capability}` is what gates an interface feature: {:?}",
+            info.capabilities
+        );
+    }
 }
 
 /// `§10.2`/`§16.5`: the bootstrap carries the summary, and it is `None` before anything is saved.

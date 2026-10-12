@@ -1214,9 +1214,24 @@ Pinned Shift+1..9 semantics:
 
 - loopback: bind SOCKS inbound to `127.0.0.1`;
 - shared: bind to `0.0.0.0` (and appropriate IPv6 behavior only after explicit support test);
-- changing share state restarts only the affected runtime plane;
+- changing share state restarts the **whole slot**, not a plane inside it. The listen address is part
+  of the slot's compiled config, so flipping `share_lan` changes the slot's `semantic_hash` and the
+  slot is rebuilt — a live connection on it drops for a moment. The boundary is the slot and nothing
+  smaller; a per-plane restart would need an ADR;
 - UI must visibly distinguish LAN-shared runtime marker;
 - enabling LAN share logs a warning that local network peers can use that proxy port.
+
+The modal, the URI and the absolute intent are specified by
+`docs/architecture/nekotui-lan-share-implementation-handbook-v1.md` (iteration 53), which refines
+this section:
+
+- `n` opens the **Share** modal from the main screen and from the `m` window; `_` keeps the toggling
+  meaning above;
+- the modal acts on `applied` and sends an **absolute** `enabled` flag (`POST /v1/runtime/lan/set`),
+  never a toggle — after a refused apply `desired` holds an attempt that `applied` never confirmed,
+  and a toggling request computed from `desired` would invert the intent it was asked to set;
+- the address the user is told to dial is `socks5://<ipv4>:<port>`, built by exactly one function
+  (`neko_domain::lan::share_uri`), and is shown with a QR code and copied with `y`.
 
 ### 9.6 Import operations
 

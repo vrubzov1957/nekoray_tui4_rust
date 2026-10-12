@@ -18,7 +18,11 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph},
 };
 
-pub fn draw(frame: &mut Frame, state: &mut UiState) {
+pub fn draw(
+    frame: &mut Frame,
+    state: &mut UiState,
+    share_pending: Option<crate::state::ConnectOrigin>,
+) {
     let area = frame.area();
     frame.render_widget(
         Block::default().style(Style::default().bg(theme::BASE)),
@@ -34,7 +38,7 @@ pub fn draw(frame: &mut Frame, state: &mut UiState) {
             .block(Block::default().borders(Borders::ALL).title(" NekoTUI ")),
             area,
         );
-        modal::render(frame, state);
+        modal::render(frame, state, share_pending);
         return;
     }
     let lay = layout::split(area);
@@ -44,7 +48,7 @@ pub fn draw(frame: &mut Frame, state: &mut UiState) {
     if state.effects_enabled {
         effects::render(frame, area, state.effects_tick);
     }
-    modal::render(frame, state);
+    modal::render(frame, state, share_pending);
 }
 
 fn render_server_panel(frame: &mut Frame, state: &mut UiState, area: Rect) {

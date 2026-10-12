@@ -249,6 +249,32 @@ pub(crate) struct Inner {
     /// The restore's stage, so the cancel path and the interface can ask "may this still be
     /// cancelled" without holding the gate.
     pub(crate) layer_stage: Arc<AtomicU8>,
+    /// The read-modify-write gate every **public** runtime move is taken under
+    /// (`nekotui-lan-share-implementation-handbook-v1.md` `D-05`, §8.2).
+    ///
+    /// # Why a gate and not a `try_lock`
+    ///
+    /// Every move here reads the plan, changes one field and applies it — `desired.share_lan` for the
+    /// LAN key, `desired.tun_enabled` for TUN, the connection list for a connect. Two of them running
+    /// concurrently read the *same* plan and the second writes a plan that never saw the first's
+    /// change, so one of the two user actions is silently lost. `ensure_runtime_free` does not cover
+    /// this: it `try_lock`s [`Self::layer_gate`] and drops the guard on the next line, so it answers
+    /// "is a snapshot operation running" and nothing else.
+    ///
+    /// # Why it waits instead of refusing
+    ///
+    /// A refusal would be visible to the user as a failed keypress for an operation that is merely
+    /// queued behind another — and the two moves are ordered by the user's own presses, so the second
+    /// is the one they meant to happen second. `D-05` accepts the serialisation cost for that reason.
+    ///
+    /// # The lock order, and the deadlock it prevents
+    ///
+    /// `layer_gate` (checked, never held) → `move_gate`. `move_gate` is **never** taken while
+    /// `layer_gate` is held: the restore transaction holds `layer_gate` for its whole duration and
+    /// calls the internal apply paths directly, so a restore that took this gate would deadlock
+    /// against a move that is waiting for the restore to finish. The rule is enforced by construction
+    /// rather than by a check — the restore never calls a public move.
+    pub(crate) move_gate: Mutex<()>,
 }
 
 impl std::fmt::Debug for AppService {
@@ -277,6 +303,27 @@ struct LoadedRuntimeSpecs {
     /// deduplicated. Empty for a plan of ordinary servers, which is what keeps the TUN's config
     /// byte-identical to before.
     tun_route_exclude_endpoints: Vec<Endpoint>,
+}
+
+/// What a LAN-sharing move is asked to do (`nekotui-lan-share-implementation-handbook-v1.md` `D-02`,
+/// `D-03`).
+///
+/// Two arms rather than a `bool`, because the two callers mean different things by the same field.
+/// The modal and the API state an **absolute** intent — "share this" or "stop sharing this" — because
+/// they act on the applied state the user is looking at, which may have moved since. The `_` key means
+/// "the other one", relative to the plan the daemon holds **right now**, which is the meaning that key
+/// has always had.
+///
+/// `Flip` is resolved inside the move gate against a freshly read plan, and that is the whole reason
+/// the arm exists rather than the caller reading `desired` itself: a flip computed outside the gate
+/// would be computed against a plan another move is about to replace, which is the lost update the
+/// gate exists to prevent.
+#[derive(Debug, Clone, Copy)]
+enum LanIntent {
+    /// An absolute intent: the Share modal, and `POST /v1/runtime/lan/set`.
+    Set(bool),
+    /// `_`: the other of whatever the plan currently holds.
+    Flip,
 }
 
 impl AppService {
@@ -316,6 +363,7 @@ impl AppService {
                 parse_jobs: Arc::new(Semaphore::new(2)),
                 layer_gate: Arc::new(Mutex::new(())),
                 layer_stage: Arc::new(AtomicU8::new(LayerStage::Done as u8)),
+                move_gate: Mutex::new(()),
             }),
         };
         // Subscribe before any recovery/apply work so early sing-box startup output cannot be
@@ -498,7 +546,11 @@ impl AppService {
             // `2` since the snapshot layer: the minor version is what a client reads to know whether
             // the `layer` capability it is about to use exists (snapshot handbook §10.3). A minor
             // bump is the contract for an additive change, and every layer route is additive.
-            api_minor: 2,
+            //
+            // `3` since LAN sharing (`D-17`, `R-09`): `POST /v1/runtime/lan/set` is a new route and
+            // `lan_share` is a new capability, and neither removes the old `/v1/runtime/lan` route or
+            // its meaning — an older client keeps working against this daemon unchanged.
+            api_minor: 3,
             app_version: self.inner.cfg.app_version.clone(),
             instance_id: self.inner.cfg.instance_id,
             capabilities: vec![
@@ -516,6 +568,11 @@ impl AppService {
                 // hint or reacts to `f`/`F` against a daemon, so that an older daemon's silence is
                 // "the feature is not there" rather than a key that appears to do nothing.
                 "layer".into(),
+                // `D-17`: the Share modal is shown only when the owner announces this. The name is
+                // `neko_domain::CAP_LAN_SHARE`, defined once, and `scripts/verify-static.py` fails if
+                // a second literal appears — a typo on either side would hide the whole feature
+                // silently, which is exactly what a single definition prevents.
+                neko_domain::CAP_LAN_SHARE.into(),
             ],
             sing_box_version: self.inner.cfg.sing_box_version.clone(),
             xray_version: self.inner.cfg.xray_version.clone(),
@@ -1653,6 +1710,9 @@ impl AppService {
         server_id: ServerId,
     ) -> Result<RuntimeSnapshot, PublicError> {
         self.ensure_runtime_free()?;
+        // `D-05`: the read-modify-write below is taken under the move gate, so a concurrent LAN flip
+        // or TUN toggle cannot read the plan this call is about to replace. Held across the apply.
+        let _move = self.inner.move_gate.lock().await;
         let profile = self.active_profile().await?;
         let server = self.load_compatible_server(server_id).await?;
         // `ADR-0112`: a WARP row's peer is a local sidecar this product owns, so the sidecar has to be
@@ -1737,6 +1797,26 @@ impl AppService {
         pinned_port: Option<u16>,
     ) -> Result<RuntimeSnapshot, PublicError> {
         self.ensure_runtime_free()?;
+        // `D-05`. The body is [`Self::toggle_aux_locked`] rather than inline because exactly one
+        // internal caller — `zapret_enable_at`, which frees a slot before publishing an exit on it —
+        // must reach it **without** this gate: it takes no gate of its own, so a second acquisition
+        // here would be a deadlock rather than a nested lock.
+        let _move = self.inner.move_gate.lock().await;
+        self.toggle_aux_locked(server_id, pinned_port).await
+    }
+
+    /// The body of [`Self::toggle_aux`], **without** the move gate and **without** the snapshot-gate
+    /// check.
+    ///
+    /// Both omissions are the caller's contract: a caller must already have passed
+    /// `ensure_runtime_free` and must not hold `move_gate`. The public method does both; the one
+    /// internal caller (`zapret_enable_at`) does the check itself and deliberately does not take the
+    /// gate, because the operation it is part of is longer than a runtime move.
+    async fn toggle_aux_locked(
+        &self,
+        server_id: ServerId,
+        pinned_port: Option<u16>,
+    ) -> Result<RuntimeSnapshot, PublicError> {
         let profile = self.active_profile().await?;
         let server = self.load_compatible_server(server_id).await?;
         // The same prerequisite as `connect_primary`'s, for the same reason: an AUX listener dials the
@@ -1987,25 +2067,100 @@ impl AppService {
         Ok(())
     }
 
+    /// Share a connection with the local network, or stop sharing it — an **absolute** intent
+    /// (`nekotui-lan-share-implementation-handbook-v1.md` `D-03`).
+    ///
+    /// # Why the intent is absolute and not a toggle
+    ///
+    /// The modal acts on what the user is looking at, and what the user is looking at is the
+    /// **applied** state. `apply_failure` deliberately leaves `desired` holding the attempt that
+    /// failed while `applied` keeps the state that is really running (`F-3`), so after a refused
+    /// enable the two disagree — and a *toggling* request computed from `desired` would then turn the
+    /// feature **off** on the retry that was meant to turn it on (the defect this decision closes).
+    /// Stating the target instead makes the request idempotent: asking twice for the same thing
+    /// changes nothing the second time, and a retry after a failure is a retry.
+    ///
+    /// `_` keeps the toggling meaning users already have for it, resolved against the plan the daemon
+    /// holds at the moment the gate is taken — see [`Self::toggle_lan`].
+    pub async fn set_lan(
+        &self,
+        server_id: ServerId,
+        enabled: bool,
+    ) -> Result<RuntimeSnapshot, PublicError> {
+        self.lan_move(server_id, LanIntent::Set(enabled)).await
+    }
+
+    /// The `_` key's move: the other of whatever the plan currently holds (`D-02`).
+    ///
+    /// The semantics of the key are unchanged — it is the quick flip it always was. What changed is
+    /// where the "what does it currently hold" is read: inside the move gate, from a plan no other
+    /// move is in the middle of replacing.
     pub async fn toggle_lan(&self, server_id: ServerId) -> Result<RuntimeSnapshot, PublicError> {
+        self.lan_move(server_id, LanIntent::Flip).await
+    }
+
+    /// The one read-modify-write of `share_lan` (`R-02`), and the only place it is written.
+    ///
+    /// # The shape
+    ///
+    /// `ensure_runtime_free` (a *check* on the snapshot gate, released at once) → `move_gate` held for
+    /// the whole of the read-modify-write including the apply → read the plan → decide → write one
+    /// field → bump the generation → apply. Holding the gate across the apply is what makes two moves
+    /// **serialise** rather than race: the second reads the plan the first produced.
+    ///
+    /// # The generation (`D-20`)
+    ///
+    /// `max(applied, desired) + 1`, not `applied + 1`. The coordinator refuses a plan whose
+    /// generation is not strictly greater than what it holds, so after a failed apply — which leaves
+    /// `desired` ahead of `applied` — `applied + 1` can name a generation that already exists and the
+    /// retry is refused as `stale`. Taking the maximum makes the number strictly increasing within
+    /// the process, and a `stale generation` conflict then means the gate was bypassed, which is a bug
+    /// rather than a user-visible case.
+    ///
+    /// # The no-op
+    ///
+    /// Returned only when **both** halves already hold the target: the intent in `desired` and the
+    /// truth in `applied`. `desired` alone is not enough — after a failure it holds an intent that was
+    /// never applied, and answering that with "nothing to do" would leave the user looking at a modal
+    /// that says the change happened when it did not.
+    async fn lan_move(
+        &self,
+        server_id: ServerId,
+        intent: LanIntent,
+    ) -> Result<RuntimeSnapshot, PublicError> {
         self.ensure_runtime_free()?;
+        let _move = self.inner.move_gate.lock().await;
         let profile = self.active_profile().await?;
         let current = self.inner.runtime.snapshot();
-        let mut desired = current.desired.clone().ok_or_else(|| {
-            PublicError::new(ErrorCode::RuntimeConflict, "server is not connected")
-        })?;
-        let conn = desired
+        let not_connected =
+            || PublicError::new(ErrorCode::RuntimeConflict, "server is not connected");
+        let mut desired = current.desired.clone().ok_or_else(not_connected)?;
+        let applied_share = current
+            .applied
             .connections
-            .iter_mut()
-            .find(|c| c.server_id == server_id)
-            .ok_or_else(|| {
-                PublicError::new(ErrorCode::RuntimeConflict, "server is not connected")
-            })?;
-        conn.share_lan = !conn.share_lan;
-        let enabled = conn.share_lan;
-        desired.generation = current.applied.generation.saturating_add(1);
+            .iter()
+            .find(|connection| connection.server_id == server_id)
+            .map(|connection| connection.share_lan);
+        let target = {
+            let connection = desired
+                .connections
+                .iter_mut()
+                .find(|connection| connection.server_id == server_id)
+                .ok_or_else(not_connected)?;
+            let target = match intent {
+                LanIntent::Set(value) => value,
+                LanIntent::Flip => !connection.share_lan,
+            };
+            if connection.share_lan == target && applied_share == Some(target) {
+                return Ok(current);
+            }
+            connection.share_lan = target;
+            target
+        };
+        let base = current.applied.generation.max(desired.generation);
+        desired.generation = base.saturating_add(1);
         let snapshot = self.apply_runtime(desired, profile).await?;
-        if enabled {
+        if target {
             self.inner.events.log("warn", format!("LAN sharing enabled for {server_id}; local network peers can use this SOCKS port")).await;
         } else {
             self.inner
@@ -2038,6 +2193,11 @@ impl AppService {
     /// 3. otherwise a refusal that asks for a selection.
     pub async fn toggle_tun(&self) -> Result<RuntimeSnapshot, PublicError> {
         self.ensure_runtime_free()?;
+        // `D-05`, and the race it was written for: `_` flips `desired.share_lan` while `t` flips
+        // `desired.tun_enabled`, and without a shared gate each reads the plan the other is about to
+        // replace — so one of the two user actions disappears. The gate is what makes the second read
+        // the first's result.
+        let _move = self.inner.move_gate.lock().await;
         let profile = self.active_profile().await?;
         let current = self.inner.runtime.snapshot();
         let mut desired = current.desired.clone().unwrap_or(DesiredRuntime {
@@ -2132,6 +2292,10 @@ impl AppService {
         if !enabled {
             return self.disable_system_proxy_owned().await;
         }
+        // `D-05`: the enable path may resolve and apply a Primary, which is a read-modify-write of the
+        // plan like any other move. The disable path above touches no plan and deliberately returns
+        // before the gate — it is an OS write, not a runtime move.
+        let _move = self.inner.move_gate.lock().await;
         let mut runtime = self.inner.runtime.snapshot();
         // The system proxy dials the Primary's port, so an AUX-only (or empty) runtime has to
         // have a Primary resolved before it can be pointed at — the same rule TUN follows, and
@@ -3896,6 +4060,10 @@ impl AppService {
         expected_generation: Option<u64>,
     ) -> Result<RuntimeSnapshot, PublicError> {
         self.ensure_runtime_free()?;
+        // `D-05`: chain intent is a field of the plan, so this is a read-modify-write like the LAN
+        // and TUN moves. The gate is taken **before** the snapshot below, which is what makes the
+        // `expected_generation` token a token against a plan no other move is editing.
+        let _move = self.inner.move_gate.lock().await;
         let profile = self.active_profile().await?;
         let current = self.inner.runtime.snapshot();
         // `§4.2`/`§8.3`: the token is checked **first** — before the no-op shortcut below and before
@@ -5589,6 +5757,8 @@ impl AppService {
     /// snapshot.
     pub async fn disconnect_primary(&self) -> Result<RuntimeSnapshot, PublicError> {
         self.ensure_runtime_free()?;
+        // `D-05`: dropping the Primary is a read-modify-write of the connection list.
+        let _move = self.inner.move_gate.lock().await;
         let current = self.inner.runtime.snapshot();
         let Some(primary) = current
             .desired
@@ -5754,7 +5924,10 @@ impl AppService {
         if let Some(port) = port
             && let Some(holder) = runtime_port_holder(Some(&self.inner.runtime), port)
         {
-            self.toggle_aux(holder, Some(port)).await?;
+            // The gate-free body: this call is one step of a longer operation (freeing the slot,
+            // then starting the exit container) and must not take the move gate, which a public
+            // move may be holding. The snapshot gate was checked at the top of this function.
+            self.toggle_aux_locked(holder, Some(port)).await?;
             if let Some(still) = runtime_port_holder(Some(&self.inner.runtime), port) {
                 return Err(PublicError::new(
                     ErrorCode::RuntimeConflict,

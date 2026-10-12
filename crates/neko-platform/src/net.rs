@@ -52,9 +52,80 @@ pub struct LanInterface {
 /// loopback endpoint, which is always dialable from this machine, rather than the unusable wildcard.
 #[must_use]
 pub fn lan_interface() -> Option<LanInterface> {
-    let enumerated = if_addrs::get_if_addrs().unwrap_or_default();
-    let hint = route_hint();
-    choose_lan(&candidates(&enumerated), hint).or_else(|| hint.map(without_name))
+    resolve_lan(if_addrs::get_if_addrs(), route_hint)
+}
+
+/// The one place the address is decided, as a pure function of what enumeration said (`R-06`).
+///
+/// # The fallback is on `Err`, and that is the whole point
+///
+/// `ADR-0053` decision 1 makes the UDP-connect trick a fallback **only for a failed enumeration**, and
+/// this signature is what makes that rule checkable: the enumeration's `Result` is passed in whole, so
+/// the `Ok` arm cannot reach the hint as an answer. The version before this one could — it built its
+/// candidate list from `get_if_addrs().unwrap_or_default()`, which erases the `Err` and leaves an
+/// empty list, and then ran `.or_else(|| hint.map(without_name))` on the *result of choosing from that
+/// list*. On a machine whose only routable address is its own TUN — the exact machine the module was
+/// rewritten for — choosing from the real list correctly returned `None` and the `or_else` immediately
+/// substituted the tunnel address the default route pointed at. The comment described the fallback as
+/// "only when enumeration found nothing" while the code applied it whenever enumeration found nothing
+/// *usable*, which is a different and much larger set.
+///
+/// Taking `std::io::Result` rather than `&[Interface]` is therefore not a style choice: it is the only
+/// shape in which "enumeration failed" and "enumeration succeeded and found no LAN address" are
+/// distinguishable at the call site, and it is what makes the regression a unit test
+/// (`a_failed_enumeration_falls_back_and_a_successful_one_does_not`) rather than a comment.
+///
+/// `hint` is a closure rather than a value so that the UDP socket is not opened at all when the
+/// enumeration succeeded — the common case, and the one on the `m` window's refresh path.
+#[must_use]
+pub fn resolve_lan(
+    enumerated: std::io::Result<Vec<if_addrs::Interface>>,
+    hint: impl FnOnce() -> Option<Ipv4Addr>,
+) -> Option<LanInterface> {
+    match enumerated {
+        Ok(list) => choose_lan(&candidates(&list), hint()),
+        Err(_) => hint().map(without_name),
+    }
+}
+
+/// Every LAN address the machine holds, best first, for the modal's `Tab` to walk (`D-08`).
+///
+/// The ranking is [`choose_lan`]'s own, so the first element **is** what [`lan_interface`] returns —
+/// a list whose head disagreed with the chosen answer would let a user `Tab` away from the address the
+/// `m` window shows and back into an inconsistency nobody could explain.
+///
+/// The virtual interfaces are filtered out here too, not only in [`choose_lan`]: `Tab` walks this
+/// list, and a tunnel or a container bridge reachable by `Tab` would be an address the interface
+/// offers a user that no device on the LAN can dial — the one claim `HB` §9.7 forbids outright.
+///
+/// On a failed enumeration the list is the single route-hint entry, or empty when there is no hint.
+/// The hint is *not* offered as a `Tab` candidate when enumeration succeeded: it names no interface
+/// (`"the default route"`) and would rank against real ones on a rule about interfaces.
+#[must_use]
+pub fn lan_candidates(
+    enumerated: std::io::Result<Vec<if_addrs::Interface>>,
+    hint: impl FnOnce() -> Option<Ipv4Addr>,
+) -> Vec<LanInterface> {
+    match enumerated {
+        Ok(list) => ranked(&candidates(&list), hint()),
+        Err(_) => hint().map(without_name).into_iter().collect(),
+    }
+}
+
+/// Every LAN address this machine holds, best first — the sampling entry point (`D-08`, `R-05`).
+///
+/// The impure twin of [`lan_candidates`], in the same relation [`lan_interface`] has to
+/// [`resolve_lan`]: it supplies the two arguments the pure function takes. It exists because the
+/// caller that needs the whole list — the Share modal's `Tab` — is the TUI, which depends on this
+/// crate and **not** on `if-addrs`, so it has no way to enumerate for itself. Calling this instead of
+/// adding a second dependency edge is the cheaper of the two, and it keeps the "which interfaces are
+/// LAN candidates" policy in the one module that documents it.
+///
+/// Sampling is a syscall plus a UDP socket, so callers must call it on a keystroke and never on a draw
+/// path (`R-05`).
+#[must_use]
+pub fn lan_addresses() -> Vec<LanInterface> {
+    lan_candidates(if_addrs::get_if_addrs(), route_hint)
 }
 
 /// The machine's own IPv4 address on the local network, if there is one.
@@ -92,9 +163,10 @@ pub fn port_is_free(addr: SocketAddr) -> bool {
 
 /// An address found by the UDP-connect trick, named after the interface it was found on.
 ///
-/// A last resort, and documented as one: it is reached only when enumeration found nothing, which is
-/// the case where the trick's answer is the only address-shaped thing available. It is *not* used to
-/// choose among enumerated candidates except as the tie-breaker [`choose_lan`] documents.
+/// A last resort, and documented as one: [`resolve_lan`] reaches it only when enumeration **failed**,
+/// which is the case where the trick's answer is the only address-shaped thing available. It is *not*
+/// used to choose among enumerated candidates — there it is only the tie-breaker [`preference_key`]
+/// documents, and an address that matches no candidate is simply discarded.
 fn without_name(address: Ipv4Addr) -> LanInterface {
     LanInterface {
         name: "the default route".to_owned(),
@@ -440,13 +512,23 @@ fn preference_key(candidate: &LanInterface, hint: Option<Ipv4Addr>) -> (u8, u8, 
 /// regression that produced this module — a TUN and a virtual-machine bridge alongside `en0` — is a
 /// test case rather than a comment.
 fn choose_lan(candidates: &[LanInterface], hint: Option<Ipv4Addr>) -> Option<LanInterface> {
+    ranked(candidates, hint).into_iter().next()
+}
+
+/// The candidates that survived the filter, best first — the shared ranking behind
+/// [`choose_lan`] and [`lan_candidates`].
+///
+/// One function rather than the same `filter`/`sort` pair written twice, because the two callers must
+/// agree: `lan_candidates(...)[0]` has to be `lan_interface()`, and two copies of a ranking policy
+/// are two policies the moment either is edited.
+fn ranked(candidates: &[LanInterface], hint: Option<Ipv4Addr>) -> Vec<LanInterface> {
     let mut usable = candidates
         .iter()
         .filter(|candidate| is_usable(candidate))
         .cloned()
         .collect::<Vec<_>>();
     usable.sort_by(|left, right| preference_key(left, hint).cmp(&preference_key(right, hint)));
-    usable.into_iter().next()
+    usable
 }
 
 #[cfg(test)]
@@ -458,6 +540,25 @@ mod tests {
             name: name.to_owned(),
             address: address.parse().expect("a test address is a literal"),
             prefix_len,
+        }
+    }
+
+    /// An enumerated interface, built by hand — the shape [`if_addrs`] hands the resolver.
+    ///
+    /// The point of `resolve_lan` taking `std::io::Result<Vec<Interface>>` is that the "enumeration
+    /// failed" case is a value rather than an environment, so the tests can construct both halves.
+    fn interface(name: &str, address: &str, prefix_len: u8) -> if_addrs::Interface {
+        if_addrs::Interface {
+            name: name.to_owned(),
+            addr: IfAddr::V4(if_addrs::Ifv4Addr {
+                ip: address.parse().expect("a test address is a literal"),
+                netmask: Ipv4Addr::new(255, 255, 255, 0),
+                prefixlen: prefix_len,
+                broadcast: None,
+            }),
+            index: None,
+            oper_status: if_addrs::IfOperStatus::Up,
+            is_p2p: false,
         }
     }
 
@@ -597,6 +698,129 @@ mod tests {
     #[test]
     fn nothing_to_choose_is_none() {
         assert_eq!(choose_lan(&[], None), None);
+    }
+
+    /// An enumeration that found only a tunnel has no LAN address — the C8 defect, as a test.
+    ///
+    /// The route hint names the tunnel, and before the fix that was enough for it to become the
+    /// answer: the fallback ran whenever *choosing* returned `None`, which on this machine it
+    /// correctly did. The hint is present here on purpose, so the assertion is "the hint is available
+    /// and is still not used".
+    #[test]
+    fn a_successful_enumeration_with_only_a_tunnel_does_not_fall_back_to_the_route_hint() {
+        let enumerated = Ok(vec![interface("utun4", "172.19.0.1", 30)]);
+        assert_eq!(
+            resolve_lan(enumerated, || Some("172.19.0.1".parse().unwrap())),
+            None,
+            "the tunnel holds the default route, but no device on the LAN can dial it"
+        );
+    }
+
+    /// The physical interface wins when it is enumerated beside the tunnel.
+    #[test]
+    fn the_physical_interface_wins_beside_a_tunnel() {
+        let enumerated = Ok(vec![
+            interface("en0", "192.168.3.202", 24),
+            interface("utun4", "172.19.0.1", 30),
+        ]);
+        let chosen = resolve_lan(enumerated, || Some("172.19.0.1".parse().unwrap()));
+        assert_eq!(
+            chosen.map(|interface| interface.name),
+            Some("en0".to_owned())
+        );
+    }
+
+    /// A failed enumeration is the one case the route hint answers, and the fallback is named.
+    #[test]
+    fn a_failed_enumeration_falls_back_to_the_named_route_hint() {
+        let chosen = resolve_lan(Err(std::io::Error::other("no enumeration")), || {
+            Some("10.0.0.5".parse().unwrap())
+        });
+        assert_eq!(
+            chosen,
+            Some(LanInterface {
+                name: "the default route".to_owned(),
+                address: "10.0.0.5".parse().unwrap(),
+                prefix_len: 0,
+            })
+        );
+    }
+
+    /// A failed enumeration with no route has no answer either.
+    #[test]
+    fn a_failed_enumeration_without_a_route_is_none() {
+        assert_eq!(resolve_lan(Err(std::io::Error::other("x")), || None), None);
+    }
+
+    /// An empty enumeration is a **success**, not a failure: the hint must not answer it.
+    ///
+    /// This is the distinction the old signature could not express, and the one that matters — a
+    /// machine that enumerated fine and holds no LAN address must not be handed the address its
+    /// default route points at.
+    #[test]
+    fn an_empty_enumeration_is_not_a_failed_one() {
+        assert_eq!(
+            resolve_lan(Ok(Vec::new()), || Some("10.0.0.5".parse().unwrap())),
+            None,
+            "the machine enumerated fine and holds no LAN address"
+        );
+    }
+
+    /// A container bridge is enumerated and still not an answer.
+    #[test]
+    fn a_container_bridge_alone_is_not_a_lan_address() {
+        let enumerated = Ok(vec![interface("docker0", "172.17.0.1", 16)]);
+        assert_eq!(resolve_lan(enumerated, || None), None);
+    }
+
+    /// `Tab` walks only what the resolver would accept, and its head is the chosen answer.
+    ///
+    /// The two halves are one assertion on purpose: a candidate list whose head disagreed with
+    /// `lan_interface` would let a user `Tab` away from the address the `m` window shows.
+    #[test]
+    fn the_candidate_list_holds_only_the_usable_interfaces_and_starts_with_the_answer() {
+        let enumerated = Ok(vec![
+            interface("en0", "192.168.3.202", 24),
+            interface("utun4", "172.19.0.1", 30),
+            interface("docker0", "172.17.0.1", 16),
+        ]);
+        let candidates = lan_candidates(enumerated, || Some("172.19.0.1".parse().unwrap()));
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|interface| interface.name.as_str())
+                .collect::<Vec<_>>(),
+            ["en0"],
+            "a tunnel and a container bridge are not addresses a device can dial"
+        );
+    }
+
+    /// A failed enumeration offers the hint as one candidate, so `Tab` still has something to show.
+    #[test]
+    fn a_failed_enumeration_offers_the_route_hint_as_one_candidate() {
+        let candidates = lan_candidates(Err(std::io::Error::other("x")), || {
+            Some("10.0.0.5".parse().unwrap())
+        });
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].name, "the default route");
+    }
+
+    /// Two physical interfaces rank by the route hint first, and `lan_candidates` keeps both.
+    #[test]
+    fn the_candidate_list_keeps_both_physical_interfaces_in_ranked_order() {
+        let enumerated = Ok(vec![
+            interface("en0", "192.168.3.202", 24),
+            interface("en7", "192.168.9.7", 24),
+        ]);
+        let candidates = lan_candidates(enumerated, || Some("192.168.9.7".parse().unwrap()));
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|interface| interface.name.as_str())
+                .collect::<Vec<_>>(),
+            ["en7", "en0"],
+            "the interface the default route leaves through comes first"
+        );
     }
 
     /// The answer is a real interface of this machine, and never a tunnel or a bridge.

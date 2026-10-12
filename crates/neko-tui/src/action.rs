@@ -13,6 +13,19 @@ pub enum Action {
     ToggleAux,
     ToggleAuxPinned(u8),
     ToggleLan,
+    /// The `n` key: open the Share-over-LAN modal (`nekotui-lan-share-implementation-handbook-v1.md`
+    /// `D-01`).
+    ///
+    /// A key of its own rather than a modifier on [`Self::ToggleLan`], because the two are different
+    /// acts: `_` flips the flag for the row under the cursor and says nothing else, while this opens a
+    /// window that names the address, the interface and a URI a device can be handed. The handbook
+    /// fixes `n` — "network" — after rejecting `c` (reserved by `ADR-0136` and pinned by
+    /// `chain_is_shift_c_in_both_layouts_and_plain_c_stays_free`), `h` (next to `Shift+H`, which
+    /// changes the plan) and `r` (which is refresh inside the `m` window).
+    ///
+    /// It samples the machine's interfaces when it runs, so it is routed in `perform_action`, not in
+    /// `reduce_local` — the same rule the `m` window follows (`R-05`).
+    Share,
     AddServers,
     Paste,
     Details,
@@ -200,6 +213,18 @@ pub const BINDINGS: &[Binding] = &[
         "LAN share",
         Action::ToggleLan,
         HotkeyContext::Servers,
+        false
+    ),
+    // `n` is global and hidden from the main footer, like the other modal-opening keys whose hint
+    // lives where the modal is reached from: the `m` window's own footer carries `n share`
+    // (`modal/mod.rs`), and the help screen lists the row. `footer = false` is `D-01`'s explicit
+    // choice, not an oversight — the main footer is the list of things a row acts on, and this one
+    // opens a window.
+    bind!(
+        "n",
+        "share over LAN",
+        Action::Share,
+        HotkeyContext::Global,
         false
     ),
     bind!(

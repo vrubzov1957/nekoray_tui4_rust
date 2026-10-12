@@ -4,7 +4,10 @@ use crate::{
     input::map_key,
     reducer::reduce_local,
     render, server_details,
-    state::{BackendTransitionRequest, FlashSeverity, ModalState, UiState},
+    state::{
+        BackendTransitionRequest, ConnectOrigin, FlashSeverity, ModalState, ShareStage, ShareState,
+        UiState, share_stage,
+    },
 };
 use crossterm::{
     event::{self, Event as CEvent, KeyCode, KeyModifiers},
@@ -84,6 +87,14 @@ struct PendingPlane {
 /// first one is not.
 struct PendingConnect {
     handle: tokio::task::JoinHandle<Result<neko_domain::RuntimeSnapshot, neko_domain::PublicError>>,
+    /// Where the move was started from, so that a failure lands on the surface that started it
+    /// (`D-07`).
+    ///
+    /// The slot is taken when the task finishes, and the task's own result carries no memory of who
+    /// asked for it — so the answer has to travel beside the handle. Without it, a refused enable
+    /// from the Share modal would be reported by **replacing** the modal with the error screen, which
+    /// is the defect the field exists to close.
+    origin: ConnectOrigin,
 }
 
 /// A container-router availability check running on the Tokio runtime.
@@ -337,6 +348,14 @@ impl PendingWork {
     /// duration; deferring it is what makes the refusal necessary rather than merely polite.
     fn connect_in_flight(&self) -> bool {
         self.connect.is_some()
+    }
+
+    /// Where the in-flight runtime move was started from, if one is in flight (`HB` §6.5).
+    ///
+    /// Read by [`share_stage`], which needs it to answer "is the modal waiting" — and by nothing else,
+    /// which is why it returns the reference rather than a copy of the whole [`ConnectOrigin`].
+    fn connect_origin(&self) -> Option<&ConnectOrigin> {
+        self.connect.as_ref().map(|connect| &connect.origin)
     }
 
     /// Whether a WARP transition is in flight.
@@ -595,7 +614,7 @@ fn run_blocking(
             .is_some_and(|connect| connect.handle.is_finished());
         if connect_finished {
             let finished = pending.connect.take().expect("checked finished above");
-            apply_pending_connect(&mut state, rt.block_on(finished.handle));
+            apply_pending_connect(&mut state, rt.block_on(finished.handle), finished.origin);
             dirty = true;
         }
         let router_finished = pending
@@ -740,7 +759,7 @@ fn run_blocking(
         if dirty {
             guard
                 .terminal
-                .draw(|f| render::draw(f, &mut state))
+                .draw(|f| render::draw(f, &mut state, pending.connect_origin().copied()))
                 .map_err(ioe)?;
             dirty = false;
             traffic_dirty = false;
@@ -856,6 +875,11 @@ fn is_backend_action(action: Action) -> bool {
             | Action::Autostart
             | Action::Info
             | Action::Connections
+            // `n` reaches `perform_action` for the same reason the `m` window does — it opens a modal
+            // and samples the machine's interfaces on the keystroke — not because it calls the
+            // backend. The capability check is the only backend fact it reads, and it reads it from
+            // the status snapshot the TUI already holds.
+            | Action::Share
             | Action::PrevGroup
             | Action::NextGroup
             | Action::RefreshSubscription
@@ -1086,8 +1110,19 @@ enum ConnectIntent {
         id: neko_domain::ServerId,
         port: Option<u16>,
     },
-    /// `=`: toggle LAN sharing on a connection that is already held.
+    /// `_`: toggle LAN sharing on a connection that is already held.
     Lan(neko_domain::ServerId),
+    /// The Share modal: state the LAN-sharing intent **absolutely** (`HB` `D-03`).
+    ///
+    /// A variant of its own rather than a reuse of [`Self::Lan`], and the difference is the whole
+    /// point of the decision: `_` flips whatever the plan holds, while the modal acts on the applied
+    /// state the user is looking at and must therefore say which way it wants to go. Sharing a
+    /// variant would mean the modal's request could be interpreted as a flip — which is how a retry
+    /// after a refused enable turned the feature *off*.
+    LanSet {
+        server_id: neko_domain::ServerId,
+        enabled: bool,
+    },
     /// `Enter` on the row that already holds the role: drop the Primary and keep everything else
     /// (`§7.3` `OFF` п.1, `§7.5` M-8).
     ///
@@ -1108,6 +1143,7 @@ impl ConnectIntent {
             | Self::Lan(id)
             | Self::Aux { id, .. }
             | Self::DisconnectPrimary(id) => *id,
+            Self::LanSet { server_id, .. } => *server_id,
         }
     }
 }
@@ -1269,10 +1305,20 @@ fn request_connect(
         (ConnectIntent::Aux { .. }, false) => "switching the AUX channel…",
         (ConnectIntent::Lan(_), true) => "starting the WARP sidecar, then LAN sharing…",
         (ConnectIntent::Lan(_), false) => "switching LAN sharing…",
+        // Unreachable from here: the modal's arm is [`try_request_lan`], which owns its own notice
+        // because it owns its own refusal. Kept exhaustive rather than `_`-wildcarded so that a new
+        // intent has to make the same decision rather than inheriting this one silently.
+        (ConnectIntent::LanSet { .. }, true) => "starting the WARP sidecar, then LAN sharing…",
+        (ConnectIntent::LanSet { .. }, false) => "switching LAN sharing…",
     };
     let client = client.clone();
     let handle = rt.spawn(async move { run_connect(&client, intent).await });
-    pending.connect = Some(PendingConnect { handle });
+    pending.connect = Some(PendingConnect {
+        handle,
+        // Every caller of this function is a key (`Enter`, `+`, `shift+<n>`, `_`): the modal reaches
+        // the backend through [`try_request_lan`], which is where the other origin is set.
+        origin: ConnectOrigin::Key,
+    });
     state.set_notice(notice.to_owned());
 }
 
@@ -1285,8 +1331,76 @@ async fn run_connect(
         ConnectIntent::Primary(id) => client.connect_primary(id).await,
         ConnectIntent::Aux { id, port } => client.toggle_aux(id, port).await,
         ConnectIntent::Lan(id) => client.toggle_lan(id).await,
+        // The modal's absolute call. `Lan` above keeps the toggling meaning of `_` (`D-02`); this one
+        // states the target, so a retry after a refused enable enables rather than disables (`D-03`).
+        ConnectIntent::LanSet { server_id, enabled } => client.set_lan(server_id, enabled).await,
         ConnectIntent::DisconnectPrimary(_) => client.disconnect_primary().await,
     }
+}
+
+/// Open the Share modal with freshly sampled addresses (`HB` §9.1, `D-08`).
+///
+/// The sampling happens **here**, on the keystroke, and never in a draw (`R-05`): enumerating the
+/// machine's interfaces is a syscall plus a UDP socket, and running one per frame is the freeze the
+/// `m` window already had to be fixed for. The list is therefore a snapshot — the address does not
+/// follow a network change while the modal is open, and `r` re-samples. That is the trade `D-08`
+/// records, chosen over a timer because a network change is rare and a per-frame syscall is not free.
+///
+/// `return_scroll` is the `m` window's offset when the modal is opened from there, carried so that
+/// `Esc` can put the user back where they were (`U5`).
+fn open_share_modal(state: &mut UiState, return_scroll: Option<u16>) {
+    let addresses = neko_platform::net::lan_addresses();
+    state.modal = Some(ModalState::Share(ShareState {
+        addresses,
+        return_scroll,
+        ..ShareState::default()
+    }));
+}
+
+/// Hand a Share-modal LAN move to the backend, or say why it cannot be started (`HB` §10.2, `D-07`).
+///
+/// The modal's counterpart of [`request_connect`], and it differs in the two ways that matter:
+///
+/// * it **returns** the refusal instead of writing a notice, because the modal shows it inside itself
+///   — a footer notice behind a modal is a message the user cannot see, and §10.2 requires the modal
+///   to stay on Pick with the reason;
+/// * it checks all three busy states itself. `request_connect` checks two of them and the third
+///   (`plane_in_flight`) is checked at the plane keys, which the modal never passes through — and a
+///   move issued into a plane switch would be applied against a runtime that switch is about to
+///   replace.
+///
+/// A refusal creates **no** pending work and changes no stage (`HB` §10.2): the modal is exactly as it
+/// was, plus a sentence.
+fn try_request_lan(
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+    state: &mut UiState,
+    pending: &mut PendingWork,
+    server_id: neko_domain::ServerId,
+    enabled: bool,
+) -> Result<(), String> {
+    if pending.connect_in_flight() {
+        return Err("Wait for the current connection change to finish, then try again.".to_owned());
+    }
+    if state.layer_restore_running() {
+        return Err("A snapshot restore is in progress. Try again when it finishes.".to_owned());
+    }
+    if pending.plane_in_flight() {
+        return Err("A plane switch is in progress. Try again when it finishes.".to_owned());
+    }
+    let client = client.clone();
+    let intent = ConnectIntent::LanSet { server_id, enabled };
+    let handle = rt.spawn(async move { run_connect(&client, intent).await });
+    pending.connect = Some(PendingConnect {
+        handle,
+        origin: ConnectOrigin::Share { enabled },
+    });
+    state.set_notice(if enabled {
+        "enabling LAN sharing…".to_owned()
+    } else {
+        "stopping LAN sharing…".to_owned()
+    });
+    Ok(())
 }
 
 /// Land a finished runtime move.
@@ -1294,22 +1408,61 @@ async fn run_connect(
 /// A failure is reported exactly as the inline version reported it — the caller of
 /// [`perform_action`] hands an `Err` to `show_error`, and so does this — so what a user sees when a
 /// connect fails does not depend on which side of the deferral the error was produced on.
+/// Land a finished runtime move, reporting a failure where the move was started (`HB` §10.3, `D-07`).
+///
+/// The success half is unchanged from the inline version: `replace_runtime`, after which the Share
+/// modal computes Ready from `applied` on the next frame. The failure half is the new part, and it is
+/// the whole reason [`PendingConnect`] carries an origin.
 fn apply_pending_connect(
     state: &mut UiState,
     joined: Result<
         Result<neko_domain::RuntimeSnapshot, neko_domain::PublicError>,
         tokio::task::JoinError,
     >,
+    origin: ConnectOrigin,
 ) {
     match joined {
         Ok(Ok(runtime)) => state.replace_runtime(runtime),
-        Ok(Err(error)) => show_error(state, error),
-        Err(join_error) => show_error(
+        Ok(Err(error)) => report_move_failure(state, error, origin),
+        Err(join_error) => report_move_failure(
             state,
             neko_domain::PublicError::new(ErrorCode::Internal, "connect task failed")
                 .detail(join_error.to_string()),
+            origin,
         ),
     }
+}
+
+/// Report a failed runtime move on the surface that started it.
+///
+/// Two surfaces, two behaviours, and the difference is deliberate rather than incidental:
+///
+/// * a **key** has no window of its own to stay in, so the error replaces what is on screen — the
+///   behaviour every move has always had, and what a user pressing `Enter` expects;
+/// * the **Share modal** stays open, because it holds the connection list, the address and the URI the
+///   user was in the middle of using, and because the refusal is usually something they can correct
+///   (a busy runtime, a port in use). The text goes into `ShareState.error`, which the modal renders
+///   — and the stage falls back to Pick by itself, because `applied` did not change (`F-3`).
+///
+/// If the modal is **not** open — `Esc` during Enabling closes it while the operation keeps running
+/// (`HB` §9.4) — the failure falls back to the key path. A silent drop would be the one outcome the
+/// user cannot act on, and the operation genuinely did fail.
+fn report_move_failure(
+    state: &mut UiState,
+    error: neko_domain::PublicError,
+    origin: ConnectOrigin,
+) {
+    let message = match error.detail.as_ref() {
+        Some(detail) => format!("{}\n\n{detail}", error.message),
+        None => error.message.clone(),
+    };
+    if matches!(origin, ConnectOrigin::Share { .. })
+        && let Some(ModalState::Share(share)) = state.modal.as_mut()
+    {
+        share.error = Some(message);
+        return;
+    }
+    show_error(state, error);
 }
 
 /// Hand a plane transition to the runtime and say so immediately.
@@ -2869,6 +3022,19 @@ fn perform_action(
                 scroll: 0,
             });
         }
+        Action::Share => {
+            // `D-17`: a daemon that does not announce `lan_share` gets a sentence rather than a window
+            // whose keys would do nothing. The modal is not opened at all — the same shape the
+            // snapshot layer's capability check uses, and the reason the capability exists rather
+            // than a version comparison.
+            if !state.lan_share_capable() {
+                state.set_notice("LAN sharing needs an updated daemon.".to_owned());
+                return Ok(());
+            }
+            // Opened from the main screen: there is no `m` window to return to, so `Esc` in Pick
+            // closes the modal (`HB` §9.4).
+            open_share_modal(state, None);
+        }
         Action::Info => {
             let info = rt.block_on(client.info())?;
             let diag = rt.block_on(client.diagnostics())?;
@@ -3794,6 +3960,46 @@ fn handle_modal_key(
         return Ok(false);
     };
     if key.code == KeyCode::Esc {
+        // The Share modal has an `Esc` per stage (`HB` §9.4), and it is the one modal whose `Esc`
+        // depends on what it is showing: back to Pick from Ready, out of the window from Pick and
+        // Enabling. Handled before the generic block because the generic block restores nothing and
+        // would drop the state on the floor.
+        if let ModalState::Share(mut share) = modal {
+            // Bound to a local rather than matched on directly: a `match` scrutinee's temporaries live
+            // for the whole match, and `pending.connect_origin()` borrows `pending` — which the Pick
+            // arm then needs mutably, to re-issue the `m` window's reads.
+            let phase = share_stage(&share, &state.runtime.applied, pending.connect_origin());
+            match phase {
+                // Ready → Pick. The modal stays open: the user is looking at the address and asked to
+                // go back one step, not to leave (`HB` §9.4).
+                ShareStage::Ready => {
+                    share.selected = None;
+                    share.error = None;
+                    state.modal = Some(ModalState::Share(share));
+                }
+                // Pick → close, or back into the `m` window the modal was opened from (`U5`). The
+                // window's data is re-read rather than restored, which is what "по существующим
+                // правилам окна" means: the flows and the address are as current as the window's own
+                // open path makes them.
+                ShareStage::Pick => {
+                    if let Some(scroll) = share.return_scroll {
+                        request_router_check(client, rt, pending, false);
+                        request_flows(client, rt, pending);
+                        state.lan_interface = neko_platform::net::lan_interface();
+                        state.modal = Some(ModalState::Connections {
+                            error: None,
+                            scroll,
+                        });
+                    }
+                }
+                // Enabling → close. The operation is **not** cancelled (`HB` §8.2): it is already in
+                // the daemon's hands, and its result lands in `applied` and the journal. `Esc` never
+                // changes sharing, and this arm is the one that would have to, to cancel — so it does
+                // nothing but close.
+                ShareStage::Enabling { .. } => {}
+            }
+            return Ok(true);
+        }
         match &modal {
             ModalState::NewGroup {
                 manager_index: Some(index),
@@ -4769,7 +4975,13 @@ fn handle_modal_key(
             state.modal = Some(modal);
         }
         ModalState::Connections { scroll, .. } => {
-            match key.code {
+            // `D-18`/`R-10`: the command keys of this window answer a Russian layout too. `key.code` is
+            // compared raw everywhere else in this function — which is correct for a text field and
+            // wrong here — so the window's own keys are matched against the normalised code. `r` was
+            // the reported gap (`HB` §14); `n` is new with this iteration and would have had the same
+            // one.
+            let code = crate::input::normalized_code(key.code);
+            match code {
                 KeyCode::Char('r') => {
                     // `r` refreshes every half of what the window shows, for the same reason opening it
                     // reads them all: a refresh that updated the flows and left the exit list or the LAN
@@ -4779,6 +4991,21 @@ fn handle_modal_key(
                     request_router_check(client, rt, pending, false);
                     request_flows(client, rt, pending);
                     state.lan_interface = neko_platform::net::lan_interface();
+                }
+                // `n` opens Share from here (`D-01`). This branch has to name the key: the window
+                // swallows every press (`F-33`), so a key it does not name does nothing at all rather
+                // than falling through to the main screen.
+                //
+                // The scroll travels into the modal so `Esc` returns the user to the row they were
+                // reading, and the modal is **not** put back — `open_share_modal` replaces it.
+                KeyCode::Char('n') => {
+                    if !state.lan_share_capable() {
+                        state.set_notice("LAN sharing needs an updated daemon.".to_owned());
+                        state.modal = Some(modal);
+                        return Ok(true);
+                    }
+                    open_share_modal(state, Some(*scroll));
+                    return Ok(true);
                 }
                 // The flow list is unbounded and the window is not, so the arrows are what make the
                 // rows past the bottom edge reachable at all — the maintainer's report. `PgUp`/`PgDn`
@@ -4797,6 +5024,110 @@ fn handle_modal_key(
                 KeyCode::End => *scroll = u16::MAX,
                 _ => {}
             }
+            state.modal = Some(modal);
+        }
+        ModalState::Share(share) => {
+            // `D-18`: the modal's command keys answer a Russian layout, and this is one of the two
+            // branches `R-10` allows the normalisation in. Text fields elsewhere keep the raw
+            // character, which is why the mapping is per key rather than applied to the whole event.
+            let code = crate::input::normalized_code(key.code);
+            // Bound rather than matched on directly: the scrutinee's temporary borrows `pending`, and
+            // the arms below need it mutably.
+            let phase = share_stage(share, &state.runtime.applied, pending.connect_origin());
+            match phase {
+                ShareStage::Pick => match code {
+                    // The cursor walks `UiState::shareable_connections`, which is the same list the
+                    // render draws — one source, so `>` cannot point at one row while `Enter` acts on
+                    // another.
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        share.cursor = share.cursor.saturating_sub(1);
+                        share.error = None;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        let len = state.shareable_connections().len();
+                        if len > 0 {
+                            share.cursor = (share.cursor + 1).min(len - 1);
+                        }
+                        share.error = None;
+                    }
+                    KeyCode::Enter => {
+                        let connections = state.shareable_connections();
+                        if let Some(connection) = connections.get(share.cursor) {
+                            let id = connection.server_id;
+                            if connection.share_lan {
+                                // Already shared in `applied`: the stage becomes Ready on the next
+                                // frame with no request at all (`HB` §5). Asking would be a no-op at
+                                // the daemon and, on the old toggling route, a slot restart for
+                                // nothing.
+                                share.selected = Some(id);
+                                share.error = None;
+                            } else {
+                                match try_request_lan(client, rt, state, pending, id, true) {
+                                    Ok(()) => {
+                                        share.selected = Some(id);
+                                        share.error = None;
+                                    }
+                                    // A refusal leaves the modal on Pick with the reason and no
+                                    // selection (`HB` §10.2): nothing is pending and nothing changed.
+                                    Err(reason) => share.error = Some(reason),
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                // Every key is absorbed while a move is in flight (`HB` §9.3): a second `Enter` would
+                // be a second request, and one keypress must not mean two things. `Esc` is handled
+                // above and closes the modal without cancelling.
+                ShareStage::Enabling { .. } => {}
+                ShareStage::Ready => match code {
+                    // `y` copies the canonical URI (`D-09`, `D-11`). A clipboard that cannot be
+                    // written is not a failure of the address — the URI is on screen above — so the
+                    // message says to select it by hand rather than pretending the copy worked.
+                    KeyCode::Char('y') => {
+                        if let Some(uri) = state.share_uri_for(share) {
+                            match neko_platform::clipboard::write_text(&uri) {
+                                Ok(()) => state.set_flash(format!("address copied: {uri}")),
+                                Err(_) => {
+                                    share.error = Some(
+                                        "clipboard unavailable: select the address above manually"
+                                            .to_owned(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    // `Tab` walks the addresses sampled at open (`D-08`). It never re-enumerates, so it
+                    // costs nothing and cannot block a draw; the list is a snapshot and `r` is what
+                    // makes it current again.
+                    KeyCode::Tab => {
+                        if !share.addresses.is_empty() {
+                            share.address_index = (share.address_index + 1) % share.addresses.len();
+                            // The QR matrix is keyed to the URI, and the URI just changed.
+                            share.qr = None;
+                        }
+                    }
+                    KeyCode::Char('r') => {
+                        share.addresses = neko_platform::net::lan_addresses();
+                        share.address_index = 0;
+                        share.qr = None;
+                        share.error = None;
+                    }
+                    // `_` stops sharing — an **absolute** `false`, not a toggle (`D-03`): the key means
+                    // "stop", and a flip would start sharing again on a retry after a refused stop.
+                    KeyCode::Char('_') => {
+                        if let Some(id) = share.selected
+                            && let Err(reason) =
+                                try_request_lan(client, rt, state, pending, id, false)
+                        {
+                            share.error = Some(reason);
+                        }
+                    }
+                    _ => {}
+                },
+            }
+            // The modal is put back unchanged in identity — every mutation above went through the
+            // `&mut` the match holds — and the borrow of `modal` ends before this line.
             state.modal = Some(modal);
         }
         ModalState::SplitRules {
@@ -7086,5 +7417,310 @@ mod group_manager_tests {
             );
         }
         assert_eq!(group_delete_refusal(&state, 99), None, "past the end");
+    }
+}
+
+/// The Share modal's gestures (`nekotui-lan-share-implementation-handbook-v1.md` §5, §9.3, §9.4,
+/// §10.2, `D-03`, `D-07`).
+///
+/// These are the assertions a value test cannot make: which surface a refusal lands on, whether `Esc`
+/// can ever change sharing, and whether the stop key states an absolute intent. They drive the real
+/// key handler and the real request path, against a `Client` whose remote end is a closed port — the
+/// point being that nothing here depends on a backend answering. A request that is *started* is
+/// observable in the pending slot, and that is what is asserted; what the backend would answer is the
+/// control crate's business, tested there.
+#[cfg(test)]
+mod share_gesture_tests {
+    use super::*;
+    use crate::state::{ModalState, ShareState, test_state};
+    use crossterm::event::{KeyEvent, KeyModifiers};
+    use neko_domain::{AppliedConnection, RuntimeStatus, ServerId};
+
+    /// A client whose remote end refuses everything, so no test here waits on a backend.
+    fn client() -> Client {
+        Client::Remote(
+            neko_api::RemoteClient::new("http://127.0.0.1:1".to_owned(), "t".to_owned())
+                .expect("a remote client to a closed port"),
+        )
+    }
+
+    /// A state that offers the feature, with one applied, ready, unshared connection.
+    fn shareable() -> (UiState, ServerId) {
+        let id = ServerId::new();
+        let mut state = test_state();
+        state
+            .status
+            .info
+            .capabilities
+            .push(neko_domain::CAP_LAN_SHARE.to_owned());
+        state.runtime.applied.slots.primary = RuntimeStatus::Running;
+        state
+            .runtime
+            .observed
+            .slots
+            .push(neko_domain::ObservedSlot {
+                slot: neko_domain::RuntimeSlot::Primary,
+                pid: Some(1),
+                ready: true,
+            });
+        state.runtime.applied.connections = vec![AppliedConnection {
+            server_id: id,
+            socks_addr: "0.0.0.0:2080".parse().expect("a literal address"),
+            primary: true,
+            share_lan: false,
+        }];
+        state.modal = Some(ModalState::Share(ShareState {
+            addresses: vec![neko_platform::net::LanInterface {
+                name: "en0".to_owned(),
+                address: "192.168.3.202".parse().expect("a literal address"),
+                prefix_len: 24,
+            }],
+            ..ShareState::default()
+        }));
+        (state, id)
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    /// `n` opens the modal on the main screen and from the `m` window, and is refused without the
+    /// capability (`D-01`, `D-17`, `HB` §10.2).
+    ///
+    /// The three facts are one test because they are one gate: the key exists, it works on both
+    /// surfaces, and a daemon that does not announce `lan_share` gets a sentence instead of a window
+    /// whose keys would do nothing.
+    #[tokio::test]
+    async fn n_opens_share_from_both_screens_and_needs_the_capability() {
+        let rt = tokio::runtime::Handle::current();
+        let client = client();
+
+        // No capability: a notice, and no modal.
+        let mut state = test_state();
+        let mut pending = PendingWork::default();
+        perform_action(&client, &rt, &mut state, &mut pending, Action::Share).expect("handled");
+        assert!(state.modal.is_none(), "the modal is not opened at all");
+        assert_eq!(
+            state.flash.as_deref(),
+            Some("LAN sharing needs an updated daemon.")
+        );
+
+        // From the main screen.
+        let (mut state, _id) = shareable();
+        let mut pending = PendingWork::default();
+        perform_action(&client, &rt, &mut state, &mut pending, Action::Share).expect("handled");
+        assert!(matches!(state.modal, Some(ModalState::Share(_))));
+        let ModalState::Share(share) = state.modal.as_ref().expect("opened") else {
+            unreachable!()
+        };
+        assert!(
+            share.return_scroll.is_none(),
+            "the main screen has no `m` window to return to"
+        );
+
+        // From the `m` window: the key is handled *inside* that modal, which swallows everything.
+        let (mut state, _id) = shareable();
+        state.modal = Some(ModalState::Connections {
+            error: None,
+            scroll: 7,
+        });
+        let mut pending = PendingWork::default();
+        let handled = handle_modal_key(
+            &client,
+            &rt,
+            &mut state,
+            &mut pending,
+            key(KeyCode::Char('n')),
+        )
+        .expect("handled");
+        assert!(handled, "the window consumes the key either way");
+        let Some(ModalState::Share(share)) = state.modal.as_ref() else {
+            panic!("`n` in the connections window opens Share");
+        };
+        assert_eq!(
+            share.return_scroll,
+            Some(7),
+            "the window's scroll travels so Esc can come back to it"
+        );
+    }
+
+    /// `Esc` never changes sharing, on any stage (`D-12`, `HB` §9.4).
+    ///
+    /// The three stages are checked together because the failure this prevents is a *branch*: one arm
+    /// that treated `Esc` as "stop sharing" would be invisible in a test that only pressed it on Pick.
+    /// The observable claim is that no runtime move was started and nothing was written to `desired`.
+    #[tokio::test]
+    async fn esc_never_changes_sharing() {
+        let rt = tokio::runtime::Handle::current();
+        let client = client();
+
+        for selected in [None, Some(())] {
+            let (mut state, id) = shareable();
+            if let Some(ModalState::Share(share)) = state.modal.as_mut() {
+                share.selected = selected.map(|()| id);
+            }
+            let mut pending = PendingWork::default();
+            handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Esc))
+                .expect("handled");
+            assert!(
+                !pending.connect_in_flight(),
+                "Esc started no move, whatever the stage"
+            );
+            assert!(
+                state.runtime.desired.is_none(),
+                "Esc wrote nothing to the plan"
+            );
+        }
+
+        // Ready → Pick, with the modal still open.
+        let (mut state, id) = shareable();
+        state.runtime.applied.connections[0].share_lan = true;
+        if let Some(ModalState::Share(share)) = state.modal.as_mut() {
+            share.selected = Some(id);
+        }
+        let mut pending = PendingWork::default();
+        handle_modal_key(&client, &rt, &mut state, &mut pending, key(KeyCode::Esc))
+            .expect("handled");
+        let Some(ModalState::Share(share)) = state.modal.as_ref() else {
+            panic!("Esc on Ready goes back to Pick, it does not close");
+        };
+        assert_eq!(share.selected, None);
+        assert!(!pending.connect_in_flight());
+    }
+
+    /// A busy runtime refuses the modal's `Enter` with a sentence, and stays on Pick (`HB` §10.2, C3).
+    ///
+    /// The refusal is returned rather than set as a notice because the modal has to show it: a footer
+    /// notice behind a modal is a message the user cannot read, which is the defect `D-07` closes.
+    #[tokio::test]
+    async fn a_busy_runtime_refuses_enter_and_the_modal_stays_on_pick() {
+        let rt = tokio::runtime::Handle::current();
+        let client = client();
+        let (mut state, id) = shareable();
+        // A move is already in flight — the slot the guard reads.
+        let mut pending = PendingWork {
+            connect: Some(PendingConnect {
+                handle: rt.spawn(async { unreachable!("the refusal must not poll this") }),
+                origin: ConnectOrigin::Key,
+            }),
+            ..PendingWork::default()
+        };
+        let refusal = try_request_lan(&client, &rt, &mut state, &mut pending, id, true)
+            .expect_err("a move is already running");
+        assert_eq!(
+            refusal,
+            "Wait for the current connection change to finish, then try again."
+        );
+        assert_eq!(
+            pending.connect.as_ref().map(|pending| pending.origin),
+            Some(ConnectOrigin::Key),
+            "the refusal replaced nothing"
+        );
+    }
+
+    /// A plane switch refuses the modal's `Enter` too, and says which kind of busy it is (`HB` §10.2).
+    #[tokio::test]
+    async fn a_plane_switch_refuses_enter_with_its_own_sentence() {
+        let rt = tokio::runtime::Handle::current();
+        let client = client();
+        let (mut state, id) = shareable();
+        let mut pending = PendingWork {
+            plane: Some(PendingPlane {
+                handle: rt.spawn(async { unreachable!("the refusal must not poll this") }),
+            }),
+            ..PendingWork::default()
+        };
+        let refusal = try_request_lan(&client, &rt, &mut state, &mut pending, id, true)
+            .expect_err("a plane switch is running");
+        assert_eq!(
+            refusal,
+            "A plane switch is in progress. Try again when it finishes."
+        );
+        assert!(!pending.connect_in_flight());
+    }
+
+    /// The stop key sends an **absolute** `false`, not a flip (`D-03`).
+    ///
+    /// The intent is what is asserted, because that is the whole of the decision: the same keypress
+    /// after a refused enable must still mean "stop", and a toggling request would mean "start" —
+    /// which is the defect the absolute intent exists to close.
+    #[tokio::test]
+    async fn the_stop_key_sends_an_absolute_intent() {
+        let rt = tokio::runtime::Handle::current();
+        let client = client();
+        let (mut state, id) = shareable();
+        state.runtime.applied.connections[0].share_lan = true;
+        if let Some(ModalState::Share(share)) = state.modal.as_mut() {
+            share.selected = Some(id);
+        }
+        let mut pending = PendingWork::default();
+        handle_modal_key(
+            &client,
+            &rt,
+            &mut state,
+            &mut pending,
+            key(KeyCode::Char('_')),
+        )
+        .expect("handled");
+        assert_eq!(
+            pending.connect.as_ref().map(|pending| pending.origin),
+            Some(ConnectOrigin::Share { enabled: false }),
+            "`_` in Ready states `false` rather than asking for a flip"
+        );
+    }
+
+    /// A Share failure stays inside the modal; a key failure replaces the screen (`D-07`, C4).
+    ///
+    /// The two halves are asserted together because the defect was one behaviour leaking into the
+    /// other: before `ConnectOrigin`, every failure went through `show_error`, which closes whatever is
+    /// open — including the modal the user was working in.
+    #[tokio::test]
+    async fn a_share_failure_stays_in_the_modal_and_a_key_failure_does_not() {
+        let error = || neko_domain::PublicError::new(ErrorCode::PortBusy, "port is busy");
+
+        let (mut state, _id) = shareable();
+        apply_pending_connect(
+            &mut state,
+            Ok(Err(error())),
+            ConnectOrigin::Share { enabled: true },
+        );
+        let Some(ModalState::Share(share)) = state.modal.as_ref() else {
+            panic!("the modal is still open");
+        };
+        assert!(
+            share
+                .error
+                .as_deref()
+                .is_some_and(|text| text.contains("port is busy")),
+            "the reason is inside the modal: {:?}",
+            share.error
+        );
+
+        let (mut state, _id) = shareable();
+        apply_pending_connect(&mut state, Ok(Err(error())), ConnectOrigin::Key);
+        assert!(
+            matches!(state.modal, Some(ModalState::Error { .. })),
+            "a key's failure is the error modal, as it always was"
+        );
+    }
+
+    /// A Share failure with the modal already closed falls back to the error modal (`HB` §9.4).
+    ///
+    /// `Esc` during Enabling closes the modal while the operation keeps running, so a failure can
+    /// arrive with nowhere to put it. Dropping it silently would be the one outcome the user cannot act
+    /// on — the operation genuinely failed and they need to know.
+    #[tokio::test]
+    async fn a_share_failure_with_the_modal_closed_is_still_reported() {
+        let (mut state, _id) = shareable();
+        state.modal = None;
+        apply_pending_connect(
+            &mut state,
+            Ok(Err(neko_domain::PublicError::new(
+                ErrorCode::PortBusy,
+                "port is busy",
+            ))),
+            ConnectOrigin::Share { enabled: true },
+        );
+        assert!(matches!(state.modal, Some(ModalState::Error { .. })));
     }
 }

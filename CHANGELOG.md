@@ -1,5 +1,73 @@
 # Changelog
 
+## Unreleased — iteration 53
+
+### A modal that tells a phone what to dial, and the three defects underneath it (`ADR-0145`)
+
+- **The feature: `n` opens a Share modal — pick a connection, read the address, scan the code.** The
+  runtime could already share a connection with the LAN (`share_lan`, `_`), but the product could not
+  tell a user *what to type into a phone*: the address had to be found elsewhere, the port guessed,
+  and the scheme known. The modal shows the connections, the machine's LAN address and interface, a
+  canonical `socks5://<ipv4>:<port>` URI, a QR code, and the restart cost — in words, because the
+  enable restarts the slot and the connection drops for a moment.
+- **`_` inverts `desired`, so a retry after a refused enable turned sharing *off* (`C1`).** A failed
+  apply deliberately keeps the **attempt** in `desired` while `applied` keeps describing what is really
+  running (`F-3`). The two therefore disagree after any refusal — and a toggling request computed from
+  `desired` read `true`, wrote `false`, and did the opposite of what the user asked. The modal sends an
+  **absolute** target instead (`set_lan(id, enabled)`, `POST /v1/runtime/lan/set`); `_` keeps its
+  toggling meaning and resolves the flip *inside* the gate. Asking twice for the same thing now changes
+  nothing the second time, and a retry after a failure is a retry.
+- **`lan_interface()` handed back the tunnel's address on a machine whose enumeration succeeded
+  (`C8`).** The candidate list was built from `get_if_addrs().unwrap_or_default()` — which erases the
+  `Err` — and the route-hint fallback then ran unconditionally, so the hint won whenever the ranking
+  found nothing, *including* when "nothing" was the correct answer. On a TUN machine that is the
+  tunnel's address, which no phone on the LAN can reach. The fallback now happens only on a failed
+  enumeration, as `ADR-0053` always said, and the modal's candidate list and the chosen answer share
+  one ranking so they cannot disagree.
+- **Four public runtime moves did a read-modify-write with no shared gate (`C6`).** `ensure_runtime_free`
+  `try_lock`s the snapshot gate and releases it at once, so two moves could each read the plan the other
+  was about to replace and one user action vanished. A new `move_gate` is now taken by **every** public
+  move that reads a plan, edits it and writes it back — `connect_primary`, `disconnect_primary`,
+  `toggle_aux`, `set_lan`/`toggle_lan`, `toggle_tun`, `set_system_proxy`, `set_chain`. The one nested
+  caller (`zapret_enable_at` → `toggle_aux`) reaches a gate-free inner, because taking it twice would be
+  a deadlock rather than a nested lock. The order is the snapshot gate **before** the move gate; the
+  reverse would make every move queue behind a running restore instead of being refused.
+- **The generation was `applied + 1`, which repeats after a failure (`D-20`).** The coordinator refuses
+  a plan whose generation is not strictly greater than what it holds, and after a failed apply `desired`
+  is ahead of `applied` — so `applied + 1` could name a generation that already existed and the retry
+  was refused as stale. That reads to the user as "the button stopped working". It is
+  `max(applied, desired) + 1` now, which is strictly increasing within the process.
+- **Open SOCKS without credentials is accepted as a product decision, and the risk is in the UI
+  (`ADR-0129`'s reasoning, inverted deliberately).** Any host on the LAN that can reach the port can
+  use the connection. The modal says so; credentials are out of scope until a separate ADR. The URI
+  scheme is a **hypothesis** until the manual matrix (`M1`–`M3`: v2rayNG, Shadowrocket, Throne) dials
+  it, and the release is held if they do not.
+- **The QR version is pinned, which is the one place this iteration departs from its specification.**
+  Left to itself the encoder picks the smallest version a payload fits, and a `socks5://` URI is mostly
+  digits — so a short address draws at version 2 (25 modules) while a long one draws at version 3 (29),
+  and the modal's own "needs 37×19" sentence would be false exactly when the terminal is too small for
+  the size it names. The version is pinned to 3 so the reserved geometry is the geometry drawn, for
+  every address the product can produce.
+- **`n` is now spoken for, so a stale handbook row was corrected.** The chain handbook claimed `y`/`n`
+  confirm a modal; neither ever did (`submit` is `Enter`/`Ctrl+S`/`Ctrl+Enter`/`F2`), but `n` being free
+  is what made the wording harmless. The foundation handbook's §9.5 said a share change restarts "the
+  affected runtime plane" — the listen address is part of the slot's compiled config, so the **slot**
+  restarts (`R-15`). Both corrected.
+- **Six control tests against the real service, and three of them proven non-vacuous by reintroducing
+  the defect they exist for.** The fixture installs **no engine on purpose**: a failed apply is exactly
+  the `desired`-ahead-of-`applied` state `C1`, `D-02` and `D-20` are about, so the engine-free fixture
+  is the right one rather than a compromise. Removing the move gate makes the lost-update test fail
+  3 times out of 3; making `Set` invert again fails the retry test; reverting the generation rule fails
+  the sequence test. Four of the specification's eleven tests need `applied.share_lan == true`, which
+  needs a running sing-box; they are named as gaps in the report rather than papered over.
+- **A new guard, `check_lan_share_invariants`, with twelve assertions and a non-vacuity probe.** One
+  definition for the capability name, one builder for the URI, one writer for `share_lan` (and it is
+  the gated one), no interface enumeration reachable from a frame, no `block_on` on the Share path, the
+  route hint read in one module, the advertised minor version equal to the daemon's, the QR pin, and the
+  lock order. A 14-mutation probe confirms every assertion fires; the probe also found that cutting
+  "production code" at the first `#[cfg(test)]` token would have silently blinded the guard to the rest
+  of five files that carry inline test helpers, so the boundary is the first test-gated **module**.
+
 ## Unreleased — iteration 52
 
 ### A restored snapshot's servers are named in the `m` window

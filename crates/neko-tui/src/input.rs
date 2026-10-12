@@ -137,6 +137,12 @@ pub fn map_key(mut k: KeyEvent, modal_active: bool) -> Option<Action> {
         KeyCode::Char('A') => Some(Action::Autostart),
         KeyCode::Char('i') => Some(Action::Info),
         KeyCode::Char('m') => Some(Action::Connections),
+        // `n` opens the Share-over-LAN modal (`D-01`). Plain `n` was free by the registry — the
+        // occupied neighbours are `Shift+N` (new group, which creates a group and switches no
+        // runtime) and the `m` window's own `n`, which this key *is* when that window is up. The
+        // Russian layout's `т` reaches it through `normalize_russian_layout`, so the key survives a
+        // layout switch exactly as `shift+c` does.
+        KeyCode::Char('n') => Some(Action::Share),
         KeyCode::Char('[') => Some(Action::PrevGroup),
         KeyCode::Char(']') => Some(Action::NextGroup),
         KeyCode::Char('N') => Some(Action::NewGroup),
@@ -147,6 +153,24 @@ pub fn map_key(mut k: KeyEvent, modal_active: bool) -> Option<Action> {
         KeyCode::Esc => Some(Action::Cancel),
         _ => None,
     }
+}
+
+/// The Latin key a Russian-layout press stands for, for a modal's **command** keys (`D-18`, `R-10`).
+///
+/// [`map_key`] normalises the whole event before matching, which is right for the global hotkeys and
+/// wrong for a modal: `handle_modal_key` compares raw `KeyCode`s, and the modals that take text
+/// (`edit_text`) must keep the raw character — a Cyrillic letter typed into a field has to stay
+/// Cyrillic. So the mapping is exposed per key, and only the command branches of the Share and
+/// Connections modals call it. Everything else in a modal keeps comparing `key.code`.
+///
+/// This is the narrow entry point `R-10` asks for: "normalisation applies to command keys only".
+/// A general normalisation inside `handle_modal_key` would break every text field in every modal,
+/// which is exactly the failure `D-18` records as rejected.
+#[must_use]
+pub fn normalized_code(code: KeyCode) -> KeyCode {
+    let mut event = KeyEvent::new(code, KeyModifiers::NONE);
+    normalize_russian_layout(&mut event);
+    event.code
 }
 
 /// Preserve physical hotkeys when the user accidentally has the Russian keyboard layout active.
@@ -435,6 +459,67 @@ mod tests {
             .expect("registered");
         assert_eq!(restore.key, "f");
         assert!(!restore.footer);
+    }
+
+    /// `n` opens Share, in both layouts, and the shifted neighbour still means New group (`D-01`).
+    ///
+    /// The four facts are checked together because each alone would pass on a wrong binding: the plain
+    /// key is the Share key, the Russian `т` is the same physical key, `Shift+N` is untouched — the
+    /// handbook rejected `c` precisely because its shifted neighbour changes the plan, and this
+    /// asserts the chosen key does not have that problem — and the registry carries the row, so the
+    /// help screen lists it.
+    ///
+    /// The last assertion is the one the handbook makes explicitly (`D-01`, `footer = false`): the main
+    /// footer is the list of things a *row* acts on, and the Share hint lives in the `m` window's own
+    /// footer. A key registered but hidden from both would be a key nobody can learn.
+    #[test]
+    fn n_opens_share_in_both_layouts_and_the_shifted_neighbour_is_untouched() {
+        let plain = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE);
+        assert_eq!(map_key(plain, false), Some(Action::Share));
+        let russian = KeyEvent::new(KeyCode::Char('т'), KeyModifiers::NONE);
+        assert_eq!(map_key(russian, false), Some(Action::Share));
+
+        let shifted = KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT);
+        assert_eq!(
+            map_key(shifted, false),
+            Some(Action::NewGroup),
+            "Shift+N still creates a group"
+        );
+
+        let binding = crate::action::bindings()
+            .find(|binding| binding.action == Action::Share)
+            .expect("Action::Share is not in the binding registry");
+        assert_eq!(binding.key, "n");
+        assert_eq!(binding.context, crate::action::HotkeyContext::Global);
+        assert!(
+            !binding.footer,
+            "the Share key is advertised in the `m` window's footer, not the main one"
+        );
+    }
+
+    /// The modal command keys normalise, and the text fields do not (`D-18`, `R-10`).
+    ///
+    /// Two halves of one rule, asserted together because either alone is the failure mode the decision
+    /// names: `normalized_code` turns the Russian letters of the Share and Connections command keys
+    /// into their Latin counterparts, while `map_key` — which the *global* hotkeys go through — is a
+    /// different path from the raw `KeyEvent` a text field's editor reads. A modal that normalised
+    /// everything would break Cyrillic input, which is why this is a per-key function rather than a
+    /// pass over the event.
+    #[test]
+    fn the_modal_command_keys_normalise_and_text_input_keeps_its_characters() {
+        for (russian, latin) in [('н', 'y'), ('к', 'r'), ('т', 'n')] {
+            assert_eq!(
+                normalized_code(KeyCode::Char(russian)),
+                KeyCode::Char(latin),
+                "{russian} is the physical key of {latin}"
+            );
+        }
+        // A key with no Latin counterpart is left alone rather than dropped: the editor must receive
+        // the character the user typed.
+        assert_eq!(normalized_code(KeyCode::Char('ю')), KeyCode::Char('ю'));
+        // And the non-character keys are untouched, so `Tab` and `Esc` mean the same in every layout.
+        assert_eq!(normalized_code(KeyCode::Tab), KeyCode::Tab);
+        assert_eq!(normalized_code(KeyCode::Esc), KeyCode::Esc);
     }
 
     /// `Shift+C` toggles chain intent, in both layouts, and plain `c` stays free (`CD-17`, §7.1).
