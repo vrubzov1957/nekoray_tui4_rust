@@ -2700,6 +2700,13 @@ impl AppService {
         // `S-I`/`S-I′`: how this measurement reaches its node, decided before any process is touched.
         // A refusal here is the policy table's, and it leaves the row's mark alone (`None`): no probe
         // ran, so the row still describes whatever measurement last did.
+        //
+        // That `None` is not a detail. Writing `error` here — which this arm once did — tells the user
+        // their node failed a test it was never given, and it does so in the one place the policy table
+        // speaks: a node refused *because it cannot chain* is not a node that cannot work. The refusal
+        // is still reported, by the operation that asked for the sweep (`chain_measurement_guard`, the
+        // enable pre-flight) and by the log line below; the row's own column keeps the last real
+        // verdict, which is the only thing it ever held evidence for.
         let chain = match self.measurement_chain(row.id, &stored.spec).await {
             Ok(route) => route,
             Err(error) => {
@@ -2710,9 +2717,7 @@ impl AppService {
                         format!("latency probe refused for {}: {}", row.id, error.message),
                     )
                     .await;
-                self.patch_latency_result(row.id, TestStatus::Error, None, None)
-                    .await;
-                return Some(TestStatus::Error);
+                return status_after_a_refused_measurement();
             }
         };
         self.patch_latency_result(row.id, TestStatus::Running, None, None)
@@ -3341,6 +3346,12 @@ impl AppService {
         }
         // The same `S-I`/`S-I′` decision the latency path makes, for the same reason and with the same
         // sentence: a speed measurement is traffic too, and the policy table answers for both.
+        //
+        // And the same `Ok(None)`: a refusal is the table's, no probe ran, so the row keeps the verdict
+        // it last earned. `error` here would be the speed column inventing a failure for a node that
+        // was never dialled — the exact reading this arm is most likely to produce, because a speed
+        // sweep writes eight fields at once and a red `error` in the middle of them looks like a
+        // result. The refusal is the operation's to report, not the row's.
         let chain = match self.measurement_chain(server_id, &stored.spec).await {
             Ok(route) => route,
             Err(error) => {
@@ -3351,18 +3362,7 @@ impl AppService {
                         format!("speed probe refused for {server_id}: {}", error.message),
                     )
                     .await;
-                self.patch_speed_result(
-                    server_id,
-                    TestStatus::Error,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-                .await?;
-                return Ok(Some(TestStatus::Error));
+                return Ok(status_after_a_refused_measurement());
             }
         };
         self.patch_speed_result(
@@ -4509,30 +4509,75 @@ impl AppService {
         });
     }
 
-    /// Re-applies the plan when a WARP sidecar that the applied plan runs on has exited (ADR-0134).
+    /// Re-applies the plan when a WARP sidecar that the applied plan runs on has exited **or has
+    /// stopped carrying traffic** (`ADR-0134`, `ADR-0144`).
     ///
-    /// A sidecar is the peer of a `WGx`/`Mu` node, and the plan dials it. Before this, an exit was
-    /// noticed only by the next connect, so a sidecar that died mid-session left every connection
-    /// through its node dead while the snapshot still said the plan was applied. The check is one
-    /// `try_wait` per applied sidecar per tick. A dead sidecar is restarted by the apply itself,
-    /// because `load_runtime_specs` calls `ensure_sidecar_for` for every connection, and the plan is
-    /// recompiled with the port the new sidecar binds.
+    /// A sidecar is the peer of a `WGx`/`Mu` node, and the plan dials it. An exit was noticed only by
+    /// the next connect, so a sidecar that died mid-session left every connection through its node
+    /// dead while the snapshot still said the plan was applied; the `try_wait` half of this loop is
+    /// the fix for that.
+    ///
+    /// The liveness half is iteration 52's fix for the second, quieter failure: a sidecar whose
+    /// **process is alive and whose tunnel is not**. It is what a suspended machine leaves behind
+    /// (the userspace `WireGuard` session does not survive a suspend, and `keepAlive` cannot re-
+    /// handshake a session the OS froze) and what an aged session leaves behind after a day. Nothing
+    /// in the product noticed it, because `try_wait` cannot see it — the reported symptom was "the
+    /// connection through an Xray-backed primary hangs after sleep, and switching node and back fixes
+    /// it", and switching node is exactly the restart this loop performs.
+    ///
+    /// The two questions are asked of different things and stay separate: `exited` asks the operating
+    /// system, the probe asks the tunnel. A probe is expensive (one HTTPS request), so it runs on its
+    /// own schedule — [`SIDECAR_PROBE_INTERVAL`], not every tick — and it needs
+    /// [`SIDECAR_PROBE_STRIKES`] consecutive failures before it acts, so one unlucky request cannot
+    /// tear down a working tunnel.
     #[cfg(feature = "warp")]
     fn spawn_sidecar_supervisor(&self) {
         let this = self.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(SIDECAR_SUPERVISOR_TICK);
             let mut last_heal: HashMap<String, Instant> = HashMap::new();
+            let mut last_probe: HashMap<String, Instant> = HashMap::new();
+            let mut strikes: HashMap<String, u32> = HashMap::new();
+            let mut last_tick_ms = now_ms();
             loop {
                 interval.tick().await;
-                this.supervise_sidecars(&mut last_heal).await;
+                let tick_ms = now_ms();
+                let tick_ms_i64 =
+                    i64::try_from(SIDECAR_SUPERVISOR_TICK.as_millis()).unwrap_or(i64::MAX);
+                if was_suspended(tick_ms.saturating_sub(last_tick_ms), tick_ms_i64) {
+                    // The machine was away. Every schedule kept here is measured in monotonic time,
+                    // which did not advance while it slept, so all three of them are stale in the same
+                    // direction: they say "recently" about a moment hours ago. Forgetting them makes
+                    // the first probe after a wake **immediate** instead of up to
+                    // `SIDECAR_PROBE_INTERVAL` away, and makes the strikes count start again — a
+                    // sidecar that healed on its own while the machine was asleep must not be
+                    // condemned by a count it earned before it.
+                    last_probe.clear();
+                    strikes.clear();
+                    last_heal.clear();
+                    tracing::info!(
+                        target: neko_domain::CHAIN_LOG_TARGET,
+                        event = neko_domain::CHAIN_LOG_SIDECAR_RESTARTED,
+                        away_ms = tick_ms.saturating_sub(last_tick_ms),
+                        "the machine was suspended; the WARP sidecars are probed again now"
+                    );
+                }
+                last_tick_ms = tick_ms;
+                this.supervise_sidecars(&mut last_heal, &mut last_probe, &mut strikes)
+                    .await;
             }
         });
     }
 
-    /// One supervision pass: find the applied sidecars that have exited, and re-apply once.
+    /// One supervision pass: find the applied sidecars that have exited or gone silent, and re-apply
+    /// once.
     #[cfg(feature = "warp")]
-    async fn supervise_sidecars(&self, last_heal: &mut HashMap<String, Instant>) {
+    async fn supervise_sidecars(
+        &self,
+        last_heal: &mut HashMap<String, Instant>,
+        last_probe: &mut HashMap<String, Instant>,
+        strikes: &mut HashMap<String, u32>,
+    ) {
         let applied_keys: Vec<String> = self
             .inner
             .runtime
@@ -4546,9 +4591,16 @@ impl AppService {
             return;
         }
         // A busy actor (`RuntimeBusy`) is not a dead sidecar: the question is asked again next tick.
-        let Ok(dead) = self.inner.warp.exited(applied_keys).await else {
+        let Ok(mut dead) = self.inner.warp.exited(applied_keys.clone()).await else {
             return;
         };
+        // The keys the **probe** condemned, kept apart from `dead`: an exited sidecar needs no stop,
+        // and stopping one would only report the same exit through a second path (`warp.rs`'s
+        // `Disposition::Gone` says the same thing). A silent one does, and that is the whole
+        // difference — see the stop below.
+        let mut silent: Vec<String> = Vec::new();
+        self.probe_live_sidecars(&applied_keys, last_probe, strikes, &mut dead, &mut silent)
+            .await;
         if dead.is_empty() {
             return;
         }
@@ -4563,6 +4615,25 @@ impl AppService {
         }
         for key in &dead {
             last_heal.insert(key.clone(), now);
+        }
+        // A silent sidecar is **stopped before the apply**, and this line is what makes the restart a
+        // restart rather than a no-op: `up_spec` reuses a live process whose spec still matches
+        // (`warp.rs`, `Disposition::Reuse`), so a sidecar that is alive with a dead tunnel would be
+        // handed straight back to the apply — same process, same frozen session, same silence — and
+        // the plan would be "re-applied" onto the tunnel that is broken. Stopping it removes the
+        // record, so the apply that follows starts a fresh process and picks up its new port.
+        //
+        // Best-effort: a sidecar that refuses to stop is reported and the apply still runs, because a
+        // process that will not die must not also stop the rest of the plan from being healed.
+        if !silent.is_empty()
+            && let Err(error) = self.inner.warp.stop_keys(silent.clone()).await
+        {
+            tracing::warn!(
+                target: neko_domain::CHAIN_LOG_TARGET,
+                event = neko_domain::CHAIN_LOG_SIDECAR_RESTARTED,
+                message = %error.message,
+                "a silent WARP sidecar did not stop before the restart"
+            );
         }
         // The plan is read again after the question above: the generation must come from the
         // snapshot the apply is compared against, not from one taken before the round trip.
@@ -4593,6 +4664,102 @@ impl AppService {
                     format!("restarting the WARP sidecar failed: {}", error.message),
                 )
                 .await;
+        }
+        // The restart is the answer to the strikes that caused it. Clearing them here rather than
+        // letting the count stand means a healed sidecar is judged on its own merits, and a machine
+        // that heals on the first try is not restarted again on the strength of the old count.
+        for key in &dead {
+            strikes.remove(key);
+            last_probe.remove(key);
+        }
+    }
+
+    /// Ask each live sidecar whether it is **still a tunnel**, and add the silent ones to `dead`.
+    ///
+    /// The question is [`neko_runtime::warp::probe`], which is the same one `warp test` asks: an
+    /// HTTPS request through the sidecar's own SOCKS port, whose answer must say `warp=on|plus`. It
+    /// is the only honest test — a TCP connect to the port succeeds against a sidecar whose tunnel is
+    /// dead, and a request that merely succeeds proves only that something answered.
+    ///
+    /// The probes run **concurrently** and off the supervisor's own path, so N sidecars cost one
+    /// budget rather than N, and nothing here can hold up a draw. `dead` is appended to, never
+    /// rebuilt: a key already reported gone by `exited` is not probed twice. `silent` collects the
+    /// keys **this** function condemned, so the caller can stop exactly those before the re-apply —
+    /// the two lists answer different questions and the heal needs both.
+    #[cfg(feature = "warp")]
+    async fn probe_live_sidecars(
+        &self,
+        applied_keys: &[String],
+        last_probe: &mut HashMap<String, Instant>,
+        strikes: &mut HashMap<String, u32>,
+        dead: &mut Vec<String>,
+        silent: &mut Vec<String>,
+    ) {
+        let now = Instant::now();
+        let due: Vec<String> = applied_keys
+            .iter()
+            .filter(|key| {
+                !dead.contains(*key)
+                    && last_probe
+                        .get(*key)
+                        .is_none_or(|at| now.duration_since(*at) >= SIDECAR_PROBE_INTERVAL)
+            })
+            .cloned()
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        // A busy actor answers an error here; the probe is simply not due again until the next
+        // interval, and the sidecars keep running. That is the same "not known yet" reading
+        // `exited` takes.
+        let Ok(live) = self.inner.warp.live_ports(due.clone()).await else {
+            return;
+        };
+        for key in &due {
+            last_probe.insert(key.clone(), now);
+        }
+        let at_ms = now_ms();
+        let reports =
+            futures_util::future::join_all(live.into_iter().map(|(key, port)| async move {
+                let socks = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+                let report = neko_runtime::warp::probe::probe(&key, socks, at_ms).await;
+                (key, report)
+            }))
+            .await;
+        for (key, report) in reports {
+            if report.is_success() {
+                strikes.remove(&key);
+                continue;
+            }
+            let count = strikes.entry(key.clone()).or_insert(0);
+            *count = count.saturating_add(1);
+            if *count < SIDECAR_PROBE_STRIKES {
+                continue;
+            }
+            // §9's own event, reused rather than a new one: the sidecar is being restarted for a
+            // reason, and the reason is the one the chain diagnostics already record.
+            tracing::warn!(
+                target: neko_domain::CHAIN_LOG_TARGET,
+                event = neko_domain::CHAIN_LOG_SIDECAR_RESTARTED,
+                node = %key,
+                reason = "the tunnel stopped carrying traffic",
+                verdict = report.verdict.as_str(),
+                strikes = *count,
+                "a WARP sidecar is alive but no longer a tunnel; restarting it"
+            );
+            self.inner
+                .events
+                .log(
+                    "warn",
+                    format!(
+                        "the WARP tunnel behind {} stopped carrying traffic ({}); reconnecting it",
+                        key,
+                        report.verdict.as_str()
+                    ),
+                )
+                .await;
+            dead.push(key.clone());
+            silent.push(key);
         }
     }
 
@@ -6808,6 +6975,54 @@ const SIDECAR_SUPERVISOR_TICK: std::time::Duration = std::time::Duration::from_s
 #[cfg(feature = "warp")]
 const SIDECAR_HEAL_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// How often a live sidecar is asked whether it is still a tunnel (ADR-0144).
+///
+/// Twenty seconds, and not the two-second tick, because the question costs an HTTPS request through
+/// the tunnel: asking it thirty times more often would spend the tunnel's own bandwidth on the
+/// question and would make a momentarily slow link look like a dead one. It is also the number that
+/// decides how long a machine stays broken after a wake, which is why it is not minutes.
+#[cfg(feature = "warp")]
+const SIDECAR_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// How many consecutive failed probes make a sidecar count as dead (ADR-0144).
+///
+/// Two, not one. A single `Unreachable` is what a congested link, a sleeping machine's radio coming
+/// back, or a Cloudflare edge having a bad second looks like — and tearing down a working tunnel on
+/// that would turn a transient into a reconnect. Two consecutive failures twenty seconds apart is a
+/// statement about the tunnel rather than about the moment.
+#[cfg(feature = "warp")]
+const SIDECAR_PROBE_STRIKES: u32 = 2;
+
+/// How late a supervisor tick has to be before the machine is read as having been asleep (`ADR-0144`).
+///
+/// Measured in **ticks**, so the threshold is `30 × 2 s = 60 s`, and the number is chosen against the
+/// product's own apply budget rather than against a guess: one command is allowed up to forty seconds
+/// (`WarpEngineHandle::send`'s `RuntimeBusy` contract), and a supervisor tick that spans an apply can
+/// therefore be forty-odd seconds late without anything being wrong. Sixty is past that and still far
+/// below any sleep a user would report. A false positive costs one extra probe request; a false
+/// negative is the bug this exists for.
+#[cfg(feature = "warp")]
+const SUSPEND_DETECTION_FACTOR: i64 = 30;
+
+/// Whether the wall-clock gap between two ticks means the machine was suspended (`ADR-0144`).
+///
+/// Wall clock, not `Instant`, and that is the entire point: `Instant` is the monotonic clock, which
+/// **stops while the machine is asleep** — so a suspend is invisible to every timer in the product,
+/// including the ones that would have noticed it. The supervisor's own tick is the proof: after a
+/// wake it fires on schedule, `last_probe` still says "probed three seconds ago" (monotonic seconds
+/// do not count the hours the machine was away), and the probe that would find the dead tunnel is
+/// therefore not due for another `SIDECAR_PROBE_INTERVAL` of *awake* time. `SystemTime` keeps running
+/// through a suspend, so the gap between two ticks is the one place a suspend is visible from inside
+/// the process — and this is that place.
+///
+/// A gap that is negative is not a suspend: nothing about the runtime is stale, and reading it as one
+/// would spend a probe on a clock adjustment.
+#[cfg(feature = "warp")]
+#[must_use]
+fn was_suspended(gap_ms: i64, tick_ms: i64) -> bool {
+    gap_ms > tick_ms.saturating_mul(SUSPEND_DETECTION_FACTOR)
+}
+
 /// Pure, and that is the point: "Enter changes the Primary role and nothing else" is an invariant
 /// over a set, and an invariant that can only be exercised through a store, a coordinator and a
 /// process spawn is an invariant nobody exercises. The three cases it encodes are the three the user
@@ -6846,6 +7061,29 @@ fn chain_reserved_ports(desired: &DesiredRuntime, base: u16) -> Vec<u16> {
         reserved.push(neko_domain::tun_bridge_port(base));
     }
     reserved
+}
+
+/// What a measurement writes to its row when the route decision was **not** a run (`S-I′`, `R2`).
+///
+/// `None`, and that is the whole contract: *leave the row's mark alone*. The result column is evidence
+/// about the **node**, and a policy refusal is evidence about the **plan** — no process was started and
+/// no packet was sent, so there is nothing the column could honestly carry, and the row keeps the
+/// verdict it last earned.
+///
+/// # Why this is one function and not a `return None` at each site
+///
+/// Because `TestStatus::Error` is the tempting answer at both sites and it is wrong at both, and
+/// because "the two measurements answer identically" is a fact worth stating once rather than twice.
+/// It was a real defect (iteration 52): both arms wrote `error`, which `table.rs` renders as a **red**
+/// `error`, so a node refused by the policy table wore the colour of a node that had been dialled and
+/// failed. A user asking "why was this node refused" was shown a broken node instead of a plan that
+/// cannot carry it — the refusal is the *operation's* to report (`chain_measurement_guard`, the enable
+/// pre-flight, and the log line each arm writes), never the row's.
+///
+/// `#[must_use]` so a caller cannot drop the answer and fall through to a probe that must not run.
+#[must_use]
+fn status_after_a_refused_measurement() -> Option<TestStatus> {
+    None
 }
 
 fn with_primary(
@@ -6913,6 +7151,64 @@ mod tests {
         let ids: Vec<ServerId> = conns.iter().map(|conn| conn.server_id).collect();
         assert_eq!(ids, vec![c, a]);
         assert!(conns[0].primary && !conns[1].primary);
+    }
+
+    /// A suspend is read off the wall clock, and the threshold is the product's own apply budget
+    /// rather than a guess (`ADR-0144`).
+    ///
+    /// This is the test that would have caught the original defect's *second* half: even with the
+    /// liveness probe in place, a machine that slept leaves every monotonic schedule saying
+    /// "recently", so the probe that would find the dead tunnel is not due. The detector is what
+    /// makes the first probe after a wake immediate, and it is pure, so the boundary can be pinned
+    /// without a stand.
+    #[cfg(feature = "warp")]
+    #[test]
+    fn a_late_tick_is_a_suspend_only_when_it_is_later_than_any_apply_could_be() {
+        let tick_ms = 2_000;
+        // A merely late tick is not a sleep. The bound is not arbitrary: one command is allowed up to
+        // forty seconds, so a tick that spans an apply is forty-odd seconds late with nothing wrong.
+        assert!(!was_suspended(0, tick_ms), "a tick on time");
+        assert!(!was_suspended(2_500, tick_ms), "a tick a little late");
+        assert!(
+            !was_suspended(40_000, tick_ms),
+            "the apply budget is not a suspend: a false positive here spends a probe on a healthy tunnel"
+        );
+        assert!(
+            !was_suspended(60_000, tick_ms),
+            "the threshold itself is not past it"
+        );
+        // A machine that was away for a minute or more is, and that is every sleep a user reports.
+        assert!(was_suspended(60_001, tick_ms), "just past the threshold");
+        assert!(was_suspended(3_600_000, tick_ms), "an hour");
+        assert!(
+            was_suspended(24 * 60 * 60 * 1_000, tick_ms),
+            "the reported case: a day away"
+        );
+        // A clock that moved backwards is not a sleep: nothing about the runtime is stale, so treating
+        // it as one would spend a probe and clear counts for nothing.
+        assert!(!was_suspended(-5_000, tick_ms), "a backwards clock");
+    }
+
+    /// A refused chained measurement is **not** a node verdict (`S-I′`, `R2`).
+    ///
+    /// The assertion names `Error` because `Error` is the value both arms used to write, and it is the
+    /// value a future edit will reach for again: it is the only status in the vocabulary that reads as
+    /// "the measurement went wrong", and a refusal *is* a measurement going wrong — just not this
+    /// node's. What the row must keep is whatever it last earned, which is `None` here: no probe ran,
+    /// so there is nothing to write and nothing to overwrite. `table.rs` renders `Error` as a red
+    /// `error`, which is why the difference is visible to a user rather than a matter of taste.
+    #[test]
+    fn a_refused_measurement_leaves_the_rows_verdict_alone() {
+        let status = status_after_a_refused_measurement();
+        assert_ne!(
+            status,
+            Some(TestStatus::Error),
+            "a policy refusal must not paint the node red: no probe ran"
+        );
+        assert_eq!(
+            status, None,
+            "`None` is `leave the mark alone`, and it is the only honest answer here"
+        );
     }
 
     fn test_summary(

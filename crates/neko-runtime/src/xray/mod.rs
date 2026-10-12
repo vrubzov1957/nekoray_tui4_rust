@@ -150,6 +150,9 @@ impl RunningXray {
         drop(reservation);
 
         let mut command = Command::new(&info.path);
+        // A sidecar's dialling is decided by the config we wrote, never by the environment the
+        // product happens to have been started from (iteration 52, `ADR-0143`).
+        crate::engine_env::without_proxy_environment(&mut command);
         command
             .args(["run", "-config"])
             .arg(&config_path)
@@ -313,9 +316,13 @@ pub fn synthetic_socks_spec(spec: &ServerSpec, port: u16) -> ServerSpec {
 }
 
 async fn validate_config(binary: &Path, config_path: &Path) -> Result<(), PublicError> {
+    // The validation run and the serving run must see the same environment, or the check is not
+    // evidence about the process that will serve (iteration 52, `ADR-0143`).
+    let mut probe = Command::new(binary);
+    crate::engine_env::without_proxy_environment(&mut probe);
     let output = tokio::time::timeout(
         CHECK_TIMEOUT,
-        Command::new(binary)
+        probe
             .args(["run", "-test", "-config"])
             .arg(config_path)
             .output(),
@@ -537,8 +544,30 @@ fn stream_settings(
     match tls.mode {
         TlsMode::Disabled => {}
         TlsMode::Tls => {
+            // Xray 26 **removed** `allowInsecure` and refuses to start when it is `true`
+            // (`infra/conf/transport_security.go:361` → `PrintRemovedFeatureError`). Measured on the
+            // pinned 26.3.27: `xray run -test` answers `The feature "allowInsecure" has been removed
+            // and migrated to "pinnedPeerCertSha256"`. Both replacements the engine names need
+            // **more** trust information than a skip does, so "do not verify this certificate" has
+            // no expression here at all — and a config that carries the key anyway is one the engine
+            // rejects at start. The refusal replaces that silent start failure; it is the same class
+            // of answer `normalize.rs` gives a Hysteria2 pin beside `allow_insecure`, and the same
+            // class `outbound` gives a legacy HTTP transport.
+            if tls.allow_insecure {
+                return Err(unsupported(
+                    "TLS certificate verification cannot be disabled on the pinned Xray",
+                )
+                .detail(
+                    "`allowInsecure` was removed in Xray 26 and has no equivalent: its replacements \
+                     (`pinnedPeerCertSha256`, `verifyPeerCertByName`) pin the certificate rather \
+                     than skip it. Give the node a certificate pin, or use a node whose certificate \
+                     verifies",
+                ));
+            }
             stream["security"] = json!("tls");
-            let mut options = json!({"allowInsecure": tls.allow_insecure});
+            // No `allowInsecure` key at all — not even `false`. It is a removed key, and the engine
+            // is the authority on that; the only spelling that is certainly accepted is its absence.
+            let mut options = json!({});
             append_tls_fields(&mut options, tls);
             stream["tlsSettings"] = options;
         }
@@ -647,5 +676,61 @@ mod tests {
             config["outbounds"][0]["settings"]["flow"],
             "xtls-rprx-vision-udp443"
         );
+    }
+
+    /// A TLS VLESS node, with the two knobs that decide the TLS block.
+    fn tls_vless(allow_insecure: bool) -> ServerSpec {
+        ServerSpec::Vless(VlessSpec {
+            endpoint: Endpoint {
+                host: "example.com".into(),
+                port: 443,
+            },
+            uuid: SecretString::new("00000000-0000-0000-0000-000000000001"),
+            flow: None,
+            transport: Transport::Tcp,
+            tls: TlsOptions {
+                mode: TlsMode::Tls,
+                server_name: Some("example.com".into()),
+                alpn: vec!["h2".into(), "http/1.1".into()],
+                allow_insecure,
+                ..TlsOptions::default()
+            },
+            packet_encoding: None,
+            source: source(),
+        })
+    }
+
+    /// The key Xray 26 removed must never be written — **not even as `false`**. Measured on the
+    /// pinned 26.3.27: `allowInsecure: true` fails `xray run -test` with
+    /// `The feature "allowInsecure" has been removed and migrated to "pinnedPeerCertSha256"`, while
+    /// the key's absence is accepted. A `false` is tolerated today, but it is still a removed key,
+    /// and the engine is the authority on which spellings it will take.
+    #[test]
+    fn an_xray_tls_block_never_carries_the_removed_allow_insecure_key() {
+        let config = generate_config(&tls_vless(false), 10809).expect("a verifiable node renders");
+        let settings = &config["outbounds"][0]["streamSettings"];
+        assert_eq!(settings["security"], "tls");
+        let tls = &settings["tlsSettings"];
+        assert!(
+            tls.get("allowInsecure").is_none(),
+            "a removed key must not be written: {tls}"
+        );
+        // The keys that *are* still Xray's are unaffected by the removal.
+        assert_eq!(tls["serverName"], "example.com");
+        assert_eq!(tls["alpn"], json!(["h2", "http/1.1"]));
+    }
+
+    /// `allowInsecure` has no Xray equivalent, so the node is refused **by name** rather than handed
+    /// to the engine as a config it will reject at start. The message must carry both the removed
+    /// key and the replacement the engine itself names (`ADR-0094`: a refusal whose reason is not in
+    /// the text is the defect).
+    #[test]
+    fn an_insecure_xray_node_is_refused_with_the_removed_key_and_the_replacement() {
+        let error = generate_config(&tls_vless(true), 10809)
+            .expect_err("Xray 26 cannot disable certificate verification");
+        assert_eq!(error.code, ErrorCode::UnsupportedProtocol);
+        let text = format!("{} {}", error.message, error.detail.unwrap_or_default());
+        assert!(text.contains("allowInsecure"), "{text}");
+        assert!(text.contains("pinnedPeerCertSha256"), "{text}");
     }
 }

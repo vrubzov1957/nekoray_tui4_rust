@@ -136,6 +136,64 @@ pub fn no_console_window(command: &mut Command) -> &mut Command {
     command
 }
 
+/// The environment variables an engine child must **not** inherit, because they silently change where
+/// it dials.
+///
+/// # Why this list exists
+///
+/// Every engine this product starts is a network program, and two of the three (Go's `net/http` and
+/// therefore `usque`, `xray` and `sing-box`'s helpers) consult the ambient proxy configuration when
+/// they make an outbound connection of their own. That is a *user* convenience for a command-line
+/// tool and a defect for a sidecar: the product owns the child's configuration completely — it writes
+/// the config file, it writes the argv — and a variable the user set for an unrelated reason must not
+/// be able to move the sidecar's traffic.
+///
+/// # The measurement that put it here
+///
+/// `usque`'s HTTP/2 transport is built with `http.ProxyFromEnvironment`
+/// (`api/masque.go:235` in the pinned v4.2.1). On a host with `HTTPS_PROXY` set, `usque --http2`
+/// dials the **proxy** instead of Cloudflare, the TLS handshake terminates somewhere that does not
+/// hold the pinned key, and the engine reports
+/// `x509: no valid chains built: remote endpoint has a different public key than what we trust in
+/// config.json` — a message that names the WARP account and is about a proxy the user forgot about.
+/// Measured on this machine: the same account fails with the variable set and connects without it.
+///
+/// # Why every spelling
+///
+/// Go reads `HTTPS_PROXY`/`https_proxy`, `HTTP_PROXY`/`http_proxy`, `NO_PROXY`/`no_proxy` and
+/// `ALL_PROXY`/`all_proxy` on Unix and the upper-case forms on Windows. `NO_PROXY` is on the list
+/// because it is a *modifier* of the same decision: a child that is told "these hosts bypass the
+/// proxy" is a child whose dialling is still a function of the environment.
+///
+/// The list is a constant rather than a helper because this crate has no `tokio` and therefore cannot
+/// hand out a `&mut tokio::process::Command`; the runtime applies it through
+/// [`crate::process::without_proxy_environment`] for synchronous children and
+/// `neko_runtime::engine_env::without_proxy_environment` for asynchronous ones. The spelling lives
+/// here once, so the two cannot drift.
+pub const PROXY_ENVIRONMENT: &[&str] = &[
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+];
+
+/// Remove [`PROXY_ENVIRONMENT`] from a synchronous child's environment.
+///
+/// `env_remove` rather than `env_clear`: clearing the whole environment is the tidier statement of
+/// intent but it is not portable — on Windows a child with no `SystemRoot` or `PATH` can fail to load
+/// its own DLLs, and every engine here is dynamically linked. Removing exactly the variables that
+/// change a dial is the narrow fix for the measured defect and leaves everything a platform needs.
+pub fn without_proxy_environment(command: &mut Command) -> &mut Command {
+    for key in PROXY_ENVIRONMENT {
+        command.env_remove(key);
+    }
+    command
+}
+
 /// The raw `CREATE_NO_WINDOW` flag value, for the call sites that drive a `tokio::process::Command`.
 ///
 /// This crate does not depend on `tokio` (it is the synchronous platform layer, and several of its
@@ -148,4 +206,76 @@ pub fn no_console_window(command: &mut Command) -> &mut Command {
 #[must_use]
 pub const fn console_hiding_flags() -> u32 {
     if cfg!(windows) { 0x0800_0000 } else { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fmt::Write as _;
+
+    /// A shell script that prints every name in [`PROXY_ENVIRONMENT`], or `<unset>` for the ones the
+    /// child did not receive. Built from the constant, so a name added to the list is covered by this
+    /// test the day it is added rather than the day someone remembers.
+    #[cfg(unix)]
+    fn probe_script() -> String {
+        let mut script = String::new();
+        for key in PROXY_ENVIRONMENT {
+            let _ = writeln!(script, "printf '{key}=%s\\n' \"${{{key}-<unset>}}\"");
+        }
+        script
+    }
+
+    /// The control, and it comes first on purpose: a child that is **given** the variables sees them.
+    ///
+    /// Without this half the test below would pass on a machine where the shell never received the
+    /// variables at all — which is a test that cannot fail, and therefore documentation.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_sees_the_proxy_variables_it_was_given() {
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(probe_script());
+        for key in PROXY_ENVIRONMENT {
+            command.env(key, "http://127.0.0.1:60095");
+        }
+        let output = command.output().expect("spawn sh");
+        let text = String::from_utf8_lossy(&output.stdout);
+        for key in PROXY_ENVIRONMENT {
+            assert!(
+                text.contains(&format!("{key}=http://127.0.0.1:60095")),
+                "{key} did not reach the child: {text}"
+            );
+        }
+    }
+
+    /// The property the engines depend on: after [`without_proxy_environment`], a child receives
+    /// **none** of them, whatever the parent's environment says.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_was_stripped_receives_no_proxy_variable() {
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(probe_script());
+        for key in PROXY_ENVIRONMENT {
+            command.env(key, "http://127.0.0.1:60095");
+        }
+        without_proxy_environment(&mut command);
+        let output = command.output().expect("spawn sh");
+        let text = String::from_utf8_lossy(&output.stdout);
+        for key in PROXY_ENVIRONMENT {
+            assert!(
+                text.contains(&format!("{key}=<unset>")),
+                "{key} still reached the child: {text}"
+            );
+        }
+    }
+
+    /// The list is the one Go reads, in both spellings. A missing spelling is a variable that still
+    /// moves the sidecar, so the set is pinned rather than left to the caller's memory.
+    #[test]
+    fn the_list_covers_both_spellings_of_every_proxy_variable() {
+        for name in ["HTTP", "HTTPS", "ALL", "NO"] {
+            assert!(PROXY_ENVIRONMENT.contains(&format!("{name}_PROXY").as_str()));
+            assert!(PROXY_ENVIRONMENT.contains(&format!("{}_proxy", name.to_lowercase()).as_str()));
+        }
+        assert_eq!(PROXY_ENVIRONMENT.len(), 8);
+    }
 }

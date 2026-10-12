@@ -128,10 +128,31 @@ enum Command {
         keep: Vec<String>,
         reply: oneshot::Sender<Result<(), PublicError>>,
     },
+    /// Stop exactly these sidecars, and nothing else (iteration 52, `ADR-0144`).
+    ///
+    /// The counterpart of `Retain`, and it exists because "keep" and "stop" are not the same
+    /// statement: `Retain` kills everything unnamed, which is right for a sweep that knows the whole
+    /// plan and wrong for a supervisor that has found **one** sidecar alive with a dead tunnel. It
+    /// names what to stop, so a sidecar belonging to a test in flight, or to a node the caller has
+    /// not been told about, cannot be caught in the blast radius of a heal.
+    Stop {
+        keys: Vec<String>,
+        reply: oneshot::Sender<Result<(), PublicError>>,
+    },
     /// Which of `keys` have a sidecar that has exited (ADR-0134).
     Exited {
         keys: Vec<String>,
         reply: oneshot::Sender<Result<Vec<String>, PublicError>>,
+    },
+    /// The loopback ports of the sidecars among `keys` that are **still running**.
+    ///
+    /// `Exited` answers "is the process gone"; this answers "where does the living one listen", and
+    /// the two questions are different: a sidecar whose process is alive but whose tunnel has stopped
+    /// carrying traffic is invisible to `try_wait`, and that is exactly the state a suspended machine
+    /// leaves behind (iteration 52, `ADR-0144`). The port is needed to ask the tunnel itself.
+    LivePorts {
+        keys: Vec<String>,
+        reply: oneshot::Sender<Result<Vec<(String, u16)>, PublicError>>,
     },
 }
 
@@ -189,8 +210,16 @@ impl WarpEngineHandle {
                         let result = actor.retain(&keep).await;
                         let _ = reply.send(result);
                     }
+                    Command::Stop { keys, reply } => {
+                        let result = actor.stop_keys(&keys).await;
+                        let _ = reply.send(result);
+                    }
                     Command::Exited { keys, reply } => {
                         let result = actor.exited(&keys);
+                        let _ = reply.send(Ok(result));
+                    }
+                    Command::LivePorts { keys, reply } => {
+                        let result = actor.live_ports(&keys);
                         let _ = reply.send(Ok(result));
                     }
                 }
@@ -260,6 +289,22 @@ impl WarpEngineHandle {
         })
     }
 
+    /// The loopback ports of the sidecars among `keys` that are still running (iteration 52).
+    ///
+    /// The liveness half of the supervisor: a process that is alive can still be a tunnel that has
+    /// stopped carrying traffic, and the port is what lets the caller ask the tunnel itself rather
+    /// than the operating system.
+    pub fn live_ports(
+        &self,
+        keys: Vec<String>,
+    ) -> BoxFuture<'_, Result<Vec<(String, u16)>, PublicError>> {
+        Box::pin(async move {
+            let (reply, answer) = oneshot::channel();
+            self.send(Command::LivePorts { keys, reply })?;
+            answer.await.map_err(|_| actor_gone())?
+        })
+    }
+
     /// Stop every sidecar whose key is **not** in `keep`.
     ///
     /// The lifecycle half of `ADR-0118`: a sidecar exists for a node the plan is using (or a node a
@@ -272,6 +317,25 @@ impl WarpEngineHandle {
         Box::pin(async move {
             let (reply, answer) = oneshot::channel();
             self.send(Command::Retain { keep, reply })?;
+            answer.await.map_err(|_| actor_gone())?
+        })
+    }
+
+    /// Stop exactly `keys`, and nothing else (iteration 52, `ADR-0144`).
+    ///
+    /// The heal path's half of the liveness fix, and the reason it is not `retain` with a computed
+    /// keep-list: a silent sidecar is found **one at a time**, by a probe, and the caller has no
+    /// business deciding what else should live. Stopping it is what makes the restart a restart —
+    /// [`Self::up_spec`] reuses a live process whose spec still matches, so a sidecar that is alive
+    /// with a dead tunnel would otherwise be handed straight back to the apply, unchanged, and would
+    /// stay silent for the life of the application.
+    ///
+    /// A key with nothing running is not a failure: stopping an idle sidecar is the state the caller
+    /// asked for.
+    pub fn stop_keys(&self, keys: Vec<String>) -> BoxFuture<'_, Result<(), PublicError>> {
+        Box::pin(async move {
+            let (reply, answer) = oneshot::channel();
+            self.send(Command::Stop { keys, reply })?;
             answer.await.map_err(|_| actor_gone())?
         })
     }
@@ -634,19 +698,29 @@ impl Actor {
             .filter(|key| !keep.iter().any(|kept| kept == *key))
             .cloned()
             .collect();
-        let mut failure: Option<PublicError> = None;
-        for key in doomed {
-            if let Err(error) = self.stop_running(Some(&key)).await {
-                tracing::warn!(
-                    target: "warp",
-                    node = %key,
-                    message = %error.message,
-                    "a WARP sidecar outside the plan did not stop"
-                );
-                failure.get_or_insert(error);
+        self.stop_keys(&doomed).await
+    }
+
+    /// Stop the named sidecars, and nothing else (iteration 52, `ADR-0144`).
+    ///
+    /// The one stop loop, shared with [`Self::retain`] rather than written twice: both are "stop a
+    /// list of sidecars and report the first failure", and a second copy is how the two would come to
+    /// differ about what an unkillable orphan does. The behaviour below is `retain`'s, unchanged — one
+    /// failure does not abort the sweep, and stopping something that is not running is not a failure.
+    async fn stop_keys(&mut self, keys: &[String]) -> Result<(), PublicError> {
+        let mut first_error: Option<PublicError> = None;
+        for id in keys {
+            // Nothing running is not a failure: stopping an idle sidecar is the state the caller
+            // asked for.
+            let Some(live) = self.running.remove(id) else {
+                continue;
+            };
+            if let Err(error) = live.process.stop().await {
+                tracing::warn!(target: "warp", node = %id, message = %error.message, "the WARP sidecar did not stop");
+                first_error.get_or_insert(error);
             }
         }
-        match failure {
+        match first_error {
             Some(error) => Err(error),
             None => Ok(()),
         }
@@ -775,6 +849,23 @@ impl Actor {
             }
         }
         dead
+    }
+
+    /// The ports of the sidecars among `keys` whose process is still running (iteration 52).
+    ///
+    /// Read-only, and deliberately so: it neither starts nor stops anything, so the caller can ask it
+    /// on a timer without changing the system it is inspecting. A sidecar whose process has exited is
+    /// simply absent from the answer — `exited` is the question that names it.
+    fn live_ports(&mut self, keys: &[String]) -> Vec<(String, u16)> {
+        let mut live = Vec::new();
+        for key in keys {
+            if let Some(running) = self.running.get_mut(key)
+                && matches!(running.process.poll_exit(), Ok(None))
+            {
+                live.push((key.clone(), running.port));
+            }
+        }
+        live
     }
 
     /// Stop the named sidecar, or all of them when `key` is `None`.

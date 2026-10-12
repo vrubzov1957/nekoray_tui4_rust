@@ -1,5 +1,148 @@
 # Changelog
 
+## Unreleased — iteration 52
+
+### A restored snapshot's servers are named in the `m` window
+
+- **The report: after `f` restores a saved snapshot, the connections window shows `AUX 127.0.0.1:2081`
+  with nothing after it, and `unknown` in the chain map above it — while the connection is carrying
+  traffic correctly through that very port.** Both are the same hole seen from two sides. The window
+  resolves a server id through the catalogue (which holds **one** group's rows) and, as a fallback,
+  through what this session has already seen. A snapshot stores **ids**, and the groups those ids
+  belong to may never have been opened since the process started — so nothing could name them. The
+  Primary was the one row that still resolved, because `traffic_connection` covers it and nothing
+  covered the AUX; that asymmetry is what made the report look like a chain bug.
+- **The session's memory is now filled for every server the runtime names, not only the Primary.**
+  `UiState::unresolved_runtime_servers()` answers *which ids this session cannot name* — every applied
+  connection plus the chain's Primary and every hop, deduplicated — and `app::resolve_runtime_servers`
+  reads those through the existing `server_details` call and remembers them. It runs where the runtime
+  snapshot lands (the event path, the same place the Primary's header metadata was already resolved),
+  so it is one compact read per id the session has never seen and the draw path still awaits nothing.
+  An id that cannot be read — a server deleted since the snapshot was taken — is skipped, and the
+  window prints the hole it really has.
+- **A second memory, because a host and a port are not a label.** The chain map asks for `host:port`;
+  the slot row asks for `endpoint [country, city] (group)`. `seen_endpoints` could answer the first and
+  never the second, so the label half is `seen_labels`, filled by the **same call** that fills the
+  endpoints — a resolver that filled one and forgot the other would leave the same server half-named.
+  The group's name is composed once, in `UiState::group_label`, for the header, the slot rows and this
+  memory alike; it had four copies of the same fallback before.
+- **Five tests, and the user-visible one is pinned by a mutation probe.** A fixture that reproduces the
+  reported state exactly — an empty catalogue, empty memories, a `traffic_connection` naming only the
+  Primary — asserts the blank tail first and its absence after the resolution, at both the state level
+  (`endpoint_cache_tests`) and through the rendered window (`modal::tests`,
+  `modal::chain_map_render_tests`). Disabling the label write makes the slot-row tests fail and leaves
+  the chain-map test passing, which is the two halves being covered separately and on purpose.
+
+### The chain compatibility matrix, measured — and the two defects it found
+
+- **Every cell measured, not sampled: 196 of 196 carry traffic** (`scripts/chain-matrix.py`, a rig, not
+  product code). Fourteen protocol/backend kinds as Primary and as AUX, every cell with a **control**
+  that measures the same node outside a chain first, and a `works` verdict that means a real HTTP
+  request crossed **both** proxies and came back. `socks`, `shadowsocks`, `vmess-tcp`, `vless-tcp`,
+  `vmess-ws-tls`, `vless-ws-tls`, `trojan-tls`, `vless-vision-tls`, `vless-reality`, `hysteria2`,
+  `tuic`, `ss-chacha20-xray`, `vless-xhttp-xray`, `vless-vision-udp443-xray` — all 14 × 14, and the
+  three Xray-backed kinds are included, measured through the sidecar + `dialerProxy` shape.
+- **What provably cannot run in a chain is now a list, and it is short** (report §10): `Mu` as an AUX
+  is **impossible** — `usque` has no upstream-proxy option at all, so nothing can point it at
+  `chain-in`; a node whose server is not publicly reachable cannot be an AUX behind a WARP Primary,
+  because an AUX dials its own server through the chain; the three Xray-backed AUX kinds are **refused
+  by policy but measured to work**, which makes the refusal a scope decision (handbook `§15.2`) rather
+  than a physical limit. Nothing else is refused, and one `wgx`-in-`wgx` cell is **open** rather than
+  broken — two runs of the identical shape gave opposite answers.
+- **`wgx` (ordinary WireGuard through the Xray sidecar) is measured in both roles.** `socks → wgx` is
+  the WireGuard handshake carried through a chain — `S3`'s live half, measured — and `wgx-b → wgx-b` is
+  a WARP node carrying a chain as its Primary. The failures are all handshake timeouts to Cloudflare on
+  the second or later use of an account in one session, so a single WARP failure is **not** a verdict
+  and the rig reports the affected cells as "not measured" rather than as failures.
+- **A refused chained measurement no longer paints the node red.** Both measurement paths wrote
+  `TestStatus::Error` **and patched the row** when the chain policy refused, three lines below a comment
+  saying they leave the row's mark alone. A node refused because it cannot chain is not a node that
+  cannot work, and `error` is what `table.rs` renders for one that was dialled and failed. One
+  `status_after_a_refused_measurement()` → `None`, with a test naming `Error` as the value it must not
+  be. A walk of **every** `TestStatus::Error` write in `app.rs` found this to be the only class of
+  over-rejection — the maintainer's standing concern, answered.
+- **`hysteria2` as an AUX is warned, never refused — now pinned by a test.**
+  `chain_support` answers `Warned(QuicInChain)` (`M-10`), the route is returned, and the probe runs;
+  `a_warned_member_is_measured_through_the_chain_rather_than_refused` is what keeps "may be slower" from
+  regressing into a red `error` for a node that works.
+- **Xray 26 removed `allowInsecure`, and the product still wrote it** — so any Xray-backed node imported
+  with `allowInsecure=1` could not start at all, and the user saw only a generic start failure. Measured
+  with `xray run -test` on the pinned binary: `true` is **refused at start**, `false` and absent are
+  `Configuration OK.` The key is never written now, and `allow_insecure` on an Xray node is refused **by
+  name**, naming the removed key and its replacement (`pinnedPeerCertSha256`/`verifyPeerCertByName`,
+  which *pin* the certificate rather than skip it — there is no longer any way to say "do not verify").
+
+### A live tunnel is asked whether it is still a tunnel (`ADR-0144`)
+
+- **The reported hang: a connection through an Xray-backed Primary (a WireGuard node in the WARP group)
+  hangs after about a day or after the machine wakes from sleep, and switching node and back fixes it.**
+  The sidecar's **process is alive** and its userspace WireGuard session is not, so `try_wait` — the only
+  watcher `ADR-0134` gave that lifecycle — saw nothing, the snapshot kept saying the plan was applied,
+  and every connection through the node hung. "Switching node and back" was the user finding the restart
+  nothing was performing. A sing-box Primary does not show it because it re-dials per connection.
+- **`exited` asks the operating system; the probe asks the tunnel.** Every applied WARP sidecar is asked
+  the question `warp test` already asks — an HTTPS request to `cdn-cgi/trace` **through the sidecar's own
+  SOCKS port**, whose answer must say `warp=on|plus`. Not "the request succeeded": a TCP connect to the
+  port succeeds against a sidecar whose tunnel is dead. Every `SIDECAR_PROBE_INTERVAL` (20 s), not every
+  2 s tick, because the question costs a request through the tunnel; and `SIDECAR_PROBE_STRIKES` (2)
+  consecutive failures before it acts, because one `Unreachable` is what a congested link or a radio
+  still coming back after a wake looks like.
+- **A silent sidecar is stopped before the re-apply — and without that the whole mechanism is a no-op.**
+  `up_spec` **reuses** a live process whose spec still matches, and a liveness failure is exactly the
+  case where the spec did not change and the tunnel did: re-applying the plan would hand the same frozen
+  session straight back. So the supervisor stops precisely the keys the probe condemned (a new
+  `Command::Stop` on the sidecar actor, the counterpart of `Retain` — `Retain` kills everything unnamed,
+  which is right for a sweep and wrong for a heal) and the apply that follows starts a fresh process.
+- **A suspend is now visible from inside the process.** `Instant` is the monotonic clock, which **stops
+  while the machine is asleep** — so after a wake the supervisor fired on time and read its own
+  `last_probe` table as saying "probed three seconds ago", because the hours away are not monotonic
+  seconds. A liveness probe added without noticing this would have been correct and still a full
+  interval late, every time, in exactly the case it was written for. The supervisor now reads a
+  wall-clock gap of more than `SUSPEND_DETECTION_FACTOR × tick` (30 × 2 s) as "the machine was away",
+  and forgets the monotonic schedules — so the first probe after a wake is **immediate**. The threshold
+  is chosen against the product's own apply budget (one command is allowed 40 s), and a false positive
+  costs one probe request while a false negative is the bug.
+- **The repair is bounded and stated**: immediate first probe, one more strike interval, then an
+  ordinary `apply_runtime` — the tunnel is rebuilt within about half a minute of a wake, and within
+  twenty seconds of a sidecar that goes silent while the machine is awake. A failed probe is reported
+  through §9's existing `CHAIN_LOG_SIDECAR_RESTARTED` with `reason = "the tunnel stopped carrying
+  traffic"`, so one query still finds every restart and the reason field separates a liveness restart
+  from a spec-hash or epoch one. **Not verified live** — the reproduction needs a stand where a machine
+  is suspended with a live `wgx` Primary; the report carries the command and the reason.
+- **The two halves that can be pinned without a stand are pinned**: the suspend threshold
+  (`a_late_tick_is_a_suspend_only_when_it_is_later_than_any_apply_could_be`, seven boundaries including
+  the 40 s apply budget and a backwards clock) and the reuse that makes the stop mandatory
+  (`a_running_sidecar_is_reused_only_for_its_own_spec`).
+
+### An engine child does not inherit the ambient proxy (`ADR-0143`)
+
+- **The product owns the child's dialling, so a variable the user set for an unrelated reason must not
+  move it.** Every engine here is a network program that consults the ambient proxy configuration for
+  outbound connections of its own. Measured: on a host with `HTTPS_PROXY` set, `usque --http2` dials the
+  **proxy** instead of Cloudflare and reports
+  `remote endpoint has a different public key than what we trust in config.json` — a message that names
+  the WARP account and is about a proxy the user forgot about. The same account, the same minute, fails
+  with the variable set and proceeds without it.
+- **`PROXY_ENVIRONMENT` in `neko-platform`, applied at every spawn.** Eight names in both spellings
+  (`HTTP_PROXY`/`http_proxy`, `HTTPS_PROXY`/`https_proxy`, `ALL_PROXY`/`all_proxy`,
+  `NO_PROXY`/`no_proxy` — `NO_PROXY` because it is a *modifier* of the same decision), one list, two
+  helpers (`neko_platform::process::without_proxy_environment` for synchronous children and
+  `neko_runtime::engine_env::without_proxy_environment` for `tokio` ones — the split is forced by the
+  crate graph, and the async helper reads the platform constant so they cannot drift). `env_remove`, not
+  `env_clear`: on Windows a child with no `SystemRoot` or `PATH` can fail to load its own DLLs, and every
+  engine here is dynamically linked. Five tests, and the control comes first — a child that is **given**
+  the variables sees them, or the property test would pass on a machine where they never arrived.
+
+### Item 1 — the MASQUE (`Usque`) tunnel: not our config
+
+- **Verdict: the tunnel is blocked by the network/provider, not by the product.** The stored
+  `endpoint_pub_key` is **byte-identical** to the live certificate's SPKI (checked across `h2`, `h3`, no
+  ALPN and ± a client certificate), a **fresh registration** through the local proxy behaves exactly like
+  the stored one, `h3` hangs in the handshake (`http3: parsing frame failed: timeout`), and `h2`
+  completes TLS and answers `connect-ip` HTTP 200 and then carries no traffic. A MASQUE tunnel that is
+  recognisable to DPI is cut by the provider, which is the shape all four measurements have. The one
+  part of this that **was** ours is the ambient proxy above, and it is fixed.
+
 ## Unreleased — iteration 51
 
 ### Snapshot layer — one key saves the runtime state, another restores it as one transaction

@@ -297,6 +297,9 @@ async fn start_direct(
         for (key, value) in elevated.env {
             command.env(key, value);
         }
+        // After the elevation's own variables, so the strip cannot be undone by them: the privileged
+        // branch is the same engine and takes the same rule (iteration 52, `ADR-0143`).
+        crate::engine_env::without_proxy_environment(&mut command);
         (
             command,
             Duration::from_secs(elevated.readiness_timeout_secs),
@@ -305,6 +308,10 @@ async fn start_direct(
     } else {
         let mut command = Command::new(binary);
         command.arg("run").arg("-c").arg(config_path);
+        // Every plane is started from a defined environment: the plan decides where a slot dials,
+        // and a proxy variable the user set for something else must not be able to move it
+        // (iteration 52, `ADR-0143`).
+        crate::engine_env::without_proxy_environment(&mut command);
         (command, Duration::from_secs(10), false)
     };
     command

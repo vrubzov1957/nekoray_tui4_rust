@@ -399,6 +399,30 @@ mod tests {
         );
     }
 
+    /// A **warned** member is measured, not refused (`M-10`, `Q-08`). This is the line between the
+    /// table's two negative answers and it is the one a user is most likely to misread: `Warned` is
+    /// advice about performance, so the measurement must run and the row must be able to earn a real
+    /// number — a refusal here would turn "this may be slower" into a red `error` for a node that
+    /// works, which is the outcome the policy table exists to avoid. `QUIC in a chain` is the case
+    /// this is written for: the modal asks the user to proceed, and once they have, the probe is the
+    /// ordinary chained probe.
+    #[test]
+    fn a_warned_member_is_measured_through_the_chain_rather_than_refused() {
+        let primary = ServerId::new();
+        let node = ServerId::new();
+        let snapshot = applied_snapshot(primary);
+        let quic = hysteria2();
+        assert_eq!(
+            chain_support(&quic, Some(&vless(None))),
+            ChainSupport::Warned(ChainWarning::QuicInChain),
+            "the table warns about this member; it does not block it"
+        );
+        let route = measurement_route(&snapshot, node, &quic, Some(&vless(None)))
+            .expect("a warned member is not refused")
+            .expect("and it is measured through the chain");
+        assert_eq!(route.port, 20_417);
+    }
+
     // ── the two roles (§7.5 M-9) ────────────────────────────────────────────────────────────────
 
     /// With chain mode on, the reason a server cannot hold both roles is the one M-9 gives: a chain of

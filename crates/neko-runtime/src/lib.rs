@@ -9,6 +9,10 @@ pub mod coordinator;
 // separate subsystem with a separate container and no dependency on the raw tier in either
 // direction: it borrows `zapret::carrier`'s generic container primitives and nothing else.
 pub mod dns;
+// The environment every engine child is started in (iteration 52). Its own module because all three
+// spawn sites — the sing-box slot, the Xray sidecar and the WARP sidecar — need the same rule and
+// none of them owns it.
+pub mod engine_env;
 pub mod plan;
 pub mod ports;
 pub mod recovery;

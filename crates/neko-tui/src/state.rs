@@ -912,6 +912,17 @@ pub struct UiState {
     /// `Arc<str>` for the host, because the rows already hold one and the cache should not be a second
     /// copy of the strings.
     pub seen_endpoints: HashMap<ServerId, (std::sync::Arc<str>, u16)>,
+    /// The **designation** the graph header would print for a server this session has resolved, for
+    /// the `m` window's slot rows.
+    ///
+    /// [`Self::seen_endpoints`]'s twin, and needed for the same reason: a slot row prints
+    /// `endpoint [country, city] (group)`, and a server whose group is not the one on screen has no
+    /// row to read that from. A host and a port are not a label, which is why this is a second map
+    /// rather than a wider first one. Both are filled by the one call that learns a server
+    /// ([`Self::remember_endpoint`]), because one answer fills both — and the defect the pair exists
+    /// for was the two halves being filled separately: `unknown` in the chain map beside an empty
+    /// tail in the slots, for a **restored** snapshot whose servers this session had never opened.
+    pub seen_labels: HashMap<ServerId, TrafficConnectionMeta>,
     /// Consecutive router probes that found the container router unable to serve.
     ///
     /// Counted here rather than in the service because it is a **presentation** policy: how long a
@@ -964,11 +975,90 @@ impl UiState {
     /// Additive and never a removal: the catalogue is one group's rows, so clearing the cache on every
     /// install would throw away the very entries it exists to keep — the ones from groups the user is
     /// not looking at. See [`Self::seen_endpoints`] for why the cache is needed at all.
+    ///
+    /// The two memories are written through [`insert_remembered_server`] rather than field by field,
+    /// because they are one answer: a caller that filled the endpoints and forgot the labels would
+    /// reproduce exactly the split this pair was consolidated to close.
     pub fn remember_endpoints(&mut self) {
-        for row in &self.catalog.summaries {
-            self.seen_endpoints
-                .insert(row.id, (row.address.clone(), row.port));
+        let group_labels: HashMap<GroupId, String> = self
+            .groups
+            .iter()
+            .map(|group| (group.id, group.name.trim().to_owned()))
+            .filter(|(_, name)| !name.is_empty())
+            .collect();
+        let UiState {
+            catalog,
+            seen_endpoints,
+            seen_labels,
+            ..
+        } = self;
+        for row in &catalog.summaries {
+            let label = group_labels
+                .get(&row.group_id)
+                .cloned()
+                .unwrap_or_else(|| row.group_id.to_string());
+            insert_remembered_server(seen_endpoints, seen_labels, row, label);
         }
+    }
+
+    /// Remember one server this session has resolved, for both of the memories that need it.
+    ///
+    /// The runtime's own servers are the caller: `app::resolve_runtime_servers` reads a row through
+    /// `server_details` for every id the runtime names that this session cannot name itself, and this
+    /// is where the answer is kept. It is what makes a **restored** snapshot legible — a snapshot is a
+    /// plan of ids, and after `f` the groups those ids belong to may never have been opened, so
+    /// neither the catalogue nor the session's memory could answer and the `m` window showed an
+    /// `AUX 127.0.0.1:2081` with nothing after it beside `unknown` in the chain map, on a connection
+    /// that was carrying traffic correctly.
+    pub fn remember_endpoint(&mut self, summary: &ServerSummary) {
+        let label = self.group_label(summary.group_id);
+        insert_remembered_server(
+            &mut self.seen_endpoints,
+            &mut self.seen_labels,
+            summary,
+            label,
+        );
+    }
+
+    /// The servers the runtime names that this session cannot yet name itself.
+    ///
+    /// Every applied connection, plus the chain's Primary and every one of its hops, minus whatever
+    /// the catalogue and the two memories already answer. Deduplicated, because a server that is both
+    /// an applied connection and a chain hop is one read, not two.
+    #[must_use]
+    pub fn unresolved_runtime_servers(&self) -> Vec<ServerId> {
+        let mut seen = HashSet::new();
+        let mut unresolved = Vec::new();
+        for id in self
+            .runtime
+            .applied
+            .connections
+            .iter()
+            .map(|connection| connection.server_id)
+            .chain(self.runtime.chain.primary)
+            .chain(self.runtime.chain.members.iter().copied())
+        {
+            if seen.insert(id) && self.server_endpoint(id).is_none() {
+                unresolved.push(id);
+            }
+        }
+        unresolved
+    }
+
+    /// The name the interface prints for a group: its trimmed name, or the id when the group is gone
+    /// or unnamed.
+    ///
+    /// One composer, because three surfaces must agree — the graph header's meta, the `m` window's
+    /// slot rows and the runtime-server memory. They disagreed once: the header fell back to the id
+    /// while the slot row printed nothing at all, so one server had two answers on one screen.
+    #[must_use]
+    pub fn group_label(&self, id: GroupId) -> String {
+        self.groups
+            .iter()
+            .find(|group| group.id == id)
+            .map(|group| group.name.trim())
+            .filter(|name| !name.is_empty())
+            .map_or_else(|| id.to_string(), str::to_owned)
     }
 
     /// The endpoint of a server this session has loaded, for the chain map.
@@ -1033,6 +1123,7 @@ impl UiState {
             layer: b.layer,
             live_flows: None,
             seen_endpoints: HashMap::new(),
+            seen_labels: HashMap::new(),
             zapret_router_strikes: 0,
             logs: b.log_tail,
             log_scroll: 0,
@@ -2005,36 +2096,8 @@ impl UiState {
         if summary.id != primary_id {
             return;
         }
-        let group_label = self
-            .groups
-            .iter()
-            .find(|group| group.id == summary.group_id)
-            .map(|group| group.name.trim())
-            .filter(|name| !name.is_empty())
-            .map_or_else(|| summary.group_id.to_string(), str::to_owned);
-        let endpoint = if summary.address.trim().is_empty() {
-            summary.name.trim().to_owned()
-        } else {
-            summary.address.trim().to_owned()
-        };
-        self.traffic_connection = Some(TrafficConnectionMeta {
-            server_id: summary.id,
-            group_id: summary.group_id,
-            endpoint,
-            country: summary
-                .geo_country_code
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned),
-            city: summary
-                .geo_city
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned),
-            group_label,
-        });
+        self.traffic_connection =
+            Some(connection_meta(summary, self.group_label(summary.group_id)));
     }
 
     /// Refresh the small Primary graph header snapshot from the currently loaded compact catalog.
@@ -2072,16 +2135,16 @@ impl UiState {
     }
 
     pub fn refresh_traffic_connection_group_label(&mut self) -> bool {
+        let Some(group_id) = self.traffic_connection.as_ref().map(|meta| meta.group_id) else {
+            return false;
+        };
+        // Through [`Self::group_label`] like every other surface: the header, the slot rows and the
+        // runtime-server memory must spell a group the same way, and this was a fourth copy of the
+        // fallback that had to be kept in step by hand.
+        let next = self.group_label(group_id);
         let Some(meta) = self.traffic_connection.as_mut() else {
             return false;
         };
-        let next = self
-            .groups
-            .iter()
-            .find(|group| group.id == meta.group_id)
-            .map(|group| group.name.trim())
-            .filter(|name| !name.is_empty())
-            .map_or_else(|| meta.group_id.to_string(), str::to_owned);
         if meta.group_label == next {
             return false;
         }
@@ -2100,6 +2163,52 @@ impl UiState {
                 | (GraphMode::All, neko_domain::TrafficScope::All)
         )
     }
+}
+
+/// The graph header's metadata for a row, as the header itself composes it.
+///
+/// The endpoint prefers the address and falls back to the name — the header's own choice, because an
+/// address is what a user checks against the exit they are pointed at. One function, so the header's
+/// live meta and the `m` window's remembered labels cannot drift apart.
+fn connection_meta(summary: &ServerSummary, group_label: String) -> TrafficConnectionMeta {
+    TrafficConnectionMeta {
+        server_id: summary.id,
+        group_id: summary.group_id,
+        endpoint: if summary.address.trim().is_empty() {
+            summary.name.trim().to_owned()
+        } else {
+            summary.address.trim().to_owned()
+        },
+        country: summary
+            .geo_country_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
+        city: summary
+            .geo_city
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
+        group_label,
+    }
+}
+
+/// Write one resolved row into both of the session's memories.
+///
+/// The single place the pair is written, and deliberately so: the two answer two different questions
+/// — the chain map asks `host:port`, the `m` window's slot row asks for a label — and the report that
+/// produced them was one of the two being filled and the other left empty, on the same server, in the
+/// same window.
+fn insert_remembered_server(
+    endpoints: &mut HashMap<ServerId, (std::sync::Arc<str>, u16)>,
+    labels: &mut HashMap<ServerId, TrafficConnectionMeta>,
+    summary: &ServerSummary,
+    group_label: String,
+) {
+    endpoints.insert(summary.id, (summary.address.clone(), summary.port));
+    labels.insert(summary.id, connection_meta(summary, group_label));
 }
 
 pub(crate) fn runtime_slot_ready(runtime: &RuntimeSnapshot, slot: RuntimeSlot) -> bool {
@@ -4093,6 +4202,129 @@ mod endpoint_cache_tests {
     fn a_server_never_loaded_is_still_unknown() {
         let state = test_state();
         assert_eq!(state.server_endpoint(ServerId::new()), None);
+    }
+
+    fn group(id: GroupId, name: &str) -> GroupSummary {
+        GroupSummary {
+            id,
+            name: name.to_owned(),
+            kind: neko_domain::GroupKind::Manual,
+            revision: 0,
+            server_count: 0,
+            zapret_strategy_count: 0,
+            traffic_up_total: 0,
+            traffic_down_total: 0,
+            last_update_at_ms: None,
+            last_error: None,
+            warp_label: false,
+        }
+    }
+
+    /// A **restored** plan names servers this session has never opened, and resolving them is what
+    /// makes the `m` window legible. This is the maintainer's report: after `f` the window showed
+    /// `AUX 127.0.0.1:2081` with nothing after it, and `unknown` in the chain map, on a connection
+    /// that was carrying traffic correctly.
+    ///
+    /// [`UiState::unresolved_runtime_servers`] is the load-bearing half — nothing is read unless it
+    /// says so — and it is asserted on **both** sides of the round trip, and for the chain's Primary
+    /// and hops as well as for the applied connections. The asymmetry in the report is the reason:
+    /// the Primary resolved and the AUX did not, because `traffic_connection` names the Primary and
+    /// nothing named the AUX.
+    #[test]
+    fn a_restored_plan_names_the_servers_it_could_not_before() {
+        let mut state = test_state();
+        let primary = ServerId::new();
+        let aux = ServerId::new();
+        state.runtime.applied.connections = vec![
+            AppliedConnection {
+                server_id: primary,
+                socks_addr: "127.0.0.1:2080".parse().expect("a literal address"),
+                primary: true,
+                share_lan: false,
+            },
+            AppliedConnection {
+                server_id: aux,
+                socks_addr: "127.0.0.1:2081".parse().expect("a literal address"),
+                primary: false,
+                share_lan: false,
+            },
+        ];
+        state.runtime.chain = neko_domain::ChainSnapshot {
+            intent: true,
+            applied: true,
+            primary: Some(primary),
+            members: vec![aux],
+        };
+        assert_eq!(
+            state.unresolved_runtime_servers(),
+            vec![primary, aux],
+            "nothing on hand can name either server"
+        );
+
+        // What `app::resolve_runtime_servers` does with the rows it read back: one call each, and the
+        // server is one read rather than two even though it is both a connection and a chain hop.
+        state.remember_endpoint(&row(primary, GroupId::new(), "198.51.100.9", 8443));
+        state.remember_endpoint(&row(aux, GroupId::new(), "203.0.113.5", 443));
+
+        assert!(
+            state.unresolved_runtime_servers().is_empty(),
+            "the plan is legible now"
+        );
+        assert_eq!(
+            state.server_endpoint(aux),
+            Some(("203.0.113.5".to_owned(), 443)),
+            "the chain map's half"
+        );
+    }
+
+    /// One resolved row fills **both** memories, which is why they are written in one place.
+    ///
+    /// The chain map asks for `host:port` and the `m` window's slot row asks for a label, so a
+    /// resolver that filled one and forgot the other would leave the same server half-named — the
+    /// reported defect's exact shape, one section lower down.
+    #[test]
+    fn one_resolved_row_fills_both_memories() {
+        let mut state = test_state();
+        let id = GroupId::new();
+        let node = ServerId::new();
+        state.groups = vec![group(id, "  All Config Premium  ")];
+        state.remember_endpoint(&row(node, id, "198.51.100.9", 8443));
+
+        assert_eq!(
+            state.server_endpoint(node),
+            Some(("198.51.100.9".to_owned(), 8443)),
+            "the chain map's half"
+        );
+        let meta = state
+            .seen_labels
+            .get(&node)
+            .expect("the slot row's half is filled by the same call");
+        assert_eq!(meta.endpoint, "198.51.100.9");
+        assert_eq!(
+            meta.group_label, "All Config Premium",
+            "the group is trimmed, as the graph header prints it"
+        );
+    }
+
+    /// A group this session cannot name falls back to its id — in one place, for every surface.
+    ///
+    /// The header, the slot rows and the runtime-server memory all spell a group through
+    /// [`UiState::group_label`], so the fallback is asserted once rather than three times: a group the
+    /// session does not hold, and a group whose name is blank, must both read as something a user can
+    /// still match against `groups`.
+    #[test]
+    fn a_group_that_cannot_be_named_falls_back_to_its_id() {
+        let mut state = test_state();
+        let absent = GroupId::new();
+        assert_eq!(state.group_label(absent), absent.to_string());
+
+        let blank = GroupId::new();
+        state.groups = vec![group(blank, "   ")];
+        assert_eq!(state.group_label(blank), blank.to_string());
+
+        let named = GroupId::new();
+        state.groups.push(group(named, " Named "));
+        assert_eq!(state.group_label(named), "Named");
     }
 
     /// The live catalogue wins over the cache, so an edited address is not shadowed by a stale one.

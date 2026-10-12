@@ -254,6 +254,11 @@ impl RunningWarp {
         })?;
 
         let mut command = Command::new(binary);
+        // The sidecar must not inherit the ambient proxy configuration: `usque`'s HTTP/2 transport
+        // is built with `http.ProxyFromEnvironment`, so an `HTTPS_PROXY` the user set for something
+        // else would make the MASQUE dial go to *that* proxy — and the pinning check would then fail
+        // with a message about the WARP account (iteration 52, `ADR-0143`).
+        crate::engine_env::without_proxy_environment(&mut command);
         command
             // The **whole** argv, not `argv[1..]`: `WarpLaunch::argv` is `["socks", …]`, where
             // `argv[0]` is the engine's subcommand rather than the binary's own name (`render`

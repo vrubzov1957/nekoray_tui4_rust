@@ -777,12 +777,15 @@ fn connection_rows(state: &UiState, lan_ip: Option<Ipv4Addr>) -> String {
 /// The graph header's designation for a server, or `None` when nothing on hand knows the server.
 ///
 /// The catalog answers first, because it is the same list the table is built from and it carries the
-/// geo the header prints. The primary's live snapshot is the fallback — `traffic_connection` is the
-/// metadata the graph header renders from, so a primary whose group is not the one on screen is still
-/// named the way the header names it instead of falling back to an id.
+/// geo the header prints. Then the **session's memory** of labels
+/// ([`UiState::seen_labels`]) — which is what names a server whose group is not the one on screen,
+/// including one a restored snapshot put into the plan before its group had ever been opened. The
+/// primary's live snapshot is the last fallback — `traffic_connection` is the metadata the graph
+/// header renders from, so a primary whose group is not the one on screen is still named the way the
+/// header names it instead of falling back to an id.
 ///
-/// `None` is a real answer and is printed as "no designation": a server the catalog does not hold is
-/// a server this window has no name for, and inventing one from its address would be the same lie the
+/// `None` is a real answer and is printed as "no designation": a server nothing on hand knows is a
+/// server this window has no name for, and inventing one from its address would be the same lie the
 /// UUID was.
 fn slot_designation(state: &UiState, server_id: neko_domain::ServerId) -> Option<String> {
     if let Some(summary) = state
@@ -813,21 +816,37 @@ fn slot_designation(state: &UiState, server_id: neko_domain::ServerId) -> Option
             None,
         ));
     }
-    state
-        .traffic_connection
-        .as_ref()
-        .filter(|meta| meta.server_id == server_id)
-        .map(|meta| {
-            traffic::connection_designation(
-                traffic::ConnectionLabel {
-                    endpoint: &meta.endpoint,
-                    country: meta.country.as_deref(),
-                    city: meta.city.as_deref(),
-                    group: Some(meta.group_label.as_str()),
-                },
-                None,
-            )
-        })
+    // The session's memory of what it has resolved: a server from a group the user is not looking at
+    // — the state after a snapshot restore, and the maintainer's report. A host and a port are not a
+    // label, which is why `seen_endpoints` cannot answer this and `seen_labels` exists beside it.
+    let remembered = state.seen_labels.get(&server_id).map(|meta| {
+        traffic::connection_designation(
+            traffic::ConnectionLabel {
+                endpoint: &meta.endpoint,
+                country: meta.country.as_deref(),
+                city: meta.city.as_deref(),
+                group: Some(meta.group_label.as_str()),
+            },
+            None,
+        )
+    });
+    remembered.or_else(|| {
+        state
+            .traffic_connection
+            .as_ref()
+            .filter(|meta| meta.server_id == server_id)
+            .map(|meta| {
+                traffic::connection_designation(
+                    traffic::ConnectionLabel {
+                        endpoint: &meta.endpoint,
+                        country: meta.country.as_deref(),
+                        city: meta.city.as_deref(),
+                        group: Some(meta.group_label.as_str()),
+                    },
+                    None,
+                )
+            })
+    })
 }
 
 /// The zapret exits, one row each, as the `m` window's AUX list shows them.
@@ -1139,6 +1158,58 @@ mod tests {
             "{rows}"
         );
         assert!(rows.ends_with("AUX 0.0.0.0:2081 · LAN"), "{rows}");
+    }
+
+    /// A restored snapshot's AUX is named once the session has resolved it — the maintainer's report.
+    ///
+    /// `f` restores a plan of **ids**, and the groups those ids belong to may never have been opened
+    /// in this session: the catalogue holds the group on screen, the session's memory was never
+    /// filled, and the window printed `AUX 127.0.0.1:2081` with nothing after it while the connection
+    /// was carrying traffic correctly (the same hole read `unknown` in the chain map above it).
+    ///
+    /// The fixture is that state exactly, including the asymmetry that made the report confusing: the
+    /// Primary resolves because `traffic_connection` names it, the AUX does not because nothing does.
+    /// The second half is what `app::resolve_runtime_servers` does with the row it read back — one
+    /// call, and both memories are filled.
+    #[test]
+    fn a_restored_aux_is_named_once_the_session_has_resolved_it() {
+        let mut state = with_slots();
+        let primary = state.runtime.applied.connections[0].server_id;
+        let aux = state.runtime.applied.connections[1].server_id;
+        let group = state.catalog.summaries[0].group_id;
+        let aux_row = summary(aux, group, "edge2.example.com", "NL", None);
+
+        // The state after a restore: the catalogue holds another group's rows, the memories are
+        // empty, and the header's snapshot carries the Primary alone.
+        state.catalog.summaries.clear();
+        state.seen_endpoints.clear();
+        state.seen_labels.clear();
+        state.set_traffic_connection_summary(&summary(
+            primary,
+            group,
+            "edge.example.com",
+            "PL",
+            Some("Warsaw"),
+        ));
+
+        let before = connection_rows(&state, None);
+        assert!(
+            before.contains(
+                "PRIMARY 127.0.0.1:2080 → edge.example.com [PL, Warsaw] (All Config Premium)"
+            ),
+            "the Primary is the row that did resolve: {before}"
+        );
+        assert!(
+            before.contains("AUX 0.0.0.0:2081 · LAN"),
+            "and the AUX is the hole the report names: {before}"
+        );
+
+        state.remember_endpoint(&aux_row);
+        let after = connection_rows(&state, None);
+        assert!(
+            after.contains("AUX 0.0.0.0:2081 → edge2.example.com [NL] (All Config Premium) · LAN"),
+            "{after}"
+        );
     }
 
     /// The exit rows say the local endpoint and the strategy, and nothing else.
@@ -1820,6 +1891,56 @@ mod chain_map_render_tests {
         assert!(
             !screen.contains("unknown"),
             "a Primary this session has seen is never `unknown`: {screen}"
+        );
+    }
+
+    /// An **AUX** in another group resolves too — the half a Primary-only fix leaves open.
+    ///
+    /// The maintainer's report came after a snapshot restore: `You → <primary> → unknown → destination`,
+    /// while the connection was carrying traffic correctly. The Primary was named anyway because
+    /// `traffic_connection` covers it; the AUX was not, because the only thing that knew it was a
+    /// catalogue entry for a group this session had never opened. The fixture is that state exactly —
+    /// the catalogue emptied and **both** memories cleared — and the second half is what
+    /// `app::resolve_runtime_servers` does with the rows it read back.
+    #[test]
+    fn an_aux_from_another_group_is_resolved_rather_than_unknown() {
+        let mut state = state_with_chain(None);
+        let primary = state
+            .runtime
+            .chain
+            .primary
+            .expect("the fixture applies a chain");
+        let aux = state.runtime.chain.members[0];
+        let primary_row = state
+            .catalog
+            .row(primary)
+            .cloned()
+            .expect("the fixture's primary is catalogued");
+        let aux_row = state
+            .catalog
+            .row(aux)
+            .cloned()
+            .expect("the fixture's aux is catalogued");
+
+        state.catalog = crate::state::UiCatalog::empty();
+        state.seen_endpoints.clear();
+        state.seen_labels.clear();
+        assert!(
+            drawn(&state).contains("unknown"),
+            "the hole is real before the read: {}",
+            drawn(&state)
+        );
+
+        state.remember_endpoint(&primary_row);
+        state.remember_endpoint(&aux_row);
+        let screen = drawn(&state);
+        assert!(
+            screen.contains("You → 203.0.113.10:443 → 198.51.100.7:8443 → destination"),
+            "{screen}"
+        );
+        assert!(
+            !screen.contains("unknown"),
+            "an AUX this session has resolved is never `unknown`: {screen}"
         );
     }
 

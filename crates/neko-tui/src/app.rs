@@ -531,7 +531,7 @@ fn run_blocking(
     let mut guard = TerminalGuard::enter()?;
     let mut state = UiState::from_bootstrap(bootstrap);
     state.service = service;
-    ensure_traffic_connection_meta(&mut state, &client, &rt);
+    resolve_runtime_servers(&mut state, &client, &rt);
     // Once, before the first frame: the bootstrap carries the runtime the *coordinator* knows about,
     // which on a fresh process is nothing, while the raw tier can be live from a previous session
     // (a service daemon, or an embed child that outlived a killed TUI). The engine's own report is
@@ -5021,9 +5021,47 @@ fn ensure_traffic_connection_meta(
     // Runtime transitions are rare, so resolving one compact server snapshot here keeps rendering
     // O(1) and also works when the user browses another group while the Primary remains connected.
     if let Ok(details) = rt.block_on(client.server_details(primary_id)) {
-        let before = state.traffic_connection.clone();
+        // The read is only reached when the meta is *not* already the Primary's, so it always changes
+        // something: the meta here, and the session's memories below.
         state.set_traffic_connection_summary(&details.summary);
-        changed |= state.traffic_connection != before;
+        // The same read answers the session's memories, so it is kept: `resolve_runtime_servers` runs
+        // after this and must not read the Primary a second time to learn what this call already has.
+        state.remember_endpoint(&details.summary);
+        changed = true;
+    }
+    changed
+}
+
+/// Make this session able to name every server the runtime names.
+///
+/// Two halves of one job. The **graph header's** meta is the Primary's, kept because the header must
+/// keep naming the Primary while the user browses another group. The **session's memories**
+/// (`UiState::seen_endpoints` and `UiState::seen_labels`) are every applied connection and every hop
+/// of the chain, because the `m` window prints a slot row per connection and a route per hop, and
+/// both need an address rather than a hole.
+///
+/// This is where a **restored** snapshot becomes legible. A snapshot stores ids, and after `f` the
+/// groups those ids belong to may never have been opened in this session, so neither the catalogue
+/// nor the session's memory could answer: the maintainer saw `AUX 127.0.0.1:2081` with nothing after
+/// it and `unknown` in the chain map, on a connection that was carrying traffic correctly. The
+/// Primary was resolved and the AUX was not, which is exactly the asymmetry this closes.
+///
+/// Runtime transitions are rare, so resolving the handful of rows here keeps rendering O(1) and costs
+/// one compact read per id this session has never seen. An id that cannot be read — a server deleted
+/// since the snapshot was taken — is skipped: the window then prints the hole it really has, which is
+/// the honest answer and the one `slot_designation` documents.
+fn resolve_runtime_servers(
+    state: &mut UiState,
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+) -> bool {
+    let mut changed = ensure_traffic_connection_meta(state, client, rt);
+    for id in state.unresolved_runtime_servers() {
+        let Ok(details) = rt.block_on(client.server_details(id)) else {
+            continue;
+        };
+        state.remember_endpoint(&details.summary);
+        changed = true;
     }
     changed
 }
@@ -5037,7 +5075,7 @@ fn apply_backend_event(
     match env.event {
         Event::RuntimeChanged { snapshot } => {
             state.replace_runtime(snapshot);
-            ensure_traffic_connection_meta(state, client, rt);
+            resolve_runtime_servers(state, client, rt);
             UiInvalidation::Full
         }
         Event::SystemProxyChanged { snapshot } => {
@@ -5201,7 +5239,7 @@ fn apply_backend_event(
                 state.selected_id = status.selected_primary_server_id;
                 state.status = status;
                 state.replace_runtime(runtime);
-                ensure_traffic_connection_meta(state, client, rt);
+                resolve_runtime_servers(state, client, rt);
                 changed = true;
             }
             if changed {
