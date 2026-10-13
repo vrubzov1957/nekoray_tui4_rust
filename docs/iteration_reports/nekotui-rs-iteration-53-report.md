@@ -638,3 +638,67 @@ from `lan.rs` and the assertion fails.
 
 **The byte count is unchanged** because `socks5://` and `socks://@` are both 9 bytes, so §11.2's "45
 bytes at the widest" and the version-4 / 41×21 decision carry over without any geometry edit.
+
+---
+
+## 14. Late section — the log clock is the machine's local time, not `UTC`
+
+**The report.** The bottom log panel showed times in `GMT`, with no correction for the machine's
+timezone: "в логах (нижняя панель живая) видим время по gmt без коррекции на часовой поиск машины".
+
+A log entry's `at_ms` is an **epoch instant** — the same number in Moscow as in Lisbon — and
+`format_log_clock` formatted its time of day directly, which is `UTC` by definition. The clock is now
+the instant **plus the offset the machine's own zone puts on it**.
+
+### 14.1 Why one offset, and not a table of changes
+
+A zone is a **table of changes**, and the exact answer for an arbitrary instant is the offset in force
+*at that instant*. The log, though, is a **live tail**: every line on it is seconds or minutes old, so
+one offset — the machine's, now — is the right one for all of them. Asking per line would put a
+platform lookup on the draw path for a difference nobody could see, and a per-instant table is code
+this project would have to own and keep correct.
+
+The one case this simplifies is a session left running across a daylight-saving change, which resolves
+on the next start. That is the trade the maintainer asked for explicitly: this is not a critical
+feature, and a simpler clock that cannot hang is worth more here than a perfect one.
+
+### 14.2 Why `chrono` — and that is what covers Windows
+
+`std` has **no** local clock, and `unsafe_code` is forbidden workspace-wide (`forbid`, so it cannot be
+re-allowed locally), which rules out the platform calls themselves: `localtime_r` on Unix and the
+timezone APIs on Windows. The alternative is two hand-written per-platform readers — a `TZif` parser
+and a registry read — maintained by hand, for a clock.
+
+One standard crate is cheaper for one or two people to own, which is the same reasoning `if-addrs` was
+added on (see the note beside it in the workspace manifest), and it is what makes this work on
+**Windows**, which a hand-written `/etc/localtime` reader never could. Four new lockfile entries, all
+MIT/Apache and so already inside `deny.toml`'s allow list; no `libc` and no `windows` crate enters the
+graph.
+
+An earlier pass at this section did hand-write the `TZif` reader; it was about 180 lines plus six
+tests, Unix-only, and was replaced.
+
+The offset is read **once**, at start-up (`local_time::warm()` in `app::run`), so no frame is the
+first to touch the platform (`R-05`); per line the cost is one `OnceLock` load.
+
+### Files (this section)
+
+| File | Change |
+|---|---|
+| `crates/neko-tui/src/local_time.rs` | new — `local_offset_seconds` (cached in a `OnceLock`), `warm`; 2 tests |
+| `crates/neko-tui/src/render.rs` | `format_log_clock` applies the offset; the arithmetic split into `clock_of_day`; 2 tests |
+| `crates/neko-tui/src/app.rs` | `local_time::warm()` before the first frame |
+| `crates/neko-tui/src/lib.rs` | `mod local_time` |
+| `Cargo.toml` / `crates/neko-tui/Cargo.toml` | `chrono` (`clock` + `std`, no default features) |
+
+### Checks (this section)
+
+`cargo fmt --all -- --check` clean · `cargo check --workspace --all-targets --all-features --locked`
+clean · `cargo test -p neko-tui --locked --no-fail-fast` **303 passed / 0 failed** (299 before this
+section, +4 = 2 `local_time` + 2 clock) · clippy attribution **0 regressions** — no finding at all in
+the new file, and every finding in `render.rs` / `app.rs` is pre-existing · `verify-static.py`
+**218 / 0 / 1**.
+
+**Measured on this machine, not argued:** `date +%z` answers `+0300` and `local_offset_seconds()`
+resolves **+10800 s**. Windows is covered by `chrono` rather than by a test here — this machine cannot
+run it — and its failure mode is `UTC`, i.e. exactly the clock the panel printed before.

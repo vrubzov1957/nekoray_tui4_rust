@@ -279,3 +279,43 @@ tests); `WarpControl::Active` → `BLUE` (fails the purple test).
 widest-URI count unchanged at 45), `state` (1 literal) and `modal` (2 literals) all carry the new
 `socks://@…#neko-…` string; the doctest in `lan.rs` asserts it too. The `warp`-purple numbers from
 §7.3 are unchanged by this follow-up.
+
+---
+
+## 8. The log clock's timezone (a fix asked for after the follow-ups)
+
+**Report:** "в логах (нижняя панель живая) видим время по gmt без коррекции на часовой поиск машины."
+
+**Where it was:** `render.rs::format_log_clock` printed the time of day of `PublicLogEntry::at_ms`
+itself — an epoch instant, so that *is* `UTC`. Every reader outside `UTC` did the subtraction
+themselves, on every line.
+
+**Reworked after the maintainer's steer: least complexity, one or two people must own it, and this is
+not a critical feature.** The first pass hand-wrote a `TZif` parser (~180 lines + 6 tests, Unix-only);
+that is exactly the bloat to avoid, so it was deleted for `chrono`.
+
+- **One offset, read once — not a table of changes.** A zone is a table of changes, but the log is a
+  **live tail**: every line is seconds or minutes old, so one offset is right for all of them. Asking
+  per line puts a platform lookup on the draw path for a difference nobody could see. The one case this
+  simplifies is a session left running across a DST change — resolves on the next start.
+- **`chrono`, and it is what covers Windows.** `std` has no local clock and `unsafe_code` is `forbid`
+  (cannot be re-allowed locally), so `localtime_r` / the Windows timezone APIs cannot be called from
+  here. Two hand-written per-platform readers would be more code to own than one standard crate — the
+  same reasoning `if-addrs` was added on. 4 new lockfile entries, all MIT/Apache; no `libc`, no
+  `windows` crate.
+- **Read once at start-up** (`local_time::warm()` in `app::run`) so no frame is first to touch the
+  platform (`R-05`); per line it is one `OnceLock` load — no lock, no I/O, cannot hang.
+- **Never guess:** if the platform will not name an offset, `chrono` answers `UTC` = `0` — exactly the
+  clock the panel printed before.
+
+### 8.1 Check log (this section)
+
+| ID | Command | Result |
+| --- | --- | --- |
+| E-20 | `cargo fmt --all -- --check` | **clean** |
+| E-21 | `cargo check --workspace --all-targets --all-features --locked` | **clean** |
+| E-22 | `cargo test -p neko-tui --locked --no-fail-fast` | **303 / 0 / 0** (299 before, +4 = 2 `local_time` + 2 clock) |
+| E-23 | `cargo clippy -p neko-tui --all-targets` + attribution | **0 regressions** — no finding at all in the new file |
+| E-24 | `python3 scripts/verify-static.py` | **218 / 0 / 1** |
+| E-25 | real-machine probe (removed after) | `date +%z` `+0300`, resolved **+10800 s** |
+| E-26 | `git diff Cargo.lock` new crates | `chrono`, `iana-time-zone`, `iana-time-zone-haiku`, `android_system_properties` |

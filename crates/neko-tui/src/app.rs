@@ -507,6 +507,9 @@ struct PlaneOutcome {
 }
 
 pub async fn run(client: Client) -> Result<RunOutcome, neko_domain::PublicError> {
+    // The log clock's zone table is read once, here, so that no frame ever opens a file (`R-05`):
+    // every log line asks for the offset in force at its own instant, and the draw path has a budget.
+    crate::local_time::warm();
     let bootstrap = client.bootstrap().await?;
     let service =
         client

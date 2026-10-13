@@ -40,6 +40,13 @@ axum = { version = "0.8.9", features = ["http1", "json", "tokio"] }
 bcrypt = "0.17.1"
 base64 = "0.22.1"
 bytes = "1.10.1"
+# The machine's timezone, for exactly one thing: the log clock's offset (`neko-tui::local_time`,
+# `ADR-0146` follow-up). A *safe* wrapper over the platform's own lookup — `localtime_r` on Unix, the
+# timezone APIs on Windows — and far cheaper to own than the alternative, which is two hand-written
+# per-platform readers (a `TZif` parser and a registry read) maintained by hand for a clock that is
+# not a critical feature. `unsafe_code` is forbidden workspace-wide, so those calls cannot be made
+# directly, and `std` has no local clock at all. Only `clock` + `std`: no default features.
+chrono = { version = "0.4.42", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.5.47", features = ["derive"] }
 crossterm = { version = "0.29.0", features = ["event-stream"] }
 flate2 = "1.1.2"

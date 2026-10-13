@@ -980,9 +980,26 @@ fn render_log(frame: &mut Frame, state: &UiState, area: Rect) {
     }
 }
 
+/// The log line's clock: `HH:MM:SS` **in the machine's timezone**.
+///
+/// `at_ms` is an epoch instant, which carries no zone of its own, so the offset is the machine's —
+/// read once by [`crate::local_time`]. Printing the instant's own time of day, as this used to, is
+/// printing `UTC` and leaves every reader to subtract their own timezone on every line.
+///
+/// A machine whose zone cannot be read keeps printing `UTC` — the clock this showed before, and never
+/// a number invented from a half-read file.
 fn format_log_clock(at_ms: i64) -> String {
+    let offset_ms = crate::local_time::local_offset_seconds().saturating_mul(1_000);
+    clock_of_day(at_ms.saturating_add(offset_ms))
+}
+
+/// The time of day of a **local** millisecond count, as `HH:MM:SS`.
+///
+/// Split out so that the arithmetic is testable without a zone: what it is given is already local,
+/// and the only thing it decides is which hour of which day that instant falls in.
+fn clock_of_day(local_ms: i64) -> String {
     let day_ms = 86_400_000i64;
-    let seconds = at_ms.rem_euclid(day_ms) / 1000;
+    let seconds = local_ms.rem_euclid(day_ms) / 1000;
     format!(
         "{:02}:{:02}:{:02}",
         seconds / 3600,
@@ -2136,5 +2153,38 @@ mod layer_button_tests {
             false,
         ));
         assert!(!incapable.contains("restore"), "{incapable}");
+    }
+
+    /// The log clock's arithmetic, asked of an instant that is already local.
+    ///
+    /// Pinned because it is the half of [`format_log_clock`] that survives a machine with no zone
+    /// file: the epoch is midnight, one second before midnight is the last second of the previous
+    /// day, and a negative instant — a clock set before 1970 — still prints a time rather than
+    /// panicking on a draw path.
+    #[test]
+    fn the_clock_of_day_is_the_hour_within_the_local_day() {
+        assert_eq!(clock_of_day(0), "00:00:00");
+        assert_eq!(clock_of_day(1_000), "00:00:01");
+        assert_eq!(clock_of_day(3_661_000), "01:01:01");
+        assert_eq!(clock_of_day(86_399_000), "23:59:59");
+        // A negative instant wraps to the end of the previous day rather than to a minus sign.
+        assert_eq!(clock_of_day(-1_000), "23:59:59");
+    }
+
+    /// The clock the panel shows is the **local** one, not the instant's own time of day.
+    ///
+    /// This is the regression the fix is for, asserted without depending on which zone this machine
+    /// happens to sit in: with the real zone read away, the local clock must be the instant shifted by
+    /// exactly the offset that zone declares, and — the point of the change — that shift is present at
+    /// all. A UTC-only clock is this test with the offset left as zero.
+    #[test]
+    fn the_log_clock_shifts_the_instant_by_the_machines_offset() {
+        let at_ms = 1_700_000_000_000;
+        let offset_ms = crate::local_time::local_offset_seconds() * 1_000;
+        assert_eq!(
+            format_log_clock(at_ms),
+            clock_of_day(at_ms + offset_ms),
+            "the printed clock is the instant moved into the machine's zone"
+        );
     }
 }

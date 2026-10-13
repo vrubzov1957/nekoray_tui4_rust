@@ -117,6 +117,29 @@
   "no lit state" decision — that record was right that there is no WARP *phase* left to publish, and the
   state is now derived from connections instead.
 
+### The log clock is the machine's local time, not `UTC`
+
+- **The bottom log panel printed `UTC`, so every reader outside `UTC` subtracted their own timezone on
+  every line.** An entry's `at_ms` is an epoch instant — the same number in Moscow as in Lisbon — and
+  the panel formatted its time of day directly, which is `UTC` by definition. It now shifts the
+  instant by the machine's offset, so `19:04` is 19:04 where the user is.
+- **One offset, read once — not a table of changes.** A zone is a table of changes and the exact
+  answer for an arbitrary instant is the offset in force *at that instant*; but the log is a live tail
+  and every line on it is seconds or minutes old, so one offset is the right one for all of them.
+  Asking per line would put a platform lookup on the draw path for a difference nobody could see. The
+  single case this simplifies is a session left running across a daylight-saving change, which
+  resolves on the next start.
+- **`chrono`, which is also what makes this work on Windows.** `std` has no local clock and
+  `unsafe_code` is forbidden workspace-wide, so the platform calls (`localtime_r` on Unix, the
+  timezone APIs on Windows) cannot be made from here — the alternative was two hand-written
+  per-platform readers (a `TZif` parser and a registry read), maintained by hand, for a clock that is
+  not a critical feature. One standard crate is cheaper for one or two people to own, which is the
+  reasoning `if-addrs` was added on. Four new lockfile entries, all MIT/Apache; nothing else moves.
+- **Failure is `UTC`, never a guess.** If the platform will not name an offset — a container with no
+  zone, a stripped-down build — `chrono` answers `UTC`, i.e. `0`: exactly the clock the panel printed
+  before this change. Measured on the maintainer's machine: `date +%z` is `+0300`, resolved offset
+  `+10800 s`.
+
 ## Unreleased — iteration 52
 
 ### A restored snapshot's servers are named in the `m` window

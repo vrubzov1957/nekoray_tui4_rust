@@ -30,6 +30,7 @@ neko-domain = { path = "../neko-domain" }
 neko-api = { path = "../neko-api" }
 neko-control = { path = "../neko-control" }
 neko-platform = { path = "../neko-platform" }
+chrono.workspace = true
 crossterm.workspace = true
 qrcode.workspace = true
 ratatui.workspace = true
