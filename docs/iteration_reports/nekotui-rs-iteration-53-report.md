@@ -17,6 +17,12 @@ carry the probes.
 **§9 is a late section and it is the most useful thing here.** The new guard caught **its own author**
 spelling the capability name a second time, which is exactly the class of mistake it exists for.
 
+**§11 and §12 are later still, and they are the maintainer's two follow-ups.** §11 — the share URI
+gained a generated server name because a real client refused the bare form, and the QR version, the
+geometry and a lost key line came out of that one change. §12 — the header's `Warp` button gained the
+purple state `z` and `C` already had. §4's figures are the ones from the end of the first pass; **§11
+and §12 carry the final ones** (1480 tests, 217 checks, attribution empty).
+
 Base: `HEAD` = `1e66cdc` (iteration 52 merged, tree clean).
 Specification: `docs/architecture/nekotui-lan-share-implementation-handbook-v1.md` (the constitution,
 `HB` below) and `docs/architecture/nekotui-lan-share-supplement-research-v2.md` (motivation). Both were
@@ -397,7 +403,7 @@ iteration could not produce and it should not have to be looked up.
 
 | № | Environment | What to check | Gates the release |
 |---|---|---|---|
-| **M1** | Android, v2rayNG or NekoBox | import `socks5://IP:PORT` with no login; traffic goes through the proxy | **yes** |
+| **M1** | Android, v2rayNG or NekoBox | import `socks5://IP:PORT#neko-N-PORT` with no login; traffic goes through the proxy; the profile is **named** `neko-N-PORT` | **yes** |
 | **M2** | iOS, Shadowrocket | the same, plus scanning the QR on a dark terminal theme | **yes** |
 | **M3** | Desktop: Throne and Firefox (manual SOCKS5) | client → NekoTUI → tunnel | **yes** |
 | **M4** | Linux Wayland (`wl-copy`) and X11 (`xclip`) | copying; on failure the URI is still visible | no (the text is the fallback) |
@@ -412,3 +418,156 @@ iteration could not produce and it should not have to be looked up.
 
 If `M1` or `M2` fail, that is **not** a UI bug: the URI format is reopened by a separate ADR and the
 release is held.
+
+---
+
+## 11. Late section — the share URI carries a generated server name (`ADR-0146`)
+
+**The report that started this.** A client refused the QR the iteration had just shipped: scanning it
+produced an error rather than an imported proxy. The fix the client's authors gave was to append a name
+after a `#`, with the exact shape wanted — `socks5://192.168.3.2:2081#neko-2-2081`, i.e. the **last
+octet** of the address and the **port**. The scheme stays `socks5://`: the product serves SOCKS5, and
+`socks://` is the spelling this project's own exporter writes for SOCKS4 and its importer reads back as
+SOCKS5, so it was never available as a fix.
+
+`HB` App. D `S3` says a wire format the clients reject is re-opened **by an ADR** rather than patched,
+so this is `ADR-0146` amending `D-09`.
+
+### 11.1 What changed
+
+| | before | after |
+|---|---|---|
+| the URI | `socks5://192.168.3.2:2081` | `socks5://192.168.3.2:2081#neko-2-2081` |
+| the name | — | `neko_domain::lan::share_name(ip, port)`, generated, never stored |
+| QR version (`D-10`) | 3 — 29 modules, 37×19 | **4** — 33 modules, 41×21 |
+| the too-small sentence | "needs 37×19" | **"needs 41×21"** |
+| the hint at 80×30 | one line visible | **none** — see 11.3 |
+
+The name is a function of the address and the port and nothing else, so there is no column, no
+migration and no row that could drift from the address printed beside it. `share_name` is the one
+builder and `share_uri` is still the one assembler — **`R-07` holds** and the guard's "no second place
+assembles a `socks5://` string" assertion still passes.
+
+### 11.2 Why the version had to move, measured
+
+Version 3 holds **42 bytes** at level M. The old URI was 30 bytes at the very widest; with the name it
+reaches **45** (`share_uri(192.168.255.255, 65535)`). A payload that does not fit is not an error this
+module can report: `qr_matrix` answers `None`, and the modal draws the address with **no code and no
+explanation** — for an address the product itself had just produced.
+
+Proven rather than argued: with `QR_VERSION = 3` restored, `the_longest_uri_a_lan_address_can_produce_
+still_encodes` fails. Version 4 holds 62 bytes.
+
+`255.255.255.255` was tried first and dropped: clippy's `ip_constant` names it, and more to the point
+it is not an address a LAN interface is ever given. `192.168.255.255` prints the same 15 characters.
+
+### 11.3 The defect the bump exposed: the key line was lost
+
+At 80×30 the code is now 21 rows instead of 19, and the modal's height is fixed at 96 % of the
+terminal. The blank line before the hint was pushed **unconditionally**, so in the one case where the
+address, the code and the keys filled the modal exactly, the spacer took the last row — and
+`pin_keys`, which can only pad while there is room, had nowhere to put the keys. The result was a
+screen with a QR code and **no visible way out of it**.
+
+The hint is now dropped whole when none of it fits. That is the order of removal `§9.6` fixes — hint
+before code — but it does mean **80×30 shows no hint at all**, which is a measured deviation from the
+handbook's screen and is recorded as such.
+
+Proven: with the unconditional spacer restored, `the_key_line_survives_when_the_code_fills_the_modal`
+fails at 80×30 — the code is drawn and `y copy address` is not.
+
+### Files (this section)
+
+| File | Change |
+|---|---|
+| `crates/neko-domain/src/lan.rs` | `share_name`, `SHARE_NAME_PREFIX`, `share_uri` carries `#name`; module header on why the fragment; 3 new tests (7 total) |
+| `crates/neko-tui/src/qr.rs` | `QR_VERSION` 3→4, `QR_MODULES`, geometry 41×21; the version↔side tie, the widest-URI test; 1 new test |
+| `crates/neko-tui/src/modal/share.rs` | the too-small sentence says 41×21; the hint spacer is conditional; the sentence↔geometry test |
+| `crates/neko-tui/src/modal/mod.rs` | literals updated; `the_key_line_survives_when_the_code_fills_the_modal` |
+| `crates/neko-tui/src/state.rs` | `share_uri_for` doc; the name-from-the-same-numbers test |
+| `scripts/verify-static.py` | the `D-10` pin now expects version 4 |
+| `docs/adr/ADR-0146-*.md` | new |
+
+### Checks (this section)
+
+`cargo fmt --all -- --check` clean · `cargo check` (both profiles) clean · `cargo test --workspace
+--locked --no-fail-fast` **1480 / 6 / 6** · clippy attribution **empty** · `verify-static.py`
+**217 / 0 / 1**. Three clippy findings landed on added lines and all three were fixed rather than
+allowed: two `ip_constant` (resolved as above) and one `unnecessary_get_then_check`.
+
+---
+
+## 12. Late section — the `Warp` button goes purple when a node is connected (`ADR-0147`)
+
+**The request.** The header already used colour to tell two facts apart for the other subsystems:
+zapret is blue while armed and purple while a strategy is steering; chain is blue for a plan and purple
+while it carries traffic. `Warp` had no second state at all — `ADR-0117` had removed it because the
+third state used to report a WARP *phase*, and there is no phase any more. The maintainer's ask is the
+same distinction, derived from connections:
+
+> если warp группа включена — синяя кнопка как сейчас, но если хотя бы одна нода из warp группы
+> подключена, хотя бы в chain или не chain режиме — то делать её сиреневой
+
+### 12.1 The three states
+
+| State | Meaning | Colour |
+|---|---|---|
+| `Hidden` | the group is out of the walk **and** no node of it is connected | muted |
+| `Shown` | the group is in the walk, no node of it connected | blue |
+| `Active` | at least one node of the group is connected | `theme::PURPLE` — the same constant `z` and `C` use |
+
+`Active` is decided **first**, so it outranks `Hidden`: `w` takes the group out of the walk, it
+disconnects nothing, and muting the control over a live channel would claim "WARP is not in use" —
+the claim `ADR-0037` forbids. `is_shown()` stays `!matches!(self, Hidden)`, now documented as "the
+control is lit" rather than "the group is on screen".
+
+### 12.2 Where "connected" comes from, and the trap it avoids
+
+`UiState::warp_node_connected` walks `runtime.applied.connections`, filters by `effective_connection`
+(slot applied `Running` **and** observed ready — the same predicate `shareable_connections` uses), and
+asks whether the server's group is the labelled one. `desired` is not consulted: after a refused apply
+it names a connection that never came up.
+
+The AUX channels are applied connections too, so a WARP node going through a Primary **in a chain**
+counts exactly as one connected on its own does — "chain or not chain, the colour means the same thing".
+
+**The trap is group membership.** `UiCatalog` holds **one group's rows**, so `catalog.row(id)` is `None`
+for a WARP node the moment the user switches to another group — which is precisely the case the header
+exists for. `server_group` therefore reads the catalogue first and `seen_labels[id].group_id` second,
+the session's memory of every server it has ever had a row for. A server this session has never loaded
+resolves to `None`, and the control says "not connected" — the answer it gave before this existed, and
+never a fabricated purple.
+
+Protocol (`Wgx`/`Mu`) was the alternative predicate and was **not** used: it is a property of the
+protocol, not of the group, so a WARP node moved out of the group would light the button and a
+non-WARP node inside it would not.
+
+### Files (this section)
+
+| File | Change |
+|---|---|
+| `crates/neko-tui/src/state.rs` | `WarpControl::Active`; `warp_control` decides traffic first; `warp_node_connected`, `warp_group_id`, `server_group`; 6 new tests |
+| `crates/neko-tui/src/render.rs` | the `Warp` arm paints `Active` purple; `Warp(WarpControl)` and `control_style` docs; 1 new test |
+| `docs/adr/ADR-0147-*.md` | new |
+
+### Checks (this section)
+
+Both halves proven non-vacuous by reintroducing the defect:
+
+| Mutation | Fails |
+|---|---|
+| `warp_control` back to two states | `only_a_node_of_the_warp_group_lights_the_control`, `an_aux_node_of_the_group_lights_the_control`, `a_connected_node_outranks_hiding_the_group` |
+| `WarpControl::Active` painted `BLUE` | `a_connected_node_paints_the_button_purple` |
+
+`a_channel_that_is_not_ready_does_not_light_the_control` holds with the slot applied `Running` and no
+observation; `a_node_the_session_cannot_name_does_not_light_the_control` holds before
+`remember_endpoint` and flips after it — which is the group-switch case end to end.
+
+Full gate after this section: fmt clean · both `cargo check` profiles clean · `cargo test
+--workspace --locked --no-fail-fast` **1480 passed / 6 failed / 6 ignored** (the 6 are the known
+`ps failed: Operation not permitted` environmental failures) · clippy attribution **empty** of the 390
+sites it names · `verify-static.py` **217 / 0 / 1** · the guard probe **14 of 14**.
+
+**The +14 reconciles exactly**: 1520 → 1534 `#[test]` attributes over the same file set, distributed as
+3 (`neko-domain::lan`) + 1 (`qr`) + 1 (`modal::share`) + 1 (`modal`) + 7 (`state`: the URI-name test and
+the six warp ones) + 1 (`render`).

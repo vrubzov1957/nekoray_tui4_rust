@@ -3251,10 +3251,10 @@ def check_lan_share_invariants() -> None:
     #    that the reserved geometry is the geometry drawn, for every address the product can produce.
     require(
         "lan share: the QR version is pinned to the size the modal names (D-10)",
-        "const QR_VERSION: i16 = 3;" in sources["crates/neko-tui/src/qr.rs"]
+        "const QR_VERSION: i16 = 4;" in sources["crates/neko-tui/src/qr.rs"]
         and "qrcode::Version::Normal(QR_VERSION)" in sources["crates/neko-tui/src/qr.rs"],
         "the QR is built at the encoder's choice, so a short address draws a code smaller than the "
-        "37x19 the modal's own sentence promises",
+        "41x21 the modal's own sentence promises",
     )
 
     # 10. `§8.2`'s lock order, and the deadlock it prevents: `layer_gate` is only ever `try_lock`ed

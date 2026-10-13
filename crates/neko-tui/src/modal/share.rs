@@ -50,8 +50,15 @@ const READY_NO_ADDRESS: [&str; 2] = [
 /// `HB` §9.6, "Ready", the key line.
 const READY_KEYS: &str = "y copy address   _ stop sharing   r refresh   Esc back";
 /// `HB` §9.6, the terminal-too-short sentence.
+///
+/// The two numbers are `qr::QR_COLUMNS` and `qr::QR_ROWS` — the size the code is *drawn* at, which
+/// moved from 37×19 to 41×21 when the URI gained its name (`ADR-0146`) and the pinned version followed
+/// it to 4. `HB` §9.6 fixes the sentence's wording, not the arithmetic inside it, and a sentence that
+/// named a size the code no longer is would be a false statement on the one screen where the user is
+/// being told the truth about a failure. A test below parses the two numbers out of this string and
+/// compares them with the constants, which is what stops the two from drifting.
 const QR_TOO_SMALL: &str =
-    "Terminal too small for the QR code (needs 37×19). The address is shown above.";
+    "Terminal too small for the QR code (needs 41×21). The address is shown above.";
 
 /// `HB` §9.6, "Enabling, PRIMARY".
 const ENABLING_PRIMARY: &str =
@@ -238,9 +245,16 @@ fn ready_lines(state: &UiState, share: &ShareState, inner: Rect) -> Vec<Line<'st
         Some(qr_lines) if inner.width >= qr::QR_COLUMNS && above + 1 + qr_lines.len() <= budget => {
             lines.push(Line::from(""));
             lines.extend(qr_lines);
+            // The blank line and the hint are added **only when a hint line fits**. The budget above
+            // already reserved the key line, so when the code has used all of it there is nothing
+            // left — and pushing the spacer anyway would make `lines.len()` equal the inner height,
+            // which is exactly the case in which `pin_keys` cannot pad and the key line is lost. A
+            // screen with a code and no way out is worse than a screen with no hint.
             let hint_budget = budget.saturating_sub(lines.len() + 1);
-            lines.push(Line::from(""));
-            lines.extend(HINT.iter().take(hint_budget).map(|line| Line::from(*line)));
+            if hint_budget > 0 {
+                lines.push(Line::from(""));
+                lines.extend(HINT.iter().take(hint_budget).map(|line| Line::from(*line)));
+            }
         }
         // No room for the code. Said out loud rather than silently omitted, and only when there *is*
         // a code — a URI that does not encode has nothing to apologise for.
@@ -343,9 +357,30 @@ mod tests {
         );
         assert_eq!(
             QR_TOO_SMALL,
-            "Terminal too small for the QR code (needs 37×19). The address is shown above."
+            "Terminal too small for the QR code (needs 41×21). The address is shown above."
         );
         assert!(PICK_KEYS.contains("Enter share"));
+    }
+
+    /// The size the sentence names is the size the code is drawn at.
+    ///
+    /// A user who makes the terminal taller because a sentence told them to is acting on a number,
+    /// and a number that had drifted from [`qr::QR_COLUMNS`] / [`qr::QR_ROWS`] would send them to a
+    /// height that still does not fit. Parsing the string is the only way to assert the link: the
+    /// sentence is a `const` the handbook owns, so it cannot be composed from the constants.
+    #[test]
+    fn the_too_small_sentence_names_the_size_the_code_is_drawn_at() {
+        let numbers = QR_TOO_SMALL
+            .split_once("needs ")
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .and_then(|(pair, _)| pair.split_once('×'))
+            .expect("the sentence names a size");
+        let (columns, rows): (u16, u16) = (
+            numbers.0.parse().expect("the width is a number"),
+            numbers.1.parse().expect("the height is a number"),
+        );
+        assert_eq!(columns, qr::QR_COLUMNS);
+        assert_eq!(rows, qr::QR_ROWS);
     }
 
     /// The hint keeps the handbook's order and its fixed line breaks.

@@ -267,8 +267,9 @@ enum ControlKind {
     /// enum would be a second name for one value — the drift the codebase avoids elsewhere.
     Dns(neko_domain::DnsState),
     /// The WARP virtual-group control (`ADR-0104`). A toggle in every respect except colour, and it
-    /// carries its own state for the same reason [`Self::Zapret`] does: "the group is shown" and "the
-    /// emergency channel is up" are different facts, and only the second one is about traffic.
+    /// carries its own state for the same reason [`Self::Zapret`] does: "the group is shown" and "a
+    /// node of the group is connected" are different facts, and only the second one is about traffic
+    /// (`ADR-0147`).
     ///
     /// Gated with the subsystem (`ADR-0084`). The variant has to carry the `cfg` rather than the whole
     /// enum: a private enum's unconstructed variant is a `dead_code` warning, and the default build
@@ -324,14 +325,18 @@ impl HeaderMode {
             },
             // The WARP control decides its own colour for the reason the zapret one does: the group
             // being shown is a fact about the view, not a way of serving the current proxy mode.
-            // `Shown` is blue like an armed tier — the group is on screen and waiting. There is no
-            // lit state any more (`ADR-0117`): a WARP node's liveness is the ordinary connection
-            // state the table paints, and a control that lit up on a *different* signal would be a
-            // second opinion about whether the tunnel works.
+            // Three states since `ADR-0147`, and the two lit ones are kept apart the way the zapret
+            // tier's are: `Shown` is blue like an armed tier — the group is on screen and waiting —
+            // while `Active` is purple, the colour the zapret tier and the chain control use for "this
+            // is carrying traffic rather than merely switched on". The purple is answered from
+            // **connections** and not from a subsystem snapshot: there is no WARP phase to read any
+            // more (`ADR-0117`), so a node's liveness is the ordinary connection state the table
+            // already paints, and the header is repeating it rather than second-guessing it.
             #[cfg(feature = "warp")]
             ControlKind::Warp(control) => match control {
                 WarpControl::Hidden => (theme::HEADER_MUTED, theme::HEADER_TEXT),
                 WarpControl::Shown => (theme::BLUE, theme::BLUE),
+                WarpControl::Active => (theme::PURPLE, theme::PURPLE),
             },
             // The chain control decides its own colour, for the same reason the WARP one does: it
             // reports a plan rather than the proxy mode. `Armed` is `BLUE` — the colour `§7.2` already
@@ -1806,18 +1811,47 @@ mod zapret_group_bar_tests {
     }
 }
 
-/// The WARP control in the header (`ADR-0104`).
+/// The WARP control in the header (`ADR-0104`, `ADR-0147`).
 ///
 /// The bar text and the header counter the module beside this one used to hold are gone with the
 /// second table (`ADR-0112`): the group's nodes are counted by the ordinary projection, and the bar
 /// names the group from `groups` like any other. What is left is the **control**, which is the one
-/// surface that answers about the session rather than about the table — and it has **two** states
-/// since `ADR-0117`, because the third one reported a tunnel phase the header no longer observes.
+/// surface that answers about WARP as a whole rather than about the table.
+///
+/// It has **three** states. `ADR-0117` had cut it to two because the third one reported a tunnel
+/// phase that no longer exists; `ADR-0147` restores it on a different footing — a connection, which
+/// is a fact the runtime owns and the header can read, rather than a subsystem phase it cannot.
 #[cfg(all(test, feature = "warp"))]
 mod warp_control_render_tests {
-    use super::{ControlKind, HeaderMode};
+    use super::{ChainControl, ControlKind, HeaderMode, ZapretControl};
     use crate::state::WarpControl;
     use crate::theme;
+    use ratatui::style::Color;
+
+    /// The neutral mode, which is the one where a per-kind colour is observable at all: an owned mode
+    /// paints its own accent over the top of the controls.
+    fn neutral() -> HeaderMode {
+        HeaderMode {
+            marker: "·",
+            label: "Idle",
+            accent: theme::BLUE,
+            surface: theme::MANTLE,
+            neutral: true,
+        }
+    }
+
+    /// A mode that owns the header, in the TUN colour. The point of the owned mode is that it is the
+    /// case in which a control *could* borrow the header's accent — so a WARP button that does not
+    /// is a choice, not an accident of which mode happens to be on screen.
+    fn owned(accent: Color) -> HeaderMode {
+        HeaderMode {
+            marker: "●",
+            label: "TEST",
+            accent,
+            surface: theme::HEADER_IDLE_SURFACE,
+            neutral: false,
+        }
+    }
 
     /// The button has two states and they take different colours, because the colour is the whole of
     /// what a one-letter control can say: put away, or present.
@@ -1827,15 +1861,7 @@ mod warp_control_render_tests {
     /// because `w` sets it and the group's row stays in `groups` while it does.
     #[test]
     fn the_button_is_muted_while_hidden_and_blue_while_shown() {
-        // The neutral mode is the one where the controls fall back to their own defaults, which is
-        // where a per-kind colour is observable at all: an owned mode paints its accent over the top.
-        let mode = HeaderMode {
-            marker: "·",
-            label: "Idle",
-            accent: theme::BLUE,
-            surface: theme::MANTLE,
-            neutral: true,
-        };
+        let mode = neutral();
         let style = |control| mode.control_style(ControlKind::Warp(control), false);
         let hidden = style(WarpControl::Hidden);
         let shown = style(WarpControl::Shown);
@@ -1848,6 +1874,38 @@ mod warp_control_render_tests {
             shown,
             (theme::BLUE, theme::BLUE),
             "the group is on screen and waiting"
+        );
+    }
+
+    /// A connected node paints it purple — the colour the zapret tier and the chain control take for
+    /// the same claim (`ADR-0147`).
+    ///
+    /// The three assertions are one requirement read three ways. `Active` is distinct from `Shown`,
+    /// which is the maintainer's request stated exactly: "the group is enabled" and "a node of it is
+    /// connected" must not look the same. It is the **same purple** an active zapret tier and an
+    /// active chain take, because the colour has to mean one thing across the header — "this is
+    /// carrying traffic" — and a fourth shade for WARP would make the header a puzzle. And it does
+    /// not borrow the mode's accent: the header is built here in the TUN colour, and a WARP button
+    /// painted red would be saying something about the VPN that it does not mean.
+    #[test]
+    fn a_connected_node_paints_the_button_purple() {
+        let mode = owned(theme::RED);
+        let style = |control| mode.control_style(ControlKind::Warp(control), true);
+        assert_eq!(style(WarpControl::Active), (theme::PURPLE, theme::PURPLE));
+        assert_ne!(
+            style(WarpControl::Active),
+            style(WarpControl::Shown),
+            "a connected node must not look like an idle group"
+        );
+        assert_eq!(
+            style(WarpControl::Active),
+            mode.control_style(ControlKind::Zapret(ZapretControl::Active), true),
+            "purple means one thing across the header"
+        );
+        assert_eq!(
+            style(WarpControl::Active),
+            mode.control_style(ControlKind::Chain(ChainControl::Active), true),
+            "purple means one thing across the header"
         );
     }
 }

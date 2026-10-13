@@ -195,3 +195,58 @@ Legend: `[ ]` not started · `[~]` partial · `[x]` done.
 **Baseline for comparison:** iteration 52's **§11** figure, `1411 / 6 / 6` — not its §4 figure of 1406,
 which its own late section made stale without retro-editing. Delta **+55**, reconciled exactly as 54 new
 test functions plus 1 new doctest (`share_uri`'s `# Examples`).
+
+---
+
+## 7. The maintainer's two follow-ups (same iteration)
+
+### 7.1 The share URI carries a generated server name (`ADR-0146`)
+
+**Report:** a client refused the QR — "happ не принимает qr код, пишет ошибка … нужно чуть по-иному
+дописать". Wanted: `socks5://IP:port#Имя`, name = `neko-<последний октет>-<порт>`. Clarified: the
+scheme stays **`socks5://`**.
+
+- `share_name(ip, port)` in `neko-domain/src/lan.rs`; `share_uri` appends `#name`. Generated, never
+  stored — no column, no migration. `R-07` (one assembler) untouched.
+- **The QR version had to move 3 → 4.** v3-M holds 42 bytes; the URI now reaches 45. Proven: at 3,
+  `the_longest_uri_a_lan_address_can_produce_still_encodes` fails. Geometry 37×19 → **41×21**, and the
+  `§9.6` sentence with it; a test parses the sentence's numbers against `qr::QR_COLUMNS`/`QR_ROWS`.
+- **A real defect fell out of the bump:** the blank spacer before the hint was pushed unconditionally,
+  so at 80×30 — where the address, the code and the keys fill the modal exactly — it took the last row
+  and `pin_keys` could not pad. QR with no visible way out. The hint is now dropped whole when none of
+  it fits. Proven by restoring the spacer.
+- `255.255.255.255` for the widest-address test trips clippy's `ip_constant`; `192.168.255.255` prints
+  the same 15 characters and is an address an interface can actually hold.
+
+### 7.2 The `Warp` button goes purple when a node is connected (`ADR-0147`)
+
+**Request:** blue while the group is shown (as now), **purple** when at least one node of the WARP group
+is connected, chain or not.
+
+- `WarpControl` gains `Active`, painted `theme::PURPLE` — the same constant `z` and `C` use, because a
+  colour has to mean one thing across the header.
+- **`Active` is decided before `Hidden`**: `w` hides a group, it disconnects nothing.
+- "Connected" = an applied connection filtered by `effective_connection` (applied `Running` **and**
+  observed ready) whose group is the labelled one. `desired` is not consulted.
+- **The trap:** `UiCatalog` holds one group's rows, so `catalog.row(id)` is `None` the moment the user
+  switches groups. `server_group` falls back to `seen_labels[id].group_id`. Protocol (`Wgx`/`Mu`) was
+  rejected as the predicate: it is not group membership.
+
+### 7.3 Check log (this section)
+
+| ID | Command | Result |
+| --- | --- | --- |
+| E-9 | `cargo fmt --all -- --check` | **clean** |
+| E-10 | `cargo check --workspace --all-targets --locked` | **clean**, 0 warnings |
+| E-11 | `cargo check --workspace --all-targets --all-features --locked` | **clean**, 0 warnings |
+| E-12 | `cargo test --workspace --locked --no-fail-fast` | **1480 / 6 / 6**; the 6 are the known environmental `ps` failures |
+| E-13 | `cargo clippy --workspace --all-targets --locked` + attribution | **0 on added lines** (390 pre-existing sites); 3 found on pass 1, all fixed (2 `ip_constant`, 1 `unnecessary_get_then_check`) |
+| E-14 | `python3 scripts/verify-static.py` | **217 / 0 / 1** (the `D-10` pin now expects version 4) |
+| E-15 | `python3 /tmp/it53-probe/probe.py` | **14 of 14 mutations detected** |
+
+**Delta +14**, reconciled exactly: 1520 → 1534 `#[test]` attributes over the same file set — 3
+(`neko-domain::lan`) + 1 (`qr`) + 1 (`modal::share`) + 1 (`modal`) + 7 (`state`) + 1 (`render`).
+
+**Mutations run against the new code (each restored):** `QR_VERSION` → 3 (fails the widest-URI test);
+the unconditional hint spacer (fails the key-line test); `warp_control` → two states (fails 3 warp
+tests); `WarpControl::Active` → `BLUE` (fails the purple test).

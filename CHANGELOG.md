@@ -68,6 +68,49 @@
   "production code" at the first `#[cfg(test)]` token would have silently blinded the guard to the rest
   of five files that carry inline test helpers, so the boundary is the first test-gated **module**.
 
+### The share URI carries a generated server name (`ADR-0146`)
+
+- **A client refused the bare `socks5://<ip>:<port>` QR**, and the fix it asked for is a name after a
+  `#`: `socks5://192.168.3.2:2081#neko-2-2081`. The fragment is how the v2ray-family clients *name* a
+  profile, and a nameless proxy reads to at least one of them as an incomplete import. The scheme is
+  unchanged — the product serves SOCKS5, and `socks://` is the spelling this project's own importer and
+  exporter disagree about. This amends `D-09`, which is the procedure `HB` App. D `S3` prescribes for a
+  wire format the clients reject.
+- **The name is generated, never stored**: the last octet of the address and the port, which is the pair
+  a user recognises in a list of proxies. No column, no migration, and no second answer to "what is this
+  channel called" that could disagree with the address printed beside it. `share_name` is the one
+  builder and `share_uri` is still the one assembler (`R-07` holds).
+- **The QR version follows the payload, from 3 to 4.** The name adds up to 16 bytes and the widest
+  address reaches 45, past version 3's 42-byte ceiling at level M — and a payload that does not fit is
+  not an error the module can report: the matrix becomes `None` and the modal draws an address with no
+  code and no explanation, for an address the product itself had just produced. Geometry is 41×21 now,
+  and the too-small sentence says so; a test parses the numbers out of the sentence and compares them
+  with the constants so the two cannot drift.
+- **A real off-by-one fell out of the bump: the key line was lost on a terminal the code filled exactly.**
+  The blank line before the hint was pushed unconditionally, so at 80×30 the spacer took the last row
+  and `pin_keys` — which can only pad while there is room — had nowhere to put the keys. The result was
+  a QR code with no visible way out. The hint is now dropped whole when none of it fits; the hint is the
+  first thing this modal may lose and the keys are the one thing it may not.
+
+### The `Warp` button goes purple when a node of the group is connected (`ADR-0147`)
+
+- **The header now answers the same question for `z`, `C` and `w`.** zapret is blue while armed and
+  purple while steering; chain is blue for a plan and purple while carrying traffic; `w` was blue
+  whenever the group was on screen and had no second state at all. It gains `Active` — purple when at
+  least one node of the WARP group is connected — using the same `theme::PURPLE`, because a colour has
+  to mean one thing across the header.
+- **`Active` outranks `Hidden`**, so a group the user has put away with `w` while a node of it is still
+  up does not read as switched off. `w` takes the group out of the walk; it disconnects nothing, and
+  muting the control there would claim "WARP is not in use" over a live channel (`ADR-0037`).
+- **"Connected" is an applied connection whose slot is observed ready**, in a chain or not — the AUX
+  channels are applied connections too, so a WARP node going through a Primary counts the same way.
+  `desired` is not consulted, because after a refused apply it names a connection that never came up.
+- **Group membership survives a group switch.** The catalogue holds one group's rows, so the id is read
+  from there first and from the session's server memory second; a server this session has never loaded
+  resolves to `None` and the control says "not connected" rather than guessing. This amends `ADR-0117`'s
+  "no lit state" decision — that record was right that there is no WARP *phase* left to publish, and the
+  state is now derived from connections instead.
+
 ## Unreleased — iteration 52
 
 ### A restored snapshot's servers are named in the `m` window

@@ -2279,7 +2279,10 @@ mod share_render_tests {
     fn the_ready_screen_shows_the_uri_the_interface_and_the_keys() {
         let mut state = ready_state();
         let screen = drawn(&mut state, 80, 30);
-        assert!(screen.contains("socks5://192.168.3.2:2080"), "{screen}");
+        assert!(
+            screen.contains("socks5://192.168.3.2:2080#neko-2-2080"),
+            "{screen}"
+        );
         assert!(screen.contains("interface: en0 (192.168.3.2)"), "{screen}");
         assert!(screen.contains("address 1 of 1"), "{screen}");
         assert!(screen.contains("y copy address"), "{screen}");
@@ -2308,6 +2311,29 @@ mod share_render_tests {
         assert!(widest > 0, "the code is drawn somewhere: {screen}");
     }
 
+    /// The key line survives a terminal that is exactly tall enough for the code.
+    ///
+    /// The regression this pins is an off-by-one the version bump exposed: the blank line before the
+    /// hint was pushed unconditionally, so on a terminal where the address, the code and the keys
+    /// filled the modal precisely the spacer took the last row and [`super::share::pin_keys`] — which
+    /// can only pad while there is room — had nowhere to put the keys. The result was a screen with a
+    /// QR code and no visible way out of it, which is worse than a screen with no hint: the hint is
+    /// the first thing this modal is allowed to drop and the keys are the one thing it must not.
+    #[test]
+    fn the_key_line_survives_when_the_code_fills_the_modal() {
+        let mut state = ready_state();
+        let screen = drawn(&mut state, 80, 30);
+        assert!(
+            screen.contains('█') || screen.contains('▀') || screen.contains('▄'),
+            "the code is drawn at 80x30: {screen}"
+        );
+        assert!(
+            screen.contains("y copy address"),
+            "the keys survive: {screen}"
+        );
+        assert!(screen.contains("Esc back"), "the keys survive: {screen}");
+    }
+
     /// At the minimum terminal the code is dropped, the sentence says why, and the address survives.
     ///
     /// This is the ordering rule the handbook states as a product requirement ("The address is shown
@@ -2318,10 +2344,13 @@ mod share_render_tests {
         let mut state = ready_state();
         let screen = drawn(&mut state, 80, 24);
         assert!(
-            screen.contains("Terminal too small for the QR code (needs 37×19)"),
+            screen.contains("Terminal too small for the QR code (needs 41×21)"),
             "{screen}"
         );
-        assert!(screen.contains("socks5://192.168.3.2:2080"), "{screen}");
+        assert!(
+            screen.contains("socks5://192.168.3.2:2080#neko-2-2080"),
+            "{screen}"
+        );
         assert!(
             !screen.contains('█'),
             "the code is not drawn when the sentence is: {screen}"

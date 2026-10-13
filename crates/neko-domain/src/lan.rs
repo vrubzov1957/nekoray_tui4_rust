@@ -22,9 +22,18 @@
 //! (`neko-import/src/protocols/uri.rs`), and no test pins the round trip. A canonical URI cannot
 //! lean on a scheme the product itself is unsure about. `socks5://` without credentials is exactly
 //! what the exporter already writes for a genuine SOCKS5 server, so this string travels the path
-//! that already exists rather than inventing one. Whether the mobile clients accept a credential-less
-//! `socks5://` is a hypothesis until the manual matrix (`HB` §12.4, M1–M3) is run; if they do not,
-//! the format is re-opened by an ADR rather than patched here (`HB` App. D, S3).
+//! that already exists rather than inventing one.
+//!
+//! # Why the URI carries a name after a `#`
+//!
+//! The first shipped form was the bare `socks5://<ip>:<port>` (`D-09`), and a client refused it:
+//! scanning the code produced an error, and the fix the client's authors gave was to append
+//! `#<name>` — the fragment is how the v2ray-family clients *name* a profile, and several of them
+//! treat a nameless proxy as an incomplete import rather than as a proxy with a blank label.
+//!
+//! That is a change to the wire format the handbook fixed, so it is recorded as `ADR-0146` rather
+//! than edited in (`HB` App. D, S3). The scheme did **not** change: the product serves SOCKS5, and
+//! `socks://` is the spelling this project cannot agree on.
 
 use std::net::Ipv4Addr;
 
@@ -45,7 +54,37 @@ pub const CAP_LAN_SHARE: &str = "lan_share";
 /// written down. `neko-control`'s `InfoSnapshot` is where it is published.
 pub const LAN_SHARE_API_MINOR: u32 = 3;
 
-/// The canonical address of a LAN-shared SOCKS listener: `socks5://<ip>:<port>` (`D-09`, `R-07`).
+/// The word a generated server name starts with (`ADR-0146`).
+///
+/// A constant rather than a literal inside [`share_name`] because the name is now part of a **wire
+/// format**: it is what the user sees as the profile's label on the phone, and it is the one part of
+/// the URI a future format decision is most likely to touch. One definition is what keeps the
+/// sentence in the Share modal, the tests and the encoder in agreement.
+pub const SHARE_NAME_PREFIX: &str = "neko";
+
+/// The name a client shows for a LAN-shared listener: `neko-<last octet>-<port>` (`ADR-0146`).
+///
+/// `192.168.3.2` on port `2081` becomes `neko-2-2081`. The two numbers are the **last octet of the
+/// address** and the **port**, which is the pair that makes a name recognisable to the person who is
+/// about to see it in a list of proxies: the octet says which machine the address belongs to and the
+/// port says which of this product's channels it is. Nothing else in the name is variable, so two
+/// channels on one machine cannot collide and the name a user saw last week is the name they see
+/// today.
+///
+/// The name is **generated, never stored**: it is a function of the address and the port, both of
+/// which the runtime already owns, so there is no row to keep in step and no migration to write. A
+/// stored name would be a second answer to "what is this channel called" that could disagree with
+/// the address printed beside it.
+///
+/// Every character it can produce is unreserved in a URI fragment, so the name is written as-is and
+/// never percent-encoded — the property the pinned tests assert by scanning for the separator.
+#[must_use]
+pub fn share_name(ip: Ipv4Addr, port: u16) -> String {
+    format!("{SHARE_NAME_PREFIX}-{}-{}", ip.octets()[3], port)
+}
+
+/// The canonical address of a LAN-shared SOCKS listener:
+/// `socks5://<ip>:<port>#neko-<last octet>-<port>` (`D-09`, `ADR-0146`, `R-07`).
 ///
 /// # Why `Ipv4Addr` and not `SocketAddr`
 ///
@@ -65,13 +104,13 @@ pub const LAN_SHARE_API_MINOR: u32 = 3;
 /// ```
 /// use std::net::Ipv4Addr;
 /// assert_eq!(
-///     neko_domain::lan::share_uri(Ipv4Addr::new(192, 168, 3, 2), 2080),
-///     "socks5://192.168.3.2:2080"
+///     neko_domain::lan::share_uri(Ipv4Addr::new(192, 168, 3, 2), 2081),
+///     "socks5://192.168.3.2:2081#neko-2-2081"
 /// );
 /// ```
 #[must_use]
 pub fn share_uri(ip: Ipv4Addr, port: u16) -> String {
-    format!("socks5://{ip}:{port}")
+    format!("socks5://{ip}:{port}#{}", share_name(ip, port))
 }
 
 #[cfg(test)]
@@ -81,25 +120,73 @@ mod tests {
     /// The one literal every client is handed, pinned exactly (`HB` §5, B1).
     ///
     /// Asserted as a string rather than by rebuilding the `format!`, because the point of the test
-    /// is that the *scheme* is `socks5` and the separator is `:` — a test that formatted the same
-    /// way the implementation does would pass on `socks://` too.
+    /// is that the *scheme* is `socks5`, the separator before the port is `:` and the name is
+    /// introduced by `#` — a test that formatted the same way the implementation does would pass on
+    /// `socks://` too, which is the spelling this project's own importer and exporter disagree about.
     #[test]
-    fn the_uri_is_the_socks5_scheme_with_an_address_and_a_port() {
+    fn the_uri_is_the_socks5_scheme_with_an_address_a_port_and_a_name() {
         assert_eq!(
             share_uri(Ipv4Addr::new(192, 168, 3, 2), 2080),
-            "socks5://192.168.3.2:2080"
+            "socks5://192.168.3.2:2080#neko-2-2080"
         );
+    }
+
+    /// The shape the maintainer asked for: the **last octet** of the address and the **port**
+    /// (`ADR-0146`).
+    ///
+    /// `192.168.3.2` on `2081` is `neko-2-2081` — the octet is `2`, not `192` and not `3.2`. Pinned
+    /// as the whole string because the two numbers are the entire content of the name: an
+    /// implementation that took the *first* octet, or the host part of the address, would still
+    /// produce a well-formed URI and a name nobody recognises.
+    #[test]
+    fn the_name_is_the_last_octet_and_the_port() {
+        assert_eq!(
+            share_name(Ipv4Addr::new(192, 168, 3, 2), 2081),
+            "neko-2-2081"
+        );
+        assert_eq!(share_name(Ipv4Addr::new(10, 0, 0, 5), 2080), "neko-5-2080");
+        // The ends of both ranges: an octet of `0` and the widest port the type can carry.
+        assert_eq!(
+            share_name(Ipv4Addr::new(172, 16, 254, 0), 65535),
+            "neko-0-65535"
+        );
+    }
+
+    /// The name is generated from the same two numbers the URI shows, so the two halves agree.
+    ///
+    /// A name read from a stored field, or built from a different port than the one in the address,
+    /// would put a label on a profile that points somewhere else — and the user has no way to see
+    /// which of the two is wrong.
+    #[test]
+    fn the_fragment_is_the_name_of_the_address_and_port_it_follows() {
+        for (ip, port) in [
+            (Ipv4Addr::new(192, 168, 3, 2), 2081),
+            (Ipv4Addr::new(10, 0, 0, 5), 2080),
+            // The widest quad a LAN interface can actually be given: 15 characters, the same
+            // as the broadcast address but not the well-known constant clippy names.
+            (Ipv4Addr::new(192, 168, 255, 255), 65535),
+        ] {
+            let uri = share_uri(ip, port);
+            let (_, fragment) = uri
+                .split_once('#')
+                .unwrap_or_else(|| panic!("{uri} carries a name"));
+            assert_eq!(fragment, share_name(ip, port), "{uri}");
+            assert_eq!(uri.matches('#').count(), 1, "{uri} has one name");
+        }
     }
 
     /// A port is formatted with all of its digits, at both ends of the range.
     ///
     /// The AUX block is `base+1`…`base+15` (`neko-domain::ports`), so 2081 is the second port a user
     /// will ever see here, and 65535 is the widest value the type can carry — the case a `u8`-ish
-    /// truncation would silently mangle.
+    /// truncation would silently mangle. Both appear **twice** now, in the address and in the name.
     #[test]
     fn the_port_is_not_truncated() {
-        assert!(share_uri(Ipv4Addr::new(10, 0, 0, 5), 2081).ends_with(":2081"));
-        assert!(share_uri(Ipv4Addr::new(10, 0, 0, 5), 65535).ends_with(":65535"));
+        assert!(share_uri(Ipv4Addr::new(10, 0, 0, 5), 2081).starts_with("socks5://10.0.0.5:2081#"));
+        assert!(
+            share_uri(Ipv4Addr::new(10, 0, 0, 5), 65535)
+                .starts_with("socks5://10.0.0.5:65535#neko-5-65535")
+        );
     }
 
     /// The address is formatted in dotted-quad form, not as an integer.
@@ -109,7 +196,22 @@ mod tests {
     #[test]
     fn the_address_is_a_dotted_quad() {
         let uri = share_uri(Ipv4Addr::new(172, 16, 254, 1), 2080);
-        assert_eq!(uri, "socks5://172.16.254.1:2080");
+        assert_eq!(uri, "socks5://172.16.254.1:2080#neko-1-2080");
+    }
+
+    /// Everything the name can contain is unreserved, so no client has to decode it.
+    ///
+    /// The two characters that matter are the ones an encoder would escape: `#` separates the
+    /// fragment and `%` starts an escape, and a name containing either would produce a URI whose
+    /// fragment begins in the wrong place. The name is letters, digits and `-` only.
+    #[test]
+    fn the_name_needs_no_percent_encoding() {
+        let name = share_name(Ipv4Addr::new(192, 168, 3, 200), 65535);
+        assert!(
+            name.chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '-'),
+            "{name} is written as-is"
+        );
     }
 
     /// `IPv6` has no representation here, and that is the type doing the work (`HB` §3.3).
