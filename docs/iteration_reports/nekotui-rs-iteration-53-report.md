@@ -571,3 +571,70 @@ sites it names · `verify-static.py` **217 / 0 / 1** · the guard probe **14 of 
 **The +14 reconciles exactly**: 1520 → 1534 `#[test]` attributes over the same file set, distributed as
 3 (`neko-domain::lan`) + 1 (`qr`) + 1 (`modal::share`) + 1 (`modal`) + 7 (`state`: the URI-name test and
 the six warp ones) + 1 (`render`).
+
+---
+
+## 13. Late section — the scheme is centralized and the URI carries empty userinfo (`ADR-0146` follow-up)
+
+**The second report on the same string.** §11's `socks5://…#neko-2-2081` form was still refused. The
+client's authors gave the exact string this time:
+
+```
+socks://@192.168.3.2:2081#neko-2-2081
+```
+
+Two things differ from §11. The scheme is **`socks`**, not `socks5`, and the URI carries an **empty
+userinfo** — the `@` after `//`. The report says why: the `userinfo@host` grammar wants the `@` even
+when there are no credentials, because there are none (a LAN SOCKS share has no login and no password),
+and clients that parse `user:pass@host` read a bare `@` as "no credentials". "централизованно
+обозначь какой префикс" — centralize which prefix — is the maintainer's instruction to put the scheme
+in one place.
+
+> **Superseded by §13 (same iteration):** the scheme did **not** stay `socks5://`. The client required
+> `socks://@`, and the prefix is now the single `SHARE_SCHEME` constant. Everything else in §11 — the
+> generated name, the version bump, the key-line fix — stands unchanged, and the `@` is length-neutral
+> against the dropped `5`, so §11.2's byte counts still hold.
+
+### 13.1 What changed
+
+| | §11 (before) | §13 (after) |
+|---|---|---|
+| the URI | `socks5://192.168.3.2:2081#neko-2-2081` | `socks://@192.168.3.2:2081#neko-2-2081` |
+| the scheme | a literal inside `share_uri` | the `SHARE_SCHEME` constant (`"socks"`) — one place |
+| the byte count | 45 at the widest | **45** — the `@` is length-neutral against the dropped `5` |
+
+The prefix is now centralized: `share_uri` builds `{SHARE_SCHEME}://@…`, and the guard fails the build
+if a socks scheme is assembled anywhere else. Flipping the prefix back to `socks5` is a one-line change
+to the constant — which is the point of "централизованно обозначь какой префикс".
+
+`R-07` is **strengthened, not relaxed**: `share_uri` is still the only assembler, and the guard's
+"no second place assembles a `socks://`/`socks5://` string" scan now covers both spellings.
+
+The byte counts and the pinned QR version do not move: `socks5://` (9 bytes) becomes `socks://@` (9
+bytes), so the widest URI is still 45 bytes and version 4 (62 bytes at level M) still covers it. Every
+literal in the tests, the modal and the TUI state was updated to the new spelling, and the `lan.rs`
+doctest asserts it.
+
+### Files (this section)
+
+| File | Change |
+|---|---|
+| `crates/neko-domain/src/lan.rs` | `SHARE_SCHEME` constant; `share_uri` builds `{SHARE_SCHEME}://@…`; module header, doctest and 3 test literals; the scheme test renamed |
+| `crates/neko-tui/src/qr.rs` | doc references and 5 test literals to `socks://@…` |
+| `crates/neko-tui/src/state.rs` | the URI-name test literal |
+| `crates/neko-tui/src/modal/mod.rs` | two render-test literals |
+| `scripts/verify-static.py` | a `SHARE_SCHEME` centralization assertion; the assembler scan broadened to `socks5?://` |
+| `docs/adr/ADR-0146-*.md` | the follow-up section |
+| `CHANGELOG.md` | the follow-up bullet |
+
+### Checks (this section)
+
+`cargo fmt --all -- --check` clean · `cargo check -p neko-domain -p neko-tui --all-targets --locked`
+clean · `cargo test -p neko-domain -p neko-tui --locked --no-fail-fast` — all affected URI tests pass
+· clippy attribution **empty** on the added lines · `verify-static.py` **218 / 0 / 1** (the new
+centralization assertion is the +1 over §11/§12's 217). The guard's own centralization check is
+non-vacuous by construction: reverting `share_uri` to a `socks5://` literal drops `{SHARE_SCHEME}://@`
+from `lan.rs` and the assertion fails.
+
+**The byte count is unchanged** because `socks5://` and `socks://@` are both 9 bytes, so §11.2's "45
+bytes at the widest" and the version-4 / 41×21 decision carry over without any geometry edit.

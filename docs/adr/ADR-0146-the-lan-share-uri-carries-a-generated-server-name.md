@@ -1,6 +1,7 @@
 # ADR-0146 — the LAN-share URI carries a generated server name
 
-**Status:** Accepted (iteration 53, follow-up).
+**Status:** Accepted (iteration 53, follow-up; the scheme refined by a second follow-up — see
+§Follow-up).
 **Date:** 2026-10-13
 **Related:** `ADR-0145` (the Share modal), `ADR-0053` (the LAN address and the route-hint fallback),
 `ADR-0129` (no LAN-open listener for `chain-in`).
@@ -29,9 +30,10 @@ socks5://<ip>:<port>#neko-<last octet of the ip>-<port>
 `192.168.3.2` on port `2081` becomes `socks5://192.168.3.2:2081#neko-2-2081`.
 
 Two things about that shape are worth separating from the rest of the request. The **scheme stays
-`socks5://`** — the product serves SOCKS5, and `socks://` is the spelling this project's own exporter
-and importer disagree about (`neko-import`), so it is not available as a fix. And the name is
-**generated from numbers the runtime already owns**, not stored anywhere.
+`socks5://`** *(superseded — see §Follow-up)* — the product serves SOCKS5, and `socks://` is the
+spelling this project's own exporter and importer disagree about (`neko-import`), so it is not
+available as a fix. And the name is **generated from numbers the runtime already owns**, not stored
+anywhere.
 
 ---
 
@@ -44,6 +46,7 @@ pub fn share_name(ip: Ipv4Addr, port: u16) -> String {
     format!("{SHARE_NAME_PREFIX}-{}-{}", ip.octets()[3], port)
 }
 
+// `socks5://` here is superseded — the scheme is now the `SHARE_SCHEME` constant; see §Follow-up.
 pub fn share_uri(ip: Ipv4Addr, port: u16) -> String {
     format!("socks5://{ip}:{port}#{}", share_name(ip, port))
 }
@@ -93,11 +96,40 @@ to drop; the keys are the one thing it must not.
 
 ---
 
+## Follow-up — the scheme is centralized, and the URI carries empty userinfo
+
+A second refinement arrived in the same iteration, with the exact string wanted:
+
+```
+socks://@<ip>:<port>#neko-<last octet>-<port>
+```
+
+`192.168.3.2` on `2081` is `socks://@192.168.3.2:2081#neko-2-2081`. Two things changed, and they
+supersede parts of the Decision above:
+
+**1. The scheme is `socks`, not `socks5`, and it is one constant.** The Decision kept `socks5://`
+because `socks://` is the spelling `neko-import` disagrees with itself about. The client that actually
+consumes this QR — happ — requires `socks://`, so the product now writes it. `R-07` is strengthened
+rather than relaxed: the scheme lives in a single `SHARE_SCHEME` constant (`"socks"`), `share_uri`
+builds the string from it, and the verifier fails the build if a socks scheme is assembled anywhere
+else — flipping the prefix is a one-line change.
+
+**2. The URI carries empty userinfo: `socks://@host`.** A LAN SOCKS share has no login and no password,
+so both fields are empty, but the `userinfo@host` grammar wants the `@` so the host is unambiguous.
+Clients that parse `user:pass@host` read the bare `@` as "no credentials".
+
+The `@` is length-neutral against the dropped `5` (`socks5://` → `socks://@` is the same byte count),
+so the version-4 decision, the 41×21 geometry and every byte-count figure above are unchanged.
+
+---
+
 ## Rejected
 
-- **`socks://`** — the scheme the client's report was paraphrased with, and the one the product cannot
-  agree on internally (`neko-import` writes it for SOCKS4 and reads it back as SOCKS5). The scheme was
-  never the problem; the missing name was.
+- **`socks://`** *(superseded — see §Follow-up)* — the scheme the client's report was paraphrased
+  with, and the one the product cannot agree on internally (`neko-import` writes it for SOCKS4 and
+  reads it back as SOCKS5). At the time the scheme was never the problem; the missing name was. A
+  later report from the same client made the scheme a requirement too, and it is now the
+  `SHARE_SCHEME` constant.
 - **A stored name** — a column, a migration, and a second answer to "what is this channel called" that
   could disagree with the address it is printed beside.
 - **Keeping version 3 and letting the encoder choose** — the version is pinned precisely so that the
@@ -116,3 +148,5 @@ to drop; the keys are the one thing it must not.
 | E-1 | The widest URI a LAN interface can produce is 45 bytes (`share_uri(192.168.255.255, 65535)`), past version 3's 42-byte ceiling at level M. |
 | E-2 | With `QR_VERSION = 3`, `the_longest_uri_a_lan_address_can_produce_still_encodes` fails: `qr_matrix` answers `None`. With `4` it passes. |
 | E-3 | With the unconditional spacer restored, `the_key_line_survives_when_the_code_fills_the_modal` fails at 80×30 — the code is drawn and `y copy address` is not. |
+| E-4 | `socks://@` is the same length as `socks5://`, so the widest URI stays 45 bytes and the pinned version-4 geometry is unaffected. |
+| E-5 | `SHARE_SCHEME` is the single scheme definition: reverting `share_uri` to a `socks5://` literal removes `{SHARE_SCHEME}://@` from `lan.rs` and the guard's centralization assertion fails. |

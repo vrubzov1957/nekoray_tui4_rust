@@ -4,7 +4,7 @@
 //! and each of them is here rather than spread through the modal:
 //!
 //! * **error-correction level M** — chosen against the *length* of the URI rather than by taste. Since
-//!   `ADR-0146` the canonical URI carries a generated name (`socks5://192.168.3.2:2081#neko-2-2081`,
+//!   `ADR-0146` the canonical URI carries a generated name (`socks://@192.168.3.2:2081#neko-2-2081`,
 //!   37 bytes), and the longest address a LAN interface can give it reaches 45 bytes; level M holds 42
 //!   bytes in version 3 and 62 in version 4, so version 3 no longer covers every address and the code
 //!   is built at version 4 (33 modules) — a reserved geometry of 33 + 2×4 = **41 columns** by
@@ -25,7 +25,7 @@
 //!
 //! The crate's `with_error_correction_level` picks the smallest version that fits, and it is *better*
 //! at that than the handbook assumed: it segments the payload, so the digits of an address go in
-//! **numeric** mode and `socks5://192.168.3.2:2080` fits version 2 (25 modules) rather than the
+//! **numeric** mode and `socks://@192.168.3.2:2080` fits version 2 (25 modules) rather than the
 //! version 3 the handbook's byte-mode arithmetic predicted. Letting it choose would make the code's
 //! size depend on how many digits the user's address happens to have, and the modal would then have to
 //! print "Terminal too small for the QR code (needs 37×19)" on a terminal where the 33×17 code it
@@ -56,8 +56,9 @@ use ratatui::text::{Line, Span};
 /// The QR version every code is built at (`D-10`), and the size it is.
 ///
 /// Version 4 is 33 modules and holds 62 bytes at level M in byte mode, which covers the canonical URI
-/// *with* its generated name (`ADR-0146`): `socks5://` plus a 15-character `IPv4` address plus `:` plus
-/// five digits plus `#neko-` plus an octet plus five digits — 45 bytes at the very most. Version 3's
+/// *with* its generated name (`ADR-0146`): the `SHARE_SCHEME` value (`socks`) plus a 15-character `IPv4`
+/// address plus `:` plus five digits plus `#neko-` plus an octet plus five digits — 45 bytes at the very
+/// most (the `@` of the empty userinfo is length-neutral against the old `socks5` spelling). Version 3's
 /// 42 bytes did not, which is a code that silently becomes nothing for a long address.
 const QR_VERSION: i16 = 4;
 
@@ -100,7 +101,7 @@ pub fn module_style() -> Style {
 /// that is a product decision and not an implementation detail.
 ///
 /// `None` is a real answer rather than an error to propagate: a payload that does not fit version 3 is
-/// a URI far longer than `socks5://` plus an address, which this product cannot produce. The modal
+/// a URI far longer than `socks://@` plus an address, which this product cannot produce. The modal
 /// treats it as "no code to draw" and keeps showing the address, which is the thing a user can act on.
 ///
 /// The result is row-major and square — `matrix[y][x]`, `true` meaning a dark module — which is the
@@ -196,12 +197,12 @@ mod tests {
 
     /// A realistic address encodes, and its matrix is the size the reserved geometry assumes.
     ///
-    /// `socks5://192.168.3.2:2081#neko-2-2081` is 37 bytes, and this is the measurement `D-10` rests
+    /// `socks://@192.168.3.2:2081#neko-2-2081` is 37 bytes, and this is the measurement `D-10` rests
     /// on, taken from the crate rather than from the standard's table.
     #[test]
     fn a_realistic_uri_encodes_at_the_pinned_version() {
         let matrix =
-            qr_matrix("socks5://192.168.3.2:2081#neko-2-2081").expect("a 37-byte URI encodes");
+            qr_matrix("socks://@192.168.3.2:2081#neko-2-2081").expect("a 37-byte URI encodes");
         assert_eq!(matrix.len(), usize::from(QR_MODULES));
         assert!(
             matrix
@@ -238,9 +239,9 @@ mod tests {
     #[test]
     fn the_version_is_pinned_so_every_address_renders_the_same_size() {
         for uri in [
-            "socks5://10.0.0.5:2080#neko-5-2080",
-            "socks5://192.168.3.2:2081#neko-2-2081",
-            "socks5://255.255.255.255:65535#neko-255-65535",
+            "socks://@10.0.0.5:2080#neko-5-2080",
+            "socks://@192.168.3.2:2081#neko-2-2081",
+            "socks://@255.255.255.255:65535#neko-255-65535",
         ] {
             let matrix = qr_matrix(uri).unwrap_or_else(|| panic!("{uri} encodes"));
             assert_eq!(
@@ -258,7 +259,7 @@ mod tests {
     /// reserves and would be dropped by its own check.
     #[test]
     fn the_render_is_half_as_tall_as_the_padded_code() {
-        let matrix = qr_matrix("socks5://192.168.3.2:2081#neko-2-2081").expect("encodes");
+        let matrix = qr_matrix("socks://@192.168.3.2:2081#neko-2-2081").expect("encodes");
         let lines = half_block_lines(&matrix);
         assert_eq!(lines.len(), usize::from(QR_ROWS));
         for line in &lines {
@@ -280,7 +281,7 @@ mod tests {
     /// inverted code seen from the other side.
     #[test]
     fn the_quiet_zone_is_white_and_the_modules_are_black() {
-        let matrix = qr_matrix("socks5://192.168.3.2:2081#neko-2-2081").expect("encodes");
+        let matrix = qr_matrix("socks://@192.168.3.2:2081#neko-2-2081").expect("encodes");
         let lines = half_block_lines(&matrix);
         let first = &lines[0];
         assert_eq!(

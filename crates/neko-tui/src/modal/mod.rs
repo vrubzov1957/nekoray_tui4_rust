@@ -2280,7 +2280,7 @@ mod share_render_tests {
         let mut state = ready_state();
         let screen = drawn(&mut state, 80, 30);
         assert!(
-            screen.contains("socks5://192.168.3.2:2080#neko-2-2080"),
+            screen.contains("socks://@192.168.3.2:2080#neko-2-2080"),
             "{screen}"
         );
         assert!(screen.contains("interface: en0 (192.168.3.2)"), "{screen}");
@@ -2348,7 +2348,7 @@ mod share_render_tests {
             "{screen}"
         );
         assert!(
-            screen.contains("socks5://192.168.3.2:2080#neko-2-2080"),
+            screen.contains("socks://@192.168.3.2:2080#neko-2-2080"),
             "{screen}"
         );
         assert!(

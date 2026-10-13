@@ -91,6 +91,12 @@
   and `pin_keys` — which can only pad while there is room — had nowhere to put the keys. The result was
   a QR code with no visible way out. The hint is now dropped whole when none of it fits; the hint is the
   first thing this modal may lose and the keys are the one thing it may not.
+- **The scheme is centralized and the URI carries empty userinfo (`ADR-0146` follow-up).** The client
+  still refused the `socks5://…#neko-2-2081` form, and asked for `socks://@192.168.3.2:2081#neko-2-2081`
+  — the `@` is the empty userinfo (no login, no password). The scheme moved into one `SHARE_SCHEME`
+  constant (`"socks"`), `share_uri` builds `{SHARE_SCHEME}://@…`, and the guard fails the build if a
+  socks scheme is assembled anywhere else, so flipping the prefix is a one-line change. The `@` is
+  length-neutral against the dropped `5`, so the QR version and geometry are unchanged.
 
 ### The `Warp` button goes purple when a node of the group is connected (`ADR-0147`)
 

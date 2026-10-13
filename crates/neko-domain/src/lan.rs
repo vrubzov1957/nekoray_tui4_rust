@@ -12,17 +12,23 @@
 //! manual proxy field — and the failure mode of building it in two places is not a compile error:
 //! it is two strings that differ by a scheme, a colon or a case, one of which works on the user's
 //! phone and one of which does not. `R-07` therefore makes this function the only site that
-//! constructs it, and `scripts/verify-static.py` fails the build if a `"socks5://"` literal appears
-//! anywhere else.
+//! constructs it, and `scripts/verify-static.py` fails the build if a socks scheme is assembled
+//! anywhere other than `lan.rs` — it is centralized in `SHARE_SCHEME`.
 //!
-//! # Why `socks5://` and not `socks://`
+//! # Why the scheme is one constant, carrying empty userinfo
 //!
-//! `socks://` is ambiguous **inside this project**: the exporter writes it for SOCKS4
-//! (`neko-import/src/export.rs`) while the importer reads it back as SOCKS5
-//! (`neko-import/src/protocols/uri.rs`), and no test pins the round trip. A canonical URI cannot
-//! lean on a scheme the product itself is unsure about. `socks5://` without credentials is exactly
-//! what the exporter already writes for a genuine SOCKS5 server, so this string travels the path
-//! that already exists rather than inventing one.
+//! The scheme is `SHARE_SCHEME` — a single `&str` — and [`share_uri`] builds the wire string from
+//! it, so the spelling (`socks` or `socks5`) lives in exactly one place and is a one-line flip. This
+//! project previously leaned on `socks5://` because the importer and exporter disagree about what a
+//! bare `socks://` means (the exporter writes it for SOCKS4, the importer reads it as SOCKS5), but
+//! the client that consumes this QR — happ — requires the `socks://` spelling, and the maintainer
+//! fixed it to `socks` (iteration 53 follow-up, `ADR-0146`). Centralizing the value bounds that
+//! decision to one constant.
+//!
+//! The URI also carries an **empty userinfo**: `socks://@<ip>:<port>`. A LAN SOCKS share has no
+//! login and no password, so both fields are absent, but the `userinfo@host` grammar still wants
+//! the `@`: clients that parse `user:pass@host` read a bare `@` as "no credentials", which is
+//! exactly the case this product has.
 //!
 //! # Why the URI carries a name after a `#`
 //!
@@ -32,8 +38,9 @@
 //! treat a nameless proxy as an incomplete import rather than as a proxy with a blank label.
 //!
 //! That is a change to the wire format the handbook fixed, so it is recorded as `ADR-0146` rather
-//! than edited in (`HB` App. D, S3). The scheme did **not** change: the product serves SOCKS5, and
-//! `socks://` is the spelling this project cannot agree on.
+//! than edited in (`HB` App. D, S3). The scheme is centralized in `SHARE_SCHEME` and set to `socks`
+//! to match the client that consumes this QR (happ); the `@` is the empty userinfo the grammar
+//! requires when there are no credentials to put before the host.
 
 use std::net::Ipv4Addr;
 
@@ -62,6 +69,15 @@ pub const LAN_SHARE_API_MINOR: u32 = 3;
 /// sentence in the Share modal, the tests and the encoder in agreement.
 pub const SHARE_NAME_PREFIX: &str = "neko";
 
+/// The wire scheme of the shared URI, centralized so the spelling is one decision (`ADR-0146`).
+///
+/// A `&str` constant rather than a literal inside [`share_uri`] because the scheme (`socks` vs
+/// `socks5`) is exactly the decision this project kept flip-flopping on: the importer and exporter
+/// disagree about what a bare `socks://` means, while the client that scans this QR — happ — requires
+/// the `socks://` spelling. With the value in one place, switching is a one-line change and the
+/// verifier fails the build if a socks scheme is assembled anywhere else.
+pub const SHARE_SCHEME: &str = "socks";
+
 /// The name a client shows for a LAN-shared listener: `neko-<last octet>-<port>` (`ADR-0146`).
 ///
 /// `192.168.3.2` on port `2081` becomes `neko-2-2081`. The two numbers are the **last octet of the
@@ -84,7 +100,7 @@ pub fn share_name(ip: Ipv4Addr, port: u16) -> String {
 }
 
 /// The canonical address of a LAN-shared SOCKS listener:
-/// `socks5://<ip>:<port>#neko-<last octet>-<port>` (`D-09`, `ADR-0146`, `R-07`).
+/// `socks://@<ip>:<port>#neko-<last octet>-<port>` (`D-09`, `ADR-0146`, `R-07`).
 ///
 /// # Why `Ipv4Addr` and not `SocketAddr`
 ///
@@ -105,12 +121,12 @@ pub fn share_name(ip: Ipv4Addr, port: u16) -> String {
 /// use std::net::Ipv4Addr;
 /// assert_eq!(
 ///     neko_domain::lan::share_uri(Ipv4Addr::new(192, 168, 3, 2), 2081),
-///     "socks5://192.168.3.2:2081#neko-2-2081"
+///     "socks://@192.168.3.2:2081#neko-2-2081"
 /// );
 /// ```
 #[must_use]
 pub fn share_uri(ip: Ipv4Addr, port: u16) -> String {
-    format!("socks5://{ip}:{port}#{}", share_name(ip, port))
+    format!("{SHARE_SCHEME}://@{ip}:{port}#{}", share_name(ip, port))
 }
 
 #[cfg(test)]
@@ -120,14 +136,15 @@ mod tests {
     /// The one literal every client is handed, pinned exactly (`HB` §5, B1).
     ///
     /// Asserted as a string rather than by rebuilding the `format!`, because the point of the test
-    /// is that the *scheme* is `socks5`, the separator before the port is `:` and the name is
-    /// introduced by `#` — a test that formatted the same way the implementation does would pass on
-    /// `socks://` too, which is the spelling this project's own importer and exporter disagree about.
+    /// is that the *scheme* is the one `SHARE_SCHEME` names, the URI carries the empty userinfo `@`,
+    /// the separator before the port is `:` and the name is introduced by `#` — a test that formatted
+    /// the same way the implementation does would pass on a wrong prefix, which is why the literal is
+    /// pinned here and `SHARE_SCHEME` is the single source.
     #[test]
-    fn the_uri_is_the_socks5_scheme_with_an_address_a_port_and_a_name() {
+    fn the_uri_uses_the_centralized_scheme_with_empty_userinfo_an_address_a_port_and_a_name() {
         assert_eq!(
             share_uri(Ipv4Addr::new(192, 168, 3, 2), 2080),
-            "socks5://192.168.3.2:2080#neko-2-2080"
+            "socks://@192.168.3.2:2080#neko-2-2080"
         );
     }
 
@@ -182,10 +199,10 @@ mod tests {
     /// truncation would silently mangle. Both appear **twice** now, in the address and in the name.
     #[test]
     fn the_port_is_not_truncated() {
-        assert!(share_uri(Ipv4Addr::new(10, 0, 0, 5), 2081).starts_with("socks5://10.0.0.5:2081#"));
+        assert!(share_uri(Ipv4Addr::new(10, 0, 0, 5), 2081).starts_with("socks://@10.0.0.5:2081#"));
         assert!(
             share_uri(Ipv4Addr::new(10, 0, 0, 5), 65535)
-                .starts_with("socks5://10.0.0.5:65535#neko-5-65535")
+                .starts_with("socks://@10.0.0.5:65535#neko-5-65535")
         );
     }
 
@@ -196,7 +213,7 @@ mod tests {
     #[test]
     fn the_address_is_a_dotted_quad() {
         let uri = share_uri(Ipv4Addr::new(172, 16, 254, 1), 2080);
-        assert_eq!(uri, "socks5://172.16.254.1:2080#neko-1-2080");
+        assert_eq!(uri, "socks://@172.16.254.1:2080#neko-1-2080");
     }
 
     /// Everything the name can contain is unreserved, so no client has to decode it.

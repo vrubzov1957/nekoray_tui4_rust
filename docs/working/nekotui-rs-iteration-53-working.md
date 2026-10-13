@@ -250,3 +250,32 @@ is connected, chain or not.
 **Mutations run against the new code (each restored):** `QR_VERSION` → 3 (fails the widest-URI test);
 the unconditional hint spacer (fails the key-line test); `warp_control` → two states (fails 3 warp
 tests); `WarpControl::Active` → `BLUE` (fails the purple test).
+
+### 7.4 Follow-up: the prefix is centralized and the URI carries empty userinfo
+
+**Report:** the `socks5://…#neko-2-2081` form from §7.1 was *still* refused. Wanted exactly:
+`socks://@192.168.3.2:2081#neko-2-2081` — "забыли @ в начале … логин и пароль должны быть но у нас
+пусто" and "централизованно обозначь какой префикс — сокс или сокс5".
+
+- The scheme is now the `SHARE_SCHEME` constant (`"socks"`), and `share_uri` builds
+  `{SHARE_SCHEME}://@…`. The verifier fails the build if a socks scheme is assembled anywhere else, so
+  flipping the prefix is a one-line change.
+- The `@` is the empty userinfo: a LAN SOCKS share has no login/password, and clients that parse
+  `user:pass@host` read a bare `@` as "no credentials".
+- The `@` is length-neutral against the dropped `5` (`socks5://` → `socks://@` is the same length, 9
+  bytes), so the byte counts and the pinned version-4 geometry do not move — only the spelling and the
+  literal strings in the tests/modal/state changed.
+
+### 7.5 Check log (this follow-up)
+
+| ID | Command | Result |
+| --- | --- | --- |
+| E-16 | `cargo fmt --all -- --check` | **clean** |
+| E-17 | `cargo check -p neko-domain -p neko-tui --all-targets --locked` | **clean**, 0 warnings |
+| E-18 | `cargo test -p neko-domain -p neko-tui --locked --no-fail-fast` | all affected tests pass |
+| E-19 | `python3 scripts/verify-static.py` | **218 / 0 / 1** (the new centralization assertion is the +1 over §7.3's 217) |
+
+**Reconcile:** the URI tests in `neko-domain::lan` (1 renamed + 3 literals), `qr` (5 literals + the
+widest-URI count unchanged at 45), `state` (1 literal) and `modal` (2 literals) all carry the new
+`socks://@…#neko-…` string; the doctest in `lan.rs` asserts it too. The `warp`-purple numbers from
+§7.3 are unchanged by this follow-up.

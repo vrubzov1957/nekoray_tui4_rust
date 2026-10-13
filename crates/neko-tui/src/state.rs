@@ -4969,7 +4969,7 @@ mod share_stage_tests {
         };
         assert_eq!(
             state.share_uri_for(&share).as_deref(),
-            Some("socks5://192.168.3.2:2081#neko-2-2081"),
+            Some("socks://@192.168.3.2:2081#neko-2-2081"),
             "the wildcard `applied` binds on must never reach the URI"
         );
     }

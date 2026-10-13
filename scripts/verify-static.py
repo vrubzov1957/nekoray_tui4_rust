@@ -3118,7 +3118,15 @@ def check_lan_share_invariants() -> None:
         and domain_lan in call_sites,
         f"unexpected call sites: {[r for r in call_sites if not (r == domain_lan or r.startswith('crates/neko-tui/'))]}",
     )
-    #    The *construction*, not the literal. `neko-import` legitimately carries `"socks5://"` in its
+    #    The scheme is centralized in `SHARE_SCHEME` so the spelling (`socks`/`socks5`) is one
+    #    decision, and `share_uri` must build the wire string from it with the empty-userinfo `@`.
+    domain_text = sources[domain_lan]
+    require(
+        "lan share: the scheme is one `SHARE_SCHEME` constant and `share_uri` builds `://@` from it (R-07)",
+        "pub const SHARE_SCHEME" in domain_text and "{SHARE_SCHEME}://@" in domain_text,
+        f"{domain_lan} must declare `SHARE_SCHEME` and build the URI from it with empty userinfo",
+    )
+    #    The *construction*, not the literal. `neko-import` legitimately carries `socks5?://` in its
     #    scheme tables — that is the importer recognising the scheme on the way **in**, which is the
     #    opposite direction from building one — so the check looks for the string being *assembled*.
     assemblers = sorted(
@@ -3126,7 +3134,7 @@ def check_lan_share_invariants() -> None:
         for rel, text in sources.items()
         if rel != domain_lan
         and any(
-            "socks5://" in line
+            re.search(r'"socks5?://"', line)
             and any(
                 marker in line
                 for marker in ("format!", "concat!", "write!", ".push_str", ".to_string()", "+")
@@ -3135,7 +3143,7 @@ def check_lan_share_invariants() -> None:
         )
     )
     require(
-        "lan share: no second place assembles a `socks5://` string (R-07)",
+        "lan share: no second place assembles a `socks://`/`socks5://` string (R-07)",
         not assemblers,
         f"a module other than {domain_lan} builds the URI: {assemblers}",
     )
