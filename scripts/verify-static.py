@@ -74,12 +74,44 @@ def _function_body(source: str, name: str) -> str:
     signature ends the method. Returns `""` when the method is absent, which lets a caller treat
     "not found" and "found but empty" the same way — a mutator that does not exist cannot be gated.
     """
-    for prefix in ("    pub async fn ", "    async fn ", "    pub fn ", "    fn "):
+    for prefix in (
+        "    pub(crate) async fn ",
+        "    pub(crate) fn ",
+        "    pub async fn ",
+        "    async fn ",
+        "    pub fn ",
+        "    fn ",
+    ):
         start = source.find(f"{prefix}{name}(")
         if start >= 0:
             end = source.find("\n    }\n", start)
             return source[start:end] if end > 0 else source[start:]
     return ""
+
+
+def _top_level_functions(source: str) -> dict[str, str]:
+    """`{name: body}` for every function declared at **column 0** in `source`.
+
+    The counterpart of `_function_body` for free functions. That one finds an `impl` method by its
+    four-space indent; a rule that lives in a free function (`ADR-0148`'s read-back is one) is at
+    column 0, where the method prefixes never match and the method terminator (`\\n    }\\n`) is the
+    wrong width. Bodies run to the next column-0 declaration, so the slicing does not care in which
+    order the functions appear.
+
+    A `dict` rather than a list because every caller so far asks about **named** functions; the
+    duplicate-name case cannot arise in a file that compiles.
+    """
+    starts = [
+        (match.group("name"), match.start())
+        for match in re.finditer(
+            r"(?m)^(?:pub(?:\(crate\))?\s+)?(?:async\s+)?fn\s+(?P<name>\w+)\s*[<(]", source
+        )
+    ]
+    bodies: dict[str, str] = {}
+    for index, (name, start) in enumerate(starts):
+        end = starts[index + 1][1] if index + 1 < len(starts) else len(source)
+        bodies.setdefault(name, source[start:end])
+    return bodies
 
 
 def schema_step_is_current(migrations_text: str) -> bool:
@@ -3283,6 +3315,215 @@ def check_lan_share_invariants() -> None:
     )
 
 
+def check_resync_invariants() -> None:
+    """The raw tier's state across a rebuild from a bootstrap (`ADR-0148`).
+
+    # The rule, and why it needs a fuse rather than only a test
+
+    `UiState::from_bootstrap` is a complete-looking constructor whose `ZapretEngineSnapshot::default()`
+    has `status: Idle`. That is a **claim** — "the tier is off" — and not an absence, so a caller that
+    rebuilds the interface from a bootstrap without reading the raw tier back comes up lying about a
+    container exit that is still steering: the virtual group is absent, the `z` control is white, and
+    the next `z` reads the row, sees `running` and **stops a tier the user meant to start**.
+
+    `BootstrapSnapshot` cannot answer the question: it is the coordinator's account of itself, and a
+    container exit is not a coordinator slot. So the read-back has to happen, at every rebuild site,
+    and the project names it once — `seed_after_bootstrap` — which is what makes it checkable.
+
+    The unit test in `app.rs`'s `resync_tests` proves the arm that *was* wrong. This proves the set of
+    arms, including ones that do not exist yet: a fourth rebuild site added without a read-back is one
+    `from_bootstrap` more than it is a `seed_after_bootstrap`, and the counts below disagree.
+
+    A **fuse, not a proof**, in the words `check_lan_share_invariants` already uses. The evidence is
+    the test set; this is what keeps a later refactor from quietly deleting it.
+    """
+    tui_app = "crates/neko-tui/src/app.rs"
+    text = read(tui_app)
+    module = re.search(r"#\[cfg\(test\)\]\s*(?:pub(?:\(crate\))?\s*)?mod\s+\w+", text)
+    body = text[: module.start()] if module else text
+    production = "\n".join(
+        line for line in body.splitlines() if not line.lstrip().startswith("//")
+    )
+    functions = _top_level_functions(production)
+
+    # 1. The read-back exists, and it is the two reads a bootstrap cannot answer. Both halves, because
+    #    they are two different facts about the machine that no bootstrap carries: which servers the
+    #    applied connections point at, and what the raw tier is doing.
+    seed = functions.get("seed_after_bootstrap", "")
+    require(
+        "resync: `seed_after_bootstrap` is the read-back, and it reads both halves a bootstrap omits",
+        "resolve_runtime_servers(" in seed and "refresh_zapret_state(" in seed,
+        f"{tui_app} must define `seed_after_bootstrap` as `resolve_runtime_servers` + "
+        "`refresh_zapret_state`; a rebuild that skips either one reports a different machine than "
+        "the one it is running on",
+    )
+
+    # 2. Every rebuild is paired with a read-back, counted **per function**. Per function and not
+    #    globally because the global count is what a new arm inside an already-seeded function would
+    #    preserve: `apply_backend_event` would still have three of each while one arm rebuilt alone.
+    #
+    #    `seed_after_bootstrap` itself is excluded, and the exclusion is the point rather than a
+    #    convenience: it *is* the read-back, so it holds one call to itself-worth of the rule and no
+    #    rebuild at all. Counting it would demand that the read-back rebuild something.
+    unpaired = [
+        f"{name}: {body.count('UiState::from_bootstrap(')} rebuild(s), "
+        f"{body.count('seed_after_bootstrap(')} read-back(s)"
+        for name, body in sorted(functions.items())
+        if name != "seed_after_bootstrap"
+        and body.count("UiState::from_bootstrap(") != body.count("seed_after_bootstrap(")
+    ]
+    require(
+        "resync: every `from_bootstrap` rebuild is paired with a `seed_after_bootstrap` read-back",
+        not unpaired,
+        "a function rebuilds `UiState` from a bootstrap without reading the raw tier back — the "
+        f"interface then reports the tier off over a container exit that is steering: {unpaired}",
+    )
+
+    # 3. The three sites `ADR-0148` names are still the three that rebuild. Named rather than counted
+    #    so that a fourth site is a **deliberate** edit to this check — which is the moment the author
+    #    is told it must go through `seed_after_bootstrap`.
+    named = {"run_blocking", "apply_backend_event", "handle_modal_key"}
+    guarded = {name for name, body in functions.items() if "UiState::from_bootstrap(" in body}
+    require(
+        "resync: the rebuild sites are the three `ADR-0148` names, all of them seeded",
+        guarded == named,
+        f"the set of functions rebuilding `UiState` from a bootstrap changed: {sorted(guarded)} "
+        f"(`ADR-0148` names {sorted(named)}) — a fourth site must call `seed_after_bootstrap` and be "
+        "added here",
+    )
+
+    # 4. And the ordering inside the arm that was wrong: the read-back comes **after** the rebuild.
+    #    Seeding first would be overwritten one line later by `from_bootstrap`'s `Idle` default — a
+    #    fix that reads as one and is not.
+    arm = functions.get("apply_backend_event", "")
+    rebuild_at = arm.find("*state = UiState::from_bootstrap(")
+    seed_at = arm.find("seed_after_bootstrap(")
+    require(
+        "resync: the resync arm reads the raw tier back **after** it rebuilds the state",
+        rebuild_at >= 0 and seed_at > rebuild_at,
+        "the read-back must follow `*state = UiState::from_bootstrap(..)`; before it, the rebuild "
+        "overwrites the read with the `Idle` default the whole rule exists to undo",
+    )
+
+    # 5. And the second entrance to the same hole (`ADR-0148`'s restore half): a finished **restore**
+    #    moves the raw tier through the container placement, which writes the store row and emits no
+    #    `ZapretEngineChanged`, while its preparation's stop *is* reported — so the one event that
+    #    arrives says `Idle` over a tier the restore has already raised again. The arm must read the
+    #    tier back for a restore, and after naming the kind, which is what makes the pairing visible.
+    layer_at = arm.find("OperationKind::LayerRestore")
+    restore_read_at = arm.find("refresh_zapret_state(", layer_at) if layer_at >= 0 else -1
+    require(
+        "resync: a finished restore reads the raw tier back (its zapret half emits no event)",
+        layer_at >= 0 and restore_read_at > layer_at,
+        "the `OperationFinished` arm must call `refresh_zapret_state` for a `LayerRestore`: the "
+        "restore's zapret half is container-placement writes that emit no event, so the one event "
+        "it produces (its preparation's stop) says `Idle` over a tier it has raised again",
+    )
+
+
+def check_layer_transaction_invariants() -> None:
+    """A restore is one transaction: its outcome is decided by what it could not restore
+    (`ADR-0149`).
+
+    # The defect this fuse exists for
+
+    A restore that raised **every** connection and **every** exit finished as an error. The line was
+    *"snapshot restored in part: 3 connections and 1 zapret raised; skipped: none"* — printed red in
+    the log and flashed red, over a transaction that had succeeded. "In part" and "skipped: none"
+    cannot both be true, and the false half was the one the interface coloured.
+
+    The cause is one branch: `skipped.is_empty() && warnings.is_empty()`. A **warning** is a fact
+    about something the restore *did* raise (handbook §8.5); a **skip** is something it could not
+    give. They are not two degrees of one thing, and folding them together turns every caveat into a
+    failure. An error the user cannot act on costs them the signal, so the rule is: `skipped`
+    decides, `warnings` describe.
+
+    # And the second half: the transaction's own intermediates are not answers
+
+    `zapret_prepare` stops every exit as the transaction's opening move, and the raise that follows
+    is a container-placement write, which updates the store row and emits nothing (`ADR-0041`). The
+    one event the window carries therefore says `Idle` over a tier the transaction is mid-way through
+    raising — the reported "the control goes white and the group disappears for the whole restore".
+    The hold is `restore_tier_hold`, and it is only ever read together with the transaction it
+    belongs to.
+
+    A **fuse, not a proof**: the evidence is the test set in `neko-control`'s `layer.rs` and
+    `neko-tui`'s `app.rs`. This is what keeps a later refactor from quietly undoing it.
+    """
+    control = "crates/neko-control/src/layer.rs"
+    state_rs = "crates/neko-tui/src/state.rs"
+    control_text = read(control)
+    control_fns = _top_level_functions(control_text)
+    state_text = read(state_rs)
+
+    # 1. The outcome is a value, and `skipped` alone decides it. `warnings.is_empty()` appearing in
+    #    the deciding condition at all is the defect: it is what put a whole restore in the failure
+    #    arm.
+    outcome = control_fns.get("restore_outcome", "")
+    require(
+        "restore: the outcome is decided by `skipped` alone — a warning never makes it partial",
+        "if !skipped.is_empty()" in outcome and "warnings.is_empty()" not in outcome,
+        f"{control}'s `restore_outcome` must gate `complete` on `skipped` and nothing else; a "
+        "warning is a fact about something the restore **did** raise, so folding it into the "
+        "failure arm is what printed \"restored in part … skipped: none\" in red over a success",
+    )
+
+    # 2. `LayerPartial` belongs to the failure arm and nowhere else — which is the same rule seen
+    #    from the caller: the success branch must not carry an error code.
+    run = _function_body(control_text, "run_restore")
+    complete_at = run.find("if outcome.complete {")
+    else_at = run.find("} else {", complete_at)
+    partial_at = run.find("ErrorCode::LayerPartial")
+    require(
+        "restore: `LayerPartial` is attached only when the transaction did not finish whole",
+        complete_at >= 0 and 0 < else_at < partial_at,
+        "`run_restore` must attach `ErrorCode::LayerPartial` in the `else` of `if outcome.complete` "
+        "and nowhere before it; a success carrying an error code is a red line the user cannot act "
+        "on",
+    )
+
+    # 3. A warning's sentence is written **once**, in the domain. The confirmation prints what the
+    #    restore will do and the outcome prints what it did; two copies of the wording is how the
+    #    two come to describe different problems.
+    domain = read("crates/neko-domain/src/layer.rs")
+    tui_warning_copies = [
+        path.relative_to(ROOT).as_posix()
+        for path in sorted((ROOT / "crates" / "neko-tui" / "src").rglob("*.rs"))
+        if "fn warning_text" in path.read_text(encoding="utf-8")
+    ]
+    require(
+        "restore: one wording for a warning, and it lives on `LayerWarning`",
+        "pub fn text(&self) -> String" in domain and not tui_warning_copies,
+        "a warning's sentence must be `LayerWarning::text` in neko-domain and nothing else; the "
+        f"confirmation and the outcome print the same fact: {tui_warning_copies}",
+    )
+
+    # 4. The transaction's hold is read only together with the transaction. On its own it would be a
+    #    claim that the tier is on, which is precisely the lie the hold exists to avoid saying in
+    #    the other direction.
+    enabled = _function_body(state_text, "zapret_enabled")
+    require(
+        "restore: the tier's hold is read only while the transaction that took it is running",
+        "self.restore_tier_hold && self.layer_restore_running()" in enabled,
+        f"{state_rs}'s `zapret_enabled` must consult `restore_tier_hold` together with "
+        "`layer_restore_running()`; a hold that outlives its transaction claims the tier is on over "
+        "a snapshot that leaves it off",
+    )
+
+    # 5. And it is taken where the transaction is first seen, from the tier's answer **as it stands
+    #    then** — the answer the transaction has not touched yet — and dropped when it ends.
+    upsert = _top_level_functions(read("crates/neko-tui/src/app.rs")).get("upsert_operation", "")
+    require(
+        "restore: the hold is taken when a restore opens and dropped when it closes",
+        "OperationKind::LayerRestore" in upsert
+        and "restore_tier_hold = state.zapret_enabled()" in upsert
+        and "restore_tier_hold = false" in upsert,
+        "`upsert_operation` must set `restore_tier_hold` from the tier's answer when a "
+        "`LayerRestore` first appears and clear it when one leaves `Pending`/`Running`; taking it "
+        "at the key instead would miss a restore another client started",
+    )
+
+
 def main() -> int:
     print(f"nekotui-rs bootstrap static verifier: {ROOT}")
     check_toml()
@@ -3293,6 +3534,8 @@ def main() -> int:
     check_chain_invariants()
     check_layer_invariants()
     check_lan_share_invariants()
+    check_resync_invariants()
+    check_layer_transaction_invariants()
     check_dns_subsystem()
     check_rust_delimiters()
     check_sqlite_100k()

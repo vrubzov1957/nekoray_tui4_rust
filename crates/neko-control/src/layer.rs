@@ -1142,28 +1142,27 @@ impl AppService {
         }
         self.publish_operation_progress(operation, 6, Some("finished".to_owned()))
             .await;
-        // T11 — the outcome.
+        // T11 — the outcome, decided by [`restore_outcome`]: `skipped` says whether the transaction
+        // finished whole, and `warnings` only ever add a clause to the line that says so.
         let raised = plan.aux.len() + usize::from(plan.primary.is_some());
-        if skipped.is_empty() && warnings.is_empty() {
-            let message = format!(
-                "snapshot restored: {raised} of {raised} connections, zapret {} of {}",
-                plan.zapret.len(),
-                plan.zapret.len()
-            );
+        let outcome = restore_outcome(raised, plan.zapret.len(), &skipped, &warnings);
+        if outcome.complete {
             tracing::info!(
                 target: LAYER_LOG_TARGET,
                 event = LAYER_LOG_RESTORED,
                 members = raised,
                 zapret = plan.zapret.len(),
+                warned = warnings.len(),
                 "the snapshot was restored"
             );
-            self.finish_operation(operation, message).await;
+            // The warnings ride the outcome's own line, at `warn`, and **not** as a second entry:
+            // one entry per transaction, and a level that says nothing failed — because with
+            // nothing skipped, nothing did.
+            if !warnings.is_empty() {
+                self.inner.events.log("warn", outcome.message.clone()).await;
+            }
+            self.finish_operation(operation, outcome.message).await;
         } else {
-            let message = format!(
-                "snapshot restored in part: {raised} connections and {} zapret raised; skipped: {}",
-                plan.zapret.len(),
-                skipped_text(&skipped)
-            );
             tracing::info!(
                 target: LAYER_LOG_TARGET,
                 event = LAYER_LOG_PARTIAL,
@@ -1172,8 +1171,8 @@ impl AppService {
             );
             self.finish_restore_error(
                 operation,
-                message.clone(),
-                PublicError::new(ErrorCode::LayerPartial, message),
+                outcome.message.clone(),
+                PublicError::new(ErrorCode::LayerPartial, outcome.message),
             )
             .await;
         }
@@ -1493,6 +1492,78 @@ impl AppService {
         self.inner.events.log("info", message.to_owned()).await;
         self.finish_operation_cancelled(operation, message.to_owned())
             .await;
+    }
+}
+
+/// What a finished restore says about itself (`T11`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RestoreOutcome {
+    /// The line the interface shows, and the line the log carries.
+    pub message: String,
+    /// Whether the transaction finished **whole** — the difference between a success and an
+    /// [`ErrorCode::LayerPartial`].
+    pub complete: bool,
+}
+
+/// The outcome of a finished restore, as a value (`T11`).
+///
+/// Pure, and split out of the transaction so the rule is something a test can hold rather than a
+/// branch buried inside a 350-line function no test can reach.
+///
+/// # `skipped` decides; `warnings` describe
+///
+/// A warning is a fact about something the restore **did** raise (`§8.5`) — it is there, it works,
+/// and here is what is true about it. A skip is something the snapshot asked for and the machine
+/// could not give. They are not two degrees of the same thing, and the branch used to treat them as
+/// if they were: `skipped.is_empty() && warnings.is_empty()` put a restore that raised **every**
+/// connection and **every** exit into the failure arm, which finished the operation with
+/// [`ErrorCode::LayerPartial`] and printed *"snapshot restored in part: 3 connections and 1 zapret
+/// raised; skipped: none"* — red in the log, red on the flash, and the one field that would have
+/// explained the red reading `none`.
+///
+/// That is worse than no error reporting at all: an error the user cannot act on costs them the
+/// signal, and the next real one arrives into a log they have learned to discount. So a whole
+/// restore is a success that **mentions** its warnings, in its own clause, at its own level.
+#[must_use]
+pub(crate) fn restore_outcome(
+    raised: usize,
+    zapret_raised: usize,
+    skipped: &[Skipped],
+    warnings: &[LayerWarning],
+) -> RestoreOutcome {
+    let warned: Vec<String> = warnings.iter().map(LayerWarning::text).collect();
+    let warned_text = warned.join("; ");
+    // One clause, built once, so both messages below are a single `format!` — and so the two shapes
+    // cannot drift apart in how they name a warning.
+    let warned_clause = if warned.is_empty() {
+        String::new()
+    } else {
+        format!("; warned: {warned_text}")
+    };
+    if !skipped.is_empty() {
+        let message = format!(
+            "snapshot restored in part: {raised} connections and {zapret_raised} zapret raised; \
+             skipped: {}{warned_clause}",
+            skipped_text(skipped)
+        );
+        return RestoreOutcome {
+            message,
+            complete: false,
+        };
+    }
+    let message = if warned.is_empty() {
+        format!(
+            "snapshot restored: {raised} of {raised} connections, zapret {zapret_raised} of {zapret_raised}"
+        )
+    } else {
+        format!(
+            "snapshot restored with a warning: {raised} of {raised} connections, zapret \
+             {zapret_raised} of {zapret_raised}; {warned_text}"
+        )
+    };
+    RestoreOutcome {
+        message,
+        complete: true,
     }
 }
 
@@ -1901,5 +1972,92 @@ mod tests {
         assert!(verify_applied(&extra, &desired, 2080).is_err());
         let wrong_role = snapshot(vec![connection(id, false, 2080)], 1);
         assert!(verify_applied(&wrong_role, &desired, 2080).is_err());
+    }
+
+    /// `T11`, and the report: a restore that raised everything is a **success** that mentions its
+    /// warnings, not a failure that cannot explain itself (`ADR-0149`).
+    ///
+    /// The reported line was *"snapshot restored in part: 3 connections and 1 zapret raised;
+    /// skipped: none"* — printed red, over a transaction that had raised all three connections and
+    /// the exit. The contradiction is the whole defect: "in part" and "skipped: none" cannot both
+    /// be true, and the one that was false is the one the interface coloured red and the user had
+    /// to act on.
+    #[test]
+    fn a_whole_restore_is_a_success_even_when_it_carries_a_warning() {
+        let warned = vec![LayerWarning::ZapretDirectWhileChain {
+            strategy: "multidisorder".to_owned(),
+        }];
+        // Nothing skipped, nothing warned — the plain success, unchanged.
+        let plain = restore_outcome(3, 1, &[], &[]);
+        assert!(plain.complete, "nothing was skipped: {plain:?}");
+        assert_eq!(
+            plain.message,
+            "snapshot restored: 3 of 3 connections, zapret 1 of 1"
+        );
+
+        // Nothing skipped, one warning — still whole, and the warning is a clause, not a verdict.
+        let outcome = restore_outcome(3, 1, &[], &warned);
+        assert!(
+            outcome.complete,
+            "a warning is not a loss, so this is not `LayerPartial`: {outcome:?}"
+        );
+        assert!(
+            !outcome.message.contains("in part"),
+            "the report: 'in part' over a restore that skipped nothing — {outcome:?}"
+        );
+        assert!(
+            !outcome.message.contains("skipped: none"),
+            "and so is a skipped field reading 'none' inside a failure line: {outcome:?}"
+        );
+        assert!(
+            outcome.message.contains("with a warning"),
+            "the warning is still said: {outcome:?}"
+        );
+        assert!(
+            outcome.message.contains(
+                &LayerWarning::ZapretDirectWhileChain {
+                    strategy: "multidisorder".to_owned()
+                }
+                .text()
+            ),
+            "and said in the one wording both surfaces use: {outcome:?}"
+        );
+    }
+
+    /// The failure arm is reached by a **skip**, and only by a skip. A skipped element is named
+    /// with its reason, and a warning in the same restore is named too — a transaction can drop a
+    /// member and still have something to say about what it kept.
+    #[test]
+    fn only_a_skip_makes_a_restore_partial() {
+        let gone = Skipped::Aux {
+            name_hint: "node".to_owned(),
+            group_hint: "Main".to_owned(),
+            reason: SkipReason::ServerGone,
+        };
+        let warned = vec![LayerWarning::ChainNoAuxLeft];
+        let outcome = restore_outcome(2, 0, std::slice::from_ref(&gone), &warned);
+        assert!(
+            !outcome.complete,
+            "something was skipped, so this is `LayerPartial`: {outcome:?}"
+        );
+        assert!(outcome.message.contains("in part"), "{outcome:?}");
+        assert!(
+            outcome.message.contains("skipped: node"),
+            "the element is named: {outcome:?}"
+        );
+        assert!(
+            outcome
+                .message
+                .contains(&LayerWarning::ChainNoAuxLeft.text()),
+            "and the warning rides along rather than being dropped: {outcome:?}"
+        );
+
+        // A skip with no warning reads exactly as it did before this change.
+        let bare = restore_outcome(2, 0, &[gone], &[]);
+        assert!(!bare.complete, "{bare:?}");
+        assert!(
+            !bare.message.contains("warned:"),
+            "no warning, no warned clause: {bare:?}"
+        );
     }
 }

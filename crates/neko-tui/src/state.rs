@@ -994,6 +994,21 @@ pub struct UiState {
     /// Fetched when the `m` window opens and on `r` rather than on its one-second tick, because
     /// listing containers spawns the runtime's CLI and the list changes only when the user acts.
     pub zapret_exits: Option<neko_control::ZapretExitStatus>,
+    /// Whether the raw tier was on when the running restore began (`ADR-0149`).
+    ///
+    /// Remembered rather than re-derived, because during a restore there is nothing true to derive
+    /// it from. A restore is **one transaction** and the raw tier is one of the surfaces it
+    /// rewrites: `zapret_prepare` stops every exit as its opening move (`ZT-3`/`ZT-4`), and the
+    /// raise that follows is a container-placement write, which updates the store row and emits
+    /// nothing (`ADR-0041`). So the single event the window does carry says `Idle` over a tier the
+    /// transaction is in the middle of raising, and reading it as an answer is what made the
+    /// control go white and the virtual group vanish for the whole restore, then come back.
+    ///
+    /// Held only while a restore runs, and only when the tier was on when it began: with the tier
+    /// off and a snapshot that leaves it off, claiming otherwise would be the same falsehood in the
+    /// other direction. The transaction's own end settles it — the read-back on
+    /// `OperationFinished`, which is also what makes this a hold rather than a claim.
+    pub restore_tier_hold: bool,
     /// The machine's LAN interface, sampled when the `m` window opens and on `r`.
     ///
     /// Cached here rather than computed where it is printed, and that is a **performance** decision
@@ -1259,6 +1274,10 @@ impl UiState {
             dns: neko_domain::DnsSnapshot::default(),
             zapret_catalog: neko_control::ZapretCatalog::default(),
             zapret_exits: None,
+            // A rebuild cannot be mid-transaction: the operations list comes from the bootstrap's
+            // own status, so the hold is re-taken by `upsert_operation` the moment a running
+            // restore is reported to this state.
+            restore_tier_hold: false,
             lan_interface: None,
             layer: b.layer,
             live_flows: None,
@@ -1887,7 +1906,14 @@ impl UiState {
     /// group would vanish the moment the user armed it, taking the strategies with it.
     #[must_use]
     pub fn zapret_enabled(&self) -> bool {
-        self.zapret_active() || self.zapret.status == ZapretEngineStatus::Armed
+        // The third disjunct is the transaction's, and it is last because it is the one that is not
+        // a fact about the tier: it is "the tier's answer has been taken out of the machine's hands
+        // until this restore finishes". See [`Self::restore_tier_hold`]. The tier reads `Armed`
+        // (blue, *on and waiting*) for the length of it rather than `Off`, which is the reading the
+        // transaction's own stop would otherwise produce and which is not what is happening.
+        self.zapret_active()
+            || self.zapret.status == ZapretEngineStatus::Armed
+            || (self.restore_tier_hold && self.layer_restore_running())
     }
 
     /// Whether the **raw tier** holds the packet path.

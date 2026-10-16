@@ -481,6 +481,36 @@ pub enum LayerWarning {
     ChainNoAuxLeft,
 }
 
+impl LayerWarning {
+    /// The warning as one line, for a message a human reads.
+    ///
+    /// On the type rather than on the two surfaces that print it — the restore's confirmation and
+    /// the restore's outcome — because they print the **same** fact about the **same** plan, and a
+    /// second copy is how the two come to disagree. A warning whose wording differs between "what
+    /// this will do" and "what this did" reads as two different problems (`ADR-0037`).
+    ///
+    /// # Why every variant draws its verb
+    ///
+    /// A warning is not a skip, and the wording carries that: each line says the element **is**
+    /// there and what is true *about* it, never that it was dropped. "zapret X runs directly, not
+    /// through the chain" is a fact about a raised exit; "zapret X skipped" would be a loss, and
+    /// saying so over a restore that raised it is the false failure `ADR-0149` exists to stop.
+    #[must_use]
+    pub fn text(&self) -> String {
+        match self {
+            Self::WarnedChainNode { name_hint } => {
+                format!("{name_hint} goes through the chain with a caveat")
+            }
+            Self::ZapretDirectWhileChain { strategy } => {
+                format!("zapret {strategy} runs directly, not through the chain")
+            }
+            Self::ChainNoAuxLeft => {
+                "the chain has no AUX member left, so it is restored as off".to_owned()
+            }
+        }
+    }
+}
+
 // ── The decision (handbook §8.2) ─────────────────────────────────────────────────────────────────
 
 /// Decide whether `layer` can be restored against `facts` (§8.2).

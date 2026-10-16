@@ -1849,6 +1849,8 @@ dependencies = [
  "neko-control",
  "neko-domain",
  "neko-platform",
+ "neko-runtime",
+ "neko-store",
  "qrcode",
  "ratatui",
  "tokio",

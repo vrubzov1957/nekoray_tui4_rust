@@ -15,8 +15,8 @@
 //! drafts are the *content* (which facts are named, and in what order), not the spelling.
 
 use neko_domain::{
-    ChainOutcome, LayerPreview, LayerSummary, LayerWarning, RestorePlan, RestoreRefusal,
-    RestoreVerdict, RuntimeSnapshot, SkipReason, Skipped,
+    ChainOutcome, LayerPreview, LayerSummary, RestorePlan, RestoreRefusal, RestoreVerdict,
+    RuntimeSnapshot, SkipReason, Skipped,
 };
 // `write!`/`writeln!` into a `String` rather than `push_str(&format!(..))`: the same text with one
 // allocation instead of two per line, and clippy's `format_push_string` is right about it.
@@ -212,11 +212,19 @@ pub fn restore_confirm_body(preview: &LayerPreview) -> String {
             body.push('\n');
         }
         for warning in &plan.warnings {
-            let _ = writeln!(body, "  ! {}", warning_text(warning));
+            let _ = writeln!(body, "  ! {}", warning.text());
         }
+        // "Restore the rest" is the question a **loss** asks, and only a loss: with nothing gone
+        // there is nothing to restore the rest of, and asking it over a plan that will raise
+        // everything tells the user a part was dropped. A warning is not a loss (`ADR-0149`).
+        let question = if plan.skipped.is_empty() {
+            "Continue?"
+        } else {
+            "Restore the rest?"
+        };
         let _ = write!(
             body,
-            "Every current connection will be replaced. Restore the rest?\n  {}\n",
+            "Every current connection will be replaced. {question}\n  {}\n",
             plan_line(plan)
         );
     }
@@ -365,21 +373,9 @@ pub fn reason_sentence(reason: &SkipReason) -> String {
     }
 }
 
-/// The sentence for one warning (`§13.6`).
-#[must_use]
-pub fn warning_text(warning: &LayerWarning) -> String {
-    match warning {
-        LayerWarning::WarnedChainNode { name_hint } => {
-            format!("{name_hint} goes through the chain with a caveat")
-        }
-        LayerWarning::ZapretDirectWhileChain { strategy } => {
-            format!("zapret {strategy} runs directly, not through the chain")
-        }
-        LayerWarning::ChainNoAuxLeft => {
-            "the chain has no AUX member left, so it is restored as off".to_owned()
-        }
-    }
-}
+// A warning's sentence is `LayerWarning::text` in `neko-domain`, not a second copy here: the
+// confirmation prints what the restore *will* do and the outcome prints what it *did*, and the two
+// have to spell the same fact the same way.
 
 #[cfg(test)]
 mod tests {

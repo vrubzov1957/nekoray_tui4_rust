@@ -38,3 +38,15 @@ tokio.workspace = true
 unicode-width.workspace = true
 
 [dev-dependencies]
+# The raw tier's state across a rebuild (`ADR-0148`) is the one thing in this crate that cannot be
+# asserted against a state built by hand: the defect was a **read-back that did not happen**, so the
+# test has to drive the real `apply_backend_event` over a `Client::Embedded` backed by a real
+# `AppService`. A fake backend would assert the fake — the rule `neko-control`'s
+# `tests/layer_slice.rs` states for its own harness, applied here for the same reason.
+#
+# That needs the two crates the fixture builds a service out of: the catalog store (a private root
+# with a real database) and the runtime coordinator (the handle `AppService::new` takes). Both are
+# **dev-only**, so `neko-tui` still reaches the machine through `neko-control`/`neko-api` in the
+# production graph, and neither adds a compilation unit the workspace does not already build.
+neko-store = { path = "../neko-store" }
+neko-runtime = { path = "../neko-runtime" }

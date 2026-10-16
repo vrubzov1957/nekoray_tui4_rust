@@ -1,5 +1,125 @@
 # Changelog
 
+## Unreleased — iteration 54
+
+### The interface comes up honest about the raw tier after a reopen (`ADR-0148`)
+
+- **The report: with zapret enabled — including in background-service mode — closing and reopening the
+  app leaves the interface saying the zapret group is **off** while the container exit is still
+  steering. The next `z` then reads the row, sees `running`, and stops a tier the user was trying to
+  start: "the button lights blue for a second and then white, and my container is gone".** Both halves
+  that could have been wrong were right — the store's row said `running` with the active strategy and
+  an `updated_at` matching the exit's start, and the daemon's `GET /v1/zapret/engine` answered
+  `running`. Only the interface was wrong, so nothing about *saving* was touched.
+- **The cause is a constructor that looks complete.** `UiState::from_bootstrap` sets the raw tier to
+  `ZapretEngineSnapshot::default()`, whose status is `Idle` — and `Idle` is a **claim** ("the tier is
+  off"), not an absence. `BootstrapSnapshot` is the coordinator's account of itself, and a container
+  exit is not a coordinator slot, so the bootstrap *cannot* answer the question. The startup preamble
+  knew this and re-read once before the first frame — but the TUI rebuilds itself from a bootstrap at
+  **three** sites, and only that one was seeded.
+- **The site the report met runs on every fresh daemon connection, so it is not an edge case.** A
+  remote client opens `/v1/events` with no `Last-Event-ID`, the server sets `cursor = 0`, and against a
+  ring whose front is far ahead that is a replay gap — so the server answers **every** fresh client
+  with `ResyncRequired`. The envelope is already queued when the preamble runs, so the fresh, correct
+  read is overwritten by the rebuild a moment later. Deterministic, not a race.
+- **The fix names the read-back once — `seed_after_bootstrap` — and calls it at all three rebuild
+  sites** (startup, the resync arm, and the config-import arm, which had the same hole with no report
+  yet: a config import replaces the groups, servers, profiles and rules and says nothing about the raw
+  tier). Naming it is what makes the rule checkable, because an omission inside a complete-looking
+  constructor looks exactly like a caller that forgot nothing. It also reads back the servers the
+  applied connections point at, which closes the same hole for the `m` window after a resync —
+  iteration 52 fixed that on the `RuntimeChanged` path only.
+- **A failed read leaves the snapshot as it found it.** A read that did not happen is not an answer,
+  and turning one into "the tier is off" would be the same lie this change exists to stop telling.
+- **Three regression tests against a real service, all proven non-vacuous.** The fixture is a real
+  `AppService` over a private root with no engine installed, and the tier is written the way the
+  container placement writes it — the store row and nothing else, which is also why no event can
+  correct a wrong reading afterwards (`ADR-0041`). Removing the read-back from the resync arm makes
+  `a_resync_keeps_the_tier_the_backend_reports` fail `left: Idle, right: Running`; removing the
+  restore's read-back makes `a_finished_restore_reads_the_raw_tier_back` fail the same way; the cheap
+  `a_bootstrap_alone_reports_the_raw_tier_off` pins the premise that makes the read-back load-bearing.
+- **A new guard, `check_resync_invariants`, with five assertions and three mutation probes.** Every
+  `from_bootstrap` rebuild must be paired with a `seed_after_bootstrap` read-back counted *per
+  function* (globally, a new arm inside an already-seeded function would still balance); the set of
+  rebuilding functions must be exactly the three `ADR-0148` names, so a fourth site is a deliberate
+  edit to the check; the read-back must follow the rebuild, not precede it; and a finished restore must
+  read the tier back for a `LayerRestore`. Deleting the resync call fails two assertions; **moving** it
+  before the rebuild fails the ordering assertion alone; deleting the restore call fails the restore
+  assertion.
+- **A finished restore reads the raw tier back too — the second entrance to the same hole.** The
+  maintainer's follow-up: with zapret already steering (the control purple after the reopen fix), `f`
+  restoring a snapshot that contains it left the control **dark** while the footer said "… and 1 zapret
+  raised". The restore's whole zapret half is container-placement writes — the preparation's stops, the
+  exits it raises, the arm — and the placement writes the store row and emits **no**
+  `ZapretEngineChanged`, because the event stream's zapret feed is the coordinator's watch and a
+  container exit is not a slot of that coordinator (`ADR-0041`). A stop in the same window *is*
+  reported (`disable` reaches the coordinator), so the one event that arrives says `Idle` over a tier
+  the restore has already raised again: the footer right, the row right, the control wrong. The
+  `OperationFinished` arm now reads the tier back for `OperationKind::LayerRestore` — the same read the
+  sweep arm already made for its catalogue, so the shape is not new. `record_placement_running` also
+  moves the `active` flag, so the catalogue is re-read with it.
+- **Deliberately not fixed, named in the report:** the row can say `Running` while nothing steers
+  (`exit_down` does not rewrite it — the opposite direction from this report, with its own mitigation),
+  and a rebuild still resets `zapret_exits`/`zapret_router_strikes`, which is honest (`None` is "not
+  looked", not "none") and refills within 5 s. The **deeper cause is named rather than patched**: the
+  container placement is the raw tier's main path and does not publish to the event stream, so every
+  client is only as fresh as its last read — a CLI `zapret enable` against a running daemon is still
+  invisible to a connected TUI until something re-reads. Making the placement report itself is an
+  architecture decision (who owns the truth: the coordinator's plane or the store row) and is the next
+  iteration's candidate.
+
+### A restore is one transaction: its outcome is decided by what it could not restore (`ADR-0149`)
+
+- **The report: a restore that raised all three connections and the zapret exit still finished red —
+  "snapshot restored in part: 3 connections and 1 zapret raised; skipped: none".** "In part" and
+  "skipped: none" cannot both be true. `T11` decided with `skipped.is_empty() && warnings.is_empty()`,
+  and a **warning** is a fact about something the restore *did* raise (handbook §8.5: "something the
+  user should see even though the restore proceeds") while a **skip** is something the snapshot asked
+  for and the machine could not give. The machine that reported it has a chain and a zapret exit in the
+  snapshot, which is exactly `CD-13`/`M-6` — the exit is raised and goes directly — a true, expected,
+  non-actionable statement turned into `ErrorCode::LayerPartial`: red log entry, red flash, HTTP 409.
+- **`skipped` decides; `warnings` describe.** Three outcomes: whole → success; whole-but-warned →
+  success that names the warning in its own clause and logs it at `warn` (nothing failed, so nothing
+  is red); skipped → `LayerPartial`, naming both the skipped element and, when there is one, the
+  warning. The rule is a pure function `restore_outcome` rather than a branch inside `run_restore`,
+  because a 350-line transaction is unreachable from a test.
+- **A warning's sentence is written once — `LayerWarning::text` in `neko-domain`.** The confirmation
+  prints what the restore *will* do and the outcome prints what it *did*; the duplicated copy in
+  `layer_view` is deleted, because two copies of one wording is how the two come to describe different
+  problems.
+- **The confirmation asks `Continue?` when nothing is skipped.** "Restore the rest?" is the question a
+  *loss* asks, and putting it under a plan that will raise everything tells the user a part was
+  dropped. A warning is not a loss.
+- **The second report: the `zapret` control goes white and the virtual group leaves the walk for the
+  whole restore, then comes back.** A transaction's **intermediates are not answers**. `zapret_prepare`
+  stops every exit as its opening move and that stop *is* reported (`disable` reaches the coordinator),
+  while the raise that follows is a container-placement write that emits nothing (`ADR-0041`) — so the
+  one event the window receives during a restore is the transaction's own `Idle`. `ADR-0148` fixed the
+  *end*; the middle was still answered from an intermediate.
+- **`UiState::restore_tier_hold`: whether the tier was on when the running restore began.** Taken in
+  `upsert_operation` from the tier's answer as it stands when the transaction is first seen — the
+  answer the transaction has not touched yet — and dropped when it leaves `Pending`/`Running`. Taken
+  there and not at the key, so a restore this TUI did not start (another client's, or a daemon's that
+  this session reconnected to) is held too. While held the group stays in the walk and the control
+  reads `Armed` — **blue**, *on and waiting* — never `Active` (purple, *carrying traffic*), because
+  nothing is steering while the exits are down. Not taken for a tier that was already off, which would
+  be the same falsehood in the other direction.
+- **Four new tests, all proven non-vacuous.** Deleting the hold's disjunct fails
+  `a_running_restore_holds_the_tier_it_is_rewriting` on *"the control is white and the group is gone
+  mid-restore"*; putting `warnings` back into `T11`'s condition fails
+  `a_whole_restore_is_a_success_even_when_it_carries_a_warning` and reproduces the reported line
+  verbatim, `skipped: none` included; `only_a_skip_makes_a_restore_partial` and
+  `the_hold_is_not_taken_for_a_tier_that_was_off` pin the two boundaries.
+- **A second guard, `check_layer_transaction_invariants`, with five assertions.** `skipped` alone gates
+  `complete`; `LayerPartial` appears only in the failure arm of `if outcome.complete`; a warning's
+  wording has one home; the hold is read only together with `layer_restore_running()`; and it is taken
+  and dropped in `upsert_operation`. Mutation probe: mentioning `LayerPartial` before the success
+  branch fails the second assertion.
+- **Named, not fixed:** a resync landing mid-restore re-introduces the flicker, because a rebuild
+  resets the hold while `layer_restore_running()` comes back true from the bootstrap. The
+  end-of-transaction read-back still settles it; keeping the hold across a rebuild is a different
+  question.
+
 ## Unreleased — iteration 53
 
 ### A modal that tells a phone what to dial, and the three defects underneath it (`ADR-0145`)
