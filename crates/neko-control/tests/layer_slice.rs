@@ -46,6 +46,15 @@ struct TempRoot {
     root: std::path::PathBuf,
     paths: AppPaths,
     db: DbHandle,
+    /// The base port of the block this fixture owns.
+    ///
+    /// The tests below pin AUX slots and assert a port is **kept**, so the port has to be one nothing
+    /// else holds. Taking `DEFAULT_BASE_PORT` for granted is false on the machine this product runs
+    /// on: an exit publishes `base + slot` (`ADR-0047`), so a running `nekotui` holds 2082 and the
+    /// probe truthfully reports it busy (§12.3), skipping the member the test is about. The block is
+    /// therefore **asked for** rather than assumed ([`reserve_block`]), once per fixture, so two
+    /// tests in one binary cannot pin the same port either.
+    base: u16,
 }
 
 impl TempRoot {
@@ -64,11 +73,16 @@ impl TempRoot {
         };
         paths.ensure().expect("create the temporary root");
         let db = DbHandle::open(paths.db_file()).expect("open the catalog database");
-        Self { root, paths, db }
+        Self {
+            root,
+            paths,
+            db,
+            base: reserve_block(),
+        }
     }
 
     async fn service(&self) -> AppService {
-        let cfg = base_config();
+        let cfg = base_config(self.base);
         let runtime = RuntimeManager::spawn(
             self.paths.clone(),
             SingBoxInfo {
@@ -107,6 +121,10 @@ impl TempRoot {
                     release_mode: false,
                 },
                 recover_runtime: false,
+                // No container runtime: a capture reads the exits and a restore tears down the ones
+                // it does not name, so reaching the developer's live daemon here would delete the
+                // exits they are using (`ADR-0150`). See `neko_runtime::zapret::NO_RUNTIME`.
+                zapret_runtime: Some(neko_runtime::zapret::NO_RUNTIME.to_owned()),
             },
             self.db.clone(),
             runtime,
@@ -206,11 +224,60 @@ impl Drop for TempRoot {
     }
 }
 
-fn base_config() -> AppConfig {
+fn base_config(base: u16) -> AppConfig {
     AppConfig {
-        socks_port: neko_domain::ports::DEFAULT_BASE_PORT,
+        socks_port: base,
         ..AppConfig::default()
     }
+}
+
+/// The base ports fixtures in **this binary** have already taken.
+///
+/// Nothing here binds a port: the product under test may legitimately want the Primary itself (an
+/// empty restore's apply binds it), so a reservation that held a listener would make the fixture
+/// fail the very code it is exercising. The claim is therefore explicit and process-local, and the
+/// kernel probe only answers "is a foreign process in the way".
+static RESERVED_BLOCKS: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+
+/// A base port whose whole block `base..=base + AUX_SLOTS` is free, unique to this fixture.
+///
+/// Two things make the answer usable by a test that pins an AUX slot:
+///
+/// * **The whole block is free.** The tests below pin slots inside it, and a block is taken or left
+///   whole — the same shape a plan has when it skips a member rather than a port: half a block is not
+///   a machine state these tests can describe. `DEFAULT_BASE_PORT` is legitimately *not* free on a
+///   machine where this product runs (`2082` is a running exit), and the answer there is the next
+///   block, not a weakened assertion (`ADR-0150`).
+/// * **Blocks never overlap.** Candidates are one block apart, so two fixtures — which run in
+///   parallel, in one binary — get blocks that cannot contain each other's ports. The registry is
+///   what makes the choice atomic; without it two fixtures could find the same free base and pin the
+///   same port, because nothing binds a port to keep them apart.
+///
+/// Holding the lock across the probe is deliberate: it is what makes "find a free block" and "claim
+/// it" one step rather than two.
+fn reserve_block() -> u16 {
+    let stride = neko_domain::ports::AUX_SLOTS + 1;
+    let mut taken = RESERVED_BLOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut base = neko_domain::ports::DEFAULT_BASE_PORT;
+    loop {
+        let free = port_is_free(base) && neko_domain::ports::aux_range(base).all(port_is_free);
+        if free && !taken.contains(&base) {
+            taken.push(base);
+            return base;
+        }
+        base = base.saturating_add(stride);
+        assert!(
+            base <= neko_domain::ports::MAX_BASE_PORT,
+            "no free port block below the ceiling"
+        );
+    }
+}
+
+/// Whether a foreign process leaves `port` alone — the probe `§12.3` uses, on loopback.
+fn port_is_free(port: u16) -> bool {
+    neko_platform::net::port_is_free(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
 }
 
 fn vless() -> ServerSpec {
@@ -472,8 +539,8 @@ async fn preview_keeps_the_aux_and_the_chain_for_a_chain_layer() {
     let mut saved = layer(
         profile,
         Some(member(group, primary, None)),
-        // Slot 1 is the fixture's own controller port, so the pin lands there as busy; slot 2 is
-        // free, and which slot it is does not matter to what this test pins.
+        // The pin lands inside this fixture's own block, which `TempRoot` reserved as free (`§12.3`
+        // would otherwise skip it); which slot it is does not matter to what this test pins.
         vec![member(group, aux, Some(2))],
     );
     saved.chain = true;
@@ -521,8 +588,9 @@ async fn preview_skips_a_member_whose_pinned_port_is_taken() {
     let profile = root.active_profile_id().await;
     let group = root.group().await;
     let pinned = root.insert_vless("pinned").await;
-    // Hold the port the layer pins.
-    let port = neko_domain::ports::DEFAULT_BASE_PORT + 4;
+    // Hold the port the layer pins. It is inside this fixture's own reserved block, so the **test** is
+    // what makes it busy rather than the developer's own running exit.
+    let port = neko_domain::ports::aux_port(root.base, 4).expect("slot 4 is inside the block");
     let listener = std::net::TcpListener::bind(("127.0.0.1", port)).expect("hold the port");
     root.db
         .save_runtime_layer(layer(profile, None, vec![member(group, pinned, Some(4))]))

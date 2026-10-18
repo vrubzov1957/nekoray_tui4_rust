@@ -416,6 +416,7 @@ async fn embedded(
                 release_mode: false,
             },
             recover_runtime,
+            zapret_runtime: neko_runtime::zapret::runtime_from_env(),
         },
         db,
         runtime,

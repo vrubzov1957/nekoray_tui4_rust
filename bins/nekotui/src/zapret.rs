@@ -324,7 +324,13 @@ async fn pack(paths: &AppPaths, base_port: u16, action: ZapretPackAction) -> Res
 /// and the reads that do await are on the service, not here.
 fn read_only(paths: &AppPaths, base_port: u16) -> Result<ZapretService> {
     let db = DbHandle::open(paths.db_file()).map_err(anyhow::Error::msg)?;
-    ZapretService::read_only(paths.clone(), db, base_port).map_err(anyhow::Error::msg)
+    ZapretService::read_only(
+        paths.clone(),
+        db,
+        base_port,
+        neko_runtime::zapret::runtime_from_env(),
+    )
+    .map_err(anyhow::Error::msg)
 }
 
 async fn status(paths: &AppPaths, base_port: u16, root: &Path) -> Result<()> {
@@ -1038,8 +1044,14 @@ fn session(
         cfg.linux_tun_auto_redirect,
     );
     let db = DbHandle::open(paths.db_file()).map_err(anyhow::Error::msg)?;
-    let service = ZapretService::new(paths.clone(), db, runtime, cfg.socks_port)
-        .map_err(anyhow::Error::msg)?;
+    let service = ZapretService::new(
+        paths.clone(),
+        db,
+        runtime,
+        cfg.socks_port,
+        neko_runtime::zapret::runtime_from_env(),
+    )
+    .map_err(anyhow::Error::msg)?;
     Ok(Session {
         _owner: owner,
         service,

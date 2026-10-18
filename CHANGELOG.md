@@ -1,5 +1,65 @@
 # Changelog
 
+## Unreleased — iteration 55
+
+### The carrier is a named context, and the product can start it (`ADR-0150`)
+
+- **The report: after OrbStack was installed on macOS, the zapret group and its container exit became
+  unreachable and could not be enabled — `the docker daemon is not answering — start it, then 'just
+  zapret-ctr-setup'` — while the exit was running the whole time.** On this machine the `docker` on
+  `PATH` is OrbStack's shim and the CLI's active context is `orbstack`; the exits live on Colima, and
+  `docker --context colima ps -a` showed `nekotui-zapret-exit-2082 Up 41 hours` and the image present
+  the entire time the product reported `exits none` / `image … (not built)`. One sentence explains it:
+  the product resolved its runtime through whatever the `docker` CLI's active context happened to be,
+  and that context is not the product's to own.
+- **The cause is fixed, not the symptom: a `Carrier` is now pinned to a docker `--context`.** On macOS
+  `Carrier::detect` names `colima` when Colima is installed, and every subcommand is spelled
+  `docker --context colima …`. `--context` is used and never `docker context use`, because the latter
+  would rewrite the user's global configuration as a side effect of asking a question; and it is
+  measured to win over a hostile `DOCKER_HOST`, which a bare socket path would not. `NEKOTUI_CTR_RUNTIME`
+  still wins and is the escape hatch for a machine that deliberately keeps its exits elsewhere.
+- **The product can now start an installed carrier — the product-side twin of the ecosystem script's
+  `ensure_daemon`.** `Carrier::ensure_daemon` is one `docker info` in the ordinary case; only when that
+  fails, and only on macOS, it reads the Lima instance, asks the guest whether it answers at all, and
+  either `colima start`s a stopped VM or force-stops and restarts a **corpse** (Lima says `Running`,
+  the guest answers nothing — the case the old printed advice `colima start` could never fix). Every
+  step that can reach a dead guest is bounded at 10 s, and `colima start` at 120 s, because the measured
+  fault does not fail — it waits, over seven minutes on a live forwarder with nothing behind it.
+- **Recovery is only on the paths the user drives.** `exit_up_with` (the `+` gesture, `exit up`, a
+  share) and `AppService::zapret_arm` (the `z` gesture) wake the carrier; `exit_status`, the TUI's 5 s
+  router probe, `exit_down`, `list`, `image_present` and `doctor` call `daemon_answers` and never start
+  a VM. The wake is deliberately **not** inside `ZapretService::arm`, because `layer.rs`'s restore
+  re-arms a saved tier inside a transaction and would stall on a `colima start`; a read that woke would
+  turn a stopped carrier into a possible minute-long wait on a keystroke-independent timer.
+- **The daemon refusal now names a fix the installed product's user can run** — `start it (macOS:
+  \`colima start\`), retry` — instead of the ecosystem's `just` recipe, which needs a repository
+  they do not have; `just zapret-ctr-doctor` is still the discovery command when there is no runtime at
+  all. The wording is the short one because every arm of `advice` has to fit the TUI footer's single
+  clipped row. `ZapretExitStatus`'s wire shape is unchanged: the context is a property of the carrier,
+  not a field the interface reads.
+- **The DNS subsystem's visibility is fixed by the same pin** (`nekotui-dns` is a container on the same
+  carrier); putting a wake in the shared `runtime_ready` was left alone, because that function is also
+  the read-only doctor's. Named, not done.
+- **The daemon the tests reach is a parameter, not whatever the machine has.** `Carrier::detect_with`
+  takes the runtime name as an argument, and `neko_runtime::zapret::runtime_from_env` is the one reader
+  of `NEKOTUI_CTR_RUNTIME`; the binaries resolve it once and carry it in
+  `AppServiceConfig::zapret_runtime`, so the interface and the daemon cannot read one variable at two
+  instants and disagree about which daemon holds the exits. This fixes a defect the pin above
+  **exposed**: `layer_slice`'s fixture drives a real restore, and a restore tears down the exits it
+  does not name — harmless while the ambient context was an empty OrbStack, and a suite that deletes
+  the developer's `nekotui-zapret-exit-2082` the moment the product correctly found Colima.
+  `NO_RUNTIME` (`nekotui-none`) is the name a fixture, and a user, sets to see the machine without a
+  carrier.
+- **The layer fixture reserves its own port block instead of assuming `2080`.** `TempRoot` asks for a
+  base whose whole block `base..=base + AUX_SLOTS` is free and claims it in a process-local registry,
+  with candidates one block apart so two tests in one binary cannot pin the same port. A restore's
+  preview probes a pinned AUX port, and this machine legitimately holds `2082` — that is what a
+  running exit publishes — so the fixtures that pin a slot assert against a block they own rather than
+  against the developer's machine.
+- **Tests**: the pinned/unpinned argv, the `recovery_plan` truth table (corpse / stopped / answering
+  guest / no instance), `parse_lima_instance`, and `find_in`'s executable-and-order rule — all unit
+  tests, plus `ADR-0150` and the iteration-55 report.
+
 ## Unreleased — iteration 54
 
 ### The interface comes up honest about the raw tier after a reopen (`ADR-0148`)

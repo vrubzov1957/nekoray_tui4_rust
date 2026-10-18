@@ -200,6 +200,120 @@ fn is_executable(path: &Path) -> bool {
     true
 }
 
+/// The absolute path of a helper program, or `None` when the machine has none.
+///
+/// [`runtime_candidates`] cannot answer this: it always puts the bare name first, because that is the
+/// spelling a `PATH`-aware spawn needs, so "the candidate list is non-empty" is true on every
+/// machine. A caller that has to *decide* about a program — "is Colima here at all" — needs a real
+/// answer, which is the one thing a filesystem check gives and a spawn does not: an installed program
+/// is found without starting it.
+///
+/// `PATH` first and [`RUNTIME_DIRS`] after, exactly as [`runtime_candidates`] does, so a program
+/// found one way is found the other. The mode bits are checked, because a `colima` that exists and
+/// cannot be executed is not a carrier this can start.
+fn find_program(program: &str) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|value| std::env::split_paths(&value).collect())
+        .unwrap_or_default();
+    dirs.extend(runtime_search_dirs());
+    find_in(&dirs, program)
+}
+
+/// The first directory in `dirs` holding an executable `program`, in order.
+fn find_in(dirs: &[PathBuf], program: &str) -> Option<PathBuf> {
+    dirs.iter()
+        .map(|dir| dir.join(program))
+        .find(|path| is_executable(path))
+}
+
+/// Lima's home for Colima's instances, when there is one.
+///
+/// `LIMA_HOME` when the environment names a directory, and otherwise `~/.colima/_lima`: Colima keeps
+/// its instances there rather than under `~/.lima`, and without the right value `limactl` reports
+/// **no instance at all** — which would read as "nothing to recover" on the one machine this exists
+/// for.
+fn lima_home_dir() -> Option<PathBuf> {
+    if let Some(value) = std::env::var_os("LIMA_HOME").filter(|value| !value.is_empty()) {
+        let path = PathBuf::from(value);
+        return path.is_dir().then_some(path);
+    }
+    let home = std::env::var_os("HOME")?;
+    let path = PathBuf::from(home).join(".colima/_lima");
+    path.is_dir().then_some(path)
+}
+
+/// Run a program with a bound and an optional environment variable, or `None`.
+///
+/// Every failure is the same `None` — a spawn that failed, a status that was non-zero, a step that
+/// did not finish inside `limit` — because every caller is on the recovery path, where the question
+/// is only "did this step get us a working daemon". Which step failed is the `tracing` line's job,
+/// not a value to thread through six returns.
+async fn run_program(
+    program: &Path,
+    args: &[&str],
+    env: Option<(&str, &std::ffi::OsStr)>,
+    limit: Duration,
+) -> Option<std::process::Output> {
+    let mut command = Command::new(program);
+    command.args(args);
+    if let Some((key, value)) = env {
+        command.env(key, value);
+    }
+    tokio::time::timeout(limit, command.output())
+        .await
+        .ok()?
+        .ok()
+}
+
+/// The first `<name> <status>` line of `limactl list`, or `None`.
+///
+/// Split on the **first** space, because instance names are file names and cannot contain one, while
+/// a status is a single word today and need not stay one. A `limactl` that failed, an empty list and
+/// a malformed line all produce `None` rather than a half-answer, which is what keeps "no instance"
+/// from being read as "an instance called `List`".
+fn parse_lima_instance(output: &str) -> Option<(String, String)> {
+    let line = output.lines().next()?.trim();
+    let (name, status) = line.split_once(' ')?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some((name.to_owned(), status.trim().to_owned()))
+}
+
+/// What, if anything, the carrier's VM needs.
+///
+/// The decision is a value so it can be asserted without a machine, and it is exactly the ecosystem
+/// script's `ensure_daemon` tree: the two conditions that say "this machine could be repaired at all"
+/// (there is an instance, and its guest answers nothing) are checked before the state file is
+/// believed, because the whole reason the recovery exists is that the state file **lies** — Lima says
+/// `Running` while the VM is dead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CarrierRecovery {
+    /// Leave it alone. The guest answers, so the daemon's silence has some other cause and the
+    /// printed advice stands; or there is no instance to recover.
+    Nothing,
+    /// `colima start`: the VM is stopped or was never started.
+    Start,
+    /// `limactl stop -f <instance>` and then `colima start`: the state file says `Running` while the
+    /// guest answers nothing, and a plain start refuses until the state file stops saying so.
+    Restart,
+}
+
+/// The recovery [`Carrier::ensure_daemon`] would perform, given what the VM looks like.
+///
+/// `instance` is the name `limactl list` reported, or `None` when it reported none.
+fn recovery_plan(instance: Option<&str>, status: &str, guest_answers: bool) -> CarrierRecovery {
+    if instance.is_none() || guest_answers {
+        return CarrierRecovery::Nothing;
+    }
+    if status == "Running" {
+        CarrierRecovery::Restart
+    } else {
+        CarrierRecovery::Start
+    }
+}
+
 /// How long [`Carrier::pull`] may take.
 ///
 /// Far longer than every other budget here, and it has to be: this is the one command that talks to a
@@ -243,6 +357,40 @@ const SETTLE_POLLS: u32 = 13;
 
 /// The pause between settle polls.
 const SETTLE_INTERVAL: Duration = Duration::from_millis(200);
+
+/// The docker **context** Colima registers for the VM it runs.
+///
+/// It is how the carrier is named without a socket path: `docker --context colima …` resolves the
+/// endpoint from the context, the same value `colima status --json` reports as `docker_socket`, and
+/// it costs no extra spawn at detection time the way reading that JSON would.
+///
+/// Gated with the module that names it: [`colima_carrier`] is the only non-test reader and is
+/// macOS-only, and a Linux or Windows build would carry it as dead code otherwise.
+#[cfg(target_os = "macos")]
+const COLIMA_CONTEXT: &str = "colima";
+
+/// The program that owns the carrier's VM on macOS.
+const COLIMA_PROGRAM: &str = "colima";
+
+/// The program that reports and restarts that VM's instance (Lima is what Colima drives).
+const LIMACTL_PROGRAM: &str = "limactl";
+
+/// How long `colima start` may take before the carrier is reported as unrecoverable.
+///
+/// A minute and a half, matching the ecosystem script's own budget (`NEKOTUI_CTR_START_BUDGET`,
+/// 1200 tenths): a start that has not finished by then has stopped making progress, and the caller
+/// is a user waiting on a keystroke rather than a batch job.
+const CARRIER_START_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long one step that touches the carrier's VM may take ([`CLI_TIMEOUT`] is for the daemon).
+///
+/// Ten seconds, matching the ecosystem script's `NEKOTUI_CTR_DAEMON_BUDGET`. The bound exists
+/// because of one measured shape: when the VM dies while the host agent's port forwarder survives,
+/// the forwarder keeps owning the socket, accepts the connection and holds it open with nothing
+/// behind it, so `docker info` does not fail — it **waits**, measured at over seven minutes. The
+/// same holds for the SSH the guest probe uses. A step that can hang makes the one diagnosis that
+/// needs it into a hang of its own.
+const CARRIER_STEP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How many of the engine's last lines [`engine_last_words`] reports.
 ///
@@ -382,6 +530,19 @@ pub struct Carrier {
     /// name, so a refusal still says `docker` rather than `/usr/local/bin/docker`.
     program: String,
     image: String,
+    /// The docker **context** every subcommand is pinned to, when the carrier is not the CLI's active
+    /// one.
+    ///
+    /// `None` means "whatever the CLI's own environment says", which is right on Linux and Windows
+    /// where the daemon is local and unambiguous. On macOS the carrier that forwards at L3 is Colima
+    /// and the `docker` on `PATH` may be another runtime's shim that has taken the active context
+    /// over, so [`Self::detect`] names `colima` here: the exit then lives on the daemon the product
+    /// can see, regardless of what else was installed next.
+    ///
+    /// A *context* rather than a socket path because the CLI resolves it, so this needs no read of
+    /// `colima status --json` at detection time — and, measured, `--context` wins over a
+    /// `DOCKER_HOST` in the environment, which a bare endpoint would not.
+    context: Option<String>,
     wsl: Option<WslCarrier>,
 }
 
@@ -730,21 +891,50 @@ impl Carrier {
     /// that name through [`RUNTIME_DIRS`] is not a fallback to another runtime — it is the same one,
     /// found without a `PATH` — so the named runtime is searched exactly like the default pair.
     ///
+    /// The environment is read **once**, by [`runtime_from_env`], and the rest is
+    /// [`Self::detect_with`], which takes the value as an argument.
+    ///
     /// # Errors
     ///
     /// [`ErrorCode::UnsupportedEnvironment`] when nothing answers `--version`, with [`GUIDANCE`] in
     /// the detail.
     pub async fn detect(image: impl Into<String>) -> Result<Self, PublicError> {
+        Self::detect_with(image, runtime_from_env()).await
+    }
+
+    /// [`Self::detect`] with the runtime a caller already resolved.
+    ///
+    /// `explicit` is the value of `NEKOTUI_CTR_RUNTIME`, resolved once at the process boundary and
+    /// threaded in here. It is a parameter rather than a second environment read for two reasons:
+    ///
+    /// * **One reader.** The interfaces pass the value their configuration carries and the daemon
+    ///   passes its own, so no two components can read one variable at two instants and disagree
+    ///   about which daemon holds the exits; and
+    /// * **Testability.** A search order that can only be exercised by mutating a process-global is
+    ///   one no test can drive, and this workspace forbids the mutation
+    ///   (`unsafe_code = "forbid"`). A test passes a name that resolves to nothing to see what a
+    ///   machine with no container runtime does — which is the only state in which the layer suite is
+    ///   safe to run against a live daemon.
+    ///
+    /// This is the same shape `neko_runtime::warp`'s `UsqueResolver::resolve_with_env` uses, and for
+    /// the same reason. `None` means "no runtime was named", which is the ordinary case on every
+    /// machine that does not set the variable.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::detect`].
+    pub async fn detect_with(
+        image: impl Into<String>,
+        explicit: Option<String>,
+    ) -> Result<Self, PublicError> {
         let image = image.into();
-        if let Some(explicit) = std::env::var_os("NEKOTUI_CTR_RUNTIME")
-            .map(|value| value.to_string_lossy().into_owned())
-            .filter(|value| !value.trim().is_empty())
-        {
+        if let Some(explicit) = explicit {
             for program in runtime_candidates(&explicit) {
                 let carrier = Self {
                     cli: explicit.clone(),
                     program,
                     image: image.clone(),
+                    context: None,
                     wsl: None,
                 };
                 if carrier.answers().await {
@@ -752,6 +942,27 @@ impl Carrier {
                 }
             }
             return Err(unavailable(&explicit));
+        }
+        // On macOS the carrier that can desynchronise is **Colima**, and it is reached through the
+        // docker context it registers. The `docker` on `PATH` may be another runtime's shim — and
+        // installing one rewrites the CLI's active context — so resolving by CLI name alone makes the
+        // product talk to a daemon that is not the carrier: an exit that is running becomes invisible
+        // (`exit status` lists none while `colima` shows it `Up 41 hours`), the image it is running
+        // from reads as "not built", and a foreign context that is still booting is reported as "the
+        // daemon is not answering" while Colima answers the whole time.
+        //
+        // So on this platform the carrier is named rather than inferred, unless the user said
+        // otherwise: `NEKOTUI_CTR_RUNTIME` still wins above, which is the escape hatch for a machine
+        // that deliberately keeps its exits on a context of its own. The `--context` flag is used
+        // rather than `docker context use`, because the latter would rewrite the user's global
+        // configuration — a side effect of *asking a question* that this must never have.
+        //
+        // `Colima` is preferred even when another daemon would answer, and that is the point: a
+        // daemon that answers is not the same question as a carrier that forwards, and only the
+        // latter can desynchronise anything (`zapret-container-carrier-verdict.md` §3, §8).
+        #[cfg(target_os = "macos")]
+        if let Some(carrier) = colima_carrier(&image).await {
+            return Ok(carrier);
         }
         // On Windows the carrier that can desynchronise is a `dockerd` inside WSL2, and `docker` on
         // `PATH` is Docker Desktop — which cannot. Try the native one first, then fall back to
@@ -762,6 +973,7 @@ impl Carrier {
                 cli: "docker".to_owned(),
                 program: "wsl".to_owned(),
                 image: image.clone(),
+                context: None,
                 wsl: Some(wsl),
             };
             if carrier.answers().await {
@@ -778,6 +990,7 @@ impl Carrier {
                     cli: cli.to_owned(),
                     program,
                     image: image.clone(),
+                    context: None,
                     wsl: None,
                 };
                 if carrier.answers().await {
@@ -815,6 +1028,115 @@ impl Carrier {
         self.output(&["info", "--format", "{{.ServerVersion}}"])
             .await
             .is_ok()
+    }
+
+    /// Whether the daemon answers — or can be made to answer by starting the carrier.
+    ///
+    /// [`Self::daemon_answers`] first, because that is the ordinary case and it must cost exactly one
+    /// `docker info`. Only when that fails, and only on macOS, is the carrier's VM examined and, if
+    /// the machine can be made to serve, started.
+    ///
+    /// # What this is the twin of
+    ///
+    /// `scripts/zapret-ctr.sh::ensure_daemon`, which exists because of one incident: the carrier's VM
+    /// died while the host agent that owned it kept running, so Lima still reported the instance as
+    /// `Running`, the forwarded socket still accepted a connection, and every command printed "the
+    /// daemon is not answering" with the advice `colima start` — advice that could not work, because
+    /// Colima believed the VM was up. The recovery that fixed it is reproduced here for the product,
+    /// along with its three conditions and its bounds. The script remains the ecosystem's copy; this
+    /// is the one an installed product can reach, since it has no `just` and no repository.
+    ///
+    /// # Why the caller decides when this runs
+    ///
+    /// It **starts a virtual machine**, so it is only ever called from a path the user asked for: the
+    /// act of starting an exit ([`Self::run`]'s callers) or of arming the tier. A read — `exit status`,
+    /// the TUI's five-second router probe, `doctor` — must call [`Self::daemon_answers`] instead, or a
+    /// stopped carrier would turn every probe into a minute-long wait ([`CARRIER_START_TIMEOUT`]).
+    ///
+    /// # Errors
+    ///
+    /// None: it answers whether the daemon is reachable, and a machine this cannot repair is the same
+    /// "no" as a daemon that never answered. The refusal is built by the caller, from the same status
+    /// a plain probe would have produced, so a recovery that fails changes nothing a user sees.
+    #[must_use]
+    pub async fn ensure_daemon(&self) -> bool {
+        if self.daemon_answers().await {
+            return true;
+        }
+        if !cfg!(target_os = "macos") {
+            return false;
+        }
+        let Some(colima) = find_program(COLIMA_PROGRAM) else {
+            return false;
+        };
+        let Some(limactl) = find_program(LIMACTL_PROGRAM) else {
+            return false;
+        };
+        let Some(lima_home) = lima_home_dir() else {
+            return false;
+        };
+
+        // `<name> <status>`, first line. Read from local state, but bounded all the same: this is one
+        // `limactl` spawn on a path that already knows the daemon is unhappy, and a `limactl` that
+        // hangs must not become the product's hang.
+        let Some(listed) = run_program(
+            &limactl,
+            &["list", "--format", "{{.Name}} {{.Status}}"],
+            None,
+            CLI_TIMEOUT,
+        )
+        .await
+        else {
+            return false;
+        };
+        let listed = String::from_utf8_lossy(&listed.stdout);
+        let Some((instance, status)) = parse_lima_instance(&listed) else {
+            return false;
+        };
+
+        // The third condition: the guest answers. Against a dead VM the SSH handshake rides the live
+        // forwarder and never completes, which is why this is bounded like every other step here.
+        let guest_answers = run_program(
+            &limactl,
+            &["shell", &instance, "--", "true"],
+            Some(("LIMA_HOME", lima_home.as_os_str())),
+            CARRIER_STEP_TIMEOUT,
+        )
+        .await
+        .is_some_and(|output| output.status.success());
+
+        let plan = recovery_plan(Some(&instance), &status, guest_answers);
+        let (CarrierRecovery::Start | CarrierRecovery::Restart) = plan else {
+            return false;
+        };
+        tracing::info!(
+            target: "runtime",
+            instance = %instance,
+            status = %status,
+            restart = plan == CarrierRecovery::Restart,
+            "the container carrier is silent; starting it (each step is bounded)"
+        );
+        if plan == CarrierRecovery::Restart {
+            // Forced, and its error ignored: on an instance that is already stopped the forced stop
+            // is a no-op, which is what lets one path cover both the corpse and the stopped VM.
+            let _ = run_program(
+                &limactl,
+                &["stop", "-f", &instance],
+                Some(("LIMA_HOME", lima_home.as_os_str())),
+                CARRIER_STEP_TIMEOUT,
+            )
+            .await;
+        }
+        // No flags: the recommended ones (`--vm-type vz`, `--network-address`,
+        // `--network-preferred-route`) are one-time settings the profile already carries, so a plain
+        // start reproduces them rather than overriding them.
+        let started = run_program(&colima, &["start"], None, CARRIER_START_TIMEOUT)
+            .await
+            .is_some_and(|output| output.status.success());
+        if !started {
+            return false;
+        }
+        self.daemon_answers().await
     }
 
     /// Whether the exit image is present locally.
@@ -1130,12 +1452,25 @@ impl Carrier {
     /// For a WSL2 carrier this is the one place the `wsl -d <distro> -u root -- docker …` spelling is
     /// written: `-u root` because the daemon's socket is owned by root inside the distribution and the
     /// product runs as the Windows user, and `-H` only when the daemon is at the socket the ecosystem
-    /// tier started rather than the distribution's own. For every other carrier it is the CLI and the
-    /// arguments unchanged — the CLI being [`Self::program`], which is the bare name on a machine
-    /// whose `PATH` answers it and an absolute path on one whose launcher has no usable `PATH`.
-    fn invocation(&self, args: &[String]) -> (String, Vec<String>) {
+    /// tier started rather than the distribution's own. For a carrier pinned to a docker **context**
+    /// (macOS, [`Self::context`]) it is where `--context <name>` is written. For every other carrier
+    /// it is the CLI and the arguments unchanged — the CLI being [`Self::program`], which is the bare
+    /// name on a machine whose `PATH` answers it and an absolute path on one whose launcher has no
+    /// usable `PATH`.
+    fn invocation(&self, subcommand: &[String]) -> (String, Vec<String>) {
         match &self.wsl {
-            None => (self.program.clone(), args.to_vec()),
+            None => {
+                let mut argv = Vec::with_capacity(subcommand.len() + 2);
+                // The context goes **before** the subcommand, which is where the CLI's own global
+                // flags live — the same place the WSL transport puts `-H`. It is the pinned carrier
+                // and not the active one, which is the whole of `ADR-0150`.
+                if let Some(context) = &self.context {
+                    argv.push("--context".to_owned());
+                    argv.push(context.clone());
+                }
+                argv.extend(subcommand.iter().cloned());
+                (self.program.clone(), argv)
+            }
             Some(wsl) => {
                 let mut argv = vec![
                     "-d".to_owned(),
@@ -1149,7 +1484,7 @@ impl Carrier {
                     argv.push("-H".to_owned());
                     argv.push(host.clone());
                 }
-                argv.extend(args.iter().cloned());
+                argv.extend(subcommand.iter().cloned());
                 ("wsl".to_owned(), argv)
             }
         }
@@ -1343,6 +1678,61 @@ fn unavailable(cli: &str) -> PublicError {
     .detail(GUIDANCE)
 }
 
+/// A runtime name that **resolves to nothing**: the documented way to ask the product to behave as if
+/// the machine had no container runtime.
+///
+/// Set `NEKOTUI_CTR_RUNTIME=nekotui-none` and every carrier detection reports the "no container
+/// runtime" state and prints [`GUIDANCE`] — which is what a diagnostic wants to show without
+/// uninstalling anything, and what a user wants when they are checking which errors come from the
+/// carrier and which do not.
+///
+/// The `neko-control` integration tests set it for the same reason, and it is the reason this is a
+/// named constant rather than a literal: a fixture that drives a real `AppService` reaches the
+/// **live daemon** otherwise — a restore tears down the exits it finds, so a suite run on a
+/// developer's machine would delete the containers that developer is using (`ADR-0150`).
+pub const NO_RUNTIME: &str = "nekotui-none";
+
+/// The container runtime `NEKOTUI_CTR_RUNTIME` names, if it names one.
+///
+/// The **one** place the variable's name is spelled. [`Carrier::detect`] uses it, and the binaries
+/// use it to fill the field their services carry ([`Carrier::detect_with`]), so "which runtime" has
+/// a single reader rather than a reader per component (`ADR-0150`). A value that is empty or only
+/// whitespace is not a name, and is dropped here rather than wherever it would first be spawned.
+#[must_use]
+pub fn runtime_from_env() -> Option<String> {
+    std::env::var_os("NEKOTUI_CTR_RUNTIME")
+        .map(|value| value.to_string_lossy().into_owned())
+        .filter(|value| !value.trim().is_empty())
+}
+
+/// The Colima carrier on macOS, pinned to the context Colima registers, or `None`.
+///
+/// `None` means *Colima is not installed*, which is the only case that sends [`Carrier::detect`] on
+/// to the CLI's own context: a machine whose exits deliberately live on another runtime keeps working
+/// exactly as before, and a machine with Colima does not have to have the right context active.
+///
+/// No daemon is asked about here — installing Colima and starting its VM are different questions, and
+/// the second is [`Carrier::ensure_daemon`]'s, which is bounded and only ever runs from a path the
+/// user asked for. What is asked is whether the CLI exists at all, because without it a context names
+/// nothing.
+#[cfg(target_os = "macos")]
+async fn colima_carrier(image: &str) -> Option<Carrier> {
+    find_program(COLIMA_PROGRAM)?;
+    for program in runtime_candidates("docker") {
+        let carrier = Carrier {
+            cli: "docker".to_owned(),
+            program,
+            image: image.to_owned(),
+            context: Some(COLIMA_CONTEXT.to_owned()),
+            wsl: None,
+        };
+        if carrier.answers().await {
+            return Some(carrier);
+        }
+    }
+    None
+}
+
 /// The WSL2 daemon to use on Windows, from the environment or by discovery.
 ///
 /// The environment is consulted first because the ecosystem tier already knows the answer and sets
@@ -1503,6 +1893,7 @@ impl Carrier {
             // depend on which runtime the test machine happens to have installed.
             program: "docker".to_owned(),
             image: image.to_owned(),
+            context: None,
             wsl: None,
         }
     }
@@ -1626,6 +2017,7 @@ zapret-exit: a child exited; stopping the other
             cli: "docker".to_owned(),
             program: "docker".to_owned(),
             image: "nekotui-zapret-exit:latest".to_owned(),
+            context: None,
             wsl: None,
         };
         let spec = ExitRun {
@@ -1819,6 +2211,7 @@ zapret-exit: a child exited; stopping the other
             cli: "docker".to_owned(),
             program: "docker".to_owned(),
             image: "nekotui-zapret-exit:latest".to_owned(),
+            context: None,
             wsl: None,
         };
         assert_eq!(
@@ -1834,6 +2227,7 @@ zapret-exit: a child exited; stopping the other
             cli: "docker".to_owned(),
             program: "docker".to_owned(),
             image: "nekotui-zapret-exit:latest".to_owned(),
+            context: None,
             wsl: Some(WslCarrier {
                 distro: "Ubuntu".to_owned(),
                 docker_host: Some("unix:///run/nekotui-docker/docker.sock".to_owned()),
@@ -1910,6 +2304,7 @@ zapret-exit: a child exited; stopping the other
             cli: "docker".to_owned(),
             program: "docker".to_owned(),
             image: "adguard/adguardhome:v0.107.79".to_owned(),
+            context: None,
             wsl: None,
         };
         let spec = ContainerRun {
@@ -1965,6 +2360,7 @@ zapret-exit: a child exited; stopping the other
             cli: "docker".to_owned(),
             program: "docker".to_owned(),
             image: "img".to_owned(),
+            context: None,
             wsl: None,
         };
         let spec = ContainerRun {
@@ -2002,6 +2398,126 @@ zapret-exit: a child exited; stopping the other
         assert_eq!(RestartPolicy::No.as_str(), "no");
         assert_eq!(RestartPolicy::UnlessStopped.as_str(), "unless-stopped");
     }
+
+    /// Every subcommand of a pinned carrier names the daemon it means, and a carrier that was not
+    /// pinned names none.
+    ///
+    /// This is the whole of the fix for the reported defect: with the `docker` on `PATH` belonging to
+    /// one runtime and the exits living on another, a carrier that does not name a context answers
+    /// from the wrong daemon — the exit list reads empty, the image reads unbuilt, and both are
+    /// there (`zapret-container-carrier-verdict.md` §8: on macOS the carrier is Colima). The pin is
+    /// written where the CLI's own global flags live, before the subcommand, beside the WSL `-H`.
+    #[test]
+    fn a_pinned_context_is_written_before_the_subcommand_and_an_unpinned_one_is_not() {
+        let pinned = Carrier {
+            cli: "docker".to_owned(),
+            program: "docker".to_owned(),
+            image: "nekotui-zapret-exit:latest".to_owned(),
+            context: Some("colima".to_owned()),
+            wsl: None,
+        };
+        assert_eq!(
+            pinned.invocation(&["ps".to_owned(), "-a".to_owned()]),
+            (
+                "docker".to_owned(),
+                vec![
+                    "--context".to_owned(),
+                    "colima".to_owned(),
+                    "ps".to_owned(),
+                    "-a".to_owned(),
+                ],
+            )
+        );
+        // `--version` is one of the subcommands detection itself runs, and it is measured to accept
+        // the flag — a pin that broke detection would take the carrier away rather than name it.
+        assert_eq!(
+            pinned.invocation(&["--version".to_owned()]).1,
+            vec![
+                "--context".to_owned(),
+                "colima".to_owned(),
+                "--version".to_owned()
+            ]
+        );
+
+        let ambient = Carrier {
+            context: None,
+            ..pinned
+        };
+        assert_eq!(
+            ambient.invocation(&["ps".to_owned()]),
+            ("docker".to_owned(), vec!["ps".to_owned()])
+        );
+    }
+
+    /// The recovery believes the guest's silence and not the state file, and it does nothing when it
+    /// could not help — the negative controls that make it a diagnosis rather than a restart button.
+    ///
+    /// The corpse is the shape it exists for: Lima reports `Running` while the guest answers nothing,
+    /// so a plain `colima start` refuses and the instance has to be killed with `-f` first. A guest
+    /// that *does* answer means the daemon's silence has another cause, and a start would be this
+    /// product restarting a healthy machine.
+    #[test]
+    fn the_recovery_starts_a_stopped_vm_and_restarts_a_corpse_but_touches_nothing_else() {
+        assert_eq!(
+            recovery_plan(Some("colima"), "Running", true),
+            CarrierRecovery::Nothing,
+            "a guest that answers means the fault is elsewhere"
+        );
+        assert_eq!(
+            recovery_plan(Some("colima"), "Stopped", true),
+            CarrierRecovery::Nothing
+        );
+        assert_eq!(
+            recovery_plan(None, "", false),
+            CarrierRecovery::Nothing,
+            "no instance is nothing to recover"
+        );
+        assert_eq!(
+            recovery_plan(None, "Running", false),
+            CarrierRecovery::Nothing,
+            "a status without a name is not an instance"
+        );
+        assert_eq!(
+            recovery_plan(Some("colima"), "Running", false),
+            CarrierRecovery::Restart,
+            "Running while the guest is silent is the corpse: stop -f, then start"
+        );
+        assert_eq!(
+            recovery_plan(Some("colima"), "Stopped", false),
+            CarrierRecovery::Start
+        );
+        assert_eq!(
+            recovery_plan(Some("colima"), "", false),
+            CarrierRecovery::Start
+        );
+    }
+
+    /// `limactl list`'s first line names the instance, and a list that failed is not an instance
+    /// called `List`.
+    ///
+    /// The split is on the **first** space: an instance name is a file name and cannot hold one,
+    /// while a status is one word today and need not stay one. A malformed line produces `None`
+    /// rather than a half-answer, which is what keeps "no instance" from being read as a name.
+    #[test]
+    fn a_lima_instance_is_read_from_the_first_listed_line() {
+        assert_eq!(
+            parse_lima_instance("colima Running\n"),
+            Some(("colima".to_owned(), "Running".to_owned()))
+        );
+        assert_eq!(
+            parse_lima_instance("default Stopped\nsecond Running\n"),
+            Some(("default".to_owned(), "Stopped".to_owned())),
+            "the list is read from the top"
+        );
+        assert_eq!(
+            parse_lima_instance("colima Some Future Word"),
+            Some(("colima".to_owned(), "Some Future Word".to_owned()))
+        );
+        assert_eq!(parse_lima_instance(""), None);
+        assert_eq!(parse_lima_instance("\n"), None);
+        assert_eq!(parse_lima_instance("colima"), None);
+        assert_eq!(parse_lima_instance(" Working"), None);
+    }
 }
 
 /// Resolution of the runtime CLI — the whole of "a daemon can serve an exit on a machine whose
@@ -2018,12 +2534,20 @@ mod runtime_resolution_tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir() -> PathBuf {
+        // The clock alone is not enough: `as_nanos` on macOS has microsecond resolution, so two calls
+        // in the same microsecond — two tests in parallel, or `first`/`second` in one test — collide
+        // and one test's `remove_dir_all` then pulls the directory out from under the other. A
+        // process-local counter makes the name unique by construction.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("nekotui-carrier-{}-{stamp}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "nekotui-carrier-{}-{stamp}-{seq}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir
     }
@@ -2100,5 +2624,49 @@ mod runtime_resolution_tests {
                 );
             }
         }
+    }
+
+    /// A program is *found* only when the file could be executed, and the first directory wins.
+    ///
+    /// [`find_program`] answers "is Colima here at all", which a candidate list cannot: the list
+    /// always holds the bare name, so it is non-empty on every machine. The mode bits are the other
+    /// half — a `colima` unpacked from a tarball without `+x` exists and is not a carrier this can
+    /// start, and treating it as one would have recovery spawn a program that cannot run.
+    #[test]
+    fn a_program_is_found_only_where_it_could_be_executed() {
+        let first = temp_dir();
+        let second = temp_dir();
+        let dirs = vec![first.clone(), second.clone()];
+
+        // Nothing anywhere.
+        assert_eq!(find_in(&dirs, "colima"), None);
+
+        // A file that exists without the execute bit is not found, even in the first directory.
+        let plain = first.join("colima");
+        std::fs::write(&plain, b"#!/bin/sh\n").expect("write");
+        assert_eq!(find_in(&dirs, "colima"), None);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let chmod = |path: &Path| {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+                    .expect("chmod");
+            };
+
+            // An executable in the *second* directory is found when the first has none.
+            let later = second.join("colima");
+            std::fs::write(&later, b"#!/bin/sh\n").expect("write");
+            chmod(&later);
+            assert_eq!(find_in(&dirs, "colima"), Some(later));
+
+            // And the first directory wins once it holds one too: the order is the contract, `PATH`
+            // first, so a machine with two runtimes gets the one its shell would run.
+            chmod(&plain);
+            assert_eq!(find_in(&dirs, "colima"), Some(plain));
+        }
+
+        let _ = std::fs::remove_dir_all(first);
+        let _ = std::fs::remove_dir_all(second);
     }
 }

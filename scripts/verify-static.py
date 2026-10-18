@@ -3524,6 +3524,90 @@ def check_layer_transaction_invariants() -> None:
     )
 
 
+def check_carrier_invariants() -> None:
+    """The container carrier's load-bearing properties (iteration 55, `ADR-0150`).
+
+    The product now **names** the carrier it talks to and may **start** it, so four things have to
+    stay true as text. None of them is visible to the compiler, and each of them is a defect that was
+    actually shipped or nearly shipped:
+
+    * the product never rewrites the user's global docker configuration (`docker context use`), which
+      would be a side effect of *asking a question*;
+    * the runtime name has one reader, so the interface and the daemon cannot read one variable at
+      two instants and disagree about which daemon holds the exits;
+    * the wake is reached only from the modules the user drives — never from the layer restore, which
+      would stall a transaction on a `colima start`;
+    * every fixture that builds an `AppServiceConfig` pins its runtime, which is the fix for a real
+      incident: the layer fixture's restore reached the developer's **live** daemon and deleted the
+      exit they were using, because the ambient context happened to have nothing in it.
+
+    The unit tests in `carrier.rs` and `zapret.rs` are the real evidence for the behaviour; these are
+    the shapes that a refactor could quietly break.
+    """
+    carrier = "crates/neko-runtime/src/zapret/carrier.rs"
+    rust = sorted((ROOT / "crates").rglob("*.rs")) + sorted((ROOT / "bins").rglob("*.rs"))
+    sources = {p.relative_to(ROOT).as_posix(): p.read_text(encoding="utf-8") for p in rust}
+
+    # `--context` is the pin; `context` as a subcommand is `docker context use`. The token is quoted
+    # exactly, so a doc comment that *names* the command is not an offender.
+    offenders = [rel for rel, text in sources.items() if '"context"' in text]
+    require(
+        "carrier: the product never runs `docker context` (ADR-0150)",
+        not offenders,
+        f"the subcommand token is spelled in {offenders}",
+    )
+
+    pins = [rel for rel, text in sources.items() if '"--context"' in text]
+    require(
+        "carrier: the context is pinned in exactly one place",
+        pins == [carrier],
+        f"`--context` is spelled in {pins}",
+    )
+
+    readers = [rel for rel, text in sources.items() if '"NEKOTUI_CTR_RUNTIME"' in text]
+    require(
+        "carrier: NEKOTUI_CTR_RUNTIME is read in exactly one place",
+        readers == [carrier],
+        f"the variable is read in {readers}",
+    )
+
+    callers = sorted(
+        rel
+        for rel, text in sources.items()
+        if re.search(r"\bensure_(daemon|carrier)\b", text) is not None
+    )
+    require(
+        "carrier: the wake is reached only from `exit_up_with` and `zapret_arm` (ADR-0150)",
+        callers
+        == [
+            "crates/neko-control/src/app.rs",
+            "crates/neko-control/src/zapret.rs",
+            carrier,
+        ],
+        f"the wake is named in {callers}",
+    )
+
+    # The bound is what keeps a hanging carrier start from becoming a keystroke-independent wait, so
+    # the `start` argv and its timeout have to be one line.
+    starts = [line.strip() for line in sources[carrier].splitlines() if '["start"]' in line]
+    require(
+        "carrier: `colima start` is bounded by CARRIER_START_TIMEOUT",
+        len(starts) == 1 and "CARRIER_START_TIMEOUT" in starts[0],
+        f"the start invocation is {starts}",
+    )
+
+    unpinned = [
+        rel
+        for rel, text in sources.items()
+        if "AppServiceConfig {" in text and "zapret_runtime" not in text
+    ]
+    require(
+        "carrier: every AppServiceConfig pins its runtime (ADR-0150)",
+        not unpinned,
+        f"a fixture here would reach the developer's live daemon: {unpinned}",
+    )
+
+
 def main() -> int:
     print(f"nekotui-rs bootstrap static verifier: {ROOT}")
     check_toml()
@@ -3536,6 +3620,7 @@ def main() -> int:
     check_lan_share_invariants()
     check_resync_invariants()
     check_layer_transaction_invariants()
+    check_carrier_invariants()
     check_dns_subsystem()
     check_rust_delimiters()
     check_sqlite_100k()

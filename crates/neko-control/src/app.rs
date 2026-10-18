@@ -194,6 +194,15 @@ pub struct AppServiceConfig {
     pub paths: AppPaths,
     pub app_config: AppConfig,
     pub recover_runtime: bool,
+    /// The container runtime the exit tier must use, exactly as `NEKOTUI_CTR_RUNTIME` names it, or
+    /// `None` to detect one.
+    ///
+    /// Resolved **once** at the binary's edge and carried here so that the interface, the daemon and
+    /// the CLI — three processes built from this one struct — cannot read a single environment
+    /// variable at three instants and disagree about which daemon holds the exits; and so a test can
+    /// name a runtime that resolves to nothing and see the machine a runtime-free user has, rather
+    /// than reaching the developer's live daemon (`ADR-0150`, `Carrier::detect_with`).
+    pub zapret_runtime: Option<String>,
     /// How `usque` is found (handbook §13.2).
     ///
     /// Passed in rather than built here for the same reason `RuntimeManager::spawn` takes
@@ -5834,6 +5843,7 @@ impl AppService {
             self.inner.db.clone(),
             self.inner.runtime.clone(),
             self.inner.cfg.app_config.socks_port,
+            self.inner.cfg.zapret_runtime.clone(),
         )
     }
 
@@ -5888,7 +5898,13 @@ impl AppService {
     /// serve, carrying [`ZapretExitStatus::advice`] as the message.
     pub async fn zapret_arm(&self) -> Result<ZapretArmOutcome, PublicError> {
         self.ensure_runtime_free()?;
-        self.zapret_service()?.arm().await
+        let service = self.zapret_service()?;
+        // The user asked for the tier, and a stopped carrier is a state the product can repair
+        // itself (`ADR-0150`): bring it up before the gate reads it, so `z` does not refuse with
+        // advice the user cannot run. Best effort — a machine that cannot be repaired reaches the
+        // same refusal it always did, from the readiness report below.
+        service.ensure_carrier().await;
+        service.arm().await
     }
 
     /// [`Self::zapret_enable`] with the exit published on `port` rather than on the first free one.

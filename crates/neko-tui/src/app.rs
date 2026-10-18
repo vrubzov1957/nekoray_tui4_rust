@@ -7997,6 +7997,9 @@ mod raw_tier_tests {
                         release_mode: false,
                     },
                     recover_runtime: false,
+                    // No container runtime: the fixture must not reach the developer's live daemon
+                    // (`ADR-0150`). See `neko_runtime::zapret::NO_RUNTIME`.
+                    zapret_runtime: Some(neko_runtime::zapret::NO_RUNTIME.to_owned()),
                 },
                 self.db.clone(),
                 runtime,

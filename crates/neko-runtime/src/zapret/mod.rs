@@ -96,8 +96,8 @@ pub use capture::{
 };
 pub use carrier::{
     Carrier, ContainerRun, ContainerState, ExitLog, ExitRun, ExitStarted,
-    GUIDANCE as CARRIER_GUIDANCE, LIST_FILTER as CARRIER_FILTER, Mount, PortProtocol, PortPublish,
-    RestartPolicy, bundle_dir as exit_bundle_dir,
+    GUIDANCE as CARRIER_GUIDANCE, LIST_FILTER as CARRIER_FILTER, Mount, NO_RUNTIME, PortProtocol,
+    PortPublish, RestartPolicy, bundle_dir as exit_bundle_dir, runtime_from_env,
 };
 pub use compiler::{
     CompileError, CompileTarget, CompiledArgv, CompiledToml, CompiledZapretConfig,

@@ -77,6 +77,7 @@ impl TempRoot {
             self.paths.clone(),
             db,
             neko_domain::ports::DEFAULT_BASE_PORT,
+            Some(neko_runtime::zapret::NO_RUNTIME.to_owned()),
         )
         .expect("build the zapret service")
     }
@@ -451,6 +452,7 @@ async fn a_group_of_another_kind_is_refused() {
         temp.paths.clone(),
         db,
         neko_domain::ports::DEFAULT_BASE_PORT,
+        Some(neko_runtime::zapret::NO_RUNTIME.to_owned()),
     )
     .expect("build the service");
 

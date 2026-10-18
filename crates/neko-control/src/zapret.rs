@@ -630,6 +630,18 @@ pub struct ZapretService {
     /// variable that happen to be called at different times is the drift `neko_domain::ports` exists
     /// to remove.
     base_port: u16,
+    /// The container runtime the exits must use, exactly as `NEKOTUI_CTR_RUNTIME` names it, when the
+    /// process was started with one.
+    ///
+    /// Resolved **once**, at the binary's edge ([`neko_runtime::zapret::runtime_from_env`]), and
+    /// carried here rather than read from the environment at each detection: the interface and the
+    /// daemon are separate processes, and one variable read at two instants is how they would come to
+    /// disagree about which daemon holds the exits (`ADR-0150`). It is also the seam that lets a test
+    /// name a runtime which resolves to nothing, so the suite sees the machine a runtime-free user
+    /// has instead of reaching the live daemon.
+    ///
+    /// `None` means "detect it", which is what a hand-built service and every test want.
+    carrier_runtime: Option<String>,
     tester: ZapretTester<HttpsProbe>,
 }
 
@@ -654,12 +666,14 @@ impl ZapretService {
         db: DbHandle,
         runtime: RuntimeHandle,
         base_port: u16,
+        carrier_runtime: Option<String>,
     ) -> Result<Self, PublicError> {
         Ok(Self {
             paths,
             db,
             runtime: Some(runtime),
             base_port,
+            carrier_runtime,
             tester: ZapretTester::new(HttpsProbe::new()?, ZapretTestConfig::default()),
         })
     }
@@ -669,12 +683,18 @@ impl ZapretService {
     /// # Errors
     ///
     /// As [`Self::new`].
-    pub fn read_only(paths: AppPaths, db: DbHandle, base_port: u16) -> Result<Self, PublicError> {
+    pub fn read_only(
+        paths: AppPaths,
+        db: DbHandle,
+        base_port: u16,
+        carrier_runtime: Option<String>,
+    ) -> Result<Self, PublicError> {
         Ok(Self {
             paths,
             db,
             runtime: None,
             base_port,
+            carrier_runtime,
             tester: ZapretTester::new(HttpsProbe::new()?, ZapretTestConfig::default()),
         })
     }
@@ -1311,6 +1331,31 @@ impl ZapretService {
         let snapshot = armed_snapshot(&previous, now_ms());
         self.db.zapret_save_engine_state(snapshot.clone()).await?;
         Ok(ZapretArmOutcome { snapshot, status })
+    }
+
+    /// Bring the container carrier up if it is down, best effort, and say whether it is up.
+    ///
+    /// # Why this is separate from [`Self::arm`], and who calls it
+    ///
+    /// Arming starts nothing (`ADR-0044`): it is the gate that says the tier *may* steer, and
+    /// `ZapretEngineStatus::Armed` is exactly "on with nothing steering". So the gate itself must not
+    /// start a virtual machine either — a restore that re-arms a saved tier
+    /// (`layer.rs`'s `T10`) would otherwise stall its transaction for as long as a `colima start`
+    /// takes, on a machine whose exits, when the plan has any, already paid that once.
+    ///
+    /// The **user's** arm is a different thing: it is the keystroke that makes the strategies
+    /// reachable, and a carrier that is merely stopped is a state the product can repair
+    /// (`ADR-0150`). So [`neko_control::AppService::zapret_arm`] — the interface's path — calls this
+    /// first, and the layer's restore path does not.
+    ///
+    /// A machine with no carrier at all is **not** an error here: that state has its own answer
+    /// (install one), and it is [`Self::arm`] and [`Self::exit_status`] that report it.
+    pub async fn ensure_carrier(&self) -> bool {
+        let config = ZapretExitConfig::from_env();
+        match Carrier::detect_with(&config.image, self.carrier_runtime.clone()).await {
+            Ok(carrier) => carrier.ensure_daemon().await,
+            Err(_) => false,
+        }
     }
 
     /// The main path: start (or re-point) the exit that runs `selector`'s strategy, and record it.
@@ -2271,7 +2316,11 @@ impl ZapretExitStatus {
                     .to_owned()
             }
             (Some(runtime), false, _) => format!(
-                "the {runtime} daemon is not answering — start it, then `just zapret-ctr-setup`"
+                // The platform's own word for the carrier, and the same parenthetical the DNS
+                // subsystem uses: a stopped daemon is fixed by starting the runtime, not by a
+                // maintainer's build recipe — and the product has just tried to start it itself
+                // (ADR-0150). Kept inside the footer's one clipped row.
+                "the {runtime} daemon is not answering — start it (macOS: `colima start`), retry"
             ),
             (Some(_), true, false) => format!(
                 "the exit image {} is not built — `just zapret-ctr-setup`",
@@ -2453,7 +2502,7 @@ impl ZapretService {
         share_lan: bool,
     ) -> Result<ZapretExit, PublicError> {
         let config = ZapretExitConfig::from_env();
-        let carrier = Carrier::detect(&config.image).await?;
+        let carrier = Carrier::detect_with(&config.image, self.carrier_runtime.clone()).await?;
         let strategy = self.resolve(selector).await?;
         let running = carrier.list().await.unwrap_or_default();
         // Only a **channel** counts, and the role is what says so: a probe exit left over from a
@@ -2503,15 +2552,21 @@ impl ZapretService {
         role: exit::ZapretExitRole,
     ) -> Result<ZapretExit, PublicError> {
         let config = ZapretExitConfig::from_env();
-        let carrier = Carrier::detect(&config.image).await?;
-        if !carrier.daemon_answers().await {
+        let carrier = Carrier::detect_with(&config.image, self.carrier_runtime.clone()).await?;
+        // The carrier is **brought up** rather than only asked about: a stopped Colima is a state this
+        // product can repair itself (ADR-0150), and refusing there is what left the reported user
+        // with a dead control and advice they could not run. `ensure_daemon` is one `docker info` in
+        // the ordinary case and bounded at every step in the other, and it is only here — on the path
+        // that starts an exit — and never on a read.
+        if !carrier.ensure_daemon().await {
             return Err(PublicError::new(
                 ErrorCode::ExternalProcessFailed,
                 format!("the {} daemon is not answering", carrier.cli()),
             )
             .detail(
-                "the container runtime is installed but its daemon is stopped; start it and try \
-                 again, or run 'just zapret-ctr-doctor' to see what this machine can do",
+                "the container runtime is installed but its daemon is stopped, and this product \
+                 could not start it; start it and try again, then run 'nekotui doctor' to see which \
+                 carrier this machine has",
             ));
         }
         if !carrier.image_present().await {
@@ -2651,7 +2706,7 @@ impl ZapretService {
     /// [`ErrorCode::ExternalProcessFailed`] when the daemon refuses a removal.
     pub async fn exit_down(&self, target: &ZapretExitTarget) -> Result<Vec<String>, PublicError> {
         let config = ZapretExitConfig::from_env();
-        let carrier = Carrier::detect(&config.image).await?;
+        let carrier = Carrier::detect_with(&config.image, self.carrier_runtime.clone()).await?;
         let records = carrier.list().await?;
         let selected = records.iter().filter(|record| exit_matches(record, target));
         let mut removed = Vec::new();
@@ -2686,7 +2741,8 @@ impl ZapretService {
     /// [`ZapretExitStatus::guidance`] is the answer to it.
     pub async fn exit_status(&self) -> Result<ZapretExitStatus, PublicError> {
         let config = ZapretExitConfig::from_env();
-        let Ok(carrier) = Carrier::detect(&config.image).await else {
+        let Ok(carrier) = Carrier::detect_with(&config.image, self.carrier_runtime.clone()).await
+        else {
             return Ok(ZapretExitStatus {
                 runtime: None,
                 daemon: false,
@@ -3383,6 +3439,11 @@ mod tests {
 
         let stopped = status(Some("docker"), false, false);
         assert!(stopped.advice().contains("docker daemon is not answering"));
+        // …and it names a fix the user of an installed product can actually run. A stopped daemon is
+        // one carrier command away (`colima start` on the platform that has a carrier to start,
+        // ADR-0150), while the ecosystem's `just` recipe needs a repository the user does not have.
+        assert!(stopped.advice().contains("colima start"));
+        assert!(!stopped.advice().contains("just "));
 
         let unbuilt = status(Some("docker"), true, false);
         assert!(unbuilt.advice().contains("is not built"));

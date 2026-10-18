@@ -175,6 +175,7 @@ async fn run(addr: SocketAddr) -> Result<()> {
                 release_mode: false,
             },
             recover_runtime: true,
+            zapret_runtime: neko_runtime::zapret::runtime_from_env(),
         },
         db,
         runtime,
