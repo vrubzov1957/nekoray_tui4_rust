@@ -815,6 +815,8 @@ fn build_wg_registration(
             peer_public_key,
             mtu: 1280,
             reserved,
+            pre_shared_key: None,
+            keepalive: None,
             device_id: device.id.clone(),
             access_token: SecretString::new(device.token.clone()),
             endpoint_ports: ports,

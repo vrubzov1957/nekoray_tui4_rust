@@ -145,8 +145,86 @@ pub fn canonical_uri(spec: &ServerSpec, name: &str) -> Option<String> {
                 fragment
             ))
         }
-        // A WARP node has no share-link form, and `None` is the honest answer rather than a
-        // composed one: the Cloudflare endpoint in the `address` column means nothing without the
+        ServerSpec::Naive(v) => {
+            let scheme = if v.quic { "naive+quic" } else { "naive+https" };
+            let auth = match (&v.username, &v.password) {
+                (Some(username), Some(password)) => format!(
+                    "{}:{}@",
+                    utf8_percent_encode(username.expose(), NON_ALPHANUMERIC),
+                    utf8_percent_encode(password.expose(), NON_ALPHANUMERIC)
+                ),
+                _ => String::new(),
+            };
+            let mut q = Vec::new();
+            push_tls(&mut q, &v.tls);
+            Some(format!(
+                "{scheme}://{auth}{}:{}{}#{}",
+                host_for_uri(&v.endpoint.host),
+                v.endpoint.port,
+                query(q),
+                fragment
+            ))
+        }
+        ServerSpec::AnyTls(v) => {
+            let mut q = Vec::new();
+            push_tls(&mut q, &v.tls);
+            Some(format!(
+                "anytls://{}@{}:{}{}#{}",
+                utf8_percent_encode(v.password.expose(), NON_ALPHANUMERIC),
+                host_for_uri(&v.endpoint.host),
+                v.endpoint.port,
+                query(q),
+                fragment
+            ))
+        }
+        // An imported `wireguard://` node has no device id and no Amnezia decoy, so it is exactly
+        // the shape a share link can carry. A generated WARP node has a device id and usually a
+        // measured decoy; those are deliberately not representable, because the link would either
+        // lose the device identity or the masking recipe. `None` is the honest answer there.
+        ServerSpec::Wgx(v) if v.account.device_id.is_empty() && v.decoy.is_effectively_empty() => {
+            let mut addresses = Vec::new();
+            if !v.account.address_v4.is_empty() {
+                addresses.push(format!("{}/32", v.account.address_v4));
+            }
+            if !v.account.address_v6.is_empty() {
+                addresses.push(format!("{}/128", v.account.address_v6));
+            }
+            let mut q = vec![
+                ("address", addresses.join(",")),
+                ("publickey", v.account.peer_public_key.clone()),
+                ("mtu", v.account.mtu.to_string()),
+            ];
+            if let Some(key) = &v.account.pre_shared_key
+                && !key.expose().is_empty()
+            {
+                q.push(("presharedkey", key.expose().to_owned()));
+            }
+            if let Some(keepalive) = v.account.keepalive {
+                q.push(("keepalive", keepalive.to_string()));
+            }
+            if let Some(reserved) = &v.account.reserved
+                && !reserved.is_empty()
+            {
+                q.push((
+                    "reserved",
+                    reserved
+                        .iter()
+                        .map(u8::to_string)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ));
+            }
+            Some(format!(
+                "wireguard://{}@{}:{}{}#{}",
+                utf8_percent_encode(v.account.private_key.expose(), NON_ALPHANUMERIC),
+                host_for_uri(&v.tunnel.host),
+                v.tunnel.port,
+                query(q),
+                fragment
+            ))
+        }
+        // A generated WARP node has no share-link form, and `None` is the honest answer rather than
+        // a composed one: the Cloudflare endpoint in the `address` column means nothing without the
         // profile's key, and the key is deliberately not in the spec (§22.11). `y`/`Y` therefore
         // copy nothing for such a row, which is exactly what `ADR-0037` requires — a capability is
         // not drawn when it is not there (`ADR-0113`).

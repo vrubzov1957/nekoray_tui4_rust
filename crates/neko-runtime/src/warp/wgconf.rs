@@ -259,6 +259,13 @@ pub fn parse(text: &str) -> Result<WgImport, PublicError> {
             peer_public_key: peer_public_key.trim().to_owned(),
             mtu,
             reserved: parse_reserved(&fields),
+            pre_shared_key: fields
+                .get("PresharedKey")
+                .map(|value| SecretString::new(value.trim()))
+                .filter(|value| !value.expose().is_empty()),
+            keepalive: fields
+                .get("PersistentKeepalive")
+                .and_then(|value| value.trim().parse::<u16>().ok()),
             device_id: String::new(),
             access_token: SecretString::new(""),
             endpoint_ports: Vec::new(),

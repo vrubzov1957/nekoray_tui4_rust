@@ -1223,6 +1223,8 @@ mod tests {
                 peer_public_key: WARP_PEER_PUBLIC_KEY.to_owned(),
                 mtu: 1280,
                 reserved: None,
+                pre_shared_key: None,
+                keepalive: None,
                 device_id: String::new(),
                 access_token: secret(""),
                 endpoint_ports: vec![2408],

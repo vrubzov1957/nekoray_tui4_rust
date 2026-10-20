@@ -183,13 +183,38 @@ fn append_protocol_fields(rows: &mut Vec<(&'static str, String)>, spec: &ServerS
                 },
             ));
         }
-        // A `WGx`/`Mu` node is self-contained (`ADR-0117`): the details show the tunnel (what the
-        // node is about — the same value the `address` column and the summary carry) and the device
-        // it dials as. The sidecar's dial address is a start-time decision and is deliberately not
-        // a field here.
+        ServerSpec::Naive(value) => {
+            rows.push((
+                "Network",
+                (if value.quic {
+                    "HTTP/3 QUIC"
+                } else {
+                    "HTTP/2 TCP"
+                })
+                .to_owned(),
+            ));
+            rows.push(("Security", tls_label(&value.tls)));
+            append_tls(rows, &value.tls);
+            rows.push((
+                "Authentication",
+                if value.username.is_some() && value.password.is_some() {
+                    "configured".to_owned()
+                } else {
+                    "none".to_owned()
+                },
+            ));
+        }
+        ServerSpec::AnyTls(value) => {
+            rows.push(("Network", "TCP/UDP (multiplexed)".to_owned()));
+            rows.push(("Security", tls_label(&value.tls)));
+            append_tls(rows, &value.tls);
+            rows.push(("Authentication", "configured".to_owned()));
+        }
         // A `WGx`/`Mu` node is self-contained (`ADR-0117`): everything below is public to the row
-        // that owns it — the **secrets** (`private_key`, `access_token`) are deliberately absent, as
-        // on every other protocol. The extra rows are WARP-only and change no other arm.
+        // that owns it — the **secrets** (`private_key`, `access_token`, `pre_shared_key`) are
+        // deliberately absent, as on every other protocol. A `WGx` row can now also be an imported
+        // plain WireGuard link, so the rows below describe the tunnel and only the WARP-specific
+        // ones are conditional.
         ServerSpec::Wgx(node) => {
             rows.push(("Network", "WireGuard/UDP".to_owned()));
             append_warp_tunnel(rows, &node.tunnel, &node.account.device_id);
@@ -214,10 +239,26 @@ fn append_protocol_fields(rows: &mut Vec<(&'static str, String)>, spec: &ServerS
                 ),
             ));
             rows.push(("Peer", short_key(&node.account.peer_public_key)));
+            if node
+                .account
+                .pre_shared_key
+                .as_ref()
+                .is_some_and(|key| !key.expose().is_empty())
+            {
+                rows.push(("Pre-shared key", "configured".to_owned()));
+            }
+            if let Some(keepalive) = node.account.keepalive {
+                rows.push(("Keepalive", format!("{keepalive}s")));
+            }
             append_decoy(rows, &node.decoy);
             if !node.account.endpoint_ports.is_empty() {
                 rows.push((
-                    "Advertised ports",
+                    if node.account.device_id.is_empty() {
+                        // A plain `wireguard://` link names one port, not a registration's pool.
+                        "Endpoint ports"
+                    } else {
+                        "Advertised ports"
+                    },
                     node.account
                         .endpoint_ports
                         .iter()
@@ -528,6 +569,8 @@ mod tests {
                     peer_public_key: "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=".into(),
                     mtu: 1280,
                     reserved: Some(vec![1, 2, 3]),
+                    pre_shared_key: None,
+                    keepalive: None,
                     device_id: "8f3d0b12-0000-4000-8000-000000000001".into(),
                     access_token: neko_domain::SecretString::new("SUPER-SECRET-TOKEN"),
                     endpoint_ports: vec![2408, 500],

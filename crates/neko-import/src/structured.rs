@@ -1,16 +1,34 @@
 use crate::{
     normalize::finish_draft,
-    protocols::uri::{ParsedDraft, parse_tls_fields, transport_from_parts},
+    protocols::uri::{
+        ParsedDraft, parse_tls_fields, transport_from_parts, unsupported_protocol_message,
+        unsupported_wireguard_message, wireguard_addresses,
+    },
 };
 use base64::{Engine as _, engine::general_purpose};
 use flate2::read::ZlibDecoder;
 use neko_domain::{
-    Endpoint, Hysteria2Spec, ImportWarning, RealityOptions, SecretString, ServerSpec,
-    ShadowsocksSpec, SocksSpec, SocksVersion, SourceMeta, TlsMode, TlsOptions, TrojanSpec,
-    TuicSpec, VlessSpec, VmessSpec,
+    DEFAULT_WG_MTU, Endpoint, Hysteria2Spec, ImportWarning, NaiveSpec, RealityOptions,
+    SecretString, ServerSpec, ShadowsocksSpec, SocksSpec, SocksVersion, SourceMeta, TlsMode,
+    TlsOptions, TrojanSpec, TuicSpec, VlessSpec, VmessSpec, WarpDecoy, WgAccount, WgWarpSpec,
 };
 use serde_json::Value;
 use std::io::Read;
+
+/// The display name of a protocol the pinned runtimes do not implement.
+///
+/// The JSON `type` is lowercase, but the refusal is read by a person: `mieru` is a field value,
+/// `Mieru` is the protocol.
+fn unsupported_kind(kind: &str) -> String {
+    match kind {
+        "mieru" => unsupported_protocol_message("Mieru", "mieru"),
+        "juicity" => unsupported_protocol_message("Juicity", "juicity"),
+        "ssr" | "shadowsocksr" => unsupported_protocol_message("ShadowsocksR", "ssr"),
+        "tg" => unsupported_protocol_message("Telegram MTProto", "tg"),
+        "wireguard" => unsupported_wireguard_message(),
+        other => unsupported_protocol_message(other, other),
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum StructuredItem {
@@ -30,6 +48,12 @@ pub fn parse_legacy_neko_server(item: &Value, source: &SourceMeta) -> Result<Par
         .to_ascii_lowercase();
     if kind.is_empty() {
         return Err("legacy NekoTUI JSON server type is missing".into());
+    }
+    if matches!(
+        kind.as_str(),
+        "mieru" | "juicity" | "ssr" | "shadowsocksr" | "tg" | "wireguard"
+    ) {
+        return Err(unsupported_kind(&kind));
     }
     let host = str_field(item, &["address", "server", "host"])
         .ok_or("legacy NekoTUI JSON server address is missing")?;
@@ -199,6 +223,22 @@ pub fn parse_legacy_neko_server(item: &Value, source: &SourceMeta) -> Result<Par
             password: str_field(item, &["password", "pass"]).map(SecretString::new),
             source: source.clone(),
         }),
+        "naive" => ServerSpec::Naive(NaiveSpec {
+            endpoint,
+            username: str_field(item, &["username", "user"]).map(SecretString::new),
+            password: str_field(item, &["password", "pass"]).map(SecretString::new),
+            quic: bool_field(item, &["quic"]).unwrap_or(false),
+            tls: ensure_tls(tls),
+            source: source.clone(),
+        }),
+        "anytls" => ServerSpec::AnyTls(neko_domain::AnyTlsSpec {
+            endpoint,
+            password: SecretString::new(
+                str_field(item, &["password", "pass"]).ok_or("AnyTLS password is missing")?,
+            ),
+            tls: ensure_tls(tls),
+            source: source.clone(),
+        }),
         other => return Err(format!("unsupported legacy NekoTUI server type: {other}")),
     };
     let (draft, mut warnings) = finish_draft(&name, spec)?;
@@ -216,22 +256,33 @@ pub fn parse_legacy_neko_server(item: &Value, source: &SourceMeta) -> Result<Par
 
 #[must_use]
 pub fn parse_singbox(value: &Value, source: &SourceMeta) -> Option<Vec<StructuredItem>> {
-    let outbounds = value.get("outbounds")?.as_array()?;
     let mut out = Vec::new();
-    for item in outbounds {
-        let kind = str_field(item, &["type"])
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if matches!(
-            kind.as_str(),
-            "direct" | "block" | "dns" | "selector" | "urltest"
-        ) {
-            continue;
+    if let Some(outbounds) = value.get("outbounds").and_then(Value::as_array) {
+        for item in outbounds {
+            let kind = str_field(item, &["type"])
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if matches!(
+                kind.as_str(),
+                "direct" | "block" | "dns" | "selector" | "urltest"
+            ) {
+                continue;
+            }
+            out.push(match singbox_outbound(item, source.clone()) {
+                Ok(v) => StructuredItem::Server(v),
+                Err(e) => StructuredItem::Invalid(e),
+            });
         }
-        out.push(match singbox_outbound(item, source.clone()) {
-            Ok(v) => StructuredItem::Server(v),
-            Err(e) => StructuredItem::Invalid(e),
-        });
+    }
+    // sing-box 1.11+ moved WireGuard out of `outbounds` and into `endpoints`. Ignoring that array
+    // would silently drop a whole profile, which is the one failure mode an importer must not have.
+    if let Some(endpoints) = value.get("endpoints").and_then(Value::as_array) {
+        for item in endpoints {
+            out.push(match singbox_endpoint(item, source.clone()) {
+                Ok(v) => StructuredItem::Server(v),
+                Err(e) => StructuredItem::Invalid(e),
+            });
+        }
     }
     if out.is_empty() {
         return None;
@@ -242,10 +293,156 @@ pub fn parse_singbox(value: &Value, source: &SourceMeta) -> Option<Vec<Structure
     Some(out)
 }
 
+/// Map a sing-box `endpoints` entry. Only `WireGuard` is modelled, because it is the one endpoint the
+/// product already runs (as `WGx` through the Xray sidecar).
+fn singbox_endpoint(item: &Value, source: SourceMeta) -> Result<ParsedDraft, String> {
+    let kind = str_field(item, &["type"])
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if kind != "wireguard" {
+        return Err(format!("unsupported sing-box endpoint type: {kind}"));
+    }
+    let name = str_field(item, &["tag", "name"]).unwrap_or_else(|| kind.clone());
+    let private_key =
+        str_field(item, &["private_key"]).ok_or("WireGuard endpoint private key is missing")?;
+    let addresses = string_list(item.get("address"));
+    if addresses.is_empty() {
+        return Err("WireGuard endpoint address is missing".into());
+    }
+    let (address_v4, address_v6) = wireguard_addresses(&addresses.join(","))?;
+    let peers = item
+        .get("peers")
+        .and_then(Value::as_array)
+        .ok_or("WireGuard endpoint has no peers")?;
+    if peers.len() != 1 {
+        return Err("the WGx sidecar supports exactly one WireGuard peer".into());
+    }
+    let peer = &peers[0];
+    let host = str_field(peer, &["address"]).ok_or("WireGuard peer address is missing")?;
+    if host.parse::<std::net::IpAddr>().is_err() {
+        return Err(format!(
+            "WireGuard peer address {host:?} is a host name; the Xray sidecar needs a literal IP address"
+        ));
+    }
+    let port = u16_field(peer, &["port"]).ok_or("WireGuard peer port is missing")?;
+    let peer_public_key =
+        str_field(peer, &["public_key"]).ok_or("WireGuard peer public key is missing")?;
+    let pre_shared_key = str_field(peer, &["pre_shared_key"])
+        .filter(|value| !value.trim().is_empty())
+        .map(SecretString::new);
+    let keepalive = u16_field(peer, &["persistent_keepalive_interval"]);
+    let reserved = byte_list(peer.get("reserved"));
+    let mtu = u16_field(item, &["mtu"]).unwrap_or(DEFAULT_WG_MTU);
+    wireguard_draft(
+        &name,
+        host,
+        port,
+        private_key,
+        address_v4,
+        address_v6,
+        peer_public_key,
+        mtu,
+        reserved,
+        pre_shared_key,
+        keepalive,
+        WarpDecoy::none(),
+        source,
+    )
+}
+
+fn byte_list(value: Option<&Value>) -> Option<Vec<u8>> {
+    value?
+        .as_array()?
+        .iter()
+        .map(|value| u8::try_from(value.as_u64()?).ok())
+        .collect()
+}
+
+fn clash_wg_reserved(value: Option<&Value>) -> Result<Option<Vec<u8>>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if let Some(text) = value.as_str() {
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        let bytes = text
+            .split(',')
+            .map(|part| {
+                part.trim()
+                    .parse::<u8>()
+                    .map_err(|_| format!("Clash WireGuard reserved byte is not a number: {part:?}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(Some(bytes));
+    }
+    if let Some(array) = value.as_array() {
+        let bytes = array
+            .iter()
+            .map(|value| {
+                value
+                    .as_u64()
+                    .and_then(|number| u8::try_from(number).ok())
+                    .ok_or_else(|| "Clash WireGuard reserved must be a list of bytes".to_owned())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(Some(bytes));
+    }
+    Err("Clash WireGuard reserved must be a list of bytes".into())
+}
+
+/// Build the one `WGx` shape every `WireGuard` importer shares.
+#[allow(clippy::too_many_arguments)]
+fn wireguard_draft(
+    name: &str,
+    host: String,
+    port: u16,
+    private_key: String,
+    address_v4: String,
+    address_v6: String,
+    peer_public_key: String,
+    mtu: u16,
+    reserved: Option<Vec<u8>>,
+    pre_shared_key: Option<SecretString>,
+    keepalive: Option<u16>,
+    decoy: WarpDecoy,
+    source: SourceMeta,
+) -> Result<ParsedDraft, String> {
+    finish(
+        name,
+        ServerSpec::Wgx(WgWarpSpec {
+            tunnel: Endpoint { host, port },
+            account: WgAccount {
+                private_key: SecretString::new(private_key),
+                address_v4,
+                address_v6,
+                peer_public_key,
+                mtu,
+                reserved,
+                pre_shared_key,
+                keepalive,
+                device_id: String::new(),
+                access_token: SecretString::new(""),
+                // See `parse_wireguard`: one explicit port is the endpoint, not a WARP pool.
+                endpoint_ports: vec![port],
+                created_at_ms: 0,
+            },
+            decoy,
+            source,
+        }),
+    )
+}
+
 fn singbox_outbound(item: &Value, source: SourceMeta) -> Result<ParsedDraft, String> {
     let kind = str_field(item, &["type"])
         .unwrap_or_default()
         .to_ascii_lowercase();
+    if matches!(
+        kind.as_str(),
+        "mieru" | "juicity" | "ssr" | "shadowsocksr" | "tg" | "wireguard"
+    ) {
+        return Err(unsupported_kind(&kind));
+    }
     let name = str_field(item, &["tag", "name"]).unwrap_or_else(|| kind.clone());
     let host = str_field(item, &["server", "address"])
         .ok_or_else(|| format!("{kind} server is missing"))?;
@@ -343,6 +540,22 @@ fn singbox_outbound(item: &Value, source: SourceMeta) -> Result<ParsedDraft, Str
             password: str_field(item, &["password"]).map(SecretString::new),
             source,
         }),
+        "naive" => ServerSpec::Naive(NaiveSpec {
+            endpoint,
+            username: str_field(item, &["username"]).map(SecretString::new),
+            password: str_field(item, &["password"]).map(SecretString::new),
+            quic: bool_field(item, &["quic"]).unwrap_or(false),
+            tls: ensure_tls(tls_from_singbox(item)),
+            source,
+        }),
+        "anytls" => ServerSpec::AnyTls(neko_domain::AnyTlsSpec {
+            endpoint,
+            password: SecretString::new(
+                str_field(item, &["password"]).ok_or("AnyTLS password is missing")?,
+            ),
+            tls: ensure_tls(tls_from_singbox(item)),
+            source,
+        }),
         _ => return Err(format!("unsupported sing-box outbound type: {kind}")),
     };
     finish(&name, spec)
@@ -365,6 +578,12 @@ fn clash_proxy(v: &Value, source: SourceMeta) -> Result<ParsedDraft, String> {
     let kind = str_field(v, &["type"])
         .unwrap_or_default()
         .to_ascii_lowercase();
+    if matches!(
+        kind.as_str(),
+        "mieru" | "juicity" | "ssr" | "shadowsocksr" | "tg"
+    ) {
+        return Err(unsupported_kind(&kind));
+    }
     let name = str_field(v, &["name"]).unwrap_or_else(|| kind.clone());
     let host = str_field(v, &["server"]).ok_or("Clash proxy server is missing")?;
     let tls_on =
@@ -452,6 +671,52 @@ fn clash_proxy(v: &Value, source: SourceMeta) -> Result<ParsedDraft, String> {
             password: str_field(v, &["password"]).map(SecretString::new),
             source,
         }),
+        "naive" => ServerSpec::Naive(NaiveSpec {
+            endpoint,
+            username: str_field(v, &["username"]).map(SecretString::new),
+            password: str_field(v, &["password"]).map(SecretString::new),
+            quic: bool_field(v, &["quic"]).unwrap_or(false),
+            tls: ensure_tls(tls),
+            source,
+        }),
+        "anytls" => ServerSpec::AnyTls(neko_domain::AnyTlsSpec {
+            endpoint,
+            password: SecretString::new(
+                str_field(v, &["password"]).ok_or("AnyTLS password is missing")?,
+            ),
+            tls: ensure_tls(tls),
+            source,
+        }),
+        "wireguard" => {
+            let private_key = str_field(v, &["private-key", "private_key"])
+                .ok_or("Clash WireGuard private key is missing")?;
+            let peer_public_key = str_field(v, &["public-key", "public_key"])
+                .ok_or("Clash WireGuard peer public key is missing")?;
+            let ip = str_field(v, &["ip"]).unwrap_or_default();
+            let ipv6 = str_field(v, &["ipv6"]).unwrap_or_default();
+            let (address_v4, address_v6) = wireguard_addresses(&format!("{ip},{ipv6}"))?;
+            let reserved = clash_wg_reserved(v.get("reserved"))?;
+            let mtu = u16_field(v, &["mtu"]).unwrap_or(DEFAULT_WG_MTU);
+            let keepalive = u16_field(v, &["persistent-keepalive", "persistent_keepalive"]);
+            let pre_shared_key = str_field(v, &["pre-shared-key", "pre_shared_key"])
+                .filter(|value| !value.trim().is_empty())
+                .map(SecretString::new);
+            return wireguard_draft(
+                &name,
+                endpoint.host,
+                endpoint.port,
+                private_key,
+                address_v4,
+                address_v6,
+                peer_public_key,
+                mtu,
+                reserved,
+                pre_shared_key,
+                keepalive,
+                WarpDecoy::none(),
+                source,
+            );
+        }
         _ => return Err(format!("unsupported Clash proxy type: {kind}")),
     };
     finish(&name, spec)
@@ -1008,7 +1273,8 @@ fn ensure_tls(mut tls: TlsOptions) -> TlsOptions {
 fn default_port(kind: &str, tls: bool) -> Option<u16> {
     match kind {
         "vless" | "vmess" => Some(if tls { 443 } else { 80 }),
-        "trojan" | "hysteria2" | "hy2" | "tuic" => Some(443),
+        "trojan" | "hysteria2" | "hy2" | "tuic" | "naive" | "anytls" => Some(443),
+        "wireguard" => Some(51820),
         "socks" | "socks5" => Some(1080),
         _ => None,
     }
@@ -1238,6 +1504,200 @@ mod tests {
             spec.plugin_opts.as_deref(),
             Some("obfs-host=cdn.example;obfs=http")
         );
+    }
+
+    #[test]
+    fn maps_singbox_naive_outbound() {
+        let value = serde_json::json!({
+            "type":"naive",
+            "tag":"naive-1",
+            "server":"naive.example",
+            "server_port":8443,
+            "username":"alice",
+            "password":"secret",
+            "quic":true,
+            "tls":{"enabled":true,"server_name":"cdn.example"}
+        });
+        let parsed = singbox_outbound(&value, source()).expect("naive mapping");
+        let ServerSpec::Naive(spec) = &parsed.draft.spec else {
+            panic!("expected Naive");
+        };
+        assert_eq!(spec.endpoint.port, 8443);
+        assert_eq!(
+            spec.username.as_ref().map(SecretString::expose),
+            Some("alice")
+        );
+        assert_eq!(
+            spec.password.as_ref().map(SecretString::expose),
+            Some("secret")
+        );
+        assert!(spec.quic);
+        assert_eq!(spec.tls.mode, TlsMode::Tls);
+        assert_eq!(spec.tls.server_name.as_deref(), Some("cdn.example"));
+    }
+
+    #[test]
+    fn maps_singbox_anytls_outbound_and_forces_tls() {
+        let value = serde_json::json!({
+            "outbounds":[{
+                "type":"anytls",
+                "tag":"anytls-1",
+                "server":"anytls.example",
+                "server_port":8443,
+                "password":"secret",
+                "tls":{"enabled":true,"server_name":"cdn.example"}
+            }]
+        });
+        let items = parse_singbox(&value, &source()).expect("recognized");
+        let StructuredItem::Server(parsed) = &items[0] else {
+            panic!("expected server");
+        };
+        let ServerSpec::AnyTls(spec) = &parsed.draft.spec else {
+            panic!("expected AnyTLS");
+        };
+        assert_eq!(spec.password.expose(), "secret");
+        assert_eq!(spec.tls.mode, TlsMode::Tls);
+        assert_eq!(spec.tls.server_name.as_deref(), Some("cdn.example"));
+    }
+
+    #[test]
+    fn maps_singbox_wireguard_endpoint_onto_wgx() {
+        let value = serde_json::json!({
+            "endpoints":[{
+                "type":"wireguard",
+                "tag":"wg-1",
+                "address":["172.16.0.2/32","2001:db8::1/128"],
+                "private_key":"cHJpdmF0ZQ==",
+                "mtu":1280,
+                "peers":[{
+                    "address":"162.159.195.6",
+                    "port":908,
+                    "public_key":"cHVibGlj",
+                    "pre_shared_key":"cHNr",
+                    "persistent_keepalive_interval":5,
+                    "reserved":[243,37,62]
+                }]
+            }]
+        });
+        let items = parse_singbox(&value, &source()).expect("recognized");
+        let StructuredItem::Server(parsed) = &items[0] else {
+            panic!("expected server");
+        };
+        let ServerSpec::Wgx(spec) = &parsed.draft.spec else {
+            panic!("expected WGx");
+        };
+        assert_eq!(spec.tunnel.host, "162.159.195.6");
+        assert_eq!(spec.tunnel.port, 908);
+        assert_eq!(spec.account.address_v4, "172.16.0.2");
+        assert_eq!(spec.account.address_v6, "2001:db8::1");
+        assert_eq!(spec.account.private_key.expose(), "cHJpdmF0ZQ==");
+        assert_eq!(spec.account.peer_public_key, "cHVibGlj");
+        assert_eq!(spec.account.keepalive, Some(5));
+        assert_eq!(spec.account.reserved.as_deref(), Some(&[243, 37, 62][..]));
+    }
+
+    #[test]
+    fn maps_clash_wireguard_proxy_onto_wgx() {
+        let value = serde_json::json!({
+            "proxies":[{
+                "name":"wg-1",
+                "type":"wireguard",
+                "server":"162.159.195.6",
+                "port":908,
+                "private-key":"cHJpdmF0ZQ==",
+                "public-key":"cHVibGlj",
+                "ip":"172.16.0.2",
+                "ipv6":"2001:db8::1",
+                "pre-shared-key":"cHNr",
+                "reserved":[243,37,62],
+                "mtu":1280,
+                "persistent-keepalive":5
+            }]
+        });
+        let items = parse_clash(&value, &source()).expect("recognized");
+        let StructuredItem::Server(parsed) = &items[0] else {
+            panic!("expected server");
+        };
+        let ServerSpec::Wgx(spec) = &parsed.draft.spec else {
+            panic!("expected WGx");
+        };
+        assert_eq!(spec.account.address_v4, "172.16.0.2");
+        assert_eq!(spec.account.address_v6, "2001:db8::1");
+        assert_eq!(
+            spec.account
+                .pre_shared_key
+                .as_ref()
+                .map(SecretString::expose),
+            Some("cHNr")
+        );
+        assert_eq!(spec.account.keepalive, Some(5));
+    }
+
+    #[test]
+    fn ssr_is_refused_by_name_in_every_structured_parser() {
+        let singbox = serde_json::json!({
+            "type":"ssr","tag":"ssr","server":"example.com","server_port":443
+        });
+        let error = singbox_outbound(&singbox, source()).expect_err("must be refused");
+        assert!(error.contains("ShadowsocksR"), "{error}");
+
+        let clash = serde_json::json!({
+            "proxies":[{"name":"ssr","type":"ssr","server":"example.com","port":443}]
+        });
+        let items = parse_clash(&clash, &source()).expect("recognized");
+        let StructuredItem::Invalid(error) = &items[0] else {
+            panic!("expected refusal");
+        };
+        assert!(error.contains("ShadowsocksR"), "{error}");
+    }
+
+    #[test]
+    fn maps_clash_naive_proxy_and_forces_tls() {
+        let value = serde_json::json!({
+            "name":"naive-1",
+            "type":"naive",
+            "server":"naive.example",
+            "port":443,
+            "username":"alice",
+            "password":"secret",
+            "quic":true,
+            "sni":"cdn.example"
+        });
+        let parsed = clash_proxy(&value, source()).expect("clash naive mapping");
+        let ServerSpec::Naive(spec) = &parsed.draft.spec else {
+            panic!("expected Naive");
+        };
+        assert!(spec.quic);
+        assert_eq!(spec.tls.mode, TlsMode::Tls);
+        assert_eq!(spec.tls.server_name.as_deref(), Some("cdn.example"));
+    }
+
+    #[test]
+    fn mieru_and_juicity_structured_outbounds_are_refused_by_name() {
+        for (kind, name) in [("mieru", "Mieru"), ("juicity", "Juicity")] {
+            let value = serde_json::json!({
+                "type":kind,
+                "tag":kind,
+                "server":"example.com",
+                "server_port":443
+            });
+            let error = singbox_outbound(&value, source()).expect_err("must be refused");
+            assert!(
+                error.contains(name) && error.contains("not supported"),
+                "{error}"
+            );
+            let clash = serde_json::json!({
+                "name":kind,
+                "type":kind,
+                "server":"example.com",
+                "port":443
+            });
+            let error = clash_proxy(&clash, source()).expect_err("must be refused");
+            assert!(
+                error.contains(name) && error.contains("not supported"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

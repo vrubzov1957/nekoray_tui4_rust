@@ -105,6 +105,16 @@ impl std::fmt::Debug for WarpEngineContext {
 
 /// A command sent to the actor. Private: the handle's methods are the vocabulary.
 ///
+/// A live sidecar, as the supervisor needs to see it: its node id, the loopback port it listens on,
+/// and whether the liveness question must demand Cloudflare's `warp=on|plus` answer (`ADR-0154`).
+///
+/// A named alias rather than a bare triple, because the same three fields are spelled in the
+/// actor's reply, in the handle's future and in the supervisor's destructuring — and a tuple written
+/// out three times is a tuple three places have to agree about. The third field is on the record
+/// rather than re-derived by the caller for the same reason: the question that **admitted** this
+/// sidecar and the question that later **judges** it have to be one question.
+pub type LiveSidecarPorts = Vec<(String, u16, bool)>;
+
 /// Every command **names a node** (`key` is its id), because the actor owns one sidecar per node
 /// rather than one per installation. The port does **not** travel with the command: since `ADR-0118`
 /// it is chosen by the operating system inside the actor and reported back.
@@ -152,7 +162,7 @@ enum Command {
     /// leaves behind (iteration 52, `ADR-0144`). The port is needed to ask the tunnel itself.
     LivePorts {
         keys: Vec<String>,
-        reply: oneshot::Sender<Result<Vec<(String, u16)>, PublicError>>,
+        reply: oneshot::Sender<Result<LiveSidecarPorts, PublicError>>,
     },
 }
 
@@ -219,7 +229,7 @@ impl WarpEngineHandle {
                         let _ = reply.send(Ok(result));
                     }
                     Command::LivePorts { keys, reply } => {
-                        let result = actor.live_ports(&keys);
+                        let result: LiveSidecarPorts = actor.live_ports(&keys);
                         let _ = reply.send(Ok(result));
                     }
                 }
@@ -293,11 +303,13 @@ impl WarpEngineHandle {
     ///
     /// The liveness half of the supervisor: a process that is alive can still be a tunnel that has
     /// stopped carrying traffic, and the port is what lets the caller ask the tunnel itself rather
-    /// than the operating system.
+    /// than the operating system. The third field says whether that question must require
+    /// Cloudflare's `warp=on|plus` answer; a plain `WireGuard` link is asked only whether traffic
+    /// passes (`ADR-0154`).
     pub fn live_ports(
         &self,
         keys: Vec<String>,
-    ) -> BoxFuture<'_, Result<Vec<(String, u16)>, PublicError>> {
+    ) -> BoxFuture<'_, Result<LiveSidecarPorts, PublicError>> {
         Box::pin(async move {
             let (reply, answer) = oneshot::channel();
             self.send(Command::LivePorts { keys, reply })?;
@@ -406,6 +418,9 @@ struct Live {
     /// The chain `epoch` this sidecar was started for, when it carries a hop (`CD-09`). `None` is the
     /// ordinary, un-chained mode. Kept so the restart's **reason** can be named in diagnostics.
     epoch: Option<u64>,
+    /// Whether this sidecar must answer Cloudflare's `warp=on|plus` question. A plain `WireGuard`
+    /// link is only asked whether traffic still passes (`ADR-0154`).
+    requires_warp_probe: bool,
 }
 
 /// What [`Actor::new`] does about the WARP runtime directory before it takes its first command.
@@ -755,6 +770,10 @@ impl Actor {
         let table = attempts_for(secrets, None, remembered.as_deref()).inspect_err(|_| {
             tracing::info!(target: "warp", node = %key, "no variant to try");
         })?;
+        // Decided once, before the loop: the verdict that admits a variant and the question the
+        // supervisor later asks that same sidecar have to be the same question, and asking
+        // `secrets` twice is how they could come to disagree. See `ADR-0154`.
+        let requires_warp_probe = secrets.requires_warp_probe();
         // A restart is a replacement, not an addition: the old process holds this node's port, so it
         // has to be gone before the new one can bind it.
         self.stop_running(Some(key)).await?;
@@ -785,8 +804,24 @@ impl Actor {
                 .await
             {
                 Ok(running) => {
-                    let report = probe(&label, Self::probe_address(port), now_ms()).await;
-                    if report.is_success() {
+                    let socks = Self::probe_address(port);
+                    // A WARP sidecar must prove it is WARP (`warp=on|plus`), not merely that
+                    // something answered. A plain WireGuard link has no such answer to give, so it
+                    // is asked the generic question instead; using the WARP probe on it would
+                    // condemn a working tunnel and restart it forever (`ADR-0154`).
+                    let (carrying, verdict) = if requires_warp_probe {
+                        let report = probe(&label, socks, now_ms()).await;
+                        (report.is_success(), report.verdict.as_str().to_owned())
+                    } else {
+                        let report = neko_runtime::upstream::probe(socks).await;
+                        (
+                            report.is_reachable(),
+                            report
+                                .detail
+                                .unwrap_or_else(|| "the upstream did not answer".to_owned()),
+                        )
+                    };
+                    if carrying {
                         self.last_ok.insert(key.to_owned(), label.clone());
                         self.running.insert(
                             key.to_owned(),
@@ -796,14 +831,15 @@ impl Actor {
                                 port,
                                 spec: spec_digest(secrets, hop),
                                 epoch: hop.map(|hop| hop.epoch),
+                                requires_warp_probe,
                             },
                         );
-                        tracing::info!(target: "warp", node = %key, variant = %self.running[key].variant, port, "the WARP sidecar is up");
+                        tracing::info!(target: "warp", node = %key, variant = %self.running[key].variant, port, "the sidecar is up");
                         return Ok(());
                     }
                     // Not tunnelled: this variant is stopped before the next one is tried, so two
                     // processes never hold the same port.
-                    tried.push(format!("{label}: {}", report.verdict.as_str()));
+                    tried.push(format!("{label}: {verdict}"));
                     let _ = running.stop().await;
                 }
                 Err(error) => {
@@ -856,13 +892,13 @@ impl Actor {
     /// Read-only, and deliberately so: it neither starts nor stops anything, so the caller can ask it
     /// on a timer without changing the system it is inspecting. A sidecar whose process has exited is
     /// simply absent from the answer — `exited` is the question that names it.
-    fn live_ports(&mut self, keys: &[String]) -> Vec<(String, u16)> {
+    fn live_ports(&mut self, keys: &[String]) -> LiveSidecarPorts {
         let mut live = Vec::new();
         for key in keys {
             if let Some(running) = self.running.get_mut(key)
                 && matches!(running.process.poll_exit(), Ok(None))
             {
-                live.push((key.clone(), running.port));
+                live.push((key.clone(), running.port, running.requires_warp_probe));
             }
         }
         live

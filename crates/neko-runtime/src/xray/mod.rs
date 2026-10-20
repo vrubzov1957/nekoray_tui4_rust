@@ -446,7 +446,10 @@ fn outbound(spec: &ServerSpec) -> Result<Value, PublicError> {
                 stream_settings(&Transport::Tcp, &value.tls, Some(value.password.expose()))?,
             )
         }
-        ServerSpec::Tuic(_) | ServerSpec::Socks(_) => {
+        ServerSpec::Tuic(_)
+        | ServerSpec::Socks(_)
+        | ServerSpec::Naive(_)
+        | ServerSpec::AnyTls(_) => {
             return Err(unsupported(format!(
                 "protocol {} is not enabled for the Xray sidecar",
                 spec.protocol()

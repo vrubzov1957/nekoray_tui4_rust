@@ -21,6 +21,9 @@ pub mod singbox;
 pub mod supervisor;
 pub mod tester;
 pub mod traffic;
+// Is the upstream of the applied plan still carrying traffic? The question every node kind has in
+// common, and the one the WARP-only watchdog could not ask (`ADR-0151`).
+pub mod upstream;
 // The unprivileged half of the Windows TUN helper session. Windows-only because it is the only
 // platform whose TUN needs a per-session elevated sidecar driven over a named pipe; on macOS the
 // helper is setuid and the slot is an ordinary process, and on Linux a capability-granted copy is.

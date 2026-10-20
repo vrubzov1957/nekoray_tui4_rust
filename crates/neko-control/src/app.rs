@@ -501,6 +501,9 @@ impl AppService {
             .await;
         this.spawn_runtime_event_bridge();
         this.spawn_zapret_event_bridge();
+        // Every node kind, not only a WARP sidecar: the plan's own upstream is asked whether it
+        // still carries traffic, and a plan that is desired but not applied is restarted.
+        this.spawn_upstream_supervisor();
         this.spawn_connection_observer();
         #[cfg(feature = "warp")]
         this.spawn_sidecar_supervisor();
@@ -4686,6 +4689,241 @@ impl AppService {
         });
     }
 
+    /// Re-applies the plan when its **own upstream** stops carrying traffic, or when the plan is
+    /// desired but no longer applied (`ADR-0151`).
+    ///
+    /// # Why this is not the sidecar supervisor
+    ///
+    /// `spawn_sidecar_supervisor` asks a WARP sidecar's own port whether it is still a tunnel. That
+    /// question cannot be asked of a VLESS/Trojan/SS node, and it is not asked at all when
+    /// `applied.connections` is empty — which is exactly what `detect_runtime_exit` produces when
+    /// the Primary exits. So a router reboot or a Wi-Fi change could leave the product with a live
+    /// `sing-box`, a live SOCKS listener and an unreachable remote server, and nothing would ever
+    /// retry.
+    ///
+    /// This loop asks the applied Primary's **local SOCKS listener** for an HTTPS response through
+    /// itself ([`neko_runtime::upstream`]). That covers every node kind, chain mode (the Primary is
+    /// the chain's first hop), TUN (the Primary is the TUN bridge's exit) and WARP nodes (the
+    /// Primary's outbound dials the sidecar, so a dead sidecar fails this request too).
+    ///
+    /// # The schedule, and why it is the sidecar's schedule
+    ///
+    /// A probe costs a real request, so it runs every [`UPSTREAM_PROBE_INTERVAL`] (20 s), not every
+    /// tick, and needs [`UPSTREAM_PROBE_STRIKES`] (2) consecutive failures. The wall-clock suspend
+    /// detector is shared with the sidecar loop: after a wake the first probe is immediate and the
+    /// counts are forgotten, because monotonic schedules did not advance while the machine slept.
+    ///
+    /// # The retry, and why it is bounded
+    ///
+    /// Re-applying while the router is still booting cannot work, and retrying every two seconds
+    /// would turn a network outage into a process-start loop. `UPSTREAM_HEAL_COOLDOWN` doubles on
+    /// each heal that has not yet been followed by a successful probe, capped at five minutes, and
+    /// resets on the first successful probe. The plan is never abandoned: the cap keeps trying for
+    /// as long as the user's `desired` plan exists.
+    fn spawn_upstream_supervisor(&self) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(UPSTREAM_SUPERVISOR_TICK);
+            let mut state = UpstreamSupervisorState::default();
+            let mut last_tick_ms = now_ms();
+            loop {
+                interval.tick().await;
+                let tick_ms = now_ms();
+                let tick_ms_i64 =
+                    i64::try_from(UPSTREAM_SUPERVISOR_TICK.as_millis()).unwrap_or(i64::MAX);
+                if was_suspended(tick_ms.saturating_sub(last_tick_ms), tick_ms_i64) {
+                    // Same reason as the sidecar loop (`ADR-0144`): `Instant` stops while the
+                    // machine sleeps, so every deadline here says "recently" about hours ago.
+                    state.reset();
+                    // Not the restart event: no restart happened yet. This only says the schedule
+                    // was stale and the next probe is immediate.
+                    tracing::info!(
+                        target: neko_domain::CHAIN_LOG_TARGET,
+                        reason = "the machine was suspended",
+                        away_ms = tick_ms.saturating_sub(last_tick_ms),
+                        "the applied upstream is probed again now"
+                    );
+                }
+                last_tick_ms = tick_ms;
+                this.supervise_upstream(&mut state).await;
+            }
+        });
+    }
+
+    /// One upstream-supervision pass.
+    async fn supervise_upstream(&self, state: &mut UpstreamSupervisorState) {
+        let snapshot = self.inner.runtime.snapshot();
+        let Some(desired) = snapshot.desired.clone() else {
+            // The user stopped the runtime. Nothing is desired, so nothing may be restarted.
+            state.reset();
+            return;
+        };
+        if !upstream_is_supervised(&desired) {
+            state.reset();
+            return;
+        }
+        state.observe_generation(snapshot.applied.generation);
+        let now = Instant::now();
+        let Some(primary) = applied_primary(&snapshot) else {
+            // Desired but not applied: a process exited, or an apply failed and left `applied`
+            // empty. This is the case the sidecar loop returns on, and the one a reboot produces.
+            if state.heal_due(now) {
+                self.heal_upstream(UpstreamHeal::Missing, snapshot.applied.generation, state)
+                    .await;
+            }
+            return;
+        };
+        if snapshot.applied.slots.primary != RuntimeStatus::Running {
+            if state.heal_due(now) {
+                self.heal_upstream(UpstreamHeal::Missing, snapshot.applied.generation, state)
+                    .await;
+            }
+            return;
+        }
+        if !state.probe_due(now) {
+            return;
+        }
+        let report = neko_runtime::upstream::probe(primary.socks_addr).await;
+        state.last_probe = Some(Instant::now());
+        if report.is_reachable() {
+            // One good answer clears both the strikes and the retry ladder. A link that flaps must
+            // not accumulate either across good probes.
+            state.strikes = 0;
+            state.failed_heals = 0;
+            state.last_heal = None;
+            return;
+        }
+        state.strikes = state.strikes.saturating_add(1);
+        tracing::debug!(
+            target: neko_domain::CHAIN_LOG_TARGET,
+            strikes = state.strikes,
+            detail = report.detail.as_deref().unwrap_or("no detail"),
+            "the applied upstream probe failed"
+        );
+        if !upstream_strikes_reached(state.strikes) || !state.heal_due(Instant::now()) {
+            return;
+        }
+        self.heal_upstream(UpstreamHeal::Silent, snapshot.applied.generation, state)
+            .await;
+    }
+
+    /// Re-apply the desired plan once, serialised with every user move.
+    ///
+    /// The snapshot is read **again** under `move_gate`: the decision was made from a snapshot that
+    /// may be a probe (up to ten seconds) old, and applying that decision to a newer plan would
+    /// restart a node the user just chose. The generation check makes "someone else already healed
+    /// this" a no-op rather than a second restart.
+    async fn heal_upstream(
+        &self,
+        reason: UpstreamHeal,
+        observed_generation: u64,
+        state: &mut UpstreamSupervisorState,
+    ) {
+        if self.ensure_runtime_free().is_err() {
+            return;
+        }
+        let Ok(_move) = self.inner.move_gate.try_lock() else {
+            // A user move is in flight; it will leave a snapshot this loop can judge next tick.
+            return;
+        };
+        if self.ensure_runtime_free().is_err() {
+            return;
+        }
+        let snapshot = self.inner.runtime.snapshot();
+        if snapshot.applied.generation != observed_generation {
+            return;
+        }
+        let Some(mut desired) = snapshot.desired.clone() else {
+            return;
+        };
+        if !upstream_is_supervised(&desired) {
+            return;
+        }
+        match reason {
+            UpstreamHeal::Missing => {
+                let still_missing = applied_primary(&snapshot).is_none()
+                    || snapshot.applied.slots.primary != RuntimeStatus::Running;
+                if !still_missing {
+                    return;
+                }
+            }
+            UpstreamHeal::Silent => {
+                if applied_primary(&snapshot).is_none() {
+                    return;
+                }
+            }
+        }
+        // Never move the generation backwards: a failed apply leaves `desired` newer than
+        // `applied`, and reusing that number would be a second attempt at the same plan.
+        desired.generation = desired
+            .generation
+            .max(snapshot.applied.generation)
+            .saturating_add(1);
+        let profile = match self.active_profile().await {
+            Ok(profile) => profile,
+            Err(error) => {
+                // The attempt happened even though it could not start: charge it to the ladder so a
+                // missing profile cannot become a two-second error loop.
+                state.last_heal = Some(Instant::now());
+                state.failed_heals = state.failed_heals.saturating_add(1);
+                self.inner.events.log("error", error.message).await;
+                return;
+            }
+        };
+        let reason_text = reason.as_str();
+        let strikes = state.strikes;
+        let attempt = state.failed_heals.saturating_add(1);
+        tracing::warn!(
+            target: neko_domain::CHAIN_LOG_TARGET,
+            event = neko_domain::CHAIN_LOG_UPSTREAM_RESTARTED,
+            reason = reason_text,
+            generation = desired.generation,
+            strikes,
+            attempt,
+            "the applied upstream is being restarted"
+        );
+        self.inner
+            .events
+            .log(
+                "warn",
+                match reason {
+                    UpstreamHeal::Missing => {
+                        "the applied plan's Primary is not running; restarting it"
+                    }
+                    UpstreamHeal::Silent => {
+                        "the upstream stopped answering through the applied Primary; reconnecting"
+                    }
+                },
+            )
+            .await;
+        let result = self.apply_runtime(desired, profile).await;
+        // The attempt happened whether it worked or not. The ladder is reset by a **probe**, not by
+        // an apply: an apply can succeed while the router is still down, and that must not look
+        // like recovery.
+        state.last_heal = Some(Instant::now());
+        state.strikes = 0;
+        state.last_probe = None;
+        state.failed_heals = state.failed_heals.saturating_add(1);
+        match result {
+            Ok(applied) => {
+                // Our own apply moved the generation; do not read that as a user move next tick.
+                state.generation = Some(applied.applied.generation);
+            }
+            Err(error) => {
+                self.inner
+                    .events
+                    .log(
+                        "error",
+                        format!(
+                            "restarting the applied upstream failed (attempt {attempt}): {}",
+                            error.message
+                        ),
+                    )
+                    .await;
+            }
+        }
+    }
+
     /// Re-applies the plan when a WARP sidecar that the applied plan runs on has exited **or has
     /// stopped carrying traffic** (`ADR-0134`, `ADR-0144`).
     ///
@@ -4853,10 +5091,12 @@ impl AppService {
 
     /// Ask each live sidecar whether it is **still a tunnel**, and add the silent ones to `dead`.
     ///
-    /// The question is [`neko_runtime::warp::probe`], which is the same one `warp test` asks: an
-    /// HTTPS request through the sidecar's own SOCKS port, whose answer must say `warp=on|plus`. It
-    /// is the only honest test — a TCP connect to the port succeeds against a sidecar whose tunnel is
-    /// dead, and a request that merely succeeds proves only that something answered.
+    /// For a WARP sidecar the question is [`neko_runtime::warp::probe`], which is the same one
+    /// `warp test` asks: an HTTPS request through the sidecar's own SOCKS port, whose answer must
+    /// say `warp=on|plus`. A plain `WireGuard` link imported as `WGx` has no such answer to give, so
+    /// it is asked the generic question in [`neko_runtime::upstream`] instead (`ADR-0154`). Either
+    /// way the test is the only honest one — a TCP connect to the port succeeds against a sidecar
+    /// whose tunnel is dead, and a request that merely succeeds proves only that something answered.
     ///
     /// The probes run **concurrently** and off the supervisor's own path, so N sidecars cost one
     /// budget rather than N, and nothing here can hold up a draw. `dead` is appended to, never
@@ -4896,15 +5136,27 @@ impl AppService {
             last_probe.insert(key.clone(), now);
         }
         let at_ms = now_ms();
-        let reports =
-            futures_util::future::join_all(live.into_iter().map(|(key, port)| async move {
+        let reports = futures_util::future::join_all(live.into_iter().map(
+            |(key, port, requires_warp_probe)| async move {
                 let socks = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
-                let report = neko_runtime::warp::probe::probe(&key, socks, at_ms).await;
-                (key, report)
-            }))
-            .await;
-        for (key, report) in reports {
-            if report.is_success() {
+                let (carrying, verdict) = if requires_warp_probe {
+                    let report = neko_runtime::warp::probe::probe(&key, socks, at_ms).await;
+                    (report.is_success(), report.verdict.as_str().to_owned())
+                } else {
+                    let report = neko_runtime::upstream::probe(socks).await;
+                    (
+                        report.is_reachable(),
+                        report
+                            .detail
+                            .unwrap_or_else(|| "the upstream did not answer".to_owned()),
+                    )
+                };
+                (key, carrying, verdict)
+            },
+        ))
+        .await;
+        for (key, carrying, verdict) in reports {
+            if carrying {
                 strikes.remove(&key);
                 continue;
             }
@@ -4920,18 +5172,17 @@ impl AppService {
                 event = neko_domain::CHAIN_LOG_SIDECAR_RESTARTED,
                 node = %key,
                 reason = "the tunnel stopped carrying traffic",
-                verdict = report.verdict.as_str(),
+                verdict = %verdict,
                 strikes = *count,
-                "a WARP sidecar is alive but no longer a tunnel; restarting it"
+                "a sidecar is alive but no longer a tunnel; restarting it"
             );
             self.inner
                 .events
                 .log(
                     "warn",
                     format!(
-                        "the WARP tunnel behind {} stopped carrying traffic ({}); reconnecting it",
-                        key,
-                        report.verdict.as_str()
+                        "the tunnel behind {} stopped carrying traffic ({}); reconnecting it",
+                        key, verdict
                     ),
                 )
                 .await;
@@ -7156,6 +7407,135 @@ fn runtime_owns_applied_port(conns: &[AppliedConnection], port: u16) -> bool {
     conns.iter().any(|conn| conn.socks_addr.port() == port)
 }
 
+/// How often the upstream supervisor looks at the applied plan (`ADR-0151`).
+const UPSTREAM_SUPERVISOR_TICK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How often the applied Primary is asked whether its upstream still answers (`ADR-0151`).
+///
+/// The same twenty seconds as the sidecar probe, and for the same reason: the question costs an
+/// HTTPS request through the tunnel, so asking it every tick would spend the link's own bandwidth
+/// and make a momentarily slow link look dead.
+const UPSTREAM_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// How many consecutive failed upstream probes make the plan count as broken (`ADR-0151`).
+const UPSTREAM_PROBE_STRIKES: u32 = 2;
+
+/// The first retry delay after a heal that has not yet been followed by a good probe (`ADR-0151`).
+const UPSTREAM_HEAL_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The ceiling of the retry ladder (`ADR-0151`).
+///
+/// Five minutes, not "never": the router may be rebooting, the laptop may have moved to a network
+/// that needs a captive-portal login, and the product must still reconnect by itself when either
+/// becomes reachable again.
+const UPSTREAM_HEAL_MAX_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The retry delay after `failed_heals` consecutive heals without a healthy probe (`ADR-0151`).
+///
+/// Doubling from [`UPSTREAM_HEAL_COOLDOWN`] and capped. Pure, so the ladder is asserted without a
+/// runtime: a retry loop that is too eager is a process-start loop, and one that is too patient is
+/// indistinguishable from the bug this loop fixes.
+#[must_use]
+fn upstream_heal_delay(failed_heals: u32) -> std::time::Duration {
+    let shift = failed_heals.min(5);
+    let factor = 1u32 << shift;
+    UPSTREAM_HEAL_COOLDOWN
+        .saturating_mul(factor)
+        .min(UPSTREAM_HEAL_MAX_COOLDOWN)
+}
+
+/// Whether `strikes` consecutive failures are enough to act on (`ADR-0151`).
+#[must_use]
+fn upstream_strikes_reached(strikes: u32) -> bool {
+    strikes >= UPSTREAM_PROBE_STRIKES
+}
+
+/// Whether `desired` is a plan this loop may restart.
+///
+/// Three facts, and each excludes a different false positive: no SOCKS means the runtime is
+/// stopped or TUN-only with nothing compiled; no connections means the user disconnected; no
+/// Primary means the plan is AUX-only, which is valid but has no first hop to probe or restart.
+#[must_use]
+fn upstream_is_supervised(desired: &DesiredRuntime) -> bool {
+    desired.socks_enabled && !desired.connections.is_empty() && desired.has_primary()
+}
+
+/// The applied Primary, found by its role rather than by its position.
+#[must_use]
+fn applied_primary(snapshot: &RuntimeSnapshot) -> Option<&AppliedConnection> {
+    snapshot
+        .applied
+        .connections
+        .iter()
+        .find(|connection| connection.primary)
+}
+
+/// What made the upstream supervisor re-apply (`ADR-0151`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpstreamHeal {
+    /// `desired` has connections, but no Primary is applied (process exit or failed apply).
+    Missing,
+    /// A Primary is applied, but its own SOCKS listener no longer reaches an endpoint.
+    Silent,
+}
+
+impl UpstreamHeal {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "the applied Primary is missing",
+            Self::Silent => "the upstream stopped answering",
+        }
+    }
+}
+
+/// The upstream supervisor's memory between ticks (`ADR-0151`).
+///
+/// One struct rather than five locals so the reset rules are stated once: a suspend and a plan the
+/// user changed both invalidate every deadline in the same direction.
+#[derive(Debug, Default)]
+struct UpstreamSupervisorState {
+    /// The applied generation this state belongs to.
+    generation: Option<u64>,
+    /// When the applied Primary was last probed.
+    last_probe: Option<Instant>,
+    /// Consecutive failed probes.
+    strikes: u32,
+    /// When a heal was last attempted.
+    last_heal: Option<Instant>,
+    /// Heals attempted since the last successful probe.
+    failed_heals: u32,
+}
+
+impl UpstreamSupervisorState {
+    /// Forget every deadline and count.
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Reset the probe schedule when the applied plan changed under us.
+    ///
+    /// `failed_heals` is deliberately reset too: a user who switches node has made a new attempt,
+    /// and the old ladder was earned by a different plan.
+    fn observe_generation(&mut self, generation: u64) {
+        if self.generation == Some(generation) {
+            return;
+        }
+        let generation = Some(generation);
+        self.reset();
+        self.generation = generation;
+    }
+
+    fn probe_due(&self, now: Instant) -> bool {
+        self.last_probe
+            .is_none_or(|at| now.duration_since(at) >= UPSTREAM_PROBE_INTERVAL)
+    }
+
+    fn heal_due(&self, now: Instant) -> bool {
+        self.last_heal
+            .is_none_or(|at| now.duration_since(at) >= upstream_heal_delay(self.failed_heals))
+    }
+}
+
 /// How often the sidecar supervisor asks whether a sidecar of the applied plan has exited (ADR-0134).
 #[cfg(feature = "warp")]
 const SIDECAR_SUPERVISOR_TICK: std::time::Duration = std::time::Duration::from_secs(2);
@@ -7190,7 +7570,9 @@ const SIDECAR_PROBE_STRIKES: u32 = 2;
 /// therefore be forty-odd seconds late without anything being wrong. Sixty is past that and still far
 /// below any sleep a user would report. A false positive costs one extra probe request; a false
 /// negative is the bug this exists for.
-#[cfg(feature = "warp")]
+///
+/// Shared by the sidecar supervisor and the upstream supervisor (`ADR-0151`): both are monotonic
+/// schedules whose deadlines are stale after a suspend, and both must probe immediately on wake.
 const SUSPEND_DETECTION_FACTOR: i64 = 30;
 
 /// Whether the wall-clock gap between two ticks means the machine was suspended (`ADR-0144`).
@@ -7206,7 +7588,6 @@ const SUSPEND_DETECTION_FACTOR: i64 = 30;
 ///
 /// A gap that is negative is not a suspend: nothing about the runtime is stale, and reading it as one
 /// would spend a probe on a clock adjustment.
-#[cfg(feature = "warp")]
 #[must_use]
 fn was_suspended(gap_ms: i64, tick_ms: i64) -> bool {
     gap_ms > tick_ms.saturating_mul(SUSPEND_DETECTION_FACTOR)
@@ -7349,8 +7730,8 @@ mod tests {
     /// liveness probe in place, a machine that slept leaves every monotonic schedule saying
     /// "recently", so the probe that would find the dead tunnel is not due. The detector is what
     /// makes the first probe after a wake immediate, and it is pure, so the boundary can be pinned
-    /// without a stand.
-    #[cfg(feature = "warp")]
+    /// without a stand. The upstream supervisor shares it (`ADR-0151`), so the test is not gated on
+    /// the WARP feature.
     #[test]
     fn a_late_tick_is_a_suspend_only_when_it_is_later_than_any_apply_could_be() {
         let tick_ms = 2_000;
@@ -8025,6 +8406,136 @@ mod tests {
         assert_eq!(order(&after), vec![incoming]);
         assert_eq!(after[0].socks_port, None);
         only_primary_is_first(&after);
+    }
+
+    // ── the upstream supervisor's arithmetic (`ADR-0151`) ────────────────────────────────────────
+
+    /// The retry ladder doubles and then stops. A loop that retried every tick would turn a router
+    /// reboot into a process-start loop; a loop that gave up would be the bug this fixes.
+    #[test]
+    fn the_upstream_retry_ladder_doubles_from_fifteen_seconds_and_caps_at_five_minutes() {
+        let expected = [
+            (0, 15),
+            (1, 30),
+            (2, 60),
+            (3, 120),
+            (4, 240),
+            (5, 300),
+            (6, 300),
+            (99, 300),
+        ];
+        for (failed_heals, seconds) in expected {
+            assert_eq!(
+                upstream_heal_delay(failed_heals).as_secs(),
+                seconds,
+                "after {failed_heals} failed heals"
+            );
+        }
+    }
+
+    /// Two strikes, not one: a single request can fail because one endpoint is blocked while the
+    /// tunnel itself works, and a reconnect there is a self-inflicted outage.
+    #[test]
+    fn two_consecutive_probe_failures_are_required_before_reconnecting() {
+        assert!(!upstream_strikes_reached(0));
+        assert!(!upstream_strikes_reached(1));
+        assert!(upstream_strikes_reached(2));
+        assert!(upstream_strikes_reached(3));
+    }
+
+    /// A generation change is a new plan and resets every deadline and the ladder; a suspend does
+    /// the same. Both must make the next probe and the next heal due immediately.
+    #[test]
+    fn a_new_generation_forgets_the_probe_schedule_and_the_retry_ladder() {
+        let now = Instant::now();
+        let mut state = UpstreamSupervisorState::default();
+        assert!(state.probe_due(now), "the first probe is immediate");
+        assert!(state.heal_due(now), "the first heal is immediate");
+
+        state.last_probe = Some(now);
+        state.last_heal = Some(now);
+        state.strikes = 1;
+        state.failed_heals = 3;
+        assert!(!state.probe_due(now));
+        assert!(
+            !state.heal_due(now),
+            "the ladder says two minutes, not zero"
+        );
+
+        state.observe_generation(7);
+        assert_eq!(state.generation, Some(7));
+        assert!(state.probe_due(now));
+        assert!(state.heal_due(now));
+        assert_eq!(state.strikes, 0);
+        assert_eq!(state.failed_heals, 0);
+
+        state.strikes = 2;
+        state.failed_heals = 4;
+        state.reset();
+        assert_eq!(state.generation, None);
+        assert_eq!(state.strikes, 0);
+        assert_eq!(state.failed_heals, 0);
+        assert!(state.probe_due(now));
+    }
+
+    /// An AUX-only plan is valid and must not be read as a dead Primary: restarting it every
+    /// backoff tick would bump the generation and restart the AUX for no reason.
+    #[test]
+    fn only_a_plan_with_a_primary_is_supervised() {
+        let mut desired = DesiredRuntime {
+            generation: 1,
+            profile_id: ProfileId::new(),
+            socks_enabled: true,
+            tun_enabled: false,
+            connections: vec![runtime_conn(ServerId::new(), false)],
+            chain: None,
+        };
+        assert!(!upstream_is_supervised(&desired), "AUX-only");
+        desired
+            .connections
+            .push(runtime_conn(ServerId::new(), true));
+        assert!(upstream_is_supervised(&desired));
+        desired.socks_enabled = false;
+        assert!(!upstream_is_supervised(&desired), "stopped");
+        desired.socks_enabled = true;
+        desired.connections.clear();
+        assert!(!upstream_is_supervised(&desired), "disconnected");
+    }
+
+    /// The Primary is found by its role, not by its position: AUX ordering is not a contract and a
+    /// supervisor that assumed index 0 would probe somebody else's port.
+    #[test]
+    fn the_applied_primary_is_found_by_role_not_by_position() {
+        let primary = ServerId::new();
+        let aux = ServerId::new();
+        let connection = |server_id, primary: bool| AppliedConnection {
+            server_id,
+            socks_addr: "127.0.0.1:2080".parse().expect("a literal address"),
+            primary,
+            share_lan: false,
+        };
+        let snapshot = RuntimeSnapshot {
+            desired: None,
+            applied: neko_domain::AppliedRuntime {
+                connections: vec![connection(aux, false), connection(primary, true)],
+                ..neko_domain::AppliedRuntime::default()
+            },
+            observed: neko_domain::ObservedRuntime::default(),
+            chain: neko_domain::ChainSnapshot::default(),
+        };
+        assert_eq!(
+            applied_primary(&snapshot).map(|found| found.server_id),
+            Some(primary)
+        );
+
+        let without_primary = RuntimeSnapshot {
+            applied: neko_domain::AppliedRuntime {
+                connections: vec![connection(aux, false)],
+                ..neko_domain::AppliedRuntime::default()
+            },
+            ..snapshot
+        };
+        assert!(applied_primary(&without_primary).is_none());
     }
 }
 

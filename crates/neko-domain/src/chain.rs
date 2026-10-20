@@ -61,6 +61,9 @@ pub const CHAIN_LOG_PORT_RETRY: &str = "chain.port_retry";
 pub const CHAIN_LOG_SIDECAR_RESTARTED: &str = "chain.sidecar_restarted";
 /// A chained measurement was cancelled, normally by a generation bump. Fields: `server`.
 pub const CHAIN_LOG_MEASURE_CANCELLED: &str = "chain.measure_cancelled";
+/// The applied plan's own upstream stopped answering, or its Primary was gone, and the plan was
+/// re-applied. Fields: `reason`, `generation`, `strikes`, `attempt`.
+pub const CHAIN_LOG_UPSTREAM_RESTARTED: &str = "chain.upstream_restarted";
 
 /// Every chain event name, for the static verifier and for a reader who wants the list in one place.
 pub const CHAIN_LOG_EVENTS: &[&str] = &[
@@ -70,6 +73,7 @@ pub const CHAIN_LOG_EVENTS: &[&str] = &[
     CHAIN_LOG_PORT_RETRY,
     CHAIN_LOG_SIDECAR_RESTARTED,
     CHAIN_LOG_MEASURE_CANCELLED,
+    CHAIN_LOG_UPSTREAM_RESTARTED,
 ];
 
 /// The chain **intent** (`CD-01`): `Some` means the user asked for chain mode.

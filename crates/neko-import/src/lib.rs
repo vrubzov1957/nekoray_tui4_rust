@@ -625,7 +625,9 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_wireguard_is_reported_instead_of_silently_ignored() {
+    fn malformed_wireguard_is_reported_instead_of_silently_ignored() {
+        // WireGuard is imported as `WGx` now, so the refusal is about the missing device material,
+        // not about the scheme.
         let preview = preview_text(
             "wireguard://example.invalid/config",
             source(),
@@ -637,7 +639,9 @@ mod tests {
         assert!(
             preview.invalid[0]
                 .message
-                .contains("unsupported URI scheme")
+                .contains("private key is missing"),
+            "{}",
+            preview.invalid[0].message
         );
     }
     #[test]

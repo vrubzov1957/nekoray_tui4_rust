@@ -34,7 +34,7 @@ use super::spec::WarpLaunch;
 use super::wgconf::WgAccount;
 use crate::chain::{CHAIN_HOP_TAG, chain_hop_xray, ensure_dialer_proxy};
 
-/// The `finalmask` transport key: the noise is applied to UDP, which is what WireGuard rides on.
+/// The `finalmask` transport key: the noise is applied to UDP, which is what `WireGuard` rides on.
 const FINALMASK_KIND: &str = "noise";
 
 /// How often the `WireGuard` peer sends a keepalive, in **seconds**.
@@ -182,6 +182,21 @@ fn wireguard_outbound(
     endpoint: &str,
     addresses: &[String],
 ) -> Value {
+    let mut peer = json!({
+        "publicKey": account.peer_public_key,
+        "allowedIPs": ["0.0.0.0/0", "::/0"],
+        "endpoint": endpoint,
+        // Keeps the session warm so a switch away and back does not pay a fresh handshake; see
+        // [`WG_KEEPALIVE_SECS`]. Seconds as a number, not a duration string — the type is checked.
+        "keepAlive": account.keepalive.map_or(WG_KEEPALIVE_SECS, u32::from),
+    });
+    if let Some(pre_shared_key) = &account.pre_shared_key
+        && !pre_shared_key.expose().is_empty()
+    {
+        // Xray's `WireGuardPeerConfig.PreSharedKey` (`infra/conf/wireguard.go`). It is a secret and
+        // is never logged; the field is omitted when the profile does not carry one.
+        peer["preSharedKey"] = json!(pre_shared_key.expose());
+    }
     let mut settings = json!({
         "secretKey": account.private_key.expose(),
         "address": addresses,
@@ -189,14 +204,7 @@ fn wireguard_outbound(
         // Mandatory: see the module docs. Without it this process and the product's own Xray fight
         // over routing table 10230.
         "noKernelTun": true,
-        "peers": [{
-            "publicKey": account.peer_public_key,
-            "allowedIPs": ["0.0.0.0/0", "::/0"],
-            "endpoint": endpoint,
-            // Keeps the session warm so a switch away and back does not pay a fresh handshake; see
-            // [`WG_KEEPALIVE_SECS`]. Seconds as a number, not a duration string — the type is checked.
-            "keepAlive": WG_KEEPALIVE_SECS,
-        }],
+        "peers": [peer],
     });
     if let Some(reserved) = &account.reserved
         && !reserved.is_empty()
@@ -285,6 +293,8 @@ mod tests {
             peer_public_key: wgconf::WARP_PEER_PUBLIC_KEY.to_owned(),
             mtu: 1280,
             reserved: Some(vec![117, 59, 252]),
+            pre_shared_key: None,
+            keepalive: None,
             device_id: "70d4d0b5".to_owned(),
             access_token: SecretString::new("token"),
             endpoint_ports: vec![2408, 500, 1701, 4500],
@@ -355,6 +365,25 @@ mod tests {
         assert_eq!(
             value["outbounds"][0]["settings"]["peers"][0]["keepAlive"], 25,
             "a zero keepalive is the engine default and lets the session go cold"
+        );
+    }
+
+    /// A plain `WireGuard` link can carry a pre-shared key and its own keepalive. Both are Xray peer
+    /// fields (`preSharedKey`, `keepAlive`) and must survive the import into `WGx`.
+    #[test]
+    fn an_imported_peer_carries_its_preshared_key_and_keepalive() {
+        let mut account = account();
+        account.pre_shared_key = Some(SecretString::new("cHNr"));
+        account.keepalive = Some(5);
+        let launch = render_default(&account, &WarpDecoy::none());
+        let value: Value = serde_json::from_str(&launch.config_json).expect("json");
+        assert_eq!(
+            value["outbounds"][0]["settings"]["peers"][0]["preSharedKey"],
+            "cHNr"
+        );
+        assert_eq!(
+            value["outbounds"][0]["settings"]["peers"][0]["keepAlive"],
+            5
         );
     }
 

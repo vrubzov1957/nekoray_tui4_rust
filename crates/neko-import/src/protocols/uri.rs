@@ -1,9 +1,10 @@
 use crate::normalize::{finish_draft, normalize_name};
 use base64::{Engine as _, engine::general_purpose};
 use neko_domain::{
-    Endpoint, Hysteria2Spec, ImportFormat, ImportWarning, RealityOptions, SecretString,
-    ServerDraft, ServerSpec, ShadowsocksSpec, SocksSpec, SocksVersion, SourceMeta, TlsMode,
-    TlsOptions, Transport, TrojanSpec, TuicSpec, VlessSpec, VmessSpec, XhttpMode,
+    AnyTlsSpec, DEFAULT_WG_MTU, Endpoint, Hysteria2Spec, ImportFormat, ImportWarning, NaiveSpec,
+    RealityOptions, SecretString, ServerDraft, ServerSpec, ShadowsocksSpec, SocksSpec,
+    SocksVersion, SourceMeta, TlsMode, TlsOptions, Transport, TrojanSpec, TuicSpec, VlessSpec,
+    VmessSpec, WarpDecoy, WgAccount, WgWarpSpec, XhttpMode,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -87,13 +88,30 @@ pub fn parse_uri_with_warnings(input: &str, source: SourceMeta) -> Result<Parsed
         let spec = match scheme.as_str() {
             "vless" => ServerSpec::Vless(parse_vless(&url, source)?),
             "trojan" => ServerSpec::Trojan(parse_trojan(&url, source)?),
-            "hy2" | "hysteria2" | "hysteria" => {
-                ServerSpec::Hysteria2(parse_hysteria2(&url, source)?)
+            "hy2" | "hysteria2" => ServerSpec::Hysteria2(parse_hysteria2(&url, source)?),
+            // Hysteria v1 and Hysteria2 are different wire protocols with different share-link
+            // fields. Mapping `hysteria://` onto the Hysteria2 parser would produce a config that
+            // looks imported and then cannot connect.
+            "hysteria" => {
+                return Err(
+                    "Hysteria v1 (hysteria://) is not implemented; only Hysteria2 (hysteria2://) is supported".into(),
+                );
             }
             "tuic" => ServerSpec::Tuic(parse_tuic(&url, source)?),
             "socks" | "socks5" | "socks4" | "socks4a" => {
                 ServerSpec::Socks(parse_socks(&url, source)?)
             }
+            // NaiveProxy spells its two transports in the scheme. `naive://` is accepted as the
+            // HTTP/2 form because clients in the wild emit it, but the canonical export uses the
+            // explicit `naive+https://`.
+            "naive" | "naive+https" => ServerSpec::Naive(parse_naive(&url, false, source)?),
+            "naive+quic" => ServerSpec::Naive(parse_naive(&url, true, source)?),
+            "anytls" => ServerSpec::AnyTls(parse_anytls(&url, source)?),
+            "mieru" => return Err(unsupported_protocol_message("Mieru", "mieru")),
+            "juicity" => return Err(unsupported_protocol_message("Juicity", "juicity")),
+            "ssr" => return Err(unsupported_protocol_message("ShadowsocksR", "ssr")),
+            "tg" => return Err(unsupported_protocol_message("Telegram MTProto", "tg")),
+            "wireguard" => ServerSpec::Wgx(parse_wireguard(&url, source)?),
             _ => return Err(format!("unsupported URI scheme: {scheme}")),
         };
         finish(name, spec)?
@@ -351,7 +369,7 @@ fn prepare_hierarchical_credentials(value: &str) -> Result<(String, bool), Strin
         .map_err(|_| format!("decode {scheme} userinfo: invalid UTF-8"))?;
     let encoded = if matches!(
         scheme.as_str(),
-        "tuic" | "socks" | "socks5" | "socks4" | "socks4a"
+        "tuic" | "socks" | "socks5" | "socks4" | "socks4a" | "naive" | "naive+https" | "naive+quic"
     ) {
         if let Some((username, password)) = decoded.split_once(':') {
             format!(
@@ -493,6 +511,252 @@ fn parse_tuic(url: &Url, source: SourceMeta) -> Result<TuicSpec, String> {
         udp_relay_mode: lookup(&q, &["udp_relay_mode", "udp-relay-mode"]),
         udp_over_stream: lookup(&q, &["udp_over_stream", "udp-over-stream"])
             .is_some_and(|v| boolish(&v)),
+        source,
+    })
+}
+
+/// The refusal shared by the URI and structured importers.
+///
+/// Mieru and Juicity are real protocols with real share links, and the pinned runtimes implement
+/// neither (checked against sing-box `1.14.3` and Xray `26.3.27`). The honest outcome is a named
+/// refusal: a profile that is accepted and packed into a config sing-box cannot parse would fail
+/// later with a message about an unknown outbound type, which reads like a bug in the import.
+pub(crate) fn unsupported_protocol_message(name: &str, scheme: &str) -> String {
+    format!(
+        "{name} ({scheme}://) is not supported by the pinned sing-box 1.14.3 or Xray 26.3.27 runtimes; the profile was refused instead of being packed into a config that cannot run"
+    )
+}
+
+/// `WireGuard` is different from Mieru or Juicity: the pinned engines **do** implement it, and this
+/// product already runs it through the Xray sidecar as the `WGx` node kind (`ADR-0117`). The URI is
+/// therefore imported as `WGx`, not refused. This message is kept for the structured importers that
+/// see a `WireGuard` *outbound* in a sing-box config, which the pinned sing-box does not accept.
+pub(crate) fn unsupported_wireguard_message() -> String {
+    "WireGuard (wireguard://) is imported through the Xray sidecar as a WGx node; a sing-box `wireguard` *outbound* is not supported because the pinned sing-box exposes WireGuard as an endpoint, not an outbound".into()
+}
+
+/// Parse a `wireguard://` share link into the existing `WGx` node kind.
+///
+/// The shape is the one clients emit:
+/// `wireguard://<private-key>@<host>:<port>?publickey=...&address=...&mtu=...&reserved=...`.
+/// Xray's `wireguard` outbound (which the `WGx` sidecar already renders) accepts exactly these
+/// fields, so an imported node can live in any group, not only the WARP one.
+fn parse_wireguard(url: &Url, source: SourceMeta) -> Result<WgWarpSpec, String> {
+    let q = query(url);
+    // AmneziaWG's noise is not the same recipe as the `finalmask` decoy the WGx sidecar renders.
+    // Ignoring it would connect with no obfuscation, which is worse than refusing.
+    if ["wnoise", "wnoisecount", "wnoisedelay", "wpayloadsize"]
+        .iter()
+        .any(|key| q.contains_key(*key))
+    {
+        return Err(
+            "AmneziaWG noise parameters (wnoise/wnoisecount/wnoisedelay/wpayloadsize) are not representable by the Xray WireGuard outbound; the profile was refused instead of connecting without its obfuscation"
+                .into(),
+        );
+    }
+    let private_key = {
+        let from_userinfo = percent_decode(url.username());
+        if from_userinfo.is_empty() {
+            url.password()
+                .map(percent_decode)
+                .or_else(|| wireguard_key(&q, &["privatekey", "private_key", "secretkey"]))
+        } else {
+            Some(from_userinfo)
+        }
+    }
+    .filter(|value| !value.trim().is_empty())
+    .ok_or("WireGuard private key is missing")?;
+    let peer_public_key = wireguard_key(&q, &["publickey", "public_key"])
+        .filter(|value| !value.trim().is_empty())
+        .ok_or("WireGuard peer public key is missing")?;
+    let address = lookup(&q, &["address"])
+        .filter(|value| !value.trim().is_empty())
+        .ok_or("WireGuard address is missing")?;
+    let (address_v4, address_v6) = wireguard_addresses(&address)?;
+    let mtu = match lookup(&q, &["mtu"]) {
+        Some(value) => value
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| format!("WireGuard MTU is not a number: {value:?}"))?,
+        None => DEFAULT_WG_MTU,
+    };
+    if mtu == 0 {
+        return Err("WireGuard MTU must be greater than zero".into());
+    }
+    let keepalive = lookup(
+        &q,
+        &["keepalive", "persistentkeepalive", "persistent_keepalive"],
+    )
+    .map(|value| {
+        value
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| format!("WireGuard keepalive is not a number: {value:?}"))
+    })
+    .transpose()?;
+    let reserved = match lookup(&q, &["reserved"]) {
+        Some(value) if !value.trim().is_empty() => {
+            let bytes = value
+                .split(',')
+                .map(|part| {
+                    part.trim()
+                        .parse::<u8>()
+                        .map_err(|_| format!("WireGuard reserved byte is not a number: {part:?}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if bytes.len() != 3 {
+                return Err(
+                    "WireGuard reserved must be exactly three comma-separated bytes".into(),
+                );
+            }
+            Some(bytes)
+        }
+        _ => None,
+    };
+    let host = url
+        .host_str()
+        .ok_or("WireGuard endpoint host is missing")?
+        .trim()
+        .to_owned();
+    if host.parse::<std::net::IpAddr>().is_err() {
+        return Err(format!(
+            "WireGuard endpoint {host:?} is a host name; the Xray sidecar needs a literal IP address"
+        ));
+    }
+    Ok(WgWarpSpec {
+        tunnel: Endpoint {
+            host,
+            port: url.port().unwrap_or(51820),
+        },
+        account: WgAccount {
+            private_key: SecretString::new(private_key),
+            address_v4,
+            address_v6,
+            peer_public_key,
+            mtu,
+            reserved,
+            pre_shared_key: wireguard_key(&q, &["presharedkey", "pre_shared_key", "psk"])
+                .filter(|value| !value.trim().is_empty())
+                .map(SecretString::new),
+            keepalive,
+            device_id: String::new(),
+            access_token: SecretString::new(""),
+            // One explicit port means "this is the endpoint", not a WARP registration's advertised
+            // pool; `attempts_for` reads a one-entry list as pinned and never sweeps Cloudflare.
+            endpoint_ports: vec![url.port().unwrap_or(51820)],
+            created_at_ms: 0,
+        },
+        decoy: WarpDecoy::none(),
+        source,
+    })
+}
+
+/// A `WireGuard` key from the query, with the `+` repair.
+///
+/// `application/x-www-form-urlencoded` decodes a raw `+` as a space. Base64 never contains a space,
+/// so a space in a key is a `+` the producer did not escape. `%2B` is decoded to `+` already.
+fn wireguard_key(q: &HashMap<String, String>, names: &[&str]) -> Option<String> {
+    lookup(q, names).map(|value| value.replace(' ', "+"))
+}
+
+/// Split the URI's `address` list into the one `IPv4` and one `IPv6` address `WgAccount` holds.
+pub(crate) fn wireguard_addresses(raw: &str) -> Result<(String, String), String> {
+    let mut v4 = None;
+    let mut v6 = None;
+    for part in raw.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let address = part.split('/').next().unwrap_or(part).trim();
+        match address.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(value)) => {
+                if v4.replace(value.to_string()).is_some() {
+                    return Err("WireGuard profile carries more than one IPv4 address".into());
+                }
+            }
+            Ok(std::net::IpAddr::V6(value)) => {
+                if v6.replace(value.to_string()).is_some() {
+                    return Err("WireGuard profile carries more than one IPv6 address".into());
+                }
+            }
+            Err(_) => {
+                return Err(format!("WireGuard address {part:?} is not an IP address"));
+            }
+        }
+    }
+    if v4.is_none() && v6.is_none() {
+        return Err("WireGuard profile has no tunnel address".into());
+    }
+    Ok((v4.unwrap_or_default(), v6.unwrap_or_default()))
+}
+
+fn parse_anytls(url: &Url, source: SourceMeta) -> Result<AnyTlsSpec, String> {
+    let q = query(url);
+    let mut tls = parse_tls(&q);
+    // AnyTLS has no cleartext mode. Corpus links often say `security=none` while still carrying an
+    // SNI; that is a client-side label, not an instruction to speak plaintext.
+    if tls.mode == TlsMode::Disabled {
+        tls.mode = TlsMode::Tls;
+    }
+    let password = {
+        let from_userinfo = percent_decode(url.username());
+        if from_userinfo.is_empty() {
+            url.password()
+                .map(percent_decode)
+                .or_else(|| lookup(&q, &["password"]))
+        } else {
+            Some(from_userinfo)
+        }
+    }
+    .filter(|value| !value.is_empty())
+    .ok_or("AnyTLS password is missing")?;
+    Ok(AnyTlsSpec {
+        endpoint: endpoint_with_default(url, 443)?,
+        password: SecretString::new(password),
+        tls,
+        source,
+    })
+}
+
+fn parse_naive(url: &Url, quic_scheme: bool, source: SourceMeta) -> Result<NaiveSpec, String> {
+    let q = query(url);
+    let mut tls = parse_tls(&q);
+    // NaiveProxy has no cleartext mode. A link that omitted `security` still means TLS, and the
+    // normalizer records the repair rather than letting the compiler emit an impossible outbound.
+    if tls.mode == TlsMode::Disabled {
+        tls.mode = TlsMode::Tls;
+    }
+    let username = {
+        let from_userinfo = percent_decode(url.username());
+        if from_userinfo.is_empty() {
+            lookup(&q, &["username", "user"])
+        } else {
+            Some(from_userinfo)
+        }
+    }
+    .filter(|value| !value.trim().is_empty());
+    let password = url
+        .password()
+        .map(percent_decode)
+        .or_else(|| lookup(&q, &["password"]))
+        .filter(|value| !value.is_empty());
+    match (&username, &password) {
+        (None, Some(_)) => {
+            return Err("NaiveProxy password is present without a username".into());
+        }
+        (Some(_), None) => {
+            return Err("NaiveProxy password is missing".into());
+        }
+        _ => {}
+    }
+    let quic = quic_scheme || lookup(&q, &["quic"]).is_some_and(|value| boolish(&value));
+    Ok(NaiveSpec {
+        endpoint: endpoint_with_default(url, 443)?,
+        username: username.map(SecretString::new),
+        password: password.map(SecretString::new),
+        quic,
+        tls,
         source,
     })
 }
@@ -1478,5 +1742,212 @@ mod tests {
                 .any(|warning| warning.code == "repair_vless_opaque_base64")
         );
         assert_eq!(parsed.draft.name, "opaque");
+    }
+
+    /// The credential is the part a colon-bearing userinfo can lose: the generic pre-pass treats
+    /// the whole `user:password` as one component unless the scheme is known to carry both.
+    #[test]
+    fn naive_https_link_keeps_basic_credentials_tls_and_sni() {
+        let parsed = parse_uri_with_warnings(
+            "naive+https://alice:s3cr%3At@naive.example:8443?sni=cdn.example#Tokyo",
+            source(),
+        )
+        .expect("parse naive link");
+        let ServerSpec::Naive(spec) = &parsed.draft.spec else {
+            panic!("expected Naive");
+        };
+        assert_eq!(spec.endpoint.host, "naive.example");
+        assert_eq!(spec.endpoint.port, 8443);
+        assert_eq!(
+            spec.username.as_ref().map(SecretString::expose),
+            Some("alice")
+        );
+        assert_eq!(
+            spec.password.as_ref().map(SecretString::expose),
+            Some("s3cr:t")
+        );
+        assert!(!spec.quic);
+        assert_eq!(spec.tls.mode, TlsMode::Tls);
+        assert_eq!(spec.tls.server_name.as_deref(), Some("cdn.example"));
+        let canonical = parsed.draft.canonical_uri.expect("canonical uri");
+        assert!(canonical.starts_with("naive+https://alice:s3cr%3At@naive.example:8443?"));
+        assert!(canonical.ends_with("#Tokyo"));
+    }
+
+    #[test]
+    fn naive_quic_scheme_sets_quic_and_the_default_port_is_443() {
+        let parsed = parse_uri_with_warnings("naive+quic://bob:pw@naive.example#q", source())
+            .expect("parse");
+        let ServerSpec::Naive(spec) = &parsed.draft.spec else {
+            panic!("expected Naive");
+        };
+        assert!(spec.quic);
+        assert_eq!(spec.endpoint.port, 443);
+        assert_eq!(spec.tls.mode, TlsMode::Tls);
+        assert!(
+            parsed
+                .draft
+                .canonical_uri
+                .is_some_and(|uri| uri.starts_with("naive+quic://"))
+        );
+    }
+
+    #[test]
+    fn naive_credentials_must_be_a_pair() {
+        let missing_password =
+            parse_uri_with_warnings("naive+https://alice@naive.example", source())
+                .expect_err("username without password");
+        assert!(missing_password.contains("password is missing"));
+        let missing_username =
+            parse_uri_with_warnings("naive+https://:secret@naive.example", source())
+                .expect_err("password without username");
+        assert!(missing_username.contains("without a username"));
+    }
+
+    /// A profile the pinned runtimes cannot run is refused by name, not packed and failed later.
+    #[test]
+    fn mieru_and_juicity_are_refused_by_name() {
+        for (scheme, name) in [("mieru", "Mieru"), ("juicity", "Juicity")] {
+            let error =
+                parse_uri_with_warnings(&format!("{scheme}://secret@example.com:443#x"), source())
+                    .expect_err("must be refused");
+            assert!(error.contains(name), "unexpected message: {error}");
+            assert!(error.contains("not supported"));
+        }
+    }
+
+    #[test]
+    fn anytls_link_keeps_password_and_forces_tls() {
+        let parsed = parse_uri_with_warnings(
+            "anytls://secret@anytls.example:8443?security=none&sni=cdn.example&allowInsecure=1&type=tcp&udp=1#Tokyo",
+            source(),
+        )
+        .expect("parse anytls link");
+        let ServerSpec::AnyTls(spec) = &parsed.draft.spec else {
+            panic!("expected AnyTLS");
+        };
+        assert_eq!(spec.endpoint.host, "anytls.example");
+        assert_eq!(spec.endpoint.port, 8443);
+        assert_eq!(spec.password.expose(), "secret");
+        assert_eq!(spec.tls.mode, TlsMode::Tls);
+        assert_eq!(spec.tls.server_name.as_deref(), Some("cdn.example"));
+        assert!(spec.tls.allow_insecure);
+        let canonical = parsed.draft.canonical_uri.expect("canonical uri");
+        assert!(canonical.starts_with("anytls://secret@anytls.example:8443?"));
+        assert!(canonical.contains("security=tls"));
+        assert!(canonical.contains("sni=cdn%2Eexample"));
+        assert!(canonical.ends_with("#Tokyo"));
+    }
+
+    #[test]
+    fn anytls_without_a_password_is_refused() {
+        let error = parse_uri_with_warnings("anytls://anytls.example:443#x", source())
+            .expect_err("password is required");
+        assert!(error.contains("password is missing"), "{error}");
+    }
+
+    /// `WireGuard` is not refused: the product already runs it as `WGx` through the Xray sidecar.
+    #[test]
+    fn wireguard_link_maps_onto_the_existing_wgx_node() {
+        let parsed = parse_uri_with_warnings(
+            "wireguard://cHJpdmF0ZS1rZXktcGxhY2Vob2xkZXI=@162.159.195.6:908?address=172.16.0.2%2F32%2C2001%3Adb8%3A%3A1%2F128&presharedkey=cHNrLXBsYWNlaG9sZGVy&reserved=243%2C37%2C62&publickey=cHVibGljLWtleS1wbGFjZWhvbGRlcg%3D%3D&mtu=1280&keepalive=5#wg",
+            source(),
+        )
+        .expect("parse wireguard link");
+        let ServerSpec::Wgx(spec) = &parsed.draft.spec else {
+            panic!("expected WGx");
+        };
+        assert_eq!(spec.tunnel.host, "162.159.195.6");
+        assert_eq!(spec.tunnel.port, 908);
+        assert_eq!(
+            spec.account.private_key.expose(),
+            "cHJpdmF0ZS1rZXktcGxhY2Vob2xkZXI="
+        );
+        assert_eq!(
+            spec.account.peer_public_key,
+            "cHVibGljLWtleS1wbGFjZWhvbGRlcg=="
+        );
+        assert_eq!(spec.account.address_v4, "172.16.0.2");
+        assert_eq!(spec.account.address_v6, "2001:db8::1");
+        assert_eq!(
+            spec.account
+                .pre_shared_key
+                .as_ref()
+                .map(SecretString::expose),
+            Some("cHNrLXBsYWNlaG9sZGVy")
+        );
+        assert_eq!(spec.account.reserved.as_deref(), Some(&[243, 37, 62][..]));
+        assert_eq!(spec.account.keepalive, Some(5));
+        assert_eq!(spec.account.mtu, 1280);
+        assert_eq!(spec.account.endpoint_ports, vec![908]);
+        assert!(spec.decoy.is_effectively_empty());
+        let canonical = parsed.draft.canonical_uri.expect("canonical wireguard uri");
+        assert!(canonical.starts_with("wireguard://"));
+        assert!(canonical.contains("address=172%2E16%2E0%2E2%2F32%2C2001%3Adb8%3A%3A1%2F128"));
+        assert!(canonical.contains("presharedkey=cHNrLXBsYWNlaG9sZGVy"));
+        assert!(canonical.contains("keepalive=5"));
+        assert!(canonical.ends_with("#wg"));
+        // The canonical form is itself importable and keeps the device material.
+        let again = parse_uri_with_warnings(&canonical, source()).expect("reparse canonical");
+        let ServerSpec::Wgx(again) = again.draft.spec else {
+            panic!("expected WGx");
+        };
+        assert_eq!(
+            again.account.private_key.expose(),
+            spec.account.private_key.expose()
+        );
+        assert_eq!(again.account.peer_public_key, spec.account.peer_public_key);
+    }
+
+    /// Base64 keys contain `/`, `+` and `=`. The userinfo pre-pass must encode them without turning
+    /// a raw `+` into a space, which is the classic share-link corruption.
+    #[test]
+    fn wireguard_private_key_with_base64_specials_round_trips() {
+        let key = "wDjpZ65lv00Y/kR+UDYyu3VAadkD+Rtp2vvi5dJIcXI=";
+        let uri = format!(
+            "wireguard://{key}@162.159.195.6:908?address=172.16.0.2%2F32&publickey=cHVibGlj"
+        );
+        let parsed = parse_uri_with_warnings(&uri, source()).expect("parse special key");
+        let ServerSpec::Wgx(spec) = &parsed.draft.spec else {
+            panic!("expected WGx");
+        };
+        assert_eq!(spec.account.private_key.expose(), key);
+        let canonical = parsed.draft.canonical_uri.expect("canonical");
+        let again = parse_uri_with_warnings(&canonical, source()).expect("reparse canonical");
+        let ServerSpec::Wgx(again) = again.draft.spec else {
+            panic!("expected WGx");
+        };
+        assert_eq!(again.account.private_key.expose(), key);
+    }
+
+    #[test]
+    fn amneziawg_noise_is_refused_instead_of_silently_dropped() {
+        let error = parse_uri_with_warnings(
+            "wireguard://cHJpdmF0ZQ==@162.159.195.6:908?address=172.16.0.2%2F32&publickey=cHVibGlj&wnoise=random&wnoisecount=5#wg",
+            source(),
+        )
+        .expect_err("noise is not representable");
+        assert!(error.contains("AmneziaWG"), "{error}");
+    }
+
+    #[test]
+    fn ssr_tg_and_hysteria_v1_are_refused_by_name() {
+        for (uri, expected) in [
+            (
+                "ssr://MTE2LjE2Mi4xMjAuNTk6NTY2OmF1dGhfYWVzMTI4X21kNTpjaGFjaGEyMC1pZXRmOnBsYWluOmJXSnNZVzVyTVhCdmNuUT0vP2dyb3VwPQ==",
+                "ShadowsocksR",
+            ),
+            (
+                "tg://proxy?server=example.com&port=443&secret=secret",
+                "Telegram MTProto",
+            ),
+            (
+                "hysteria://example.com:443?auth=secret&peer=example.com",
+                "Hysteria v1",
+            ),
+        ] {
+            let error = parse_uri_with_warnings(uri, source()).expect_err("must be refused");
+            assert!(error.contains(expected), "{uri}: {error}");
+        }
     }
 }

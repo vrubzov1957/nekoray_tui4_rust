@@ -14,6 +14,17 @@ const URI_SCHEMES: &[&str] = &[
     "hysteria2://",
     "hysteria://",
     "wireguard://",
+    "anytls://",
+    // NaiveProxy has two scheme spellings, and the bare form is accepted by some clients.
+    "naive://",
+    "naive+https://",
+    "naive+quic://",
+    // Recognised so the importer can refuse them by name instead of misclassifying a line as
+    // Base64 or Mixed text. None of these exists in the pinned runtimes.
+    "mieru://",
+    "juicity://",
+    "ssr://",
+    "tg://",
 ];
 
 /// Cheap first-stage classifier. It deliberately avoids allocating a lower-cased copy of the
@@ -147,6 +158,37 @@ mod tests {
         assert_eq!(
             detect_format(r#"{"outbounds":[{"type":"vless"}]}"#),
             ImportFormat::SingBoxJson
+        );
+    }
+
+    /// A scheme the parser supports must reach the parser. `AnyTLS` was implemented but not listed
+    /// here, so a pasted link fell through to the Base64 path and was reported as garbage.
+    #[test]
+    fn anytls_and_named_refusals_are_uri_lines() {
+        assert_eq!(
+            detect_format("anytls://secret@example.com:443#Tokyo"),
+            ImportFormat::Uri
+        );
+        assert_eq!(
+            detect_format("ssr://MTE2LjE2Mi4xMjAuNTk6NTY2OnBsYWlu"),
+            ImportFormat::Uri
+        );
+        assert_eq!(
+            detect_format("tg://proxy?server=example.com&port=443&secret=x"),
+            ImportFormat::Uri
+        );
+        // A list whose **first** line is a known scheme is `Uri`, not `Mixed` — however many lines
+        // follow. `Mixed` is the shape whose first line is *not* a URI (a leading comment, a stray
+        // header), and the line that decides it is then found by walking the lines. Both halves are
+        // asserted, because a scheme added to `URI_SCHEMES` has to be found on either path: the
+        // first line is read by one test, every other line by the other.
+        assert_eq!(
+            detect_format("vless://id@example.com:443#a\nanytls://p@example.com:443#b"),
+            ImportFormat::Uri
+        );
+        assert_eq!(
+            detect_format("# a subscription\nanytls://p@example.com:443#b"),
+            ImportFormat::Mixed
         );
     }
 

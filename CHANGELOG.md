@@ -1,5 +1,84 @@
 # Changelog
 
+## Unreleased — iteration 56
+
+### The plan survives a dead upstream (`ADR-0151`)
+
+- **The report: when the upstream link goes away — a router reboot, a Wi-Fi change, an ISP drop — the
+  connection does not come back, and with chain mode on, everything riding the Primary goes down with
+  it.** The maintainer's own observation names the machine that already works: the sleep/hang watchdog
+  recovers a suspended or hung tunnel correctly and says so in the log. The gap was not that recovery
+  is missing, but that **recovery could not see this failure**. Every health signal the product had
+  was about the local process: `sing-box` stays alive and its SOCKS listener keeps accepting while the
+  remote server has been unreachable for an hour, so the plan reads `Running` forever.
+- **The applied Primary's own local SOCKS listener is now asked for an HTTPS response through itself**
+  (`crates/neko-runtime/src/upstream.rs`). One question covers every node kind, chain mode (the
+  Primary is the chain's first hop), TUN (the Primary is the TUN bridge's exit) and a WARP node (whose
+  Primary dials the sidecar). The proxy is spelled `socks5h://` so DNS happens remotely, redirects are
+  not followed so a captive portal cannot count as a tunnel, and **any** HTTP status is success —
+  once a response exists the path carried bytes both ways, and treating `403` as "the link is down"
+  would reconnect a working tunnel because a CDN disliked the exit address. Two endpoints are tried,
+  the second only when the first fails at the transport layer.
+- **A second defect in the same loop is fixed: a plan that is desired but no longer applied is healed
+  too.** The sidecar supervisor began with `if applied_keys.is_empty() { return; }`, and
+  `detect_runtime_exit` **clears** `applied.connections` when the Primary exits — so it returned at
+  exactly the moment a restart was most needed, and a plan that died while the router was rebooting was
+  never retried. The new supervisor heals `Missing` (no applied Primary, or the Primary slot is not
+  `Running`) on the same ladder as `Silent`.
+- **The retry is bounded, never abandoned: 15 s doubling to a 5-minute ceiling.** A router can take
+  minutes to come back, so retrying every tick would turn a network outage into a process-start loop;
+  the cap keeps trying for as long as the user's `desired` plan exists. The ladder is reset by a
+  **successful probe**, not by a successful apply — an apply can succeed while the router is still
+  down, and that must not look like recovery. Heals are serialised with `move_gate`, re-read the
+  snapshot under the gate, and are a no-op on a generation mismatch, so a heal cannot restart a node
+  the user just chose. Nothing is healed when `desired` is absent: the user stopped the runtime.
+- **Recovery is one mechanism, not two.** The wall-clock suspend detector is shared with the sidecar
+  loop, so a wake probes immediately in both. A seventh diagnostic joins §9's set —
+  `chain.upstream_restarted`, carrying the reason, the strikes and the attempt number — and the static
+  verifier's "six events" invariant is now "every event", so the next one cannot be added silently.
+
+### A `WGx` sidecar is asked the question its own link can answer (`ADR-0154`)
+
+- **The fault was one question asked of two different things.** `ADR-0144`'s liveness probe demands
+  Cloudflare's `warp=on|plus` answer, which is right for MASQUE and wrong for a plain WireGuard link:
+  a `WGx` node is a WireGuard *server*, not a Cloudflare WARP *device*, and has no `cdn-cgi/trace`
+  claim to make. Asking it for `warp=on` condemns a working tunnel, restarts it, and asks again —
+  forever. This is the node kind the report names, so the new supervisor would have inherited the
+  defect the moment it began probing sidecars.
+- **The question is now a property of the sidecar, decided once and stored.** `WarpSecrets::
+  requires_warp_probe()` is MASQUE, or a WireGuard record whose port list is not exactly one — a
+  registration's pool is swept, a plain `wireguard://` link pins its single port. The verdict that
+  admits a variant at start and the question that later judges that same sidecar are now the same
+  question by construction, instead of two calls to `secrets` that could disagree. A `WGx` node's `l`
+  was already the ordinary sing-box latency measurement through a synthetic SOCKS bridge, not a WARP
+  sweep; that is left alone, so there is still one notion of "reachable".
+- **A `WGx` row can now be an imported plain WireGuard link**, so its details rows are conditional:
+  the WARP-specific ones appear only when the row is one, `Endpoint ports` replaces
+  `Advertised ports` when there is no device, and the pre-shared key and keepalive are shown when set.
+
+### NaiveProxy and AnyTLS are node kinds (`ADR-0152`, `ADR-0153`)
+
+- **NaiveProxy is implemented end to end** — URI (`naive+https://`, `naive+quic://`, and the bare
+  `naive://`), sing-box JSON, Clash YAML and legacy Neko JSON; canonical URI, de-duplication, the
+  details pane and a `naive` outbound built by the pinned sing-box 1.14.3. It is a first-class kind,
+  not a Trojan variant: the credential is HTTP Basic over an HTTP/2 or HTTP/3 CONNECT tunnel.
+- **Only the TLS fields that outbound accepts are emitted.** sing-box's NaiveProxy outbound takes
+  `enabled`, `server_name` and a custom certificate, and rejects `insecure`, a non-empty `alpn`, uTLS,
+  Reality, pins and version bounds at startup. The normalizer therefore marks such a profile
+  *runtime-incompatible* rather than dropping a security decision silently, and the compiler fails
+  closed naming the field — silently dropping `insecure` would turn a deliberately insecure profile
+  into a secure one that then fails to connect.
+- **AnyTLS is a node kind of its own** (`anytls://`, `type: "anytls"`), not a Trojan with a flag: the
+  framing, padding and UDP-over-TCP treatment are its own. TLS is mandatory, and unlike NaiveProxy no
+  option is dropped — the pinned outbound accepts the full TLS container, uTLS and Reality included.
+- **A scheme the parser supports now reaches the parser.** `anytls://` was implemented but not listed
+  in the detector, so a pasted link fell through to the Base64 path and was reported as garbage.
+- **Mieru, Juicity, `ssr://` and `tg://` are recognised and refused by name** — *"Mieru is not
+  supported by the pinned runtimes (sing-box 1.14.3, xray 26.3.27)"* — instead of arriving as
+  "unsupported URI scheme" or as malformed Base64. A user pasting a real Mieru link has made no typo,
+  and the refusal says so. Support is decided by what the pinned engines implement, not by what a
+  protocol deserves.
+
 ## Unreleased — iteration 55
 
 ### The carrier is a named context, and the product can start it (`ADR-0150`)

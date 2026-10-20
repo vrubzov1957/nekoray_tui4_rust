@@ -746,6 +746,35 @@ fn outbound(spec: &ServerSpec) -> Result<Value, String> {
             }
             x
         }
+        ServerSpec::AnyTls(v) => {
+            if v.tls.mode == TlsMode::Disabled {
+                return Err("anytls outbound requires TLS".into());
+            }
+            let mut x = json!({
+                "type":"anytls",
+                "server":v.endpoint.host,
+                "server_port":v.endpoint.port,
+                "password":v.password.expose()
+            });
+            add_tls(&mut x, &v.tls);
+            x
+        }
+        ServerSpec::Naive(v) => {
+            let mut x = json!({
+                "type":"naive",
+                "server":v.endpoint.host,
+                "server_port":v.endpoint.port,
+                "quic":v.quic
+            });
+            if let Some(username) = &v.username {
+                x["username"] = json!(username.expose());
+            }
+            if let Some(password) = &v.password {
+                x["password"] = json!(password.expose());
+            }
+            x["tls"] = naive_tls(&v.tls)?;
+            x
+        }
         // A WARP node is a **SOCKS dial to its own sidecar** from the plan's point of view
         // (`ADR-0117`, as `ADR-0113` decided) — but the dial address is a *start-time* decision
         // over the ordinary AUX pool, and this module is a pure function over the spec: the spec no
@@ -815,6 +844,36 @@ fn add_transport_tls(
     Ok(())
 }
 
+/// The TLS block a `NaiveProxy` outbound accepts, and nothing else.
+///
+/// sing-box's `protocol/naive/outbound.go` rejects `insecure`, non-empty `alpn`, uTLS, Reality,
+/// pins and version bounds at startup. Emitting them would produce a config that `sing-box check`
+/// refuses with a message about a field the user never chose to set here; failing in the compiler
+/// names the field and the reason. The normalizer marks such profiles unsupported before they reach
+/// this function, so this arm is for a spec written by an older build or edited by hand.
+fn naive_tls(tls: &neko_domain::TlsOptions) -> Result<Value, String> {
+    if tls.mode == TlsMode::Reality {
+        return Err("naive outbound cannot represent Reality".into());
+    }
+    if tls.allow_insecure {
+        return Err("naive outbound cannot represent insecure TLS".into());
+    }
+    if !tls.alpn.is_empty() {
+        return Err("naive outbound cannot represent a custom ALPN list".into());
+    }
+    if tls.utls_fingerprint.is_some() {
+        return Err("naive outbound cannot represent a uTLS fingerprint".into());
+    }
+    if tls.certificate_pin_sha256.is_some() {
+        return Err("naive outbound cannot represent a certificate pin".into());
+    }
+    let mut value = json!({"enabled":true});
+    if let Some(server_name) = tls.server_name.as_deref() {
+        value["server_name"] = json!(sing_box_server_name(server_name));
+    }
+    Ok(value)
+}
+
 fn add_tls(x: &mut Value, tls: &neko_domain::TlsOptions) {
     add_tls_with_pin_policy(x, tls, true);
 }
@@ -876,8 +935,8 @@ fn slot(
 mod tests {
     use super::*;
     use neko_domain::{
-        Endpoint, GroupId, Hysteria2Spec, ImportFormat, ProfileId, RuleId, SecretString,
-        ShadowsocksSpec, SourceKind, SourceMeta, TlsOptions, VlessSpec,
+        Endpoint, GroupId, Hysteria2Spec, ImportFormat, NaiveSpec, ProfileId, RealityOptions,
+        RuleId, SecretString, ShadowsocksSpec, SourceKind, SourceMeta, TlsOptions, VlessSpec,
     };
 
     /// No exclusions of either kind.
@@ -1434,6 +1493,95 @@ mod tests {
             without["inbounds"][0].get("exclude_interface").is_none(),
             "an empty exclusion list must omit the key, not write it empty"
         );
+    }
+
+    fn naive_spec(tls: TlsOptions, quic: bool) -> ServerSpec {
+        ServerSpec::Naive(NaiveSpec {
+            endpoint: Endpoint {
+                host: "naive.example".into(),
+                port: 443,
+            },
+            username: Some(SecretString::new("alice")),
+            password: Some(SecretString::new("secret")),
+            quic,
+            tls,
+            source: source(),
+        })
+    }
+
+    /// The exact outbound shape sing-box's `protocol/naive` expects, and **only** the TLS fields it
+    /// accepts: no `insecure: false`, no empty `alpn`, no uTLS. Those are not cosmetic — sing-box
+    /// rejects a non-empty `alpn` and an enabled `insecure` outright.
+    #[test]
+    fn naive_outbound_is_type_naive_with_minimal_tls() {
+        let mapped = outbound(&naive_spec(
+            TlsOptions {
+                mode: TlsMode::Tls,
+                server_name: Some("cdn.example:443".into()),
+                ..TlsOptions::default()
+            },
+            true,
+        ))
+        .expect("map naive outbound");
+        assert_eq!(mapped["type"], "naive");
+        assert_eq!(mapped["server"], "naive.example");
+        assert_eq!(mapped["server_port"], 443);
+        assert_eq!(mapped["username"], "alice");
+        assert_eq!(mapped["password"], "secret");
+        assert_eq!(mapped["quic"], true);
+        assert_eq!(mapped["tls"]["enabled"], true);
+        assert_eq!(mapped["tls"]["server_name"], "cdn.example");
+        assert!(
+            mapped["tls"].get("insecure").is_none(),
+            "sing-box rejects an explicit insecure field on naive"
+        );
+        assert!(
+            mapped["tls"].get("alpn").is_none(),
+            "an empty alpn list is still a field sing-box refuses"
+        );
+        assert_eq!(mapped["domain_resolver"]["server"], "direct");
+    }
+
+    #[test]
+    fn naive_outbound_fails_closed_on_tls_fields_sing_box_rejects() {
+        let cases = [
+            TlsOptions {
+                mode: TlsMode::Tls,
+                allow_insecure: true,
+                ..TlsOptions::default()
+            },
+            TlsOptions {
+                mode: TlsMode::Tls,
+                alpn: vec!["h2".into()],
+                ..TlsOptions::default()
+            },
+            TlsOptions {
+                mode: TlsMode::Tls,
+                utls_fingerprint: Some("chrome".into()),
+                ..TlsOptions::default()
+            },
+            TlsOptions {
+                mode: TlsMode::Tls,
+                certificate_pin_sha256: Some("AAAA".into()),
+                ..TlsOptions::default()
+            },
+            TlsOptions {
+                mode: TlsMode::Reality,
+                reality: Some(RealityOptions {
+                    public_key: "0123456789abcdef".into(),
+                    short_id: None,
+                }),
+                ..TlsOptions::default()
+            },
+        ];
+        for tls in cases {
+            let error = outbound(&naive_spec(tls.clone(), false))
+                .expect_err("sing-box cannot represent this TLS block");
+            assert!(
+                error.contains("naive outbound cannot represent"),
+                "unexpected message for {tls:?}: {error}"
+            );
+        }
     }
 
     #[test]

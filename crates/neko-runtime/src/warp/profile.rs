@@ -124,6 +124,21 @@ impl WarpSecrets {
         self.unusable_because().is_none()
     }
 
+    /// Whether a liveness probe must require Cloudflare's `warp=on|plus` answer.
+    ///
+    /// A plain `wireguard://` link is a `WireGuard` server, not a Cloudflare WARP device: it carries
+    /// exactly one pinned endpoint port and no `cdn-cgi/trace` claim to make. Asking it for
+    /// `warp=on` would condemn a working tunnel and restart it forever. Everything else — MASQUE,
+    /// a generated WARP registration, and an imported WARP `.conf` (whose port list is empty and
+    /// therefore swept) — keeps the WARP-specific question.
+    #[must_use]
+    pub fn requires_warp_probe(&self) -> bool {
+        match self {
+            Self::Masque(_) => true,
+            Self::WireGuard(material) => material.account.endpoint_ports.len() != 1,
+        }
+    }
+
     /// Why these secrets cannot be launched, in a sentence, or `None`.
     ///
     /// The checks are the ones each renderer performs anyway, lifted to where a caller can ask
@@ -254,6 +269,15 @@ pub fn attempts_for(
             } else {
                 material.account.endpoint_ports.clone()
             };
+            // A one-entry list is not a WARP registration's pool: it is the single endpoint a plain
+            // `wireguard://` link named. Sweeping Cloudflare's addresses from there would dial
+            // unrelated servers, so the table is exactly that endpoint and nothing else.
+            if registered.len() == 1 {
+                return Ok(vec![WarpAttempt::Endpoint {
+                    address: material.endpoint.clone(),
+                    port: registered[0],
+                }]);
+            }
             let mut attempts = Vec::with_capacity(MAX_ATTEMPTS);
             // The own address first: it is the one address with a per-device provenance, and when it
             // is a good draw it succeeds on the first probe. One attempt, because the measurement is
@@ -488,6 +512,8 @@ mod tests {
             peer_public_key: super::super::wgconf::WARP_PEER_PUBLIC_KEY.to_owned(),
             mtu: 1280,
             reserved: Some(vec![117, 59, 252]),
+            pre_shared_key: None,
+            keepalive: None,
             device_id: "70d4d0b5".to_owned(),
             access_token: SecretString::new("token"),
             endpoint_ports: vec![2408, 500, 1701, 4500],
@@ -524,6 +550,16 @@ mod tests {
             masque.wireguard().is_none(),
             "the wrong half is not reachable"
         );
+    }
+
+    /// A plain `WireGuard` link has no `warp=on` to return. Its one pinned port is what selects the
+    /// generic liveness question; a WARP profile keeps the Cloudflare one.
+    #[test]
+    fn a_pinned_plain_wireguard_profile_does_not_require_a_warp_trace() {
+        assert!(!wg(vec![908], "162.159.195.6").requires_warp_probe());
+        assert!(wg(Vec::new(), "162.159.195.6").requires_warp_probe());
+        assert!(wg(vec![2408, 500, 1701, 4500], "162.159.195.6").requires_warp_probe());
+        assert!(WarpSecrets::Masque(masque_account()).requires_warp_probe());
     }
 
     /// A MASQUE attempt's label is the variant id, unchanged — so a `warp_state.last_ok_variant`
@@ -608,6 +644,15 @@ mod tests {
         assert_eq!(attempts.len(), MAX_ATTEMPTS);
         assert_eq!(attempts[0].label(), "wg:162.159.192.6:2408");
         assert!(REGISTERED_ENDPOINT_PORTS.contains(&2408));
+    }
+
+    /// A plain `wireguard://` link names one endpoint. That is not a WARP registration, so the
+    /// sidecar must not append Cloudflare pool draws after it.
+    #[test]
+    fn one_explicit_port_pins_the_wireguard_table() {
+        let attempts = attempts_for(&wg(vec![908], "162.159.195.6"), None, None).expect("a table");
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].label(), "wg:162.159.195.6:908");
     }
 
     /// The preference still leads — that is what `warp_state`'s two columns are for, and it is the

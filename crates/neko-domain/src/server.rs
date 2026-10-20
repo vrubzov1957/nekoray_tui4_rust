@@ -14,6 +14,17 @@ pub enum ProtocolKind {
     Hysteria2,
     Tuic,
     Socks,
+    /// `NaiveProxy` over HTTP/2 (or HTTP/3 when `quic` is set), built by the pinned sing-box.
+    ///
+    /// A first-class node kind rather than a variant of Trojan or HTTP: the credential shape and
+    /// the transport are `NaiveProxy`'s own, and the pinned sing-box outbound is `type: "naive"`.
+    Naive,
+    /// `AnyTLS`, built by the pinned sing-box as `type: "anytls"`.
+    ///
+    /// `AnyTLS` is a TLS-only, multiplexed proxy whose share links put one password in the userinfo.
+    /// It is not a Trojan variant even though both are "password over TLS": the wire protocol, the
+    /// padding scheme and the UDP-over-TCP treatment are `AnyTLS`'s own.
+    AnyTls,
     /// Cloudflare WARP over WireGuard, built by the `xray` sidecar (`ADR-0113`).
     ///
     /// A **node kind**, not a subsystem's private state: a node of this kind can live in any group,
@@ -36,6 +47,8 @@ impl fmt::Display for ProtocolKind {
             Self::Hysteria2 => "HY2",
             Self::Tuic => "TUIC",
             Self::Socks => "SOCKS",
+            Self::Naive => "NAIVE",
+            Self::AnyTls => "ANYTLS",
             Self::Wgx => "WGx",
             Self::Mu => "Mu",
         };
@@ -573,6 +586,71 @@ impl fmt::Debug for SocksSpec {
     }
 }
 
+/// A `NaiveProxy` node.
+///
+/// # Why `quic` is a bool and not a transport enum
+///
+/// `NaiveProxy` has exactly two transports: HTTP/2 over TLS, and HTTP/3 over QUIC. sing-box spells
+/// the second as one boolean (`quic`), the share-link scheme spells it as `naive+quic://`, and
+/// neither has a path, a host header or a service name. A `Transport` variant would have to carry
+/// fields that do not exist, so the canonical model keeps the same one bit the runtime reads.
+///
+/// # The TLS block
+///
+/// `NaiveProxy` always runs over TLS, and sing-box's outbound accepts only `enabled`, `server_name`
+/// and a custom certificate: it **rejects** `insecure`, `alpn`, uTLS, Reality, pins and version
+/// bounds. Those fields are still carried by [`TlsOptions`] so an import round-trips, but the
+/// normalizer marks such a server runtime-incompatible instead of dropping a security decision
+/// silently. The compiler fails closed for the same reason.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct NaiveSpec {
+    pub endpoint: Endpoint,
+    /// HTTP Basic username. `None` means the server accepts unauthenticated clients.
+    pub username: Option<SecretString>,
+    /// HTTP Basic password. Present exactly when `username` is.
+    pub password: Option<SecretString>,
+    /// HTTP/3 over QUIC instead of HTTP/2 over TCP.
+    pub quic: bool,
+    pub tls: TlsOptions,
+    pub source: SourceMeta,
+}
+impl fmt::Debug for NaiveSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NaiveSpec")
+            .field("endpoint", &self.endpoint)
+            .field("username", &self.username)
+            .field("password", &self.password)
+            .field("quic", &self.quic)
+            .field("tls", &self.tls)
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
+/// An `AnyTLS` node (`ADR-0153`).
+///
+/// One password and one TLS block. The password travels in the share link's userinfo and in
+/// sing-box's `password` field; there is no separate username. TLS is mandatory, and unlike
+/// `NaiveProxy` the pinned sing-box `AnyTLS` outbound accepts the full TLS container (including
+/// uTLS and Reality), so no option is dropped.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AnyTlsSpec {
+    pub endpoint: Endpoint,
+    pub password: SecretString,
+    pub tls: TlsOptions,
+    pub source: SourceMeta,
+}
+impl fmt::Debug for AnyTlsSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnyTlsSpec")
+            .field("endpoint", &self.endpoint)
+            .field("password", &self.password)
+            .field("tls", &self.tls)
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "protocol", content = "spec", rename_all = "snake_case")]
 pub enum ServerSpec {
@@ -583,6 +661,10 @@ pub enum ServerSpec {
     Hysteria2(Hysteria2Spec),
     Tuic(TuicSpec),
     Socks(SocksSpec),
+    /// A `NaiveProxy` node (`ADR-0152`).
+    Naive(NaiveSpec),
+    /// An `AnyTLS` node (`ADR-0153`).
+    AnyTls(AnyTlsSpec),
     /// A Cloudflare WARP tunnel over WireGuard (`ADR-0117`).
     ///
     /// Two variants rather than one with a transport field, because the transport is what the user
@@ -605,6 +687,8 @@ impl fmt::Debug for ServerSpec {
             Self::Hysteria2(v) => v.fmt(f),
             Self::Tuic(v) => v.fmt(f),
             Self::Socks(v) => v.fmt(f),
+            Self::Naive(v) => v.fmt(f),
+            Self::AnyTls(v) => v.fmt(f),
             Self::Wgx(v) => v.fmt(f),
             Self::Mu(v) => v.fmt(f),
         }
@@ -629,6 +713,8 @@ impl ServerSpec {
             Self::Hysteria2(_) => ProtocolKind::Hysteria2,
             Self::Tuic(_) => ProtocolKind::Tuic,
             Self::Socks(_) => ProtocolKind::Socks,
+            Self::Naive(_) => ProtocolKind::Naive,
+            Self::AnyTls(_) => ProtocolKind::AnyTls,
             Self::Wgx(_) => ProtocolKind::Wgx,
             Self::Mu(_) => ProtocolKind::Mu,
         }
@@ -674,15 +760,27 @@ impl ServerSpec {
             // boundary recorded in ADR-0015.
             //
             // Tuic and Socks share that answer: the current model preserves no Xray-only feature
-            // for either, so they stay on sing-box for the same reason.
-            Self::Hysteria2(_) | Self::Tuic(_) | Self::Socks(_) => false,
+            // for either, so they stay on sing-box for the same reason. NaiveProxy and AnyTLS are
+            // the same case again — both are built by the pinned sing-box (`ADR-0152`, `ADR-0153`)
+            // and the pinned Xray has neither.
+            //
             // A WARP node is a SOCKS listener from the plan's point of view (`ADR-0117`, as
             // `ADR-0113` decided): the plan's outbound dials the sidecar on loopback, and the
             // sidecar — not `xray`'s *plan* builder — is what speaks WireGuard or MASQUE. So the
             // required backend is sing-box, and the node's own label says which sidecar it needs.
             // This is also what keeps `protocol_badge` honest without a special case: it appends
             // `x` for the `Xray` backend only, and `WGx`/`Mu` are already complete names.
-            Self::Wgx(_) | Self::Mu(_) => false,
+            //
+            // One arm, because the answer is one answer: five different reasons above, all
+            // `sing-box`. Splitting them by reason would need a comment per arm saying "and this
+            // one is also false", which is what clippy is pointing at.
+            Self::Hysteria2(_)
+            | Self::Tuic(_)
+            | Self::Socks(_)
+            | Self::Naive(_)
+            | Self::AnyTls(_)
+            | Self::Wgx(_)
+            | Self::Mu(_) => false,
         } {
             RequiredBackend::Xray
         } else {
@@ -700,6 +798,8 @@ impl ServerSpec {
             Self::Hysteria2(v) => &v.source,
             Self::Tuic(v) => &v.source,
             Self::Socks(v) => &v.source,
+            Self::Naive(v) => &v.source,
+            Self::AnyTls(v) => &v.source,
             Self::Wgx(v) => &v.source,
             Self::Mu(v) => &v.source,
         }
@@ -721,6 +821,8 @@ impl ServerSpec {
             Self::Hysteria2(v) => &v.endpoint,
             Self::Tuic(v) => &v.endpoint,
             Self::Socks(v) => &v.endpoint,
+            Self::Naive(v) => &v.endpoint,
+            Self::AnyTls(v) => &v.endpoint,
             Self::Wgx(v) => &v.tunnel,
             Self::Mu(v) => &v.tunnel,
         }
@@ -920,6 +1022,8 @@ mod warp_node_tests {
                 peer_public_key: "cGVlcC1rZXk=".into(),
                 mtu: 1280,
                 reserved: Some(vec![1, 2, 3]),
+                pre_shared_key: None,
+                keepalive: None,
                 device_id: "01J8Z0DEVICE".into(),
                 access_token: super::SecretString::new("dG9rZW4="),
                 endpoint_ports: vec![2408],

@@ -60,6 +60,18 @@ pub fn dedupe_key_v1(spec: &ServerSpec) -> String {
             w.field("username", v.username.as_ref().map_or("", |s| s.expose()));
             w.field("password", v.password.as_ref().map_or("", |s| s.expose()));
         }
+        ServerSpec::Naive(v) => {
+            // The credential pair is the node's identity, and `quic` is part of what the node *is*:
+            // the same host over HTTP/2 and over HTTP/3 are different servers in practice.
+            w.field("username", v.username.as_ref().map_or("", |s| s.expose()));
+            w.field("password", v.password.as_ref().map_or("", |s| s.expose()));
+            w.field("quic", if v.quic { "1" } else { "0" });
+            tls(&mut w, &v.tls);
+        }
+        ServerSpec::AnyTls(v) => {
+            w.field("auth_identity", v.password.expose());
+            tls(&mut w, &v.tls);
+        }
         // A WARP node has no share-link form. What makes two of them the same node is the device
         // they carry: the protocol and the tunnel endpoint are already in the key above (`endpoint()`
         // answers the tunnel), and the device id is what distinguishes two devices pinned to the
@@ -68,11 +80,21 @@ pub fn dedupe_key_v1(spec: &ServerSpec) -> String {
         // public, and the key is hashed rather than written.
         ServerSpec::Wgx(v) => {
             w.field("device", &v.account.device_id);
-            w.field("key_digest", &digest(&v.account.private_key.expose()));
+            w.field("key_digest", &digest(v.account.private_key.expose()));
+            // An imported link has no device id, so the peer and its pre-shared key are what
+            // distinguish two devices sharing an endpoint. Hashed, never written.
+            w.field("peer_digest", &digest(&v.account.peer_public_key));
+            w.field(
+                "pre_shared_key_digest",
+                &v.account
+                    .pre_shared_key
+                    .as_ref()
+                    .map_or_else(String::new, |key| digest(key.expose())),
+            );
         }
         ServerSpec::Mu(v) => {
             w.field("device", &v.account.device_id);
-            w.field("key_digest", &digest(&v.account.private_key.expose()));
+            w.field("key_digest", &digest(v.account.private_key.expose()));
         }
     }
     hex::encode(Sha256::digest(w.buf))

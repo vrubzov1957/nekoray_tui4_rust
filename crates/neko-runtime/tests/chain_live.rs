@@ -338,6 +338,8 @@ fn s3_xray_accepts_the_finalmask_beside_the_dialer_proxy() {
         peer_public_key: wgconf::WARP_PEER_PUBLIC_KEY.to_owned(),
         mtu: 1280,
         reserved: Some(vec![117, 59, 252]),
+        pre_shared_key: None,
+        keepalive: None,
         device_id: "70d4d0b5".to_owned(),
         access_token: SecretString::new("token"),
         endpoint_ports: vec![2408, 500, 1701, 4500],

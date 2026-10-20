@@ -215,6 +215,8 @@ mod tests {
                 peer_public_key: WARP_PEER_PUBLIC_KEY.to_owned(),
                 mtu: 1280,
                 reserved: Some(vec![1, 2, 3]),
+                pre_shared_key: None,
+                keepalive: None,
                 device_id: "dev-1".to_owned(),
                 access_token: SecretString::new("token"),
                 endpoint_ports: vec![2408],

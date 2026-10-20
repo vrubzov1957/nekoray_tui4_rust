@@ -185,13 +185,29 @@ pub struct WgAccount {
     /// on one whose `.conf` carries a `Reserved` line. Its absence is ordinary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reserved: Option<Vec<u8>>,
+    /// The peer's pre-shared key, when the profile carries one. Xray's `preSharedKey`.
+    ///
+    /// WARP profiles never set it; a plain `WireGuard` share link may. Kept as a secret and omitted
+    /// from the serialized form when absent, so existing WARP records round-trip unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_shared_key: Option<SecretString>,
+    /// The peer keepalive in seconds, when the profile states one. Xray's `keepAlive`.
+    ///
+    /// `None` means "use the measured default" ([`WG_KEEPALIVE_SECS`] in the renderer); `Some(0)`
+    /// means the profile explicitly asked for no keepalive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive: Option<u16>,
     /// The Cloudflare device id. Empty for an imported profile — an import has no device here.
     #[serde(default)]
     pub device_id: String,
     /// The device token. A secret. Empty for an imported profile.
     #[serde(default = "empty_secret")]
     pub access_token: SecretString,
-    /// The ports the registration advertised, in its order. Empty for an imported profile.
+    /// The ports the registration advertised, in its order.
+    ///
+    /// Empty for an imported WARP `.conf` (the sidecar then sweeps the registered pool). A plain
+    /// `wireguard://` link carries exactly its one endpoint port here, which the runtime's attempt
+    /// table reads as a pin rather than a pool — see `ADR-0154`.
     #[serde(default)]
     pub endpoint_ports: Vec<u16>,
     /// When this product wrote the record, in Unix milliseconds.
@@ -229,6 +245,11 @@ impl std::fmt::Debug for WgAccount {
             .field("peer_public_key", &self.peer_public_key)
             .field("mtu", &self.mtu)
             .field("reserved", &self.reserved.as_ref().map(Vec::len))
+            .field(
+                "pre_shared_key",
+                &self.pre_shared_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("keepalive", &self.keepalive)
             .field("device_id", &self.device_id)
             .field("access_token", &"<redacted>")
             .field("endpoint_ports", &self.endpoint_ports)

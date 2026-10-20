@@ -347,11 +347,101 @@ pub fn normalize_for_sing_box(name: &str, mut spec: ServerSpec) -> Result<Mappin
                 return Err("SOCKS credentials contain invalid characters".into());
             }
         }
-        // Nothing to normalize: a WARP node has no importable credentials, no TLS block and no
-        // transport, and its tunnel — the endpoint `validate_endpoint` above checked — is the only
-        // address a link could have carried. The sidecar is derived from the profile's slot rather
-        // than parsed, so there is nothing here that could be wrong in a file (`ADR-0113`).
-        ServerSpec::Wgx(_) | ServerSpec::Mu(_) => {}
+        ServerSpec::AnyTls(v) => {
+            if v.tls.mode == TlsMode::Disabled {
+                v.tls.mode = TlsMode::Tls;
+                warnings.push(warn(
+                    "repair_anytls_tls",
+                    "enabled TLS because AnyTLS requires TLS",
+                ));
+            }
+            normalize_tls(&mut v.tls, &mut warnings)?;
+            if v.password.expose().is_empty() {
+                return Err("AnyTLS password is empty".into());
+            }
+            if has_invalid_printable_text(v.password.expose()) {
+                return Err("AnyTLS password contains invalid characters".into());
+            }
+        }
+        ServerSpec::Naive(v) => {
+            // NaiveProxy is TLS-only. A link that omitted `security` is still a TLS link, and the
+            // repair is reported rather than silently changing the stored spec.
+            if v.tls.mode == TlsMode::Disabled {
+                v.tls.mode = TlsMode::Tls;
+                warnings.push(warn(
+                    "repair_naive_tls",
+                    "enabled TLS because NaiveProxy requires TLS",
+                ));
+            }
+            normalize_tls(&mut v.tls, &mut warnings)?;
+            match (&v.username, &v.password) {
+                (None, None) => {}
+                (Some(username), Some(password)) => {
+                    if username.expose().trim().is_empty() {
+                        return Err("NaiveProxy username is empty".into());
+                    }
+                    if password.expose().is_empty() {
+                        return Err("NaiveProxy password is empty".into());
+                    }
+                    if has_invalid_printable_text(username.expose())
+                        || has_invalid_printable_text(password.expose())
+                    {
+                        return Err("NaiveProxy credentials contain invalid characters".into());
+                    }
+                }
+                _ => {
+                    return Err("NaiveProxy username and password must be present together".into());
+                }
+            }
+            // sing-box's naive outbound rejects these fields outright rather than ignoring them
+            // (`protocol/naive/outbound.go`). Dropping a security decision such as `allowInsecure`
+            // would silently change what the user asked for, so the profile is kept for export and
+            // marked runtime-incompatible with the exact reason.
+            let mut unsupported = Vec::new();
+            if v.tls.mode == TlsMode::Reality {
+                unsupported.push("Reality");
+            }
+            if v.tls.allow_insecure {
+                unsupported.push("allowInsecure");
+            }
+            if !v.tls.alpn.is_empty() {
+                unsupported.push("alpn");
+            }
+            if v.tls.utls_fingerprint.is_some() {
+                unsupported.push("uTLS fingerprint");
+            }
+            if v.tls.certificate_pin_sha256.is_some() {
+                unsupported.push("pinSHA256");
+            }
+            if !unsupported.is_empty() {
+                let fields = unsupported.join(", ");
+                compatibility = RuntimeCompatibility::Unsupported {
+                    reason_code: "naive_tls_option_unsupported".into(),
+                    message: format!(
+                        "NaiveProxy in the pinned sing-box cannot represent {fields}; the profile was preserved for export but marked runtime-incompatible"
+                    ),
+                };
+                warnings.push(warn(
+                    "naive_tls_option_unsupported",
+                    "NaiveProxy TLS option has no sing-box outbound field; server was preserved but marked runtime-incompatible",
+                ));
+            }
+        }
+        // A WGx node is now importable from a `wireguard://` link as well as from WARP. The
+        // renderer refuses an unusable account at start; saying so at import is the earlier, more
+        // useful answer. The tunnel endpoint is validated above like every other endpoint.
+        ServerSpec::Wgx(v) => {
+            if let Some(reason) = v.account.unusable_because() {
+                return Err(format!("WireGuard profile cannot be used: {reason}"));
+            }
+            if let Some(reserved) = &v.account.reserved
+                && !reserved.is_empty()
+                && reserved.len() != 3
+            {
+                return Err("WireGuard reserved must be empty or exactly three bytes".into());
+            }
+        }
+        ServerSpec::Mu(_) => {}
     }
 
     Ok(MappingOutcome {
@@ -390,6 +480,8 @@ fn normalize_endpoint(spec: &mut ServerSpec) {
         ServerSpec::Hysteria2(v) => &mut v.endpoint,
         ServerSpec::Tuic(v) => &mut v.endpoint,
         ServerSpec::Socks(v) => &mut v.endpoint,
+        ServerSpec::Naive(v) => &mut v.endpoint,
+        ServerSpec::AnyTls(v) => &mut v.endpoint,
         // The endpoint that gets trimmed and validated is the **tunnel**, because that is what
         // `ServerSpec::endpoint()` answers and what the user reads (`ADR-0113`, kept by
         // `ADR-0117`). There is no stored sidecar address to normalize: it is loopback by
@@ -1016,6 +1108,104 @@ mod tests {
         );
         assert_eq!(normalize_name("🌐⚡"), "noname");
         assert_eq!(normalize_name("🇯🇵 🌐 ⚡"), "[JP]");
+    }
+
+    fn naive_spec(tls: neko_domain::TlsOptions) -> ServerSpec {
+        ServerSpec::Naive(neko_domain::NaiveSpec {
+            endpoint: neko_domain::Endpoint {
+                host: "naive.example".into(),
+                port: 443,
+            },
+            username: Some(neko_domain::SecretString::new("alice")),
+            password: Some(neko_domain::SecretString::new("secret")),
+            quic: false,
+            tls,
+            source: neko_domain::SourceMeta {
+                source_kind: neko_domain::SourceKind::Manual,
+                source_name: None,
+                imported_at_ms: 0,
+                original_format: neko_domain::ImportFormat::Uri,
+            },
+        })
+    }
+
+    #[test]
+    fn naive_tls_is_enabled_and_a_plain_profile_is_supported() {
+        let mapped =
+            normalize_for_sing_box("naive", naive_spec(neko_domain::TlsOptions::default()))
+                .expect("normalize naive");
+        assert!(matches!(
+            mapped.compatibility,
+            RuntimeCompatibility::Supported
+        ));
+        let ServerSpec::Naive(spec) = mapped.spec else {
+            panic!("expected Naive");
+        };
+        assert_eq!(spec.tls.mode, TlsMode::Tls);
+        assert!(
+            mapped
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "repair_naive_tls")
+        );
+    }
+
+    /// sing-box's naive outbound rejects each of these fields at startup, so the server is kept for
+    /// export and marked incompatible rather than silently losing the security decision.
+    #[test]
+    fn naive_tls_fields_the_sing_box_outbound_rejects_are_marked_unsupported() {
+        let cases = [
+            neko_domain::TlsOptions {
+                mode: TlsMode::Tls,
+                allow_insecure: true,
+                ..neko_domain::TlsOptions::default()
+            },
+            neko_domain::TlsOptions {
+                mode: TlsMode::Tls,
+                alpn: vec!["h2".into()],
+                ..neko_domain::TlsOptions::default()
+            },
+            neko_domain::TlsOptions {
+                mode: TlsMode::Tls,
+                utls_fingerprint: Some("chrome".into()),
+                ..neko_domain::TlsOptions::default()
+            },
+            neko_domain::TlsOptions {
+                mode: TlsMode::Tls,
+                certificate_pin_sha256: Some("AAAA".into()),
+                ..neko_domain::TlsOptions::default()
+            },
+            neko_domain::TlsOptions {
+                mode: TlsMode::Reality,
+                reality: Some(neko_domain::RealityOptions {
+                    public_key: "0123456789abcdef".into(),
+                    short_id: None,
+                }),
+                ..neko_domain::TlsOptions::default()
+            },
+        ];
+        for tls in cases {
+            let mapped = normalize_for_sing_box("naive", naive_spec(tls.clone()))
+                .expect("preserve unsupported naive profile");
+            assert!(
+                matches!(
+                    mapped.compatibility,
+                    RuntimeCompatibility::Unsupported { ref reason_code, .. }
+                        if reason_code == "naive_tls_option_unsupported"
+                ),
+                "expected a named refusal for {tls:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn naive_credentials_must_be_present_together() {
+        let mut spec = naive_spec(neko_domain::TlsOptions::default());
+        let ServerSpec::Naive(naive) = &mut spec else {
+            unreachable!()
+        };
+        naive.password = None;
+        assert!(normalize_for_sing_box("naive", spec).is_err());
     }
 
     #[test]

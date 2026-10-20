@@ -1785,6 +1785,8 @@ fn protocol_from_db(value: &str) -> rusqlite::Result<neko_domain::ProtocolKind> 
         "hysteria2" => Ok(ProtocolKind::Hysteria2),
         "tuic" => Ok(ProtocolKind::Tuic),
         "socks" => Ok(ProtocolKind::Socks),
+        "naive" => Ok(ProtocolKind::Naive),
+        "anytls" => Ok(ProtocolKind::AnyTls),
         // The two WARP node kinds (`ADR-0113`). They are ordinary `protocol` column values rather
         // than a WARP-private encoding, which is what lets a node of this kind be listed, searched,
         // exported and re-read by the generic catalogue path with no special case.
@@ -1819,6 +1821,8 @@ pub(crate) fn protocol_to_db(value: neko_domain::ProtocolKind) -> &'static str {
         ProtocolKind::Hysteria2 => "hysteria2",
         ProtocolKind::Tuic => "tuic",
         ProtocolKind::Socks => "socks",
+        ProtocolKind::Naive => "naive",
+        ProtocolKind::AnyTls => "anytls",
         // The wire spelling of the two WARP node kinds (`ADR-0113`), lowercase like every other
         // value in this column. `protocol_from_db` is the inverse, and the pair is asserted together
         // in this module's tests so a value added to one and not the other fails a check.
