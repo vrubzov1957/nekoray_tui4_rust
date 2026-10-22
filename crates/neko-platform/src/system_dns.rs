@@ -166,6 +166,9 @@ const KILLALL: &str = "/usr/bin/killall";
 /// somewhere, and the only somewhere that is safe is the private directory this instance owns.
 #[derive(Debug)]
 pub struct NativeSystemDns {
+    /// Only read by the macOS route, which is the only one that writes an askpass script; the field
+    /// stays on every platform so [`NativeSystemDns::new`] has one signature everywhere.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     runtime_dir: PathBuf,
 }
 
@@ -186,12 +189,27 @@ impl SystemDnsBackend for NativeSystemDns {
         native_snapshot()
     }
 
+    // The runtime directory is only part of a native write on macOS, where the `sudo` route needs a
+    // private place to put its askpass script. Linux reaches root through `pkexec`/`sudo` directly,
+    // and Windows has no such route at all, so their native calls take two arguments.
+    #[cfg(target_os = "macos")]
     fn apply(&self, servers: &[IpAddr], prompt: Prompt) -> Result<DnsOsSnapshot, PublicError> {
         native_apply(servers, prompt, &self.runtime_dir)
     }
 
+    #[cfg(not(target_os = "macos"))]
+    fn apply(&self, servers: &[IpAddr], prompt: Prompt) -> Result<DnsOsSnapshot, PublicError> {
+        native_apply(servers, prompt)
+    }
+
+    #[cfg(target_os = "macos")]
     fn restore(&self, snapshot: &DnsOsSnapshot, prompt: Prompt) -> Result<(), PublicError> {
         native_restore(snapshot, prompt, &self.runtime_dir)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn restore(&self, snapshot: &DnsOsSnapshot, prompt: Prompt) -> Result<(), PublicError> {
+        native_restore(snapshot, prompt)
     }
 }
 

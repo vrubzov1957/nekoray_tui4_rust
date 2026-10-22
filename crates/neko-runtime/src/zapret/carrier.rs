@@ -2589,12 +2589,18 @@ mod runtime_resolution_tests {
     #[test]
     fn a_path_that_could_not_be_executed_is_not_a_candidate() {
         let dir = temp_dir();
-        let plain = dir.join("docker");
-        std::fs::write(&plain, b"not a runtime").expect("write");
-        assert!(
-            !is_executable(&plain),
-            "a non-executable file must not be offered"
-        );
+        // The execute bit is a Unix concept, and `is_executable` decides by extension on Windows
+        // (where a plain file with the right name is not a runnable image either) — so the mode-bit
+        // half of this test is asserted only where the bits exist.
+        #[cfg(unix)]
+        {
+            let plain = dir.join("docker");
+            std::fs::write(&plain, b"not a runtime").expect("write");
+            assert!(
+                !is_executable(&plain),
+                "a non-executable file must not be offered"
+            );
+        }
         assert!(!is_executable(&dir), "a directory must not be offered");
         assert!(
             !is_executable(&dir.join("nothing-here")),
@@ -2641,13 +2647,16 @@ mod runtime_resolution_tests {
         // Nothing anywhere.
         assert_eq!(find_in(&dirs, "colima"), None);
 
-        // A file that exists without the execute bit is not found, even in the first directory.
-        let plain = first.join("colima");
-        std::fs::write(&plain, b"#!/bin/sh\n").expect("write");
-        assert_eq!(find_in(&dirs, "colima"), None);
-
+        // The execute bit is a Unix concept, and Windows decides by extension, so the "exists but
+        // cannot be run" half belongs to the platform that has the bit. The missing-file answer
+        // above is checked on every host.
         #[cfg(unix)]
         {
+            // A file that exists without the execute bit is not found, even in the first directory.
+            let plain = first.join("colima");
+            std::fs::write(&plain, b"#!/bin/sh\n").expect("write");
+            assert_eq!(find_in(&dirs, "colima"), None);
+
             use std::os::unix::fs::PermissionsExt;
             let chmod = |path: &Path| {
                 std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))

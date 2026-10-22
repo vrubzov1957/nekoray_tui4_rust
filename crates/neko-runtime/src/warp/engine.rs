@@ -714,13 +714,16 @@ fn tail(path: &Path, limit: usize) -> String {
 mod tests {
     use super::*;
     use crate::warp::decoy::WarpDecoy;
+    #[cfg(unix)]
+    use crate::warp::fake_usque;
     use crate::warp::profile::{WarpAttempt, WarpSecrets, WireGuardMaterial};
+    use crate::warp::secret;
     use crate::warp::spec::{WarpLaunch, render_for};
     use crate::warp::variants::{WarpTransport, WarpVariant};
     use crate::warp::wgconf::{WARP_PEER_PUBLIC_KEY, WgAccount};
-    use crate::warp::{fake_usque, secret};
     use neko_domain::MasqueAccount;
     use neko_domain::warp::WarpEngineKind;
+    #[cfg(unix)]
     use std::time::Instant as StdInstant;
 
     fn scratch(tag: &str) -> PathBuf {
@@ -779,6 +782,7 @@ mod tests {
 
     /// A free loopback port, released before use. The engine binds it in between, which is the same
     /// race `RunningWarp::start` handles; a collision shows up as a clear `PortBusy` failure.
+    #[cfg(unix)]
     fn free_port() -> u16 {
         std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .expect("bind")
@@ -847,6 +851,7 @@ mod tests {
     ///
     /// `nc -l` accepts one connection and exits, which is enough: `wait_ready` connects once, and the
     /// death-detection test kills the process rather than waiting for it to drain.
+    #[cfg(unix)]
     fn listener_script() -> &'static str {
         "port=\"\"\n\
          while [ $# -gt 0 ]; do\n\

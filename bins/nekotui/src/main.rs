@@ -597,56 +597,93 @@ fn paths_report(paths: &AppPaths) {
 fn helper_command(action: &HelperAction, paths: &AppPaths) -> Result<()> {
     match action {
         HelperAction::Status => {
-            match neko_platform::elevation::helper_path() {
-                Some(path) => println!("helper={}", path.display()),
-                None => println!(
-                    "helper=missing (expected {} beside this binary)",
-                    neko_platform::elevation::HELPER_EXE
-                ),
+            // Windows crosses its privilege boundary differently: the elevated binary is
+            // `nekotui-win-helper.exe`, launched through UAC for each TUN, so the setuid question
+            // `helper_is_privileged` answers on Unix has no Windows answer. Reporting the Unix
+            // helper's path here would name a binary that has no work to do on this platform.
+            #[cfg(windows)]
+            {
+                match neko_platform::elevation::win_helper_path() {
+                    Some(path) => println!("helper={}", path.display()),
+                    None => println!(
+                        "helper=missing (expected {}.exe beside this binary)",
+                        neko_platform::elevation::WIN_HELPER_EXE
+                    ),
+                }
+                println!("privileged=on demand (UAC per TUN launch)");
+                Ok(())
             }
-            println!(
-                "privileged={}",
-                yes_no(neko_platform::elevation::helper_is_privileged())
-            );
-            Ok(())
+            #[cfg(not(windows))]
+            {
+                match neko_platform::elevation::helper_path() {
+                    Some(path) => println!("helper={}", path.display()),
+                    None => println!(
+                        "helper=missing (expected {} beside this binary)",
+                        neko_platform::elevation::HELPER_EXE
+                    ),
+                }
+                println!(
+                    "privileged={}",
+                    yes_no(neko_platform::elevation::helper_is_privileged())
+                );
+                Ok(())
+            }
         }
         HelperAction::Install => {
-            let commands = neko_platform::elevation::helper_install_commands(&paths.runtime_dir)
-                .map_err(anyhow::Error::msg)?;
-            if commands.is_empty() {
-                // Either it is already authorized or this platform has no helper. Both mean the same
-                // thing to the user: there is nothing to type a password for.
+            // There is no one-time authorization to spend on Windows: the helper is elevated by UAC
+            // when it is launched, not granted a setuid bit beforehand. Saying so is better than the
+            // Unix branch's "nothing to authorize; privileged=no", which reads as a failure.
+            #[cfg(windows)]
+            {
+                let _ = paths;
                 println!(
-                    "nothing to authorize; privileged={}",
-                    yes_no(neko_platform::elevation::helper_is_privileged())
+                    "nothing to authorize: the Windows TUN helper is elevated by UAC for each launch; `helper status` names it"
                 );
                 return Ok(());
             }
-            for command in &commands {
-                let status = std::process::Command::new(&command.program)
-                    .args(&command.args)
-                    .envs(&command.env)
-                    .status()
-                    .with_context(|| format!("run {}", command.program.display()))?;
-                if !status.success() {
+            #[cfg(not(windows))]
+            {
+                let commands =
+                    neko_platform::elevation::helper_install_commands(&paths.runtime_dir)
+                        .map_err(anyhow::Error::msg)?;
+                if commands.is_empty() {
+                    // Either it is already authorized or this platform has no helper. Both mean the same
+                    // thing to the user: there is nothing to type a password for.
+                    println!(
+                        "nothing to authorize; privileged={}",
+                        yes_no(neko_platform::elevation::helper_is_privileged())
+                    );
+                    return Ok(());
+                }
+                for command in &commands {
+                    let status = std::process::Command::new(&command.program)
+                        .args(&command.args)
+                        .envs(&command.env)
+                        .status()
+                        .with_context(|| format!("run {}", command.program.display()))?;
+                    if !status.success() {
+                        return Err(anyhow::anyhow!(
+                            "{} exited with {status}",
+                            command.program.display()
+                        ));
+                    }
+                }
+                let privileged = neko_platform::elevation::helper_is_privileged();
+                println!("privileged={}", yes_no(privileged));
+                if !privileged {
                     return Err(anyhow::anyhow!(
-                        "{} exited with {status}",
-                        command.program.display()
+                        "the authorization did not take effect: the helper is still not root-owned with its setuid bit"
                     ));
                 }
+                Ok(())
             }
-            let privileged = neko_platform::elevation::helper_is_privileged();
-            println!("privileged={}", yes_no(privileged));
-            if !privileged {
-                return Err(anyhow::anyhow!(
-                    "the authorization did not take effect: the helper is still not root-owned with its setuid bit"
-                ));
-            }
-            Ok(())
         }
     }
 }
 
+/// The Unix branches below print a boolean; the Windows branches have no setuid bit to report, so
+/// the formatter is only compiled where it is used.
+#[cfg(not(windows))]
 const fn yes_no(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
 }

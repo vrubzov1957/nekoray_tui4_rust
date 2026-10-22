@@ -218,7 +218,9 @@ mod tests {
     #[test]
     fn the_banner_is_not_confused_by_its_own_word_version() {
         let dir = scratch("word-version");
-        let path = fake_usque(&dir, "echo 'usque version: v4.2.1'");
+        // Unquoted on purpose: `cmd.exe`'s `echo` prints quotes literally, while `sh` does not, so a
+        // quoted body would make this fixture mean two different things on the two hosts.
+        let path = fake_usque(&dir, "echo usque version: v4.2.1");
         assert_eq!(
             inspect(&path).expect("the real banner parses").version,
             "4.2.1"
@@ -230,10 +232,10 @@ mod tests {
     fn a_line_without_a_version_number_is_refused() {
         let dir = scratch("no-version");
         for body in [
-            "echo 'usque version: unknown'",
-            "echo 'usque version: vNext'",
-            "echo 'usque'",
-            "echo '4.2.1'",
+            "echo usque version: unknown",
+            "echo usque version: vNext",
+            "echo usque",
+            "echo 4.2.1",
         ] {
             let path = fake_usque(&dir, body);
             assert!(
@@ -249,7 +251,7 @@ mod tests {
         let dir = scratch("version");
         let path = fake_usque(
             &dir,
-            "echo 'usque version: v4.2.1'\necho 'Commit: 6aa03fc9'\necho 'Build Date: 2026-07-20T06:44:04Z'",
+            "echo usque version: v4.2.1\necho Commit: 6aa03fc9\necho Build Date: 2026-07-20T06:44:04Z",
         );
         let info = inspect(&path).expect("the banner parses");
         assert_eq!(info.version, "4.2.1");
@@ -263,7 +265,7 @@ mod tests {
     #[test]
     fn a_configured_path_is_used_and_a_wrong_one_is_named() {
         let dir = scratch("configured");
-        let path = fake_usque(&dir, "echo 'usque version: v4.2.1'");
+        let path = fake_usque(&dir, "echo usque version: v4.2.1");
         let resolver = UsqueResolver {
             // Deliberately empty: the config alone must decide, or the bundled candidate wins and
             // this test would pass for the wrong reason.
@@ -297,23 +299,30 @@ mod tests {
     #[test]
     fn the_search_order_is_config_then_bundled_then_the_dev_override() {
         let dir = scratch("precedence");
-        let bundled = fake_usque(&dir.join("bin"), "echo 'usque version: v4.9.9'");
-        let elsewhere = fake_usque(&dir.join("env"), "echo 'usque version: v0.0.1'");
+        let bundled = fake_usque(&dir.join("bin"), "echo usque version: v4.9.9");
+        let elsewhere = fake_usque(&dir.join("env"), "echo usque version: v0.0.1");
         let override_value = Some(elsewhere.as_os_str().to_owned());
 
         // Bundled beats the override: a shipped binary is never displaced by an environment variable.
-        let found = UsqueResolver {
-            install_root: dir.clone(),
-            release_mode: false,
+        //
+        // Windows is left out of this half because the bundled slot is spelled `bin/usque.exe` there,
+        // and a test can only execute a script (`.cmd`), never an image with that name. The ordering
+        // itself is platform-independent; the two halves below still exercise it on every host.
+        #[cfg(not(windows))]
+        {
+            let found = UsqueResolver {
+                install_root: dir.clone(),
+                release_mode: false,
+            }
+            .resolve_with_env(&AppConfig::default(), override_value.clone())
+            .expect("resolve")
+            .expect("the bundled engine exists");
+            assert_eq!(found.version, "4.9.9", "the shipped binary wins");
+            assert_eq!(
+                found.path,
+                std::fs::canonicalize(&bundled).expect("canonical")
+            );
         }
-        .resolve_with_env(&AppConfig::default(), override_value.clone())
-        .expect("resolve")
-        .expect("the bundled engine exists");
-        assert_eq!(found.version, "4.9.9", "the shipped binary wins");
-        assert_eq!(
-            found.path,
-            std::fs::canonicalize(&bundled).expect("canonical")
-        );
 
         // With no bundled binary, the override is what a development build uses.
         let found = UsqueResolver {
@@ -348,7 +357,7 @@ mod tests {
     #[test]
     fn release_mode_never_reads_the_environment() {
         let dir = scratch("release");
-        let elsewhere = fake_usque(&dir.join("env"), "echo 'usque version: v0.0.1'");
+        let elsewhere = fake_usque(&dir.join("env"), "echo usque version: v0.0.1");
         let found = UsqueResolver {
             install_root: dir.join("no-bin-here"),
             release_mode: true,

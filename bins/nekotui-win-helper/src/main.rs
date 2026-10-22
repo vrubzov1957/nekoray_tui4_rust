@@ -20,6 +20,14 @@
 //! that touches a named pipe, a UAC prompt or an elevated child lives behind that module, and
 //! nothing of it is compiled where those do not exist.
 
+// The release build must not flash a console window: this process is launched by `ShellExecuteEx`
+// from a TUI, and a console that appears and takes focus is both ugly and a way to steal the user's
+// keystrokes. Debug builds keep the console so a failure is visible while developing.
+//
+// This has to be a crate-root attribute, and this file is the crate root on every platform, so the
+// `windows` half of the condition keeps it from applying where the attribute has no meaning.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 #[cfg(windows)]
 mod windows;
 

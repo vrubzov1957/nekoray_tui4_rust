@@ -548,6 +548,10 @@ mod tests {
     /// The point of `resolve_lan` taking `std::io::Result<Vec<Interface>>` is that the "enumeration
     /// failed" case is a value rather than an environment, so the tests can construct both halves.
     fn interface(name: &str, address: &str, prefix_len: u8) -> if_addrs::Interface {
+        // Windows reports a second, permanent name for an adapter, and that field only exists in the
+        // crate's Windows build. The fake has one name, so both spellings carry it.
+        #[cfg(windows)]
+        let adapter_name = name.to_owned();
         if_addrs::Interface {
             name: name.to_owned(),
             addr: IfAddr::V4(if_addrs::Ifv4Addr {
@@ -559,6 +563,8 @@ mod tests {
             index: None,
             oper_status: if_addrs::IfOperStatus::Up,
             is_p2p: false,
+            #[cfg(windows)]
+            adapter_name,
         }
     }
 

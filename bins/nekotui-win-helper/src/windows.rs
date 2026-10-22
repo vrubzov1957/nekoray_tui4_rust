@@ -57,10 +57,8 @@
 //! because by then this code is not the code running. `ADR-0009` records it as the price of a
 //! per-session prompt, exactly as `ADR-0056` does for the setuid Unix helper.
 
-// The release build must not flash a console window: this process is launched by `ShellExecuteEx`
-// from a TUI, and a console that appears and takes focus is both ugly and a way to steal the user's
-// keystrokes. Debug builds keep the console so a failure is visible while developing.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// The release build must not flash a console window — but `windows_subsystem` is a crate-root
+// attribute and this is a module, so it is set in `main.rs`, which is the crate root everywhere.
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;

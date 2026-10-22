@@ -211,6 +211,9 @@ pub const fn console_hiding_flags() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Only the Unix tests below write shell probes, so the trait that builds their strings is
+    /// imported where it is used rather than everywhere.
+    #[cfg(unix)]
     use std::fmt::Write as _;
 
     /// A shell script that prints every name in [`PROXY_ENVIRONMENT`], or `<unset>` for the ones the
