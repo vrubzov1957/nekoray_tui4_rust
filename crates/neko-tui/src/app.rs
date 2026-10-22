@@ -1,7 +1,7 @@
 use crate::{
     action::Action,
     chain_view::ChainIntercept,
-    input::map_key,
+    input::{is_actionable, map_key},
     reducer::reduce_local,
     render, server_details,
     state::{
@@ -4000,6 +4000,13 @@ fn handle_modal_key(
     pending: &mut PendingWork,
     key: crossterm::event::KeyEvent,
 ) -> Result<bool, neko_domain::PublicError> {
+    // A release is the other half of a press, not a second one (`ADR-0155`). The check is before
+    // `state.modal.take()` on purpose: a key-up must not be able to close, submit or edit a modal,
+    // and the modal has to survive the event untouched. `map_key` refuses a release too, so the
+    // caller's fall-through to the global action path cannot act on it either.
+    if !is_actionable(&key) {
+        return Ok(false);
+    }
     let mapped = map_key(key, true);
     let Some(mut modal) = state.modal.take() else {
         return Ok(false);
@@ -7876,6 +7883,95 @@ mod share_gesture_tests {
             ConnectOrigin::Share { enabled: true },
         );
         assert!(matches!(state.modal, Some(ModalState::Error { .. })));
+    }
+}
+
+/// One physical press is one action, whichever half of it the terminal reports (`ADR-0155`).
+///
+/// crossterm 0.29 reports key-up as `KeyEventKind::Release` on Windows (its changelog, #745), while
+/// a Unix terminal without the Kitty protocol reports only the press. The modal handler consumed
+/// both, so on Windows a letter typed into a form arrived twice and a toggle flipped back.
+#[cfg(test)]
+mod key_kind_tests {
+    use super::*;
+    use crate::state::test_state;
+
+    fn remote_client() -> Client {
+        // The release must not reach the backend at all; port 1 is closed on purpose so a test that
+        // accidentally submits fails loudly instead of hanging on a real service.
+        Client::Remote(
+            neko_api::RemoteClient::new("http://127.0.0.1:1".to_owned(), "t".to_owned())
+                .expect("a client is buildable"),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_release_does_not_edit_a_modal_field() {
+        let rt = tokio::runtime::Handle::current();
+        let client = remote_client();
+        let mut state = test_state();
+        state.modal = Some(ModalState::NewGroup {
+            name: "ab".to_owned(),
+            subscription: false,
+            url: String::new(),
+            field: 0,
+            manager_index: None,
+            error: None,
+        });
+        let mut pending = PendingWork::default();
+        let release = crossterm::event::KeyEvent::new_with_kind(
+            KeyCode::Char('c'),
+            KeyModifiers::NONE,
+            crossterm::event::KeyEventKind::Release,
+        );
+
+        let handled = handle_modal_key(&client, &rt, &mut state, &mut pending, release)
+            .expect("a release is not an error");
+        assert!(!handled, "a release is not an edit");
+        let Some(ModalState::NewGroup { name, .. }) = state.modal.as_ref() else {
+            panic!("the release must leave the modal open");
+        };
+        assert_eq!(
+            name, "ab",
+            "the release must not append the same character a second time"
+        );
+    }
+
+    /// The other half of the same rule: the press the release belongs to still edits the field, and
+    /// a held key's `Repeat` does too. Without this the test above would also pass if forms stopped
+    /// accepting text entirely.
+    #[tokio::test]
+    async fn a_press_and_a_repeat_still_edit_the_field() {
+        let rt = tokio::runtime::Handle::current();
+        let client = remote_client();
+        for kind in [
+            crossterm::event::KeyEventKind::Press,
+            crossterm::event::KeyEventKind::Repeat,
+        ] {
+            let mut state = test_state();
+            state.modal = Some(ModalState::NewGroup {
+                name: String::new(),
+                subscription: false,
+                url: String::new(),
+                field: 0,
+                manager_index: None,
+                error: None,
+            });
+            let mut pending = PendingWork::default();
+            let key = crossterm::event::KeyEvent::new_with_kind(
+                KeyCode::Char('c'),
+                KeyModifiers::NONE,
+                kind,
+            );
+            assert!(
+                handle_modal_key(&client, &rt, &mut state, &mut pending, key).expect("handled"),
+                "{kind:?} is an edit"
+            );
+            let Some(ModalState::NewGroup { name, .. }) = state.modal.as_ref() else {
+                panic!("the modal stays open");
+            };
+            assert_eq!(name, "c", "{kind:?} types exactly one character");
+        }
     }
 }
 

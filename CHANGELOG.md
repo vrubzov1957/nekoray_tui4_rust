@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased — iteration 57
+
+### One keypress is one action on Windows (`ADR-0155`)
+
+- **The report: on Windows every interface key acted twice — letters, arrows and `Tab` alike — while
+  macOS acted once.** The cause was in the dependency, not in the key table: crossterm 0.29 began
+  reporting key **release** events on the Windows console (its changelog, *"Add key release event for
+  windows"*, #745), so each physical keystroke arrived as a `Press` and a `Release` with the same
+  `KeyCode`. A Unix terminal without the Kitty keyboard protocol reports only the press, which is why
+  the same code was correct on macOS.
+- **A release now carries no intent.** `is_actionable` accepts `Press` and `Repeat` and refuses
+  `Release`; both key entry points call it — `map_key` returns no action for a release, and
+  `handle_modal_key` returns before touching the modal, so a key-up cannot edit a form field, flip a
+  toggle or re-submit a confirmation.
+- **Held keys still repeat** (`Repeat` from the Kitty protocol, repeated `Press` from the Windows
+  console), and the macOS path is unchanged. No dependency or terminal setting was changed.
+
 ## Unreleased — iteration 56
 
 ### The plan survives a dead upstream (`ADR-0151`)

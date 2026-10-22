@@ -1,8 +1,27 @@
 use crate::action::Action;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+/// Whether a terminal key event carries an intent the interface may act on.
+///
+/// A release is the far half of a press, not a second press. crossterm 0.29 added key-release
+/// reporting to the Windows console backend (its changelog, "Add key release event for windows",
+/// #745) and parses every `KEY_EVENT` record into `Press` or `Release`, so a Windows keystroke
+/// arrives as both. A Unix terminal without the Kitty keyboard protocol — the ordinary macOS case —
+/// reports only the press, which is why acting on both halves doubled every key on Windows alone.
+///
+/// `Repeat` is not a release: the Kitty protocol reports a held key as `Repeat`, and the Windows
+/// console's own auto-repeat arrives as further `Press` events, so both must keep driving the
+/// cursor and the lists.
+#[must_use]
+pub fn is_actionable(key: &KeyEvent) -> bool {
+    matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+}
 
 #[must_use]
 pub fn map_key(mut k: KeyEvent, modal_active: bool) -> Option<Action> {
+    if !is_actionable(&k) {
+        return None;
+    }
     normalize_russian_layout(&mut k);
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
     let super_key = k.modifiers.contains(KeyModifiers::SUPER);
@@ -252,6 +271,44 @@ mod tests {
         assert_eq!(map_key(key, false), Some(Action::ProfileManager));
         let key = KeyEvent::new(KeyCode::Char('и'), KeyModifiers::NONE);
         assert_eq!(map_key(key, false), Some(Action::Engine));
+    }
+
+    /// crossterm 0.29 reports key-up on Windows (`CHANGELOG.md`, #745), and the interface used to
+    /// read it as a second press: every key acted twice there while macOS acted once. A release must
+    /// map to no action, while a press and a held-key repeat must both keep working.
+    #[test]
+    fn a_release_is_not_a_binding_and_a_repeat_still_is() {
+        let press = KeyEvent::new_with_kind(
+            KeyCode::Char('j'),
+            KeyModifiers::NONE,
+            crossterm::event::KeyEventKind::Press,
+        );
+        let repeat = KeyEvent::new_with_kind(
+            KeyCode::Char('j'),
+            KeyModifiers::NONE,
+            crossterm::event::KeyEventKind::Repeat,
+        );
+        let release = KeyEvent::new_with_kind(
+            KeyCode::Char('j'),
+            KeyModifiers::NONE,
+            crossterm::event::KeyEventKind::Release,
+        );
+
+        assert_eq!(map_key(press, false), Some(Action::Down));
+        assert_eq!(
+            map_key(repeat, false),
+            Some(Action::Down),
+            "a held key still moves the cursor"
+        );
+        assert_eq!(
+            map_key(release, false),
+            None,
+            "key-up is the other half of the press, not another one"
+        );
+        assert!(
+            !is_actionable(&release),
+            "the predicate is the gate both entry points use"
+        );
     }
 
     #[test]
