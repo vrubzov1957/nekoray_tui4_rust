@@ -1818,14 +1818,30 @@ Task Scheduler task:
 - LogonTrigger for current user;
 - limited user token;
 - no `RunLevel=Highest` for normal daemon;
-- exact installed `nekotuid.exe run` path;
+- exact installed **`nekotuid-background.exe`** as the action, with argument `run` (`ADR-0162`): the
+  windowless GUI-subsystem daemon, because a console-subsystem action in an interactive session is
+  given a console window and closing that window is a `CTRL_CLOSE_EVENT` that kills the daemon while
+  its engines keep running. `nekotuid.exe` stays the console CLI and the interactive `run`;
+- the bundle must carry the windowless binary, and every staging path requires it;
+- bounded restart: `<RestartOnFailure>` `PT1M` / `3`, so a crashed daemon comes back but cannot
+  loop, and a `/End` from `service stop` does not restart it;
+- `service stop` is idempotent: `schtasks /End` also fails when there is nothing to end, and the
+  daemon's own discovery record tells "nothing running" from "would not go";
 - task name scoped to NekoTUI installation;
 - installer updates only task whose recorded path/install ID matches ours;
 - registered from a **user-scoped XML definition** (`<LogonTrigger><UserId>` plus
   `<Principal><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel>`), because
   the `schtasks /SC ONLOGON` keyword builds an unscoped trigger that requires an administrator;
 - autostart toggled with `schtasks /Change /TN … /ENABLE|/DISABLE`, not the nonexistent
-  `/Enable` / `/Disable` top-level verbs. See `ADR-0161`.
+  `/Enable` / `/Disable` top-level verbs. See `ADR-0161` and `ADR-0162`.
+
+Crash recovery is the same contract on every platform: a journalled engine is stopped by verified
+PID **and** process-start identity, then the journal is cleared. On Unix the signal is
+`/bin/kill -TERM` with bounded escalation to `-KILL`; on Windows it is `taskkill /PID <pid> /F`
+resolved from `%SystemRoot%\System32`, never `PATH`, without `/T`. A privileged (elevated) engine
+that a standard session cannot stop is `PermissionDenied` with a reason, never a silent success —
+and never the reason a later start fails, which is what the missing Windows arm used to make
+permanent (`ADR-0162`).
 
 #### System proxy
 

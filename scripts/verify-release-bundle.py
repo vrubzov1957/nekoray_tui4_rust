@@ -89,6 +89,8 @@ def verify_archive(dist: Path, platform: str, extension: str) -> None:
     required = ["nekotui", "nekotuid", "bin/sing-box", "bin/xray", "bin/usque"]
     if suffix:
         required.append("nekotui-win-helper")
+        # The windowless daemon the Windows service registration starts (`ADR-0162`).
+        required.append("nekotuid-background")
     missing = [member for member in required if f"{bundle}/{member}{suffix}" not in names]
     if missing:
         raise RuntimeError(f"{archive.name}: missing {', '.join(missing)}")

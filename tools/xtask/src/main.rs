@@ -1253,20 +1253,26 @@ async fn package(target: Option<&str>) -> Result<()> {
             .with_context(|| format!("copy {}", actual.display()))?;
     }
     if target.contains("windows") {
-        let target_helper =
-            PathBuf::from(format!("target/{target}/release/nekotui-win-helper.exe"));
-        let host_helper = PathBuf::from("target/release/nekotui-win-helper.exe");
-        let helper = if target_helper.exists() {
-            target_helper
-        } else if native_host && host_helper.exists() {
-            host_helper
-        } else {
-            return Err(anyhow::anyhow!(
-                "missing Windows helper for target {target}: {}",
-                target_helper.display()
-            ));
-        };
-        std::fs::copy(helper, root.join("nekotui-win-helper.exe"))?;
+        // `nekotui-win-helper.exe` is the elevated TUN supervisor and `nekotuid-background.exe` is
+        // the windowless daemon the service registration starts (`ADR-0162`). Both are Windows-only
+        // and both are mandatory: a bundle without the background daemon would install a service
+        // whose action is a console window, which is exactly the failure this binary removes.
+        for name in ["nekotui-win-helper", "nekotuid-background"] {
+            let target_build = PathBuf::from(format!("target/{target}/release/{name}.exe"));
+            let host_build = PathBuf::from(format!("target/release/{name}.exe"));
+            let actual = if target_build.exists() {
+                target_build
+            } else if native_host && host_build.exists() {
+                host_build
+            } else {
+                return Err(anyhow::anyhow!(
+                    "missing Windows binary for target {target}: {}",
+                    target_build.display()
+                ));
+            };
+            std::fs::copy(&actual, root.join(format!("{name}.exe")))
+                .with_context(|| format!("copy {}", actual.display()))?;
+        }
     }
     std::fs::copy(
         sing_box,

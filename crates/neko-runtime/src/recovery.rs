@@ -1,11 +1,12 @@
 use neko_domain::{ErrorCode, PublicError, RuntimeSlot};
 use neko_platform::{AppPaths, ProcessIdentity};
 use std::path::{Path, PathBuf};
-// Signal delivery and the grace period are Unix-only: Windows stops a slot by PID and needs
-// neither a pipe to null nor a clock to wait on.
-#[cfg(unix)]
+// Signal delivery, the grace period and the Windows terminator all need a child's stdio closed and
+// a clock to wait on. The two platforms differ in the *signal* — `/bin/kill` against `taskkill` —
+// and not in the contract around it.
+#[cfg(any(unix, windows))]
 use std::process::Stdio;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -307,7 +308,12 @@ fn privileged_kill_command(signal: &str, pid: &str) -> tokio::process::Command {
     command
 }
 
-#[cfg(unix)]
+/// Wait until the process is gone, or report that the pid now names something else.
+///
+/// Shared by both platforms because the question is the same one: after a termination request, is
+/// the *recorded* process gone? A pid that has been reused by an unrelated process is not our
+/// success, it is a foreign owner we must not report as recovered.
+#[cfg(any(unix, windows))]
 async fn wait_gone_or_same(
     pid: u32,
     expected_start: &str,
@@ -332,18 +338,122 @@ async fn wait_gone_or_same(
     }
 }
 
+/// Stop a journalled engine on Windows, with the same identity contract as the Unix arm.
+///
+/// # Why this exists at all
+///
+/// It used to refuse:
+///
+/// ```text
+/// live journalled PID 23376 requires the Windows authenticated helper/process-identity recovery
+/// path; refusing an unsafe kill
+/// ```
+///
+/// That refusal was the correct *safety* decision written as a dead end. Windows does not cascade
+/// termination to children, so any daemon that dies without running its own shutdown — a closed
+/// console, a crash, `schtasks /End` — leaves its engines running, holding their listening sockets
+/// and their journal rows. The journal row then matches a live process, and startup failed closed
+/// **forever**: `just run-package` could not even present the interface. The safety question and the
+/// recovery question have to be answered in the same place, which is here.
+///
+/// # The identity question is asked twice, on purpose
+///
+/// `recover_runtime_journal` matched the recorded identity before calling this, and the match is
+/// repeated immediately before the kill. On Unix a wrong target merely receives a signal it may
+/// ignore, and the post-signal check catches a pid that changed owner in between. `taskkill /F` has
+/// no such second chance — it ends whatever holds the number — so the cheap check happens on this
+/// side of the decision.
 #[cfg(windows)]
 async fn stop_exact_process(
     pid: u32,
-    _expected_start: &str,
-    _privileged: bool,
+    expected_start: &str,
+    privileged: bool,
 ) -> Result<(), PublicError> {
+    match ProcessIdentity::inspect(pid)? {
+        // Gone between the journal read and here: there is nothing left to stop, and the caller's
+        // stale-file cleanup is all that remains.
+        None => return Ok(()),
+        Some(process) if process.start_id != expected_start => {
+            return Err(PublicError::new(
+                ErrorCode::RuntimeForeign,
+                format!("runtime recovery PID {pid} was reused by a foreign process"),
+            ));
+        }
+        Some(_) => {}
+    }
+    terminate_windows(pid, privileged).await?;
+    if wait_gone_or_same(pid, expected_start, Duration::from_secs(3)).await? {
+        return Ok(());
+    }
     Err(PublicError::new(
-        ErrorCode::RuntimeForeign,
-        format!(
-            "live journalled PID {pid} requires the Windows authenticated helper/process-identity recovery path; refusing an unsafe kill"
-        ),
+        ErrorCode::RuntimeBusy,
+        format!("managed runtime PID {pid} did not stop during recovery"),
     ))
+}
+
+/// End one verified process, and nothing else.
+///
+/// `taskkill /PID <pid> /F` without `/T`: the journalled row names one engine, so a tree kill would
+/// be a wider action than the journal authorises. `%SystemRoot%` is used rather than a bare
+/// `taskkill.exe` because a `PATH` entry earlier in the search order would run an arbitrary program
+/// with this user's rights — the same reason the Unix arm names `/bin/kill` absolutely.
+///
+/// `privileged` does not change the mechanism: Windows has no non-interactive elevation equivalent
+/// of `sudo -n`, so an engine started elevated by the TUN helper simply cannot be ended from a
+/// standard user's session. That is reported as an authorization failure with a reason, never as a
+/// silent success.
+#[cfg(windows)]
+async fn terminate_windows(pid: u32, privileged: bool) -> Result<(), PublicError> {
+    let pid_text = pid.to_string();
+    let mut command = tokio::process::Command::new(taskkill_exe());
+    command
+        .args(["/PID", &pid_text, "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // The daemon may have no console at all (`nekotuid-background`), in which case a console child
+    // would be given a fresh, visible window.
+    command.creation_flags(neko_platform::process::console_hiding_flags());
+    let output = command.output().await.map_err(|error| {
+        PublicError::new(
+            ErrorCode::IoError,
+            "runtime recovery could not run taskkill",
+        )
+        .detail(error.to_string())
+    })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let detail = if stderr.is_empty() { stdout } else { stderr };
+    if privileged {
+        Err(PublicError::new(
+            ErrorCode::PermissionDenied,
+            "the verified runtime is elevated and cannot be stopped from this session; an administrator is required",
+        )
+        .detail(detail))
+    } else {
+        Err(PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            format!("runtime recovery could not stop PID {pid}"),
+        )
+        .detail(detail))
+    }
+}
+
+/// `taskkill` from the system directory, never from `PATH`.
+#[cfg(windows)]
+fn taskkill_exe() -> std::ffi::OsString {
+    std::env::var_os("SystemRoot").map_or_else(
+        || std::ffi::OsString::from("taskkill.exe"),
+        |root| {
+            Path::new(&root)
+                .join("System32")
+                .join("taskkill.exe")
+                .into()
+        },
+    )
 }
 
 #[cfg(not(any(unix, windows)))]

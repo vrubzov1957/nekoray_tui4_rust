@@ -379,7 +379,7 @@ Order matters: stop the producers before editing durable state.
   recovers its engines and opens; `service stop` then `service uninstall` leaves no task, no daemon,
   no engine, and a startable runtime.
 
-### 10.8 Do-not-forget checklist after context compression
+### 10.8 Do-not-forget checklist after context compression (section 10, superseded by 11)
 
 - The failure is **two bugs**: console kill switch + missing Windows recovery arm. Fixing only one
   still leaves either a fragile daemon or an unstartable app.
@@ -391,5 +391,171 @@ Order matters: stop the producers before editing durable state.
 - The task is still registered and enabled until cleanup. Remove it before re-testing.
 - `winws.exe` is not ours. `proxy-app.exe`, Docker, and WSL are not ours.
 - `run-package` line 718 is the symptom, not the bug.
-- The current branch is `fix/windows-service-install-20261023`, HEAD `05c8b0f` (pushed). The
+- The current branch is `fix/windows-service-install-20261023`, HEAD `e03679b` (pushed). The
   follow-up fix belongs on this branch unless a new branch is explicitly chosen.
+
+## 11. Continuation (2026-10-23): the daemon must be windowless, and recovery must exist
+
+Sections 1-9 are the closed install-path work. Section 10 is the diagnosis of the reopened
+iteration. **This section is the implementation that closes it.** Where section 10 and this section
+disagree, this one is later and was written against the tree.
+
+### 11.1 The assignment as the maintainer restated it
+
+> сервис ставится изнутри tui — есть кнопка установки сервиса-демона что включает автозапуск и есть
+> кнопка выбора движка — чтобы потом переключиться на этот движок фоновый демона
+
+So the two controls are:
+
+| Control | Code path |
+|---|---|
+| **Install service** | `ServiceAction::Install` → `service::perform` → `install()` + `set_autostart(true)`, deliberately **not** started |
+| **Engine switch → Background** | `RunOutcome::BackendTransition{target: Daemon}` → `service::start()` → `wait_remote(5s)` |
+| **Engine switch → Temporary** | `service::stop()` + `service::set_autostart(false)` → embedded |
+
+Both controls are in `bins/nekotui/src/main.rs` (the loop at 215-256); the TUI only emits the
+`RunOutcome`. A defect in either arm is therefore a defect in *this* file's contract, not in the
+TUI's rendering.
+
+The maintainer also settled the build question: the release path is `just package-windows`
+(`scripts/package.sh windows` → `cargo build --workspace --release` + `xtask package`), or the
+native `scripts/package.ps1` where `just`/`sh` are absent. **Neither can be produced from macOS**,
+so this section separates what is proven here from what only a Windows host can prove (§11.7).
+
+### 11.2 Requirements and their acceptance criteria
+
+| # | Requirement | Acceptance criterion |
+|---|---|---|
+| 1 | The registered service starts a daemon with **no console window**, so no window can be closed to kill it | The task action names a GUI-subsystem executable; the source of that binary carries `windows_subsystem = "windows"`; a live install shows no window and survives closing every terminal |
+| 2 | **Install service** registers that windowless program, not the console CLI | `windows_task_xml` receives the background path; the registered `<Command>` equals `<bundle>\nekotuid-background.exe` |
+| 3 | The install still works unprivileged and keeps the per-user contract | `InteractiveToken` + `LeastPrivilege` + `<LogonTrigger><UserId>` unchanged (`ADR-0007`, `ADR-0161`) |
+| 4 | A daemon that dies abruptly must not brick the next start | Windows `stop_exact_process` verifies `start_id` and terminates the journalled engine; unit tests for match / mismatch / already-gone / privileged |
+| 5 | The **currently stuck machine** recovers without manual surgery | The next `just run-package` kills the journalled orphan and opens; no journal editing |
+| 6 | The daemon comes back after an unexpected exit | `<RestartOnFailure>` bounded (3 attempts / 1 min), and a hard `/End` is not a failure |
+| 7 | The engine switch works on Windows in both directions | `stop()` is idempotent when nothing runs; `start()` waits for a daemon that has no window |
+| 8 | Every staging path carries the new binary | `just package-windows`, `package.ps1`, `run-package.*`, `install.ps1`, `archive-release.py`, `verify-release-bundle.py` all name it; the static verifier asserts they agree |
+| 9 | Docs match the code | `ADR-0162`, handbook §12.6, `packaging/windows/README.md`, `CHANGELOG.md`, this document, the report |
+
+### 11.3 Code map
+
+| File | Responsibility | Change |
+|---|---|---|
+| `bins/nekotuid/src/lib.rs` | the daemon body, shared by both binaries | **new** — `run_daemon`, discovery, token, `Announce` |
+| `bins/nekotuid/src/main.rs` | the console CLI (`run`, `service …`) | keeps the CLI surface, delegates `run` |
+| `bins/nekotuid/src/bin/nekotuid-background.rs` | the windowless daemon | **new** — `windows_subsystem`, same `run_daemon` |
+| `crates/neko-platform/src/service.rs` | registration, autostart, snapshot | resolves the windowless program; reads `<Command>` back; `/End` idempotent; restart-on-failure |
+| `crates/neko-runtime/src/recovery.rs` | crash recovery | Windows arm: identity re-check + `taskkill` + bounded wait |
+| `tools/xtask/src/main.rs` | staging | copies `nekotuid-background.exe` for Windows |
+| `scripts/{package.ps1,run-package.ps1,run-package.sh,install.ps1}` | bundle completeness | name the new binary |
+| `scripts/{archive-release.py,verify-release-bundle.py,test-release-packaging.sh}` | release contract | require it on Windows |
+
+### 11.4 Decisions
+
+1. **A second binary, not a hidden window.** Section 10.5 option D. `#![windows_subsystem =
+   "windows"]` removes the console *by construction*: the loader never allocates one, so there is
+   nothing to close. Options A (`<Hidden>`) hides the task, not the window; B (S4U) breaks the
+   `InteractiveToken` contract; C (`FreeConsole`) needs `unsafe`, which the workspace forbids; E
+   (`conhost --headless`) is version-dependent; F (a script launcher) adds a runtime dependency and
+   a lifecycle that does not track the daemon; G (a job object) needs Win32 handles and does not
+   remove the window. Recorded as `ADR-0162`.
+2. **One daemon body, two entry points.** The body moves to `bins/nekotuid/src/lib.rs`; the console
+   binary keeps the CLI and prints the bound address, the windowless one logs it. Nothing is
+   duplicated, so the two cannot drift.
+3. **The console binary stays.** `nekotuid run` is what `just dev --daemon` and the macOS/Linux
+   service definitions use, and a windowed `run` is what a developer needs to read a panic.
+4. **Recovery is the second half, and it lands first.** A windowless daemon removes the *cause* of
+   the death, but any crash still orphans the engines; without the Windows arm, one orphan makes
+   startup fail closed forever — which is exactly the reported "ни бэкенд ни главное приложение не
+   открыть".
+5. **`taskkill /PID <pid> /F`, resolved through `%SystemRoot%`.** It mirrors the Unix arm's
+   `/bin/kill`, needs no `unsafe`, and `/PID` alone (no `/T`) terminates exactly the verified
+   process rather than a tree. A bare `taskkill.exe` would be resolved from `PATH`, which is a
+   hijack surface for a program started with the user's rights.
+6. **`privileged` does not change the mechanism on Windows.** There is no `sudo -n` equivalent; an
+   elevated engine cannot be terminated by a standard user, so the arm returns
+   `PermissionDenied` with an actionable message instead of pretending to try. Documented in
+   `ADR-0162`.
+7. **Restart-on-failure is bounded.** `<RestartOnFailure><Interval>PT1M</Interval><Count>3</Count>`
+   is the Task Scheduler mechanism for "it does not come back", and three attempts around a daemon
+   that no longer owns a window cannot reproduce the original symptom. A `/End` (the `service stop`
+   path) is not a failure and does not restart.
+
+### 11.5 Progress
+
+| Step | Status |
+|---|---|
+| Reconnaissance: TUI controls, `service.rs`, `recovery.rs`, packaging surface | done |
+| Working document (this section) | done |
+| R1 shared daemon body + windowless binary | done |
+| R2 `service.rs`: windowless program, command read-back, idempotent `/End`, restart-on-failure | done |
+| R3 `recovery.rs`: Windows termination arm | done |
+| R4 packaging and static verifier | done |
+| R5 gates on macOS + Windows cross-check | done |
+| R6 ADR / CHANGELOG / handbook / README / report | done |
+| R7 live Windows acceptance (§11.8) | **open — needs a Windows host** |
+
+### 11.6 Verification log
+
+| Gate | Result |
+|---|---|
+| `cargo fmt --all -- --check` | **pass** |
+| `cargo check --workspace --all-targets --locked` | **pass** |
+| `cargo check --workspace --all-features --locked` | **pass** |
+| `cargo test -p neko-platform --locked` | 115 passed, 4 failed — the four are the environmental `ps failed: Operation not permitted` (sandbox), pre-existing |
+| `cargo test --workspace --locked --no-fail-fast` | **1570 passed / 10 failed / 6 ignored** |
+| Failure attribution (the 10) | `git stash` + rerun on the clean tree: all 10 fail identically without the change — 4× `identity`/`owner_lock` (`ps` refused by the sandbox), 2× `warp::engine`, 4× `zapret::lan_relay` (sysinfo/socket blocked by the sandbox). **0 introduced by this change.** |
+| `python scripts/verify-static.py` | **235 passed, 0 failed, 1 warned** (the known `dist`/`target` hygiene notice); includes the new invariant "the windows service starts a windowless daemon and every staging path carries it" |
+| `cargo clippy -p neko-platform -p neko-runtime -p nekotuid --all-targets --no-deps -- -D warnings …` | findings exist **only** in files this change did not touch (`zapret/*`, `coordinator.rs`, `tester.rs`, `warp/*`, `system_proxy.rs`, `dns_probe.rs`); none in `service.rs`, `recovery.rs`, `nekotuid/*` — the pre-existing clippy debt recorded at `HEAD` |
+| `cargo check -p neko-platform -p neko-runtime --all-targets --target x86_64-pc-windows-msvc` | **pass** — the Windows arms type-check for real (run with the rustup 1.98.1 toolchain in a scratch `CARGO_TARGET_DIR`; the default toolchain here is Homebrew rust, which has no Windows std) |
+| `cargo check -p nekotuid --target x86_64-pc-windows-msvc` | **not run** — `libsqlite3-sys` (bundled) needs a Windows C toolchain, which macOS does not have; the binary's only Windows-specific surface is the `cfg_attr` attribute and the already-cross-checked library |
+
+The cross-check caught one real defect before it shipped: the query helper was first named
+`windows_task_xml`, colliding with the *builder* of the same name — legal on macOS (where the
+builder is `cfg`-gated out) and a duplicate definition on Windows. It is now
+`query_windows_task_xml`.
+
+### 11.7 What macOS cannot prove
+
+The whole Windows arm is `#[cfg(windows)]`, so a macOS build does not even type-check it. The
+mitigations used here, in order of strength:
+
+1. `cargo check --target x86_64-pc-windows-msvc` on `neko-platform` and `neko-runtime` — this
+   compiles the Windows arms for real, including every test module.
+2. The pure builders (`windows_task_xml`, `windows_task_command`, `windows_task_xml_enabled`,
+   `windows_autostart_args`, `utf16_with_bom`, `same_program`) are compiled and tested on
+   **every** platform by gating them on `any(windows, test)`.
+
+### 11.8 Windows acceptance (the steps the next developer runs)
+
+```bat
+:: 1. build and stage
+just package-windows                 :: or: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
+:: the bundle must now contain dist\windows-amd64\nekotuid-background.exe
+
+:: 2. install the service (this is also the migration from the old task)
+dist\windows-amd64\nekotuid.exe service install
+schtasks /Query /TN NekoTUI\nekotuid /XML    :: <Command> = ...\nekotuid-background.exe,
+                                             :: <RestartOnFailure> PT1M / 3, InteractiveToken, LeastPrivilege
+
+:: 3. no window may appear
+schtasks /Run /TN NekoTUI\nekotuid   :: observe the desktop: no console window, no window flash
+dist\windows-amd64\nekotuid.exe service status   :: the daemon answers; type "start background\daemon" in the TUI also works
+
+:: 4. closing every terminal must not kill it
+:: open any terminal window, close it; repeat. Then:
+dist\windows-amd64\nekotuid.exe service status   :: still alive
+
+:: 5. a killed daemon comes back by itself
+taskkill /IM nekotuid-background.exe /F          :: wait up to ~1 minute
+schtasks /Query /TN NekoTUI\nekotuid /V /FO LIST :: Last Result shows a failure; the daemon restarts (3 attempts max)
+
+:: 6. the stuck machine heals itself (the reported PID 23376 case)
+:: leave one engine running, kill the daemon, then:
+just run-package                                  :: the app starts; recovery terminates the journalled
+                                                  :: engine by identity; no journal editing needed
+
+:: 7. stop / uninstall leave nothing behind
+dist\windows-amd64\nekotuid.exe service stop      :: idempotent; runs clean twice in a row
+dist\windows-amd64\nekotuid.exe service uninstall
+schtasks /Query /TN NekoTUI\nekotuid              :: the task does not exist (exit 1)
+```

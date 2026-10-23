@@ -2,6 +2,9 @@
 
 **Status:** `SUCCESS` (code, unit tests, a full workspace test run, and a live install/uninstall pass
 as a non-elevated Windows user).
+**Reopened follow-up (2026-10-23):** §8 — the registered daemon was a closable console window and
+Windows recovery was a dead end. Code, tests and docs are done there; the **live Windows
+acceptance steps are open** and listed in §8.6.
 **Base:** `7539b80` (merge of iteration 60 into `main`; the tree was clean).
 **Branch:** `fix/windows-service-install-20261023`.
 **Working document:** `docs/working/nekotui-rs-iteration-61-working.md`
@@ -229,3 +232,114 @@ deliberately registers without starting (`perform`'s single-runtime-owner contra
 | Existing task name and CLI/TUI surface | **unchanged** |
 | Live install/uninstall leaves no task | **yes** |
 | Documentation and ADR | **yes** — `ADR-0161`, working doc, CHANGELOG, handbook, packaging note, this report |
+
+---
+
+## 8. Reopened: the "service" was a closable console window, and recovery was a dead end
+
+**Status:** `SUCCESS` for every assigned item (architecture, code, unit tests, Windows
+cross-compile check, documentation). **The live Windows acceptance is not run** — this report was
+written on macOS, which cannot build or start a Windows bundle; the exact steps for the Windows
+host are §8.6. `ADR-0162` is the decision record; the working document §11 is the continuation log.
+
+### 8.1 The report
+
+> несного не верно установка фонового решима на виндоус - открываеься теминала окно какоке если
+> закрыть то все падаат и после этого ни бекенд ни рабоатет ни завного приложение не открыть
+
+`just run-package` then refused with:
+
+```
+Error: live journalled PID 23376 requires the Windows authenticated helper/process-identity
+recovery path; refusing an unsafe kill
+```
+
+One failure, two independent halves (diagnosis in the working document §10):
+
+| # | Task | State |
+| --- | --- | --- |
+| 1 | The registered daemon must have **no console window**, so nothing can be closed to kill it | **done** — `nekotuid-background.exe`, a GUI-subsystem build of the same daemon (`ADR-0162` D1/D2) |
+| 2 | **Install service** must register that program and keep the per-user limited contract | **done** — `perform(Install)` resolves the windowless binary; `InteractiveToken`/`LeastPrivilege` unchanged |
+| 3 | A daemon that dies abruptly must not orphan engines that brick the next start | **done** — the Windows arm of `stop_exact_process` verifies identity and terminates (`ADR-0162` D5) |
+| 4 | The currently stuck machine must heal itself without manual surgery | **done** (in code) — the next start kills the journalled engine by identity and clears the journal; the manual steps from §10.6 are no longer needed |
+| 5 | The daemon must come back after an unexpected exit | **done** — `<RestartOnFailure>` `PT1M`/`3`; a `/End` is not a failure |
+| 6 | The engine switch must work on Windows in both directions | **done** — `stop()` is idempotent when nothing runs |
+| 7 | Every staging path carries the new binary and they cannot drift | **done** — seven packaging surfaces + a `verify-static.py` invariant |
+| 8 | Live Windows acceptance | **open** — §8.6, needs a Windows host |
+
+### 8.2 Files
+
+| Path | Change |
+| --- | --- |
+| `bins/nekotuid/src/lib.rs` | **new** — the daemon body as `run_daemon(addr, announce)`, discovery, token, `Announce` |
+| `bins/nekotuid/src/bin/nekotuid-background.rs` | **new** — `#![cfg_attr(windows, windows_subsystem = "windows")]`, same body, logs instead of printing |
+| `bins/nekotuid/src/main.rs` | console CLI only; `run` delegates to the library |
+| `crates/neko-platform/src/service.rs` | `service_program()`/`default_service_program()` (windowless, `NEKOTUI_DAEMON_EXE` still wins); `<RestartOnFailure>` in the task XML; `query_windows_task_xml()` + `windows_task_command()` read the registered command back, and a stale registration sets `ServiceSnapshot.message`; `stop()` idempotent via the daemon's discovery record; the pure XML builders are now `any(windows, test)` and tested on every platform |
+| `crates/neko-runtime/src/recovery.rs` | the Windows arm: identity re-check → `taskkill /PID <pid> /F` (no `/T`) from `%SystemRoot%\System32` with `CREATE_NO_WINDOW` → shared bounded wait; `privileged` maps to `PermissionDenied` |
+| `tools/xtask/src/main.rs` | stages `nekotuid-background.exe` for Windows targets |
+| `scripts/package.ps1`, `scripts/run-package.ps1`, `scripts/run-package.sh`, `scripts/install.ps1` | completeness lists name the new binary |
+| `scripts/archive-release.py`, `scripts/verify-release-bundle.py`, `scripts/test-release-packaging.sh` | the release contract requires it on Windows and the smoke stages it |
+| `scripts/verify-static.py` | new invariant: "the windows service starts a windowless daemon and every staging path carries it" |
+| `docs/adr/ADR-0162-the-windows-service-starts-a-windowless-daemon.md` | **new** — decision and alternatives |
+| `docs/working/nekotui-rs-iteration-61-working.md` | §11 continuation log, verification table, Windows acceptance steps |
+| `CHANGELOG.md`, `packaging/windows/README.md`, handbook §12.6, this report | documentation |
+
+### 8.3 Why a second binary and not a configuration change
+
+`<Hidden>` hides the *task*, not a console window; an S4U principal abandons the
+`InteractiveToken` contract; `FreeConsole` needs `unsafe`, which the workspace forbids outright;
+`conhost --headless` is version-dependent; a script launcher adds a dependency and a lifecycle that
+does not track the daemon. A GUI-subsystem executable is the one spelling of "no console, ever"
+that the platform itself guarantees. The full table is `ADR-0162` and the working document §10.5.
+
+### 8.4 Checks
+
+| Gate | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | **pass** |
+| `cargo check --workspace --all-targets --locked` | **pass** |
+| `cargo check --workspace --all-features --locked` | **pass** |
+| `cargo test --workspace --locked --no-fail-fast` | **1570 passed / 10 failed / 6 ignored** |
+| Failure attribution | all 10 fail identically on the clean tree (`git stash` + rerun): 4× `identity`/`owner_lock`, 2× `warp::engine`, 4× `zapret::lan_relay` — the sandbox refuses `ps` and socket binding here. **0 introduced** |
+| `cargo test -p neko-platform` service tests | **15 passed** — including the five that previously only compiled on Windows, plus restart-on-failure order, command read-back, case-insensitive comparison |
+| `cargo check -p neko-platform -p neko-runtime --all-targets --target x86_64-pc-windows-msvc` | **pass** — the Windows arms type-check for real (rustup 1.98.1 toolchain, scratch `CARGO_TARGET_DIR`) |
+| `cargo check -p nekotuid --target x86_64-pc-windows-msvc` | **not run** — `libsqlite3-sys` (bundled) needs a Windows C toolchain; the binary's only Windows surface is the `cfg_attr` attribute plus the already-checked library |
+| `cargo clippy -p neko-platform -p neko-runtime -p nekotuid --all-targets --no-deps -- -D warnings …` | findings only in files this change did not touch; none in `service.rs`, `recovery.rs`, `nekotuid/*` (pre-existing debt, as at `HEAD`) |
+| `python scripts/verify-static.py` | **235 passed, 0 failed, 1 warned** (the known hygiene notice) |
+
+The cross-compile check earned its keep: it caught a duplicate definition of `windows_task_xml`
+(the query helper vs the builder) that is invisible on macOS and a hard error on Windows. The
+query helper is `query_windows_task_xml()`.
+
+### 8.5 Limits
+
+- **A task installed by the previous build keeps pointing at `nekotuid.exe run`** until the service
+  is installed again. The snapshot now reads the registered `<Command>` back, so the stale
+  registration is visible instead of silent; reinstalling (`Install service` in the TUI, or
+  `nekotuid service install`) replaces it via `/F`.
+- **`service stop` on Windows is a hard stop.** Windows has no signal a terminated task can
+  handle, so the engines are stopped by the next start's recovery rather than by the daemon's
+  shutdown. macOS/Linux still stop their own runtime on `SIGTERM`. `ADR-0162` documents this.
+- **`status()` still reports `InstalledStopped` for a registered Windows task** — unchanged,
+  pre-existing (§6 of the original report).
+- **The restart policy is a schema-ordered XML element** that only a live `schtasks /Create` can
+  accept or reject; the order is pinned by a unit test, and a rejection would fail the install
+  loudly, not silently.
+
+### 8.6 Live Windows acceptance (not run — needs a Windows host)
+
+```bat
+just package-windows
+dist\windows-amd64\nekotuid.exe service install
+schtasks /Query /TN NekoTUI\nekotuid /XML     :: command = ...\nekotuid-background.exe, RestartOnFailure PT1M/3
+schtasks /Run /TN NekoTUI\nekotuid            :: no console window may appear
+:: close every terminal; service status must keep answering
+taskkill /IM nekotuid-background.exe /F       :: the daemon must come back (bounded: 3 attempts / 1 min)
+just run-package                              :: after a killed daemon, the app must still open (recovery)
+dist\windows-amd64\nekotuid.exe service stop && dist\windows-amd64\nekotuid.exe service stop
+dist\windows-amd64\nekotuid.exe service uninstall
+schtasks /Query /TN NekoTUI\nekotuid          :: exit 1 — the task is gone
+```
+
+The full procedure, including the migration note for the already-registered task, is the working
+document §11.8.

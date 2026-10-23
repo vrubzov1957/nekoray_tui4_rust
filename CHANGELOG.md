@@ -2,6 +2,49 @@
 
 ## Unreleased — iteration 61
 
+### The Windows service starts a windowless daemon, and Windows recovery exists (`ADR-0162`)
+
+- **The report: after installing the service, a separate terminal window appeared; closing it killed
+  the backend, left the engines running, and `just run-package` then refused to start with
+  `live journalled PID 23376 requires the Windows authenticated helper/process-identity recovery
+  path; refusing an unsafe kill`.** One failure, two halves: the registered action was the
+  console-subsystem `nekotuid.exe run`, which the interactive session gives a console window
+  (closing it is a `CTRL_CLOSE_EVENT`, exit `0xC000013A`, engines orphaned), and the Windows arm of
+  `stop_exact_process` had no termination path at all, so one orphan made every later start fail
+  closed.
+- **The daemon body is now one library with two entry points.** `nekotuid.exe` stays the console
+  CLI (`run`, `service …`); `nekotuid-background.exe` is the same daemon compiled with
+  `windows_subsystem = "windows"`, so no console is ever allocated and there is no window to close.
+  The windowless binary logs the bound address instead of printing it, and takes the same
+  `run`/`--addr` arguments.
+- **The registration points at the windowless binary.** `perform(Install)` resolves
+  `nekotuid-background.exe` beside the daemon and refuses with `NotFound` when the bundle does not
+  carry it — a service registered without it would be a console window again. `NEKOTUI_DAEMON_EXE`
+  still wins when set (`ADR-0018`). The task XML adds
+  `<RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure>` ahead of
+  `<MultipleInstancesPolicy>` (the schema's order, pinned by a test): three bounded restarts, and a
+  `/End` from `service stop` is not a failure.
+- **`service stop` is idempotent on Windows.** `schtasks /End` also fails when there is nothing to
+  end, which broke the TUI's engine switch on an installed-but-not-running service. `stop()` now
+  returns success when the daemon's own discovery record says the daemon is not alive.
+- **Windows recovery terminates a verified PID.** The arm re-checks the recorded `start` identity
+  immediately before the kill, then `taskkill /PID <pid> /F` (no `/T`: the journal authorises one
+  process) resolved through `%SystemRoot%\System32`, never `PATH`, started with `CREATE_NO_WINDOW`,
+  then the shared bounded wait. A privileged engine that cannot be ended from a standard session is
+  `PermissionDenied`, never a silent success. This is what makes the reported stuck machine heal
+  itself on the next start.
+- **Every staging path carries the new binary.** `just package-windows` / `package.ps1`,
+  `run-package.sh` / `run-package.ps1`, `install.ps1`, `archive-release.py` and
+  `verify-release-bundle.py` all require `nekotuid-background.exe` on Windows, and
+  `scripts/verify-static.py` asserts they agree.
+- **A task written by the previous build is visible, not silent.** The snapshot reads the
+  registered `<Command>` out of the task XML, so a registration still pointing at `nekotuid.exe`
+  shows up in `program`/`message`; reinstalling replaces it (`/F`).
+- **Verification:** the pure task-XML builders now compile and test on every platform (15 service
+  tests), `cargo check --target x86_64-pc-windows-msvc` compiles the Windows arms for real, and the
+  live Windows acceptance steps (no visible window, survives closing every terminal, restart after
+  a kill, recovery of an orphaned engine) are in the iteration-61 report.
+
 ### Install service works on Windows without elevation (`ADR-0161`)
 
 - **The report: `just run-package` → Install service failed with
