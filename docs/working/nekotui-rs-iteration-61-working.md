@@ -1,8 +1,17 @@
-# Iteration 61 — a per-user Windows daemon is installed without elevation
+# Iteration 61 - a per-user Windows daemon is installed without elevation
 
 Living document for iteration 61. Started from `HEAD` `7539b80` ("Merge pull request #5 from
 vrubzov1957/feat/interface-lan-stabilize-20261023") on branch
 `fix/windows-service-install-20261023`. The working tree was clean.
+
+> **REOPENED 2026-10-23 (follow-up after `05c8b0f`).** The XML registration fixed the elevation
+> failure, but the accepted install path still starts `nekotuid.exe run` as an **interactive console
+> process**. Task Scheduler therefore gives the daemon a visible terminal window. Closing that window
+> kills the daemon with `STATUS_CONTROL_C_EXIT`, leaves its `sing-box`/`xray` children orphaned, and
+> the stale runtime journal then makes `just run-package` refuse to start with
+> `live journalled PID 23376 requires the Windows authenticated helper/process-identity recovery
+> path`. **Section 10 is the authoritative continuation log**; sections 1-9 describe the earlier,
+> now-incomplete state. Do not treat R3/live acceptance as final until section 10 is closed.
 
 > **Numbering.** Completed reports end at **60**, so this work is **61**. The next free ADR number is
 > **0161**; it is written in this iteration.
@@ -174,3 +183,213 @@ The full decision is `ADR-0161`.
   path.
 - **`status()` still reports `InstalledStopped` for a registered Windows task.** It does not ask Task
   Scheduler for the running instance. That predates this iteration and is unchanged.
+
+## 10. Reopened: the "service" is a closable console window and its orphans block startup
+
+### 10.1 The report
+
+After the iteration 61 install path was accepted, the maintainer used the TUI's **Install service**
+action. The registered task started, and a **separate terminal window** appeared. Closing that
+window was enough to lose the backend. The daemon did not restart, and afterwards the main
+application would not open at all. The exact launcher failure is:
+
+```
+sh scripts/run-package.sh
+Error: live journalled PID 23376 requires the Windows authenticated helper/process-identity recovery path; refusing an unsafe kill
+error: recipe `run-package` failed on line 718 with exit code 1
+```
+
+Verbatim maintainer summary:
+
+> то есть основная проблема что мы смогли легко завершить "сервис" какой оказался отдельным
+> терминал окном, и оно не восстанавливает, а что-то зависшее висит и даже программу не запустить.
+
+This is one failure with two independent halves:
+
+1. **Lifecycle:** the daemon is a console process in the interactive session, so its console window
+   is a kill switch, and its child engines are not reaped when it dies.
+2. **Recovery:** the next app start finds the still-live engine PID in the journal, correctly refuses
+   to kill it without proving identity, and has **no Windows implementation** for proving identity
+   and stopping it - so startup fails closed forever.
+
+### 10.2 Live evidence captured before cleanup (2026-10-23, local time = UTC+03:00)
+
+| Item | Value |
+|---|---|
+| Task name | `NekoTUI\nekotuid` (still registered, state **Ready**) |
+| Task action | `D:\Xeon\dev\nekoray_tui4_rust\dist\windows-amd64\nekotuid.exe` + `run` |
+| Task principal | `<LogonType>InteractiveToken</LogonType>`, `<RunLevel>LeastPrivilege</RunLevel>` |
+| Task settings | no `<Hidden>`, no `<RestartOnFailure>`, `<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>`, `<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>` |
+| Task last run | `23.10.2026 12:43:40` |
+| Task last result | `-1073741510` = `0xC000013A` = **`STATUS_CONTROL_C_EXIT`** (console closed / Ctrl+C family) |
+| Daemon process | **gone**. The recorded daemon PID was `2732` |
+| `daemon.json` | stale: `pid=2732`, `process_start_id=start:1792748620` (12:43:40), `addr=127.0.0.1:47310`, `instance_id=01a16825-0e9a-7010-89bb-2ce23eb22f03` |
+| Orphan 1 | `sing-box.exe` **PID 23376**, parent `2732`, `D:\...\dist\windows-amd64\bin\sing-box.exe run -c C:\Users\User\AppData\Local\NekoTUI\runtime\primary\primary-2.json`, created `12:45:21`, epoch `1792748721`, listening on `0.0.0.0:2080` |
+| Orphan 2 | `xray.exe` **PID 8944**, parent `2732`, `D:\...\dist\windows-amd64\bin\xray.exe run -c C:\Users\User\AppData\Local\NekoTUI\runtime\warp\sidecars\01a165a5-bec3-7c33-a67b-fcc64518ab35\config.json`, created `12:43:56`, epoch `1792748636` |
+| Journal row | `slot=primary`, `generation=2`, `plan_hash=f4dc4637...`, `owner_instance_id=01a16825-0e9a-7010-89bb-2ce23eb22f03`, `pid=23376`, `process_start_id=start:1792748721`, `config_path=...\runtime\primary\primary-2.json`, `privileged=0`, `status=running`, `updated_at=1792748722350` = `12:45:22.350` |
+| Stale runtime owner files | `runtime-owner.stale.1790893852568`, `runtime-owner.stale.1790902775017` (both from October 2; not blocking, but they show cleanup never removes stale owner snapshots) |
+| Runtime desired state | generation 2, profile `01a0f8a3-...`, one primary connection to server `01a165a5-...`, socks port `2080`, `share_lan=true`, `tun_enabled=false` |
+
+The epoch arithmetic is exact: `23376` was created at `1792748721` and the journal says
+`start:1792748721`, so this is **the process the journal recorded**, not a recycled PID. `8944` is a
+sibling child of the same dead daemon, but only `primary` was journalled.
+
+Processes deliberately **not** touched during cleanup because they are unrelated:
+
+- `winws.exe` PID `25812`, parent `services.exe` (`1368`) - some separate service, not NekoTUI.
+- `proxy-app.exe` PID `16840` (`D:\Xeon\dev\win-socks5-tray`).
+- Docker `com.docker.backend.exe` PID `17780`, WSL `wslrelay.exe` PID `2644`.
+
+### 10.3 Root cause A - why a terminal appears
+
+`nekotuid` is a console-subsystem executable. The task's principal is
+`InteractiveToken`/`LeastPrivilege`, so Task Scheduler starts it in the user's interactive session,
+where a console application is given a console window. There is no `<Hidden>` element in the task
+XML, and even if there were, Task Scheduler's `Hidden` setting hides the **task** in the UI, not the
+console window of the launched program.
+
+Closing that console delivers `CTRL_CLOSE_EVENT` to the process group. The daemon exits with
+`0xC000013A` (`STATUS_CONTROL_C_EXIT`). Windows does **not** cascade termination to child processes:
+`sing-box` and `xray` keep running, keep their listening sockets, and keep the runtime files.
+
+This also means the current "service" is not a service in any useful sense: it dies with a window
+that the user is invited to close, and it does not come back. `service stop`/Task Scheduler `/End`
+has the same child-orphaning property because it terminates the task process, not the process tree.
+
+### 10.4 Root cause B - why the app then cannot start
+
+`just run-package` launches the packaged app, which runs crash recovery before creating its runtime.
+The recovery contract is sound: a journal row alone is never enough to kill a PID; the recorded
+process-start identity must match. On Windows, `ProcessIdentity::inspect` reads the creation time
+through `sysinfo` and produces `start:<seconds>`, and that **does** match PID 23376.
+
+The missing piece is in `crates/neko-runtime/src/recovery.rs`:
+
+```rust
+#[cfg(windows)]
+async fn stop_exact_process(
+    pid: u32,
+    _expected_start: &str,
+    _privileged: bool,
+) -> Result<(), PublicError> {
+    Err(PublicError::new(
+        ErrorCode::RuntimeForeign,
+        format!(
+            "live journalled PID {pid} requires the Windows authenticated helper/process-identity recovery path; refusing an unsafe kill"
+        ),
+    ))
+}
+```
+
+The Unix arm verifies the process identity again, signals it, waits for the grace period, and
+escalates. The Windows arm has **no termination path at all**, so every crash that leaves a live
+engine becomes an unrecoverable startup failure. The error message is the correct safety decision
+expressed as a dead end, not a recovery.
+
+Consequences observed:
+
+- `daemon.json` still advertises the dead daemon, so app-side daemon discovery is stale.
+- The journal still says `primary` is `running` with PID 23376.
+- `run-package` aborts before it can present the TUI, hence "ни бекенд ни главное приложение не
+  открыть".
+
+### 10.5 Theories and options for the console-free lifecycle
+
+These are recorded before implementation so that a context loss does not re-litigate them.
+
+| Option | Idea | Assessment / what must be tested |
+|---|---|---|
+| A. Task `<Hidden>true</Hidden>` | Add the Task Scheduler hidden flag to the XML | **Almost certainly insufficient.** It hides the task in the UI, not a console window. Test only to close the question; do not ship as the fix. |
+| B. S4U / "run whether user is logged on or not" | Change the principal to `S4U` so the daemon runs in a non-interactive session with no console | Avoids the console by construction, but it is **not** an `InteractiveToken`, may require credentials/elevation, and may be disallowed for standard users. It also changes the product's per-user contract. Test creation/permissions before considering; likely reject. |
+| C. `nekotuid run --background` + `FreeConsole`/`ShowWindow` | Re-exec or detach the console inside the daemon | Needs Win32 calls (`FreeConsole`, `GetConsoleWindow`, `ShowWindow`, `CREATE_NO_WINDOW`). Workspace `unsafe_code = "forbid"` blocks raw calls unless a safe wrapper is added. Adds a flag and a second start phase; the task must track the right process. |
+| D. GUI-subsystem `nekotuid-background.exe` | A second binary target with `#![windows_subsystem = "windows"]` that runs the daemon directly (shared library code) | **Most robust.** No console ever exists, so there is nothing to close. Task Scheduler tracks a long-lived process. Cost: refactor daemon `run` into shared code, stage the new binary in packaging, make `service install` resolve it, update docs/tests. |
+| E. `conhost.exe --headless` | Wrap the command in a headless console host | Version-dependent; must be verified on Windows 10 22H2 (the supported floor) and on this Windows 11 machine. If unsupported, no. |
+| F. VBScript / PowerShell hidden launcher | `wscript`/`powershell -WindowStyle Hidden` starts the daemon hidden | Adds a runtime/deprecation dependency, and the launcher's lifecycle must be made to track the daemon; `wscript` exiting early makes the task look stopped. Weak fit for a shipped product. |
+| G. Job Object with `KILL_ON_JOB_CLOSE` | Put daemon + engines in a job so closing the daemon kills children | Fixes orphan prevention but not the console window; needs Win32 handle work (same `unsafe` problem or a safe crate). Could complement D. |
+| H. `<RestartOnFailure>` | Ask Task Scheduler to restart the task if the daemon exits non-zero | Helps availability but does not remove the window, does not reap children, and a `STATUS_CONTROL_C_EXIT` may or may not match the configured failure count. Complementary, not a fix. |
+
+Decision direction: **D** is the only option that removes the console by construction while keeping
+the task a normal user-scoped `InteractiveToken` task. The exact binary shape, service-path
+resolution, and packaging change are to be settled in section 10.7. If a safe, already-vendored
+console API makes **C** trivial, it may be preferred for a smaller diff; do not add `unsafe` to the
+workspace.
+
+### 10.6 Immediate cleanup performed / still required
+
+Order matters: stop the producers before editing durable state.
+
+1. **Remove or disable the task first** so it cannot launch another console daemon during cleanup.
+   `nekotuid service uninstall` (or `schtasks /Delete /F /TN NekoTUI\nekotuid`) must be preferred
+   over merely disabling it; the accepted install created it, and the follow-up will reinstall the
+   corrected form.
+2. **Verify each candidate PID's command line, executable path, parent, and creation time** before
+   killing it. Only terminate processes whose executable is under this repository's
+   `dist\windows-amd64\bin` and whose config path is under `%LOCALAPPDATA%\NekoTUI\runtime`.
+   Expected: `23376` (`sing-box`) and `8944` (`xray`). Do not touch `winws.exe`, Docker, WSL, or
+   `proxy-app.exe`.
+3. **Clear the stale runtime state only after the processes are gone:** delete the `primary` journal
+   row (or let the fixed recovery do it), delete stale `daemon.json`/`daemon.token` only if the
+   daemon is not running, and leave user configuration/catalog data alone. Stale
+   `runtime-owner.stale.*` files are diagnostic and non-blocking; they can be cleaned separately.
+4. **Re-run `just run-package`** and confirm the app opens, the daemon/embedded runtime starts, and
+   the port/socket state is coherent.
+5. **Reinstall only the fixed, console-free task** and prove that closing every terminal leaves the
+   daemon alive. Then prove `service stop` actually stops the daemon and its engines.
+
+### 10.7 Implementation plan for the fix
+
+**Recovery (must land first, so cleanup cannot brick startup again):**
+
+- Implement the Windows `stop_exact_process` with the same safety contract as Unix: re-inspect the
+  PID, require `start_id == expected_start`, refuse if the identity changed or the process is gone
+  in an unexpected way, then terminate it. Prefer a safe API already in the dependency graph
+  (`sysinfo::Process::kill` exists in 0.39.x; confirm its exact semantics/feature gates) so the
+  workspace stays `unsafe_code = "forbid"`.
+- Decide whether `privileged` changes anything on Windows. If an engine is elevated and cannot be
+  terminated from the normal user, return the existing permission error with an actionable message;
+  do not silently skip.
+- After termination, poll the identity until it is gone (bounded), then clear the journal row and
+  config file exactly as the Unix arm does. Add unit/integration coverage for: matching identity
+  killed; mismatched identity refused; already-gone row cleared; privileged refusal path.
+- Add a regression test that a live child with the recorded creation time is recovered and the
+  journal returns to a startable state.
+
+**Lifecycle (console-free daemon):**
+
+- Choose D (GUI-subsystem daemon/launcher) unless a safe `FreeConsole` wrapper is already available.
+  Refactor the daemon `run` body into reusable code, add a `#![windows_subsystem = "windows"]`
+  target, and make the task XML point at it. Keep the console `nekotuid` for CLI/service commands
+  and interactive debugging.
+- Make `service install` resolve and validate the background binary next to the CLI binary; fail
+  with a clear message if the package is incomplete. Update packaging/staging, the service tests,
+  ADR-0161 (or a new ADR-0162), the Windows README, CHANGELOG, report and this worklog.
+- Ensure `service stop` is a real stop. If the task action is a wrapper, either make it the daemon
+  itself (option D) or document/test that `/End` terminates the tracked process; child engines must
+  still be recoverable by the new journal path.
+- Consider adding `<RestartOnFailure>` only after proving the stop path; a restart loop around a
+  console daemon would have made the original symptom worse.
+
+**Acceptance gates:**
+
+- Unit tests for recovery and service XML.
+- `cargo fmt --all -- --check`, `cargo check --workspace`, targeted clippy, workspace tests,
+  `python scripts/verify-static.py`.
+- Live: install non-elevated, confirm **no visible window**, close a terminal, confirm daemon still
+  answers `service status`; kill the daemon deliberately, confirm the next `just run-package`
+  recovers its engines and opens; `service stop` then `service uninstall` leaves no task, no daemon,
+  no engine, and a startable runtime.
+
+### 10.8 Do-not-forget checklist after context compression
+
+- The failure is **two bugs**: console kill switch + missing Windows recovery arm. Fixing only one
+  still leaves either a fragile daemon or an unstartable app.
+- The journal PID is **sing-box PID 23376**, not the daemon. The daemon PID 2732 is dead. Do not
+  "fix" this by deleting the journal without terminating 23376: the port stays occupied and the next
+  start can conflict.
+- The identity match is `start:1792748721`; a different PID with the same number is not ours.
+- `daemon.json` is separate from the journal; clear/refresh both.
+- The task is still registered and enabled until cleanup. Remove it before re-testing.
+- `winws.exe` is not ours. `proxy-app.exe`, Docker, and WSL are not ours.
+- `run-package` line 718 is the symptom, not the bug.
+- The current branch is `fix/windows-service-install-20261023`, HEAD `05c8b0f` (pushed). The
+  follow-up fix belongs on this branch unless a new branch is explicitly chosen.
