@@ -13,6 +13,14 @@ pub enum ServiceStatus {
     NotInstalled,
 }
 
+/// The one Windows task name every operation addresses.
+///
+/// A constant rather than six literals, because `install` writes the definition that `status`,
+/// `start`, `stop`, `uninstall` and `set_autostart` later open. A drift between them would leave a
+/// task that exists but cannot be found, started or removed.
+#[cfg(windows)]
+const WINDOWS_TASK: &str = "NekoTUI\\nekotuid";
+
 pub fn status() -> Result<ServiceStatus, PublicError> {
     #[cfg(target_os = "linux")]
     {
@@ -46,7 +54,7 @@ pub fn status() -> Result<ServiceStatus, PublicError> {
     {
         let output = run_quiet_at(
             "C:\\Windows\\System32\\schtasks.exe",
-            &["/Query", "/TN", "NekoTUI\\nekotuid"],
+            &["/Query", "/TN", WINDOWS_TASK],
         );
         return Ok(if output.is_ok_and(|o| o.status.success()) {
             ServiceStatus::InstalledStopped
@@ -97,22 +105,7 @@ pub fn install(exe: &Path) -> Result<(), PublicError> {
     }
     #[cfg(windows)]
     {
-        let task = format!("\"{}\" run", exe.display());
-        command(
-            "C:\\Windows\\System32\\schtasks.exe",
-            &[
-                "/Create",
-                "/F",
-                "/SC",
-                "ONLOGON",
-                "/RL",
-                "LIMITED",
-                "/TN",
-                "NekoTUI\\nekotuid",
-                "/TR",
-                &task,
-            ],
-        )?;
+        install_windows(exe)?;
         return Ok(());
     }
     #[allow(unreachable_code)]
@@ -150,7 +143,7 @@ pub fn uninstall() -> Result<(), PublicError> {
     {
         let _ = command(
             "C:\\Windows\\System32\\schtasks.exe",
-            &["/Delete", "/F", "/TN", "NekoTUI\\nekotuid"],
+            &["/Delete", "/F", "/TN", WINDOWS_TASK],
         );
         return Ok(());
     }
@@ -180,7 +173,7 @@ pub fn start() -> Result<(), PublicError> {
     {
         return command(
             "C:\\Windows\\System32\\schtasks.exe",
-            &["/Run", "/TN", "NekoTUI\\nekotuid"],
+            &["/Run", "/TN", WINDOWS_TASK],
         );
     }
     #[allow(unreachable_code)]
@@ -228,7 +221,7 @@ pub fn stop() -> Result<(), PublicError> {
     {
         return command(
             "C:\\Windows\\System32\\schtasks.exe",
-            &["/End", "/TN", "NekoTUI\\nekotuid"],
+            &["/End", "/TN", WINDOWS_TASK],
         );
     }
     #[allow(unreachable_code)]
@@ -293,11 +286,7 @@ pub fn set_autostart(enabled: bool) -> Result<(), PublicError> {
         // Task Scheduler ONLOGON registration itself is autostart; disable/enable preserves exact task identity.
         return command(
             "C:\\Windows\\System32\\schtasks.exe",
-            &[
-                if enabled { "/Enable" } else { "/Disable" },
-                "/TN",
-                "NekoTUI\\nekotuid",
-            ],
+            &windows_autostart_args(enabled),
         );
     }
     #[allow(unreachable_code)]
@@ -415,15 +404,163 @@ fn autostart_enabled() -> bool {
     {
         return run_quiet_at(
             "C:\\Windows\\System32\\schtasks.exe",
-            &["/Query", "/TN", "NekoTUI\\nekotuid", "/XML"],
+            &["/Query", "/TN", WINDOWS_TASK, "/XML"],
         )
         .is_ok_and(|o| {
-            o.status.success()
-                && String::from_utf8_lossy(&o.stdout).contains("<Enabled>true</Enabled>")
+            o.status.success() && windows_task_xml_enabled(&String::from_utf8_lossy(&o.stdout))
         });
     }
     #[allow(unreachable_code)]
     false
+}
+
+/// Register the daemon from a user-scoped task definition.
+///
+/// `schtasks /SC ONLOGON` is the obvious spelling, and it is the one that fails on a normal
+/// non-elevated Windows session: the keyword builds an **unscoped** logon trigger, which Task
+/// Scheduler only lets an administrator create. The product's contract is the narrower task
+/// (`ADR-0007`, handbook §12.6) — *this* user's logon, an `InteractiveToken` and a limited token —
+/// and `schtasks` accepts exactly that when it arrives as XML. The XML also creates the `NekoTUI`
+/// folder when it is absent, so no separate folder step is needed.
+#[cfg(windows)]
+fn install_windows(exe: &Path) -> Result<(), PublicError> {
+    let user = current_user()?;
+    let xml = windows_task_xml(&user, exe);
+    let path = task_xml_path();
+    std::fs::write(&path, utf16_with_bom(&xml)).map_err(io)?;
+    let path_text = path.to_string_lossy().into_owned();
+    let result = command(
+        "C:\\Windows\\System32\\schtasks.exe",
+        &["/Create", "/F", "/TN", WINDOWS_TASK, "/XML", &path_text],
+    );
+    let _ = std::fs::remove_file(&path);
+    result
+}
+
+/// The `schtasks` arguments that withdraw or restore the task's autostart.
+///
+/// Enabling and disabling are **`/Change` operations**, not top-level verbs: `schtasks /Enable` and
+/// `schtasks /Disable` do not exist and are rejected with "Invalid argument/option". The correct
+/// form is `schtasks /Change /TN <name> /ENABLE|/DISABLE`. Pure, so the spelling is pinned without
+/// touching the live Task Scheduler.
+#[cfg(windows)]
+fn windows_autostart_args(enabled: bool) -> [&'static str; 4] {
+    [
+        "/Change",
+        "/TN",
+        WINDOWS_TASK,
+        if enabled { "/ENABLE" } else { "/DISABLE" },
+    ]
+}
+
+/// Whether the task XML represents an enabled task.
+///
+/// `<Enabled>` is optional in the Task Scheduler schema and defaults to true; an enabled task is
+/// written **without** the element, while a disabled one is written with
+/// `<Enabled>false</Enabled>`. The old check looked for the literal `<Enabled>true</Enabled>`, so a
+/// successfully enabled task read back as disarmed. The negative test is the schema's own default.
+#[cfg(windows)]
+fn windows_task_xml_enabled(xml: &str) -> bool {
+    !xml.contains("<Enabled>false</Enabled>")
+}
+
+/// The identity Task Scheduler must scope the trigger and the principal to.
+///
+/// `USERDOMAIN\USERNAME` is the spelling `Register-ScheduledTask -AtLogOn -User` accepts without
+/// elevation and the one the registered trigger echoes back. A local account has the machine name
+/// as its domain; a domain account has the domain. When the domain is absent, a bare user name is
+/// still a valid Task Scheduler identity, so the install does not depend on `USERDOMAIN` existing.
+#[cfg(windows)]
+fn current_user() -> Result<String, PublicError> {
+    let user = std::env::var("USERNAME")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            PublicError::new(
+                ErrorCode::UnsupportedEnvironment,
+                "the current Windows user is unavailable; USERNAME is not set",
+            )
+        })?;
+    let domain = std::env::var("USERDOMAIN")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    Ok(match domain {
+        Some(domain) => format!("{domain}\\{user}"),
+        None => user,
+    })
+}
+
+/// The task definition handed to `schtasks /Create /XML`.
+///
+/// Pure, so the user scope, the limited token, the exact daemon action and the XML escaping are
+/// assertable without a Task Scheduler call. The task name is not in the document: `/TN` supplies
+/// it, which is what lets the same builder be used for the folder the product names.
+#[cfg(windows)]
+fn windows_task_xml(user: &str, exe: &Path) -> String {
+    let user = xml_escape(user);
+    let exe = xml_escape(&exe.to_string_lossy());
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>NekoTUI user daemon</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{user}</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{exe}</Command>
+      <Arguments>run</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#
+    )
+}
+
+/// A unique file in the user's temporary directory, removed after `schtasks` reads it.
+///
+/// The process id separates concurrent installations from different processes; the timestamp
+/// separates two installations in one process. The XML path itself is passed as one argument, so a
+/// `%TEMP%` with spaces is not a quoting problem.
+#[cfg(windows)]
+fn task_xml_path() -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    std::env::temp_dir().join(format!(
+        "nekotui-service-{}-{stamp}.xml",
+        std::process::id()
+    ))
+}
+
+/// UTF-16LE with a BOM, the encoding `schtasks` expects for a task-XML document.
+#[cfg(windows)]
+fn utf16_with_bom(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(2 + text.len() * 2);
+    bytes.extend_from_slice(&[0xFF, 0xFE]);
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
 }
 
 fn installed_program() -> Option<String> {
@@ -570,8 +707,12 @@ fn systemd_escape_path(path: &Path) -> String {
         .replace('\\', "\\\\")
         .replace(' ', "\\x20")
 }
-/// Escape a string for the plist XML — the only service definition written as XML.
-#[cfg(target_os = "macos")]
+/// Escape text for a service-definition XML document.
+///
+/// The macOS plist and the Windows task definition are both XML, and a path with `&` must not
+/// produce a document the platform refuses to parse. One escape table avoids two spellings of the
+/// same rule drifting apart.
+#[cfg(any(target_os = "macos", windows))]
 fn xml_escape(v: &str) -> String {
     v.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -690,5 +831,105 @@ mod service_path_tests {
             "{body}"
         );
         assert!(!body.contains("/a & b/nekotuid"), "{body}");
+    }
+
+    /// A standard user may create a task whose logon trigger names that user; the keyword form
+    /// (`/SC ONLOGON`) is the one Task Scheduler gates behind an administrator. The XML is the
+    /// registration, so its scope, its token and its action are what the install must get right.
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_task_is_scoped_to_one_user_and_one_limited_token() {
+        let xml = windows_task_xml(
+            "WORKGROUP\\alice",
+            Path::new(r"C:\Program Files\NekoTUI\nekotuid.exe"),
+        );
+        assert!(xml.contains("<LogonTrigger>"), "{xml}");
+        assert!(
+            xml.contains("<UserId>WORKGROUP\\alice</UserId>"),
+            "the trigger and the principal must name the same user: {xml}"
+        );
+        assert!(
+            xml.contains("<LogonType>InteractiveToken</LogonType>"),
+            "{xml}"
+        );
+        assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"), "{xml}");
+        assert!(
+            xml.contains("<Command>C:\\Program Files\\NekoTUI\\nekotuid.exe</Command>"),
+            "the installed daemon, not a shell around it: {xml}"
+        );
+        assert!(xml.contains("<Arguments>run</Arguments>"), "{xml}");
+        assert!(
+            xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"),
+            "{xml}"
+        );
+        assert!(
+            !xml.contains("ONLOGON"),
+            "the keyword form is exactly what needs elevation: {xml}"
+        );
+    }
+
+    /// A path or account name containing `&` must still produce a parseable task document; otherwise
+    /// the install failure would move from "access denied" to "the task XML is invalid".
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_task_escapes_the_user_and_the_daemon_path() {
+        let xml = windows_task_xml(r"DOMAIN\a&b", Path::new(r"C:\Tools & More\nekotuid.exe"));
+        assert!(xml.contains(r"<UserId>DOMAIN\a&amp;b</UserId>"), "{xml}");
+        assert!(
+            xml.contains(r"<Command>C:\Tools &amp; More\nekotuid.exe</Command>"),
+            "{xml}"
+        );
+        assert!(!xml.contains("a&b"), "{xml}");
+        assert!(!xml.contains("Tools & More"), "{xml}");
+    }
+
+    /// Enabling and disabling are `/Change` operations. The first version of this code used
+    /// `/Enable` / `/Disable` as top-level verbs; Task Scheduler rejects those, and `perform(Install)`
+    /// then uninstalled the task it had just created, which looked like a second install failure.
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_autostart_uses_the_change_verb() {
+        assert_eq!(
+            windows_autostart_args(true),
+            ["/Change", "/TN", WINDOWS_TASK, "/ENABLE"]
+        );
+        assert_eq!(
+            windows_autostart_args(false),
+            ["/Change", "/TN", WINDOWS_TASK, "/DISABLE"]
+        );
+    }
+
+    /// `<Enabled>` is optional and defaults to true. A live `schtasks /Query /XML` for an enabled
+    /// task omits it, so "contains `<Enabled>true</Enabled>`" is not the question to ask.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_task_without_an_enabled_element_reads_as_enabled() {
+        assert!(windows_task_xml_enabled("<Task><Settings/></Task>"));
+        assert!(windows_task_xml_enabled(
+            "<Settings><Enabled>true</Enabled></Settings>"
+        ));
+        assert!(!windows_task_xml_enabled(
+            "<Settings><Enabled>false</Enabled></Settings>"
+        ));
+    }
+
+    /// `schtasks` requires a UTF-16 task document. The BOM is part of that contract, not an
+    /// implementation detail: a UTF-8 file with a UTF-16 declaration is rejected before the trigger
+    /// is ever examined.
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_task_file_is_utf16_with_a_bom() {
+        let bytes = utf16_with_bom("<Task/>");
+        assert_eq!(&bytes[..2], &[0xFF, 0xFE]);
+        assert_eq!(
+            bytes.len(),
+            2 + "<Task/>".encode_utf16().count() * 2,
+            "one UTF-16 code unit per character, plus the BOM"
+        );
+        assert_eq!(&bytes[2..6], &[b'<', 0, b'T', 0]);
     }
 }

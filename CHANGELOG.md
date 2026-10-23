@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased — iteration 61
+
+### Install service works on Windows without elevation (`ADR-0161`)
+
+- **The report: `just run-package` → Install service failed with
+  `C:\Windows\System32\schtasks.exe command failed with exit code: 1` / `ERROR: Access is denied.`**
+  The daemon was registered with `schtasks /Create /SC ONLOGON`. That keyword builds an **unscoped**
+  logon trigger, and Task Scheduler requires an administrator for it; `/RU`, `/IT` and `/RL LIMITED`
+  do not narrow it. The product's Windows daemon is a per-user limited-token task (`ADR-0007`,
+  handbook §12.6), so requiring elevation contradicted its contract.
+- **Registration now uses a user-scoped XML definition.** `install` writes a UTF-16 task document
+  whose `<LogonTrigger>` and `<Principal>` both name `%USERDOMAIN%\%USERNAME%`, use
+  `InteractiveToken` and `LeastPrivilege`, and carry the absolute `nekotuid.exe run` action. It is
+  handed to `schtasks /Create /F /TN NekoTUI\nekotuid /XML <file>` and the temporary file is removed
+  afterwards. `schtasks` creates the `NekoTUI` folder when it is absent, so the task name and every
+  other operation stay unchanged.
+- **Autostart uses the real `/Change` command.** `set_autostart` called `schtasks /Enable` /
+  `/Disable`; those are not top-level verbs, and the failure was hidden until `/Create` started
+  succeeding because `perform(Install)` uninstalls on an enable failure. It now calls
+  `schtasks /Change /TN NekoTUI\nekotuid /ENABLE|/DISABLE`. The read-back also follows the schema:
+  an enabled task omits `<Enabled>`, so only `<Enabled>false</Enabled>` means disarmed.
+- **The task definition states the daemon's runtime policy:** ignore a second instance, no execution
+  time limit, and do not stop on battery. The trigger is still "this user's logon", the token is
+  still limited, and PowerShell is still not a runtime dependency.
+- **Regression coverage:** the task-XML builder is pinned for user scope, `InteractiveToken` /
+  `LeastPrivilege`, the exact command and arguments, XML escaping and the UTF-16 BOM; the autostart
+  argv is pinned to `/Change`, and the enabled read-back is pinned to the schema's default. A live
+  `service install` / `autostart off` / `autostart on` / `service uninstall` pass as the
+  non-elevated user is recorded in the iteration-61 report.
+
 ## Unreleased — iteration 60
 
 ### A probe keeps its AUX slot, and a failed start no longer hides the group (`ADR-0160`)
