@@ -1,8 +1,13 @@
-Windows packaging installs the normal daemon as a per-user Task Scheduler LogonTrigger with a limited token. `nekotui-win-helper.exe` is reserved for per-session elevated TUN supervision and rejects non-TUN invocation shapes. The bootstrap does not auto-install an elevated service.
+Windows packaging installs the normal daemon as a per-user Task Scheduler LogonTrigger with a limited token. The daemon's registration is written as a **user-scoped XML task definition** and handed to `schtasks /Create /XML` (ADR-0161); it deliberately does not use the `/SC ONLOGON` keyword, which Task Scheduler gates behind an administrator. `nekotui-win-helper.exe` is reserved for per-session elevated TUN supervision and rejects non-TUN invocation shapes. The bootstrap does not auto-install an elevated service.
+
+The task's autostart is toggled with `schtasks /Change /TN NekoTUI\nekotuid /ENABLE|/DISABLE`, not with the nonexistent top-level `/Enable` / `/Disable` verbs.
 
 ## The DNS resolver's boot guard
 
-The resolver needs a second, **one-shot** logon entry beside the daemon's:
+The resolver needs a second, **one-shot** logon entry beside the daemon's. The command below is a
+separate entry and keeps the `/SC ONLOGON` keyword; that keyword is an elevated operation, so the
+guard is installed with the same privilege as the writes it may need to roll back. The normal
+daemon does not go through this form (ADR-0161).
 
     schtasks /Create /F /SC ONLOGON /RL LIMITED /TN NekoTUI\nekotui-dns-guard ^
         /TR "\"%LOCALAPPDATA%\NekoTUI\current\nekotui.exe\" dns guard --once"

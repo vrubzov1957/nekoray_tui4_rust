@@ -1820,7 +1820,12 @@ Task Scheduler task:
 - no `RunLevel=Highest` for normal daemon;
 - exact installed `nekotuid.exe run` path;
 - task name scoped to NekoTUI installation;
-- installer updates only task whose recorded path/install ID matches ours.
+- installer updates only task whose recorded path/install ID matches ours;
+- registered from a **user-scoped XML definition** (`<LogonTrigger><UserId>` plus
+  `<Principal><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel>`), because
+  the `schtasks /SC ONLOGON` keyword builds an unscoped trigger that requires an administrator;
+- autostart toggled with `schtasks /Change /TN … /ENABLE|/DISABLE`, not the nonexistent
+  `/Enable` / `/Disable` top-level verbs. See `ADR-0161`.
 
 #### System proxy
 
