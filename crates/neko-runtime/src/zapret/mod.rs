@@ -84,6 +84,7 @@ pub mod compiler;
 pub mod engines;
 pub mod exit;
 pub mod host;
+pub mod lan_relay;
 pub mod lua_index;
 pub mod proxy;
 pub mod supervisor;
@@ -116,6 +117,9 @@ pub use exit::{
     reset as exit_reset, write as exit_write,
 };
 pub use host::HostEngine;
+pub use lan_relay::{
+    LanPublisher, LanRelay, Published as LanPublished, relay_target as lan_relay_target,
+};
 pub use proxy::ProxyEngineSupervisor;
 pub use supervisor::{ZapretEngineHealth, ZapretEngineSlot, ZapretEngineSupervisor};
 pub use tester::{

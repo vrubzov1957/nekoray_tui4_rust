@@ -1556,6 +1556,10 @@ impl Carrier {
     /// [`ErrorCode::ExternalProcessFailed`] when the runtime cannot be asked about it at all — the
     /// second is not a strategy fault and must not be classified as one.
     async fn confirm_running(&self, name: &str) -> Result<(), PublicError> {
+        // Kept across the polls: an error at the *end* of the window is the runtime's answer, while an
+        // error in the middle of it is a daemon that has not caught up with the container it just
+        // created. The distinction is the whole of the retry.
+        let mut last_error: Option<PublicError> = None;
         for _ in 0..SETTLE_POLLS {
             match self
                 .output(&["inspect", "-f", "{{.State.Status}}", name])
@@ -1585,14 +1589,22 @@ impl Carrier {
                         status.trim(),
                     )));
                 }
-                // The runtime cannot describe a container it just started, which is a fault of the
-                // runtime and not of the strategy. Returning the refusal as it stands keeps the two
-                // apart: a machine that cannot answer is not a strategy that cannot run.
-                Err(error) => return Err(error),
+                // The runtime cannot describe a container it just started. Retried rather than
+                // returned, because the first `inspect` of a container started through `wsl.exe` can
+                // arrive before the daemon has an answer (`docker inspect … failed` in the footer,
+                // beside an exit that then worked). An error that outlives the settle window is still
+                // returned: a machine that cannot answer is not a strategy that cannot run, and the two
+                // must not be conflated.
+                Err(error) => last_error = Some(error),
             }
             tokio::time::sleep(SETTLE_INTERVAL).await;
         }
-        Ok(())
+        // The window closed with the runtime still unable to describe the container. That is a fault
+        // of the runtime rather than of the strategy, so it is returned as it stands.
+        match last_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Run one subcommand and return its stdout, or the refusal that names it.
@@ -1626,7 +1638,18 @@ impl Carrier {
         limit: Duration,
     ) -> Result<(String, String), PublicError> {
         let (program, argv) = self.invocation(args);
-        let future = Command::new(&program).args(&argv).output();
+        let mut command = Command::new(&program);
+        command.args(&argv);
+        // Windows: run the child **without our console**. Two reasons, both measured. A console
+        // application given this console can set `ENABLE_VIRTUAL_TERMINAL_INPUT` on the input buffer
+        // every process here shares, which is what turned an arrow into `ESC [ A` mid-session
+        // (`ADR-0157`, `ADR-0158`); and a console child can read the keys the interface is waiting
+        // for. Neither is a thing a carrier subcommand needs, and `CREATE_NO_WINDOW` is the documented
+        // way to say so. It is not `DETACHED_PROCESS`: stdin/stdout/stderr stay the pipes this call
+        // gave them, so the output is still captured.
+        #[cfg(windows)]
+        command.creation_flags(neko_platform::process::console_hiding_flags());
+        let future = command.output();
         let output = tokio::time::timeout(limit, future)
             .await
             .map_err(|_| {

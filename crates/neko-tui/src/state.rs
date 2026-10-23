@@ -2048,6 +2048,15 @@ impl UiState {
     /// The server table's convention, applied to strategies: `-` is an AUX channel that only this
     /// machine can reach, `=` is the same channel opened to the network. A strategy has no `*` state
     /// because it can never be the Primary (ADR-0042 decision 1).
+    ///
+    /// # `=` is reachability, not intent
+    ///
+    /// The marker used to read the container's own label, which says the container published on its
+    /// wildcard — and on Windows that wildcard is inside the WSL2 VM, where no other device can reach
+    /// it. The reported "it says shared, but YouTube does not work from the phone" was that marker
+    /// claiming a state the machine was not in (`ADR-0037`). Since `ADR-0159` the row carries the
+    /// address the product really published, so `=` means a device can dial this exit and `-` means only
+    /// this machine can.
     #[must_use]
     pub fn zapret_exit_marker(
         &self,
@@ -2055,7 +2064,7 @@ impl UiState {
         engine: neko_control::EngineFamily,
     ) -> &'static str {
         match self.zapret_exit_row(strategy, engine) {
-            Some(row) if row.is_connected_channel() && row.share_lan => "=",
+            Some(row) if row.is_connected_channel() && row.lan_endpoint.is_some() => "=",
             Some(row) if row.is_connected_channel() => "-",
             _ => " ",
         }
@@ -2908,6 +2917,8 @@ mod armed_tier_tests {
                 running: port.is_some(),
                 probe: false,
                 state: "Up 2 minutes".to_owned(),
+                lan_endpoint: None,
+                lan_error: None,
             }
         };
         let mut state = test_state();
@@ -2971,6 +2982,8 @@ mod armed_tier_tests {
             } else {
                 "Exited (0)".to_owned()
             },
+            lan_endpoint: None,
+            lan_error: None,
         }
     }
 
@@ -3968,6 +3981,8 @@ mod group_view_tests {
                     running: true,
                     probe: false,
                     state: "running".into(),
+                    lan_endpoint: None,
+                    lan_error: None,
                 },
                 // A container whose port label is missing: it exists, but it names no port, so it
                 // must not answer the question.
@@ -3980,6 +3995,8 @@ mod group_view_tests {
                     running: false,
                     probe: false,
                     state: "exited".into(),
+                    lan_endpoint: None,
+                    lan_error: None,
                 },
                 // A running probe on a third port. It has a strategy name and a published port and
                 // is the *only* row that would otherwise answer for `alt12`, so the reader must skip
@@ -3993,6 +4010,8 @@ mod group_view_tests {
                     running: true,
                     probe: true,
                     state: "running".into(),
+                    lan_endpoint: None,
+                    lan_error: None,
                 },
             ],
             guidance: None,
