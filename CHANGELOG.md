@@ -1,5 +1,41 @@
 # Changelog
 
+## Unreleased — iteration 60
+
+### A probe keeps its AUX slot, and a failed start no longer hides the group (`ADR-0160`)
+
+- **The report: starting a strategy on AUX while a test ran failed with stale `winws` advice, the
+  strategy was marked unusable, and the whole `Zapret` group vanished as if `z` had been pressed.**
+  An exit's container name is derived from its **port**, so the test's probe and the user's channel
+  were two writers of one name. `+` reused the probe's slot by strategy name, the channel's start
+  removed the probe, and the sweep's teardown then removed the channel that had taken the port back
+  (`nekotui-zapret-exit-2081 is removing`). The failure then triggered the deprecated host-engine
+  fallback, which on Windows published `Failed` on the engine watch; the TUI read that as "the tier is
+  off" and dropped the virtual group.
+- **A probe's slot now belongs to its measurement.** Automatic allocation reuses a port only when
+  strategy, engine **and role** agree; a pinned `shift+<n>` on a running probe's slot is refused by
+  name (with `+` / `shift+<n>` as the way forward) before anything is removed; a measurement tears
+  down only a `Probe` on its port; and a `Strategy` target matches transport exits only. `+` on a
+  measured strategy takes the next free slot and the two coexist.
+- **The probe allocates from the top of the same block, the channel from the bottom.** The first fix
+  still put the probe on `2081`, the slot `+` chooses next; the live replay then saw `AUX slot 2081 is
+  measuring …` with fourteen slots free. `allocate_probe_exit_port` now searches down from the last
+  AUX port (`2095` with the default base), while `+` keeps searching up from the first. The pool is
+  still one pool and a full one still answers `PortBusy`; the two writers meet only when it is nearly
+  full, and a pinned `shift+<n>` naming the probe's exact top slot is the only refusal while the test
+  runs.
+- **The retired host engine is no longer offered where it cannot exist.** `enable_at` consults
+  `host_engine_backend_exists()` (Linux only) and a new `host_fallback_applicable` scope: a
+  `Conflict`, `PortBusy`, `InvalidArgument` or `Cancelled` is the call's answer, not a reason to try
+  another placement. The `winws`/`Z5`/`just zapret-dev-setup` text cannot reach a user on Windows or
+  macOS; the exit's own error, with the container-tier hint, is what is shown.
+- **`Failed` is a result, not an off switch.** The virtual group is present while the tier is on
+  **or its last start failed**, so the failure cannot hide the only route to retry; `z` on `Failed`
+  still arms again, and `Starting`/`Stopping` no longer blink the group.
+- **Regression coverage:** the three slot helpers, the target-role semantics, the fallback scope, the
+  downward probe search, and the group-presence predicate are pinned by unit tests; `ADR-0052`'s
+  accepted collision is reversed and the runbook/handbook no longer point a Windows user at `winws`.
+
 ## Unreleased — iteration 59
 
 ### One reader owns the console, and an ANSI sequence is decoded (`ADR-0158`)

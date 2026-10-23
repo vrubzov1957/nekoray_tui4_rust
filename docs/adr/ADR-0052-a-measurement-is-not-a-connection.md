@@ -118,10 +118,14 @@ by `ZapretExitRole::from_label`'s fallback, both of which read an absent value a
 costs one extra catalog read per strategy (the row is resolved before it is measured so it can be
 announced), which is negligible against a step that spends seconds on the network.
 
-**Neutral.** Pressing `+` on a strategy that is being measured replaces the probe exit with a channel
-on the same port, and the measurement fails. The user's explicit action wins over a transient
-instrument, and the failure is visible on the row. Recorded so that it is a decision rather than a
-surprise.
+**Neutral.** *(Reversed by `ADR-0160`.)* This ADR first accepted that pressing `+` on a strategy that is
+being measured replaces the probe exit with a channel on the same port, and the measurement fails. The
+maintainer's report showed what that actually costs: the channel's start removes the probe by the
+port's name, the sweep's teardown then removes the channel that took the port back
+(`nekotui-zapret-exit-2081 is removing`), and the strategy is recorded unusable — a user's `+` and a
+running `l` destroying each other. A probe now keeps its slot until its measurement ends: an automatic
+`+` takes the next free slot, a pinned `shift+<n>` on the probe's slot is refused by name, and a
+measurement tears down only a `Probe` on its port. See `ADR-0160`.
 
 ## References
 

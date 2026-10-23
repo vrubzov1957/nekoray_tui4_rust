@@ -32,6 +32,37 @@ pub fn allocate_reserved(preferred: u16, span: u16, reserved: &[u16]) -> Result<
         format!("no free port in range starting at {preferred}"),
     ))
 }
+
+/// [`allocate_reserved`] searched **downward**, from `preferred` to `preferred - span`.
+///
+/// The direction is the whole point: the AUX pool has two writers, and they meet at the ends rather
+/// than in the middle. A channel (`+`) takes the lowest free slot, while a strategy test's probe
+/// takes the highest one (ADR-0160), so a test and a channel do not compete for 2081 until the pool
+/// is nearly full. The search is otherwise identical: reserved and unbindable ports are skipped, and
+/// a range with no free port is `PortBusy`.
+///
+/// # Errors
+///
+/// [`ErrorCode::PortBusy`] when every port in the range is taken.
+pub fn allocate_reserved_down(
+    preferred: u16,
+    span: u16,
+    reserved: &[u16],
+) -> Result<u16, PublicError> {
+    for delta in 0..=span {
+        if let Some(port) = preferred.checked_sub(delta)
+            && !reserved.contains(&port)
+            && is_free(port)
+        {
+            return Ok(port);
+        }
+    }
+    Err(PublicError::new(
+        ErrorCode::PortBusy,
+        format!("no free port in range ending at {preferred}"),
+    ))
+}
+
 pub fn require_free(port: u16) -> Result<(), PublicError> {
     if is_free(port) {
         Ok(())
@@ -76,5 +107,31 @@ mod tests {
         let allocated = allocate_reserved(port, 1, &[]).expect("a free neighbour");
         assert_ne!(allocated, port);
         assert_eq!(allocated, port + 1);
+    }
+
+    /// The downward search is the probe's half of the pool: the highest free port, not the lowest.
+    ///
+    /// This is what keeps a strategy test off the channel allocator's first choice. The reservation
+    /// case is the one that matters — a probe already on the top slot must send the next probe one
+    /// below it rather than replacing the running measurement.
+    #[test]
+    fn the_downward_search_takes_the_highest_free_port() {
+        let last = 45_010u16;
+        assert!(is_free(last), "the test range must start free");
+        assert_eq!(
+            allocate_reserved_down(last, 3, &[]).expect("the highest port"),
+            last
+        );
+        assert_eq!(
+            allocate_reserved_down(last, 3, &[last]).expect("the next port down"),
+            last - 1
+        );
+        let all: Vec<u16> = (last - 3..=last).collect();
+        assert_eq!(
+            allocate_reserved_down(last, 3, &all)
+                .expect_err("no free port in a fully reserved range")
+                .code,
+            ErrorCode::PortBusy
+        );
     }
 }

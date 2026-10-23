@@ -740,9 +740,10 @@ fn run_blocking(
         if state.expire_flash(Instant::now()) {
             dirty = true;
         }
-        // The virtual `Zapret` entry is present exactly while the plane is live, so a plane that
-        // stopped — from the `z` control, a TUN switch, or a health tick that saw the engine exit —
-        // takes the entry out of the order. Reconcile here rather than at each transition: this is
+        // The virtual `Zapret` entry is present while the plane is live **or its last start failed**,
+        // so a plane that stopped — from the `z` control, a TUN switch, or a health tick that saw the
+        // engine exit — takes the entry out of the order, while a failed start leaves the group where
+        // the user can retry it (ADR-0160). Reconcile here rather than at each transition: this is
         // the one place every source of the change converges (ADR-0037 decision 2).
         if state.reconcile_zapret_view() {
             dirty = true;

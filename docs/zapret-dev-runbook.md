@@ -6,7 +6,11 @@
 > enters the exit (ADR-0046). The `just zapret-dev-*` recipes this document is built around were
 > removed with `scripts/stage-zapret-engine.sh`, the macOS `zapretd` path is off the tree, and the
 > Linux host `nfqws` survives only as the deprecated fallback `enable` takes when no container
-> runtime can serve. What still applies here: the catalog/import semantics and the §9.4 probe rules.
+> runtime can serve. **On Windows the product has no host engine at all** — the raw tier there is
+> the same Linux-container exit as everywhere else — so nothing below should be read as advice to
+> fetch `winws.exe` or `cygwin1.dll`, and the `just zapret-dev-*` recipes no longer exist. The
+> Windows `winws` lines are kept only as the record of the retired track (ADR-0044, ADR-0160).
+> What still applies here: the catalog/import semantics and the §9.4 probe rules.
 > The living documents are `docs/architecture/zapret-container-router-handbook.md` and
 > `docs/architecture/zapret-ctr-checklist.md`.
 
@@ -34,10 +38,11 @@ is a private `target/dev-home/` rather than the developer's real `NEKOTUI_HOME`.
 | Network | Only for `just upstreams` and `just zapret-dev-engines`, which fetch and SHA-256-verify pinned releases. Nothing else here reaches the network |
 | Privilege | One administrator authorization, at step 4 only. Steps 1–3 and 5–7 need none |
 
-Linux and Windows are the same flow with a different engine — `nfqws` and `winws.exe` — and one
-difference worth knowing before step 4: on those platforms the engine is a child of the process that
-started it, so `enable` stays in the foreground and takes the raw tier down when you interrupt it.
-`--no-wait` exists for macOS, where the engine outlives the command.
+In the retired track this document describes, Linux and Windows were the same flow with a different
+engine — `nfqws` and `winws.exe` — and on those platforms the engine was a child of the process that
+started it. That is historical: on the product's current path every platform runs the **same
+Linux-container exit**, and the only host engine that still exists as the deprecated fallback is
+Linux `nfqws`. Windows has none, so the `winws.exe` lines below are a record, not a procedure.
 
 ## One-time setup
 

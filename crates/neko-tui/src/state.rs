@@ -1590,18 +1590,34 @@ impl UiState {
 
     /// Whether the virtual `Zapret` entry is part of the navigation order.
     ///
-    /// The entry is present exactly while the raw tier is **on**, which is §4's own rule ("`z`
-    /// enables … a virtual group appear", "`z` again … the virtual group disappears") and the one
-    /// the user asked for. ADR-0036 made it unconditional to keep `i/n` from moving under the
-    /// reader; ADR-0037 reverses that, and the movement is bounded by the fact that the only thing
-    /// which changes this flag is an explicit plane transition.
+    /// The entry is present while the raw tier is **on** — which is §4's own rule ("`z` enables … a
+    /// virtual group appear", "`z` again … the virtual group disappears") and the one the user asked
+    /// for — **or while its last start failed**. ADR-0036 made it unconditional to keep `i/n` from
+    /// moving under the reader; ADR-0037 reverses that, and the movement is bounded by the fact that
+    /// the only thing which changes this flag is an explicit plane transition.
     ///
     /// It reads [`Self::zapret_enabled`] rather than [`Self::zapret_active`] because "on" now includes
     /// an armed-but-idle tier, and the group is the only route to the strategies: deciding this on
     /// "steering" would hide the group the instant the user armed it.
+    ///
+    /// # Why `Failed` is present and `Idle` is not
+    ///
+    /// `Failed` is a *result*, not an off switch: a strategy start failed, and the tier the user
+    /// established has not been taken away by anyone. The report that produced ADR-0160 was the
+    /// opposite: a failed **host-engine fallback** published `Failed` on the engine watch, and the
+    /// group disappeared as if `z` had been pressed, taking with it the rows the user needed to
+    /// retry. Presence is therefore "on **or** the last attempt failed", and `z` on `Failed` still
+    /// means **arm again** ([`crate::app`]'s `zapret_toggle_stops` reads the narrower predicates) —
+    /// so a failure cannot hide the way out of itself.
+    ///
+    /// `Starting`/`Stopping` are present through [`Self::zapret_plane_held`], which is the predicate
+    /// that already knows a transition is not `Idle`; consulting only `zapret_enabled` made the group
+    /// blink for the length of a host-engine transition.
     #[must_use]
     pub fn zapret_entry_present(&self) -> bool {
         self.zapret_enabled()
+            || self.zapret_plane_held()
+            || self.zapret.status == ZapretEngineStatus::Failed
     }
 
     /// Whether the group the table is showing is the `WARP` group (`ADR-0112`).
@@ -2853,6 +2869,51 @@ mod armed_tier_tests {
         assert!(!state.zapret_plane_held());
         assert!(!state.zapret_strategy_steering());
         assert!(!state.runtime_owns_live_plane());
+    }
+
+    /// `ADR-0160`: a failed start is a **result**, not an off switch. The engine watch publishes
+    /// `Failed` when the last attempt failed, and the virtual group must stay in the walk — the
+    /// reported defect was the group vanishing as if `z` had been pressed, taking the rows the user
+    /// needed to retry with it. The narrower predicates keep the key honest: `zapret_enabled` is
+    /// false and the group's own `z` handler still arms rather than stops, so `z` retries.
+    #[test]
+    fn a_failed_start_keeps_the_group_without_claiming_the_tier_is_on() {
+        let mut state = armed(test_state());
+        state.zapret = ZapretEngineSnapshot {
+            status: ZapretEngineStatus::Failed,
+            last_error: Some("the exit started and stopped".to_owned()),
+            ..ZapretEngineSnapshot::default()
+        };
+        assert!(
+            !state.zapret_enabled(),
+            "a failed start did not leave a tier to stop"
+        );
+        assert!(
+            state.zapret_entry_present(),
+            "but the only route to the strategies must not disappear"
+        );
+        assert_eq!(state.group_count(), 1);
+        assert_eq!(state.zapret_control(), ZapretControl::Off);
+        state.zapret_view = true;
+        assert_eq!(
+            state.current_group_ref(),
+            Some(GroupRef::Zapret),
+            "the view the failure came from stays current, so the user can retry in place"
+        );
+
+        // `Starting`/`Stopping` are not on either, but the group does not blink through a transition.
+        for status in [ZapretEngineStatus::Starting, ZapretEngineStatus::Stopping] {
+            state.zapret.status = status;
+            assert!(
+                state.zapret_entry_present(),
+                "{status:?}: a transition is not `Idle`"
+            );
+        }
+        state.zapret.status = ZapretEngineStatus::Idle;
+        assert!(
+            !state.zapret_entry_present(),
+            "an idle tier has no group: that is the one state `z`-off produces"
+        );
     }
 
     /// A TUN connection and an armed raw tier, up at the same time.

@@ -91,7 +91,7 @@ netns контейнера. Поэтому правило и `nfqws` видят 
 | host-side инъекции правил захвата | правила переезжают внутрь контейнера |
 
 Legacy — это **не «удалить» из продукта**: `ADR-0028` остаётся, `nekotui zapret …` (в том числе
-host-fallback) продолжает работать. А вот рецепты `just zapret-dev-*` и
+host-fallback на Linux, где хост-бэкенд существует) продолжает работать. А вот рецепты `just zapret-dev-*` и
 `scripts/stage-zapret-engine.sh` удалены вместе с host-engine track (ADR-0044); их место занял
 `just zapret-ctr-*`. Меняется только **приоритет разработки** и метка в документации.
 
@@ -519,7 +519,13 @@ wildcard рядом с ним сделал бы выбор сокета для l
 ```text
 enable(selector)
   -> enable_exit(selector)          // главный путь: exit_up -> контейнер (ADR-0041/0042)
-  -> при неудаче: enable_host_engine(selector, exit_error)   // ДЕПРЕКЕЙТЕД, причина едет дальше
+  -> при неудаче: enable_host_engine(selector, exit_error)
+       // ДЕПРЕКЕЙТЕД, только если (а) у платформы есть хост-бэкенд
+       // (`host_engine_backend_exists()`; на Windows/macOS его нет) и (б) отказ
+       // означает, что контейнерный tier не может обслужить вызов
+       // (`host_fallback_applicable`: нет runtime/демона, timeout, нет образа,
+       //  стратегия невыразима), а не `Conflict`/`PortBusy`/`InvalidArgument`.
+       // ADR-0160; причина едет дальше.
 ```
 
 Следствия, которые стоит держать в голове при чтении §7.1-§7.4:
