@@ -250,6 +250,13 @@ pub(crate) struct Inner {
     pub(crate) operations: OperationRegistry,
     http: reqwest::Client,
     parse_jobs: Arc<Semaphore>,
+    /// The host-side publication of LAN-shared exit ports (`ADR-0159`).
+    ///
+    /// One per process because it owns listening sockets, and a second set would fight the first over
+    /// the same address and port. Reconciled from [`AppService::zapret_exits`], which is the read every
+    /// surface already makes — so the publication is a function of the exit list rather than another
+    /// piece of state that can drift from it.
+    pub(crate) exit_lan: neko_runtime::zapret::LanPublisher,
     /// The snapshot layer's mutual exclusion (`§11.2`). One per process, held for the whole of a
     /// capture and for the whole of a restore, and *checked* — never awaited — by every public
     /// runtime mutator. `G-4`: a lock taken with `lock().await` from an HTTP handler or from the
@@ -370,6 +377,7 @@ impl AppService {
                 operations: OperationRegistry::spawn(),
                 http: subscription_service::client()?,
                 parse_jobs: Arc::new(Semaphore::new(2)),
+                exit_lan: neko_runtime::zapret::LanPublisher::new(),
                 layer_gate: Arc::new(Mutex::new(())),
                 layer_stage: Arc::new(AtomicU8::new(LayerStage::Done as u8)),
                 move_gate: Mutex::new(()),
@@ -6220,7 +6228,42 @@ impl AppService {
     /// [`ErrorCode::ExternalProcessFailed`] when a runtime is present but its daemon refuses to list
     /// containers.
     pub async fn zapret_exits(&self) -> Result<ZapretExitStatus, PublicError> {
-        self.zapret_service()?.exit_status().await
+        let mut status = self.zapret_service()?.exit_status().await?;
+        self.publish_exit_ports(&mut status).await;
+        Ok(status)
+    }
+
+    /// Make the host's publication match the exits, and stamp the answer on the rows.
+    ///
+    /// This runs on the **read** path on purpose. A shared exit's port publication is derived state —
+    /// the container can outlive this process, the daemon can restart, the machine can change networks —
+    /// so the honest place to bring it up to date is the read every surface makes, not a one-off step
+    /// beside the `shift+-` handler that would leave a stale forwarder behind after a restart. It costs
+    /// one bind per shared port per read in the steady state, and the publisher short-circuits that.
+    ///
+    /// The two fields it fills are the reachability fact rather than the intent: `share_lan` on a row
+    /// says what the **container** was asked for, and on Windows that is a wildcard inside a WSL2 VM
+    /// that no other device can reach. See [`ZapretExitRow::lan_endpoint`].
+    async fn publish_exit_ports(&self, status: &mut ZapretExitStatus) {
+        let ports: Vec<u16> = status
+            .exits
+            .iter()
+            .filter(|row| row.share_lan && row.running && row.is_transport())
+            .filter_map(|row| row.host_port)
+            .collect();
+        let published = self.inner.exit_lan.reconcile(&ports).await;
+        for row in &mut status.exits {
+            if !row.share_lan {
+                continue;
+            }
+            let Some(port) = row.host_port else {
+                continue;
+            };
+            if let Some(publication) = published.get(&port) {
+                row.lan_endpoint = publication.endpoint.clone();
+                row.lan_error = publication.error.clone();
+            }
+        }
     }
 
     /// Stop the exits `target` names, and report which containers went.

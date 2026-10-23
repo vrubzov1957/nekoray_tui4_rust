@@ -2191,6 +2191,26 @@ pub struct ZapretExitRow {
     pub probe: bool,
     /// The runtime's own status line, verbatim.
     pub state: String,
+    /// The address another device can dial, set exactly when this exit really is reachable from the
+    /// network.
+    ///
+    /// # Why this is not `share_lan`
+    ///
+    /// [`Self::share_lan`] is the **container's** publish address, and on Windows the container has no
+    /// address on this machine's network at all: the carrier is a `dockerd` inside a WSL2 distribution,
+    /// `0.0.0.0` there is the VM's wildcard, and Windows mirrors it onto the host only through its
+    /// localhost relay. An exit the row called shared therefore had no listener a phone could reach —
+    /// the reported "it says shared, but YouTube does not work from another device". This field is the
+    /// reachability fact: the host-side publication (`neko_runtime::zapret::lan_relay`) is running and
+    /// answers on the address printed here, or it is `None` and [`Self::lan_error`] says why.
+    ///
+    /// `#[serde(default)]` because the field is new: an older build's payload reads as "nothing is
+    /// published", which is the conservative direction and the one the interface already handles.
+    #[serde(default)]
+    pub lan_endpoint: Option<String>,
+    /// Why a shared exit has no [`Self::lan_endpoint`].
+    #[serde(default)]
+    pub lan_error: Option<String>,
 }
 
 impl ZapretExitRow {
@@ -2204,6 +2224,10 @@ impl ZapretExitRow {
             running: record.is_running(),
             probe: record.role.is_probe(),
             state: record.state.clone(),
+            // Filled by whoever knows this machine's network, which is not the container runtime:
+            // `AppService::zapret_exits` reconciles the host-side publication and stamps the result.
+            lan_endpoint: None,
+            lan_error: None,
         }
     }
 
@@ -2242,18 +2266,30 @@ impl ZapretExitRow {
         self.host_port.map(|port| format!("127.0.0.1:{port}"))
     }
 
-    /// The string a user pastes into a universal SOCKS client, given the machine's LAN address.
+    /// The string a user pastes into a universal SOCKS client.
     ///
-    /// [`Self::endpoint`] is always `127.0.0.1` because that is where the port is published for
-    /// local use. A **LAN-shared** exit is also reachable from another machine, and there the
-    /// address-shaped string a user needs is `<lan_ip>:<port>` — printing `0.0.0.0` would name the
-    /// wildcard bind, which no client can dial. `lan_ip` is `None` when the machine's address could
-    /// not be discovered, in which case the loopback endpoint is returned rather than a wildcard: a
-    /// dialable string is better than a technically-precise unusable one.
+    /// [`Self::endpoint`] is always `127.0.0.1` because that is where the port is published for local
+    /// use. A **LAN-shared** exit is also reachable from another machine, and there the string a user
+    /// needs is the address the product really published — [`Self::lan_endpoint`], filled by the read
+    /// that reconciles the publication (`ADR-0159`). Printing `0.0.0.0` would name a bind no client can
+    /// dial, and printing the machine's own address for a share that produced no listener is what the
+    /// maintainer disproved from another device; so a share without an endpoint reads as loopback.
+    ///
+    /// `lan_ip` is the fallback for a payload from a build that does not fill the field: it is used only
+    /// when nothing says the publication exists, which keeps an older daemon's window as useful as it
+    /// was and no more confident than it deserves.
     #[must_use]
     pub fn dial_endpoint(&self, lan_ip: Option<std::net::Ipv4Addr>) -> Option<String> {
         let port = self.host_port?;
+        if let Some(endpoint) = &self.lan_endpoint {
+            return Some(endpoint.clone());
+        }
+        // The machine's own address is used only when nothing says the publication **failed**: that is
+        // a payload from a build which does not fill the field, and the address it printed before is the
+        // best answer available there. A share this build tried and could not publish carries a reason,
+        // and then loopback is the truth.
         if self.share_lan
+            && self.lan_error.is_none()
             && let Some(ip) = lan_ip
         {
             return Some(format!("{ip}:{port}"));
@@ -3294,6 +3330,8 @@ mod tests {
             running: true,
             probe: false,
             state: "Up 1 minute".to_owned(),
+            lan_endpoint: None,
+            lan_error: None,
         };
         assert_eq!(
             row(Some(2081)).endpoint().as_deref(),

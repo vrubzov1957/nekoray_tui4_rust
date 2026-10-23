@@ -10,7 +10,7 @@ use crate::{
     },
 };
 use crossterm::{
-    event::{self, Event as CEvent, KeyCode, KeyModifiers},
+    event::{Event as CEvent, KeyCode, KeyModifiers},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -316,6 +316,9 @@ struct PendingWork {
     connect: Option<PendingConnect>,
     router: Option<PendingRouter>,
     zapret: Option<PendingZapret>,
+    /// The zapret exit slot — a start/stop/move or a LAN share. Added in iteration 59 with the
+    /// deferral of the two exit keys; see [`PendingExit`] for the freeze it removes.
+    exit: Option<PendingExit>,
     /// The `m` window's flow read. Ungated like [`Self::connect`]: the `m` key exists on every build.
     flows: Option<PendingFlows>,
     /// The snapshot-layer slot. Ungated like [`Self::flows`]: `F` and `f` exist on every build, and a
@@ -336,6 +339,15 @@ impl PendingWork {
     /// cancel it out. The refusal is announced rather than silent.
     fn plane_in_flight(&self) -> bool {
         self.plane.is_some()
+    }
+
+    /// Whether an exit operation is in flight.
+    ///
+    /// Refused rather than queued, like the plane keys and for a sharper reason: the operation reads
+    /// the container list, decides, and then writes. Two of them interleaved could decide "start" from
+    /// a list the other is about to change, which is how a strategy ends up answering on two ports.
+    fn exit_in_flight(&self) -> bool {
+        self.exit.is_some()
     }
 
     /// Whether a runtime move is in flight.
@@ -551,6 +563,10 @@ fn run_blocking(
     rt: tokio::runtime::Handle,
 ) -> Result<RunOutcome, neko_domain::PublicError> {
     let mut guard = TerminalGuard::enter()?;
+    // Declared **after** the guard so it is dropped first: the reader stops and restores the console's
+    // mode while raw mode is still on, and `disable_raw_mode` then runs on a console nobody is
+    // reading. The reader is the only reader of the console from here on (`ADR-0158`).
+    let console = crate::console::ConsoleInput::spawn().map_err(ioe)?;
     let mut state = UiState::from_bootstrap(bootstrap);
     state.service = service;
     // Once, before the first frame — see [`seed_after_bootstrap`] for what a bootstrap cannot answer
@@ -622,6 +638,24 @@ fn run_blocking(
         if router_finished {
             let finished = pending.router.take().expect("checked finished above");
             apply_pending_router(&mut state, rt.block_on(finished.handle), finished.notify);
+            dirty = true;
+        }
+        // The exit slot, polled the same way and for the reported reason: `docker ps` and `docker run`
+        // through the carrier's CLI used to run on this thread, which is the ten-second freeze the
+        // maintainer saw when starting a container exit (`ADR-0158`'s "a keystroke never waits").
+        let exit_finished = pending
+            .exit
+            .as_ref()
+            .is_some_and(|exit| exit.handle.is_finished());
+        if exit_finished {
+            let finished = pending.exit.take().expect("checked finished above");
+            apply_pending_exit(
+                &client,
+                &rt,
+                &mut state,
+                &mut pending,
+                rt.block_on(finished.handle),
+            );
             dirty = true;
         }
         let zapret_read_finished = pending
@@ -762,16 +796,12 @@ fn run_blocking(
             dirty = false;
             traffic_dirty = false;
             last_graph_draw = Instant::now();
-        }
-        // A child process attached to this console can turn on VT input at any time, and a key
-        // pressed while `poll` waits is translated by the mode in force at press time. Clear it
-        // here, not only when the TUI starts; `InputModeGuard` also restores the flag on exit.
-        let _ = guard.input_mode.keep_key_events();
-        if event::poll(Duration::from_millis(25)).map_err(ioe)? {
-            // Close the small window between the poll returning (for a resize, say) and the read
-            // that follows; a key pressed in it would otherwise still arrive as a sequence.
-            let _ = guard.input_mode.keep_key_events();
-            match event::read().map_err(ioe)? {
+        } // The console is read by its own thread, which owns the input mode for the whole session:
+        // this loop draws, decides and applies, and never waits inside a console read. A key pressed
+        // while a frame is being drawn can no longer be translated by a mode the frame had not
+        // re-asserted — the reported stutter (`ADR-0158`).
+        if let Some(event) = console.next_event(Duration::from_millis(25)).map_err(ioe)? {
+            match event {
                 CEvent::Resize(_, _) => dirty = true,
                 CEvent::Key(key) => {
                     let mapped = map_key(key, state.modal.is_some());
@@ -2191,62 +2221,23 @@ fn zapret_aux_toggle(
         None => None,
     };
 
-    if let Ok(exits) = rt.block_on(client.zapret_exits()) {
-        state.record_router_probe(crate::state::RouterProbe::Answered(exits));
-    }
-    let existing = state.zapret_exit_port(&name, engine);
-
-    // Pressing the key that put it up takes it down. `+` with an exit anywhere on the row is that
-    // key; `shift+<n>` only is when the exit is already on that very slot.
-    let stop = match (target, existing) {
-        (None, Some(_)) => true,
-        (Some(port), Some(current)) => port == current,
-        (_, None) => false,
-    };
-    if stop {
-        match rt.block_on(
-            client.zapret_exit_down(&neko_control::ZapretExitTarget::Strategy {
-                name: name.clone(),
-                engine,
-            }),
-        ) {
-            Ok(removed) => {
-                state.set_flash(format!("{name} stopped · {} container(s)", removed.len()));
-                if let Ok(exits) = rt.block_on(client.zapret_exits()) {
-                    state.record_router_probe(crate::state::RouterProbe::Answered(exits));
-                }
-            }
-            Err(error) => show_error(state, error),
-        }
-        return;
-    }
-
-    // A *different* slot is a move, not a second exit: the old container has to go before the new one
-    // is published, or the strategy would answer on two ports and the `m` window would show it twice.
-    if existing.is_some()
-        && let Err(error) = rt.block_on(client.zapret_exit_down(
-            &neko_control::ZapretExitTarget::Strategy {
-                name: name.clone(),
-                engine,
-            },
-        ))
-    {
-        show_error(state, error);
-        return;
-    }
-
-    // No TUN question here any more. An exit's packets enter through its own published SOCKS port
-    // and leave through the container's network namespace, so a TUN route on the host does not touch
-    // them — the two planes never contend, and asking would be a prompt about a conflict that cannot
-    // happen (ADR-0048). The slot travels straight into the transition.
-    request_plane(
+    // The decision and the action both live in the task, because both need a **fresh** read of the
+    // container list: `docker ps` through the carrier's CLI, which on Windows is a `wsl.exe` spawn and
+    // held the render thread for a whole round trip until iteration 59.
+    //
+    // The no-TUN rule travels with it: an exit's packets enter through its own published SOCKS port
+    // and leave through the container's network namespace, so a TUN route on the host never touches
+    // them and there is no conflict to ask about (ADR-0048).
+    request_exit(
         client,
         rt,
         state,
         pending,
-        PlaneIntent::ZapretOn {
+        ExitIntent {
             selector,
-            port: target,
+            name,
+            engine,
+            action: ExitAction::Toggle { target },
         },
     );
 }
@@ -2296,44 +2287,321 @@ fn zapret_lan_toggle(
         state.set_notice(zapret_no_selector_notice(state));
         return;
     };
-    // Re-read before deciding, for the same reason the AUX toggle does: "is it shared" is about the
-    // machine, and a stale answer would invert the wrong way.
-    if let Ok(exits) = rt.block_on(client.zapret_exits()) {
+    // The share re-creates the container (`ZapretService::exit_share` → `exit_up_with`), which is the
+    // reported ten-second freeze: `docker run` on the render thread. It is a task now, and the
+    // decision is made inside it from a fresh read, for the same reason the AUX toggle's is.
+    request_exit(
+        client,
+        rt,
+        state,
+        pending,
+        ExitIntent {
+            selector,
+            name,
+            engine,
+            action: ExitAction::Share,
+        },
+    );
+}
+
+/// An exit operation (a start, a stop, a move, or a LAN share) running on the Tokio runtime.
+///
+/// # Why this slot exists
+///
+/// The two keys that act on a strategy's exit — `+`/`shift+<n>` and `shift+-` — used to re-read the
+/// container list on the render thread (`docker ps` through `wsl.exe`) and, for the share, re-create
+/// the container there as well (`docker run`, measured at about ten seconds). That is the same defect
+/// [`PendingZapret`], [`PendingRouter`] and [`PendingFlows`] were introduced to remove from the views;
+/// the exit path was the one left behind, and it is the one the user reported as a frozen interface.
+///
+/// The task decides nothing the interface could show before it ran: whether the key means start, stop
+/// or move depends on what the runtime holds *now*, so the decision belongs beside the read it depends
+/// on. [`apply_pending_exit`] is where the outcome lands, and it is also where a start hands over to
+/// the plane slot.
+struct PendingExit {
+    handle: tokio::task::JoinHandle<ExitOutcome>,
+}
+
+/// What an exit key asked the runtime to do.
+///
+/// `name` travels beside `selector` because every notice, label match and error mentions the strategy
+/// by the name the user sees, while the API names it by id.
+struct ExitIntent {
+    selector: String,
+    name: String,
+    engine: neko_domain::EngineFamily,
+    /// What the key means.
+    action: ExitAction,
+}
+
+/// The two gestures, as the task receives them.
+enum ExitAction {
+    /// `+` / `shift+<n>`: on, off, or moved to `target` (which is `None` for `+`).
+    Toggle { target: Option<u16> },
+    /// `shift+-`: open or close the exit's port to the network.
+    Share,
+}
+
+/// What an exit operation decided, and what the render thread should do about it.
+struct ExitOutcome {
+    /// The exit list the task last read, for the router probe the inline version recorded.
+    exits: Option<neko_control::ZapretExitStatus>,
+    next: ExitNext,
+}
+
+/// The one thing an exit operation leaves for the render thread.
+enum ExitNext {
+    /// Say this in the footer without severity.
+    Notice(String),
+    /// Say this in the footer.
+    Flash(String),
+    /// The slot was cleared and the plane has to be asked to publish the exit.
+    Start { selector: String, port: Option<u16> },
+    /// Report this.
+    Failed(neko_domain::PublicError),
+}
+
+/// What `+`/`shift+<n>` means once the running exits are known.
+///
+/// The rule is the one the inline version carried, lifted out so it can be tested without a runtime:
+/// `+` on a connected row stops it; a pinned slot stops only when the exit already sits on **that**
+/// slot, and otherwise moves it there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExitPlan {
+    Start,
+    Stop,
+    Move,
+}
+
+fn exit_plan(target: Option<u16>, existing: Option<u16>) -> ExitPlan {
+    match (target, existing) {
+        (Some(port), Some(current)) if port == current => ExitPlan::Stop,
+        (Some(_), Some(_)) => ExitPlan::Move,
+        (_, Some(_)) => ExitPlan::Stop,
+        (_, None) => ExitPlan::Start,
+    }
+}
+
+/// The row of `status` that runs `name` on `engine`.
+///
+/// The pair is the identity (`ADR-0086`): the same strategy name exists once per engine, so matching on
+/// the name alone would let a `z1` exit answer for a `z2` row.
+fn exit_row_of<'a>(
+    status: &'a neko_control::ZapretExitStatus,
+    name: &str,
+    engine: neko_domain::EngineFamily,
+) -> Option<&'a neko_control::ZapretExitRow> {
+    status
+        .exits
+        .iter()
+        .find(|row| row.strategy.as_deref() == Some(name) && row.engine == Some(engine))
+}
+
+/// The port a **connected channel** for `(name, engine)` is published on, if any.
+fn exit_port_of(
+    status: &neko_control::ZapretExitStatus,
+    name: &str,
+    engine: neko_domain::EngineFamily,
+) -> Option<u16> {
+    exit_row_of(status, name, engine)
+        .filter(|row| row.is_connected_channel())
+        .and_then(|row| row.host_port)
+}
+
+/// The API target for "the exit running this strategy".
+fn exit_target(name: &str, engine: neko_domain::EngineFamily) -> neko_control::ZapretExitTarget {
+    neko_control::ZapretExitTarget::Strategy {
+        name: name.to_owned(),
+        engine,
+    }
+}
+
+/// The sentence the share key leaves in the footer.
+///
+/// Three outcomes, because they are three different facts and the user has to be able to tell them
+/// apart: a working network address, a share that did not get one (with the reason), and a machine
+/// with no address to publish on. The old version printed the machine's LAN address whenever the
+/// label said `lan=1`, which is exactly the claim the maintainer disproved from another device.
+fn share_flash(
+    name: &str,
+    share: bool,
+    port: u16,
+    endpoint: Option<&str>,
+    error: Option<&str>,
+) -> String {
+    if !share {
+        return format!("{name} is loopback-only again · 127.0.0.1:{port}");
+    }
+    match (endpoint, error) {
+        (Some(endpoint), _) => format!("{name} shared to the network · {endpoint}"),
+        (None, Some(error)) => {
+            format!(
+                "{name} is shared inside the container runtime, but not published to the network: {error} · 127.0.0.1:{port}"
+            )
+        }
+        (None, None) => format!(
+            "{name} is shared inside the container runtime, but this machine has no network address to publish it on · 127.0.0.1:{port}"
+        ),
+    }
+}
+
+/// Hand an exit operation to the runtime and say so immediately.
+///
+/// The notice is set before the task lands for the same reason [`request_plane`]'s is: an interface
+/// that gives no sign of having heard a key is an interface the user presses twice.
+fn request_exit(
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+    state: &mut UiState,
+    pending: &mut PendingWork,
+    intent: ExitIntent,
+) {
+    let notice = match intent.action {
+        ExitAction::Toggle { .. } => format!("{} · reading its exit…", intent.name),
+        ExitAction::Share => format!("{} · changing the network share…", intent.name),
+    };
+    let client = client.clone();
+    let handle = rt.spawn(async move { run_exit_intent(&client, intent).await });
+    pending.exit = Some(PendingExit { handle });
+    state.set_notice(notice);
+}
+
+/// Run one exit operation to completion, off the render thread.
+async fn run_exit_intent(client: &Client, intent: ExitIntent) -> ExitOutcome {
+    let ExitIntent {
+        selector,
+        name,
+        engine,
+        action,
+    } = intent;
+    let exits = client.zapret_exits().await.ok();
+    match action {
+        ExitAction::Toggle { target } => {
+            let existing = exits
+                .as_ref()
+                .and_then(|status| exit_port_of(status, &name, engine));
+            match exit_plan(target, existing) {
+                ExitPlan::Start => ExitOutcome {
+                    exits,
+                    next: ExitNext::Start {
+                        selector,
+                        port: target,
+                    },
+                },
+                ExitPlan::Stop => {
+                    match client.zapret_exit_down(&exit_target(&name, engine)).await {
+                        Ok(removed) => ExitOutcome {
+                            exits: client.zapret_exits().await.ok(),
+                            next: ExitNext::Flash(format!(
+                                "{name} stopped · {} container(s)",
+                                removed.len()
+                            )),
+                        },
+                        Err(error) => ExitOutcome {
+                            exits,
+                            next: ExitNext::Failed(error),
+                        },
+                    }
+                }
+                ExitPlan::Move => {
+                    // The old container has to go before the new one is published, or the strategy
+                    // would answer on two ports and the `m` window would show it twice.
+                    if let Err(error) = client.zapret_exit_down(&exit_target(&name, engine)).await {
+                        return ExitOutcome {
+                            exits,
+                            next: ExitNext::Failed(error),
+                        };
+                    }
+                    ExitOutcome {
+                        exits,
+                        next: ExitNext::Start {
+                            selector,
+                            port: target,
+                        },
+                    }
+                }
+            }
+        }
+        ExitAction::Share => {
+            let not_connected = format!(
+                "{name} is not connected · press `+` (or shift+<n>) to start its exit first"
+            );
+            let Some(row) = exits
+                .as_ref()
+                .and_then(|status| exit_row_of(status, &name, engine))
+                .filter(|row| row.is_connected_channel())
+            else {
+                return ExitOutcome {
+                    exits,
+                    next: ExitNext::Notice(not_connected),
+                };
+            };
+            let share = !row.share_lan;
+            match client.zapret_exit_lan(&selector, share).await {
+                Ok(exit) => {
+                    let after = client.zapret_exits().await.ok();
+                    let row = after
+                        .as_ref()
+                        .and_then(|status| exit_row_of(status, &name, engine)); // Only the **published** endpoint. A fallback to the machine's own address here
+                    // would reinstate the reported lie: the row says nothing about reachability, and
+                    // the footer would print an address a device cannot dial.
+                    let endpoint = row.and_then(|row| row.lan_endpoint.clone());
+                    let error = row.and_then(|row| row.lan_error.clone());
+                    ExitOutcome {
+                        exits: after,
+                        next: ExitNext::Flash(share_flash(
+                            &name,
+                            share,
+                            exit.host_port,
+                            endpoint.as_deref(),
+                            error.as_deref(),
+                        )),
+                    }
+                }
+                Err(error) => ExitOutcome {
+                    exits,
+                    next: ExitNext::Failed(error),
+                },
+            }
+        }
+    }
+}
+
+/// Apply a finished [`PendingExit`], polled from `run_blocking`.
+fn apply_pending_exit(
+    client: &Client,
+    rt: &tokio::runtime::Handle,
+    state: &mut UiState,
+    pending: &mut PendingWork,
+    joined: Result<ExitOutcome, tokio::task::JoinError>,
+) {
+    let outcome = match joined {
+        Ok(outcome) => outcome,
+        Err(join_error) => {
+            show_error(
+                state,
+                neko_domain::PublicError::new(ErrorCode::Internal, "exit operation task failed")
+                    .detail(join_error.to_string()),
+            );
+            return;
+        }
+    };
+    if let Some(exits) = outcome.exits {
         state.record_router_probe(crate::state::RouterProbe::Answered(exits));
     }
-    if !state.zapret_exit_connected(&name, engine) {
-        state.set_notice(format!(
-            "{name} is not connected · press `+` (or shift+<n>) to start its exit first"
-        ));
-        return;
-    }
-    let share = !state.zapret_exit_shared(&name, engine);
-    match rt.block_on(client.zapret_exit_lan(&selector, share)) {
-        Ok(exit) => {
-            if let Ok(exits) = rt.block_on(client.zapret_exits()) {
-                state.record_router_probe(crate::state::RouterProbe::Answered(exits));
-            }
-            // The flash is the one place the reachable address is written down, so it is the real
-            // LAN address when there is one: `0.0.0.0:<port>` is a bind address, not a string
-            // anyone can paste into a client on another machine.
-            let endpoint = if share {
-                neko_platform::net::local_ipv4().map_or_else(
-                    || format!("127.0.0.1:{}", exit.host_port),
-                    |ip| format!("{}:{}", ip, exit.host_port),
-                )
-            } else {
-                format!("127.0.0.1:{}", exit.host_port)
-            };
-            state.set_flash(format!(
-                "{name} {} · {endpoint}",
-                if share {
-                    "shared to the network"
-                } else {
-                    "is loopback-only again"
-                }
-            ));
-        }
-        Err(error) => show_error(state, error),
+    match outcome.next {
+        ExitNext::Notice(text) => state.set_notice(text),
+        ExitNext::Flash(text) => state.set_flash(text),
+        ExitNext::Failed(error) => show_error(state, error),
+        // The start itself is the plane slot's job, exactly as it was when this decision was made
+        // inline: freeing a slot and starting an exit are one transition and it already has a home.
+        ExitNext::Start { selector, port } => request_plane(
+            client,
+            rt,
+            state,
+            pending,
+            PlaneIntent::ZapretOn { selector, port },
+        ),
     }
 }
 
@@ -2441,6 +2709,10 @@ fn refuse_while_switching(state: &mut UiState, pending: &PendingWork) -> bool {
     }
     if pending.plane_in_flight() {
         state.set_notice("a plane switch is already in progress…".to_owned());
+        return true;
+    }
+    if pending.exit_in_flight() {
+        state.set_notice("an exit change is already in progress…".to_owned());
         return true;
     }
     if pending.warp_in_flight() {
@@ -5754,31 +6026,28 @@ fn show_error(state: &mut UiState, err: neko_domain::PublicError) {
     }
 }
 
+/// The screen half of the terminal: raw mode, the alternate screen, and the cursor.
+///
+/// The **input** half moved to [`crate::console::ConsoleInput`] in iteration 59 (`ADR-0158`): the
+/// console mode has to be owned by the thread that reads the console, for the whole session, because
+/// clearing it once per frame left a window as long as the frame time. This guard is created first
+/// and dropped last, so the reader stops (and puts the console's mode back) before line editing is
+/// restored.
 struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<io::Stdout>>,
-    /// Clears the Windows console's VT **input** flag for the TUI's lifetime and restores it on
-    /// drop. See `neko_platform::terminal` for the failure this prevents.
-    input_mode: neko_platform::terminal::InputModeGuard,
 }
 impl TerminalGuard {
     fn enter() -> Result<Self, neko_domain::PublicError> {
         enable_raw_mode().map_err(ioe)?;
-        let input_mode = match neko_platform::terminal::InputModeGuard::enter() {
-            Ok(input_mode) => input_mode,
-            Err(error) => {
-                // Raw mode is already on; do not leave the user's terminal without line editing.
-                let _ = disable_raw_mode();
-                return Err(ioe(error));
-            }
-        };
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen).map_err(ioe)?;
+        if let Err(error) = execute!(stdout, EnterAlternateScreen) {
+            // Raw mode is already on; do not leave the user's terminal without line editing.
+            let _ = disable_raw_mode();
+            return Err(ioe(error));
+        }
         let backend = CrosstermBackend::new(stdout);
         let terminal = Terminal::new(backend).map_err(ioe)?;
-        Ok(Self {
-            terminal,
-            input_mode,
-        })
+        Ok(Self { terminal })
     }
 }
 impl Drop for TerminalGuard {
@@ -8281,6 +8550,119 @@ mod raw_tier_tests {
         assert!(
             state.zapret_enabled(),
             "this is the report: the control is dark and the footer says the zapret was raised"
+        );
+    }
+}
+
+#[cfg(test)]
+mod exit_key_tests {
+    use super::*;
+
+    /// `+` on a connected row stops it; with nothing running it starts.
+    ///
+    /// The two halves of the same key, which is why they are one decision: a toggle that read its own
+    /// state from the interface instead of from the runtime was how a second exit used to appear beside
+    /// the first.
+    #[test]
+    fn the_unpinned_key_toggles_the_exit_it_finds() {
+        assert_eq!(exit_plan(None, None), ExitPlan::Start);
+        assert_eq!(exit_plan(None, Some(2081)), ExitPlan::Stop);
+    }
+
+    /// A pinned slot stops only when the exit already sits there; anywhere else it is a move.
+    ///
+    /// The move is the case that must not degrade into a start: publishing a second container for one
+    /// strategy would answer on two ports and list the strategy twice.
+    #[test]
+    fn the_pinned_key_stops_its_own_slot_and_moves_any_other() {
+        assert_eq!(exit_plan(Some(2081), Some(2081)), ExitPlan::Stop);
+        assert_eq!(exit_plan(Some(2082), Some(2081)), ExitPlan::Move);
+        assert_eq!(exit_plan(Some(2081), None), ExitPlan::Start);
+    }
+
+    /// The share notice names an address a phone can dial — and says nothing about the network when the
+    /// address is loopback.
+    #[test]
+    fn the_share_notice_names_the_reachable_endpoint() {
+        let shared = share_flash("alt9", true, 2081, Some("192.168.3.60:2081"), None);
+        assert!(shared.contains("shared to the network"), "{shared}");
+        assert!(shared.contains("192.168.3.60:2081"), "{shared}");
+        assert!(!shared.contains("0.0.0.0"), "{shared}");
+
+        let loopback = share_flash("alt9", false, 2081, None, None);
+        assert!(loopback.contains("loopback-only"), "{loopback}");
+        assert!(loopback.contains("127.0.0.1:2081"), "{loopback}");
+        assert!(!loopback.contains("network"), "{loopback}");
+    }
+
+    /// The reported defect, as a sentence: a share that produced no host-side publication must not be
+    /// announced as if it had. The old version printed the machine's LAN address whenever the container
+    /// label said `lan=1`, which is exactly what the maintainer disproved from another device.
+    #[test]
+    fn a_share_without_a_publication_says_so_and_gives_the_reason() {
+        let failed = share_flash(
+            "alt9",
+            true,
+            2081,
+            None,
+            Some("could not publish 192.168.3.60:2081: access denied"),
+        );
+        assert!(!failed.contains("shared to the network"), "{failed}");
+        assert!(failed.contains("not published to the network"), "{failed}");
+        assert!(failed.contains("access denied"), "{failed}");
+        assert!(failed.contains("127.0.0.1:2081"), "{failed}");
+    }
+
+    /// A machine with no LAN address is its own case, not a bind failure.
+    #[test]
+    fn a_machine_offline_has_nothing_to_publish_on() {
+        let offline = share_flash("alt9", true, 2081, None, None);
+        assert!(offline.contains("no network address"), "{offline}");
+        assert!(!offline.contains("shared to the network"), "{offline}");
+    }
+
+    /// The two fields the marker reads are the reachability fact, so `=` cannot be drawn for a share
+    /// that has no endpoint (`ADR-0037`: the interface must not claim a state the machine is not in).
+    #[test]
+    fn the_group_marker_follows_the_publication_and_not_the_container_label() {
+        let mut state = crate::state::test_state();
+        // Built by hand rather than from a fixture: the assertion is about the marker, and the default
+        // test state has no exit list at all.
+        let row = neko_control::ZapretExitRow {
+            name: "nekotui-zapret-exit-2081".to_owned(),
+            host_port: Some(2081),
+            strategy: Some("alt9".to_owned()),
+            engine: Some(neko_control::EngineFamily::Nfqws1),
+            share_lan: true,
+            running: true,
+            probe: false,
+            state: "Up 1 minute".to_owned(),
+            lan_endpoint: None,
+            lan_error: Some("no listener".to_owned()),
+        };
+        state.zapret_exits = Some(neko_control::ZapretExitStatus {
+            runtime: Some("docker".to_owned()),
+            daemon: true,
+            image: "nekotui-zapret-exit:latest".to_owned(),
+            image_present: true,
+            exits: vec![row],
+            guidance: None,
+        });
+        assert_eq!(
+            state.zapret_exit_marker("alt9", neko_control::EngineFamily::Nfqws1),
+            "-",
+            "shared inside the runtime, not reachable from the network"
+        );
+        if let Some(status) = state.zapret_exits.as_mut()
+            && let Some(row) = status.exits.first_mut()
+        {
+            row.lan_endpoint = Some("192.168.3.60:2081".to_owned());
+            row.lan_error = None;
+        }
+        assert_eq!(
+            state.zapret_exit_marker("alt9", neko_control::EngineFamily::Nfqws1),
+            "=",
+            "published, so a device can dial it"
         );
     }
 }

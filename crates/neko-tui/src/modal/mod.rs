@@ -1258,6 +1258,8 @@ mod tests {
                     running: true,
                     probe: false,
                     state: "running".into(),
+                    lan_endpoint: None,
+                    lan_error: None,
                 },
                 neko_control::ZapretExitRow {
                     name: "nekotui-zapret-exit-2082".into(),
@@ -1268,6 +1270,8 @@ mod tests {
                     running: false,
                     probe: false,
                     state: "exited".into(),
+                    lan_endpoint: None,
+                    lan_error: None,
                 },
                 neko_control::ZapretExitRow {
                     name: "nekotui-zapret-exit-2083".into(),
@@ -1278,6 +1282,8 @@ mod tests {
                     running: true,
                     probe: false,
                     state: "running".into(),
+                    lan_endpoint: None,
+                    lan_error: None,
                 },
                 // A measurement's instrument. It is a real container, so it is listed — but it is
                 // not a channel the user established, and the row has to say so.
@@ -1290,6 +1296,8 @@ mod tests {
                     running: true,
                     probe: true,
                     state: "running".into(),
+                    lan_endpoint: None,
+                    lan_error: None,
                 },
             ],
             guidance: None,
@@ -1334,6 +1342,8 @@ mod tests {
                 running: true,
                 probe: false,
                 state: "running".into(),
+                lan_endpoint: None,
+                lan_error: None,
             }],
             guidance: None,
         };
@@ -1397,19 +1407,17 @@ mod tests {
         assert_eq!(router_note(&state), "");
     }
 
-    /// A LAN-shared exit prints the machine's real address, not the wildcard it is bound on.
+    /// A LAN-shared exit prints the address the product **published**, not the wildcard the container
+    /// was bound on, and not an address it only meant to publish on.
     ///
-    /// The container's `-p 0.0.0.0:<port>:1080` is a bind address; the string a user pastes into a
-    /// client on another machine is `<lan_ip>:<port>`. This is the substitution the `m` window makes,
-    /// and it is the whole reason the LAN address is displayed at the top of that window.
+    /// The container's `-p 0.0.0.0:<port>:1080` is a bind address, and on Windows it is inside the
+    /// WSL2 VM where no other device can reach it. Since `ADR-0159` the row carries the host-side
+    /// publication, and that is the string a user pastes into a client on another machine — the whole
+    /// reason the LAN address is displayed at the top of this window.
     #[test]
-    fn a_lan_shared_exit_names_the_machines_address() {
-        let status = neko_control::ZapretExitStatus {
-            runtime: Some("docker".into()),
-            daemon: true,
-            image: "nekotui-zapret-exit:latest".into(),
-            image_present: true,
-            exits: vec![neko_control::ZapretExitRow {
+    fn a_lan_shared_exit_names_the_published_address() {
+        let row =
+            |lan_endpoint: Option<&str>, lan_error: Option<&str>| neko_control::ZapretExitRow {
                 name: "nekotui-zapret-exit-2081".into(),
                 host_port: Some(2081),
                 strategy: Some("alt9".into()),
@@ -1418,14 +1426,39 @@ mod tests {
                 running: true,
                 probe: false,
                 state: "running".into(),
-            }],
+                lan_endpoint: lan_endpoint.map(str::to_owned),
+                lan_error: lan_error.map(str::to_owned),
+            };
+        let status = |row: neko_control::ZapretExitRow| neko_control::ZapretExitStatus {
+            runtime: Some("docker".into()),
+            daemon: true,
+            image: "nekotui-zapret-exit:latest".into(),
+            image_present: true,
+            exits: vec![row],
             guidance: None,
         };
-        let rows = zapret_exit_rows(&status, Some(Ipv4Addr::new(192, 168, 1, 44)), false);
+
+        // The published endpoint wins, and it is the one the reconciler produced rather than the LAN
+        // address this function was handed.
+        let rows = zapret_exit_rows(
+            &status(row(Some("192.168.1.44:2081"), None)),
+            Some(Ipv4Addr::new(192, 168, 1, 45)),
+            false,
+        );
         assert_eq!(rows, "AUX 192.168.1.44:2081 → alt9");
-        // Without a discovered address the loopback endpoint is printed rather than the wildcard.
-        let rows = zapret_exit_rows(&status, None, false);
+
+        // A share that produced no listener reads as loopback: the m window does not repeat the
+        // container's intent after the machine has just said it could not publish it.
+        let rows = zapret_exit_rows(
+            &status(row(None, Some("could not publish"))),
+            Some(Ipv4Addr::new(192, 168, 1, 44)),
+            false,
+        );
         assert_eq!(rows, "AUX 127.0.0.1:2081 → alt9");
+
+        // Without a discovered address the loopback endpoint is printed rather than the wildcard.
+        let rows = zapret_exit_rows(&status(row(Some("192.168.1.44:2081"), None)), None, false);
+        assert_eq!(rows, "AUX 192.168.1.44:2081 → alt9");
     }
 
     #[test]

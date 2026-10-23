@@ -1,5 +1,44 @@
 # Changelog
 
+## Unreleased — iteration 59
+
+### One reader owns the console, and an ANSI sequence is decoded (`ADR-0158`)
+
+- **The report: navigation still stuttered after iteration 58.** An arrow occasionally acted as the
+  character in its ANSI sequence (Up → Autostart), then the next press worked. Clearing
+  `ENABLE_VIRTUAL_TERMINAL_INPUT` before every `poll`/`read` was not enough: the render loop drew a
+  frame between the clear and the wait, and any child process on the same console can set the flag in
+  that window.
+- **A reader thread now owns the console for the session.** `neko_tui::console::ConsoleInput` takes the
+  mode guard, re-asserts the mode before every read, reads crossterm events and forwards them over a
+  channel; the render loop only consumes events. A child that flips the flag costs one 15 ms slice.
+- **A sequence is decoded at the event source.** `VtDecoder` turns `ESC [ A`/`B`/`C`/`D`, the SS3 form,
+  the `~` family and modified arrows back into key events, and delivers a lone `Esc` after 30 ms (or
+  immediately, before the next key, when one arrives first). An unknown sequence is replayed rather than
+  swallowed. The key table was not patched: the reason `ADR-0157` rejected that still holds.
+- **Carrier subcommands no longer share the TUI's console.** Every `wsl.exe`/`docker` child is spawned
+  with `CREATE_NO_WINDOW`, so it can neither set the input mode nor read the user's keys.
+
+### A LAN-shared exit reaches the network (`ADR-0159`)
+
+- **The report: `=` in the table, but a phone could not use YouTube through `socks5://<lan-ip>:2081`.**
+  The container really is published on `0.0.0.0` — inside the WSL2 VM, where `0.0.0.0` is the VM's
+  wildcard. Windows mirrors it onto the host only through `wslrelay.exe`, which binds `127.0.0.1`. The
+  LAN address had no listener, which is also why no firewall prompt ever appeared.
+- **The product now publishes the port on the host's LAN addresses.** `neko_runtime::zapret::lan_relay`
+  forwards each LAN address to the exit's loopback port, per shared exit, and discovers whether a
+  forwarder is needed at all (a bind that fails while the address answers means the runtime published
+  it, as on Linux and Docker Desktop).
+- **The marker is reachability, not intent.** Rows carry `lan_endpoint`/`lan_error`; `=` is drawn only
+  when an address really exists, the `m` window prints that address, and the footer says why a share was
+  not published instead of printing the machine's address anyway.
+- **The exit keys no longer block the interface.** `+`/`shift+<n>` and `shift+-` (which re-creates the
+  container) run on the Tokio runtime through a `PendingExit` slot; the notice appears in the first
+  frame and the operation lands later.
+- **A transient `docker inspect` no longer fails a start.** The settle poll retries an unanswerable
+  inspect inside its window instead of tearing the container down — the footer used to report
+  `docker inspect … failed` beside an exit that then worked.
+
 ## Unreleased — iteration 58
 
 ### The TUI owns the Windows console input mode (`ADR-0157`)
