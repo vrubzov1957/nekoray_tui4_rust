@@ -1,5 +1,69 @@
 # Changelog
 
+## Unreleased — iteration 58
+
+### The TUI owns the Windows console input mode (`ADR-0157`)
+
+- **The report: after switching groups on Windows, the arrows became actions and Escape stopped
+  closing modals.** Down ran `[` (previous group), Up ran `A` (the Autostart error), Left ran `D`
+  (Delete), and the group manager swallowed presses and froze. On the Russian layout the physical
+  `х`/`ъ` keys still worked as `[`/`]`; the arrows were the broken half.
+- **The cause was `ENABLE_VIRTUAL_TERMINAL_INPUT` on the console input buffer.** With that flag set,
+  the console turns an arrow into the ANSI sequence `ESC [ A`/`B`/`C`/`D` instead of a key event.
+  Crossterm 0.29 has no ANSI **input** parser on Windows, so the TUI saw `[`, `A`, `D` as ordinary
+  characters; the leading `ESC` also arrived as `Char('\x1b')` rather than `KeyCode::Esc`, which is
+  why modals would not close. The flag is shared by the console and can be set by a child process;
+  crossterm's raw mode preserves it.
+- **`neko-platform::terminal::InputModeGuard` now clears it and keeps it clear.** The guard uses the
+  safe `crossterm_winapi` wrapper, clears the flag on entry, clears it again before `poll` and
+  before `read`, and puts the original flag back on exit. Output processing (`0x0004`) is untouched.
+  The no-op path keeps macOS and Linux unchanged, and no `unsafe` or new crate version was added.
+- **Regression coverage:** a pure mode-transform test, a real-console test that forces the flag and
+  checks the guard clears/restores it (skipping when no console exists), and an A/B console harness.
+  The pre-fix staged binary reproduced all four symptoms with the flag forced on; the fixed build
+  cleared the flag, navigated the group manager, ignored Left and closed with Escape.
+- **The release build is staged.** `just package-windows` rebuilt and replaced
+  `dist/windows-amd64/nekotui.exe`; its SHA-256 matches `target/release/nekotui.exe`, and the A/B
+  harness against the staged binary cleared the flag and ignored a forced `Up` sequence. The
+  preparation recipes still do not rebuild the app.
+- **The live run is not fully smooth yet.** The maintainer confirmed arrows and Escape work, but saw
+  an occasional early ANSI sequence and multi-second stalls while zapret starts. Both are scoped to
+  iteration 59: the first is the remaining race in the console-input guard, the second is work that
+  still runs on the render thread.
+
+### The preparation recipes name their half, and the catalog lands where the app reads it (`ADR-0156`)
+
+- **The report: zapret was re-initialized after the old strategies were deleted, but the preparation
+  commands still looked interchangeable.** `zapret-ctr-setup` was documented as
+  `doctor → build → import → status` even though it already installed the Flowseal z2 pack; the
+  PowerShell script had no `import-suppliers` or `pack-install-zapretgui` at all; and the catalog
+  recipes looked like they wrote `target/ctr-home`, which a packaged `run-package` does not read.
+  A fresh packaged run therefore saw an empty catalog and looked like a broken zapret.
+- **The three recipes are now visibly three different halves.** `zapret-ctr-setup` prepares only
+  zapret (carrier, image, all four catalog layers, status); `dns-ctr-setup` prepares only AdGuard
+  Home (pinned image and seed config, starts nothing); `net-ctr-setup` is the only recipe that
+  prepares both, zapret first. They are composed, not aliases.
+- **The catalog default is `package`, the platform's own application directories.** `dev` and `ctr`
+  remain explicit homes; `target/ctr-home` is only the container-tier sandbox. The PowerShell and
+  POSIX scripts now expose the same four catalog commands in the ADR-0090 order: Flowseal z1,
+  Flowseal z2, the other suppliers' z1, ZapretGUI z2. `zapret-ctr-import-app` is the catalog-only
+  spelling of that import and needs no image build when the image is already present.
+- **`NEKOTUI_CTR_BIN` is an opt-in prebuilt product.** The default remains `cargo run`; the
+  packaged flow points it at the staged `nekotui` so the catalog and DNS steps do not compile the
+  workspace. This is how the packaged binary was used here.
+- **DNS-only preparation no longer requires the L3 carrier.** `Resolve-DnsCarrier` prefers a native
+  WSL2 `dockerd` that is already answering and falls back to the default `docker`/`podman` CLI
+  instead of forcing a socket only `carrier` can start. `net-ctr-setup` still starts the carrier
+  first, so the combined flow normally stays on one daemon.
+- **Script defects found while running the real flow are fixed:** the PowerShell mirror gained the
+  two missing commands; `Invoke-ImportSuppliers` no longer shadows the repository `$Root` (nor
+  `cmd_import_suppliers` the POSIX `root`); a warning's quote no longer breaks the PowerShell parser;
+  and `build` no longer prints a stray `0`.
+- **Verified end to end:** the existing `nekotui-zapret-exit:latest` image was reused, the catalog
+  reconciled to 192 strategies in one `zapret` group (171 `nfqws1`, 21 `nfqws2`) with 7 servers and
+  the engine `idle`, the resolver remained `Off`, and the stale Docker Desktop exits `2081`/`2082`
+  and their exit directories were removed.
+
 ## Unreleased — iteration 57
 
 ### One keypress is one action on Windows (`ADR-0155`)

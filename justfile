@@ -90,8 +90,8 @@ zapret-vendor-copy source:
 # It is **additive** with respect to the container tier, and the two are not two answers to one
 # question:
 #
-#   `just zapret-ctr-setup` → `nekotui zapret import`  the z1 `.bat` corpus into the `zapret` group
-#   this recipe (once built) → `nekotui zapret pack install`  the z2 strategies into the `Zapret` group
+#   `just zapret-ctr-setup` → `import` then `pack-install`  the z1 corpus and this z2 pack into `zapret`
+#   this recipe (once built) → `nekotui zapret pack install`  only the z2 strategies into `zapret`
 #
 # Neither writes the other's rows, neither deletes anything, and the imported z1 strategies are
 # untouched by a pack install and vice versa (§22.8): the pack reconciles by `provenance.slug` and
@@ -144,7 +144,8 @@ upstreams: sing-box xray usque
 # The tiers and the two things that cross between them (Р8: no protocol, only a directory of files
 # and a published loopback port):
 #
-#   ecosystem (here)      doctor · build · import · status        the image and the corpus
+#   ecosystem (here)      doctor · build · status                the image
+#   catalog (here)        import · pack-install · import-suppliers · pack-install-zapretgui
 #   the product           nekotui zapret exit up|down|status      which strategy, which port
 #   the container         packaging/zapret-ctr/entrypoint.sh      the rule, the resolver, nfqws
 #
@@ -243,7 +244,8 @@ zapret-ctr-build:
 #             live in the same directory there (`catalog-v1.sqlite3` and `zapret-catalog/`), so there
 #             is one directory to back up and no way for the two to be separated.
 #   dev       `target/dev-home`, the sandbox `just dev` runs in.
-#   ctr       `target/ctr-home`, the container's own sandbox — the one `zapret-ctr-exit-*` talks to.
+#   ctr       `target/ctr-home`, the container's own sandbox — selected explicitly with `home=ctr`;
+#             the exit recipes default to `package` like every other catalog recipe.
 #
 # **`package` is not a path and is not spelled as one here.** A packaged run resolves the platform's
 # application directories itself, and no `NEKOTUI_HOME` can name them, because the variable always
@@ -308,14 +310,25 @@ zapret-ctr-pack-install home="package":
 # and the asset catalog and touches no other table — so it is safe against an installation that
 # already holds servers. It prepares **both** engines, like `zapret-ctr-import`, because this is the
 # recipe a packaged run is told to use and a packaged run needs the z2 rows too. The **image** is a
-# docker image and therefore global: `just zapret-ctr-build` is what provides it, and nothing about it
-# needs to live in the app's home.
+# docker image and therefore global: `just zapret-ctr-build` provides it when it is absent, and
+# nothing about it needs to live in the app's home. When the image is already present this recipe is
+# the whole preparation; `NEKOTUI_CTR_BIN=dist/<platform>/nekotui` keeps the four steps from compiling
+# the workspace.
 zapret-ctr-import-app:
     NEKOTUI_CTR_HOME=package {{ctr}} import
     NEKOTUI_CTR_HOME=package {{ctr}} pack-install
     NEKOTUI_CTR_HOME=package {{ctr}} import-suppliers
     NEKOTUI_CTR_HOME=package {{ctr}} pack-install-zapretgui
 
+# The three preparation recipes. They are **not** aliases and must not be merged:
+#
+#   zapret-ctr-setup   the zapret half only: carrier, exit image, catalog
+#   dns-ctr-setup      the AdGuard Home half only: pinned image and seed config
+#   net-ctr-setup      both halves, zapret first — the only recipe for the whole subsystem
+#
+# The zapret and resolver halves share `scripts/zapret-ctr.*` and the same table of homes, so the
+# individual commands live in one place; this map is about which *recipe* prepares what.
+#
 # One command from a fresh checkout to a usable container exit: check the carrier, build the image,
 # convert the corpus into a home's catalog, install the vendored pack into the same catalog, then
 # report what the product makes of the result.
@@ -326,9 +339,16 @@ zapret-ctr-import-app:
 # `just dev` is the development one.
 #
 # Only the **catalog** steps have a home — `import` (Flowseal z1), `pack-install` (Flowseal z2 and
-# the curated band) and `import-suppliers` (the other suppliers' z1). The carrier check,
-# the build and the status report are about the ecosystem, and a docker image is global to the daemon
-# — so they run in the script's own default home and are not repeated per home.
+# the curated band), `import-suppliers` (the other suppliers' z1) and `pack-install-zapretgui`
+# (ZapretGUI z2). The carrier check, the build and the status report are about the ecosystem, and a
+# docker image is global to the daemon — so they run in the script's own default home and are not
+# repeated per home.
+#
+# The `build` step builds the **exit image**, not the application. A machine that already has the
+# image (and a `dist/` binary) does not need it: `zapret-ctr-import-app` runs the four catalog steps
+# without the image build, and `NEKOTUI_CTR_BIN=dist/windows-amd64/nekotui.exe` makes those steps use
+# the packaged binary instead of `cargo run`. That is the right path when `just run-package` is the
+# target and the workspace has not changed.
 #
 # The catalog steps are here, in this order, because "the strategies are in the group" means every
 # engine and every supplier, and because the order of the imports *is* the order of the catalog
@@ -373,10 +393,13 @@ zapret-ctr-setup home="package": zapret-ctr-carrier zapret-ctr-doctor
 #
 # `home` is the same one `zapret-ctr-import` and `zapret-ctr-setup` take and defaults to the same
 # `package`, so `just dns-ctr-setup` followed by `just run-package` is the packaged flow and
-# `just dns-ctr-setup dev` followed by `just dev` is the development one. Unlike the zapret recipes
-# this one accepts the `package` home — the state directory the other half needs is the one thing the
-# resolver has no use for, because the image belongs to the daemon and the seed config belongs to the
-# home.
+# `just dns-ctr-setup dev` followed by `just dev` is the development one. The `package` home works
+# here for the same reason it works for the catalog steps: the seed config belongs to a run's home,
+# while the image belongs to the daemon. The zapret commands that need a state directory
+# (`build`, `doctor`, `status`) are the ones that cannot use `package`; `dns-setup` needs none.
+#
+# This recipe prepares **only the resolver**. `net-ctr-setup` is the one that prepares both halves;
+# `zapret-ctr-setup` prepares only the zapret half.
 #
 # Needs no **carrier**, and that is a difference worth knowing: the resolver terminates its own
 # queries and answers from a published loopback port, so the L3-forwarding requirement that governs
@@ -394,7 +417,7 @@ dns-ctr-setup home="package":
 #
 # It is the two recipes composed rather than a third copy of them, and as **dependencies** with the
 # home forwarded rather than as `just …` calls in the body: that is what keeps `zapret-ctr-setup`'s
-# three steps in one place, so a change there reaches this recipe without being repeated.
+# sequence in one place, so a change there reaches this recipe without being repeated.
 #
 # What it does not do is start anything. The next commands are `just zapret-ctr-exit-up <strategy>`
 # for the raw tier and the `DNS` control in the TUI for the resolver.

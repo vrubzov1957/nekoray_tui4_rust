@@ -46,17 +46,19 @@ just upstream-check
 
 # the raw tier: a container exit (ADR-0041), so the recipes are the ecosystem's
 just zapret-ctr-doctor  # can this machine run an exit at all
-just zapret-ctr-setup   # doctor -> build the image -> import the corpus -> status
+just zapret-ctr-setup   # carrier -> doctor -> image -> four catalog layers -> status
 just zapret-ctr-status  # the carrier, the image, the exits the product runs
 ```
 
 The raw tier has ONE environment: `zapret-ctr-*` acts on the container tier (`target/nekotui-ctr`
-for the fetched Linux engines, `target/ctr-home` for the catalog), and the lifecycle of an actual
-exit belongs to the product (`nekotui zapret exit up|down|status`). The `zapret-dev-*` and
-`zapret-pkg-*` families this surface used to be split into — the developer sandbox and the staged
-bundle, each staging a **host** engine — are gone with the host-engine track they prepared
-(ADR-0044), together with `scripts/stage-zapret-engine.sh`. `test-zapret`, `zapret-check`,
-`zapret-ref-check` and `run-package` stay repository-level and unprefixed (ADR-0038).
+for the fetched Linux engines), and the lifecycle of an actual exit belongs to the product
+(`nekotui zapret exit up|down|status`). The catalog recipes take a `home`: the default is `package`
+— the platform's own application directories, which `just run-package` reads — while `dev` and
+`ctr` select `target/dev-home` and `target/ctr-home`. The `zapret-dev-*` and `zapret-pkg-*` families
+this surface used to be split into — the developer sandbox and the staged bundle, each staging a
+**host** engine — are gone with the host-engine track they prepared (ADR-0044), together with
+`scripts/stage-zapret-engine.sh`. `test-zapret`, `zapret-check`, `zapret-ref-check` and `run-package`
+stay repository-level and unprefixed (ADR-0038).
 
 `just setup` runs `just upstreams` and deliberately does not fetch an engine; it prints the hint
 instead. `xtask package` always stages both `bin/sing-box` and `bin/xray`
@@ -105,30 +107,40 @@ backend: the application prefers a compatible running daemon and otherwise owns 
 embedded mode, and the in-engine switch moves between the two. `just run-package doctor` runs the
 packaged non-interactive self-check.
 
-A staged bundle starts with an **empty catalog**: `just zapret-ctr-import` writes the container
-tier's own home (`target/ctr-home`), which a packaged run deliberately does not read, so a first
-`just run-package` reports `catalog empty` and `z` shows no strategies. `just zapret-ctr-setup` does
-**not** change that either — it prepares the container tier's sandbox, not the app's home — so the
-flow `package-macos` → `zapret-ctr-setup` → `run-package` is complete except for the strategies, and
-the empty list reads as "zapret is broken" rather than as a missing import.
-
-Filling the catalog a packaged run reads is `just zapret-ctr-import-app`, which runs the product's
-import with `NEKOTUI_HOME` **unset** so it lands in the platform's own application directories:
+A staged bundle starts with an **empty catalog**. `just zapret-ctr-setup` defaults to the `package`
+home, so it fills the platform's own application directories — the same home `just run-package`
+reads — and imports all four catalog layers (Flowseal z1, Flowseal z2, the other suppliers' z1,
+ZapretGUI z2). `just zapret-ctr-import-app` is the catalog-only spelling of exactly that import: the
+name is kept from when it ran only the z1 step, and it still defaults to `package`:
 
 ```sh
 just package                    # stage the bundle (no raw-tier engine — ADR-0031)
-just zapret-ctr-import-app      # import the corpus into the app's own home
+just zapret-ctr-import-app      # four catalog layers into the app's own home
 ```
 
 The import is additive — it writes the strategy rows, the `zapret` group and the asset catalog and
 touches no other table — so it is safe against an installation that already holds servers. The image
 needs no equivalent step, because a docker image is global to the daemon and the product probes it
-with `image inspect` rather than looking for a receipt in the app's home. For an installed release
-with no checkout, the same thing by hand is the product command with no `NEKOTUI_HOME` in the
-environment:
+with `image inspect` rather than looking for a receipt in the app's home.
+
+If the exit image is already present, `just zapret-ctr-import-app` is the whole preparation and no
+image build is needed. Point `NEKOTUI_CTR_BIN` at the staged binary to keep the catalog steps from
+compiling the workspace (use `$env:NEKOTUI_CTR_BIN = 'dist\windows-amd64\nekotui.exe'` in
+PowerShell):
+
+```sh
+NEKOTUI_CTR_BIN=dist/<platform>/nekotui just zapret-ctr-import-app
+```
+
+For an installed release with no checkout, the same four steps by hand are the product commands with
+no `NEKOTUI_HOME` in the environment, in this order:
 
 ```sh
 nekotui zapret import fixtures/zapret/bat --assets fixtures/zapret/assets --tag 1.10.3
+nekotui zapret pack install
+nekotui zapret import fixtures/zapret/corpus/winws1 --assets fixtures/zapret/assets \
+  --tag 21.1.1.7 --supplier zapretgui --supplier-prefix original_bolvan=bolvan
+nekotui zapret pack install --file packaging/zapret-pack/zapretgui-z2-v1.jsonl.deflate
 ```
 
 The bundle carries no raw-tier engine by design: `package` stages `sing-box` and `xray` only, and

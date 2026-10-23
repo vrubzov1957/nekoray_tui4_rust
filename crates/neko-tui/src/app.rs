@@ -763,7 +763,14 @@ fn run_blocking(
             traffic_dirty = false;
             last_graph_draw = Instant::now();
         }
+        // A child process attached to this console can turn on VT input at any time, and a key
+        // pressed while `poll` waits is translated by the mode in force at press time. Clear it
+        // here, not only when the TUI starts; `InputModeGuard` also restores the flag on exit.
+        let _ = guard.input_mode.keep_key_events();
         if event::poll(Duration::from_millis(25)).map_err(ioe)? {
+            // Close the small window between the poll returning (for a resize, say) and the read
+            // that follows; a key pressed in it would otherwise still arrive as a sequence.
+            let _ = guard.input_mode.keep_key_events();
             match event::read().map_err(ioe)? {
                 CEvent::Resize(_, _) => dirty = true,
                 CEvent::Key(key) => {
@@ -5749,15 +5756,29 @@ fn show_error(state: &mut UiState, err: neko_domain::PublicError) {
 
 struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<io::Stdout>>,
+    /// Clears the Windows console's VT **input** flag for the TUI's lifetime and restores it on
+    /// drop. See `neko_platform::terminal` for the failure this prevents.
+    input_mode: neko_platform::terminal::InputModeGuard,
 }
 impl TerminalGuard {
     fn enter() -> Result<Self, neko_domain::PublicError> {
         enable_raw_mode().map_err(ioe)?;
+        let input_mode = match neko_platform::terminal::InputModeGuard::enter() {
+            Ok(input_mode) => input_mode,
+            Err(error) => {
+                // Raw mode is already on; do not leave the user's terminal without line editing.
+                let _ = disable_raw_mode();
+                return Err(ioe(error));
+            }
+        };
         let mut stdout = io::stdout();
         execute!(stdout, EnterAlternateScreen).map_err(ioe)?;
         let backend = CrosstermBackend::new(stdout);
         let terminal = Terminal::new(backend).map_err(ioe)?;
-        Ok(Self { terminal })
+        Ok(Self {
+            terminal,
+            input_mode,
+        })
     }
 }
 impl Drop for TerminalGuard {

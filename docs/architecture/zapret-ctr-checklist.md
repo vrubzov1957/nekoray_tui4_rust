@@ -26,7 +26,7 @@ AUX-слота к выходу.** **Ф4 не начат и, по измерен�
 
 | тир | кто | что делает | чего не делает |
 |---|---|---|---|
-| экосистема | `scripts/zapret-ctr.sh`, `just zapret-ctr-*` | `doctor` · `build` · `import` · `status` · `shell` | не запускает ничего, что несёт трафик |
+| экосистема | `scripts/zapret-ctr.sh`, `just zapret-ctr-*` | `doctor` · `build` · `status` · `import` · `pack-install` · `import-suppliers` · `pack-install-zapretgui` · `dns-setup` · `shell` | не запускает ничего, что несёт трафик |
 | продукт | `nekotui zapret exit up\|down\|status` | какой контейнер, какая стратегия, какой порт | не собирает образ и не конвертирует корпус |
 | контейнер | `packaging/zapret-ctr/entrypoint.sh` | правило, резолвер, `nfqws` | ничего не знает о nekotui |
 
@@ -205,7 +205,11 @@ Egress при этом исправен: из ВМ `registry-1.docker.io`, `auth
 |---|---|---|
 | `doctor` | носитель, демон, **арка носителя**, маршрут носителя, **проба форвардинга**, **проба шаренья**, состояние образа → вердикт и совет | да (кроме запуска пробных контейнеров) |
 | `build` | тянет Linux-движки **под арку носителя** в `target/nekotui-ctr`, собирает образ; **переиспользует образ**, если digest'ы не изменились | идемпотентно |
-| `import [source]` | конвертирует корпус Flowseal в **свой** каталог `target/ctr-home` | идемпотентно |
+| `import [source]` | конвертирует корпус Flowseal в каталог выбранного `home` (по умолчанию `package`) | идемпотентно |
+| `pack-install` | ставит встроенный z2-пак Flowseal в тот же каталог | идемпотентно |
+| `import-suppliers` | добавляет z1-корпус остальных поставщиков **после** `pack-install` | идемпотентно |
+| `pack-install-zapretgui` | добавляет z2-пак ZapretGUI **после** его z1-корпуса | идемпотентно |
+| `dns-setup` | тянет AdGuard Home по digest и пишет seed-конфиг; ничего не запускает | идемпотентно |
 | `status` | носитель, образ с digest'ами, **выходы продукта** (по метке) | да |
 | `shell [name]` | отладка; без имени входит в первый живой выход | нет |
 
@@ -214,16 +218,20 @@ Egress при этом исправен: из ВМ `registry-1.docker.io`, `auth
 старой инструкции.
 
 **Рецепты (`zapret-ctr-*`, ADR-0038 — среда во втором сегменте):** `zapret-ctr-doctor`,
-`zapret-ctr-build`, `zapret-ctr-import`, **`zapret-ctr-setup`** (точка входа: doctor → build → import →
-status), `zapret-ctr-status`, `zapret-ctr-shell` — и три рецепта, которые **являются командами
-продукта**, а не второй реализацией: `zapret-ctr-exit-up <стратегия> [порт]`,
-`zapret-ctr-exit-down [порт]`, `zapret-ctr-exit-status`. Последние три существуют только чтобы не
-писать `NEKOTUI_HOME=target/ctr-home` вручную; все решения — в продукте.
+`zapret-ctr-build`, `zapret-ctr-import`, `zapret-ctr-import-suppliers`, `zapret-ctr-pack-install`,
+`zapretgui-z2-pack-install`, **`zapret-ctr-setup`** (точка входа **только для zapret**: carrier →
+doctor → build → четыре каталожных шага → status), `zapret-ctr-status`, `zapret-ctr-shell` — и три
+рецепта, которые **являются командами продукта**, а не второй реализацией:
+`zapret-ctr-exit-up <стратегия> [порт]`, `zapret-ctr-exit-down [порт]`,
+`zapret-ctr-exit-status`. Последние три существуют только чтобы не писать `NEKOTUI_CTR_HOME` вручную;
+все решения — в продукте. Вторая половина подсистемы — `dns-ctr-setup` (только AdGuard Home) и
+`net-ctr-setup` (**обе** половины, сначала zapret, затем DNS); ни один из них ничего не запускает.
 
-**Три среды не пересекаются ничем:** `zapret-dev-*` (песочница разработчика, движок хоста),
-`zapret-pkg-*` (собранный бандл), `zapret-ctr-*` (контейнер). Разные home (`target/dev-home`,
-платформенный каталог, `target/ctr-home`), разные кэши движков (`target/nekotui-tools`,
-`target/nekotui-ctr`), разное состояние (`target/ctr-home/data/zapret-ctr`).
+**Среды — это `home`, а не отдельные семейства рецептов.** `package` (по умолчанию) — платформенные
+каталоги приложения, которые читает `just run-package`; `dev` — `target/dev-home`; `ctr` —
+`target/ctr-home`, песочница контейнерного тира. Кэш Linux-движков один — `target/nekotui-ctr`.
+Старые семейства `zapret-dev-*`/`zapret-pkg-*` удалены вместе с host-engine track (ADR-0044); не
+ищите их в `justfile`.
 
 **Каталог состояния переехал** из `target/zapret-ctr` в `<home>/data/zapret-ctr`, чтобы совпасть с
 `AppPaths::zapret_ctr_dir()` продукта: два разных каталога — это два «машины», которые выглядят как
@@ -402,8 +410,9 @@ Runtime-free: ни движка, ни прокси-бинарников, ни л
       иначе сервис без координатора не смог бы погасить выходы
 - [x] **депрекейт помечен в коде, а не только в доках** — шапки `host`, `capabilities`, `engines`,
       `supervisor`, `capture` несут `Deprecated (ADR-0044)`, а таблица модулей помечает `exit` и
-      `carrier` как главный путь. Ничего не удалено: пины ADR-0028 резолвятся, `just zapret-dev-*`
-      работают — они просто больше не лежат на пути к запущенной стратегии
+      `carrier` как главный путь. Хост-половина продукта помечена deprecated, но не удалена; рецепты
+      `just zapret-dev-*` и `scripts/stage-zapret-engine.sh` удалены (ADR-0044, §5.6), а пины
+      ADR-0028 резолвятся для контейнерного пути
 - [ ] **привязка AUX-слота к выходу** — **главное незакрытое**. Механизм уже есть и работает: выход —
       это SOCKS-сервер на `127.0.0.1:<208x>`, и `+` в TUI делает его AUX ровно как любой другой
       сервер. Не хватает удобства: выход надо **добавить в список серверов руками**. Следующий шаг —
@@ -455,7 +464,8 @@ Runtime-free: ни движка, ни прокси-бинарников, ни л
 ```sh
 # экосистема: что может эта машина, и есть ли образ
 just zapret-ctr-doctor              # ворота: форвардит ли носитель + виден ли bind-mount
-just zapret-ctr-setup               # doctor → build → import → status
+just zapret-ctr-setup               # carrier → doctor → build → import → pack-install → import-suppliers → pack-install-zapretgui → status
+just net-ctr-setup                  # обе половины: то же + AdGuard Home (dns-ctr-setup — только DNS)
 
 # продукт: какая стратегия, на каком порту, в каком контейнере
 just zapret-ctr-exit-up general-alt9
@@ -468,18 +478,20 @@ curl -s -o /dev/null -w '%{http_code}\n' --noproxy '*'     https://www.youtube.c
 just zapret-ctr-exit-down           # уборка бесплатна: netns умирает вместе с контейнером
 ```
 
-`zapret-ctr-exit-*` — это `nekotui zapret exit …` с подставленным `NEKOTUI_HOME=target/ctr-home`.
-Тот же результат без `just`: `NEKOTUI_HOME=target/ctr-home nekotui zapret exit up general-alt9`.
+`zapret-ctr-exit-*` — это `nekotui zapret exit …` с `home`, который передаёт скрипт (по умолчанию
+`package`). Тот же результат без `just`: для `package` — `nekotui zapret exit up general-alt9` без
+`NEKOTUI_HOME`; для песочницы контейнерного тира — `NEKOTUI_HOME=target/ctr-home nekotui zapret exit
+up general-alt9` (или `just zapret-ctr-exit-up general-alt9 home=ctr`).
 
 Перед тем как интерпретировать любой `FAIL`, — `just zapret-ref-check`: он отвечает, побеждаема ли сеть
 **сейчас**, и без этого «наш FAIL» не значит ничего (вердикт §6).
 
 ### 6.1 Каталог для **приложения** (а не для CLI)
 
-`zapret-ctr-setup` готовит песочницу контейнерного тира (`target/ctr-home`), и читают её только
-`zapret-ctr-exit-*`. Ни `just dev` (его каталог — `target/dev-home`), ни `just run-package`
-(платформенные каталоги) её не читают, поэтому приложение стартует с **пустым** каталогом: `z`
-переключается, а стратегий нет. Это и есть отчёт «включаем zapret, выключаем — стратегий нет».
+`zapret-ctr-setup` по умолчанию пишет в `package` — платформенные каталоги приложения, которые
+читает `just run-package`. Поэтому flow `package-macos` → `zapret-ctr-setup` → `run-package` уже
+содержит стратегии; пустой список больше не означает «не тот home». `zapret-ctr-import-app` —
+историческое имя того же каталожного импорта (все четыре слоя, `package`) без сборки образа:
 
 ```sh
 just package-macos              # бандл
@@ -487,16 +499,22 @@ just zapret-ctr-import-app      # каталог — в собственный �
 just run-package
 ```
 
-`zapret-ctr-import-app` — это `NEKOTUI_CTR_HOME=platform sh scripts/zapret-ctr.sh import`: продукт
-запускается **без** `NEKOTUI_HOME`, чтобы он сам разрешил платформенные каталоги
-(`~/Library/Application Support/NekoTUI` на macOS). Никакое значение `NEKOTUI_HOME` не может назвать
-этот каталог: переменная всегда вставляет сегмент `data/` (`AppPaths::under`), а платформенная
-раскладка держит базу, конфиг и состояние в одном каталоге.
+`target/ctr-home` — это `home=ctr`, песочница контейнерного тира, и её читают только
+`zapret-ctr-exit-*` с `home=ctr`; `target/dev-home` — `home=dev` для `just dev`. Это не разные
+подсистемы и не разные рецепты, а три имени одного и того же каталога-дома.
+
+`zapret-ctr-import-app` — это `NEKOTUI_CTR_HOME=package` и четыре команды скрипта: `import`,
+`pack-install`, `import-suppliers`, `pack-install-zapretgui`. Продукт запускается **без**
+`NEKOTUI_HOME`, чтобы он сам разрешил платформенные каталоги (`~/Library/Application
+Support/NekoTUI` на macOS). Никакое значение `NEKOTUI_HOME` не может назвать этот каталог:
+переменная всегда вставляет сегмент `data/` (`AppPaths::under`), а платформенная раскладка держит
+базу, конфиг и состояние в одном каталоге.
 
 Импорт **аддитивен** — он пишет строки стратегий, группу `zapret` и каталог ассетов и не трогает
 прочие таблицы, — поэтому его можно запускать поверх установки, в которой уже есть серверы. Образ
 отдельного шага не требует: docker-образ глобален для демона, и продукт проверяет его через
-`image inspect`, а не по «квитанции» в каталоге приложения.
+`image inspect`, а не по «квитанции» в каталоге приложения. Если образ уже есть, `build` не нужен;
+`NEKOTUI_CTR_BIN=dist/<platform>/nekotui` избавляет и от `cargo run` на каталожных шагах.
 
 ---
 
@@ -508,7 +526,7 @@ just run-package
 | **Контейнер публиковался в 208x** — тот же диапазон, что AUX-слушатели nekotui | два разных «SOCKS на loopback» неразличимы в списке портов и в `ports::allocate` | сначала выделили отдельный диапазон (12081+), но ADR-0047 вернул выход в **общий** AUX-пул: аллокатор один, reserved-множество закрывает гонку, тест на границы пула |
 | **Имя контейнера как признак «наш»** | контейнер, названный руками, попадает в `down --all` | фильтр по метке `nekotui.zapret.exit=1`; проверено на старом контейнере |
 | `CompileTarget::host()` на macOS — это `ZapretdToml` | контейнер получает документ для Darwin-демона: движок стартует «ни с чем» | `exit_target()` + тест |
-| Оба тира качают файл с именем `sing-box` | второй fetch молча заменяет первый: `just zapret-dev-run` запускает Linux-бинарь | `NEKOTUI_TOOLS_DIR` |
+| Оба тира качают файл с именем `sing-box` | второй fetch молча заменяет первый: `just dev` и `zapret-ctr-build` используют разные движки | `NEKOTUI_TOOLS_DIR` |
 | Дефолтный Colima проксирует так же, как Docker Desktop | `FAIL` без единого намёка на причину | `doctor` §2.1 |
 | Bind-mount нерасшаренного пути даёт **пустой** каталог | «включено, а ничего не работает» | `probe_sharing` в `doctor` **и** `Carrier::confirm_visible` в продукте |
 | Каталог бандла ключуется портом, а стратегия может не иметь окна | остаётся правило **предыдущей** стратегии → очередь, которую никто не кормит | `exit::write` удаляет `rule.nft`, когда правила нет |

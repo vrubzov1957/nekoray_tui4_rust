@@ -26,9 +26,10 @@
 #
 # The three tiers, and the two things that must never cross:
 #
-#   ecosystem (here)      carrier · doctor · build · import   what this machine can do, and the image
-#   the product (nekotui) exit up · exit down · status   which strategy, which port, which container
-#   the container (image) entrypoint.sh                  the rule, the resolver, nfqws
+#   ecosystem (here)      carrier · doctor · build · status   what this machine can do, and the image
+#   catalog (here)        import · pack-install · import-suppliers · pack-install-zapretgui
+#   the product (nekotui) exit up · exit down · status        which strategy, which port, which container
+#   the container (image) entrypoint.sh                        the rule, the resolver, nfqws
 #
 # The boundary is two things, and neither is a protocol (Р8): a directory of files the host writes
 # and the container mounts read-only, and a published loopback port. Everything the two tiers must
@@ -89,14 +90,12 @@
 #             to be the one those commands read.
 #   <path>    anything else is a directory.
 #
-# Only `import`, `pack-install`, `import-suppliers`, `dns-setup` and `nekotui` use it. The other
-# commands are about the
-# *ecosystem* — the
-# carrier and the image — which has no home: a docker image is global to the daemon, so `build` writes
-# its receipt into this script's own default and nothing about the image belongs to a run. `dns-setup`
-# is the mixed case and worth naming: the **image** it fetches is global like the zapret one, but the
-# seed config it writes is a file in a run, so it takes a home for that half and leaves the other half
-# to the daemon.
+# Only `import`, `pack-install`, `import-suppliers`, `pack-install-zapretgui`, `dns-setup` and
+# `nekotui` use it. The other commands are about the *ecosystem* — the carrier and the image — which
+# has no home: a docker image is global to the daemon, so `build` writes its receipt into this script's
+# own default and nothing about the image belongs to a run. `dns-setup` is the mixed case and worth
+# naming: the **image** it fetches is global like the zapret one, but the seed config it writes is a
+# file in a run, so it takes a home for that half and leaves the other half to the daemon.
 #
 # **The catalog lives beside the database, and that is the whole answer to "where do the strategies
 # go".** The product resolves both from one place — `<data dir>/catalog-v1.sqlite3` and
@@ -108,12 +107,17 @@
 # install while importing a `.bat` must write the assets it references.
 #
 # Environment (all optional): NEKOTUI_CTR_RUNTIME, NEKOTUI_CTR_IMAGE, NEKOTUI_CTR_STATE,
-# NEKOTUI_CTR_TOOLS, NEKOTUI_CTR_HOME, NEKOTUI_CTR_TAG, NEKOTUI_CTR_RESOLVER,
+# NEKOTUI_CTR_TOOLS, NEKOTUI_CTR_HOME, NEKOTUI_CTR_BIN, NEKOTUI_CTR_TAG, NEKOTUI_CTR_RESOLVER,
 # NEKOTUI_CTR_RESOLVER_PORT, NEKOTUI_CTR_PROBE_IMAGE, NEKOTUI_CTR_PROBE_PEER.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
+
+# An already-built product binary for the catalog/DNS steps. Empty means `cargo run`, which is always
+# the source tree's own binary; the override is for a packaged flow that has a release executable and
+# no reason to rebuild the workspace just to import the committed corpus.
+product_bin=${NEKOTUI_CTR_BIN:-}
 
 # Several commands here run `cargo run -p nekotui …`, so the toolchain has to be on PATH even when
 # this script was started from a shell that predates the rustup install (Windows); see
@@ -188,12 +192,22 @@ catalog is the one thing an installed app reads out of its own home"
 # In the `package` home `NEKOTUI_HOME` is **unset** rather than set to something empty: an empty value
 # is a path, not "no home" (`AppPaths::resolve` treats it as `Some("")`), and the product would
 # resolve it instead of falling back to the platform's application directories.
+# Run the product itself — `cargo run` by default, or a prebuilt executable from `NEKOTUI_CTR_BIN`.
+run_product() {
+    if [ -n "$product_bin" ]; then
+        [ -x "$product_bin" ] || die "NEKOTUI_CTR_BIN is not executable: $product_bin"
+        "$product_bin" "$@"
+    else
+        cargo run -p nekotui --locked -q -- "$@"
+    fi
+}
+
 in_home() {
     if [ "$platform_paths" = 1 ]; then
         unset NEKOTUI_HOME
-        cargo run -p nekotui --locked -q -- "$@"
+        run_product "$@"
     else
-        NEKOTUI_HOME="$home" cargo run -p nekotui --locked -q -- "$@"
+        NEKOTUI_HOME="$home" run_product "$@"
     fi
 }
 
@@ -1333,12 +1347,12 @@ cmd_import() {
 # A caller may still pass a directory explicitly. In that mode the directory name is the supplier,
 # preserving the original one-directory-per-supplier contract for external corpora.
 cmd_import_suppliers() {
-    root=${1:-fixtures/zapret/profile}
+    source_root=${1:-fixtures/zapret/profile}
     tag=${NEKOTUI_CTR_PROFILE_TAG:-21.1.1.7}
     describe_home
     say "database $(product_path db)"
     say "catalog  $(product_path zapret-catalog)"
-    if [ "$root" = "fixtures/zapret/profile" ] && [ -d fixtures/zapret/corpus/winws1 ]; then
+    if [ "$source_root" = "fixtures/zapret/profile" ] && [ -d fixtures/zapret/corpus/winws1 ]; then
         corpus=fixtures/zapret/corpus/winws1
         say ""
         say "the complete ZapretGUI z1 corpus (149 nfqws profiles, tag $tag)"
@@ -1349,7 +1363,7 @@ cmd_import_suppliers() {
             say "some corpus files were rejected (see the reasons above)"
         fi
     else
-        for dir in "$root"/*/; do
+        for dir in "$source_root"/*/; do
             dir=${dir%/}
             [ -d "$dir" ] || continue
             supplier=$(basename "$dir")

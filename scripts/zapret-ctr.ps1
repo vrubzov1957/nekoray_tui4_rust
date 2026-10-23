@@ -1,27 +1,36 @@
 ﻿<#
 .SYNOPSIS
     Bring up the zapret **container exit** ecosystem on Windows: doctor, repair, build, import,
-    pack-install, dns-setup, status.
+    pack-install, import-suppliers, pack-install-zapretgui, dns-setup, status.
 
 .DESCRIPTION
     The Windows half of `scripts/zapret-ctr.sh`, and it exists because the container runtime is not the
     same machine on the two platforms. On macOS the daemon is a Colima or Lima VM that this repository's
     scripts can `ssh` into and inspect; on Windows it is Docker Desktop's own VM, or a `dockerd` inside a
-    WSL2 distribution, and neither is reachable the way a Lima VM is. So this file does the same five
-    things in the platform's own terms rather than pretending one script can drive both.
+    WSL2 distribution, and neither is reachable the way a Lima VM is. So this file does the same work in
+    the platform's own terms rather than pretending one script can drive both.
 
-    The commands are the POSIX script's, one for one: doctor, repair, build, import, pack-install,
-    dns-setup, status, shell, nekotui (and help). The four that touch a **home** are `import`,
-    `pack-install`, `dns-setup` and `nekotui`: `import` writes a home's z1 catalog, `pack-install`
-    installs the vendored z2 pack into the same catalog, `dns-setup` writes the resolver's seed config,
-    and `nekotui` runs the product in it. All four read `NEKOTUI_CTR_HOME` exactly as the POSIX script
-    does — `package`, `dev`, `ctr` or a directory — because a home named in one script and spelled in
-    the other is how a catalog ends up where nothing reads it.
+    The commands are the POSIX script's, one for one: carrier, doctor, repair, build, import,
+    pack-install, import-suppliers, pack-install-zapretgui, dns-setup, status, shell, nekotui (and
+    help). The six that touch a **home** are `import`, `pack-install`, `import-suppliers`,
+    `pack-install-zapretgui`, `dns-setup` and `nekotui`: the four catalog commands write the same
+    home's rows (Flowseal z1 → Flowseal z2 → other suppliers' z1 → ZapretGUI z2, ADR-0090),
+    `dns-setup` writes the resolver's seed config, and `nekotui` runs the product in it. All six read
+    `NEKOTUI_CTR_HOME` exactly as the POSIX script does — `package`, `dev`, `ctr` or a directory —
+    because a home named in one script and spelled in the other is how a catalog ends up where
+    nothing reads it.
 
-    `dns-setup` is the second ecosystem, and the one command here that needs **no carrier**: the DNS
-    resolver terminates its own queries and answers from a published loopback port, so the L3
-    requirement that governs every zapret command does not apply to it. It prepares and activates
-    nothing — `just net-ctr-setup` is the recipe that prepares both.
+    `dns-setup` is the second ecosystem, and the one command here that needs **no L3 carrier**: the
+    DNS resolver terminates its own queries and answers from a published loopback port, so the L3
+    forwarding requirement that governs every zapret command does not apply to it. It still needs an
+    answering container runtime, just not the WSL2 dockerd `carrier` starts. It prepares and activates
+    nothing — `just net-ctr-setup` is the recipe that prepares both halves, this script only carries
+    out the individual steps.
+
+    Set `NEKOTUI_CTR_BIN` to a prebuilt `nekotui` executable to run the catalog and resolver steps
+    without `cargo run`: `NEKOTUI_CTR_BIN=dist/windows-amd64/nekotui.exe` is the packaged binary, so
+    preparing a home does not rebuild the workspace. Relative paths are resolved from the repository
+    root, like every other path in this script.
 
     What it deliberately shares with the POSIX script: the image name, the state directory, the build
     context layout, the labels the product reads back, and every `NEKOTUI_CTR_*` variable. The two must
@@ -35,9 +44,9 @@
     `doctor` measures it rather than assuming it, exactly as the POSIX script does.
 
 .PARAMETER Command
-    One of: carrier, doctor, repair, build, import, pack-install, dns-setup, status, shell, nekotui,
-    help. Defaults to `doctor`. `carrier` starts the native WSL2 `dockerd` every other command then
-    talks to.
+    One of: carrier, doctor, repair, build, import, pack-install, import-suppliers,
+    pack-install-zapretgui, dns-setup, status, shell, nekotui, help. Defaults to `doctor`. `carrier`
+    starts the native WSL2 `dockerd` the zapret commands then talk to.
 
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/zapret-ctr.ps1 doctor
@@ -60,6 +69,10 @@ Set-Location $Root
 . (Join-Path $PSScriptRoot 'lib\toolchain.ps1')
 
 $RuntimeName = if ($env:NEKOTUI_CTR_RUNTIME) { $env:NEKOTUI_CTR_RUNTIME } else { '' }
+# An already-built product binary for the catalog/DNS steps. `cargo run` is the default because it is
+# always the source tree's own binary; this override exists for the packaged flow, where rebuilding the
+# workspace just to import the committed corpus is pure waste. Empty means "cargo run".
+$ProductBin = if ($env:NEKOTUI_CTR_BIN) { $env:NEKOTUI_CTR_BIN } else { '' }
 $Image = if ($env:NEKOTUI_CTR_IMAGE) { $env:NEKOTUI_CTR_IMAGE } else { 'nekotui-zapret-exit:latest' }
 $Tools = if ($env:NEKOTUI_CTR_TOOLS) { $env:NEKOTUI_CTR_TOOLS } else { 'target/nekotui-ctr' }
 $ProbeImage = if ($env:NEKOTUI_CTR_PROBE_IMAGE) { $env:NEKOTUI_CTR_PROBE_IMAGE } else { 'alpine:3.20' }
@@ -165,11 +178,21 @@ function Write-Home {
 # In the `package` home `NEKOTUI_HOME` is removed rather than set to something empty: an empty value
 # is a path, not "no home", and the previous value is restored afterwards because this script is one
 # process where the POSIX script forks one per command.
+#
+# `NEKOTUI_CTR_BIN` replaces `cargo run -p nekotui` with a prebuilt executable. It is opt-in: the
+# default stays the source tree, so a script run after a code change cannot silently use yesterday's
+# binary. The packaged recipes set it when they have a release binary and no reason to compile.
 function Invoke-Product {
     param(
         [Parameter(Mandatory = $true, Position = 0)][string[]]$Arguments,
         [switch]$Capture
     )
+    $product = ''
+    if ($ProductBin) {
+        $product = $ProductBin
+        if (-not [System.IO.Path]::IsPathRooted($product)) { $product = Join-Path $Root $product }
+        if (-not (Test-Path $product -PathType Leaf)) { Die "NEKOTUI_CTR_BIN does not name a file: $product" }
+    }
     $previousHome = $env:NEKOTUI_HOME
     $previousDistro = $env:NEKOTUI_CTR_WSL_DISTRO
     $previousHost = $env:NEKOTUI_CTR_WSL_DOCKER_HOST
@@ -192,7 +215,13 @@ function Invoke-Product {
             Remove-Item Env:NEKOTUI_CTR_WSL_DISTRO -ErrorAction SilentlyContinue
             Remove-Item Env:NEKOTUI_CTR_WSL_DOCKER_HOST -ErrorAction SilentlyContinue
         }
-        if ($Capture) {
+        if ($product) {
+            if ($Capture) {
+                $lines = & $product @Arguments
+            } else {
+                Invoke-Native { & $product @Arguments }
+            }
+        } elseif ($Capture) {
             $lines = & cargo run -p nekotui --locked -q -- @Arguments
         } else {
             Invoke-Native { & cargo run -p nekotui --locked -q -- @Arguments }
@@ -270,6 +299,51 @@ no container runtime found. On Windows the candidate is a dockerd **inside a WSL
 Docker Desktop: Docker Desktop terminates the container's TCP in userspace, so an exit started under it
 cannot desynchronise anything. See 'docs/architecture/zapret-container-carrier-verdict.md' §3.
 "@
+}
+
+# Choose a runtime for the **resolver**, which does not need the L3 carrier.
+#
+# The difference from `Resolve-Carrier` is the fallback: a native WSL2 daemon is still preferred when
+# it is already answering (so `net-ctr-setup` and a later `dns start` use the same daemon as zapret),
+# but a distribution whose `dockerd` is not running must not make `dns-ctr-setup` fail. In that case
+# the product is left on the default `docker`/`podman` CLI — Docker Desktop is sufficient for a
+# resolver, which terminates its own queries on a published loopback port. `Resolve-Carrier` would
+# instead select the not-yet-started custom socket, which only `carrier` can bring up.
+function Resolve-DnsCarrier {
+    if ($RuntimeName) {
+        if (-not (Get-Command $RuntimeName -ErrorAction SilentlyContinue)) { Die "$RuntimeName is not on PATH" }
+        $script:RuntimeCli = $RuntimeName
+        $script:WslDistro = ''
+        $script:WslDockerHost = ''
+        return $RuntimeName
+    }
+    $distro = Get-WslDaemon
+    if ($distro) {
+        $custom = 'unix:///run/nekotui-docker/docker.sock'
+        if (Test-WslDocker -Distro $distro -Socket $custom) {
+            $script:RuntimeCli = 'docker'
+            $script:WslDistro = $distro
+            $script:WslDockerHost = $custom
+            return "docker (inside WSL2 $distro)"
+        }
+        if (Test-WslDocker -Distro $distro -Socket '') {
+            $script:RuntimeCli = 'docker'
+            $script:WslDistro = $distro
+            $script:WslDockerHost = ''
+            return "docker (inside WSL2 $distro)"
+        }
+        # No native daemon is running. Do not force a socket that `carrier` was never asked to start;
+        # fall through to the host's default CLI, which is Docker Desktop on Windows.
+    }
+    foreach ($candidate in @('docker', 'podman')) {
+        if (Get-Command $candidate -ErrorAction SilentlyContinue) {
+            $script:RuntimeCli = $candidate
+            $script:WslDistro = ''
+            $script:WslDockerHost = ''
+            return $candidate
+        }
+    }
+    Die 'no container runtime found: install docker or podman'
 }
 
 # Does a `dockerd` inside `Distro` answer at `Host` (`''` = the distribution's default socket)?
@@ -1128,7 +1202,7 @@ function Test-EngineBanner {
     param([string]$ImageName)
     $banner = (& Invoke-Runtime -Arguments @('run', '--rm', '--entrypoint', '/opt/zapret2/nfqws2', $ImageName, '--version') 2>&1) -join ' '
     if ($banner -notmatch 'lua_compat_ver\s') {
-        Warn 'the image's zapret2 engine printed no banner'
+        Warn "the image's zapret2 engine printed no banner"
         Say "         it said: $(if ($banner) { $banner } else { '<nothing>' })"
         return $false
     }
@@ -1293,6 +1367,72 @@ function Invoke-PackInstall {
     Invoke-Product -Arguments @('zapret', 'pack', 'install')
 }
 
+# Convert the **other suppliers'** z1 corpus into the home `NEKOTUI_CTR_HOME` names — the same
+# `cmd_import_suppliers` the POSIX script runs, and the third step of the catalog pipeline.
+#
+# It must run *after* `pack-install`, not before: `zapret_insert` orders rows by
+# `MAX(sort_order)+10`, so the sequence of calls is the catalog's order, and the requested order is
+# Flowseal z1 -> Flowseal z2 -> other suppliers' z1 -> ZapretGUI z2 (ADR-0090). Folding this into
+# `import` would put another supplier ahead of Flowseal's z2.
+#
+# The default source is the complete raw `fixtures/zapret/corpus/winws1/` (149 profiles), imported in
+# one batch with `original_bolvan*` labelled `bolvan` and the rest `zapretgui`. An explicit directory
+# keeps the one-directory-per-supplier contract. A rejected source file is reported, not fatal: the
+# batch exit is non-zero when any file failed, and the other files still belong in the catalog.
+function Invoke-ImportSuppliers {
+    $sourceRoot = if ($Rest.Count -gt 0) { $Rest[0] } else { 'fixtures/zapret/profile' }
+    $tag = if ($env:NEKOTUI_CTR_PROFILE_TAG) { $env:NEKOTUI_CTR_PROFILE_TAG } else { '21.1.1.7' }
+    Write-Home
+    Say "database $(Get-ProductPath db)"
+    Say "catalog  $(Get-ProductPath zapret-catalog)"
+    if ($sourceRoot -eq 'fixtures/zapret/profile' -and (Test-Path 'fixtures/zapret/corpus/winws1' -PathType Container)) {
+        Say ''
+        Say "the complete ZapretGUI z1 corpus (149 nfqws profiles, tag $tag)"
+        Invoke-Product -Arguments @(
+            'zapret', 'import', 'fixtures/zapret/corpus/winws1',
+            '--assets', 'fixtures/zapret/assets',
+            '--tag', $tag,
+            '--supplier', 'zapretgui',
+            '--supplier-prefix', 'original_bolvan=bolvan'
+        )
+        if ($LASTEXITCODE -ne 0) { Say 'some corpus files were rejected (see the reasons above)' }
+    } else {
+        foreach ($dir in @(Get-ChildItem -Path $sourceRoot -Directory -ErrorAction SilentlyContinue)) {
+            Say ''
+            Say "the $($dir.Name) corpus (nfqws profiles, tag $tag)"
+            Invoke-Product -Arguments @(
+                'zapret', 'import', $dir.FullName,
+                '--assets', 'fixtures/zapret/assets',
+                '--tag', $tag,
+                '--supplier', $dir.Name
+            )
+            if ($LASTEXITCODE -ne 0) { Say "rejected supplier directory $($dir.FullName)" }
+        }
+    }
+    Say ''
+    Invoke-Product -Arguments @('zapret', 'list')
+}
+
+# Install ZapretGUI's accepted z2 pack — the last catalog step, after its z1 corpus.
+#
+# This is a separate pack because its source is the installer archive pinned by
+# `upstream/zapretgui-z2.toml`, not the Flowseal git source in the embedded pack. The file is built by
+# `just zapretgui-z2-pack-build`; the path is overridable for a staged release.
+function Invoke-PackInstallZapretgui {
+    $pack = if ($env:NEKOTUI_ZAPRETGUI_Z2_PACK) {
+        $env:NEKOTUI_ZAPRETGUI_Z2_PACK
+    } else {
+        'packaging/zapret-pack/zapretgui-z2-v1.jsonl.deflate'
+    }
+    if (-not (Test-Path $pack -PathType Leaf)) {
+        Die "ZapretGUI z2 pack is missing: $pack (run 'just zapretgui-z2-pack-build')"
+    }
+    Write-Home
+    Say "database $(Get-ProductPath db)"
+    Say ''
+    Invoke-Product -Arguments @('zapret', 'pack', 'install', '--file', $pack)
+}
+
 # A shell inside a running exit, for debugging. Not part of the normal flow: the exit has no agent and
 # no protocol, so there is nothing to talk to in there — only a rule, a resolver and a process.
 function Invoke-Shell {
@@ -1389,16 +1529,16 @@ function Invoke-Status {
 # it and write a receipt; this one stages nothing — the image belongs to the daemon and the seed config
 # belongs to the home — so the `package` home, the one the recipes pass, is exactly right here.
 #
-# Best-effort after the carrier resolves: a runtime that is present but not running is the ordinary
+# Best-effort after the runtime resolves: a runtime that is present but not running is the ordinary
 # state of a fresh install, and it must not turn "prepare both" into a failure. The zapret engine the
 # other half installed is unaffected and the resolver is a bonus, so a failed preparation is a
 # `Warn` and this command returns success, with the retry spelled out.
 #
-# Windows-specific, and the reason `Resolve-Carrier` is called even though the resolver needs no L3
-# forwarding: on this platform there can be **two** daemons — Docker Desktop on PATH and a native
-# `dockerd` inside a WSL2 distribution — and the image must be pulled into the one the product will
-# later use. `Resolve-Carrier` is what makes that choice, and `Invoke-Product` exports it, so skipping
-# it would fetch the resolver into a daemon the TUI never asks.
+# Windows-specific, and the reason `Resolve-DnsCarrier` is called even though the resolver needs no
+# L3 forwarding: on this platform there can be **two** daemons — Docker Desktop on PATH and a native
+# `dockerd` inside a WSL2 distribution — and the image should be pulled into the one the product will
+# later use. The helper prefers an **already answering** native daemon and falls back to the default
+# CLI when it is not running, instead of forcing a socket that only `carrier` can start.
 #
 # The exit code, which is the one thing here that is not the POSIX script's shape: the dispatcher reads
 # `$LASTEXITCODE`, and the product's own failure code is still sitting in it after the warn path — so
@@ -1406,7 +1546,10 @@ function Invoke-Status {
 # because an assignment inside a function would otherwise create a local that the dispatcher never
 # sees, and the command would report the product's failure as its own.
 function Invoke-DnsSetup {
-    Resolve-Carrier | Out-Null
+    # The resolver needs an answering runtime, not the L3 carrier. Prefer the already-running native
+    # daemon (so both halves use one daemon), but fall back to the default CLI instead of a WSL socket
+    # that only `carrier` can start — `dns-ctr-setup` alone must not require `carrier`.
+    Resolve-DnsCarrier | Out-Null
     Write-Home
     Say ''
     Say "Preparing the DNS resolver's ecosystem: the pinned image is fetched by digest and the seed"
@@ -1437,11 +1580,15 @@ switch ($Command.ToLowerInvariant()) {
     'carrier' { $exit = Invoke-Carrier }
     'doctor' { $exit = Invoke-Doctor }
     'repair' { $exit = Invoke-Repair }
-    'build' { Invoke-Build }
+    'build' { $exit = Invoke-Build }
     'import' { Invoke-Import; $exit = $LASTEXITCODE }
     # The z2 half of the catalog: the vendored pack the binary carries, composed by the recipes with
     # `import` so that a prepared home holds both engines' strategies rather than only the z1 corpus.
     'pack-install' { Invoke-PackInstall; $exit = $LASTEXITCODE }
+    # The other suppliers' z1 corpus, then the separate ZapretGUI z2 pack. Both run *after* the two
+    # Flowseal layers because the order of these calls is the catalog's order (ADR-0090).
+    'import-suppliers' { Invoke-ImportSuppliers; $exit = $LASTEXITCODE }
+    'pack-install-zapretgui' { Invoke-PackInstallZapretgui; $exit = $LASTEXITCODE }
     # The second ecosystem, prepared and not activated — the same contract as the zapret half, and the
     # other half of `just net-ctr-setup`. `$LASTEXITCODE` rather than a return value because the
     # function lets the product's output through, exactly as `import` and `nekotui` do.
@@ -1453,6 +1600,6 @@ switch ($Command.ToLowerInvariant()) {
     { $_ -in @('export', 'up', 'down') } {
         Die "'$Command' is not this script's business any more: the product owns the exits. Run 'nekotui zapret exit up <strategy>' (or 'exit down --all')"
     }
-    default { Die "unknown command '$Command' (try: carrier, doctor, repair, build, import, pack-install, dns-setup, status, shell, nekotui)" }
+    default { Die "unknown command '$Command' (try: carrier, doctor, repair, build, import, pack-install, import-suppliers, pack-install-zapretgui, dns-setup, status, shell, nekotui)" }
 }
 exit $exit

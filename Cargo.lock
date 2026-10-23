@@ -1784,6 +1784,7 @@ name = "neko-platform"
 version = "0.1.2"
 dependencies = [
  "clipboard-win",
+ "crossterm_winapi",
  "directories",
  "elevated-command",
  "hex",

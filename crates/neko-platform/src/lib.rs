@@ -15,6 +15,7 @@ pub mod process;
 pub mod service;
 pub mod system_dns;
 pub mod system_proxy;
+pub mod terminal;
 pub mod transfer;
 pub mod tun_bypass;
 pub mod tun_helper_ipc;
