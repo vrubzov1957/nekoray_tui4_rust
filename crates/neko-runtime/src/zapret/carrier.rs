@@ -1034,11 +1034,17 @@ impl Carrier {
             .is_ok()
     }
 
-    /// Whether the daemon answers — or can be made to answer by starting the carrier.
+    /// The carrier to use, having brought it up — or `None` when it cannot be made to answer.
+    ///
+    /// The **returned carrier is the one that answered**, not necessarily `self`: on Windows the
+    /// daemon that has to serve an exit is a native `dockerd` inside WSL2, and a machine whose daemon
+    /// is merely stopped is detected as the `docker` on `PATH` (Docker Desktop). Starting the native
+    /// one therefore *switches* the carrier, and returning `bool` would leave the caller asking a
+    /// Desktop that does not hold the image whether the image is built (`ADR-0165`).
     ///
     /// [`Self::daemon_answers`] first, because that is the ordinary case and it must cost exactly one
-    /// `docker info`. Only when that fails, and only on macOS, is the carrier's VM examined and, if
-    /// the machine can be made to serve, started.
+    /// `docker info`. Only when that fails is the carrier's machine examined and, if it can be made to
+    /// serve, started.
     ///
     /// # What this is the twin of
     ///
@@ -1063,21 +1069,36 @@ impl Carrier {
     /// "no" as a daemon that never answered. The refusal is built by the caller, from the same status
     /// a plain probe would have produced, so a recovery that fails changes nothing a user sees.
     #[must_use]
-    pub async fn ensure_daemon(&self) -> bool {
+    pub async fn ensure_daemon(&self) -> Option<Self> {
         if self.daemon_answers().await {
-            return true;
+            return Some(self.clone());
+        }
+        // Windows: the carrier that forwards at L3 is a native `dockerd` inside WSL2, and the ecosystem
+        // tier prepared one at a socket of its own. It is *not* running after a reboot or a
+        // `wsl --shutdown`, and the user is not expected to run anything outside the product — so this
+        // is where it is started (`ADR-0165`). It is tried even when `self` is the Desktop CLI: that is
+        // exactly the machine that needs the switch.
+        #[cfg(windows)]
+        if let Some(wsl) = ensure_wsl_daemon().await {
+            return Some(Self {
+                cli: "docker".to_owned(),
+                program: "wsl".to_owned(),
+                image: self.image.clone(),
+                context: None,
+                wsl: Some(wsl),
+            });
         }
         if !cfg!(target_os = "macos") {
-            return false;
+            return None;
         }
         let Some(colima) = find_program(COLIMA_PROGRAM) else {
-            return false;
+            return None;
         };
         let Some(limactl) = find_program(LIMACTL_PROGRAM) else {
-            return false;
+            return None;
         };
         let Some(lima_home) = lima_home_dir() else {
-            return false;
+            return None;
         };
 
         // `<name> <status>`, first line. Read from local state, but bounded all the same: this is one
@@ -1091,11 +1112,11 @@ impl Carrier {
         )
         .await
         else {
-            return false;
+            return None;
         };
         let listed = String::from_utf8_lossy(&listed.stdout);
         let Some((instance, status)) = parse_lima_instance(&listed) else {
-            return false;
+            return None;
         };
 
         // The third condition: the guest answers. Against a dead VM the SSH handshake rides the live
@@ -1111,7 +1132,7 @@ impl Carrier {
 
         let plan = recovery_plan(Some(&instance), &status, guest_answers);
         let (CarrierRecovery::Start | CarrierRecovery::Restart) = plan else {
-            return false;
+            return None;
         };
         tracing::info!(
             target: "runtime",
@@ -1138,9 +1159,9 @@ impl Carrier {
             .await
             .is_some_and(|output| output.status.success());
         if !started {
-            return false;
+            return None;
         }
-        self.daemon_answers().await
+        self.daemon_answers().await.then(|| self.clone())
     }
 
     /// Whether the exit image is present locally.
@@ -1785,26 +1806,15 @@ async fn detect_wsl() -> Option<WslCarrier> {
             docker_host: non_empty("NEKOTUI_CTR_WSL_DOCKER_HOST"),
         });
     }
-    let mut command = Command::new("wsl");
-    command.args(["-l", "--running", "-q"]);
-    // `wsl.exe` is a console application and the daemon may be the windowless service binary, so
-    // every discovery probe would otherwise flash a window on the user's desktop (ADR-0162).
-    #[cfg(windows)]
-    command.creation_flags(neko_platform::process::console_hiding_flags());
-    let output = command.output().await.ok()?;
-    for distro in decode_wsl_names(&output.stdout) {
-        if distro.starts_with("docker-desktop") {
-            continue;
-        }
+    for distro in running_wsl_distros().await {
         // The socket `zapret-ctr-carrier` starts first, because Docker Desktop's WSL integration
         // replaces a distribution's own `/var/run/docker.sock` with its own: asking there succeeds and
         // reports `Docker Desktop (containerized)`, which is not a carrier. Only a daemon that names
         // the distribution is accepted, and only after the native socket has been tried.
-        let custom = "unix:///run/nekotui-docker/docker.sock";
-        if wsl_docker_answers(&distro, Some(custom)).await {
+        if wsl_docker_answers(&distro, Some(NATIVE_DOCKERD_SOCKET)).await {
             return Some(WslCarrier {
                 distro,
-                docker_host: Some(custom.to_owned()),
+                docker_host: Some(NATIVE_DOCKERD_SOCKET.to_owned()),
             });
         }
         if wsl_docker_answers(&distro, None).await {
@@ -1849,6 +1859,123 @@ async fn wsl_docker_answers(distro: &str, host: Option<&str>) -> bool {
         }
         _ => false,
     }
+}
+
+/// The socket the ecosystem tier's native `dockerd` answers on, inside the WSL2 distribution.
+///
+/// A path of its own rather than the distribution's default, because Docker Desktop's WSL integration
+/// owns `/var/run/docker.sock` and a `docker.service` may own it too: one path, one writer
+/// (`scripts/zapret-ctr.ps1`, `ADR-0150`).
+#[cfg(windows)]
+const NATIVE_DOCKERD_SOCKET: &str = "unix:///run/nekotui-docker/docker.sock";
+
+/// The `sh` script that starts that daemon, or reports that it is already there.
+///
+/// Started **detached** (`setsid nohup … &`), because the caller is one `wsl.exe` invocation: a
+/// `dockerd` in its process group would die with the console that started it. The host is written on
+/// the command line and nothing else decides it — a daemon that silently binds the distribution's
+/// default socket would displace Docker Desktop's integration and, measured, take the whole WSL
+/// integration down with it.
+#[cfg(windows)]
+fn dockerd_bootstrap_script() -> String {
+    let socket_path = NATIVE_DOCKERD_SOCKET.trim_start_matches("unix://");
+    format!(
+        "sock={socket_path}\n\
+         mkdir -p /run/nekotui-docker /var/lib/nekotui-docker\n\
+         if [ -S \"$sock\" ] && docker -H \"unix://$sock\" info >/dev/null 2>&1; then exit 0; fi\n\
+         rm -f \"$sock\"\n\
+         setsid nohup dockerd --host \"unix://$sock\" \\\n\
+         --data-root /var/lib/nekotui-docker --exec-root /run/nekotui-docker/exec \\\n\
+         --pidfile /run/nekotui-docker/docker.pid \\\n\
+         --bip 172.31.240.1/24 --iptables=true --ip-forward=true \\\n\
+         > /var/log/nekotui-dockerd.log 2>&1 < /dev/null &\n"
+    )
+}
+
+/// Bring the native `dockerd` up inside a running WSL2 distribution, and return the carrier that owns it.
+///
+/// Bounded at every step, and only ever reached from a path the user asked for (starting an exit or
+/// arming the tier) — never from a read, and never from detection (`ADR-0150`, `ADR-0165`). The wait is
+/// polled rather than slept on, because a `dockerd` that has to create its bridge is ready in anywhere
+/// from one second to half a minute.
+#[cfg(windows)]
+async fn ensure_wsl_daemon() -> Option<WslCarrier> {
+    let mut distros = Vec::new();
+    if let Some(named) = std::env::var("NEKOTUI_CTR_WSL_DISTRO")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    {
+        distros.push(named);
+    }
+    for distro in running_wsl_distros().await {
+        if !distros.contains(&distro) {
+            distros.push(distro);
+        }
+    }
+    for distro in distros {
+        if wsl_docker_answers(&distro, Some(NATIVE_DOCKERD_SOCKET)).await {
+            return Some(WslCarrier {
+                distro,
+                docker_host: Some(NATIVE_DOCKERD_SOCKET.to_owned()),
+            });
+        }
+        // The answer is deliberately not required: a bootstrap that reports failure while the daemon
+        // comes up a moment later is a false negative, and the poll below is the real question.
+        let _ = run_program(
+            std::path::Path::new("wsl"),
+            &[
+                "-d",
+                &distro,
+                "-u",
+                "root",
+                "--",
+                "sh",
+                "-c",
+                &dockerd_bootstrap_script(),
+            ],
+            None,
+            CARRIER_START_TIMEOUT,
+        )
+        .await;
+        for _ in 0..DAEMON_START_POLLS {
+            if wsl_docker_answers(&distro, Some(NATIVE_DOCKERD_SOCKET)).await {
+                tracing::info!(target: "runtime", distro = %distro, "the native WSL dockerd is up");
+                return Some(WslCarrier {
+                    distro,
+                    docker_host: Some(NATIVE_DOCKERD_SOCKET.to_owned()),
+                });
+            }
+            tokio::time::sleep(DAEMON_START_INTERVAL).await;
+        }
+    }
+    None
+}
+
+/// How many seconds the native daemon is given to answer after its bootstrap returned.
+#[cfg(windows)]
+const DAEMON_START_POLLS: u32 = 30;
+
+/// How long between those polls.
+#[cfg(windows)]
+const DAEMON_START_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The **running** WSL2 distributions, in the order `wsl` lists them, without Docker Desktop's own.
+///
+/// One reader of `wsl -l --running -q`, shared by detection and by [`ensure_wsl_daemon`]: two copies
+/// would be two chances to disagree about which distribution the exits live in.
+#[cfg(windows)]
+async fn running_wsl_distros() -> Vec<String> {
+    let mut command = Command::new("wsl");
+    command.args(["-l", "--running", "-q"]);
+    command.creation_flags(neko_platform::process::console_hiding_flags());
+    let Ok(output) = command.output().await else {
+        return Vec::new();
+    };
+    decode_wsl_names(&output.stdout)
+        .into_iter()
+        .filter(|name| !name.starts_with("docker-desktop"))
+        .collect()
 }
 
 /// The distribution names in `wsl -l -q` output.
@@ -1938,6 +2065,40 @@ impl Carrier {
 mod tests {
     use super::*;
     use crate::zapret::exit;
+
+    /// `ADR-0165`: the daemon the product starts on Windows is the native one, at its own socket, and
+    /// nothing in the script can move it onto the distribution's default.
+    ///
+    /// That is not a style point. Measured on the maintainer's machine, a `dockerd` whose `--host` did
+    /// not survive became the owner of `/var/run/docker.sock` and took Docker Desktop's WSL integration
+    /// down with it; the product's promise is that starting an exit cannot disturb a runtime it did not
+    /// mean to touch.
+    #[cfg(windows)]
+    #[test]
+    fn the_native_dockerd_bootstrap_names_the_products_socket_and_detaches() {
+        let script = dockerd_bootstrap_script();
+        assert!(
+            script.contains("sock=/run/nekotui-docker/docker.sock"),
+            "the script must pin the socket path: {script}"
+        );
+        assert!(
+            !script.contains("/var/run/docker.sock"),
+            "the distribution's default socket belongs to Docker Desktop: {script}"
+        );
+        assert!(
+            script.contains("setsid nohup dockerd --host \"unix://$sock\""),
+            "the daemon has to outlive the one `wsl.exe` invocation that starts it: {script}"
+        );
+        assert!(
+            script.contains("--data-root /var/lib/nekotui-docker")
+                && script.contains("--bip 172.31.240.1/24"),
+            "the data root and the bridge subnet are the ecosystem tier's, not a second set: {script}"
+        );
+        assert_eq!(
+            NATIVE_DOCKERD_SOCKET,
+            "unix:///run/nekotui-docker/docker.sock"
+        );
+    }
 
     /// Why a container stopped is in the engine's **error** stream, and the entrypoint's own lines
     /// have to be filtered out of it to reach it.

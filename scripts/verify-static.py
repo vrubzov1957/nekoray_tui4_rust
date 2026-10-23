@@ -542,9 +542,14 @@ def check_architecture_constants() -> None:
             '"default_domain_resolver"' in compiler and 'value["domain_resolver"]' in compiler,
         ),
         (
+            # The remote resolver has one definition (`remote_doh`) and the primary's copy is the one
+            # that rides the proxy outbound. Iteration 62 moved the block out of `compile_dns` and into
+            # that helper so an AUX bridge can render the same server with its own detour — the
+            # invariant follows the value instead of the literal it used to sit beside.
             "primary DNS remote resolver detours through proxy",
-            '"type":"https"' in compiler.replace(" ", "")
-            and '"detour":"proxy"' in compiler.replace(" ", ""),
+            "fn remote_doh(" in compiler
+            and '"type":"https"' in compiler.replace(" ", "")
+            and 'remote_doh(REMOTE_DNS_TAG,"proxy")' in compiler.replace(" ", ""),
         ),
         (
             "server tester captures bounded sing-box diagnostics",

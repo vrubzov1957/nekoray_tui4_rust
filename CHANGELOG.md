@@ -1,5 +1,42 @@
 # Changelog
 
+## Unreleased — iteration 62
+
+### A SOCKS5 client of a WARP node resolves the name inside the tunnel (`ADR-0164`)
+
+- **The report: on Windows, YouTube did not open through the product's SOCKS5 ports** — neither the
+  WARP group's tunnel (`127.0.0.1:2080`) nor a zapret exit — while TUN mode and `2ip.ru` worked. The
+  tunnel itself was fine: the same request by **address** returned 200. The name was the problem, and
+  it was resolved on the wrong side of the tunnel.
+- **Root cause.** A WARP node is a SOCKS dial to its own Xray sidecar (`ADR-0117`), and Xray's
+  `wireguard` outbound resolves a destination **name** with the core DNS client, which is the system
+  resolver when the sidecar config declares no `dns` block. This network answers `www.youtube.com`
+  with NXDOMAIN, so the request failed as if the site did not exist — a `dns` block could not fix it
+  without leaking the query outside the tunnel (Xray's DNS transports dial through
+  `internet.DialSystem`).
+- **Fix.** When a node's entry is a bridge to a sidecar this process owns, the generated config now
+  resolves the destination first, through the DoH server it already had: a non-terminating
+  `{"action":"resolve","server":"remote"}` rule scoped to that listener. An AUX that is a bridge
+  gets its own resolver (`detour` = its own bridge) and its own rule; an ordinary node still hands the
+  **name** to the far end.
+- **Measured** with the product's own plan config on the live machine: `www.youtube.com` → 200,
+  `i.ytimg.com` → 204, `2ip.ru` → 404 (unchanged).
+
+### The product starts the native Windows carrier, and uses the one that answered (`ADR-0165`)
+
+- **The second half of the report: a zapret exit on Windows broke every desynced host** (`TLS error`,
+  `SEC_E_MESSAGE_ALTERED`) while hosts outside the strategy's hostlists worked. The exit was running in
+  **Docker Desktop's** engine, which terminates the container's TCP in userspace — the carrier
+  `ADR-0150` and the carrier verdict already exclude. The identical bundle on the native WSL `dockerd`
+  gave `www.youtube.com` 200.
+- **Fix.** `Carrier::ensure_daemon` now starts the native `dockerd` on Windows (inside a running WSL2
+  distribution, at the ecosystem tier's own socket, `setsid nohup`, bounded 30 s poll) instead of
+  answering "not answering" on every platform but macOS. It never touches the distribution's default
+  socket, which belongs to Docker Desktop's integration.
+- **It returns the carrier that answered** (`Option<Carrier>`): starting the native daemon switches away
+  from the runtime that was merely detected, and a `bool` left the caller asking Docker Desktop whether
+  the exit image is built.
+
 ## Unreleased — iteration 61
 
 ### The windowless daemon is silent at session end, and the background engine switch re-arms the task (`ADR-0163`)

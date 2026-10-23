@@ -1094,7 +1094,7 @@ async fn apply(
     profile: Profile,
     split_rules: Vec<SplitRule>,
     tun_route_exclude_endpoints: Vec<Endpoint>,
-    sidecar_nodes: Vec<ServerId>,
+    mut sidecar_nodes: Vec<ServerId>,
     socks_port: u16,
     controller_port: u16,
     linux_auto_redirect: bool,
@@ -1243,6 +1243,13 @@ async fn apply(
             }
         };
         specs.insert(server_id, synthetic_socks_spec(source_spec, port));
+        // Whoever bridges records it, and this is the second place a bridge is made (the control layer's
+        // `load_runtime_specs` is the other). The compiler needs the fact to resolve a client's
+        // destination name **through** the tunnel instead of letting the sidecar ask the local resolver
+        // (`ADR-0164`); a bridge this list does not name would silently keep the old, poisoned path.
+        if !sidecar_nodes.contains(&server_id) {
+            sidecar_nodes.push(server_id);
+        }
     }
 
     let mut runtime_process_paths = vec![sing.path.to_string_lossy().into_owned()];

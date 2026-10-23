@@ -1489,7 +1489,7 @@ impl ZapretService {
     pub async fn ensure_carrier(&self) -> bool {
         let config = ZapretExitConfig::from_env();
         match Carrier::detect_with(&config.image, self.carrier_runtime.clone()).await {
-            Ok(carrier) => carrier.ensure_daemon().await,
+            Ok(carrier) => carrier.ensure_daemon().await.is_some(),
             Err(_) => false,
         }
     }
@@ -2759,7 +2759,10 @@ impl ZapretService {
         // with a dead control and advice they could not run. `ensure_daemon` is one `docker info` in
         // the ordinary case and bounded at every step in the other, and it is only here — on the path
         // that starts an exit — and never on a read.
-        if !carrier.ensure_daemon().await {
+        // The returned carrier is the one that answered: on Windows starting the native `dockerd`
+        // switches away from the desktop runtime that was detected but cannot desynchronise
+        // (`ADR-0165`), so every step below must ask **that** carrier about the image and the bundle.
+        let Some(carrier) = carrier.ensure_daemon().await else {
             return Err(PublicError::new(
                 ErrorCode::ExternalProcessFailed,
                 format!("the {} daemon is not answering", carrier.cli()),
@@ -2769,7 +2772,7 @@ impl ZapretService {
                  could not start it; start it and try again, then run 'nekotui doctor' to see which \
                  carrier this machine has",
             ));
-        }
+        };
         if !carrier.image_present().await {
             return Err(PublicError::new(
                 ErrorCode::NotFound,

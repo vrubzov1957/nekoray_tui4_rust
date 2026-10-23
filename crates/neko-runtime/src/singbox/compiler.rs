@@ -16,6 +16,16 @@ use std::{
 pub const TUN_CONTROLLER_OFFSET: u16 = 1;
 pub const AUX_CONTROLLER_OFFSET: u16 = 2;
 
+/// The tag of the encrypted resolver `compile_dns` emits, riding the tunnel's own outbound.
+///
+/// Named because two places now hand it a name: the DNS rules, and the `resolve` action a bridge needs
+/// (`ADR-0164`). A literal in both would be a second spelling of one tag, and a rule that names a tag
+/// nobody declared is a config sing-box refuses at start.
+const REMOTE_DNS_TAG: &str = "remote";
+
+/// The address strategy every resolver and `resolve` action uses, in one place.
+const DNS_STRATEGY: &str = "prefer_ipv4";
+
 #[derive(Debug, Clone)]
 pub struct CompileInput {
     pub desired: DesiredRuntime,
@@ -115,6 +125,13 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
         } else {
             None
         };
+        // A WARP node is a **SOCKS dial to its own sidecar** (`ADR-0117`), and that sidecar resolves a
+        // destination *name* with the local resolver before its packets enter the tunnel
+        // (`proxy/wireguard/client.go` calls the core DNS client, which is `localdns` unless the
+        // sidecar config declares a `dns` block — and it must not: Xray's own DNS transports dial
+        // through `internet.DialSystem`, i.e. outside the tunnel). So for a bridge the name has to be
+        // resolved **here**, through the tunnel, and the bridge has to be handed an address.
+        let primary_is_sidecar = input.sidecar_nodes.contains(&primary_conn.server_id);
         let primary_config = single_config(
             primary_spec,
             primary_addr,
@@ -123,6 +140,7 @@ pub fn compile_plan(input: &CompileInput) -> Result<RuntimePlan, String> {
             &input.split_rules,
             bridge_port,
             chain,
+            primary_is_sidecar,
         )?;
         let mut primary_listeners = vec![SocketAddr::new(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -245,6 +263,7 @@ fn single_config(
     split_rules: &[SplitRule],
     tun_bridge_port: Option<u16>,
     chain: Option<&ChainRoute>,
+    base_is_sidecar: bool,
 ) -> Result<Value, String> {
     let mut proxy = outbound(spec)?;
     proxy["tag"] = json!("proxy");
@@ -263,6 +282,26 @@ fn single_config(
             json!({"type":"socks","tag":"tun-bridge-in","listen":"127.0.0.1","listen_port":port}),
         );
         route_rules.push(json!({"inbound":["tun-bridge-in"],"outbound":"proxy"}));
+    }
+    // `ADR-0164`: a SOCKS client's destination name is resolved **through the tunnel** when the
+    // outbound is a bridge to a sidecar this process owns. The sidecar cannot resolve it: it either
+    // asks the local resolver before the packet enters the tunnel (poisoned names, `NXDOMAIN`) or it
+    // would have to send its own DNS outside the tunnel. `remote` is the DoH server `compile_dns`
+    // already emits, whose `detour` is this very outbound; its address is the literal `1.1.1.1`, so
+    // the lookup cannot recurse into itself.
+    //
+    // The rule stands before the user rules because a matching rule ends route evaluation; it is a
+    // **non-terminating** action, so a user's `domain` rule after it still matches by name — measured
+    // on the pinned 1.14.3 (`router: resolved […]` then `match[1] domain=… => reject`). It is scoped to
+    // `socks-in` so the TUN bridge (which already resolves through `hijack-dns`) and, above all,
+    // `chain-in` — a chained AUX's name belongs to the hop (`CD-08`) — are untouched.
+    if base_is_sidecar {
+        route_rules.push(json!({
+            "inbound":["socks-in"],
+            "action":"resolve",
+            "server":REMOTE_DNS_TAG,
+            "strategy":DNS_STRATEGY
+        }));
     }
     route_rules.extend(compile_route_rules(split_rules));
     let final_out = profile_final(profile);
@@ -299,6 +338,12 @@ fn compile_aux(
     let mut inbounds = Vec::new();
     let mut outbounds = Vec::new();
     let mut rules = Vec::new();
+    // `ADR-0164`: one resolver per AUX that is a bridge to a sidecar this process owns, and one
+    // `resolve` rule that stands before that AUX's own route rule. The two are collected separately so
+    // the ordinary AUX config keeps the exact shape it has always had — no server, no rule, `final`
+    // still `local`.
+    let mut resolve_rules = Vec::new();
+    let mut dns_servers = vec![json!({"type":"local","tag":"local"})];
     let mut listeners = Vec::new();
     // Whether any AUX actually dials through the hop. When every AUX is a sidecar bridge, the
     // `chain-hop` outbound would be declared and never used.
@@ -329,6 +374,22 @@ fn compile_aux(
             set_detour(&mut out).map_err(str::to_owned)?;
             any_chained = true;
         }
+        // A sidecar bridge cannot resolve a destination name remotely: Xray's `wireguard` outbound
+        // asks the local resolver before the packet enters the tunnel (see `compile_plan`'s note and
+        // `ADR-0164`). So this AUX resolves the name itself, through **its own** tunnel: the resolver's
+        // `detour` is the bridge outbound, whose destination is a literal address, so the lookup cannot
+        // recurse. A chained sidecar bridge is no exception — its hop lives inside the sidecar's config
+        // (`CD-04`), so the same detour rides the chain and the name never leaves the tunnel.
+        if sidecar_nodes.contains(&conn.server_id) {
+            let resolver_tag = format!("aux-remote-{}", idx + 1);
+            dns_servers.push(remote_doh(&resolver_tag, &out_tag));
+            resolve_rules.push(json!({
+                "inbound":[in_tag.clone()],
+                "action":"resolve",
+                "server":resolver_tag,
+                "strategy":DNS_STRATEGY
+            }));
+        }
         outbounds.push(out);
         rules.push(json!({"inbound":[in_tag],"outbound":out_tag}));
         listeners.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
@@ -341,16 +402,17 @@ fn compile_aux(
         outbounds.push(chain_hop_socks(route.port, route.password.expose()));
     }
     outbounds.push(json!({"type":"direct","tag":"direct"}));
+    resolve_rules.extend(rules);
     let config = json!({
         "log":{"level":"info","timestamp":true},
-        "dns":{"servers":[{"type":"local","tag":"local"}],"final":"local"},
+        "dns":{"servers":dns_servers,"final":"local"},
         "experimental":{"clash_api":{"external_controller":format!("127.0.0.1:{controller_port}")}},
         "inbounds":inbounds,
         "outbounds":outbounds,
         "route":{
             "auto_detect_interface":true,
             "find_process":true,
-            "rules":rules,
+            "rules":resolve_rules,
             "final":"direct",
             "default_domain_resolver":domain_resolver("local")
         }
@@ -625,23 +687,32 @@ fn compile_dns(split_rules: &[SplitRule], profile: &Profile) -> Value {
         "servers":[
             {"type":"local","tag":"local"},
             {"type":"local","tag":"direct"},
-            {
-                "type":"https",
-                "tag":"remote",
-                "server":"1.1.1.1",
-                "server_port":443,
-                "path":"/dns-query",
-                "detour":"proxy",
-                "tls":{"enabled":true,"server_name":"cloudflare-dns.com"}
-            }
+            remote_doh(REMOTE_DNS_TAG, "proxy")
         ],
         "rules":rules,
         "final":final_server
     })
 }
 
+/// An encrypted resolver whose transport is handed to an outbound by tag.
+///
+/// The address is a **literal** `1.1.1.1` on purpose: a resolver reached by name would need the
+/// resolver it is trying to be, and the `detour` would then be the dial that needs the answer. The TLS
+/// name is the one Cloudflare's certificate carries.
+fn remote_doh(tag: &str, detour: &str) -> Value {
+    json!({
+        "type":"https",
+        "tag":tag,
+        "server":"1.1.1.1",
+        "server_port":443,
+        "path":"/dns-query",
+        "detour":detour,
+        "tls":{"enabled":true,"server_name":"cloudflare-dns.com"}
+    })
+}
+
 fn domain_resolver(server: &str) -> Value {
-    json!({"server":server,"strategy":"prefer_ipv4"})
+    json!({"server":server,"strategy":DNS_STRATEGY})
 }
 
 fn outbound(spec: &ServerSpec) -> Result<Value, String> {
@@ -970,6 +1041,114 @@ mod tests {
         }
     }
 
+    /// The two shapes of a plan this iteration has to tell apart: a node sing-box dials itself, and a node
+    /// that is a **bridge to a sidecar this process owns** (`ADR-0117`).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ConnectionShape {
+        OrdinaryPrimary,
+        BridgePrimary,
+        OrdinaryAux,
+        BridgeAux,
+    }
+
+    fn vless_spec(host: &str) -> ServerSpec {
+        ServerSpec::Vless(VlessSpec {
+            endpoint: Endpoint {
+                host: host.into(),
+                port: 443,
+            },
+            uuid: SecretString::new("f23bb427c1f94373876c2f43e9f790f3"),
+            flow: None,
+            transport: Transport::Tcp,
+            tls: TlsOptions {
+                mode: TlsMode::Tls,
+                server_name: Some(host.into()),
+                ..TlsOptions::default()
+            },
+            packet_encoding: None,
+            source: source(),
+        })
+    }
+
+    /// What the control layer hands the compiler for a WARP node: a loopback SOCKS dial to its sidecar.
+    fn bridge_spec(port: u16) -> ServerSpec {
+        ServerSpec::Socks(neko_domain::SocksSpec {
+            endpoint: Endpoint {
+                host: "127.0.0.1".into(),
+                port,
+            },
+            version: neko_domain::SocksVersion::V5,
+            username: None,
+            password: None,
+            source: source(),
+        })
+    }
+
+    fn runtime_connection(
+        server_id: ServerId,
+        port: u16,
+        primary: bool,
+    ) -> neko_domain::RuntimeConnection {
+        neko_domain::RuntimeConnection {
+            group_id: GroupId::new(),
+            server_id,
+            profile_id: ProfileId::new(),
+            socks_port: Some(port),
+            primary,
+            share_lan: false,
+        }
+    }
+
+    fn plan_with(shape: ConnectionShape) -> RuntimePlan {
+        let primary_id = ServerId::new();
+        let aux_id = ServerId::new();
+        let mut specs = HashMap::new();
+        let mut connections = Vec::new();
+        let mut sidecar_nodes = Vec::new();
+        match shape {
+            ConnectionShape::OrdinaryPrimary => {
+                specs.insert(primary_id, vless_spec("primary.example"));
+                connections.push(runtime_connection(primary_id, 2080, true));
+            }
+            ConnectionShape::BridgePrimary => {
+                specs.insert(primary_id, bridge_spec(40_101));
+                connections.push(runtime_connection(primary_id, 2080, true));
+                sidecar_nodes.push(primary_id);
+            }
+            ConnectionShape::OrdinaryAux => {
+                specs.insert(aux_id, vless_spec("aux.example"));
+                connections.push(runtime_connection(aux_id, 2081, false));
+            }
+            ConnectionShape::BridgeAux => {
+                specs.insert(aux_id, bridge_spec(40_102));
+                connections.push(runtime_connection(aux_id, 2081, false));
+                sidecar_nodes.push(aux_id);
+            }
+        }
+        compile_plan(&CompileInput {
+            desired: DesiredRuntime {
+                generation: 1,
+                profile_id: ProfileId::new(),
+                socks_enabled: true,
+                tun_enabled: false,
+                connections,
+                chain: None,
+            },
+            specs,
+            profile: global_profile(),
+            split_rules: Vec::new(),
+            primary_preferred_port: 2080,
+            controller_port: 9090,
+            linux_auto_redirect: false,
+            runtime_process_paths: Vec::new(),
+            tun_exclude_interfaces: Vec::new(),
+            tun_route_exclude_endpoints: Vec::new(),
+            chain: None,
+            sidecar_nodes,
+        })
+        .expect("a plan")
+    }
+
     #[test]
     fn test_config_uses_explicit_modern_domain_resolvers() {
         let spec = ServerSpec::Vless(VlessSpec {
@@ -1012,6 +1191,7 @@ mod tests {
             &[],
             None,
             None,
+            false,
         )
         .expect("compile primary config");
         assert_eq!(
@@ -1023,6 +1203,106 @@ mod tests {
             "direct"
         );
         assert_eq!(primary["dns"]["servers"][2]["detour"], "proxy");
+    }
+
+    /// `ADR-0164`: a Primary that is a bridge to its own sidecar resolves the client's destination name
+    /// **through the tunnel** before the bridge is dialled.
+    ///
+    /// Without this a SOCKS5 client hands Xray the name, Xray asks the local resolver before the packet
+    /// enters WireGuard, and a name the network poisons (`www.youtube.com` answered `NXDOMAIN` on the
+    /// maintainer's Windows network) fails as if the site did not exist — while the very same tunnel
+    /// reaches it by address. Measured on the live machine: address → 200, name → TLS failure.
+    #[test]
+    fn a_primary_that_is_a_sidecar_bridge_resolves_the_name_through_the_tunnel() {
+        let plan = plan_with(ConnectionShape::BridgePrimary);
+        let primary = plan.primary.expect("a Primary").config;
+        let rules = primary["route"]["rules"].as_array().expect("route rules");
+        assert_eq!(
+            rules.first(),
+            Some(&json!({
+                "inbound":["socks-in"],
+                "action":"resolve",
+                "server":"remote",
+                "strategy":"prefer_ipv4"
+            })),
+            "the bridge's name must be resolved before a user rule can end evaluation: {primary}"
+        );
+        // The resolver it names exists, and it rides the very outbound it is resolving for.
+        let remote = primary["dns"]["servers"]
+            .as_array()
+            .expect("dns servers")
+            .iter()
+            .find(|server| server["tag"] == "remote")
+            .expect("the remote resolver");
+        assert_eq!(remote["detour"], "proxy");
+        assert_eq!(remote["server"], "1.1.1.1");
+    }
+
+    /// The ordinary node is untouched: it must keep receiving the **name** so the far end resolves it.
+    ///
+    /// Resolving it here would be the regression the chain contract already refuses (`CD-08`), and it
+    /// would send a DNS query out of the tunnel for a node that never needed one.
+    #[test]
+    fn an_ordinary_primary_emits_no_resolve_rule() {
+        let plan = plan_with(ConnectionShape::OrdinaryPrimary);
+        let primary = plan.primary.expect("a Primary").config;
+        let rules = primary["route"]["rules"].as_array().expect("route rules");
+        assert!(
+            rules
+                .iter()
+                .all(|rule| rule.get("action") != Some(&json!("resolve"))),
+            "an ordinary node resolves at the far end: {primary}"
+        );
+        assert_eq!(
+            primary["outbounds"][0]["domain_resolver"]["server"],
+            "direct"
+        );
+    }
+
+    /// An AUX that is a bridge resolves through **its own** tunnel, with a resolver whose `detour` is
+    /// that AUX's outbound — and the ordinary AUX keeps the two-server, no-rule document it had.
+    #[test]
+    fn only_a_sidecar_aux_carries_its_own_tunneled_resolver() {
+        let plan = plan_with(ConnectionShape::BridgeAux);
+        let aux = plan.aux.expect("an AUX").config;
+        let rules = aux["route"]["rules"].as_array().expect("route rules");
+        assert_eq!(
+            rules.first(),
+            Some(&json!({
+                "inbound":["aux-socks-in-1"],
+                "action":"resolve",
+                "server":"aux-remote-1",
+                "strategy":"prefer_ipv4"
+            })),
+            "the AUX must resolve before its own route rule: {aux}"
+        );
+        assert_eq!(rules[1]["inbound"][0], "aux-socks-in-1");
+        assert_eq!(rules[1]["outbound"], "aux-proxy-1");
+        let resolver = aux["dns"]["servers"]
+            .as_array()
+            .expect("dns servers")
+            .iter()
+            .find(|server| server["tag"] == "aux-remote-1")
+            .expect("the AUX's own resolver");
+        assert_eq!(resolver["detour"], "aux-proxy-1");
+        assert_eq!(
+            aux["dns"]["final"], "local",
+            "the ordinary resolver stays the default"
+        );
+
+        let ordinary = plan_with(ConnectionShape::OrdinaryAux)
+            .aux
+            .expect("an AUX")
+            .config;
+        let servers = ordinary["dns"]["servers"].as_array().expect("dns servers");
+        assert_eq!(
+            servers.len(),
+            1,
+            "an ordinary AUX declares only `local`: {ordinary}"
+        );
+        let rules = ordinary["route"]["rules"].as_array().expect("route rules");
+        assert_eq!(rules.len(), 1, "an ordinary AUX has one rule: {ordinary}");
+        assert_eq!(rules[0]["outbound"], "aux-proxy-1");
     }
 
     #[test]
