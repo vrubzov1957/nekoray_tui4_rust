@@ -259,6 +259,10 @@ async fn run_program(
     if let Some((key, value)) = env {
         command.env(key, value);
     }
+    // The runtime CLIs are console applications and the daemon may be the windowless service
+    // binary: without the flag every probe would be handed a fresh, visible window (ADR-0162).
+    #[cfg(windows)]
+    command.creation_flags(neko_platform::process::console_hiding_flags());
     tokio::time::timeout(limit, command.output())
         .await
         .ok()?
@@ -1781,11 +1785,13 @@ async fn detect_wsl() -> Option<WslCarrier> {
             docker_host: non_empty("NEKOTUI_CTR_WSL_DOCKER_HOST"),
         });
     }
-    let output = Command::new("wsl")
-        .args(["-l", "--running", "-q"])
-        .output()
-        .await
-        .ok()?;
+    let mut command = Command::new("wsl");
+    command.args(["-l", "--running", "-q"]);
+    // `wsl.exe` is a console application and the daemon may be the windowless service binary, so
+    // every discovery probe would otherwise flash a window on the user's desktop (ADR-0162).
+    #[cfg(windows)]
+    command.creation_flags(neko_platform::process::console_hiding_flags());
+    let output = command.output().await.ok()?;
     for distro in decode_wsl_names(&output.stdout) {
         if distro.starts_with("docker-desktop") {
             continue;
@@ -1829,7 +1835,13 @@ async fn wsl_docker_answers(distro: &str, host: Option<&str>) -> bool {
     args.push("info");
     args.push("--format");
     args.push("{{.OperatingSystem}}");
-    match Command::new("wsl").args(&args).output().await {
+    let mut command = Command::new("wsl");
+    command.args(&args);
+    // `wsl.exe` is a console application and the daemon may be the windowless service binary, so
+    // every discovery probe would otherwise flash a window on the user's desktop (ADR-0162).
+    #[cfg(windows)]
+    command.creation_flags(neko_platform::process::console_hiding_flags());
+    match command.output().await {
         Ok(output) if output.status.success() => {
             let os = String::from_utf8_lossy(&output.stdout);
             let os = os.trim();

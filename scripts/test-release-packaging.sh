@@ -56,7 +56,13 @@ EOF_BIN
 #!/bin/sh
 printf 'helper fake %s\n' "v$version"
 EOF_BIN
-        chmod 0755 "$stage/nekotui-win-helper.exe"
+        # The windowless daemon the Windows service registration starts (`ADR-0162`). The archive
+        # and bundle verifiers require it, so the smoke must stage it to stay honest.
+        cat > "$stage/nekotuid-background.exe" <<EOF_BIN
+#!/bin/sh
+printf 'background daemon fake %s\n' "v$version"
+EOF_BIN
+        chmod 0755 "$stage/nekotui-win-helper.exe" "$stage/nekotuid-background.exe"
     fi
     chmod 0755 "$stage/nekotui$suffix" "$stage/nekotuid$suffix" \
         "$stage/bin/sing-box$suffix" "$stage/bin/xray$suffix" "$stage/bin/usque$suffix"

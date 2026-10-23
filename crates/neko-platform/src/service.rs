@@ -18,8 +18,21 @@ pub enum ServiceStatus {
 /// A constant rather than six literals, because `install` writes the definition that `status`,
 /// `start`, `stop`, `uninstall` and `set_autostart` later open. A drift between them would leave a
 /// task that exists but cannot be found, started or removed.
-#[cfg(windows)]
+///
+/// `any(windows, test)` rather than `windows`: the task-XML builders below are pure strings, and
+/// compiling them on every platform is what lets their tests — the only automated check of the
+/// registration's shape — run wherever the tree is developed, not only on a Windows host.
+#[cfg(any(windows, test))]
 const WINDOWS_TASK: &str = "NekoTUI\\nekotuid";
+
+/// The executable the Windows registration starts: the daemon built **without a console**.
+///
+/// A console-subsystem program started by Task Scheduler in an interactive session is given a
+/// console window, and closing that window kills it with `STATUS_CONTROL_C_EXIT` while its engines
+/// keep running (`ADR-0162`). The GUI-subsystem sibling has no console to be given, so the window
+/// cannot exist. `nekotuid.exe` stays the CLI and the interactive `run`.
+#[cfg(any(windows, test))]
+const BACKGROUND_DAEMON_EXE: &str = "nekotuid-background.exe";
 
 pub fn status() -> Result<ServiceStatus, PublicError> {
     #[cfg(target_os = "linux")]
@@ -171,6 +184,15 @@ pub fn start() -> Result<(), PublicError> {
     }
     #[cfg(windows)]
     {
+        // The temporary-engine switch disabled the task (`set_autostart(false)`), and `/Run`
+        // **refuses a disabled task** — the second engine switch to the background failed with
+        // `schtasks exit 1` on exactly that. Re-enabling here is the Windows spelling of what the
+        // macOS arm above already does: `bootstrap` re-registers the job `stop`/`bootout` removed,
+        // so "start the background daemon" means the same re-arm on both platforms.
+        let _ = command(
+            "C:\\Windows\\System32\\schtasks.exe",
+            &windows_autostart_args(true),
+        );
         return command(
             "C:\\Windows\\System32\\schtasks.exe",
             &["/Run", "/TN", WINDOWS_TASK],
@@ -219,10 +241,20 @@ pub fn stop() -> Result<(), PublicError> {
     }
     #[cfg(windows)]
     {
-        return command(
+        // `/End` reports failure both when it could not end a running task and when there was
+        // nothing to end (`ERROR: The task is not running`), and the second is exactly the state
+        // `stop` is asked to reach — the same idempotence `systemctl --user stop` has. The daemon's
+        // own discovery record tells the two apart: it is written when the daemon starts listening
+        // and removed when it exits, and its pid/start pair is the identity check the rest of the
+        // product already trusts.
+        let outcome = command(
             "C:\\Windows\\System32\\schtasks.exe",
             &["/End", "/TN", WINDOWS_TASK],
         );
+        if outcome.is_ok() || windows_daemon_record_is_live() {
+            return outcome;
+        }
+        return Ok(());
     }
     #[allow(unreachable_code)]
     Err(PublicError::new(
@@ -296,26 +328,49 @@ pub fn set_autostart(enabled: bool) -> Result<(), PublicError> {
     ))
 }
 
+/// The facts a snapshot needs beyond [`status`], plus the note a stale registration deserves.
+#[derive(Debug, Default)]
+struct ServiceFacts {
+    autostart: bool,
+    /// The program the registration actually starts, when the platform can be asked.
+    program: Option<String>,
+    /// A sentence for the interface when the registration is not what this build would write.
+    message: Option<String>,
+}
+
 pub fn snapshot() -> Result<ServiceSnapshot, PublicError> {
-    let expected = default_daemon_exe().ok();
+    let expected = expected_program();
     let status = status()?;
     let installed = status != ServiceStatus::NotInstalled;
-    let running = status == ServiceStatus::Running;
+    let facts = service_facts(installed, expected.as_deref());
     Ok(ServiceSnapshot {
         supported: cfg!(any(target_os = "linux", target_os = "macos", windows)),
         installed,
-        running,
-        autostart: installed && autostart_enabled(),
-        program: installed_program(),
+        running: status == ServiceStatus::Running,
+        autostart: facts.autostart,
+        program: facts.program,
         expected_program: expected.map(|p| p.to_string_lossy().into_owned()),
-        message: None,
+        message: facts.message,
     })
+}
+
+/// The program this build would register, or `None` when it cannot be resolved.
+///
+/// Windows has two daemons and the snapshot must name the one a service would start; the POSIX
+/// platforms have one, and `program` there is whatever the unit or plist points at.
+fn expected_program() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        return default_service_program().ok();
+    }
+    #[allow(unreachable_code)]
+    default_daemon_exe().ok()
 }
 
 pub fn perform(action: ServiceAction) -> Result<ServiceSnapshot, PublicError> {
     match action {
         ServiceAction::Install => {
-            let exe = default_daemon_exe()?;
+            let exe = service_program()?;
             install(&exe)?;
             // "Install" is the persistent-service operation exposed by the TUI. It installs and
             // enables autostart, but deliberately does not start the daemon: starting it while an
@@ -332,6 +387,45 @@ pub fn perform(action: ServiceAction) -> Result<ServiceSnapshot, PublicError> {
         ServiceAction::DisableAutostart => set_autostart(false)?,
     }
     snapshot()
+}
+
+/// The program an **install** registers.
+///
+/// On Windows that is the windowless daemon, not the CLI: the two are different executables and
+/// only one of them can be started by Task Scheduler without being given a console window
+/// (`ADR-0162`). Everywhere else the daemon is the daemon and the distinction does not exist.
+fn service_program() -> Result<PathBuf, PublicError> {
+    #[cfg(windows)]
+    {
+        return default_service_program();
+    }
+    #[allow(unreachable_code)]
+    default_daemon_exe()
+}
+
+/// The windowless daemon beside the CLI, or a refusal that names what is missing.
+///
+/// `NEKOTUI_DAEMON_EXE` still wins when it is set: it is the explicit "use exactly this program"
+/// contract (`ADR-0018`) that a development run and a packaging smoke rely on. A caller who points
+/// it at the console binary gets a console daemon, which is a decision they made on purpose.
+#[cfg(windows)]
+fn default_service_program() -> Result<PathBuf, PublicError> {
+    if std::env::var_os(DAEMON_EXE_ENV).is_some() {
+        return default_daemon_exe();
+    }
+    let cli = default_daemon_exe()?;
+    let background = cli.with_file_name(BACKGROUND_DAEMON_EXE);
+    if background.is_file() {
+        return Ok(background);
+    }
+    Err(PublicError::new(
+        ErrorCode::NotFound,
+        "the windowless daemon is missing from this installation; a service registered without it would be a console window that kills the backend when it is closed",
+    )
+    .detail(format!(
+        "expected {BACKGROUND_DAEMON_EXE} beside {}; re-stage the bundle or reinstall",
+        cli.display()
+    )))
 }
 
 pub const DAEMON_EXE_ENV: &str = "NEKOTUI_DAEMON_EXE";
@@ -387,6 +481,129 @@ fn resolve_daemon_exe(current: &Path, configured: Option<&OsStr>) -> Result<Path
     }
 }
 
+/// The POSIX half of [`snapshot`]: the unit or plist is the registration, so autostart and the
+/// installed program are read from it directly.
+#[cfg(not(windows))]
+fn service_facts(installed: bool, _expected: Option<&Path>) -> ServiceFacts {
+    ServiceFacts {
+        autostart: installed && autostart_enabled(),
+        program: installed_program(),
+        message: None,
+    }
+}
+
+/// The Windows half: **one** `schtasks /Query /XML` answers all three questions.
+///
+/// One call rather than three, because the snapshot is polled by the interface and every `schtasks`
+/// invocation is a process start. The document carries the enabled flag, the command the task runs,
+/// and therefore also whether the registration is the one this build would write — which is how a
+/// task installed by an older build (pointing at the console daemon) becomes visible instead of
+/// silently coming back at the next logon.
+#[cfg(windows)]
+fn service_facts(installed: bool, expected: Option<&Path>) -> ServiceFacts {
+    let Some(xml) = query_windows_task_xml() else {
+        return ServiceFacts::default();
+    };
+    let program = windows_task_command(&xml);
+    let message = match (program.as_deref(), expected) {
+        (Some(program), Some(expected)) if !same_program(program, expected) => Some(format!(
+            "the registered task starts {program}, not the windowless daemon {}; install the service again to replace it",
+            expected.display()
+        )),
+        _ => None,
+    };
+    ServiceFacts {
+        autostart: installed && windows_task_xml_enabled(&xml),
+        program,
+        message,
+    }
+}
+
+/// Whether two Windows paths name the same program.
+///
+/// Windows path comparison is case-insensitive, and the registered command is whatever the install
+/// wrote while `expected` is re-resolved from the running executable — so a case difference is not
+/// a different program.
+#[cfg(any(windows, test))]
+fn same_program(left: &str, right: &Path) -> bool {
+    left.eq_ignore_ascii_case(&right.to_string_lossy())
+}
+
+/// The registered task's XML, or `None` when there is no task to ask about.
+///
+/// Named apart from [`windows_task_xml`], which *builds* the document: on Windows both exist, and
+/// a single name for "write it" and "read it back" is how a caller ends up comparing the
+/// registration against itself.
+#[cfg(windows)]
+fn query_windows_task_xml() -> Option<String> {
+    let output = run_quiet_at(
+        "C:\\Windows\\System32\\schtasks.exe",
+        &["/Query", "/TN", WINDOWS_TASK, "/XML"],
+    )
+    .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The `<Command>` a registered task runs.
+///
+/// The read-back is the honest answer to "what does this service start", and it is what makes a
+/// registration written by an older build observable: after `ADR-0162` an install points at the
+/// windowless daemon, and a task still pointing at `nekotuid.exe` is a console window waiting to be
+/// closed.
+#[cfg(any(windows, test))]
+fn windows_task_command(xml: &str) -> Option<String> {
+    let start = xml.find("<Command>")? + "<Command>".len();
+    let end = start + xml[start..].find("</Command>")?;
+    Some(xml_unescape(xml[start..end].trim()))
+}
+
+/// The inverse of [`xml_escape`], for text read back out of a task document or a plist.
+#[cfg(any(target_os = "macos", windows, test))]
+fn xml_unescape(value: &str) -> String {
+    // `&amp;` last: unescaping it first would turn `&amp;lt;` into `<` instead of `&lt;`.
+    value
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Whether the daemon this installation would have started is still alive.
+///
+/// Read from the daemon's own discovery record, which is the same fact the client uses to choose
+/// between a remote daemon and an embedded runtime: a pid is not an identity, so the recorded
+/// process-start id must match too.
+///
+/// `true` when the question cannot be answered — a caller about to conclude "there was nothing to
+/// stop" must not do so because a directory lookup failed.
+#[cfg(windows)]
+fn windows_daemon_record_is_live() -> bool {
+    #[derive(serde::Deserialize)]
+    struct Record {
+        pid: u32,
+        process_start_id: String,
+    }
+    let Ok(paths) = crate::AppPaths::resolve() else {
+        return true;
+    };
+    let Ok(bytes) = std::fs::read(paths.daemon_file()) else {
+        return false;
+    };
+    let Ok(record) = serde_json::from_slice::<Record>(&bytes) else {
+        return false;
+    };
+    crate::ProcessIdentity::inspect(record.pid)
+        .is_ok_and(|found| found.is_some_and(|process| process.start_id == record.process_start_id))
+}
+
+/// Whether this platform's registration is armed at login.
+///
+/// Windows answers this from the task XML in [`service_facts`], which is why there is no arm here.
+#[cfg(not(windows))]
 fn autostart_enabled() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -399,16 +616,6 @@ fn autostart_enabled() -> bool {
     #[cfg(target_os = "macos")]
     {
         return mac_plist_path().is_ok_and(|p| p.exists());
-    }
-    #[cfg(windows)]
-    {
-        return run_quiet_at(
-            "C:\\Windows\\System32\\schtasks.exe",
-            &["/Query", "/TN", WINDOWS_TASK, "/XML"],
-        )
-        .is_ok_and(|o| {
-            o.status.success() && windows_task_xml_enabled(&String::from_utf8_lossy(&o.stdout))
-        });
     }
     #[allow(unreachable_code)]
     false
@@ -443,7 +650,7 @@ fn install_windows(exe: &Path) -> Result<(), PublicError> {
 /// `schtasks /Disable` do not exist and are rejected with "Invalid argument/option". The correct
 /// form is `schtasks /Change /TN <name> /ENABLE|/DISABLE`. Pure, so the spelling is pinned without
 /// touching the live Task Scheduler.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn windows_autostart_args(enabled: bool) -> [&'static str; 4] {
     [
         "/Change",
@@ -459,7 +666,7 @@ fn windows_autostart_args(enabled: bool) -> [&'static str; 4] {
 /// written **without** the element, while a disabled one is written with
 /// `<Enabled>false</Enabled>`. The old check looked for the literal `<Enabled>true</Enabled>`, so a
 /// successfully enabled task read back as disarmed. The negative test is the schema's own default.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn windows_task_xml_enabled(xml: &str) -> bool {
     !xml.contains("<Enabled>false</Enabled>")
 }
@@ -495,7 +702,15 @@ fn current_user() -> Result<String, PublicError> {
 /// Pure, so the user scope, the limited token, the exact daemon action and the XML escaping are
 /// assertable without a Task Scheduler call. The task name is not in the document: `/TN` supplies
 /// it, which is what lets the same builder be used for the folder the product names.
-#[cfg(windows)]
+///
+/// The action is the **windowless** daemon (`BACKGROUND_DAEMON_EXE`, resolved by the caller): a
+/// console-subsystem action is given a console window by the interactive session, and closing that
+/// window is what killed the backend (`ADR-0162`).
+///
+/// Element order inside `<Settings>` is the Task Scheduler schema's sequence, not a preference:
+/// `RestartOnFailure` precedes `MultipleInstancesPolicy`, and `Enabled` is last. A document whose
+/// elements are out of order is rejected by `schtasks /Create` rather than ignored.
+#[cfg(any(windows, test))]
 fn windows_task_xml(user: &str, exe: &Path) -> String {
     let user = xml_escape(user);
     let exe = xml_escape(&exe.to_string_lossy());
@@ -519,6 +734,10 @@ fn windows_task_xml(user: &str, exe: &Path) -> String {
     </Principal>
   </Principals>
   <Settings>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>3</Count>
+    </RestartOnFailure>
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
@@ -553,7 +772,7 @@ fn task_xml_path() -> PathBuf {
 }
 
 /// UTF-16LE with a BOM, the encoding `schtasks` expects for a task-XML document.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn utf16_with_bom(text: &str) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(2 + text.len() * 2);
     bytes.extend_from_slice(&[0xFF, 0xFE]);
@@ -563,6 +782,11 @@ fn utf16_with_bom(text: &str) -> Vec<u8> {
     bytes
 }
 
+/// What this platform's registration actually starts.
+///
+/// Windows reads it out of the task XML instead ([`windows_task_command`]), because there the
+/// answer is a document rather than a file this crate wrote.
+#[cfg(not(windows))]
 fn installed_program() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
@@ -580,19 +804,7 @@ fn installed_program() -> Option<String> {
         let marker = "<key>ProgramArguments</key><array><string>";
         let tail = text.split_once(marker)?.1;
         let raw = tail.split_once("</string>")?.0;
-        return Some(
-            raw.replace("&quot;", "\"")
-                .replace("&apos;", "'")
-                .replace("&gt;", ">")
-                .replace("&lt;", "<")
-                .replace("&amp;", "&"),
-        );
-    }
-    #[cfg(windows)]
-    {
-        return default_daemon_exe()
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned());
+        return Some(xml_unescape(raw));
     }
     #[allow(unreachable_code)]
     None
@@ -712,7 +924,7 @@ fn systemd_escape_path(path: &Path) -> String {
 /// The macOS plist and the Windows task definition are both XML, and a path with `&` must not
 /// produce a document the platform refuses to parse. One escape table avoids two spellings of the
 /// same rule drifting apart.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, test))]
 fn xml_escape(v: &str) -> String {
     v.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -836,12 +1048,15 @@ mod service_path_tests {
     /// A standard user may create a task whose logon trigger names that user; the keyword form
     /// (`/SC ONLOGON`) is the one Task Scheduler gates behind an administrator. The XML is the
     /// registration, so its scope, its token and its action are what the install must get right.
-    #[cfg(windows)]
+    ///
+    /// The action is the **windowless** daemon. A console-subsystem action is given a console
+    /// window by the interactive session, and closing that window killed the backend — the reported
+    /// defect this iteration exists for (`ADR-0162`).
     #[test]
     fn the_windows_task_is_scoped_to_one_user_and_one_limited_token() {
         let xml = windows_task_xml(
             "WORKGROUP\\alice",
-            Path::new(r"C:\Program Files\NekoTUI\nekotuid.exe"),
+            Path::new(r"C:\Program Files\NekoTUI\nekotuid-background.exe"),
         );
         assert!(xml.contains("<LogonTrigger>"), "{xml}");
         assert!(
@@ -854,7 +1069,7 @@ mod service_path_tests {
         );
         assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"), "{xml}");
         assert!(
-            xml.contains("<Command>C:\\Program Files\\NekoTUI\\nekotuid.exe</Command>"),
+            xml.contains("<Command>C:\\Program Files\\NekoTUI\\nekotuid-background.exe</Command>"),
             "the installed daemon, not a shell around it: {xml}"
         );
         assert!(xml.contains("<Arguments>run</Arguments>"), "{xml}");
@@ -870,27 +1085,88 @@ mod service_path_tests {
             !xml.contains("ONLOGON"),
             "the keyword form is exactly what needs elevation: {xml}"
         );
+        assert_eq!(BACKGROUND_DAEMON_EXE, "nekotuid-background.exe");
     }
 
     /// A path or account name containing `&` must still produce a parseable task document; otherwise
     /// the install failure would move from "access denied" to "the task XML is invalid".
-    #[cfg(windows)]
     #[test]
     fn the_windows_task_escapes_the_user_and_the_daemon_path() {
-        let xml = windows_task_xml(r"DOMAIN\a&b", Path::new(r"C:\Tools & More\nekotuid.exe"));
+        let xml = windows_task_xml(
+            r"DOMAIN\a&b",
+            Path::new(r"C:\Tools & More\nekotuid-background.exe"),
+        );
         assert!(xml.contains(r"<UserId>DOMAIN\a&amp;b</UserId>"), "{xml}");
         assert!(
-            xml.contains(r"<Command>C:\Tools &amp; More\nekotuid.exe</Command>"),
+            xml.contains(r"<Command>C:\Tools &amp; More\nekotuid-background.exe</Command>"),
             "{xml}"
         );
         assert!(!xml.contains("a&b"), "{xml}");
         assert!(!xml.contains("Tools & More"), "{xml}");
     }
 
+    /// The restart policy is bounded, and it sits where the schema puts it.
+    ///
+    /// `RestartOnFailure` precedes `MultipleInstancesPolicy` in the Task Scheduler sequence; a
+    /// document with its settings out of order is rejected by `schtasks /Create` rather than
+    /// ignored, so the order is asserted instead of assumed. Three attempts around a daemon that no
+    /// longer owns a window cannot reproduce the original symptom, and a `/End` from `service stop`
+    /// is not a failure, so it does not restart.
+    #[test]
+    fn the_windows_task_restarts_a_crashed_daemon_a_bounded_number_of_times() {
+        let xml = windows_task_xml(
+            "HOST\\alice",
+            Path::new(r"C:\NekoTUI\nekotuid-background.exe"),
+        );
+        assert!(xml.contains("<RestartOnFailure>"), "{xml}");
+        assert!(xml.contains("<Interval>PT1M</Interval>"), "{xml}");
+        assert!(xml.contains("<Count>3</Count>"), "{xml}");
+        let restart = xml.find("<RestartOnFailure>").expect("asserted above");
+        let instances = xml
+            .find("<MultipleInstancesPolicy>")
+            .expect("the policy is part of the document");
+        assert!(
+            restart < instances,
+            "the schema order is RestartOnFailure then MultipleInstancesPolicy: {xml}"
+        );
+    }
+
+    /// The registered command is read back out of the document, which is what makes a task written
+    /// by an older build — pointing at the console daemon — visible instead of silently starting a
+    /// closable window at the next logon.
+    #[test]
+    fn the_registered_command_is_read_back_out_of_the_task_document() {
+        let xml = windows_task_xml(
+            "HOST\\alice",
+            Path::new(r"C:\Tools & More\nekotuid-background.exe"),
+        );
+        assert_eq!(
+            windows_task_command(&xml).as_deref(),
+            Some(r"C:\Tools & More\nekotuid-background.exe"),
+            "the escape table has to round-trip, or the comparison reports a false mismatch"
+        );
+        assert_eq!(windows_task_command("<Task/>"), None);
+    }
+
+    /// A registration written by an older build names the console binary; the comparison that
+    /// notices must not be fooled by the case of a Windows path.
+    #[test]
+    fn a_registration_is_compared_case_insensitively() {
+        let expected = Path::new(r"C:\NekoTUI\nekotuid-background.exe");
+        assert!(same_program(
+            r"C:\NekoTUI\nekotuid-background.exe",
+            expected
+        ));
+        assert!(same_program(
+            r"c:\nekotui\NEKOTUID-BACKGROUND.EXE",
+            expected
+        ));
+        assert!(!same_program(r"C:\NekoTUI\nekotuid.exe", expected));
+    }
+
     /// Enabling and disabling are `/Change` operations. The first version of this code used
     /// `/Enable` / `/Disable` as top-level verbs; Task Scheduler rejects those, and `perform(Install)`
     /// then uninstalled the task it had just created, which looked like a second install failure.
-    #[cfg(windows)]
     #[test]
     fn the_windows_autostart_uses_the_change_verb() {
         assert_eq!(
@@ -905,7 +1181,6 @@ mod service_path_tests {
 
     /// `<Enabled>` is optional and defaults to true. A live `schtasks /Query /XML` for an enabled
     /// task omits it, so "contains `<Enabled>true</Enabled>`" is not the question to ask.
-    #[cfg(windows)]
     #[test]
     fn a_windows_task_without_an_enabled_element_reads_as_enabled() {
         assert!(windows_task_xml_enabled("<Task><Settings/></Task>"));
@@ -920,7 +1195,6 @@ mod service_path_tests {
     /// `schtasks` requires a UTF-16 task document. The BOM is part of that contract, not an
     /// implementation detail: a UTF-8 file with a UTF-16 declaration is rejected before the trigger
     /// is ever examined.
-    #[cfg(windows)]
     #[test]
     fn the_windows_task_file_is_utf16_with_a_bom() {
         let bytes = utf16_with_bom("<Task/>");

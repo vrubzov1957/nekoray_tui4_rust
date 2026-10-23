@@ -1098,6 +1098,22 @@ def check_architecture_constants() -> None:
             and "nekotui-$platform" in packaging_smoke,
         ),
         (
+            "the windows service starts a windowless daemon and every staging path carries it",
+            "nekotuid-background.exe" in xtask
+            and "nekotuid-background.exe" in archive_release
+            and "nekotuid-background.exe" in package_ps1
+            and "nekotuid-background.exe" in run_package_ps1
+            and "nekotuid-background.exe" in run_package
+            and "nekotuid-background.exe" in install_ps1
+            and 'BACKGROUND_DAEMON_EXE: &str = "nekotuid-background.exe"'
+            in read("crates/neko-platform/src/service.rs")
+            and "the windowless daemon is missing from this installation"
+            in read("crates/neko-platform/src/service.rs")
+            and 'windows_subsystem = "windows"'
+            in read("bins/nekotuid/src/bin/nekotuid-background.rs")
+            and "run_daemon" in read("bins/nekotuid/src/bin/nekotuid-background.rs"),
+        ),
+        (
             "package recipes are platform addressed and run-package reuses the in-app switch",
             "package:\n    sh scripts/package.sh" in justfile
             and "package-macos:\n    sh scripts/package.sh macos" in justfile

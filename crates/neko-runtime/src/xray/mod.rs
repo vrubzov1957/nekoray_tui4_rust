@@ -320,6 +320,11 @@ async fn validate_config(binary: &Path, config_path: &Path) -> Result<(), Public
     // evidence about the process that will serve (iteration 52, `ADR-0143`).
     let mut probe = Command::new(binary);
     crate::engine_env::without_proxy_environment(&mut probe);
+    // The validation run is the same console child the serving run would be (see the spawn site
+    // above), and the daemon may be the windowless service binary — without the flag the loader
+    // hands it a visible window (ADR-0162).
+    #[cfg(windows)]
+    probe.creation_flags(neko_platform::process::console_hiding_flags());
     let output = tokio::time::timeout(
         CHECK_TIMEOUT,
         probe

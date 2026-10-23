@@ -75,6 +75,11 @@ def verify_staging(source: Path, platform: str) -> None:
     ]
     if platform.startswith("windows-") and not (source / "nekotui-win-helper.exe").is_file():
         missing.append("nekotui-win-helper.exe")
+    if platform.startswith("windows-") and not (source / "nekotuid-background.exe").is_file():
+        # The windowless daemon the Windows service registration starts (`ADR-0162`). A release
+        # without it installs a service whose action is a console window, which is the defect the
+        # binary exists to remove.
+        missing.append("nekotuid-background.exe")
     if missing:
         raise RuntimeError(f"{source} is incomplete; missing: {', '.join(missing)}")
 

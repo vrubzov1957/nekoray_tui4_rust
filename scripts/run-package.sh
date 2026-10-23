@@ -39,6 +39,16 @@ for required in "$ui" "$daemon" "$sing_box" "$xray" "$usque"; do
     fi
 done
 
+# `nekotuid-background.exe` is Windows-only — it is the windowless daemon the service registration
+# starts (`ADR-0162`), and a bundle without it would install a service whose action is a closable
+# console window again. The list above is shared by every platform, so this is its one
+# platform-specific member.
+if [ "$exe" = ".exe" ] && [ ! -f "$dir/nekotuid-background.exe" ]; then
+    echo "staged bundle is incomplete: missing $dir/nekotuid-background.exe" >&2
+    echo "run: just package" >&2
+    exit 1
+fi
+
 # No raw-tier engine check here any more. The bundle never carries a host engine (ADR-0031) and the
 # `just zapret-pkg-*` recipes that used to stage one for a local preflight are gone: the raw tier runs
 # in a container exit and its lifecycle belongs to the product (`nekotui zapret exit up|down|status`).
