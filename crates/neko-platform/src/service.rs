@@ -184,6 +184,15 @@ pub fn start() -> Result<(), PublicError> {
     }
     #[cfg(windows)]
     {
+        // The temporary-engine switch disabled the task (`set_autostart(false)`), and `/Run`
+        // **refuses a disabled task** — the second engine switch to the background failed with
+        // `schtasks exit 1` on exactly that. Re-enabling here is the Windows spelling of what the
+        // macOS arm above already does: `bootstrap` re-registers the job `stop`/`bootout` removed,
+        // so "start the background daemon" means the same re-arm on both platforms.
+        let _ = command(
+            "C:\\Windows\\System32\\schtasks.exe",
+            &windows_autostart_args(true),
+        );
         return command(
             "C:\\Windows\\System32\\schtasks.exe",
             &["/Run", "/TN", WINDOWS_TASK],

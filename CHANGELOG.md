@@ -2,6 +2,26 @@
 
 ## Unreleased — iteration 61
 
+### The windowless daemon is silent at session end, and the background engine switch re-arms the task (`ADR-0163`)
+
+- **No more flashing console windows in daemon mode.** The windowless daemon gives every console
+  child a visible window unless `CREATE_NO_WINDOW` is set, and several spawn paths lacked it: the
+  service layer's own helper runner (`run_quiet_with_env` — every `schtasks` the product makes),
+  the zapret carrier probes (`wsl.exe`/`docker.exe`, the TUI's five-second router probe reached
+  them), and Xray config validation. All now carry the flag; embedded mode was never affected
+  because the TUI owns a console its children inherit.
+- **Background → temporary → background works repeatedly.** The temporary switch disables the
+  task, and `schtasks /Run` refuses a disabled task — so the second switch to the background
+  failed with `schtasks exit 1`. `service start` now runs `/Change /ENABLE` (best effort) before
+  `/Run`, the Windows spelling of the macOS `bootstrap`+`kickstart` re-arm.
+- **No `taskkill.exe` error dialog at PC shutdown.** The windowless daemon's only possible console
+  events are logoff/shutdown, and the graceful teardown it then ran spawned console children (the
+  WARP sidecar's bare `taskkill` from `PATH`) into a dying session — each fails to initialize with
+  `0xC0000142` and Windows shows a dialog. The windowless binary now exits on the session-end
+  signal without tearing down: logoff kills every process in the session anyway, and the next
+  start's journal recovery owns the aftermath. The WARP `terminate` also resolves `taskkill`
+  through `%SystemRoot%\System32`, never `PATH`, with the flag set.
+
 ### The Windows service starts a windowless daemon, and Windows recovery exists (`ADR-0162`)
 
 - **The report: after installing the service, a separate terminal window appeared; closing it killed

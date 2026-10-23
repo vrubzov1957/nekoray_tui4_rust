@@ -671,12 +671,30 @@ fn terminate(pid: u32) {
     }
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("taskkill")
+        use std::os::windows::process::CommandExt;
+        // From the system directory, never `PATH` (the same rule the recovery arm spells out), and
+        // with `CREATE_NO_WINDOW`: this daemon may be the windowless service binary, where a bare
+        // console child would be handed a fresh, visible window. The flag is also what keeps the
+        // session-logoff teardown from being the moment a `taskkill.exe` error dialog appears on
+        // the user's desktop — the graceful stop still runs then, but its children must not be
+        // announced.
+        let exe = std::env::var_os("SystemRoot").map_or_else(
+            || std::path::PathBuf::from("taskkill.exe"),
+            |root| {
+                std::path::Path::new(&root)
+                    .join("System32")
+                    .join("taskkill.exe")
+                    .into()
+            },
+        );
+        let mut command = std::process::Command::new(exe);
+        command
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .stderr(Stdio::null());
+        command.creation_flags(neko_platform::process::console_hiding_flags());
+        let _ = command.status();
     }
 }
 

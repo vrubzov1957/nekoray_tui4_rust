@@ -65,20 +65,24 @@ pub fn run_quiet_with_env<S: AsRef<OsStr>>(
     args: &[S],
     env: &BTreeMap<String, String>,
 ) -> Result<Output, PublicError> {
-    Command::new(program)
-        .args(args)
-        .envs(env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|error| {
-            PublicError::new(
-                ErrorCode::ExternalProcessFailed,
-                format!("failed to execute {}", program.display()),
-            )
-            .detail(error.to_string())
-        })
+    let mut command = Command::new(program);
+    command.args(args);
+    command.envs(env);
+    command.stdin(Stdio::null());
+    command.stdout(Stdio::piped());
+    command.stderr(Stdio::piped());
+    // The callers of this helper include the Windows service layer (`schtasks`), and the
+    // windowless daemon (`nekotuid-background`) is a parent with no console: without the flag every
+    // one of those short-lived console children would be given a fresh, visible window — the
+    // flashing the maintainer measured while the engine ran on the background service.
+    no_console_window(&mut command);
+    command.output().map_err(|error| {
+        PublicError::new(
+            ErrorCode::ExternalProcessFailed,
+            format!("failed to execute {}", program.display()),
+        )
+        .detail(error.to_string())
+    })
 }
 
 /// [`run_quiet`] for a program named as a string literal, which is how the platform tools are named here

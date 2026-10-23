@@ -1827,6 +1827,12 @@ Task Scheduler task:
   loop, and a `/End` from `service stop` does not restart it;
 - `service stop` is idempotent: `schtasks /End` also fails when there is nothing to end, and the
   daemon's own discovery record tells "nothing running" from "would not go";
+- at session end (logoff/shutdown) the windowless binary exits without a graceful teardown
+  (`ADR-0163`): its only possible console events are the session's own, teardown spawns would fail
+  with loader errors and dialogs, and logoff kills every process in the session anyway — the next
+  start's journal recovery owns the aftermath. `service start` re-arms a disabled task
+  (`/Change /ENABLE` before `/Run`), because `schtasks /Run` refuses one and the temporary-engine
+  switch had disabled it;
 - task name scoped to NekoTUI installation;
 - installer updates only task whose recorded path/install ID matches ours;
 - registered from a **user-scoped XML definition** (`<LogonTrigger><UserId>` plus

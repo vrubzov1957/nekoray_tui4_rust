@@ -559,3 +559,75 @@ dist\windows-amd64\nekotuid.exe service stop      :: idempotent; runs clean twic
 dist\windows-amd64\nekotuid.exe service uninstall
 schtasks /Query /TN NekoTUI\nekotuid              :: the task does not exist (exit 1)
 ```
+
+### 11.9 Follow-up defects from the live acceptance (2026-10-23, afternoon)
+
+The §8 build was accepted on the Windows host and three follow-up defects were reported:
+
+1. **Flashing consoles in daemon mode only.** Two console windows open and close every ~3-5 s
+   while the engine runs on the background service; embedded mode is clean. The windowless daemon
+   has no console, so every console child it starts is *given* one (`CREATE_NO_WINDOW` absent).
+   The periodic spawner is the TUI's **five-second router probe** → the daemon's carrier read
+   (`daemon_answers`) → `wsl.exe` / `docker.exe` in `neko-runtime/src/zapret/carrier.rs` — all
+   four `Command::new` sites there lacked the flag. Two windows per tick = the discovery pair
+   (`wsl -l --running -q` + one `wsl -d … docker info`). The service layer had the same class of
+   bug one level down: `run_quiet_with_env` (every `schtasks` the product makes) and Xray config
+   validation spawned console children without the flag.
+2. **The second engine switch to the background fails.** Background → temporary → background:
+   `Error: C:\Windows\System32\schtasks.exe command failed with exit code: 1`. The temporary
+   switch disabled the task (`set_autostart(false)` → `/Change /DISABLE`), and `schtasks /Run`
+   **refuses a disabled task** — so `service::start()` failed on exactly the state the previous
+   switch had produced. Same shape can surface at `just run-package` when the last transition
+   left the task disabled.
+3. **A `taskkill.exe` error dialog at every PC shutdown** (`0xC0000142`). The windowless daemon's
+   only possible console events are `CTRL_LOGOFF`/`CTRL_SHUTDOWN` (it has no console, so `ctrl_c`
+   cannot be a person pressing Ctrl+C). The graceful teardown then ran and spawned console
+   children — the WARP sidecar's `terminate()` spawned a **bare `taskkill` from `PATH`** with no
+   creation flags — into a session that is already being torn down; the child fails to initialize
+   and Windows shows the loader's error dialog. The teardown is also moot: logoff terminates every
+   process in the session, engines included, and the aftermath is exactly what the journal
+   recovery at the next start exists for.
+
+#### Fixes (commit follows §8's)
+
+| File | Change |
+| --- | --- |
+| `crates/neko-platform/src/process.rs` | `run_quiet_with_env` applies `no_console_window` — the choke point for every platform-helper spawn (`schtasks` included) |
+| `crates/neko-platform/src/service.rs` | `start()` on Windows runs `/Change /ENABLE` (best effort) before `/Run` — the Windows spelling of the macOS `bootstrap`+`kickstart` re-arm |
+| `crates/neko-runtime/src/warp/engine.rs` | `terminate()` uses `%SystemRoot%\System32\taskkill.exe`, never `PATH`, with `CREATE_NO_WINDOW` |
+| `crates/neko-runtime/src/zapret/carrier.rs` | `run_program`, `detect_wsl`, `wsl_docker_answers` set the flag (the other site already did) |
+| `crates/neko-runtime/src/xray/mod.rs` | config validation sets the flag |
+| `bins/nekotuid/src/lib.rs` | the windowless binary skips the graceful stop on the shutdown signal and exits; the console binary keeps it (`Announce::Stdout` is the only arm whose `ctrl_c` can be a person) |
+
+`ADR-0163` records the two decisions (exit-at-session-end; start re-arms a disabled task).
+
+#### Verification (2026-10-23)
+
+- `cargo fmt --all -- --check` · `cargo check --workspace --all-targets --locked` ·
+  `--all-features` — clean.
+- `cargo test --workspace --locked --no-fail-fast` — 1570 passed / 10 failed / 6 ignored; the 10
+  are the same pre-existing environmental set §8.4 reproduced on the clean tree (4
+  identity/owner-lock `ps failed: Operation not permitted`, 2 `warp::engine`, 4
+  `zapret::lan_relay`). Nothing new.
+- `scripts/verify-static.py` — 235 / 0 / 1 (known hygiene notice).
+- Clippy attribution — 429 pre-existing findings at `HEAD`; **0** on lines added here.
+- MSVC cross-check (rustup 1.98.1 toolchain, scratch `target/win-check`, deleted after):
+  `cargo check -p neko-platform -p neko-runtime --all-targets --locked --target
+  x86_64-pc-windows-msvc` — clean.
+
+#### Additional acceptance steps (append to §11.8)
+
+```bat
+:: 8. no flashing consoles while the engine is on the background service
+schtasks /Run /TN NekoTUI\nekotuid
+just run-package          :: switch the engine to background (b); watch the desktop ~2 min
+                          :: no console window may appear or flash
+
+:: 9. background -> temporary -> background must work repeatedly
+:: press (b) to temporary, then (b) to background again; both must succeed
+                          :: (the second switch used to fail with schtasks exit 1)
+
+:: 10. no taskkill dialog at shutdown
+:: with the engine on the background service, shut the PC down normally
+                          :: no "taskkill.exe - Ошибка приложения (0xC0000142)" dialog
+```

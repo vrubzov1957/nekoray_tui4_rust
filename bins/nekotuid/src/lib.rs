@@ -200,7 +200,22 @@ pub async fn run_daemon(addr: SocketAddr, announce: Announce) -> Result<()> {
     let server = ApiServer::serve_listener(app.clone(), token, listener);
     tokio::select! {
         result = server => result.map_err(anyhow::Error::msg)?,
-        () = shutdown_signal() => { let _ = app.stop_runtime().await; }
+        () = shutdown_signal() => {
+            // The windowless binary has no console, so the only console events it can ever
+            // receive are `CTRL_LOGOFF_EVENT` and `CTRL_SHUTDOWN_EVENT` — the session itself is
+            // ending. A graceful stop there spawns console children (the WARP sidecar's
+            // `taskkill`, and anything else the teardown reaches for) into a session that is
+            // already being torn down: each child fails to initialize with `0xC0000142` and
+            // Windows announces it with an error dialog on the way out. The teardown is also
+            // moot — logoff and shutdown terminate every process in the session, engines
+            // included — and the aftermath is exactly what the identity-checked journal
+            // recovery at the next start exists for. So the windowless binary skips it and
+            // exits; only the console binary, whose `ctrl_c` is a person in a terminal, runs
+            // the graceful stop.
+            if announce == Announce::Stdout {
+                let _ = app.stop_runtime().await;
+            }
+        }
     }
     let _ = std::fs::remove_file(paths.daemon_file());
     Ok(())
