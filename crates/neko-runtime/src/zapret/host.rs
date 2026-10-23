@@ -48,6 +48,25 @@ pub use linux::HostEngine;
 #[cfg(not(target_os = "linux"))]
 pub use pending::HostEngine;
 
+/// Whether this platform's [`HostEngine`] is a real engine rather than the refusing placeholder.
+///
+/// `true` exactly where `HostEngine::new` can return `Ok`: Linux's supervised `nfqws`. On macOS the
+/// `zapretd` arm is retired (ADR-0044) and on Windows the `winws` backend still arrives in
+/// bootstrap step Z5, so the constructor there **always** refuses — and a fallback that attempted it
+/// would only retitle a failure with advice nobody can act on: the reported `winws is not installed …
+/// fetch it with 'just zapret-dev-setup'` on a machine whose raw tier runs entirely in container
+/// exits. `neko_control::ZapretService::enable_at` asks this before trying the deprecated host
+/// placement (ADR-0160).
+///
+/// Whether the engine is *installed* is deliberately not part of the answer: a Linux host without
+/// `nfqws` on disk still takes the fallback and gets the resolver's own reason back, which names the
+/// concrete path. This predicate is about the backend existing in the build, not about bytes on the
+/// machine.
+#[must_use]
+pub const fn host_engine_backend_exists() -> bool {
+    cfg!(target_os = "linux")
+}
+
 /// The engine's name as the resolver and the argv spell it.
 ///
 /// Shared by the two arms that can build an engine rather than repeated in each: a divergence here
@@ -416,6 +435,49 @@ mod pending {
             );
             assert_eq!(error.detail.as_deref(), Some("not installed"));
         }
+    }
+}
+
+/// The predicate agrees with the constructor, on every platform — which is the whole contract.
+///
+/// A drifted pair is the failure this exists to catch: `enable_at` reading `true` where
+/// `HostEngine::new` refuses would resurrect the stale placeholder message ADR-0160 removes, and
+/// reading `false` where an engine could be built would silently drop ADR-0041 decision 2's
+/// fallback on a machine without a container runtime. So the test builds the engine the predicate
+/// claims is possible and asserts the two answers are the same one.
+#[cfg(test)]
+mod backend_predicate_tests {
+    use super::{HostEngine, host_engine_backend_exists};
+    use crate::zapret::{ZapretEngineInfo, ZapretPlacement};
+    use neko_domain::RawEngineKind;
+    use std::path::{Path, PathBuf};
+
+    /// The engine is constructible exactly where [`host_engine_backend_exists`] says it is.
+    #[test]
+    fn the_predicate_agrees_with_the_constructor() {
+        let info = ZapretEngineInfo {
+            kind: RawEngineKind::Nfqws,
+            path: PathBuf::from("/nonexistent/nfqws"),
+            version: String::new(),
+            // Available, so the Linux arm's `unavailable_error` check passes and the constructor's
+            // answer is decided by the backend alone — the thing the predicate claims to answer.
+            available: true,
+            unavailable_reason: None,
+            foreign_install_detected: false,
+        };
+        let built = HostEngine::new(
+            &info,
+            Path::new("/tmp"),
+            PathBuf::from("/tmp/run"),
+            PathBuf::from("/tmp/assets"),
+            ZapretPlacement::Embed,
+        )
+        .is_ok();
+        assert_eq!(
+            built,
+            host_engine_backend_exists(),
+            "the predicate and the constructor disagree about this platform's host engine"
+        );
     }
 }
 

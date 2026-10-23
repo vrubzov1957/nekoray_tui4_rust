@@ -714,6 +714,112 @@ impl ZapretService {
     }
 }
 
+/// The port an `exit_up` for `strategy` in `role` should re-point, when one already exists.
+///
+/// Three facts must agree before a port is reused, and each one is a defect that was reported when
+/// it was missing:
+///
+/// * **The strategy and the engine** (`ADR-0086`): the same name exists once per engine, so
+///   reusing by name alone re-pointed one engine's exit at the other engine's container.
+/// * **The role** — the fix for the collision with a running sweep: `+` on a row whose strategy was
+///   *being measured* reused the probe's port, so the channel's start removed the sweep's instrument
+///   (`docker rm` by the port's name) and the sweep's teardown then removed the channel that had
+///   taken the port back — `nekotui-zapret-exit-2081 is removing`, reported as "the engine refused
+///   this strategy". A probe keeps its port until the measurement that started it is over; a channel
+///   starts on the next free slot (ADR-0160).
+/// * **A port label at all**: a container the runtime lists without one names no listener, and
+///   `None` from this function is the "allocate" answer.
+///
+/// A **new** probe starts at the top of the block and a new channel at the bottom (ADR-0160's
+/// follow-up), but an existing probe is reused where it lies: a stale exited probe on a low slot is
+/// re-used once, then removed by the sweep that started the new measurement. That is the only case
+/// where a test can still appear below the top, and it costs one test rather than a permanent slot.
+fn reusable_exit_port(
+    existing: &[exit::ExitRecord],
+    strategy: &ZapretStrategySummary,
+    role: exit::ZapretExitRole,
+) -> Option<u16> {
+    existing
+        .iter()
+        .find(|record| {
+            record.strategy.as_deref() == Some(strategy.name.as_str())
+                && record.engine == Some(strategy.engine)
+                && record.role == role
+        })
+        .and_then(|record| record.host_port)
+}
+
+/// The refusal a pinned slot deserves when a running measurement holds it, or `None`.
+///
+/// The same question [`ZapretService::exit_up`] asks about a pinned port — "may this exit take the
+/// slot?" — for the one holder it used to be blind to. The SOCKS half is asked one layer up
+/// (`runtime_port_holder`); this is the container half, and only a **running probe** refuses: an
+/// exited container holding the name is removed and re-created by the ordinary path, which is what
+/// a stale instrument wants anyway.
+///
+/// The wording is `release_aux_exit`'s verbatim, on purpose: a slot occupied by a measurement is one
+/// fact with two entry points, and two spellings of "wait for the test" would be two chances for a
+/// user to be told something else.
+fn pinned_probe_conflict(existing: &[exit::ExitRecord], port: u16) -> Option<PublicError> {
+    let row = existing.iter().find(|record| {
+        record.host_port == Some(port) && record.is_running() && record.role.is_probe()
+    })?;
+    let strategy = row.strategy.as_deref().unwrap_or("a strategy");
+    Some(PublicError::new(
+        ErrorCode::Conflict,
+        format!("AUX slot {port} is measuring {strategy}"),
+    )
+    .detail(
+        "a strategy test publishes its probe from the same AUX pool, at its top, so the slot is busy \
+         until the test finishes; moving the probe would re-point a measurement that is already \
+         running. Press `+` to start this strategy on the next free slot, or `shift+<n>` for a \
+         different named slot",
+    ))
+}
+
+/// Whether a failed **container** start is a case for the deprecated host engine.
+///
+/// The fallback exists for one question only: "this machine or this placement cannot run the
+/// strategy at all" (ADR-0041 decision 2, ADR-0044 decision 2). It does not exist to retry a call
+/// that was refused for a reason the user can act on, and retrying such a call is not harmless —
+/// on Linux the host path would start `nfqws` over a tier the user is already running, on a port
+/// or a slot that the refusal had just protected.
+///
+/// So the applicable codes are the ones a **start** can fail with when the container tier itself
+/// cannot serve:
+///
+/// * [`ErrorCode::UnsupportedEnvironment`] — no runtime, or a mount the container cannot see. This
+///   is the case ADR-0041 decision 2 was written for.
+/// * [`ErrorCode::ExternalProcessFailed`] — a runtime whose daemon/CLI refuses.
+/// * [`ErrorCode::Timeout`] — the runtime did not answer, which is the same "cannot serve now".
+/// * [`ErrorCode::NotFound`] — the exit image is not built ([`ZapretService::exit_up_with`] reports
+///   the missing image this way; a strategy selector typo also lands here and is answered the same
+///   way by both placements).
+/// * [`ErrorCode::ZapretCapabilityUnsupported`], [`ErrorCode::ZapretIncompatibleField`],
+///   [`ErrorCode::ZapretLuaUnknownFunction`] and [`ErrorCode::ZapretAssetMissing`] — the container's
+///   engine/document could not express the strategy.
+///
+/// Everything else is the **call's** answer and stops there:
+/// [`ErrorCode::Conflict`] (a slot held by a SOCKS connection or a running probe),
+/// [`ErrorCode::PortBusy`] (the pool is full), [`ErrorCode::InvalidArgument`] (a port outside the
+/// exit range, an ambiguous selector, or a token the command-line file cannot carry),
+/// [`ErrorCode::Cancelled`] (the user stopped it), and the store's errors. Falling back on one of
+/// those would take a different path on the user's behalf, and the reported defect was exactly
+/// that: a refused pinned start answered with `winws` advice on a machine that has no `winws`.
+fn host_fallback_applicable(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::UnsupportedEnvironment
+            | ErrorCode::ExternalProcessFailed
+            | ErrorCode::Timeout
+            | ErrorCode::NotFound
+            | ErrorCode::ZapretCapabilityUnsupported
+            | ErrorCode::ZapretIncompatibleField
+            | ErrorCode::ZapretLuaUnknownFunction
+            | ErrorCode::ZapretAssetMissing
+    )
+}
+
 impl ZapretService {
     /// The catalog: every [`GroupKind::Zapret`] group and its strategies, in display order.
     ///
@@ -1273,8 +1379,24 @@ impl ZapretService {
     /// ordinary case and is spelled by [`Self::enable`], so the port never appears at a call site
     /// that has no opinion about it.
     ///
-    /// The fallback is unchanged: when the exit cannot be started at all, the deprecated host engine
-    /// is tried, and it ignores the port — a host engine owns no published port.
+    /// The fallback — when it exists at all: when the container exit cannot serve, the deprecated
+    /// host engine is tried **only on a platform whose host backend exists** and **only for a
+    /// failure the container placement is responsible for** (ADR-0160). A refused call — a slot
+    /// conflict, a full port pool, an invalid port — is not a reason to try another placement, and
+    /// the fallback ignores the port because a host engine owns no published one.
+    ///
+    /// # Why the fallback is gated, and what happens instead where it is
+    ///
+    /// On Windows `HostEngine` is the refusing placeholder (bootstrap step Z5) and on macOS the
+    /// `zapretd` arm is retired (ADR-0044), so an attempted fallback there can only *retitle* a
+    /// container failure as advice nobody can act on — the reported
+    /// `winws is not installed … fetch it with 'just zapret-dev-setup'` arriving on a machine whose
+    /// raw tier runs entirely in container exits, ending in a line that then contradicted it ("a
+    /// zapret exit is a container, so it needs no engine on this host"). Where no backend can
+    /// exist, the exit's own failure **is** the answer, carried as it stands with
+    /// [`with_container_tier_hint`] appended. A machine that genuinely has no container runtime is
+    /// still answered by the exit error itself: it is [`ErrorCode::UnsupportedEnvironment`] with the
+    /// ecosystem commands in its detail.
     ///
     /// # Errors
     ///
@@ -1287,7 +1409,21 @@ impl ZapretService {
     ) -> Result<ZapretEnableOutcome, PublicError> {
         match self.enable_exit(selector, port).await {
             Ok(outcome) => Ok(outcome),
-            Err(exit_error) => self.enable_host_engine(selector, exit_error).await,
+            // A runtime `if` rather than `cfg` so the two arms stay one readable decision and both
+            // compile everywhere — the platform fact itself lives in exactly one place,
+            // `neko_runtime::zapret::host_engine_backend_exists`, beside the constructors it
+            // describes (the rule `host.rs` already states for its own `cfg`s).
+            //
+            // `host_fallback_applicable` is the second half of the gate: a `Conflict`/`PortBusy`/
+            // `InvalidArgument` is the call's answer, not proof that the container tier cannot serve,
+            // and retrying it through another placement would override the user's own slot.
+            Err(exit_error)
+                if neko_runtime::zapret::host_engine_backend_exists()
+                    && host_fallback_applicable(exit_error.code) =>
+            {
+                self.enable_host_engine(selector, exit_error).await
+            }
+            Err(exit_error) => Err(with_container_tier_hint(exit_error)),
         }
     }
 
@@ -1628,8 +1764,14 @@ impl ZapretService {
         // report is already true and already recorded, and failing the test because a container
         // would not stop would throw away a real observation. A leftover exit is not silent either —
         // it is exactly what `nekotui zapret exit status` and the TUI's `m` window list.
+        //
+        // By [`ZapretExitTarget::Probe`], not by the port alone: by the time the measurement ends,
+        // the port may no longer hold what it held when the plan started — a user's `+` may have
+        // published a channel there once the instrument was gone (or once its own listing raced the
+        // teardown), and a name-based `docker rm` resolves whatever holds the name *now*. A
+        // measurement removes its instrument, and only its instrument (ADR-0160).
         if let Some(port) = planned.started {
-            let _ = self.exit_down(&ZapretExitTarget::Port { port }).await;
+            let _ = self.exit_down(&ZapretExitTarget::Probe { port }).await;
         }
         Ok(report)
     }
@@ -2082,7 +2224,8 @@ impl ZapretExit {
 ///
 /// Serializable because the TUI's `+` toggle sends one: an exit is stopped by naming what it *is*
 /// rather than by naming a container, and the three names here are the three ways a user can point at
-/// one — "all of them", "the one on this port", "the one running this strategy on this engine".
+/// one — "all of them", "the one on this port", "the one a measurement left running on this port",
+/// "the one running this strategy on this engine".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ZapretExitTarget {
@@ -2096,7 +2239,22 @@ pub enum ZapretExitTarget {
     /// made every `exit down --port` fail on the daemon path and work only in-process, where nothing
     /// is serialized at all. `All`, being a unit variant, was the one target that ever worked.
     Port { port: u16 },
-    /// The exit running this strategy **on this engine**.
+    /// The **probe** exit a measurement started on this port — and nothing else.
+    ///
+    /// The sweep tears its instrument down by the port it started it on, but a port's identity is
+    /// shared with channels (ADR-0047) and can change owners while a measurement is still finishing
+    /// its last words: the reported `nekotui-zapret-exit-2081 is removing` during a running `l` was a
+    /// channel's start and the sweep's teardown meeting on one name. A probe target therefore
+    /// carries the **role** as well as the port, so a measurement can only ever remove the kind of
+    /// container it created — `docker rm` by name can resolve to a container created after the
+    /// listing, and this is what makes that window harmless (ADR-0160).
+    Probe { port: u16 },
+    /// The exit running this strategy **on this engine**, as a **channel**.
+    ///
+    /// Transport only: a probe running the same strategy is a measurement's instrument, never the
+    /// object of a key. `+`/`shift+<n>` stop and move *their own* container, and a running sweep's
+    /// probe survives both (ADR-0052, ADR-0160) — a probe is torn down by [`Self::Probe`] by
+    /// whoever started it.
     ///
     /// Both halves, because `ADR-0086` gives the two engines the same strategy names on purpose: a
     /// target that named the strategy alone would select two containers, and did — it is how a probe
@@ -2122,8 +2280,13 @@ fn exit_matches(record: &exit::ExitRecord, target: &ZapretExitTarget) -> bool {
     match target {
         ZapretExitTarget::All => true,
         ZapretExitTarget::Port { port } => record.host_port == Some(*port),
+        ZapretExitTarget::Probe { port } => {
+            record.role.is_probe() && record.host_port == Some(*port)
+        }
         ZapretExitTarget::Strategy { name, engine } => {
-            record.strategy.as_deref() == Some(name.as_str()) && record.engine == Some(*engine)
+            record.is_transport()
+                && record.strategy.as_deref() == Some(name.as_str())
+                && record.engine == Some(*engine)
         }
     }
 }
@@ -2486,9 +2649,11 @@ impl ZapretService {
     /// * **Which strategy.** The argument, resolved against the catalog — the same resolution
     ///   `import` and `enable` use, so a strategy the CLI can enable is one an exit can run.
     /// * **Which port.** `port` when the caller named one, otherwise the port an exit already running
-    ///   this strategy publishes, otherwise the first free AUX port above the configured base. The
-    ///   middle case is what makes a repeated `exit up` idempotent instead of piling up exits, and it
-    ///   is the reason the port is the exit's identity rather than the strategy's.
+    ///   this strategy publishes, otherwise a free AUX port above the configured base. A **channel**
+    ///   takes the lowest free slot; a **probe** takes the highest one, so a test does not occupy the
+    ///   slot `+` would choose next ([`Self::allocate_probe_exit_port`]). The middle case is what
+    ///   makes a repeated `exit up` idempotent instead of piling up exits, and it is the reason the
+    ///   port is the exit's identity rather than the strategy's.
     /// * **Which container.** [`exit::container_name`] of that port, which is why re-pointing an exit
     ///   at a new strategy replaces a container rather than adding one.
     ///
@@ -2661,13 +2826,25 @@ impl ZapretService {
             )));
         }
         let existing = carrier.list().await.unwrap_or_default();
+        // A **pinned** slot held by a running measurement is refused before anything is removed.
+        // The container name below is the *port's* name (`nekotui-zapret-exit-2081`), so the
+        // removal a re-point performs would rip the sweep's probe out from under it — and the
+        // sweep's own teardown, resolving the same name, would then remove the channel that took
+        // the port back. That collision is the reported `2081 is removing` while `l` was running,
+        // and the refusal is the one `release_aux_exit` already makes for the same slot: a probe's
+        // slot frees itself when the test finishes (ADR-0160).
+        if let Some(port) = port
+            && let Some(error) = pinned_probe_conflict(&existing, port)
+        {
+            return Err(error);
+        }
         let host_port = match port {
             Some(port) => port,
-            None => existing
-                .iter()
-                .find(|record| record.strategy.as_deref() == Some(strategy.name.as_str()))
-                .and_then(|record| record.host_port)
-                .map_or_else(|| self.allocate_exit_port(&existing), Ok)?,
+            None => match reusable_exit_port(&existing, &strategy, role) {
+                Some(port) => port,
+                None if role.is_probe() => self.allocate_probe_exit_port(&existing)?,
+                None => self.allocate_exit_port(&existing)?,
+            },
         };
         // The slot's LAN state survives a strategy change unless the caller decided otherwise. It is
         // a property of the *port* the user chose (`shift+-`), not of the strategy that happens to
@@ -2719,8 +2896,12 @@ impl ZapretService {
         })
     }
 
-    /// The next free port of the shared AUX pool, skipping the ports the runtime holds or has
-    /// planned and the ports other exits publish on.
+    /// The lowest free port of the shared AUX pool for a **channel**, skipping the ports the runtime
+    /// holds or has planned and the ports other exits publish on.
+    ///
+    /// `+` walks **up** from the first slot; a measurement's probe walks **down** from the last one
+    /// ([`Self::allocate_probe_exit_port`]). Keeping the two directions apart is what stops a running
+    /// test from taking `2081` — the slot `+` would choose next — without introducing a second pool.
     ///
     /// # Errors
     ///
@@ -2729,6 +2910,27 @@ impl ZapretService {
     fn allocate_exit_port(&self, existing: &[exit::ExitRecord]) -> Result<u16, PublicError> {
         ports::allocate_reserved(
             neko_domain::ports::first_aux_port(self.base_port),
+            exit::HOST_PORT_SPAN,
+            &exit_port_reservations(self.runtime().ok(), existing),
+        )
+    }
+
+    /// The highest free port of the shared AUX pool for a **measurement's probe**.
+    ///
+    /// The probe keeps using the one pool (ADR-0047): it is still an exit, and a full pool must be
+    /// able to say `PortBusy` rather than publish a second range nobody owns. What changes is the
+    /// **direction**. `+` allocates from the bottom, so a test that allocated from the bottom too
+    /// occupied exactly the slot the user was about to take; the reported `AUX slot 2081 is
+    /// measuring …` was that collision, made worse by the probe's container being named after the
+    /// port (ADR-0160). Allocating the probe from the top leaves the ordinary slots free and makes
+    /// the two writers meet only when the pool is nearly full, where a refusal is the honest answer.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::PortBusy`] when every port in the pool is taken.
+    fn allocate_probe_exit_port(&self, existing: &[exit::ExitRecord]) -> Result<u16, PublicError> {
+        ports::allocate_reserved_down(
+            neko_domain::ports::last_aux_port(self.base_port),
             exit::HOST_PORT_SPAN,
             &exit_port_reservations(self.runtime().ok(), existing),
         )
@@ -2887,6 +3089,21 @@ pub fn container_tier_hint() -> &'static str {
 #[must_use]
 pub fn container_router_guidance() -> &'static str {
     neko_runtime::zapret::CARRIER_GUIDANCE
+}
+
+/// Append [`container_tier_hint`] to an error that the container tier itself produced.
+///
+/// The hint is the one sentence that stops a container failure from reading as "install the host
+/// engine": the exit is a container, and the machine needs no engine of its own. It belongs in the
+/// **detail**, not the message, because the footer is one clipped row and the command a user has to
+/// run is already in the detail the exit error carries (ADR-0160).
+fn with_container_tier_hint(mut error: PublicError) -> PublicError {
+    let detail = error.detail.get_or_insert_with(String::new);
+    if !detail.is_empty() {
+        detail.push_str("\n\n");
+    }
+    detail.push_str(container_tier_hint());
+    error
 }
 
 /// Recompose the two failures — the container exit's and the deprecated host engine's — into one.
@@ -3844,6 +4061,192 @@ mod tests {
         assert!(!exit_matches(&z2, &ZapretExitTarget::Port { port: 2081 }));
         assert!(exit_matches(&z1, &ZapretExitTarget::All));
         assert!(exit_matches(&legacy, &ZapretExitTarget::All));
+    }
+
+    /// `ADR-0160`: a measurement's instrument and a user's channel are two objects even when they
+    /// run the same strategy on the same kind of port, so the three target names must not be
+    /// synonyms. `Port` is the physical slot and matches either role; `Probe` is the sweep's
+    /// instrument and matches only a probe; `Strategy` is the user's channel and matches only a
+    /// channel. Without the last distinction a `+` toggle stopped a probe the user never started.
+    #[test]
+    fn a_probe_target_and_a_strategy_target_name_different_objects() {
+        let record = |role: exit::ZapretExitRole, port: u16| exit::ExitRecord {
+            name: format!("nekotui-zapret-exit-{port}"),
+            host_port: Some(port),
+            strategy: Some("general".to_owned()),
+            engine: Some(EngineFamily::Nfqws1),
+            queue: Some(200),
+            share_lan: false,
+            state: "Up 1 minute".to_owned(),
+            role,
+        };
+        let probe = record(exit::ZapretExitRole::Probe, 2081);
+        let channel = record(exit::ZapretExitRole::Transport, 2081);
+        let strategy = ZapretExitTarget::Strategy {
+            name: "general".to_owned(),
+            engine: EngineFamily::Nfqws1,
+        };
+        assert!(exit_matches(
+            &probe,
+            &ZapretExitTarget::Probe { port: 2081 }
+        ));
+        assert!(!exit_matches(
+            &channel,
+            &ZapretExitTarget::Probe { port: 2081 }
+        ));
+        assert!(exit_matches(&channel, &strategy));
+        assert!(
+            !exit_matches(&probe, &strategy),
+            "a `+` toggle must not stop the sweep's instrument"
+        );
+        assert!(
+            exit_matches(&probe, &ZapretExitTarget::Port { port: 2081 })
+                && exit_matches(&channel, &ZapretExitTarget::Port { port: 2081 }),
+            "the port target is the physical slot and names either role"
+        );
+    }
+
+    /// An automatic start reuses a port only when the strategy, the engine **and** the role agree.
+    /// Strategy alone was enough before the sweep collision: a `+` on a strategy being measured
+    /// reused the probe's slot, removed the probe by the slot-derived name, and the sweep's
+    /// teardown then removed the channel that had taken the slot back.
+    #[test]
+    fn an_automatic_start_reuses_a_slot_only_for_the_same_strategy_engine_and_role() {
+        let record = |port: u16, role: exit::ZapretExitRole| exit::ExitRecord {
+            name: format!("nekotui-zapret-exit-{port}"),
+            host_port: Some(port),
+            strategy: Some("general ALT11 [flowseal]".to_owned()),
+            engine: Some(EngineFamily::Nfqws1),
+            queue: Some(200),
+            share_lan: false,
+            state: "Up 1 minute".to_owned(),
+            role,
+        };
+        let existing = vec![
+            record(2081, exit::ZapretExitRole::Transport),
+            record(2082, exit::ZapretExitRole::Probe),
+        ];
+        let strategy = summary("general ALT11 [flowseal]");
+        assert_eq!(
+            reusable_exit_port(&existing, &strategy, exit::ZapretExitRole::Transport),
+            Some(2081)
+        );
+        assert_eq!(
+            reusable_exit_port(&existing, &strategy, exit::ZapretExitRole::Probe),
+            Some(2082),
+            "the sweep reuses its own instrument's slot"
+        );
+        let mut other_engine = strategy.clone();
+        other_engine.engine = EngineFamily::Nfqws2;
+        assert_eq!(
+            reusable_exit_port(&existing, &other_engine, exit::ZapretExitRole::Transport),
+            None,
+            "the same name on the other engine is a different container (ADR-0086)"
+        );
+        assert_eq!(
+            reusable_exit_port(
+                &existing,
+                &summary("another strategy"),
+                exit::ZapretExitRole::Transport
+            ),
+            None
+        );
+    }
+
+    /// A **pinned** slot held by a running probe is refused before anything is removed; an exited
+    /// probe or a channel on the same slot is not, because the ordinary re-point removes a dead
+    /// container and a channel is the user's own object to replace.
+    #[test]
+    fn only_a_running_probe_refuses_a_pinned_slot() {
+        let record = |role: exit::ZapretExitRole, state: &str| exit::ExitRecord {
+            name: "nekotui-zapret-exit-2081".to_owned(),
+            host_port: Some(2081),
+            strategy: Some("general".to_owned()),
+            engine: Some(EngineFamily::Nfqws1),
+            queue: Some(200),
+            share_lan: false,
+            state: state.to_owned(),
+            role,
+        };
+        assert!(
+            pinned_probe_conflict(
+                &[record(exit::ZapretExitRole::Transport, "Up 1 minute")],
+                2081
+            )
+            .is_none()
+        );
+        assert!(
+            pinned_probe_conflict(
+                &[record(
+                    exit::ZapretExitRole::Probe,
+                    "Exited (0) 2 seconds ago"
+                )],
+                2081
+            )
+            .is_none(),
+            "a stale instrument is removed by the ordinary path"
+        );
+        let refusal =
+            pinned_probe_conflict(&[record(exit::ZapretExitRole::Probe, "Up 4 seconds")], 2081)
+                .expect("a running probe holds the slot");
+        assert_eq!(refusal.code, ErrorCode::Conflict);
+        assert!(refusal.message.contains("2081"), "{}", refusal.message);
+        assert!(
+            refusal.message.contains("general"),
+            "the refusal names the measurement: {}",
+            refusal.message
+        );
+        let detail = refusal.detail.as_deref().unwrap_or_default();
+        assert!(
+            detail.contains("`+`") && detail.contains("`shift+<n>`"),
+            "the refusal has to answer the user's question with the keys that work: {detail}"
+        );
+        assert!(
+            detail.contains("at its top"),
+            "the refusal explains why ordinary slots are still free: {detail}"
+        );
+        assert!(
+            pinned_probe_conflict(&[record(exit::ZapretExitRole::Probe, "Up 4 seconds")], 2082)
+                .is_none(),
+            "another slot is not the probe's"
+        );
+    }
+
+    /// The fallback's scope, spelled as one list: a failure the container placement is responsible
+    /// for may try the deprecated host path; a refused call may not. The negative half is the
+    /// regression: falling back on a `Conflict` would answer a probe-held slot with a host engine,
+    /// and on Linux it would start `nfqws` over the user's own tier.
+    #[test]
+    fn only_a_placement_failure_is_a_case_for_the_deprecated_host_engine() {
+        for code in [
+            ErrorCode::UnsupportedEnvironment,
+            ErrorCode::ExternalProcessFailed,
+            ErrorCode::Timeout,
+            ErrorCode::NotFound,
+            ErrorCode::ZapretCapabilityUnsupported,
+            ErrorCode::ZapretIncompatibleField,
+            ErrorCode::ZapretLuaUnknownFunction,
+            ErrorCode::ZapretAssetMissing,
+        ] {
+            assert!(
+                host_fallback_applicable(code),
+                "{code:?}: the container tier could not serve"
+            );
+        }
+        for code in [
+            ErrorCode::Conflict,
+            ErrorCode::PortBusy,
+            ErrorCode::InvalidArgument,
+            ErrorCode::Cancelled,
+            ErrorCode::IoError,
+            ErrorCode::DatabaseError,
+            ErrorCode::Internal,
+        ] {
+            assert!(
+                !host_fallback_applicable(code),
+                "{code:?}: the call's answer is not a reason to try another placement"
+            );
+        }
     }
 
     /// The engine half of a selector: only a prefix that *is* an engine qualifies the rest, so a

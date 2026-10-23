@@ -2073,9 +2073,10 @@ impl AppService {
                 format!("AUX slot {port} is measuring {strategy}"),
             )
             .detail(
-                "a strategy test publishes its probe from the same AUX pool, so the slot is busy \
-                 until the test finishes; moving the probe would re-point a measurement that is \
-                 already running",
+                "a strategy test publishes its probe from the same AUX pool, at its top, so the slot \
+                 is busy until the test finishes; moving the probe would re-point a measurement that \
+                 is already running. Press `+` to start this strategy on the next free slot, or \
+                 `shift+<n>` for a different named slot",
             ));
         }
         // By **port**, which is what this function was given and what names exactly one container.

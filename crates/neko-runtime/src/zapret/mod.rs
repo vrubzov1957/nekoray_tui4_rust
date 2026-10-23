@@ -116,7 +116,7 @@ pub use exit::{
     container_name as exit_container_name, parse_records as exit_parse_records, plan as exit_plan,
     reset as exit_reset, write as exit_write,
 };
-pub use host::HostEngine;
+pub use host::{HostEngine, host_engine_backend_exists};
 pub use lan_relay::{
     LanPublisher, LanRelay, Published as LanPublished, relay_target as lan_relay_target,
 };
