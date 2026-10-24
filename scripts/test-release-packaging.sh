@@ -64,6 +64,22 @@ printf 'background daemon fake %s\n' "v$version"
 EOF_BIN
         chmod 0755 "$stage/nekotui-win-helper.exe" "$stage/nekotuid-background.exe"
     fi
+    # The launch pair every bundle carries (iteration 64): `start` and `start_sticky`, of which only
+    # the spelling differs per platform. Stubs for the same reason as the binaries above — what this
+    # smoke exercises is the archive and the bundle verifier, and both now require these members.
+    if [ -n "$suffix" ]; then
+        for name in start.cmd start_sticky.cmd; do
+            printf '@echo off\r\n' > "$stage/$name"
+        done
+    else
+        for name in start.sh start_sticky.sh; do
+            cat > "$stage/$name" <<'EOF_LAUNCH'
+#!/bin/sh
+printf 'launch stub\n'
+EOF_LAUNCH
+            chmod 0755 "$stage/$name"
+        done
+    fi
     chmod 0755 "$stage/nekotui$suffix" "$stage/nekotuid$suffix" \
         "$stage/bin/sing-box$suffix" "$stage/bin/xray$suffix" "$stage/bin/usque$suffix"
 

@@ -31,6 +31,13 @@ PLATFORMS = {
 # engine and is required for the same reason the two runtimes are: it ships in the archive (rule
 # §22.20) and a bundle without it installs an emergency channel that cannot start.
 REQUIRED_MEMBERS = ("nekotui", "nekotuid", "bin/sing-box", "bin/xray", "bin/usque")
+# The launch pair every bundle carries (iteration 64): `start` runs the bundle beside itself and
+# `start_sticky` runs `start` with `NEKOTUI_RESTORE=full` (`ADR-0166`). They are named per platform
+# because the file a person runs is a shell script on Unix and a batch file on Windows — and they are
+# required for the same reason the engines are: a bundle without them is a directory of binaries that
+# documents how to start it, which is the thing they exist to remove.
+LAUNCH_MEMBERS = ("start.sh", "start_sticky.sh")
+LAUNCH_MEMBERS_WINDOWS = ("start.cmd", "start_sticky.cmd")
 # Members no bundle may carry. A local preflight may stage these for a local
 # run, and this script archives the directory verbatim, so a staging directory that still holds an
 # engine would publish it — the one act ADR-0031 exists to avoid. Missing is fine, present is not.
@@ -80,6 +87,8 @@ def verify_staging(source: Path, platform: str) -> None:
         # without it installs a service whose action is a console window, which is the defect the
         # binary exists to remove.
         missing.append("nekotuid-background.exe")
+    launch = LAUNCH_MEMBERS_WINDOWS if platform.startswith("windows-") else LAUNCH_MEMBERS
+    missing.extend(member for member in launch if not (source / member).is_file())
     if missing:
         raise RuntimeError(f"{source} is incomplete; missing: {', '.join(missing)}")
 

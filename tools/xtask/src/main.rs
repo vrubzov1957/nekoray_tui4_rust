@@ -1303,6 +1303,36 @@ async fn package(target: Option<&str>) -> Result<()> {
             std::fs::copy(name, root.join(name))?;
         }
     }
+    // The launch pair (iteration 64). A staged bundle is a directory that gets handed to somebody,
+    // and "which binary, which variables, which working directory" is three answers they should not
+    // have to look up: `start` runs the bundle beside itself and `start_sticky` runs `start` with
+    // `NEKOTUI_RESTORE=full` (`ADR-0166`). The files are copied **verbatim** from `packaging/launch`
+    // rather than generated per platform — the only platform difference is which pair a host can run,
+    // and both pairs are committed so a bundle carries the ones its own platform uses.
+    //
+    // `std::fs::copy` carries the source's permission bits, and the mode is set again here anyway:
+    // a checkout whose executable bit was lost (a zip of the repository, a Windows `core.fileMode`)
+    // would otherwise ship a launcher nobody can run.
+    let launch = if target.contains("windows") {
+        ["start.cmd", "start_sticky.cmd"]
+    } else {
+        ["start.sh", "start_sticky.sh"]
+    };
+    for name in launch {
+        let source = Path::new("packaging/launch").join(name);
+        let destination = root.join(name);
+        std::fs::copy(&source, &destination)
+            .with_context(|| format!("copy {}", source.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Only for the pair the platform actually executes: a `.cmd` staged on a Unix host for a
+            // Windows target is data, and giving it an execute bit would say otherwise.
+            if !target.contains("windows") {
+                std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o755))?;
+            }
+        }
+    }
     println!(
         "package staged at {} for target {target} (platform {platform})",
         root.display()

@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased — iteration 64
+
+### A staged bundle carries the two files a person runs (`ADR-0168`)
+
+- **`start` and `start_sticky`, in `packaging/launch/`.** `start.sh` / `start_sticky.sh` for macOS and
+  Linux, `start.cmd` / `start_sticky.cmd` for Windows — a batch file needs no execution policy and no
+  POSIX shell, which a stock Windows host has neither of. `just package`, `package-target` and the
+  release workflow all stage the pair next to `nekotui` in `dist/<platform>/`.
+- **`start` is three things and nothing else**: it finds the binary beside itself, clears
+  `NEKOTUI_HOME` and `NEKOTUI_DAEMON_EXE` (the two a development shell leaves behind, which would point
+  the bundle at `target/dev-home` and at a daemon from a build tree), and executes it with the
+  arguments it was given. It exports **no** engine path — the product resolves `bin/sing-box`,
+  `bin/xray` and `bin/usque` beside itself and prefers them over the environment (`ADR-0018`) — and it
+  selects no backend and moves no port (`ADR-0063`).
+- **`start_sticky` is `start` plus one variable**: it sets `NEKOTUI_RESTORE=full` and calls `start`,
+  so the pair cannot drift apart. It restores nothing by itself — the policy reaches the install (`d`)
+  and the daemon acts on it (`ADR-0166`), which the file's header says plainly.
+- **One staging point.** The copy lives in `xtask package`, the function every packaging path goes
+  through, so `package-macos`/`-linux`/`-windows`, `just package-target` and both release-workflow jobs
+  carry the pair without a per-path step. The files are copied verbatim and their mode is set again
+  afterwards, because a checkout that lost the executable bit would otherwise ship a launcher nobody
+  can run.
+- **The packaging refuses a bundle without them.** `scripts/archive-release.py` and
+  `scripts/verify-release-bundle.py` require the pair per platform — `.sh` must not satisfy a Windows
+  bundle — and `scripts/test-release-packaging.sh` stages stubs so the fabricated bundles keep the
+  shape of a real staging directory.
+- **The installer is untouched on purpose**: an installed release generates its own launchers in
+  `bin/`, pointing at `versions/<version>/` and following `current` across upgrades. The pair in the
+  archive is what a staged or unpacked bundle is started with.
+- **Measured on the staged macOS bundle**: `dist/darwin-arm64/start.sh paths` with a dirty
+  `NEKOTUI_HOME` resolves the platform's own application directories, and `start_sticky.sh --help`
+  reaches the binary through `start.sh` — both exit 0.
+
 ## Unreleased — iteration 63
 
 ### A start brings back what the daemon last saw, through the `f` transaction (`ADR-0166`)

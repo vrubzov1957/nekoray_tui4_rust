@@ -88,14 +88,49 @@ archive expands to:
 dist/darwin-arm64/
 ├── nekotui
 ├── nekotuid
+├── nekotui-helper
+├── start.sh              # runs the bundle beside it
+├── start_sticky.sh       # the same, with the restore policy set
 ├── bin/sing-box
 ├── bin/xray
+├── bin/usque
 ├── README.md
 └── THIRD_PARTY_NOTICES
 ```
 
-Windows additionally carries `nekotui-win-helper.exe`. The workspace version is not part of the
-directory name; it lives in `dist/version.txt` once release metadata is generated.
+Windows additionally carries `nekotui-win-helper.exe` and `nekotuid-background.exe`, and its launch
+pair is `start.cmd` / `start_sticky.cmd` instead of the two `.sh` files — a batch file needs no
+execution policy and no POSIX shell, which a stock Windows host has neither of. The workspace version
+is not part of the directory name; it lives in `dist/version.txt` once release metadata is generated.
+
+### Launching a staged bundle
+
+`start` and `start_sticky` are the two files a person runs. They live in `packaging/launch/` and are
+copied into every staged bundle by `xtask package`, so `just package`, `just package-target` and the
+release workflow all carry them without a separate step — and `scripts/archive-release.py` refuses to
+archive a bundle that lost either one.
+
+```sh
+dist/darwin-arm64/start.sh            # the bundle, as it is
+dist/darwin-arm64/start_sticky.sh     # the same, with NEKOTUI_RESTORE=full
+```
+
+`start` does three things and nothing else: it finds the binary beside itself, clears the two
+variables a **development** shell leaves behind (`NEKOTUI_HOME`, `NEKOTUI_DAEMON_EXE` — they would
+point the bundle at `target/dev-home` and at a daemon from a build tree), and executes it with the
+arguments it was given. It sets **no** engine path: the product resolves `bin/sing-box`, `bin/xray` and
+`bin/usque` beside itself and prefers them over the environment (`ADR-0018`), so a launcher that
+exported paths could only disagree with the directory it was shipped in. It also selects no backend —
+a running daemon wins, otherwise the runtime is owned embedded (`ADR-0063`).
+
+`start_sticky` is `start` plus one exported variable: it sets `NEKOTUI_RESTORE=full` and calls
+`start`, which is why the two cannot drift apart. On its own it restores nothing — the policy reaches
+the **install** (`d`) and the daemon acts on it, exactly as the section below describes. It is the
+file to hand somebody who wants "the thing that keeps working after a reboot".
+
+Both scripts are the portable form. An **installed** release (`install.sh`, `install.ps1`) generates
+its own launchers in `bin/`, which point at the versioned directory and follow `current`; the pair in
+the archive is what a staged or unpacked bundle is started with.
 
 `just run-package` starts that staged bundle exactly as an installed release would run: the binaries
 come from `dist/` instead of `target/debug/`, and the catalog, configuration and logs live in the

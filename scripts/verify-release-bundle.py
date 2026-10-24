@@ -87,11 +87,15 @@ def verify_archive(dist: Path, platform: str, extension: str) -> None:
             f"{archive.name}: expected one top-level directory {bundle}, found {sorted(roots)}"
         )
     required = ["nekotui", "nekotuid", "bin/sing-box", "bin/xray", "bin/usque"]
+    # The launch pair (iteration 64). Its members carry their own extension, so they are checked
+    # without the executable suffix the three binaries get.
+    launch = ["start.cmd", "start_sticky.cmd"] if suffix else ["start.sh", "start_sticky.sh"]
     if suffix:
         required.append("nekotui-win-helper")
         # The windowless daemon the Windows service registration starts (`ADR-0162`).
         required.append("nekotuid-background")
     missing = [member for member in required if f"{bundle}/{member}{suffix}" not in names]
+    missing += [member for member in launch if f"{bundle}/{member}" not in names]
     if missing:
         raise RuntimeError(f"{archive.name}: missing {', '.join(missing)}")
 
