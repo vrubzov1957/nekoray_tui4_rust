@@ -89,7 +89,7 @@ def verify_archive(dist: Path, platform: str, extension: str) -> None:
     required = ["nekotui", "nekotuid", "bin/sing-box", "bin/xray", "bin/usque"]
     # The launch pair (iteration 64). Its members carry their own extension, so they are checked
     # without the executable suffix the three binaries get.
-    launch = ["start.cmd", "start_sticky.cmd"] if suffix else ["start.sh", "start_sticky.sh"]
+    launch = ["start_nekotui.cmd", "start_nekotui_sticky.cmd"] if suffix else ["start_nekotui.sh", "start_nekotui_sticky.sh"]
     if suffix:
         required.append("nekotui-win-helper")
         # The windowless daemon the Windows service registration starts (`ADR-0162`).

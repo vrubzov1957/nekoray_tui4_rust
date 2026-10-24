@@ -1,14 +1,14 @@
 # Iteration 64 — working document
 
-**Assignment.** Launch scripts for a staged bundle: `start` and `start_sticky` (`.sh` on macOS/Linux,
+**Assignment.** Launch scripts for a staged bundle: `start_nekotui` and `start_nekotui_sticky` (`.sh` on macOS/Linux,
 the best of `sh`/`ps1`/`cmd` on Windows), living in a repository service directory, copied into
 `dist/<platform>/` beside `nekotui` by the packaging step — including where GitHub Actions assembles —
-so a bundle can be started without reading anything. `start` = the essence of `run-package` (adapted,
-simplified); `start_sticky` = the same with the `NEKOTUI_RESTORE` value that arms iteration 63's
+so a bundle can be started without reading anything. `start_nekotui` = the essence of `run-package` (adapted,
+simplified); `start_nekotui_sticky` = the same with the `NEKOTUI_RESTORE` value that arms iteration 63's
 restore (`ADR-0166`).
 
 **The maintainer's refinement, mid-iteration:** if it does not duplicate anything, put the whole launch
-in `start` and have `start_sticky` **call `start`** with the variable set. That is what was built.
+in `start_nekotui` and have `start_nekotui_sticky` **call `start_nekotui`** with the variable set. That is what was built.
 
 ## 1. What existed, and why `run-package` is not the answer
 
@@ -29,14 +29,14 @@ So the scripts keep the last two and drop the first three.
 
 ## 2. Decisions
 
-1. **`start` is the only launcher.** Find `nekotui` beside `$0`, clear the two dev variables, `exec`
+1. **`start_nekotui` is the only launcher.** Find `nekotui` beside `$0`, clear the two dev variables, `exec`
    with `"$@"`. No engine paths, no backend choice, no port.
-2. **`start_sticky` delegates** — `NEKOTUI_RESTORE=full`, `export`, `exec sh "$here/start.sh" "$@"`.
+2. **`start_nekotui_sticky` delegates** — `NEKOTUI_RESTORE=full`, `export`, `exec sh "$here/start_nekotui.sh" "$@"`.
    `sh <script>` rather than `<script>` so a zip-extracted bundle without execute bits still runs.
 3. **Windows gets `.cmd`.** `sh` needs Git Bash/MSYS; `.ps1` needs an execution policy a double-click
    does not grant (every `.ps1` in this repo is invoked with `-ExecutionPolicy Bypass`, which is right
    for a build step and wrong for a user-facing file); `.cmd` runs as it is. `START` is a cmd builtin,
-   so the file is `start.cmd` / `.\start.cmd`, and `start_sticky.cmd` uses `call "%~dp0start.cmd" %*`.
+   so the file is `start_nekotui.cmd` / `.\start_nekotui.cmd`, and `start_nekotui_sticky.cmd` uses `call "%~dp0start_nekotui.cmd" %*`.
 4. **The pair lives in `packaging/launch/`** — `packaging/` is where the assets that ship live.
 5. **The copy is a step of `xtask package`**, not of `scripts/package.sh`: it is the one function every
    path goes through (`just package`, `package-macos`/`-linux`/`-windows`, `just package-target`, both
@@ -52,14 +52,14 @@ So the scripts keep the last two and drop the first three.
 | Probe | Result |
 | --- | --- |
 | `sh -n` on both `.sh` scripts | clean |
-| stub bundle, `start.sh` with `NEKOTUI_HOME`/`NEKOTUI_DAEMON_EXE`/`NEKOTUI_SING_BOX` set | the two dev variables arrive **empty**, `NEKOTUI_RESTORE` unset, args (`--safe 'two words'`) intact |
-| stub bundle, `start_sticky.sh` | `NEKOTUI_RESTORE=full` in the child, even when `containers` was inherited (the file means what it says) |
-| real staged bundle: `dist/darwin-arm64/start.sh paths` with `NEKOTUI_HOME=target/dev-home` | resolves `~/Library/Application Support/NekoTUI` — the dev home was cleared |
-| real staged bundle: `start.sh --help`, `start_sticky.sh --help` | both reach the binary, exit 0 |
-| `archive-release.py::verify_staging`, unix fixture | complete bundle accepted; **missing `start_sticky.sh` refused** |
-| `archive-release.py::verify_staging`, windows fixture | complete `.cmd` pair accepted; **`.sh` in place of `.cmd` refused** (names `start_sticky.cmd`) |
+| stub bundle, `start_nekotui.sh` with `NEKOTUI_HOME`/`NEKOTUI_DAEMON_EXE`/`NEKOTUI_SING_BOX` set | the two dev variables arrive **empty**, `NEKOTUI_RESTORE` unset, args (`--safe 'two words'`) intact |
+| stub bundle, `start_nekotui_sticky.sh` | `NEKOTUI_RESTORE=full` in the child, even when `containers` was inherited (the file means what it says) |
+| real staged bundle: `dist/darwin-arm64/start_nekotui.sh paths` with `NEKOTUI_HOME=target/dev-home` | resolves `~/Library/Application Support/NekoTUI` — the dev home was cleared |
+| real staged bundle: `start_nekotui.sh --help`, `start_nekotui_sticky.sh --help` | both reach the binary, exit 0 |
+| `archive-release.py::verify_staging`, unix fixture | complete bundle accepted; **missing `start_nekotui_sticky.sh` refused** |
+| `archive-release.py::verify_staging`, windows fixture | complete `.cmd` pair accepted; **`.sh` in place of `.cmd` refused** (names `start_nekotui_sticky.cmd`) |
 | `sh scripts/test-release-packaging.sh` | PASS — 5 archives, 7 metadata assets, installer end-to-end |
-| `cargo run -p xtask --locked -- package` | `dist/darwin-arm64/` gains `start.sh` and `start_sticky.sh`, both `0755` |
+| `cargo run -p xtask --locked -- package` | `dist/darwin-arm64/` gains `start_nekotui.sh` and `start_nekotui_sticky.sh`, both `0755` |
 
 ## 4. Check log
 
@@ -78,5 +78,5 @@ So the scripts keep the last two and drop the first three.
 * The Windows `.cmd` pair was **written and reviewed, not executed** — no Windows host here. The
   PowerShell-free choice is what makes it plausible; the smoke exercises the archive, not the file.
 * `install.sh` does not put the pair in `bin/` (it has its own launchers). If a user of an *installed*
-  release ever asks for `start_sticky`, the answer is the `d` key plus the policy, not a second
+  release ever asks for `start_nekotui_sticky`, the answer is the `d` key plus the policy, not a second
   launcher — see `ADR-0168` decision 5.

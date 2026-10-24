@@ -15,10 +15,10 @@ not executed — §5 says exactly what was and was not measured).
 
 | # | Task | State |
 | --- | --- | --- |
-| 1.1 | `start` and `start_sticky` scripts, in a repository service directory | **done** — `packaging/launch/`, four files |
+| 1.1 | `start_nekotui` and `start_nekotui_sticky` scripts, in a repository service directory | **done** — `packaging/launch/`, four files |
 | 1.2 | `.sh` for macOS/Linux, the best of `sh`/`ps1`/`cmd` for Windows | **done** — `.sh` and **`.cmd`**, with the reason recorded (§3.2) |
-| 1.3 | `start` = the essence of `run-package`, adapted and simplified | **done** — the three repository-only steps dropped, the two that matter kept |
-| 1.4 | `start_sticky` = the same with the `NEKOTUI_RESTORE` value from iteration 63 | **done** — and it **delegates to `start`** rather than copying it (the maintainer's refinement) |
+| 1.3 | `start_nekotui` = the essence of `run-package`, adapted and simplified | **done** — the three repository-only steps dropped, the two that matter kept |
+| 1.4 | `start_nekotui_sticky` = the same with the `NEKOTUI_RESTORE` value from iteration 63 | **done** — and it **delegates to `start_nekotui`** rather than copying it (the maintainer's refinement) |
 | 1.5 | Copied next to `nekotui` in `dist/<platform>/` by the packaging step | **done** — in `xtask package`, so every path and both release-workflow jobs carry it |
 | 1.6 | The same where GitHub Actions assembles | **done** — `release.yml` calls `cargo run -p xtask -- package --target …`, and the assembly job verifies the archive |
 | 1.7 | A bundle without them is refused rather than shipped | **done** — `archive-release.py` + `verify-release-bundle.py`, per platform |
@@ -33,7 +33,7 @@ last one would be actively wrong in a bundle — the resolver prefers `<exe dir>
 `bin/xray` and `bin/usque` over the environment (`ADR-0018`), so an exported path could only disagree
 with the directory the bundle was shipped in.
 
-What survives into `start` is what a bundle genuinely needs:
+What survives into `start_nekotui` is what a bundle genuinely needs:
 
 ```sh
 here="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
@@ -46,18 +46,18 @@ plus a check that `nekotui` is actually there (a directory error that names itse
 found`). `NEKOTUI_HOME` and `NEKOTUI_DAEMON_EXE` are the two variables a **development** shell leaves
 behind; both would silently point the bundle at a build tree.
 
-`start_sticky` is the whole launcher plus one exported variable:
+`start_nekotui_sticky` is the whole launcher plus one exported variable:
 
 ```sh
 NEKOTUI_RESTORE=full
 export NEKOTUI_RESTORE
-exec sh "$here/start.sh" "$@"
+exec sh "$here/start_nekotui.sh" "$@"
 ```
 
 `sh <script>` rather than `<script>`: a bundle can arrive as a zip whose entries carry no execute bit,
 and a launcher that refuses to run over a permission bit is not a launcher.
 
-**Neither script restores anything.** The name `start_sticky` promises a *policy*, and the policy is
+**Neither script restores anything.** The name `start_nekotui_sticky` promises a *policy*, and the policy is
 the daemon's (`ADR-0166`): the run sets the value, `d` records it, and the daemon the login item
 starts — or the one `b` starts immediately — brings the exits, the resolver and the tunnels back. The
 header of both sticky files says so, because a name that promises more than the file does is how a
@@ -89,7 +89,7 @@ launcher nobody can run — the one thing these files exist to prevent.
 | **`.cmd`** | runs in `cmd.exe` as it is, from Explorer or a prompt, with no policy and no shell dependency |
 
 The one wrinkle is real and documented in the file: `START` is a cmd builtin, so the script is invoked
-as `start.cmd` or `.\start.cmd`. `start_sticky.cmd` uses `call "%~dp0start.cmd" %*` — the same
+as `start_nekotui.cmd` or `.\start_nekotui.cmd`. `start_nekotui_sticky.cmd` uses `call "%~dp0start_nekotui.cmd" %*` — the same
 delegation the POSIX pair gets from `exec`.
 
 ### 3.3 The pair is required, per platform
@@ -113,12 +113,12 @@ unpacked** bundle is started with (`ADR-0168` decision 5).
 | Probe | Result |
 | --- | --- |
 | `sh -n` on both `.sh` scripts | clean |
-| stub bundle: `start.sh` with `NEKOTUI_HOME`, `NEKOTUI_DAEMON_EXE` and `NEKOTUI_SING_BOX` set | the two dev variables arrive **empty**; `NEKOTUI_RESTORE` unset; `--safe 'two words'` arrives intact |
-| stub bundle: `start_sticky.sh`, with `NEKOTUI_RESTORE=containers` inherited | the child sees **`full`** — the file means what it says |
-| real bundle: `dist/darwin-arm64/start.sh paths` with `NEKOTUI_HOME=target/dev-home` | resolves `~/Library/Application Support/NekoTUI`; the dev home was cleared |
-| real bundle: `start.sh --help`, `start_sticky.sh --help` | both reach the binary and exit 0 |
-| `verify_staging` on a unix fixture | complete bundle accepted; **missing `start_sticky.sh` refused** |
-| `verify_staging` on a windows fixture | complete `.cmd` pair accepted; **`.sh` in place of `.cmd` refused**, naming `start_sticky.cmd` |
+| stub bundle: `start_nekotui.sh` with `NEKOTUI_HOME`, `NEKOTUI_DAEMON_EXE` and `NEKOTUI_SING_BOX` set | the two dev variables arrive **empty**; `NEKOTUI_RESTORE` unset; `--safe 'two words'` arrives intact |
+| stub bundle: `start_nekotui_sticky.sh`, with `NEKOTUI_RESTORE=containers` inherited | the child sees **`full`** — the file means what it says |
+| real bundle: `dist/darwin-arm64/start_nekotui.sh paths` with `NEKOTUI_HOME=target/dev-home` | resolves `~/Library/Application Support/NekoTUI`; the dev home was cleared |
+| real bundle: `start_nekotui.sh --help`, `start_nekotui_sticky.sh --help` | both reach the binary and exit 0 |
+| `verify_staging` on a unix fixture | complete bundle accepted; **missing `start_nekotui_sticky.sh` refused** |
+| `verify_staging` on a windows fixture | complete `.cmd` pair accepted; **`.sh` in place of `.cmd` refused**, naming `start_nekotui_sticky.cmd` |
 | `sh scripts/test-release-packaging.sh` | PASS — 5 archives, 7 metadata assets, installer end-to-end |
 | `cargo run -p xtask --locked -- package` | `dist/darwin-arm64/` gains both scripts at `0755` |
 
@@ -134,7 +134,7 @@ comment, and these four fire on exactly the mutation they are supposed to catch.
   endings), that they use `%~dp0` rather than a working-directory assumption, and that the packaging
   carries them. The honest acceptance step is §7.3.
 * **The installer's `bin/` launchers are unchanged**, so an installed release still has no
-  `start_sticky`. That is a decision (`ADR-0168` 5), not an omission.
+  `start_nekotui_sticky`. That is a decision (`ADR-0168` 5), not an omission.
 * **No reboot, no service install** was performed in this iteration; iteration 63's acceptance steps
   still stand.
 
@@ -156,13 +156,13 @@ comment, and these four fire on exactly the mutation they are supposed to catch.
 
 | File | Change |
 | --- | --- |
-| `packaging/launch/start.sh`, `start_sticky.sh` | **new** — the POSIX launcher and its policy wrapper |
-| `packaging/launch/start.cmd`, `start_sticky.cmd` | **new** — the Windows pair, no PowerShell, no Git Bash |
+| `packaging/launch/start_nekotui.sh`, `start_nekotui_sticky.sh` | **new** — the POSIX launcher and its policy wrapper |
+| `packaging/launch/start_nekotui.cmd`, `start_nekotui_sticky.cmd` | **new** — the Windows pair, no PowerShell, no Git Bash |
 | `tools/xtask/src/main.rs` | `package()` copies the platform's pair and sets its mode |
 | `scripts/archive-release.py` | `LAUNCH_MEMBERS` / `LAUNCH_MEMBERS_WINDOWS`, required in `verify_staging` |
 | `scripts/verify-release-bundle.py` | the pair required per platform in an archive |
 | `scripts/test-release-packaging.sh` | stages stubs for the pair |
-| `scripts/verify-static.py` | one invariant: the pair ships, `start_sticky` delegates, `start` never sets the policy |
+| `scripts/verify-static.py` | one invariant: the pair ships, `start_nekotui_sticky` delegates, `start_nekotui` never sets the policy |
 | `docs/release.md` | the bundle layout, and a "Launching a staged bundle" section |
 | `docs/adr/ADR-0168`, `CHANGELOG.md`, the working document | records |
 
@@ -170,14 +170,14 @@ comment, and these four fire on exactly the mutation they are supposed to catch.
 
 ## 7. Live acceptance, for the maintainer
 
-1. `just package`, then `dist/<platform>/start.sh` (or `start.cmd`): the product starts, and
-   `start.sh paths` shows the platform's own application directories even if the shell exports
+1. `just package`, then `dist/<platform>/start_nekotui.sh` (or `start_nekotui.cmd`): the product starts, and
+   `start_nekotui.sh paths` shows the platform's own application directories even if the shell exports
    `NEKOTUI_HOME`.
-2. `dist/<platform>/start_sticky.sh`, then `d`: the footer flash ends with `· connections will be
+2. `dist/<platform>/start_nekotui_sticky.sh`, then `d`: the footer flash ends with `· connections will be
    restored after a restart`, and after a reboot the exits, the resolver and the tunnels come back.
-3. **Windows:** `start.cmd` from Explorer and from `cmd` in the bundle directory; then
-   `start_sticky.cmd` + `d` + a reboot. This is the one path with no execution behind it.
-4. `unzip`/`tar -x` a release archive and run `./start.sh` from the unpacked directory — the mode and
+3. **Windows:** `start_nekotui.cmd` from Explorer and from `cmd` in the bundle directory; then
+   `start_nekotui_sticky.cmd` + `d` + a reboot. This is the one path with no execution behind it.
+4. `unzip`/`tar -x` a release archive and run `./start_nekotui.sh` from the unpacked directory — the mode and
    the shebang are what that exercises.
 
 ---
@@ -188,7 +188,7 @@ comment, and these four fire on exactly the mutation they are supposed to catch.
    not into a shell wrapper — and into both checkers, or the archive silently ships a shorter bundle.
 2. **A launcher exports no engine path.** The resolver's order (`<exe dir>/bin/*` first) is the
    contract; a launcher that disagrees with it is the bug.
-3. **`start_sticky` is a wrapper, not a copy.** The two files differ by one variable; the moment they
+3. **`start_nekotui_sticky` is a wrapper, not a copy.** The two files differ by one variable; the moment they
    diverge, one of them is wrong.
 4. **A name that promises a policy must say where the policy is recorded.** `sticky` means "the
    daemon will restore", not "this process will".

@@ -27,7 +27,7 @@ paths a user did not ask about, and it is not in the archive at all.
 
 ## Decision
 
-**1. `start` finds the binary beside itself and runs it — and does nothing else.**
+**1. `start_nekotui` finds the binary beside itself and runs it — and does nothing else.**
 
 ```sh
 here="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
@@ -47,24 +47,24 @@ repository's `run-package` exports them because it *is* a dev path; a bundle is 
 
 The launcher also selects no backend and moves no port: a compatible running daemon wins, otherwise
 the runtime is owned embedded, and both are the product's decision (`ADR-0063`). Arguments are passed
-through untouched, so `start.sh doctor`, `start.sh paths` and `start.sh --safe` all work.
+through untouched, so `start_nekotui.sh doctor`, `start_nekotui.sh paths` and `start_nekotui.sh --safe` all work.
 
-**2. `start_sticky` is `start` plus one exported variable, and it delegates.**
+**2. `start_nekotui_sticky` is `start_nekotui` plus one exported variable, and it delegates.**
 
 ```sh
 NEKOTUI_RESTORE=full
 export NEKOTUI_RESTORE
-exec sh "$here/start.sh" "$@"
+exec sh "$here/start_nekotui.sh" "$@"
 ```
 
 The whole difference is `NEKOTUI_RESTORE` (`ADR-0166`). Everything else — finding the binary, clearing
-the two dev variables, passing arguments — stays in `start`, so the pair cannot drift apart: a fix to
-the launcher is a fix to both. `exec sh "$here/start.sh"` rather than `exec "$here/start.sh"` because
+the two dev variables, passing arguments — stays in `start_nekotui`, so the pair cannot drift apart: a fix to
+the launcher is a fix to both. `exec sh "$here/start_nekotui.sh"` rather than `exec "$here/start_nekotui.sh"` because
 a bundle can arrive as a zip whose entries carry no execute bit, and a launcher that refuses to run
 over a permission bit is not a launcher.
 
 **The name promises more than a launch can, so the file says so.** A packaged run owns its runtime
-embedded and an embedded runtime dies with the process; the restore is the daemon's. `start_sticky`
+embedded and an embedded runtime dies with the process; the restore is the daemon's. `start_nekotui_sticky`
 records nothing by itself — it starts a session in which pressing `d` records the policy, and the
 daemon the login item starts (or the one `b` starts immediately) is what restores.
 
@@ -88,10 +88,10 @@ the repository, a Windows `core.fileMode` — would otherwise ship a launcher no
   repository owns is invoked as `powershell -NoProfile -ExecutionPolicy Bypass -File …`, which is fine
   for a build step and wrong for a file a user runs.
 * `.cmd` runs in `cmd.exe` as it is, from Explorer or from a prompt, with no policy and no shell
-  dependency. The one wrinkle is that `START` is a cmd builtin, so the file is invoked as `start.cmd`
-  (or `.\start.cmd`) — the header says so.
+  dependency. The one wrinkle is that `START` is a cmd builtin, so the file is invoked as `start_nekotui.cmd`
+  (or `.\start_nekotui.cmd`) — the header says so.
 
-`start_sticky.cmd` uses `call "%~dp0start.cmd" %*` for the same reason the POSIX pair uses `exec`:
+`start_nekotui_sticky.cmd` uses `call "%~dp0start_nekotui.cmd" %*` for the same reason the POSIX pair uses `exec`:
 one launcher, one place where the bundle is found.
 
 **5. The two checkers require the pair, and the installer is untouched.**
@@ -108,7 +108,7 @@ bundle pair to that layout would be a second launcher with a second set of rules
 
 * A staged or unpacked bundle is started by one file, on all five platforms, without a shell that may
   not exist and without a variable that points at a build tree.
-* `start_sticky` is the answer to "how do I get it to come back after a reboot", and the honest answer
+* `start_nekotui_sticky` is the answer to "how do I get it to come back after a reboot", and the honest answer
   it gives — press `d`, the daemon restores — is the same one the docs and the footer flash give.
 * The bundle grows by two files (~1.5 KB each); the archive, the installer contract and the checksum
   metadata are unaffected.
@@ -116,6 +116,6 @@ bundle pair to that layout would be a second launcher with a second set of rules
   shape as a real staging directory — the smoke fails if the requirement and the staging disagree.
 * `just run-package` is unchanged: it is the repository's launcher, with the dev engine paths and the
   bundle-member checks, and it is not what a user has.
-* A user who unpacks an archive and double-clicks `start.cmd` on Windows, or runs `./start.sh` on
+* A user who unpacks an archive and double-clicks `start_nekotui.cmd` on Windows, or runs `./start_nekotui.sh` on
   macOS/Linux, gets the product's own home, its own engines and its own backend choice — nothing the
   launcher decided.

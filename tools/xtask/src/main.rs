@@ -1305,7 +1305,7 @@ async fn package(target: Option<&str>) -> Result<()> {
     }
     // The launch pair (iteration 64). A staged bundle is a directory that gets handed to somebody,
     // and "which binary, which variables, which working directory" is three answers they should not
-    // have to look up: `start` runs the bundle beside itself and `start_sticky` runs `start` with
+    // have to look up: `start_nekotui` runs the bundle beside itself and `start_nekotui_sticky` runs `start_nekotui` with
     // `NEKOTUI_RESTORE=full` (`ADR-0166`). The files are copied **verbatim** from `packaging/launch`
     // rather than generated per platform — the only platform difference is which pair a host can run,
     // and both pairs are committed so a bundle carries the ones its own platform uses.
@@ -1314,9 +1314,9 @@ async fn package(target: Option<&str>) -> Result<()> {
     // a checkout whose executable bit was lost (a zip of the repository, a Windows `core.fileMode`)
     // would otherwise ship a launcher nobody can run.
     let launch = if target.contains("windows") {
-        ["start.cmd", "start_sticky.cmd"]
+        ["start_nekotui.cmd", "start_nekotui_sticky.cmd"]
     } else {
-        ["start.sh", "start_sticky.sh"]
+        ["start_nekotui.sh", "start_nekotui_sticky.sh"]
     };
     for name in launch {
         let source = Path::new("packaging/launch").join(name);

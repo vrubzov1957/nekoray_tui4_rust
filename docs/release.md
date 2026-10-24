@@ -89,8 +89,8 @@ dist/darwin-arm64/
 ├── nekotui
 ├── nekotuid
 ├── nekotui-helper
-├── start.sh              # runs the bundle beside it
-├── start_sticky.sh       # the same, with the restore policy set
+├── start_nekotui.sh              # runs the bundle beside it
+├── start_nekotui_sticky.sh       # the same, with the restore policy set
 ├── bin/sing-box
 ├── bin/xray
 ├── bin/usque
@@ -99,23 +99,23 @@ dist/darwin-arm64/
 ```
 
 Windows additionally carries `nekotui-win-helper.exe` and `nekotuid-background.exe`, and its launch
-pair is `start.cmd` / `start_sticky.cmd` instead of the two `.sh` files — a batch file needs no
+pair is `start_nekotui.cmd` / `start_nekotui_sticky.cmd` instead of the two `.sh` files — a batch file needs no
 execution policy and no POSIX shell, which a stock Windows host has neither of. The workspace version
 is not part of the directory name; it lives in `dist/version.txt` once release metadata is generated.
 
 ### Launching a staged bundle
 
-`start` and `start_sticky` are the two files a person runs. They live in `packaging/launch/` and are
+`start_nekotui` and `start_nekotui_sticky` are the two files a person runs. They live in `packaging/launch/` and are
 copied into every staged bundle by `xtask package`, so `just package`, `just package-target` and the
 release workflow all carry them without a separate step — and `scripts/archive-release.py` refuses to
 archive a bundle that lost either one.
 
 ```sh
-dist/darwin-arm64/start.sh            # the bundle, as it is
-dist/darwin-arm64/start_sticky.sh     # the same, with NEKOTUI_RESTORE=full
+dist/darwin-arm64/start_nekotui.sh            # the bundle, as it is
+dist/darwin-arm64/start_nekotui_sticky.sh     # the same, with NEKOTUI_RESTORE=full
 ```
 
-`start` does three things and nothing else: it finds the binary beside itself, clears the two
+`start_nekotui` does three things and nothing else: it finds the binary beside itself, clears the two
 variables a **development** shell leaves behind (`NEKOTUI_HOME`, `NEKOTUI_DAEMON_EXE` — they would
 point the bundle at `target/dev-home` and at a daemon from a build tree), and executes it with the
 arguments it was given. It sets **no** engine path: the product resolves `bin/sing-box`, `bin/xray` and
@@ -123,8 +123,8 @@ arguments it was given. It sets **no** engine path: the product resolves `bin/si
 exported paths could only disagree with the directory it was shipped in. It also selects no backend —
 a running daemon wins, otherwise the runtime is owned embedded (`ADR-0063`).
 
-`start_sticky` is `start` plus one exported variable: it sets `NEKOTUI_RESTORE=full` and calls
-`start`, which is why the two cannot drift apart. On its own it restores nothing — the policy reaches
+`start_nekotui_sticky` is `start_nekotui` plus one exported variable: it sets `NEKOTUI_RESTORE=full` and calls
+`start_nekotui`, which is why the two cannot drift apart. On its own it restores nothing — the policy reaches
 the **install** (`d`) and the daemon acts on it, exactly as the section below describes. It is the
 file to hand somebody who wants "the thing that keeps working after a reboot".
 

@@ -1118,27 +1118,27 @@ def check_architecture_constants() -> None:
             and "nekotui-$platform" in packaging_smoke,
         ),
         (
-            "the launch pair ships with every bundle and `start_sticky` only sets the policy",
-            # A staged bundle is a directory that gets handed to somebody (`ADR-0168`): `start` runs
-            # the bundle beside itself, `start_sticky` runs **`start`** with `NEKOTUI_RESTORE=full`
+            "the launch pair ships with every bundle and `start_nekotui_sticky` only sets the policy",
+            # A staged bundle is a directory that gets handed to somebody (`ADR-0168`): `start_nekotui` runs
+            # the bundle beside itself, `start_nekotui_sticky` runs **`start_nekotui`** with `NEKOTUI_RESTORE=full`
             # instead of carrying a second copy of the launcher, and `xtask package` is the one place
             # that stages them — so `just package`, `package-target` and the release workflow all
             # carry them without a per-path step.
             "packaging/launch" in xtask
-            and '"start.sh", "start_sticky.sh"' in xtask
-            and '"start.cmd", "start_sticky.cmd"' in xtask
+            and '"start_nekotui.sh", "start_nekotui_sticky.sh"' in xtask
+            and '"start_nekotui.cmd", "start_nekotui_sticky.cmd"' in xtask
             and "LAUNCH_MEMBERS" in archive_release
-            and "start_sticky.cmd" in read("scripts/verify-release-bundle.py")
-            and "start_sticky.sh" in read("scripts/verify-release-bundle.py")
+            and "start_nekotui_sticky.cmd" in read("scripts/verify-release-bundle.py")
+            and "start_nekotui_sticky.sh" in read("scripts/verify-release-bundle.py")
             # The delegation, on both platforms, and the one variable it exists for.
-            and 'exec sh "$here/start.sh"' in read("packaging/launch/start_sticky.sh")
-            and "NEKOTUI_RESTORE=full" in read("packaging/launch/start_sticky.sh")
-            and 'call "%~dp0start.cmd"' in read("packaging/launch/start_sticky.cmd")
-            and 'set "NEKOTUI_RESTORE=full"' in read("packaging/launch/start_sticky.cmd")
-            # `start` must not decide the policy: the pair differs by one variable, and a second
+            and 'exec sh "$here/start_nekotui.sh"' in read("packaging/launch/start_nekotui_sticky.sh")
+            and "NEKOTUI_RESTORE=full" in read("packaging/launch/start_nekotui_sticky.sh")
+            and 'call "%~dp0start_nekotui.cmd"' in read("packaging/launch/start_nekotui_sticky.cmd")
+            and 'set "NEKOTUI_RESTORE=full"' in read("packaging/launch/start_nekotui_sticky.cmd")
+            # `start_nekotui` must not decide the policy: the pair differs by one variable, and a second
             # place that sets it would be a second answer to the same question.
-            and "export NEKOTUI_RESTORE" not in read("packaging/launch/start.sh")
-            and 'set "NEKOTUI_RESTORE=full"' not in read("packaging/launch/start.cmd"),
+            and "export NEKOTUI_RESTORE" not in read("packaging/launch/start_nekotui.sh")
+            and 'set "NEKOTUI_RESTORE=full"' not in read("packaging/launch/start_nekotui.cmd"),
         ),
         (
             "the windows service starts a windowless daemon and every staging path carries it",
@@ -3669,7 +3669,7 @@ def check_carrier_invariants() -> None:
     )
 
     # The bound is what keeps a hanging carrier start from becoming a keystroke-independent wait, so
-    # the `start` argv and its timeout have to be one line.
+    # the `start_nekotui` argv and its timeout have to be one line.
     starts = [line.strip() for line in sources[carrier].splitlines() if '["start"]' in line]
     require(
         "carrier: `colima start` is bounded by CARRIER_START_TIMEOUT",
