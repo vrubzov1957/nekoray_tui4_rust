@@ -54,7 +54,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -192,6 +192,14 @@ pub struct AppServiceConfig {
     pub xray_version: Option<String>,
     pub instance_id: InstanceId,
     pub paths: AppPaths,
+    /// The configuration the process loaded, including this run's environment overrides.
+    ///
+    /// It is also where the restore policy lives (`restore_on_start`), deliberately **not** as a
+    /// field of its own on this struct: the binary resolves it once in `AppConfig::load_or_create` —
+    /// the stored policy, overridden for one run by `NEKOTUI_RESTORE` — and every reader in this
+    /// crate takes it from here, so the daemon and the interface cannot answer differently. A copy
+    /// on this struct would be a copy that can disagree the moment the install path writes the
+    /// policy back.
     pub app_config: AppConfig,
     pub recover_runtime: bool,
     /// The container runtime the exit tier must use, exactly as `NEKOTUI_CTR_RUNTIME` names it, or
@@ -265,6 +273,15 @@ pub(crate) struct Inner {
     /// The restore's stage, so the cancel path and the interface can ask "may this still be
     /// cancelled" without holding the gate.
     pub(crate) layer_stage: Arc<AtomicU8>,
+    /// Whether the daemon's own observation of the live state is paused (iteration 63).
+    ///
+    /// Set for the whole of a graceful teardown, and that is the only writer. Without it the macOS
+    /// and Linux shutdown path — SIGTERM → `stop_runtime` → an empty runtime — would rewrite the auto
+    /// snapshot to "nothing was connected" on every reboot, and the next boot would have nothing to
+    /// bring back; Windows, which skips the graceful stop (`ADR-0163`), would keep it. The same
+    /// product behaving differently per platform for a reason nobody chose is exactly what this flag
+    /// removes. It is *not* set by a user's disconnect: that is a state the next start must respect.
+    pub(crate) auto_capture_suspended: AtomicBool,
     /// The read-modify-write gate every **public** runtime move is taken under
     /// (`nekotui-lan-share-implementation-handbook-v1.md` `D-05`, §8.2).
     ///
@@ -380,6 +397,7 @@ impl AppService {
                 exit_lan: neko_runtime::zapret::LanPublisher::new(),
                 layer_gate: Arc::new(Mutex::new(())),
                 layer_stage: Arc::new(AtomicU8::new(LayerStage::Done as u8)),
+                auto_capture_suspended: AtomicBool::new(false),
                 move_gate: Mutex::new(()),
             }),
         };
@@ -435,46 +453,18 @@ impl AppService {
             }
         }
         if this.inner.cfg.recover_runtime {
-            if this.inner.cfg.mode == BackendMode::Daemon
-                && let Ok(persisted) = this.inner.db.load_runtime_state().await
-                && let Some(desired) = persisted
-                    .desired
-                    .filter(|d| d.socks_enabled && !d.connections.is_empty())
-                && let Some(profile) = this
-                    .inner
-                    .db
-                    .list_profiles()
-                    .await?
-                    .into_iter()
-                    .find(|p| p.id == desired.profile_id)
-            {
-                match this.apply_runtime(desired, profile).await {
-                    Ok(_) => {
-                        this.inner
-                            .events
-                            .log("event", "persisted desired runtime recovered by daemon")
-                            .await;
-                    }
-                    Err(err) => {
-                        this.inner
-                            .events
-                            .log(
-                                "warn",
-                                format!("runtime recovery skipped/failed safely: {}", err.message),
-                            )
-                            .await;
-                    }
-                }
-            }
+            // The two passes that are **cleanup**, not restoration, and that run under every policy:
+            // a system proxy we own but cannot serve is put back, and a resolver we own that is not
+            // answering is rolled back. Both leave the machine as the user left it *minus* something
+            // that would be broken — which is not the same act as bringing a tunnel back.
             this.recover_system_proxy_journal().await;
             // The resolver's own boot pass, and it is the **guard's** pass rather than a bespoke
             // recovery, because §D8 makes them one rule: roll back a setting we own that the
             // resolver cannot serve, re-arm one the user asked for and that *can* serve. At this
             // instant the container is almost never up yet, so the rollback half is what runs — the
-            // mirror file is what makes it immediate, and a later `nekotuid` tick performs the
-            // re-arm once the engine is healthy. Emitting the event is left to the caller for the
-            // reason the pass itself documents: a pass that emitted unconditionally would put an
-            // event on every tick of a five-second loop.
+            // mirror file is what makes it immediate. The **re-arm** is the startup restore's last
+            // step (`auto_layer::rearm_resolver`), which waits for the container runtime instead of
+            // giving up on it; this pass is not repeated on a timer, because there is no timer.
             if let Ok(outcome) = this.dns_guard_once().await
                 && outcome.action != DnsGuardAction::Idle
             {
@@ -493,6 +483,11 @@ impl AppService {
                     )
                     .await;
             }
+            // The restore itself (iteration 63). One ordered path for both modes and every policy:
+            // containers → tunnels (Primary, chain, AUX, exits, proxy) → resolver, with the container
+            // runtime waited for rather than assumed. Spawned, so the interface is usable while a
+            // `colima start` is still running.
+            this.spawn_startup_restore();
         }
         this.inner
             .events
@@ -516,6 +511,9 @@ impl AppService {
         #[cfg(feature = "warp")]
         this.spawn_sidecar_supervisor();
         this.spawn_traffic_collector();
+        // The daemon's own observation of what is live (iteration 63). Daemon mode only, and spawned
+        // after every bridge so the first capture sees the state the startup restore left behind.
+        this.spawn_auto_capture();
         Ok(this)
     }
 
@@ -2569,12 +2567,17 @@ impl AppService {
     }
 
     pub async fn service_status(&self) -> Result<ServiceSnapshot, PublicError> {
-        tokio::task::spawn_blocking(neko_platform::service::snapshot)
+        let mut snapshot = tokio::task::spawn_blocking(neko_platform::service::snapshot)
             .await
             .map_err(|e| {
                 PublicError::new(ErrorCode::Internal, "service status task failed")
                     .detail(e.to_string())
-            })?
+            })??;
+        // The platform answers about the registration; the policy is this installation's own fact
+        // and lives in the configuration. Joined here, where both are in hand, so the interface gets
+        // one answer to "what happens when I am not looking" rather than two it has to merge.
+        snapshot.restore_on_start = self.inner.cfg.app_config.restore_on_start;
+        Ok(snapshot)
     }
 
     pub async fn service_action(
@@ -2603,6 +2606,31 @@ impl AppService {
                     PublicError::new(ErrorCode::Internal, "service action task failed")
                         .detail(e.to_string())
                 })??;
+        // Installing the service is the moment the user says "keep this running without me", so it
+        // is also the moment the answer to "and bring it back when the machine does?" is recorded
+        // (`RestoreOnStart`). Recording it here — rather than baking it into the registration — is
+        // what makes one policy work on three platforms: a launchd plist and a systemd unit can carry
+        // an environment, a Task Scheduler action cannot, and a policy that existed on two of them
+        // would be a policy nobody could reason about.
+        //
+        // A failed write does not fail the install: the service *is* installed, and the policy is
+        // reported rather than raised, exactly as the zapret job note below is.
+        if installing {
+            match neko_platform::AppConfig::persist_restore_on_start(
+                &self.inner.cfg.paths,
+                self.inner.cfg.app_config.restore_on_start,
+            ) {
+                Ok(()) => {}
+                Err(error) => {
+                    let note = format!("restore policy not recorded: {}", error.message);
+                    snapshot.message = Some(match snapshot.message.take() {
+                        Some(existing) => format!("{existing}; {note}"),
+                        None => note,
+                    });
+                }
+            }
+        }
+        snapshot.restore_on_start = self.inner.cfg.app_config.restore_on_start;
         // "Устанавливается и nekotuid, и zapretd" (ADR-0033 decision 5). `perform` above installs
         // the user agent and nothing else; the `zapretd` job definitions are written **without**
         // being loaded, because `zapretd` cannot come up before a strategy document exists — the
@@ -2622,7 +2650,61 @@ impl AppService {
         Ok(snapshot)
     }
 
+    /// Stop everything, because the **user** asked for it (`Reset runtime`, and the `down` path).
+    ///
+    /// The runtime is emptied and the auto snapshot is cleared with it: "nothing was connected" is the
+    /// state the next start must bring back, and leaving the previous observation behind would make a
+    /// deliberate disconnect reappear after a reboot.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::stop_runtime_body`].
     pub async fn stop_runtime(&self) -> Result<RuntimeSnapshot, PublicError> {
+        let snapshot = self.stop_runtime_body().await?;
+        // After the stop, not before: a failed stop leaves the runtime up, and the observation of it
+        // is then still true. A failure to clear is logged and not raised — the stop itself succeeded,
+        // and the next capture will rewrite the row with the empty state anyway.
+        if let Err(error) = self.inner.db.clear_auto_layer().await {
+            self.inner
+                .events
+                .log(
+                    "warn",
+                    format!("the auto snapshot was not cleared: {}", error.message),
+                )
+                .await;
+        }
+        Ok(snapshot)
+    }
+
+    /// Stop everything because **another owner is taking over** — the `b` handoff, and the daemon's
+    /// own shutdown.
+    ///
+    /// The difference from [`Self::stop_runtime`] is exactly one thing, and it is the reason this is a
+    /// separate method rather than a flag nobody reads: the auto snapshot must **survive**, because
+    /// the process that starts next is the one that brings the session back. Without it, a `b`
+    /// switch would end with an empty observation and a handoff that silently disconnects — and the
+    /// daemon's SIGTERM at logout would erase the very state the next boot is supposed to restore, on
+    /// macOS and Linux but not on Windows, whose shutdown is a kill (`ADR-0163`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::stop_runtime_body`].
+    pub async fn stop_runtime_for_handoff(&self) -> Result<RuntimeSnapshot, PublicError> {
+        // Set before the first mutation, so no capture can slip in between; never cleared, because
+        // after this the runtime is empty *on purpose* and this process is on its way out.
+        self.inner
+            .auto_capture_suspended
+            .store(true, Ordering::SeqCst);
+        self.stop_runtime_body().await
+    }
+
+    /// The shared body: proxy, runtime, plan, sidecars.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::RuntimeBusy`] when a snapshot operation holds the gate, whatever the system-proxy
+    /// disable reports, and whatever the coordinator reports when it stops.
+    async fn stop_runtime_body(&self) -> Result<RuntimeSnapshot, PublicError> {
         self.ensure_runtime_free()?;
         if self
             .inner
@@ -5584,6 +5666,22 @@ impl AppService {
         Ok(outcome)
     }
 
+    /// Bring the resolver back from a background start (iteration 63, `ADR-0166`).
+    ///
+    /// [`Self::dns_enable`] is the user's key and may ask for elevation; this is the same transaction
+    /// with [`neko_platform::elevation::Prompt::Never`], which is what a daemon that has just come up
+    /// has to use — and it is the only path that **creates** the container, because the guard can only
+    /// restart one that already exists (`dns.rs::guard`).
+    ///
+    /// # Errors
+    ///
+    /// Whatever the enable transaction's failing step reported; a start treats each as "not yet".
+    pub async fn dns_enable_quiet(&self) -> Result<DnsSnapshot, PublicError> {
+        let snapshot = self.dns_service().enable_quiet().await?;
+        self.emit_dns(&snapshot).await;
+        Ok(snapshot)
+    }
+
     /// What a user runs when the resolver is not doing what they expect.
     ///
     /// Never fails: it reports each question §7.6 lists rather than a verdict, because the value of
@@ -7391,6 +7489,11 @@ fn runtime_log_level(message: &str) -> &'static str {
         .any(|token| upper.contains(token))
     {
         "warn"
+    } else if is_runtime_chatter(message) {
+        // Demoted, not dropped: the line still reaches the file log, which is the record, and the
+        // panel no longer spends a line per DNS query on it. The check sits *after* the error and
+        // warn tests above on purpose — a failing lookup is not chatter.
+        "debug"
     } else if ["DEBUG", "TRACE"]
         .into_iter()
         .any(|token| upper.contains(token))
@@ -7399,6 +7502,25 @@ fn runtime_log_level(message: &str) -> &'static str {
     } else {
         "info"
     }
+}
+
+/// The runtime lines that are emitted at `info` for every single query or connection.
+///
+/// `dns/router.go` logs `lookup succeed for <domain>: <addrs>` from `Lookup`, and `Lookup` is what
+/// the iteration-62 `resolve` rule calls for every domain a connection needs — on a **cache hit** as
+/// well, because the hit is answered by the same function. A page load is therefore dozens of lines,
+/// and a resolver in a chain multiplies that. `route/process_cache.go` logs `found process path` once
+/// per new outbound connection, for the same reason.
+///
+/// Both are `InfoContext`, so no configuration value can quiet them: `"level": "warn"` in the sing-box
+/// config would silence them *and* every other informational line the file log is worth having. The
+/// only lever that keeps the record and cleans the screen is this demotion.
+///
+/// Matched on the **success** wording only. `lookup failed for` and a `process path` error must stay
+/// visible, which is what the ordering inside [`runtime_log_level`] guarantees.
+fn is_runtime_chatter(message: &str) -> bool {
+    const CHATTER: [&str; 2] = ["lookup succeed for ", "found process path"];
+    CHATTER.iter().any(|needle| message.contains(needle))
 }
 
 fn now_ms() -> i64 {
@@ -8606,5 +8728,51 @@ mod warp_tos_tests {
     #[test]
     fn an_accepted_terms_box_is_the_only_thing_that_gets_through() {
         assert!(require_warp_tos(true).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod runtime_log_level_tests {
+    use super::{is_runtime_chatter, runtime_log_level};
+
+    /// The two lines sing-box emits per query and per connection are demoted, and **only** those.
+    ///
+    /// The exact text is pinned because it is the engine's, not ours: `dns/router.go:1345` builds
+    /// `"lookup succeed for " + domain + ": " + addrs` and `route/process_cache.go:57` builds
+    /// `"found process path: " + path`. A change to either string in a future sing-box would show up
+    /// here as a test that no longer demotes, which is the failure this test is for — the alternative
+    /// is a panel that quietly fills with one line per DNS query again.
+    #[test]
+    fn the_per_query_chatter_is_demoted_to_debug() {
+        assert_eq!(
+            runtime_log_level("INFO dns: lookup succeed for www.gstatic.com: 142.251.1.1"),
+            "debug"
+        );
+        assert_eq!(
+            runtime_log_level("INFO route: found process path: /usr/bin/curl, user: user"),
+            "debug"
+        );
+    }
+
+    /// A **failing** lookup is not chatter: it must stay visible, which is why the demotion is
+    /// checked after the error and warn levels rather than before them.
+    #[test]
+    fn a_failed_lookup_stays_visible() {
+        assert_eq!(
+            runtime_log_level("ERROR dns: lookup failed for example.com: i/o timeout"),
+            "error"
+        );
+        assert_eq!(
+            runtime_log_level(
+                "WARN dns: lookup succeed for example.com but the response was rejected"
+            ),
+            "warn"
+        );
+        // And an ordinary line keeps the level its own text gives it.
+        assert_eq!(
+            runtime_log_level("INFO outbound/ssocks[proxy]: outbound connection to 1.1.1.1:443"),
+            "info"
+        );
+        assert!(!is_runtime_chatter("lookup failed for example.com"));
     }
 }

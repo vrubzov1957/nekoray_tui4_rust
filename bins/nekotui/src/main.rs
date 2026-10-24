@@ -159,6 +159,11 @@ async fn main() -> Result<()> {
         import_log = %logging.paths().import.display(),
         "file logging initialized"
     );
+    // The one configuration note that could not be logged when it was produced: the policy variable
+    // is read before this subscriber exists (`AppConfig::load_or_create`).
+    if let Some(note) = cfg.restore_note.as_deref() {
+        tracing::warn!("{note}");
+    }
 
     if cli.self_check {
         return self_check(&paths).await;

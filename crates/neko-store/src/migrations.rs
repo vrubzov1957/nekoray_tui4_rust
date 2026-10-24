@@ -24,10 +24,11 @@ const MIGRATION_17: &str = include_str!("../migrations/0017_warp_label.sql");
 const MIGRATION_18: &str = include_str!("../migrations/0018_warp_group_label_backfill.sql");
 const MIGRATION_19: &str = include_str!("../migrations/0019_chain_measured.sql");
 const MIGRATION_20: &str = include_str!("../migrations/0020_runtime_layer.sql");
+const MIGRATION_21: &str = include_str!("../migrations/0021_runtime_layer_auto.sql");
 /// A **repair**, not a schema step — see the block in [`migrate`] and the file's own header for why
 /// it lives outside `migrations/`.
 const REPAIR_9: &str = include_str!("../repairs/0009_zapret_last_strategy_restored.sql");
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 20;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 21;
 
 pub(crate) fn now_ms() -> i64 {
     let millis = SystemTime::now()
@@ -421,6 +422,20 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         tx.execute_batch(MIGRATION_20)?;
         tx.execute(
             "INSERT INTO schema_migrations(version, applied_at) VALUES(20, ?1)",
+            [now_ms()],
+        )?;
+        tx.commit()?;
+    }
+    if current < 21 {
+        // `0021` — the **auto** snapshot (iteration 63). A new table again, and deliberately not a
+        // second row in `runtime_layer`: that table is `CHECK (id = 1)` and widening the check needs
+        // a rebuild, which is the one operation that can silently drop a column from the table
+        // holding the user's only deliberate snapshot. The reasoning is in the file's own header;
+        // `migration_21_is_additive` asserts that nothing else moved.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_21)?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(21, ?1)",
             [now_ms()],
         )?;
         tx.commit()?;

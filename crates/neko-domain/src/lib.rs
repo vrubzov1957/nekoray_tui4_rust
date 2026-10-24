@@ -13,6 +13,9 @@ pub mod layer;
 pub mod operation;
 pub mod ports;
 pub mod profile;
+// Whether a start brings the previous runtime back (`NEKOTUI_RESTORE`). Unconditional: the policy
+// is read by both binaries and by neither subsystem in particular.
+pub mod restore_on_start;
 pub mod runtime;
 pub mod server;
 #[cfg(feature = "warp")]
@@ -33,6 +36,7 @@ pub use layer::*;
 pub use operation::*;
 pub use ports::*;
 pub use profile::*;
+pub use restore_on_start::*;
 pub use runtime::*;
 pub use server::*;
 #[cfg(feature = "warp")]

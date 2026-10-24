@@ -399,6 +399,52 @@ impl AppService {
             )
             .detail("re-issue the capture with replace = true"));
         }
+        // C-3 … C-8 — the layer itself, built by the one builder both captures share.
+        let layer = self.build_layer().await.inspect_err(|error| {
+            tracing::info!(
+                target: LAYER_LOG_TARGET,
+                event = LAYER_LOG_CAPTURE_REFUSED,
+                code = ?error.code,
+                "the snapshot could not be built"
+            );
+        })?;
+        // C-9
+        self.inner.db.save_runtime_layer(layer.clone()).await?;
+        tracing::info!(
+            target: LAYER_LOG_TARGET,
+            event = LAYER_LOG_CAPTURED,
+            primary = layer.primary.is_some(),
+            aux = layer.aux.len(),
+            zapret = layer.zapret.len(),
+            chain = layer.chain,
+            "the runtime snapshot was captured"
+        );
+        Ok(layer.summary())
+    }
+
+    /// Build the layer the current runtime describes, without saving it (`§7` C-3…C-8).
+    ///
+    /// # Why this is shared, and with whom
+    ///
+    /// Two writers exist — the deliberate capture (`F`) and the daemon's own observation of what is
+    /// live (`auto_layer`, iteration 63) — and they must agree about *what a state is*: the same
+    /// slots from the same base, the same pinned exits, the same `tier_armed` rule. A second builder
+    /// would be a second answer to "what was running", and the restore's whole job is to bring back
+    /// what the layer says. They differ only in where the answer goes, which is the caller's business.
+    ///
+    /// # The container read is bounded, and its expiry is a refusal
+    ///
+    /// A runtime that did not answer is a fact this capture does not have. Saving a layer that
+    /// silently dropped every exit would lose the user's zapret channels to a slow `docker ps`
+    /// (`F-13`), so the read's expiry is an error and the caller decides what to do with it — the
+    /// manual capture refuses, the auto capture skips this round and keeps the previous observation.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::NotFound`] when there is no active profile, [`ErrorCode::Timeout`] when the
+    /// container tier did not answer inside [`CONTAINER_BUDGET`], [`ErrorCode::Internal`] when the
+    /// built layer breaks an invariant, and whatever the store reports.
+    pub(crate) async fn build_layer(&self) -> Result<RuntimeLayer, PublicError> {
         // C-3 — one atomic read of the runtime. The intent is the composition; the fact supplies the
         // ports. An absent intent is an empty layer, which is legal and useful (`§7.2`).
         let snapshot = self.inner.runtime.snapshot();
@@ -407,8 +453,7 @@ impl AppService {
         let base = self.inner.cfg.app_config.socks_port;
         // C-4
         let profile = self.active_profile().await?;
-        // C-5 — the container read, bounded. `runtime = None` is a normal "no exits"; an expiry is a
-        // refusal and the layer is not written.
+        // C-5 — the container read, bounded.
         let exits = match tokio::time::timeout(CONTAINER_BUDGET, self.zapret_exits()).await {
             Ok(Ok(status)) => status.exits,
             Ok(Err(error)) => {
@@ -527,7 +572,7 @@ impl AppService {
                 u16::try_from(desired.connections.len()).unwrap_or(u16::MAX)
             }),
         };
-        // The invariants are checked before the write: a violation here is this build having produced
+        // The invariants are checked before any write: a violation here is this build having produced
         // a layer the model says cannot exist, which is an internal error rather than a refusal.
         if let Err(reason) = layer.integrity() {
             let error = PublicError::new(
@@ -543,18 +588,7 @@ impl AppService {
             );
             return Err(error);
         }
-        // C-9
-        self.inner.db.save_runtime_layer(layer.clone()).await?;
-        tracing::info!(
-            target: LAYER_LOG_TARGET,
-            event = LAYER_LOG_CAPTURED,
-            primary = layer.primary.is_some(),
-            aux = layer.aux.len(),
-            zapret = layer.zapret.len(),
-            chain = layer.chain,
-            "the runtime snapshot was captured"
-        );
-        Ok(layer.summary())
+        Ok(layer)
     }
 
     /// What a restore would do, without doing it (`§8`, `§10.1` `GET /v1/layer/preview`).
@@ -758,6 +792,48 @@ impl AppService {
         &self,
         expected_generation: u64,
     ) -> Result<OperationSnapshot, PublicError> {
+        // Read before the gate: this is a read of the saved snapshot, and the gate exists to keep two
+        // *transactions* apart, not to serialise a load against one.
+        let layer = self
+            .inner
+            .db
+            .load_runtime_layer()
+            .await?
+            .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "no snapshot is saved"))?;
+        self.begin_restore(layer, Some(expected_generation)).await
+    }
+
+    /// Start a restore of the **auto** snapshot — what the daemon last observed (iteration 63).
+    ///
+    /// The same transaction as [`Self::restore_layer`], from a different row, and that is the whole
+    /// point of the split: a start brings back what was *running*, while `f` brings back what the user
+    /// *saved*, and neither may overwrite the other. There is no generation to quote: a start has no
+    /// confirmation modal, and the runtime it is about to replace is empty by construction.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::NotFound`] when nothing was ever observed, [`ErrorCode::RuntimeBusy`] when
+    /// another snapshot operation holds the gate, [`ErrorCode::LayerRefused`] when the observation
+    /// cannot be restored, and whatever the fact factory reports.
+    pub(crate) async fn restore_auto_layer(&self) -> Result<OperationSnapshot, PublicError> {
+        let layer =
+            self.inner.db.load_auto_layer().await?.ok_or_else(|| {
+                PublicError::new(ErrorCode::NotFound, "no auto snapshot is saved")
+            })?;
+        self.begin_restore(layer, None).await
+    }
+
+    /// `T0` for either source: gate, generation token, facts, plan, operation.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::restore_layer`], minus the two the caller has already answered (the row's absence
+    /// and, for a manual restore, the generation it quoted).
+    async fn begin_restore(
+        &self,
+        layer: RuntimeLayer,
+        expected_generation: Option<u64>,
+    ) -> Result<OperationSnapshot, PublicError> {
         let gate = self
             .inner
             .layer_gate
@@ -771,14 +847,10 @@ impl AppService {
                 .detail("wait for it to finish, then try again")
                 .retryable(true)
             })?;
-        let layer = self
-            .inner
-            .db
-            .load_runtime_layer()
-            .await?
-            .ok_or_else(|| PublicError::new(ErrorCode::NotFound, "no snapshot is saved"))?;
         let applied_generation = self.inner.runtime.snapshot().applied.generation;
-        if applied_generation != expected_generation {
+        if let Some(expected) = expected_generation
+            && applied_generation != expected
+        {
             return Err(PublicError::new(
                 ErrorCode::StaleRevision,
                 "the runtime plan changed while the confirmation was open",
@@ -809,7 +881,8 @@ impl AppService {
         tracing::info!(
             target: LAYER_LOG_TARGET,
             event = LAYER_LOG_RESTORE_STARTED,
-            generation = expected_generation,
+            generation = expected_generation.unwrap_or_default(),
+            auto = expected_generation.is_none(),
             "the snapshot restore started"
         );
         let service = self.clone();

@@ -351,6 +351,10 @@ pub fn snapshot() -> Result<ServiceSnapshot, PublicError> {
         program: facts.program,
         expected_program: expected.map(|p| p.to_string_lossy().into_owned()),
         message: facts.message,
+        // The policy is a *configuration* field, which this crate cannot see; the owner of the
+        // runtime stamps the real answer (`neko_control::AppService::service_status`). `off` is what
+        // an unstamped snapshot must read as — the placeholder can never claim a restore.
+        restore_on_start: neko_domain::RestoreOnStart::Off,
     })
 }
 

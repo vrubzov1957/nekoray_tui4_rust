@@ -1567,6 +1567,23 @@ impl DnsService {
         enable(self, Prompt::Allowed).await
     }
 
+    /// Turn the subsystem back on from a **background** start (iteration 63, `ADR-0166`).
+    ///
+    /// The same transaction as [`Self::enable`] and the same `forget_publish_address` — the only
+    /// difference is [`Prompt::Never`], because a daemon that has just come up has nobody to ask for
+    /// elevation. It exists because the guard's re-arm cannot create a container: [`guard`] restarts
+    /// one that exists and is stopped (`§D8`), and re-points the machine when one is already serving,
+    /// but a container that is **absent** — the state a reboot leaves — is only created here.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the transaction's failing step reported. A caller that retries must treat every
+    /// failure as "not yet": at boot the container runtime and the network come up in their own time.
+    pub async fn enable_quiet(&self) -> Result<DnsSnapshot, PublicError> {
+        runtime_dns::forget_publish_address();
+        enable(self, Prompt::Never).await
+    }
+
     /// Turn the subsystem off, as a user action.
     ///
     /// # Errors

@@ -3258,8 +3258,9 @@ fn perform_action(
             }
             if !installed {
                 let updated = rt.block_on(client.service_action(ServiceAction::Install))?;
+                let note = restore_note(updated.restore_on_start);
                 state.service = updated;
-                state.set_flash("service installed · autostart enabled".into());
+                state.set_flash(format!("service installed · autostart enabled{note}"));
             } else if state.mode == BackendMode::Daemon {
                 state.modal = Some(ModalState::BackendTransition {
                     target: BackendMode::Embedded,
@@ -3319,9 +3320,14 @@ fn perform_action(
             };
             let updated = rt.block_on(client.service_action(action))?;
             let autostart = updated.autostart;
+            let note = if autostart {
+                restore_note(updated.restore_on_start)
+            } else {
+                ""
+            };
             state.service = updated;
             state.set_flash(if autostart {
-                "service autostart enabled".into()
+                format!("service autostart enabled{note}")
             } else {
                 "service autostart disabled".into()
             });
@@ -3543,6 +3549,35 @@ fn running_layer_restore_operation(state: &UiState) -> Option<neko_domain::Opera
                 )
         })
         .map(|operation| operation.id)
+}
+
+/// Whether a log entry belongs in the panel (iteration 63).
+///
+/// `debug` does not. It is where the runtime's per-query chatter lands — sing-box logs
+/// `dns: lookup succeed` for every domain a connection resolves, and the level is decided once in
+/// `neko_control::runtime_log_level` — and the panel is a *screen*, not the record: the file log
+/// keeps every line. One line per DNS query would push everything a person actually reads out of the
+/// 5000-line buffer.
+fn visible_in_log_panel(entry: &neko_domain::PublicLogEntry) -> bool {
+    entry.level != neko_domain::LogLevel::Debug
+}
+
+/// What a service flash adds about the start that follows a restart (iteration 63).
+///
+/// Built from the **stored** policy (`ServiceSnapshot::restore_on_start`), not from the variable that
+/// happens to be set in this shell: the flash describes what the next boot will do, and the next boot
+/// reads the configuration. A sentence built from `NEKOTUI_RESTORE` would promise a restore that a
+/// launch without the variable does not perform — which is exactly the confusion the stored field
+/// exists to remove.
+///
+/// Empty for `Off`, so the flash the product has always shown is unchanged for a machine that asked
+/// for nothing.
+fn restore_note(policy: neko_domain::RestoreOnStart) -> &'static str {
+    match policy {
+        neko_domain::RestoreOnStart::Off => "",
+        neko_domain::RestoreOnStart::Containers => " · containers will be restored after a restart",
+        neko_domain::RestoreOnStart::Full => " · connections will be restored after a restart",
+    }
 }
 
 fn active_test_operation(state: &UiState, action: Action) -> Option<neko_domain::OperationId> {
@@ -4848,7 +4883,13 @@ fn handle_modal_key(
             // Switching ownership is intentionally a disconnect/reconnect boundary. Stopping the
             // current AppService runtime before the outer process handoff keeps owner-lock and
             // system-proxy semantics transactional without teaching the TUI platform details.
-            let runtime = rt.block_on(client.stop_runtime())?;
+            //
+            // The **handoff** stop rather than the user's: the process that starts next is the one
+            // that brings the session back, so the observation of what was live has to survive this
+            // stop (`ADR-0166`). A plain `stop_runtime` here would clear it, and `b` would end with
+            // the user's tunnel silently gone — which is also why the daemon's own shutdown uses the
+            // same call.
+            let runtime = rt.block_on(client.stop_runtime_for_handoff())?;
             state.replace_runtime(runtime);
             state.backend_transition = Some(BackendTransitionRequest {
                 target: *target,
@@ -5849,6 +5890,14 @@ fn apply_backend_event(
             }
         }
         Event::LogBatch { entries, .. } => {
+            // `debug` lines are not shown in the panel (iteration 63). They are the runtime's
+            // per-query chatter — sing-box logs `dns: lookup succeed` for every domain a connection
+            // resolves, on a cache hit as well, and `found process path` for every new connection —
+            // and one line per DNS query is a panel the user cannot read. The **file** log keeps
+            // every one of them: the level is decided once, where the line is captured
+            // (`neko_control::runtime_log_level`), and hiding is a display decision, not a decision
+            // to stop recording.
+            let entries: Vec<_> = entries.into_iter().filter(visible_in_log_panel).collect();
             let appended = entries.len();
             if !state.log_follow {
                 // `log_scroll` is an offset from the tail. Keep the same logical lines on screen
@@ -8665,5 +8714,55 @@ mod exit_key_tests {
             "=",
             "published, so a device can dial it"
         );
+    }
+}
+
+#[cfg(test)]
+mod restore_flash_tests {
+    use super::{restore_note, visible_in_log_panel};
+    use neko_domain::{LogLevel, PublicLogEntry, RestoreOnStart};
+
+    /// The flash promises exactly what the stored policy will do, and nothing when it is `off`.
+    ///
+    /// The distinction between `containers` and `full` is the whole point of the three-valued
+    /// variable: one brings back the zapret exits and the resolver, the other also brings back the
+    /// tunnels and the chain session. A flash that said "connections" for `containers` would promise a
+    /// tunnel that the policy deliberately does not raise.
+    #[test]
+    fn the_flash_names_the_half_that_will_be_restored() {
+        assert_eq!(restore_note(RestoreOnStart::Off), "");
+        let containers = restore_note(RestoreOnStart::Containers);
+        assert!(containers.contains("containers"), "{containers}");
+        assert!(!containers.contains("connections"), "{containers}");
+        let full = restore_note(RestoreOnStart::Full);
+        assert!(full.contains("connections"), "{full}");
+        // Both read as a continuation of "service installed · autostart enabled".
+        assert!(containers.starts_with(" · "), "{containers}");
+        assert!(full.starts_with(" · "), "{full}");
+    }
+
+    /// `debug` stays out of the panel and everything else stays in it.
+    #[test]
+    fn only_debug_is_hidden_from_the_log_panel() {
+        let entry = |level| PublicLogEntry {
+            seq: 1,
+            at_ms: 0,
+            level,
+            message: "dns: lookup succeed for example.com: 1.2.3.4".into(),
+        };
+        assert!(!visible_in_log_panel(&entry(LogLevel::Debug)));
+        for level in [
+            LogLevel::Info,
+            LogLevel::Warn,
+            LogLevel::Event,
+            LogLevel::Error,
+            LogLevel::Critical,
+            LogLevel::Success,
+        ] {
+            assert!(
+                visible_in_log_panel(&entry(level)),
+                "{level:?} must be shown"
+            );
+        }
     }
 }

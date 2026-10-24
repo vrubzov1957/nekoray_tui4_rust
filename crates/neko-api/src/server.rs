@@ -699,10 +699,52 @@ async fn runtime_flows(
 ) -> Result<Json<Vec<neko_domain::RuntimeFlowSummary>>, ApiErr> {
     Ok(Json(s.app.runtime_flows().await?))
 }
+/// `POST /v1/runtime/stop`, with `?handoff=true` for a stop another owner takes over from.
+///
+/// The query rather than a body, because the distinction is one bit and the existing callers send no
+/// body at all: a route that suddenly required JSON would be a breaking change to a request that has
+/// meant "stop" since the first iteration. An absent parameter is the **user's** stop — the answer a
+/// caller that knows nothing about ownership must get, since clearing the auto snapshot is the
+/// conservative half (nothing is brought back) rather than the surprising one.
 async fn stop_runtime(
     State(s): State<ApiState>,
+    Query(q): Query<StopQuery>,
 ) -> Result<Json<neko_domain::RuntimeSnapshot>, ApiErr> {
-    Ok(Json(s.app.stop_runtime().await?))
+    let snapshot = if q.handoff {
+        s.app.stop_runtime_for_handoff().await?
+    } else {
+        s.app.stop_runtime().await?
+    };
+    Ok(Json(snapshot))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct StopQuery {
+    /// Whether another owner is about to take the runtime over (`b`, and the daemon's shutdown).
+    #[serde(default)]
+    handoff: bool,
+}
+
+#[cfg(test)]
+mod stop_query_tests {
+    use super::StopQuery;
+
+    /// An **absent** parameter is the user's stop, never a handoff.
+    ///
+    /// The two differ in one effect that outlives the request: the plain stop forgets the daemon's
+    /// auto snapshot, because "nothing is connected" is then the truth, and the handoff keeps it,
+    /// because the tunnel is about to be re-applied by the other owner. Defaulting the other way
+    /// would make every existing client — and every `curl` — silently preserve a runtime the user
+    /// just asked to stop; the next boot would bring it back.
+    #[test]
+    fn an_absent_handoff_bit_means_the_users_stop() {
+        let absent: StopQuery = serde_json::from_str("{}").expect("deserialize");
+        assert!(!absent.handoff);
+        let explicit: StopQuery = serde_json::from_str(r#"{"handoff":true}"#).expect("deserialize");
+        assert!(explicit.handoff);
+        let off: StopQuery = serde_json::from_str(r#"{"handoff":false}"#).expect("deserialize");
+        assert!(!off.handoff);
+    }
 }
 async fn start_test(
     State(s): State<ApiState>,

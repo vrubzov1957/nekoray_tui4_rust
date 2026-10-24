@@ -84,6 +84,11 @@ pub async fn run_daemon(addr: SocketAddr, announce: Announce) -> Result<()> {
         import_log = %logging.paths().import.display(),
         "daemon file logging initialized"
     );
+    // See `AppConfig::restore_note`: the policy variable is read before this subscriber exists, so a
+    // mistyped one would otherwise leave no trace anywhere.
+    if let Some(note) = cfg.restore_note.as_deref() {
+        tracing::warn!("{note}");
+    }
     let instance = InstanceId::new();
     let _owner =
         OwnerLock::acquire(&paths, OwnerKind::Daemon, instance).map_err(anyhow::Error::msg)?;
@@ -213,7 +218,10 @@ pub async fn run_daemon(addr: SocketAddr, announce: Announce) -> Result<()> {
             // exits; only the console binary, whose `ctrl_c` is a person in a terminal, runs
             // the graceful stop.
             if announce == Announce::Stdout {
-                let _ = app.stop_runtime().await;
+                // The **handoff** stop: this process is going away, and whatever starts next is the
+                // one that brings the session back, so the auto snapshot must survive the teardown
+                // (`ADR-0166`). A user's `Reset runtime` is the other call and does clear it.
+                let _ = app.stop_runtime_for_handoff().await;
             }
         }
     }

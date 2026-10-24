@@ -107,6 +107,46 @@ backend: the application prefers a compatible running daemon and otherwise owns 
 embedded mode, and the in-engine switch moves between the two. `just run-package doctor` runs the
 packaged non-interactive self-check.
 
+### Restore after a restart (`NEKOTUI_RESTORE`)
+
+A machine that comes back from a reboot comes back with what it had only if it was asked to. The
+variable is three-valued, and it is **`off` by default** — a run that sets nothing restores nothing:
+
+| Value | What a start brings back |
+| --- | --- |
+| `off` (the default) | nothing: no containers, no tunnels, no resolver |
+| `containers` | the zapret exits and the AdGuard Home resolver — and **not** the runtime |
+| `full` | those, plus the Primary, the chain session, the AUX channels and the system proxy |
+
+It is not a flag for the launch. What it acts on is the **daemon's** own observation ("this is what
+was running a moment ago", written on change and kept in a row of its own, so the `F`/`f` snapshot —
+the state the user chose by hand — is never touched by it), and only a process that outlives the
+interface can honour that. A packaged run owns its runtime embedded when no daemon answers, an
+embedded runtime dies with its process, and the restore is therefore the daemon's alone: an embedded
+run restores nothing whatever the variable says.
+
+What the variable does at launch is reach the **install**. Press `d` in a session that carries it and
+the policy is recorded in the configuration, next to the base port; from then on every daemon start
+restores, including the one the login item makes after a reboot, and a later launch *without* the
+variable keeps the recorded answer. `d` installs and enables autostart but deliberately starts nothing
+— an embedded owner is live, and two runtime owners is the invariant it must not break — so the first
+restore is the daemon's next start; `b` (switch to Background) records the same policy and starts the
+daemon immediately, which is the way to see the restore happen in the same session. That is what makes
+one policy work on all three platforms: a launchd plist and a systemd unit can carry an environment
+and a Task Scheduler action cannot, so the registration is not where this can live.
+
+```sh
+just run-package                    # policy off, unless the shell already exports the variable
+just run-package-dar                # NEKOTUI_RESTORE=full — then press `d` to record it
+just run-package-dar containers     # the exits and the resolver only, never the runtime
+```
+
+`run-package-dar` is named for the daemon (`dar`: daemon auto restore) because the daemon is what
+restores and the run is not; it is the same shape as `run-package-port`, with the same rule — the
+value moves this run and only the install writes it down. A mistyped value is refused rather than
+guessed (`NEKOTUI_RESTORE=flul` keeps the stored policy and logs the refusal), because a typo is not a
+request to connect.
+
 A staged bundle starts with an **empty catalog**. `just zapret-ctr-setup` defaults to the `package`
 home, so it fills the platform's own application directories — the same home `just run-package`
 reads — and imports all four catalog layers (Flowseal z1, Flowseal z2, the other suppliers' z1,

@@ -245,4 +245,15 @@ pub struct ServiceSnapshot {
     pub program: Option<String>,
     pub expected_program: Option<String>,
     pub message: Option<String>,
+    /// What a start of this installation will bring back (iteration 63).
+    ///
+    /// Part of the service snapshot rather than of a settings screen, because it is the same
+    /// question the other four fields answer: "what happens when I am not looking?". The flash the
+    /// install key shows quotes it, which is the only moment a user learns that the tunnels they are
+    /// looking at will come back by themselves.
+    ///
+    /// `serde(default)` for the wire: a daemon from before this field answers without it, and the
+    /// honest reading of a missing answer is [`RestoreOnStart::Off`] — nothing is restored.
+    #[serde(default)]
+    pub restore_on_start: crate::RestoreOnStart,
 }

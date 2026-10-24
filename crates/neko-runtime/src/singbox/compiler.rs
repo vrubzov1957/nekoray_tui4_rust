@@ -26,6 +26,17 @@ const REMOTE_DNS_TAG: &str = "remote";
 /// The address strategy every resolver and `resolve` action uses, in one place.
 const DNS_STRATEGY: &str = "prefer_ipv4";
 
+/// How many answers the core's DNS cache keeps, stated rather than defaulted (iteration 63).
+///
+/// `dns/client.go` computes `max(options.CacheCapacity, 1024)`, so this cannot *enable* a cache that
+/// a configuration has turned off and cannot make it smaller than 1024 — the field is written for the
+/// reader, not for the engine. It is worth writing because the `resolve` action (`ADR-0164`) is the
+/// first rule in this product that asks the DNS client for an answer per connection, and the next
+/// person to touch it must be able to see, in the emitted document, that those answers are cached and
+/// that `disable_cache` is not set. A cache-less `resolve` would be one DoH round trip per
+/// destination name; `dns: cached` lines at `debug` are how a measurement tells the two apart.
+const DNS_CACHE_CAPACITY: u32 = 4096;
+
 #[derive(Debug, Clone)]
 pub struct CompileInput {
     pub desired: DesiredRuntime,
@@ -405,7 +416,7 @@ fn compile_aux(
     resolve_rules.extend(rules);
     let config = json!({
         "log":{"level":"info","timestamp":true},
-        "dns":{"servers":dns_servers,"final":"local"},
+        "dns":{"servers":dns_servers,"final":"local","cache_capacity":DNS_CACHE_CAPACITY},
         "experimental":{"clash_api":{"external_controller":format!("127.0.0.1:{controller_port}")}},
         "inbounds":inbounds,
         "outbounds":outbounds,
@@ -690,7 +701,8 @@ fn compile_dns(split_rules: &[SplitRule], profile: &Profile) -> Value {
             remote_doh(REMOTE_DNS_TAG, "proxy")
         ],
         "rules":rules,
-        "final":final_server
+        "final":final_server,
+        "cache_capacity":DNS_CACHE_CAPACITY
     })
 }
 
@@ -1236,6 +1248,43 @@ mod tests {
             .expect("the remote resolver");
         assert_eq!(remote["detour"], "proxy");
         assert_eq!(remote["server"], "1.1.1.1");
+    }
+
+    /// No emitted resolver document may disable its cache, and every one states the capacity.
+    ///
+    /// Iteration 63 was asked whether the `resolve` rule of `ADR-0164` had broken the resolver's
+    /// cache, because a cache-less `resolve` is one DoH round trip per destination name — and a panel
+    /// of `dns: lookup succeed` lines, which is what raised the question. It had not: `actionResolve`
+    /// passes `DisableCache: false`, and the client keeps a `freelru` of
+    /// `max(cache_capacity, 1024)`. This test is what keeps that true — the field is written so a
+    /// reader can see the cache exists, and `disable_cache` may never appear in a document this
+    /// compiler emits.
+    #[test]
+    fn no_emitted_resolver_document_disables_its_cache() {
+        for shape in [
+            ConnectionShape::OrdinaryPrimary,
+            ConnectionShape::BridgePrimary,
+            ConnectionShape::OrdinaryAux,
+            ConnectionShape::BridgeAux,
+        ] {
+            let plan = plan_with(shape);
+            let configs = plan
+                .primary
+                .map(|slot| slot.config)
+                .into_iter()
+                .chain(plan.aux.map(|slot| slot.config));
+            for config in configs {
+                let dns = &config["dns"];
+                assert_eq!(
+                    dns["cache_capacity"], 4096,
+                    "the cache must be stated, not left to a default: {config}"
+                );
+                assert!(
+                    dns.get("disable_cache").is_none(),
+                    "a disabled cache is one round trip per name: {config}"
+                );
+            }
+        }
     }
 
     /// The ordinary node is untouched: it must keep receiving the **name** so the far end resolves it.

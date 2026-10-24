@@ -1,5 +1,76 @@
 # Changelog
 
+## Unreleased — iteration 63
+
+### A start brings back what the daemon last saw, through the `f` transaction (`ADR-0166`)
+
+- **The question: does anything come back after a restart?** Before this iteration, only the tunnels
+  did, and only in daemon mode, from the persisted plan. The zapret exits did not, the AdGuard Home
+  resolver did not (the guard's own comment promised a "later tick" that was never written), the chain
+  session did not, and nothing asked the container runtime to come up at all — so a reboot left a
+  zapret or AdGuard user with an empty screen that looked like a broken exit.
+- **Two snapshots, two tables.** `F`/`f` hold a *decision* (`runtime_layer`, schema 20); the daemon now
+  writes an *observation* (`runtime_layer_auto`, schema 21). Neither writer can reach the other's
+  table, which is the maintainer's first requirement and now a test
+  (`the_manual_snapshot_and_the_observation_never_overwrite_each_other`).
+- **One restore mechanism.** The start runs the same `T0`…`T11` transaction as `f`
+  (`restore_auto_layer` → `begin_restore` → `run_restore`), so the order — chain session, sidecar,
+  apply, exits, proxy, arming — is the order the manual restore already proved. `capture_layer` and the
+  observation share one builder (`build_layer`); the old `apply_runtime(desired)` survives only as the
+  fallback for a machine with no observation yet.
+- **It waits instead of panicking.** The restore is spawned (the interface opens while it happens), the
+  carrier is polled on `[0, 5, 15, 30, 45] s` *before* the transaction opens, and the resolver re-arm on
+  `[0, 15, 30, 45, 60, 90] s`. Each stage reports at most one line.
+- **The AdGuard container comes back.** The guard can only restart a container that exists and
+  re-point a machine whose container is already serving; a container that is *absent* — what a reboot
+  leaves — is created only by the enable transaction. The start runs `guard_once`, then
+  `enable_quiet` (the `e` transaction with the background prompt), per attempt.
+- **A teardown is not a disconnect.** `stop_runtime()` (user stop) clears the observation;
+  `stop_runtime_for_handoff()` (`b`, the daemon's shutdown) suspends the capture and keeps it. The API
+  bit is `POST /v1/runtime/stop?handoff=true`, and an absent parameter means the user's stop.
+- **An empty reading removes the observation** instead of recording it, so the next start never opens a
+  transaction to bring back nothing — and it does so only once the run has observed something, so a
+  cold `colima start` or a restore that failed cannot erase the row the next boot needs.
+
+### The restore policy is stored, and the footer says what it will do (`ADR-0166`)
+
+- **`NEKOTUI_RESTORE` = `off` | `containers` | `full`**, resolved once in
+  `AppConfig::load_or_create`, and written back to the configuration by the **install** path — so the
+  answer given at `d` (and at the `b` switch that installs the same registration) survives the reboot
+  and the launches that do not carry the variable.
+- **Stored rather than registered** because the three platforms express a background unit's environment
+  in three incompatible ways, and a Windows Task Scheduler action carries none at all. One field in one
+  file is read by whichever process owns the runtime.
+- **The flash now says it**: `service installed · autostart enabled · connections will be restored
+  after a restart` (or `containers`), and nothing when the policy is `off`. `A` says the same when it
+  enables autostart. A mistyped variable keeps the stored policy and leaves one `warn` in the log,
+  emitted after the subscriber exists.
+- **The restore is the daemon's alone.** `spawn_startup_restore` returns unless the mode is `Daemon`,
+  the same rule the capture loop already had and the one the pre-iteration-63 replay followed: an
+  embedded runtime dies with its process, so restoring from a daemon's observation there would claim a
+  continuity the product does not have. The variable is read by both binaries and acted on by one — the
+  interface carries it to the install, the daemon restores.
+- **`off` is the default, and it is asserted** (`the_default_configuration_restores_nothing`): the
+  field, the pure resolver with no variable, and the spelling a fresh installation writes to the file.
+- **The launch docs and the recipes say all of it**: `docs/release.md` gains a
+  "Restore after a restart (`NEKOTUI_RESTORE`)" section with the three values, the `justfile`'s
+  `run-package` comment explains why the launch is not where the restore happens, and the new
+  `just run-package-dar [policy]` (`dar` = daemon auto restore) is the recipe that carries `full`
+  (or `containers`, or `off`). Like `run-package-port`, it moves this run only — `d` is what records it.
+
+### The DNS flood is a log level, not a routing defect (`ADR-0167`)
+
+- **Measured, not argued**: ten resolutions of one name through the iteration-62 `resolve` rule cost
+  **2** upstream exchanges with the cache (`cache_capacity: 4096`) and **19** with `disable_cache: true`
+  — the cache was never broken, and `lookup succeed` is logged once per *resolution* on a cache hit
+  too. The iteration-62 architecture is kept.
+- **`dns: lookup succeed` and `route: found process path` are demoted to `debug`** at the one place a
+  runtime line gets a level, after the error and warn tests — so a failing lookup stays visible.
+- **`debug` is no longer drawn in the log panel.** The file log keeps every line; the panel stops
+  spending one line per DNS query.
+- **The emitted resolver documents state their cache** (`cache_capacity`, never `disable_cache`), pinned
+  by a test for all four connection shapes.
+
 ## Unreleased — iteration 62
 
 ### A SOCKS5 client of a WARP node resolves the name inside the tunnel (`ADR-0164`)

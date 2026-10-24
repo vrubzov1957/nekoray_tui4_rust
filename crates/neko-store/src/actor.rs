@@ -284,6 +284,16 @@ enum DbMsg {
         layer: neko_domain::RuntimeLayer,
         reply: Reply<()>,
     },
+    /// The daemon's **own** observation of what was live (iteration 63). A separate row from
+    /// `LoadRuntimeLayer` on purpose: the manual snapshot is a decision and this one is a reading, and
+    /// a capture of either must never reach the other.
+    LoadAutoLayer(Reply<Option<neko_domain::RuntimeLayer>>),
+    SaveAutoLayer {
+        layer: neko_domain::RuntimeLayer,
+        reply: Reply<()>,
+    },
+    /// Forget the observation — a user's stop, after which "nothing was connected" is the truth.
+    ClearAutoLayer(Reply<()>),
     /// The specifications of the named servers, for the restore's `chain_support` question (§8.1).
     LoadServerSpecs {
         ids: Vec<ServerId>,
@@ -1063,6 +1073,30 @@ impl DbHandle {
         recv(rx).await
     }
 
+    /// The daemon's observation of what was live, or `None` when it never wrote one.
+    pub async fn load_auto_layer(&self) -> Result<Option<neko_domain::RuntimeLayer>, PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::LoadAutoLayer(tx)).await?;
+        recv(rx).await
+    }
+
+    /// Replace the daemon's observation.
+    pub async fn save_auto_layer(
+        &self,
+        layer: neko_domain::RuntimeLayer,
+    ) -> Result<(), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::SaveAutoLayer { layer, reply: tx }).await?;
+        recv(rx).await
+    }
+
+    /// Forget the observation: a user's stop means "nothing was connected" is what a start must see.
+    pub async fn clear_auto_layer(&self) -> Result<(), PublicError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(DbMsg::ClearAutoLayer(tx)).await?;
+        recv(rx).await
+    }
+
     /// The specifications of the named servers (§8.1). Ids the catalogue does not hold are absent.
     pub async fn load_server_specs(
         &self,
@@ -1648,6 +1682,11 @@ fn handle_msg(conn: &mut Connection, msg: DbMsg) {
         DbMsg::SaveRuntimeLayer { layer, reply } => {
             send_reply(reply, crate::layer::save_runtime_layer(conn, &layer));
         }
+        DbMsg::LoadAutoLayer(reply) => send_reply(reply, crate::layer::load_auto_layer(conn)),
+        DbMsg::SaveAutoLayer { layer, reply } => {
+            send_reply(reply, crate::layer::save_auto_layer(conn, &layer));
+        }
+        DbMsg::ClearAutoLayer(reply) => send_reply(reply, crate::layer::clear_auto_layer(conn)),
         DbMsg::LoadServerSpecs { ids, reply } => {
             send_reply(reply, crate::layer::load_server_specs(conn, &ids));
         }

@@ -842,6 +842,21 @@ def check_architecture_constants() -> None:
             and "NEKOTUI_BASE_PORT={{base}} sh scripts/run-package.sh" in read("justfile"),
         ),
         (
+            "the auto-restore recipe is a launch that carries the policy, not a second launcher",
+            # `dar` = daemon auto restore (`ADR-0166`): the run sets `NEKOTUI_RESTORE` and the
+            # **daemon** restores, so the recipe must go through the ordinary packaged launcher, the
+            # launcher must keep selecting no backend, and it must not strip the one variable the
+            # policy travels in (it does strip `NEKOTUI_HOME` and `NEKOTUI_DAEMON_EXE`, on purpose).
+            # The launch docs carry the same explanation, and this pins the heading they use.
+            'run-package-dar policy="full":' in justfile
+            and "NEKOTUI_RESTORE={{policy}} sh scripts/run-package.sh" in justfile
+            and 'exec "$ui" "$@"' in run_package
+            and "unset NEKOTUI_RESTORE" not in run_package
+            and "Restore after a restart (`NEKOTUI_RESTORE`)" in read("docs/release.md")
+            and 'pub const RESTORE_ON_START_ENV: &str = "NEKOTUI_RESTORE";'
+            in read("crates/neko-domain/src/restore_on_start.rs"),
+        ),
+        (
             "opening the virtual Zapret group does not block on the catalog",
             "struct PendingZapret" in tui
             and "fn request_zapret_read(" in tui
@@ -3016,12 +3031,15 @@ def check_layer_invariants() -> None:
         "neko-control/src/app.rs no longer declares the version and both capability halves",
     )
 
-    # 4. `§6.1`: the schema step exists and is the current one.
+    # 4. `§6.1`: the schema step exists and is the current one. Repointed at 21 by iteration 63,
+    #    which added `runtime_layer_auto` (`ADR-0166`); the assertion's meaning is unchanged — the
+    #    number the store migrates to must be the number this file pins, so a migration that is
+    #    written and never wired into `CURRENT_SCHEMA_VERSION` fails here.
     migrations = sources["crates/neko-store/src/migrations.rs"]
     require(
-        "layer: CURRENT_SCHEMA_VERSION is 20 (§6.1)",
-        "CURRENT_SCHEMA_VERSION: i64 = 20;" in migrations,
-        "the schema version is not 20",
+        "layer: CURRENT_SCHEMA_VERSION is 21 (§6.1, ADR-0166)",
+        "CURRENT_SCHEMA_VERSION: i64 = 21;" in migrations,
+        "the schema version is not 21",
     )
 
     # 5. `B-1`: the domain layer is pure. No runtime, no filesystem, no per-OS branch.
@@ -3600,15 +3618,31 @@ def check_carrier_invariants() -> None:
         for rel, text in sources.items()
         if re.search(r"\bensure_(daemon|carrier)\b", text) is not None
     )
+    # `auto_layer.rs` joined this list in iteration 63 (`ADR-0166`), and the property the check
+    # exists for is unchanged: **the restore transaction never wakes the carrier**, because a
+    # `colima start` inside it would stall a transaction on a virtual machine. The startup restore is
+    # not the transaction — it waits for the carrier with a backoff *before* opening one, which is the
+    # separation that keeps the transaction stall-free, so the new caller is exactly the shape the
+    # rule wants rather than an exception to it. `layer.rs`, which holds `run_restore`, is absent from
+    # the list and must stay absent.
     require(
-        "carrier: the wake is reached only from `exit_up_with` and `zapret_arm` (ADR-0150)",
+        "carrier: the wake is reached only from `exit_up_with`, `zapret_arm` and the startup "
+        "restore's pre-transaction wait (ADR-0150, ADR-0166)",
         callers
         == [
             "crates/neko-control/src/app.rs",
+            "crates/neko-control/src/auto_layer.rs",
             "crates/neko-control/src/zapret.rs",
             carrier,
         ],
         f"the wake is named in {callers}",
+    )
+    require(
+        "carrier: the restore transaction itself never wakes the carrier (ADR-0150)",
+        "ensure_carrier" not in sources["crates/neko-control/src/layer.rs"]
+        and "ensure_daemon" not in sources["crates/neko-control/src/layer.rs"],
+        "neko-control/src/layer.rs must not wake the carrier: the startup restore waits before the "
+        "transaction opens, and a wake inside it would stall the transaction",
     )
 
     # The bound is what keeps a hanging carrier start from becoming a keystroke-independent wait, so

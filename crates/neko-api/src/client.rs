@@ -882,6 +882,21 @@ impl Client {
         }
     }
 
+    /// Stop the runtime because another owner is taking it over (`b`, and a daemon shutting down).
+    ///
+    /// One bit over the wire (`?handoff=true`), and it is the bit that decides whether the previous
+    /// session survives the handoff: a user's stop clears the daemon's own observation of what was
+    /// live, a handoff keeps it for the process that starts next.
+    pub async fn stop_runtime_for_handoff(&self) -> Result<RuntimeSnapshot, PublicError> {
+        match self {
+            Self::Embedded(a) => a.stop_runtime_for_handoff().await,
+            Self::Remote(r) => {
+                r.request(Method::POST, "/v1/runtime/stop?handoff=true", None)
+                    .await
+            }
+        }
+    }
+
     /// Drop the **Primary** role and keep everything else (handbook §7.3 `OFF` п.1, §7.5 M-8).
     ///
     /// No arguments, and no body in the remote arm: the row acted on is whichever one holds the role,

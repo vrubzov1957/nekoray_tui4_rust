@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+/// The daemon's own observation of the live state, and the start that brings it back (iteration 63).
+/// A private module for the same reason `layer` is: what it exposes is a method on `AppService`.
+mod auto_layer;
 mod backup;
 pub mod catalog;
 // Chain mode's control-side pre-flight (handbook §5.1). Behind no feature: the policy table it reads

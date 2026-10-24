@@ -35,21 +35,24 @@ pub struct ServerNameHint {
     pub server_name: String,
 }
 
-/// Read the singleton layer row (§6.2).
+/// The table a person's `F` writes: one row, the state they chose to come back to.
+const MANUAL_TABLE: &str = "runtime_layer";
+
+/// The table the daemon writes while it runs: one row, the state it last observed (iteration 63).
 ///
-/// `Ok(None)` when there is no row at all. A row whose `schema_version` is newer than this build's
-/// is refused **without parsing the payload**; a payload that does not parse is refused as corrupt.
-/// Both are [`ErrorCode::LayerRefused`], which is the code the interface branches on (`§10.4`), and
-/// in neither case is the row touched.
+/// A second table rather than a second row, because `runtime_layer` is `CHECK (id = 1)` and widening
+/// that check needs a rebuild — the one operation that can silently drop a column from the table
+/// holding the user's only deliberate snapshot. The migration's own header argues it.
+const AUTO_TABLE: &str = "runtime_layer_auto";
+
+/// Read one singleton row, refusing an unknown schema before it parses the payload (§6.2).
 ///
-/// # Errors
-///
-/// [`ErrorCode::LayerRefused`] for an unknown schema or a corrupt payload, [`ErrorCode::DatabaseError`]
-/// when the row cannot be read.
-pub(crate) fn load_runtime_layer(conn: &Connection) -> Result<Option<RuntimeLayer>, PublicError> {
+/// `table` is one of the two constants above and never a caller's string: it is interpolated into
+/// the statement, and both values are compile-time literals in this module.
+fn read_singleton(conn: &Connection, table: &str) -> Result<Option<RuntimeLayer>, PublicError> {
     let row: Option<(i64, i64, String)> = conn
         .query_row(
-            "SELECT schema_version,saved_at_ms,payload_json FROM runtime_layer WHERE id=1",
+            &format!("SELECT schema_version,saved_at_ms,payload_json FROM {table} WHERE id=1"),
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -84,6 +87,63 @@ pub(crate) fn load_runtime_layer(conn: &Connection) -> Result<Option<RuntimeLaye
     Ok(Some(layer))
 }
 
+/// Write one singleton row: a single `INSERT … ON CONFLICT DO UPDATE`, so a capture either replaces
+/// the row or leaves it exactly as it was.
+fn write_singleton(
+    conn: &Connection,
+    table: &str,
+    layer: &RuntimeLayer,
+) -> Result<(), PublicError> {
+    let payload_json = serde_json::to_string(layer).map_err(|error| {
+        PublicError::new(
+            ErrorCode::Internal,
+            "could not serialise the snapshot layer",
+        )
+        .detail(error.to_string())
+    })?;
+    conn.execute(
+        &format!(
+            "INSERT INTO {table}(id,schema_version,saved_at_ms,payload_json) VALUES(1,?1,?2,?3) \
+             ON CONFLICT(id) DO UPDATE SET \
+             schema_version=excluded.schema_version, saved_at_ms=excluded.saved_at_ms, \
+             payload_json=excluded.payload_json"
+        ),
+        rusqlite::params![
+            i64::from(layer.schema_version),
+            layer.saved_at_ms,
+            payload_json
+        ],
+    )
+    .map_err(super::actor::db_error)?;
+    Ok(())
+}
+
+/// Whether a row exists at all — including one this build cannot parse (§7.1 C-2).
+fn exists_in(conn: &Connection, table: &str) -> Result<bool, PublicError> {
+    conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id=1)"),
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|value| value != 0)
+    .map_err(super::actor::db_error)
+}
+
+/// Read the singleton layer row (§6.2).
+///
+/// `Ok(None)` when there is no row at all. A row whose `schema_version` is newer than this build's
+/// is refused **without parsing the payload**; a payload that does not parse is refused as corrupt.
+/// Both are [`ErrorCode::LayerRefused`], which is the code the interface branches on (`§10.4`), and
+/// in neither case is the row touched.
+///
+/// # Errors
+///
+/// [`ErrorCode::LayerRefused`] for an unknown schema or a corrupt payload, [`ErrorCode::DatabaseError`]
+/// when the row cannot be read.
+pub(crate) fn load_runtime_layer(conn: &Connection) -> Result<Option<RuntimeLayer>, PublicError> {
+    read_singleton(conn, MANUAL_TABLE)
+}
+
 /// Write the singleton layer row (§6.2).
 ///
 /// One `INSERT ... ON CONFLICT DO UPDATE`, which is a single atomic statement: a capture either
@@ -98,26 +158,7 @@ pub(crate) fn save_runtime_layer(
     conn: &Connection,
     layer: &RuntimeLayer,
 ) -> Result<(), PublicError> {
-    let payload_json = serde_json::to_string(layer).map_err(|error| {
-        PublicError::new(
-            ErrorCode::Internal,
-            "could not serialise the snapshot layer",
-        )
-        .detail(error.to_string())
-    })?;
-    conn.execute(
-        "INSERT INTO runtime_layer(id,schema_version,saved_at_ms,payload_json) VALUES(1,?1,?2,?3) \
-         ON CONFLICT(id) DO UPDATE SET \
-         schema_version=excluded.schema_version, saved_at_ms=excluded.saved_at_ms, \
-         payload_json=excluded.payload_json",
-        rusqlite::params![
-            i64::from(layer.schema_version),
-            layer.saved_at_ms,
-            payload_json
-        ],
-    )
-    .map_err(super::actor::db_error)?;
-    Ok(())
+    write_singleton(conn, MANUAL_TABLE, layer)
 }
 
 /// Whether a layer row exists at all (§7.1 C-2).
@@ -131,13 +172,46 @@ pub(crate) fn save_runtime_layer(
 ///
 /// [`ErrorCode::DatabaseError`] when the question cannot be answered.
 pub(crate) fn layer_exists(conn: &Connection) -> Result<bool, PublicError> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runtime_layer WHERE id=1)",
-        [],
-        |row| row.get::<_, i64>(0),
-    )
-    .map(|value| value != 0)
-    .map_err(super::actor::db_error)
+    exists_in(conn, MANUAL_TABLE)
+}
+
+/// The **auto** snapshot: what the daemon last observed, or `None` (iteration 63).
+///
+/// Same payload, same refusal rules, a different table — and that difference is the whole point: the
+/// manual snapshot is a decision the user made with `F`, this one is an observation the daemon wrote
+/// while it ran, and neither writer may reach the other's row. The two are read by different callers
+/// and planned by the same pure function (`neko_domain::plan_restore`).
+///
+/// # Errors
+///
+/// As [`load_runtime_layer`].
+pub(crate) fn load_auto_layer(conn: &Connection) -> Result<Option<RuntimeLayer>, PublicError> {
+    read_singleton(conn, AUTO_TABLE)
+}
+
+/// Replace the auto snapshot.
+///
+/// # Errors
+///
+/// As [`save_runtime_layer`].
+pub(crate) fn save_auto_layer(conn: &Connection, layer: &RuntimeLayer) -> Result<(), PublicError> {
+    write_singleton(conn, AUTO_TABLE, layer)
+}
+
+/// Delete the auto snapshot, so the next start has nothing to bring back.
+///
+/// Only the auto row: a capture that finds nothing live must be able to say so, and leaving the last
+/// observation behind would make "the user stopped everything" indistinguishable from "the daemon
+/// died before it could record that". The manual row has no such need — it is only ever replaced by a
+/// confirmed capture.
+///
+/// # Errors
+///
+/// [`ErrorCode::DatabaseError`] when the row cannot be removed.
+pub(crate) fn clear_auto_layer(conn: &Connection) -> Result<(), PublicError> {
+    conn.execute(&format!("DELETE FROM {AUTO_TABLE} WHERE id=1"), [])
+        .map(|_| ())
+        .map_err(super::actor::db_error)
 }
 
 /// The specifications of the named servers, keyed by id.
@@ -310,13 +384,18 @@ mod tests {
             .expect("version"),
             CURRENT_SCHEMA_VERSION
         );
-        // Rewind to the schema just before `0020`.
-        conn.execute_batch("DROP TABLE runtime_layer;")
-            .expect("drop the new table");
-        conn.execute("DELETE FROM schema_migrations WHERE version=20", [])
-            .expect("unrecord 20");
+        // Rewind to the schema just before `0020`. `migrate` applies every step **above** the
+        // recorded version, so a rewind has to drop and unrecord everything later as well — which is
+        // why the allow-list below names 21's table too. A new migration extends both lists; that
+        // upkeep is the price of the "nothing else moved" half of the property, and it is worth
+        // paying because it is the only check that would catch a step that quietly rebuilt a table.
+        conn.execute_batch("DROP TABLE runtime_layer; DROP TABLE runtime_layer_auto;")
+            .expect("drop the tables the later steps create");
+        conn.execute("DELETE FROM schema_migrations WHERE version>=20", [])
+            .expect("unrecord 20 and later");
         let before = schema_snapshot(&conn);
         assert!(!before.contains_key("runtime_layer"));
+        assert!(!before.contains_key("runtime_layer_auto"));
 
         migrate(&conn).expect("apply 0020");
 
@@ -335,10 +414,104 @@ mod tests {
         // Nothing was removed either.
         for name in after.keys() {
             assert!(
-                before.contains_key(name) || name == "runtime_layer",
-                "0020 added an unexpected object `{name}`"
+                before.contains_key(name)
+                    || name == "runtime_layer"
+                    || name == "runtime_layer_auto",
+                "0020 or a later step added an unexpected object `{name}`"
             );
         }
+    }
+
+    /// Iteration 63: the step that creates `runtime_layer_auto` must not change a single existing
+    /// object — the same property, and the same reason, as `migration_20_is_additive`: `migrate` does
+    /// not refuse a newer schema, so an older binary must find every table it knows untouched.
+    #[test]
+    fn migration_21_is_additive() {
+        let conn = conn();
+        // Rewind to the schema just before `0021`.
+        conn.execute_batch("DROP TABLE runtime_layer_auto;")
+            .expect("drop the new table");
+        conn.execute("DELETE FROM schema_migrations WHERE version=21", [])
+            .expect("unrecord 21");
+        let before = schema_snapshot(&conn);
+        assert!(!before.contains_key("runtime_layer_auto"));
+
+        migrate(&conn).expect("apply 0021");
+
+        let after = schema_snapshot(&conn);
+        assert!(
+            after.contains_key("runtime_layer_auto"),
+            "0021 must create the table"
+        );
+        for (name, sql) in &before {
+            assert_eq!(
+                after.get(name),
+                Some(sql),
+                "0021 changed the existing object `{name}`"
+            );
+        }
+        for name in after.keys() {
+            assert!(
+                before.contains_key(name) || name == "runtime_layer_auto",
+                "0021 added an unexpected object `{name}`"
+            );
+        }
+    }
+
+    /// The observation survives its own round trip, and `clear` removes it and nothing else.
+    #[test]
+    fn the_auto_observation_round_trips_and_is_cleared() {
+        let conn = conn();
+        assert!(load_auto_layer(&conn).expect("load").is_none());
+        let layer = layer();
+        save_auto_layer(&conn, &layer).expect("save");
+        assert_eq!(load_auto_layer(&conn).expect("load").expect("a row"), layer);
+        clear_auto_layer(&conn).expect("clear");
+        assert!(
+            load_auto_layer(&conn).expect("load").is_none(),
+            "clear must remove the observation"
+        );
+    }
+
+    /// The maintainer's first requirement, as a test: **the two rows never meet**.
+    ///
+    /// `F`/`f` hold a decision and the daemon holds an observation, and a capture of either must be
+    /// unable to touch the other. They are separate tables for exactly this reason, and the property
+    /// is worth pinning because "one row with a flag" would pass every other test in this module.
+    #[test]
+    fn the_manual_snapshot_and_the_observation_never_overwrite_each_other() {
+        let conn = conn();
+        let manual = layer();
+        save_runtime_layer(&conn, &manual).expect("save the manual snapshot");
+
+        let mut observed = layer();
+        observed.saved_at_ms = manual.saved_at_ms + 60_000;
+        observed.chain = true;
+        observed.saved_running = 0;
+        save_auto_layer(&conn, &observed).expect("save the observation");
+
+        assert_eq!(
+            load_runtime_layer(&conn).expect("load").expect("a row"),
+            manual,
+            "the observation reached the manual snapshot"
+        );
+        assert_eq!(
+            load_auto_layer(&conn).expect("load").expect("a row"),
+            observed
+        );
+
+        // And the other direction: rewriting the decision leaves the observation alone, and clearing
+        // the observation leaves the decision alone.
+        save_runtime_layer(&conn, &observed).expect("rewrite the manual snapshot");
+        assert_eq!(
+            load_auto_layer(&conn).expect("load").expect("a row"),
+            observed
+        );
+        clear_auto_layer(&conn).expect("clear the observation");
+        assert_eq!(
+            load_runtime_layer(&conn).expect("load").expect("a row"),
+            observed
+        );
     }
 
     /// Every table and index, name → its `CREATE` statement.

@@ -7,6 +7,11 @@
 # selects no backend. `nekotui` started without flags prefers a compatible running daemon and
 # otherwise owns the runtime in embedded mode, and the in-app Engine switch moves between the two
 # while the TUI is running, so an external daemon flag here would only fight that logic.
+#
+# `NEKOTUI_RESTORE` passes through untouched, like every variable this script does not name. It is
+# not a flag for this run either: the restore is the **daemon's** (`ADR-0166`), and the value is
+# recorded by the install (`d`) rather than by the launch. `just run-package-dar` is the recipe that
+# sets it; `docs/release.md` explains the three values.
 set -eu
 
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"

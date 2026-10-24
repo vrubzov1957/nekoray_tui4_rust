@@ -713,7 +713,25 @@ package-linux:
 package-windows:
     sh scripts/package.sh windows
 
-# Run the staged bundle for this host (packaged counterpart of `dev`)
+# `NEKOTUI_RESTORE` — `off` (the default) · `containers` · `full` — is read on every launch, here as
+# everywhere else: it answers "when this machine comes back, does the previous runtime come back
+# too?". It is **not** a flag for this run. A packaged run owns its runtime embedded, an embedded
+# runtime dies with its process (`ADR-0163`), and the restore is the **daemon's** alone (`ADR-0166`) —
+# so a run with the variable set restores nothing by itself, and a run without it still restores if a
+# daemon start was told to.
+#
+# The variable's real job is the question the **install** asks, and that is when it is recorded: press
+# `d` in a session that carries it and the policy is written into the configuration, next to the base
+# port. Every daemon start after that — including the one the login item makes after a reboot —
+# brings the previous runtime back, and a later launch *without* the variable keeps the recorded
+# answer. One policy for three platforms is why it lives there: a launchd plist and a systemd unit can
+# carry an environment and a Task Scheduler action cannot, so the registration is not where this can
+# live.
+#
+# Unset means `off`: the default is the quiet behaviour, and this recipe says nothing about the
+# policy. `run-package-dar` is the recipe that sets it.
+
+# Run the staged bundle for this host (packaged counterpart of `dev`).
 run-package:
     sh scripts/run-package.sh
 
@@ -725,8 +743,35 @@ run-package:
 # alike — is derived from it: `just run-package-port 3055` puts the Primary on 3055 and the first AUX
 # on 3056. The override is **not persisted**, so it moves the block for this run only and leaves the
 # bundle's stored configuration alone.
+
+# Run the staged bundle with the distribution block moved to `base`, for this run only.
 run-package-port base="2080":
     NEKOTUI_BASE_PORT={{base}} sh scripts/run-package.sh
+
+# Run the staged bundle in the environment of a **daemon that auto-restores** (`dar`): the same run as
+# `run-package`, with `NEKOTUI_RESTORE` set — the one thing the restore policy needs in order to exist.
+#
+# The name is about the *intent* and not about an immediate effect, and that is worth being plain
+# about: **this recipe restores nothing by itself.** It starts a packaged run whose policy is `full`
+# (or `containers`, or `off`, if you say so), and the **install** is what makes the policy outlive the
+# session — press `d` there and the policy is recorded. `d` installs and enables autostart but starts
+# nothing (an embedded owner is live, and two owners is the invariant it must not break), so the
+# restore happens when the daemon comes up: at the next login or reboot, or immediately if you switch
+# to Background with `b`, which records the same policy before it starts the daemon. Either way the
+# daemon restores the exits, the resolver, the tunnels and the chain session the previous daemon had.
+# A launch without the variable keeps the recorded answer, which is the whole point: the environment
+# is configured once instead of passing arguments to a service the platform starts on its own.
+#
+# `policy` is the value of the variable and nothing else: like `run-package-port`'s base port, the
+# override is **not persisted by the run** — only `d` writes (`ADR-0063` for the port, `ADR-0166` for
+# this). Defaults to `full` because the recipe exists for "bring everything back";
+# `just run-package-dar containers` is the half that cannot leak traffic — the zapret exits and the
+# resolver, which steer their own namespaces (`ADR-0048`) — and `just run-package-dar off` is how a
+# session is started with the policy explicitly quiet.
+
+# Run the staged bundle with a restore policy for the daemon this session installs (`dar`).
+run-package-dar policy="full":
+    NEKOTUI_RESTORE={{policy}} sh scripts/run-package.sh
 
 # Full local release preflight: verify the workspace, then stage a bundle
 release-check:
