@@ -347,6 +347,11 @@ async fn embedded(
             "recovered stale managed runtime before embedded startup"
         );
     }
+    // Every row recovery declined to act on is said out loud, one line each, with its pid: the
+    // startup proceeds (`ADR-0174`), so the log is the only place the reason survives.
+    for warning in &recovery.warnings {
+        tracing::warn!("{warning}");
+    }
     let resolver = SingBoxResolver {
         install_root: install_root(),
         release_mode: false,

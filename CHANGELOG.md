@@ -2,6 +2,38 @@
 
 ## Unreleased — iteration 65
 
+### A recycled pid is a dead engine, not a foreign owner (`ADR-0174`)
+
+- **Reported**: after a power cut, `start_nekotui.cmd` printed `Error: runtime journal PID 5008 for
+  Primary was reused by a foreign process` and nothing started — on every later attempt as well. The
+  journal row from the interrupted session named an engine pid that the reboot had handed to an
+  unrelated process, `recover_runtime_journal` read that as foreign ownership, and the row is only
+  cleared on a **successful** recovery, so one recycled number bricked the installation until the
+  database was edited by hand.
+- **Two questions were sharing one answer**: *may this process be signalled* (only with an exact
+  process-start identity match — unchanged) and *may the next start proceed* (always — a person has to
+  be able to open the interface precisely when the machine needs fixing). The cautious answer to the
+  first was being used as the answer to the second.
+- **Three verdicts now, and only one authorizes a signal**: `JournalledProcess::{Owned, Reused,
+  Unverifiable}`, read in one function, with `ProcessInstance::identity_is_verifiable()` owning the
+  difference between a real creation time (`start:…`) and Windows' `pid:<n>` placeholder. `Reused` is
+  proof the recorded engine exited — the row is retired, its config reaped, the holder never touched.
+- **Everything undecidable is quarantined, not fatal**: a missing identity, a failed identity query, a
+  placeholder identity (an elevated engine a standard user may not inspect), and a verified engine that
+  could not be stopped all retire the row and leave the process running. `RuntimeRecoveryReport` gains
+  `already_gone` and `quarantined`; its `warnings` — written since the first version and read by
+  nobody — are now logged line by line by `nekotui` and `nekotuid`.
+- **The config path authorizes a delete, not a kill**: a row written under an older `NEKOTUI_HOME` names
+  a live engine of ours and a file outside this root — it is stopped by identity and its file is left
+  alone, where it used to fail startup.
+- **Measured**: `cargo test -p neko-control --test recovery_slice --locked` 2 passed — the reported
+  failure at the seam that produced it, asserting `Ok`, `stopped == 0`, and an **empty journal
+  afterwards** (the row surviving is what made the failure permanent); `-p neko-runtime --lib recovery`
+  7 passed; `-p neko-platform --lib identity` 3 passed; `cargo check --workspace --all-targets
+  --locked` clean; `verify-static.py` 238 / 0 / 1. In every "recycled" test the unrelated process
+  holding the number is the test binary's own pid, so the test running is the proof it was not
+  signalled.
+
 ### The TUN exits through a port, so an AUX channel can carry it (`ADR-0169`)
 
 - **The question: where does the TUN go?** It is sing-box capturing every packet and forwarding it to a

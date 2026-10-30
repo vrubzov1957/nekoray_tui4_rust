@@ -106,6 +106,11 @@ pub async fn run_daemon(addr: SocketAddr, announce: Announce) -> Result<()> {
             "recovered stale managed runtime before daemon startup"
         );
     }
+    // See `nekotui`'s embedded path: a declined row no longer stops startup (`ADR-0174`), so each
+    // one's reason and pid are the only record that the engine was left running.
+    for warning in &recovery.warnings {
+        tracing::warn!("{warning}");
+    }
     let resolver = SingBoxResolver {
         install_root: install_root(),
         release_mode: false,

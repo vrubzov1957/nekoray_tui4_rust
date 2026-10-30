@@ -1,10 +1,33 @@
 use neko_domain::{ErrorCode, PublicError};
 use serde::{Deserialize, Serialize};
 
+/// The prefix a platform uses for a `start_id` that is **not** a creation time.
+///
+/// Only Windows produces it: a process whose creation time this user may not query (an elevated
+/// one, an antivirus filter, a protected process) exists, but `GetProcessTimes` cannot be read for
+/// it, so [`ProcessInstance`] reports `pid:<n>` instead of inventing a start time. The distinction
+/// matters to every caller that compares identities: `pid:<n>` says *the number is taken*, never
+/// *this is a different process*.
+pub const UNVERIFIABLE_START_PREFIX: &str = "pid:";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessInstance {
     pub pid: u32,
     pub start_id: String,
+}
+
+impl ProcessInstance {
+    /// Whether [`Self::start_id`] is a real creation-time reading rather than
+    /// [`UNVERIFIABLE_START_PREFIX`]'s placeholder.
+    ///
+    /// A caller that has to decide *"is this the process I recorded?"* has three answers to give,
+    /// not two: yes, no, and *"I cannot tell"*. A mismatch with a real creation time is the second
+    /// — the pid was recycled — while a mismatch with the placeholder is the third, and the two
+    /// authorize opposite actions.
+    #[must_use]
+    pub fn identity_is_verifiable(&self) -> bool {
+        !self.start_id.starts_with(UNVERIFIABLE_START_PREFIX)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -104,7 +127,7 @@ impl ProcessIdentity {
                 // honest one rather than for every pid on the machine.
                 return Ok(Some(ProcessInstance {
                     pid,
-                    start_id: format!("pid:{pid}"),
+                    start_id: format!("{UNVERIFIABLE_START_PREFIX}{pid}"),
                 }));
             }
             return Ok(Some(ProcessInstance {
@@ -119,7 +142,7 @@ impl ProcessIdentity {
 
 #[cfg(test)]
 mod tests {
-    use super::ProcessIdentity;
+    use super::{ProcessIdentity, ProcessInstance, UNVERIFIABLE_START_PREFIX};
 
     /// The running test process is present, and its identity is this platform's creation time —
     /// not the pid, which is the entire point of `start_id`: a pid says which number a process
@@ -149,5 +172,21 @@ mod tests {
     fn a_pid_no_process_can_hold_is_gone() {
         let found = ProcessIdentity::inspect(u32::MAX).expect("the query itself succeeds");
         assert!(found.is_none(), "no process may hold pid u32::MAX");
+    }
+
+    /// A creation time is verifiable; the placeholder a platform returns when it cannot read one is
+    /// not. The recovery path gives those two answers different actions (`ADR-0174`).
+    #[test]
+    fn the_placeholder_is_not_a_verified_identity() {
+        let read = ProcessInstance {
+            pid: 5008,
+            start_id: "start:1792748721".to_owned(),
+        };
+        assert!(read.identity_is_verifiable());
+        let unread = ProcessInstance {
+            pid: 5008,
+            start_id: format!("{UNVERIFIABLE_START_PREFIX}5008"),
+        };
+        assert!(!unread.identity_is_verifiable());
     }
 }
